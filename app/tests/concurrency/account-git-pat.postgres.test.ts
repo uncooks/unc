@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   remoteConnections,
   requireRemoteSelection,
@@ -12,7 +13,9 @@ import {
   checkRemoteBranch,
   confirmRemoteProbe,
   probeRemote,
+  recoverRemoteRepository,
 } from "@/server/git/remote-credentials";
+import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
@@ -59,7 +62,7 @@ import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-p
 import { digest, originalPatAuthority } from "@/server/git/legacy-authority";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -110,6 +113,10 @@ const forbidden = { code: "FORBIDDEN", message: "git_pat_admin_required" };
 type Denial = "write_denied" | "public_write_unverified";
 type Verification =
   | { denied: Denial }
+  | {
+      denied: "repository_identity_mismatch";
+      repositoryObservation: { gitProvider: "github"; repoUrl: string; repoId: string };
+    }
   | { denied: "membership_expired"; repoId: string; membershipExpiresAt: string }
   | {
       expiresAt: string | null;
@@ -746,6 +753,7 @@ describePostgres("account Git PAT authority races", () => {
               gitProvider: command.provider,
               defaultBranch: "main",
               repoId: command.repoUrl === GITLAB_SIBLING ? "42" : "41",
+              ...(command.op.expectedRepositoryId && { repoUrl: command.repoUrl }),
             },
           },
         };
@@ -855,7 +863,7 @@ describePostgres("account Git PAT authority races", () => {
   async function withPendingRefresh(
     baseline: Baseline,
     compete: (finishProof: () => void, refresh: ReturnType<typeof refreshGitPat>) => Promise<void>,
-    denial?: Denial,
+    denial?: Denial | Verification,
     repoUrl = REPO,
   ) {
     const gate = makeGate();
@@ -864,7 +872,7 @@ describePostgres("account Git PAT authority races", () => {
       async resolve(defaultReply) {
         gate.arrive();
         await gate.released;
-        return denial ? { denied: denial } : defaultReply;
+        return typeof denial === "string" ? { denied: denial } : (denial ?? defaultReply);
       },
     };
     const refresh = refreshGitPat(reader.db, baseline);
@@ -1481,6 +1489,58 @@ describePostgres("account Git PAT authority races", () => {
     );
     return { accountId, projectId: PROJECT, remoteId: row.id };
   }
+  it.each(["grants", "slot", "actor", "wrong-route"] as const)(
+    "fences PAT replacement observations independently: %s",
+    async (change) => {
+      const pat = await create();
+      const remote = await attachRemote();
+      await withPendingRefresh(
+        pat,
+        async (finish, running) => {
+          if (change === "grants")
+            await setGitPatAccess(writer.db, {
+              ...pat,
+              access: { mode: "selected_projects", projectIds: [] },
+            });
+          if (change === "slot")
+            await replaceGitPat(writer.db, { ...pat, token: await sign(REPLACEMENT) });
+          if (change === "actor")
+            await writer.db
+              .update(members)
+              .set({ role: "member" })
+              .where(eq(members.userId, actorUserId));
+          finish();
+          await expect(running).rejects.toMatchObject(
+            change === "actor"
+              ? forbidden
+              : change === "wrong-route"
+                ? { message: "repository_identity_mismatch" }
+                : conflict,
+          );
+          if (change === "grants") {
+            const current = await snapshot(pat.integrationId);
+            if (!current.row) throw new Error("Missing PAT");
+            await removeGitPat(writer.db, {
+              ...pat,
+              accessRevision: current.row.accessRevision,
+            });
+          }
+          const row = await readProjectRemote(writer.db, { ...remote, id: remote.remoteId });
+          expect(row?.repositoryConflictRevision).toEqual(
+            change === "grants" ? expect.any(String) : null,
+          );
+        },
+        {
+          denied: "repository_identity_mismatch",
+          repositoryObservation: {
+            gitProvider: "github",
+            repoUrl: change === "wrong-route" ? OTHER_REPO : REPO,
+            repoId: "43",
+          },
+        },
+      );
+    },
+  );
   async function app(externalId: string, write = true, covered = true) {
     const config = {
       targetLogin: "team",
@@ -2046,5 +2106,183 @@ describePostgres("account Git PAT authority races", () => {
       reader.db.transaction((tx) => confirmRemoteProbe(tx, req, handle)),
     ).rejects.toThrow();
     expect(await remoteConnections(reader.db, [req])).toMatchObject([{ ready: false }]);
+  });
+  async function setConflict(remoteId: string) {
+    const revision = randomUUID();
+    await writer.query(
+      "UPDATE project_git_remotes SET repository_conflict_revision=$2 WHERE id=$1",
+      [remoteId, revision],
+    );
+    return revision;
+  }
+
+  async function conflictRevision(remoteId: string) {
+    const [row] = await writer.query(
+      "SELECT repository_conflict_revision FROM project_git_remotes WHERE id=$1",
+      [remoteId],
+    );
+    return row?.repository_conflict_revision;
+  }
+
+  function exactSetupMismatch(beforeAck?: () => Promise<void>) {
+    vi.mocked(sendRuntimeCommand)
+      .mockImplementationOnce(async (...args) => ({
+        ...(await acceptRuntimeCommand(...args)),
+        result: { ok: true, value: { gitProvider: "github", defaultBranch: "/", repoId: "42" } },
+      }))
+      .mockImplementationOnce(async (...args) => {
+        expect(args[1]).toMatchObject({
+          op: { type: "verifyGitPatRepository", expectedRepositoryId: "41" },
+        });
+        const ack = await acceptRuntimeCommand(...args);
+        await beforeAck?.();
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: {
+              denied: "repository_identity_mismatch",
+              repositoryObservation: { gitProvider: "github", repoUrl: REPO, repoId: "42" },
+            },
+          },
+        };
+      });
+  }
+
+  it("settles an authenticated setup denial even when generic metadata disagrees", async () => {
+    await create();
+    const ref = await attachRemote();
+    exactSetupMismatch();
+    await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+  });
+
+  it("refuses to record a setup denial after its credential generation changed", async () => {
+    const pat = await create();
+    const ref = await attachRemote();
+    exactSetupMismatch(async () => {
+      await writer.query(
+        "UPDATE secrets SET updated_at=updated_at+interval '1 second' WHERE scope_id=$1",
+        [pat.integrationId],
+      );
+    });
+    await expect(probeRemote(reader.db, setup)).rejects.toThrow();
+    expect(await conflictRevision(ref.remoteId)).toBeNull();
+  });
+
+  it("only explicit PAT recovery clears an exact conflict", async () => {
+    await create();
+    const ref = await attachRemote();
+    const revision = await setConflict(ref.remoteId);
+    await probeRemote(reader.db, setup);
+    expect(await conflictRevision(ref.remoteId)).toBe(revision);
+    await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+    expect(await conflictRevision(ref.remoteId)).toBeNull();
+  });
+
+  it.each(["demotion", "new conflict", "grant loss"] as const)(
+    "refuses otherwise valid repository recovery after %s",
+    async (race) => {
+      const pat = await create();
+      const ref = await attachRemote();
+      let revision = await setConflict(ref.remoteId);
+      nextProof = {
+        repoUrl: REPO,
+        resolve: async (proof) => {
+          if (race === "demotion")
+            await writer.query("UPDATE members SET role='member' WHERE user_id=$1", [actorUserId]);
+          else if (race === "grant loss")
+            await writer.query(
+              "DELETE FROM account_integration_projects WHERE account_integration_id=$1",
+              [pat.integrationId],
+            );
+          else revision = await setConflict(ref.remoteId);
+          return proof;
+        },
+      };
+      await expect(recoverRemoteRepository(reader.db, { ...ref, actorUserId })).rejects.toThrow();
+      expect(await conflictRevision(ref.remoteId)).toBe(revision);
+    },
+  );
+
+  it("recovers an App-only route on a fresh repository-scoped App attestation", async () => {
+    await app("90");
+    const ref = await attachRemote();
+    await setConflict(ref.remoteId);
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "installation-test",
+      expiresAt: new Date(Date.now() + 3600000),
+      permissions: { metadata: "read", contents: "write", workflows: "write" },
+      repositoryIds: [41],
+      repositorySelection: "selected",
+    });
+    try {
+      await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+    } finally {
+      mint.mockRestore();
+    }
+  });
+
+  it("recovers a bot-only route with exact live membership evidence", async () => {
+    const bot = await seedGitlabBot(writer.db, {
+      accountId,
+      botUserId: "100",
+      memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
+    });
+    await writer.query(
+      `UPDATE account_integrations i SET config=i.config||jsonb_build_object('writeEvidence',
+ jsonb_build_object('canPush',true,'secretId',s.id,'updatedAt',to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+ FROM secrets s WHERE i.id=$1 AND s.scope_id=i.id`,
+      [bot],
+    );
+    const ref = await attachRemote(GITLAB_REPO);
+    await setConflict(ref.remoteId);
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+    expect(await conflictRevision(ref.remoteId)).toBeNull();
+  });
+
+  it("requires request-local current link evidence, with nonwaiting task confirmation", async () => {
+    const ref = await attachRemote();
+    const taskId = "historical";
+    await writer.db.insert(tasks).values({
+      id: taskId,
+      slug: taskId,
+      number: 1,
+      projectId: PROJECT,
+      remoteId: ref.remoteId,
+      baseBranch: "main",
+      createdBy: actorUserId,
+    });
+    const frozen = { gitProvider: "github" as const, repoUrl: REPO, repoId: "41" };
+    const read = () => currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen);
+    await expect(read()).resolves.toBeNull(); // no current proof
+    await create();
+    await expect(read()).resolves.toEqual(frozen);
+    nextProof = {
+      repoUrl: REPO,
+      resolve: async (proof) => {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", [taskId]);
+        return proof;
+      },
+    };
+    try {
+      await expect(read()).resolves.toBeNull();
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    await expect(read()).resolves.toEqual(frozen);
+    exactSetupMismatch();
+    await expect(read()).resolves.toBeNull(); // stored A and clear revision cannot attest live B
+    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
   });
 });

@@ -22,6 +22,7 @@ import {
   runtimeSignalSchema,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
+  type RepositoryObservation,
 } from "@/server/runtime/protocol";
 import { RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION } from "@/server/runtime/signals";
 
@@ -177,7 +178,7 @@ describe("shared secret-operation protocol corpus", () => {
       }
       authSchemes.add(command.authScheme);
       const outcomes = new Set<boolean>();
-      const denials: string[] = [];
+      const denials = new Set<string>();
       let verified = 0;
       let membershipExpiryDenials = 0;
       for (const raw of entry.acks) {
@@ -199,13 +200,13 @@ describe("shared secret-operation protocol corpus", () => {
           if (!proof.ok) continue;
           if ("denied" in proof.value) {
             if (proof.value.denied === "membership_expired") {
-              expect(proof.value).toEqual({
+              expect(proof.value).toMatchObject({
                 denied: "membership_expired",
                 repoId: "17",
                 membershipExpiresAt: "2020-12-01T00:00:00Z",
               });
               membershipExpiryDenials++;
-            } else denials.push(proof.value.denied);
+            } else denials.add(proof.value.denied);
           } else {
             expect(proof.value.gitProvider).toBe(command.provider);
             if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
@@ -221,7 +222,7 @@ describe("shared secret-operation protocol corpus", () => {
       if (verifiesPat) {
         expect(verified).toBe(1);
         expect(membershipExpiryDenials).toBe(command.provider === "gitlab" ? 1 : 0);
-        expect(denials.sort()).toEqual([
+        expect([...denials].sort()).toEqual([
           "credential_rejected",
           "public_write_unverified",
           "repository_identity_mismatch",
@@ -245,6 +246,66 @@ describe("shared secret-operation protocol corpus", () => {
       "gitlab_oauth",
       "gitlab_private_token",
     ]);
+  });
+
+  it("preserves authenticated repository coordinates independently of coverage", () => {
+    function providerAcks(
+      name: string,
+      type: "probe" | "gitlabBotCoverage" | "verifyGitPatRepository",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === name);
+      if (!entry) throw new Error(`Missing fixture ${name}`);
+      return entry.acks.flatMap((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        if (!ack.accepted) return [];
+        const result = providerOpResultSchemas[type].parse(ack.result);
+        return result.ok ? [result.value] : [];
+      });
+    }
+
+    const githubRoute: RepositoryObservation = {
+      gitProvider: "github",
+      repoId: "18",
+      repoUrl: "https://github.com/owner/repo",
+    };
+    expect(providerAcks("provider-probe", "probe")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ...githubRoute, repoId: "17" }),
+        { denied: "repository_identity_mismatch", repositoryObservation: githubRoute },
+      ]),
+    );
+    expect(
+      providerAcks("provider-verifyGitPatRepository-github", "verifyGitPatRepository"),
+    ).toContainEqual({ denied: "write_denied", repositoryObservation: githubRoute });
+    const gitlabRoute: RepositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/team/repo",
+    };
+    expect(
+      providerAcks("provider-verifyGitPatRepository-gitlab", "verifyGitPatRepository"),
+    ).toEqual(
+      expect.arrayContaining([
+        { denied: "repository_identity_mismatch", repositoryObservation: gitlabRoute },
+        expect.objectContaining({
+          denied: "membership_expired",
+          repositoryObservation: { ...gitlabRoute, repoId: "17" },
+        }),
+      ]),
+    );
+    const bot = providerAcks("provider-gitlabBotCoverage", "gitlabBotCoverage");
+    const directProjects: RepositoryObservation[] = [
+      { gitProvider: "gitlab", repoId: "91", repoUrl: "https://gitlab.example/Team/Platform" },
+    ];
+    expect(bot).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memberships: expect.any(Array),
+          repositoryObservations: directProjects,
+        }),
+        { denied: "transient", repositoryObservations: directProjects },
+      ]),
+    );
   });
 
   it.each(cases)("preserves commands and each operation-specific ACK: $name", async (entry) => {

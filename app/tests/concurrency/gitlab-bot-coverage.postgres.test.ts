@@ -4,6 +4,9 @@ import { setTestDb } from "@/server/db/client";
 import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
 import { setGitlabHostOpsForTests } from "@/server/git/gitlab-bot/host-ops";
 import { refreshGitlabBot, removeGitlabBot } from "@/server/git/gitlab-bot/lifecycle";
+import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
+import { GitProviderError } from "@/server/git/errors";
+import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { consumeGitlabBotChanges } from "@/server/git/project-webhook-reconcile";
 import { accountIntegrations, integrationChangeEvents, projects } from "@/server/db/schema";
 import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
@@ -11,10 +14,16 @@ import { createGitProviderForProject } from "@/server/git/provider";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { providerOpResultSchemas, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { scaffoldTask } from "../helpers/fixtures";
-import { fakeBotUser, installFakeGitlabHost, seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import {
+  fakeBotUser,
+  installFakeGitlabHost,
+  sealBotToken,
+  seedGitlabBot,
+} from "../helpers/fake-gitlab-bot";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import {
+  barrier,
   createPostgresTestEnv,
   describePostgres,
   type PostgresSession,
@@ -122,6 +131,94 @@ describePostgres("GitLab bot coverage concurrency", () => {
       .where(eq(accountIntegrations.id, botId));
     return row;
   }
+
+  it.each(["partial", "contention", "wrong-route", "replaced-slot"] as const)(
+    "settles only exact GitLab bot observations independently of publication: %s",
+    async (mode) => {
+      const owner = await fixture();
+      const remote = await seed.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...owner,
+          repoUrl: REPO,
+          gitProvider: "gitlab",
+          origin: `https://${HOST}`,
+          forgeRepoId: "77",
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+      let scan: "observation" | "competitor" | "failure" = "observation";
+      setGitlabHostOpsForTests(() => ({
+        identity: () =>
+          Promise.resolve({
+            userId: "901",
+            username: "group_901_bot_x",
+            bot: true,
+            tokenExpiresAt: null,
+          }),
+        coverage: () => {
+          if (scan === "failure") throw new GitProviderError("Unavailable", 503, "transient");
+          const memberships = [{ kind: "group" as const, path: "team", accessLevel: 40 }];
+          if (scan === "competitor") return Promise.resolve({ memberships });
+          const repositoryObservations = [
+            {
+              gitProvider: "gitlab" as const,
+              repoId: "78",
+              repoUrl: mode === "wrong-route" ? `https://${HOST}/Team/app` : REPO,
+            },
+          ];
+          return mode === "contention"
+            ? Promise.resolve({ memberships, repositoryObservations })
+            : Promise.resolve({ denied: "transient" as const, repositoryObservations });
+        },
+        projects: () => Promise.resolve({ projects: [], nextCursor: null }),
+        lookup: () => Promise.reject(new Error("Unexpected lookup")),
+      }));
+      const fetched = barrier();
+      const release = barrier();
+      const pending = refreshGitlabBot(first.db, {
+        integrationId: owner.botId,
+        hooks: {
+          afterFetch: async () => {
+            fetched.release();
+            await release.wait;
+          },
+        },
+      });
+      const refused = expect(pending).rejects.toBeInstanceOf(GitProviderError);
+      try {
+        await fetched.wait;
+        if (mode === "contention") {
+          scan = "competitor";
+          await refreshGitlabBot(second.db, { integrationId: owner.botId });
+          scan = "failure";
+        }
+        if (mode === "replaced-slot") {
+          const token = await sealBotToken(second.db, owner.accountId, HOST, "replacement");
+          await second.db.transaction((tx) =>
+            putSealedSecret(tx, {
+              accountId: owner.accountId,
+              scope: "account",
+              scopeId: owner.botId,
+              name: SECRET_NAMES.gitlabBotToken,
+              ...token,
+            }),
+          );
+        }
+      } finally {
+        release.release();
+      }
+      await refused;
+      expect(parseGitlabBotConfig((await botRow(owner.botId))?.config ?? null)?.refreshSeq).toBe(
+        mode === "contention" ? 1 : 0,
+      );
+      await removeGitlabBot(second.db, owner.botId);
+      expect(await readProjectRemote(seed.db, { ...owner, id: remote.id })).toMatchObject({
+        repositoryConflictRevision:
+          mode === "partial" || mode === "contention" ? expect.any(String) : null,
+      });
+    },
+  );
 
   it("a refresh that bumps the revision refuses a dispatch that resolved the old one", async () => {
     const f = await fixture();

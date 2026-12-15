@@ -25,6 +25,8 @@ import {
   processInstallationDelivery,
 } from "@/server/git/github-app/installation-lifecycle";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
+import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
+import { projects } from "@/server/db/schema";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
@@ -175,6 +177,122 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     });
     expect(outcome.kind).toBe("bound");
   }
+
+  async function pinAppRoute() {
+    const owner = { accountId: "gh-account", projectId: "gh-remote-project" };
+    await db(keeper)
+      .insert(projects)
+      .values({ accountId: owner.accountId, id: owner.projectId, slug: "gh-remote" });
+    const remote = await db(keeper).transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...owner,
+        repoUrl: `https://github.com/${A.fullName}`,
+        origin: "https://github.com",
+        gitProvider: "github",
+        forgeRepoId: String(A.id),
+        defaultBranch: "main",
+        state: "attached",
+      }),
+    );
+    return () => readProjectRemote(db(keeper), { ...owner, id: remote.id });
+  }
+
+  it("settles earlier pages on partial refresh without publishing coverage", async () => {
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [{ ...A, id: 21 }, B] });
+    github.setPageSize(1);
+    github.setIntercept((request) =>
+      request.path === "/installation/repositories" && request.search.get("page") === "2"
+        ? new Response("{}", { status: 503 })
+        : undefined,
+    );
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+      }),
+    ).rejects.toMatchObject({ reason: "github" });
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+  });
+
+  it("does not settle a first bind whose authorization is rejected", async () => {
+    const remote = await pinAppRoute();
+    github.install(42, { repos: [{ ...A, id: 21 }] });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "bind",
+        github: github.deps,
+        bind: {
+          accountId: "gh-account",
+          userId: "gh-user",
+          authorize: () => Promise.reject(new Error("Bind rejected")),
+        },
+      }),
+    ).rejects.toThrow("Bind rejected");
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+    expect(await installationRow()).toBeUndefined();
+  });
+
+  it("records a complete App observation despite an intervening publication and failed retry", async () => {
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [{ ...A, id: 21 }] });
+    const fetched = barrier();
+    const release = barrier();
+    const slow = syncInstallation(db(first), {
+      installationId: 42,
+      trigger: "refresh",
+      github: github.deps,
+      hooks: {
+        afterFetch: async () => {
+          fetched.release();
+          await release.wait;
+        },
+      },
+    });
+    const refused = expect(slow).rejects.toMatchObject({ reason: "github" });
+    try {
+      await fetched.wait;
+      github.install(42, { repos: [A, C] });
+      await syncInstallation(db(second), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+      });
+      github.setIntercept((request) =>
+        request.path === "/installation/repositories"
+          ? new Response("{}", { status: 503 })
+          : undefined,
+      );
+    } finally {
+      release.release();
+    }
+    await refused;
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect(await coverageIds()).toEqual([A.id, C.id]);
+  });
+
+  it("does not settle App observations from a replaced issuer generation", async () => {
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [{ ...A, id: 21 }] });
+    await syncInstallation(db(first), {
+      installationId: 42,
+      trigger: "refresh",
+      github: github.deps,
+      hooks: {
+        afterFetch: () => {
+          vi.stubEnv("GITHUB_APP_ID", "41999");
+          return Promise.resolve();
+        },
+      },
+    });
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+  });
 
   beforeEach(async () => {
     stubFakeGithubAppEnv(vi.stubEnv);

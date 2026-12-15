@@ -106,7 +106,11 @@ export async function readStoredGithubApp(db: AppDbOrTx): Promise<GithubAppSetti
 }
 
 /** In-memory identity of the installation-token issuer; never expose or store it. */
-async function githubAppCredentialGeneration(db: AppDbOrTx, lock: boolean) {
+async function githubAppCredentialGeneration(
+  db: AppDbOrTx,
+  lock: boolean,
+  options: { noWait?: true } = {},
+) {
   const env = readGithubAppEnv();
   const hash = (identity: readonly unknown[]) =>
     createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -116,7 +120,7 @@ async function githubAppCredentialGeneration(db: AppDbOrTx, lock: boolean) {
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "github_app"))
     .limit(1);
-  const [row] = await (lock ? query.for("share") : query);
+  const [row] = await (lock ? query.for("share", options) : query);
   const app = row ? githubAppSettingSchema.parse(row.value) : null;
   return app ? hash(["db", app.appId, app.privateKeyCiphertext]) : null;
 }
@@ -125,8 +129,8 @@ export function readGithubAppCredentialGeneration(db: AppDbOrTx) {
   return githubAppCredentialGeneration(db, false);
 }
 
-export function lockGithubAppCredentialGeneration(tx: Tx) {
-  return githubAppCredentialGeneration(tx, true);
+export function lockGithubAppCredentialGeneration(tx: Tx, options: { noWait?: true } = {}) {
+  return githubAppCredentialGeneration(tx, true, options);
 }
 
 /** Env override wins over the stored App. Null when neither exists. */

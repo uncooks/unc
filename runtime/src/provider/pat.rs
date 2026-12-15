@@ -163,30 +163,83 @@ fn matches_path(provider: GitProviderKind, left: &str, right: &str) -> bool {
     }
 }
 
-pub(super) fn verified_repository(
+/// Repository identity attested by the already authenticated provider response.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RepositoryObservation {
+    pub git_provider: GitProviderKind,
+    pub repo_id: String,
+    pub repo_url: Url,
+}
+
+fn observed_repository(
     t: &Transport,
     repo: &Value,
-    expected: Option<&str>,
     url_field: &str,
     path_field: &str,
-) -> Proof<(String, Url)> {
-    let id = positive_id(repo, "id")?;
-    if expected.is_some_and(|expected| id != expected) {
-        return Err(Denial::RepositoryIdentityMismatch);
-    }
-    let requested = repository_url(t.repository_url.as_str(), t.provider)?;
+    host_inventory: bool,
+) -> Proof<RepositoryObservation> {
+    let requested = if host_inventory {
+        t.repository_url.clone()
+    } else {
+        repository_url(t.repository_url.as_str(), t.provider)?
+    };
     let returned = repository_url(
         repo[url_field].as_str().ok_or(Denial::Unverified)?,
         t.provider,
     )?;
     let slug = repo[path_field].as_str().ok_or(Denial::Unverified)?;
     if returned.origin() != requested.origin()
-        || !matches_path(t.provider, returned.path(), requested.path())
+        || (!host_inventory && !matches_path(t.provider, returned.path(), requested.path()))
         || !matches_path(t.provider, returned.path().trim_start_matches('/'), slug)
     {
         return Err(Denial::RepositoryIdentityMismatch);
     }
-    Ok((id, returned))
+    let repo_id = positive_id(repo, "id")?;
+    t.remaining().map_err(Denial::transport)?;
+    Ok(RepositoryObservation {
+        git_provider: t.provider,
+        repo_id,
+        repo_url: returned,
+    })
+}
+
+pub(super) fn direct_gitlab_observation(
+    t: &Transport,
+    project: &Value,
+) -> Proof<Option<RepositoryObservation>> {
+    let access = &project["permissions"]["project_access"];
+    if access.is_null() || access["access_level"] == 0 {
+        return Ok(None);
+    }
+    access["access_level"].as_u64().ok_or(Denial::Unverified)?;
+    observed_repository(t, project, "web_url", "path_with_namespace", true).map(Some)
+}
+
+pub(super) fn verified_repository(
+    t: &Transport,
+    repo: &Value,
+    expected: Option<&str>,
+    url_field: &str,
+    path_field: &str,
+    observed: &mut Option<RepositoryObservation>,
+) -> Proof<(String, Url)> {
+    let evidence = observed_repository(t, repo, url_field, path_field, false)?;
+    let mismatch = expected.is_some_and(|expected| evidence.repo_id != expected);
+    let route = (evidence.repo_id.clone(), evidence.repo_url.clone());
+    *observed = Some(evidence);
+    if mismatch {
+        return Err(Denial::RepositoryIdentityMismatch);
+    }
+    Ok(route)
+}
+
+pub(super) fn denied_value(denial: Denial, observation: Option<RepositoryObservation>) -> Value {
+    let mut value = denial.value();
+    if let Some(observation) = observation {
+        value["repositoryObservation"] = json!(observation);
+    }
+    value
 }
 
 fn success(
@@ -227,6 +280,7 @@ pub(super) async fn github(
     t: &Transport,
     expected: Option<&str>,
     public_proof: bool,
+    observed: &mut Option<RepositoryObservation>,
 ) -> Proof<Value> {
     if !t.is_classic_github_pat() {
         return Err(Denial::Unverified);
@@ -239,11 +293,12 @@ pub(super) async fn github(
     let owner = owner(&read_json(&user)?, "login")?;
     let reply = t.pat_get("", false, PatRequest::Repository).await?;
     let expires_at = user_expiry.into_iter().chain(github_expiry(&reply)).min();
+    let repo = read_json(&reply)?;
+    let (repo_id, repo_url) =
+        verified_repository(t, &repo, expected, "html_url", "full_name", observed)?;
     if expires_at.is_some_and(|date| date <= Utc::now()) {
         return Err(Denial::CredentialRejected);
     }
-    let repo = read_json(&reply)?;
-    let (repo_id, repo_url) = verified_repository(t, &repo, expected, "html_url", "full_name")?;
     if repo["archived"] == true || repo["disabled"] == true || repo["permissions"]["push"] == false
     {
         return Err(Denial::WriteDenied);
@@ -348,9 +403,20 @@ struct GitlabProject {
     repository_private: bool,
 }
 
-async fn gitlab_project(t: &Transport, expected: Option<&str>) -> Proof<GitlabProject> {
+async fn gitlab_project(
+    t: &Transport,
+    expected: Option<&str>,
+    observed: &mut Option<RepositoryObservation>,
+) -> Proof<GitlabProject> {
     let repo = get(t, "", false, PatRequest::Repository).await?;
-    let (id, url) = verified_repository(t, &repo, expected, "web_url", "path_with_namespace")?;
+    let (id, url) = verified_repository(
+        t,
+        &repo,
+        expected,
+        "web_url",
+        "path_with_namespace",
+        observed,
+    )?;
     if repo["archived"] == true || repo["repository_access_level"] == "disabled" {
         return Err(Denial::WriteDenied);
     }
@@ -633,6 +699,7 @@ pub(super) async fn gitlab(
     t: &Transport,
     expected: Option<&str>,
     bot: Option<&crate::types::ExpectedBotGrant>,
+    observed: &mut Option<RepositoryObservation>,
 ) -> Proof<Value> {
     let user = get(t, "/user", true, PatRequest::Identity).await?;
     if user["bot"] != bot.is_some()
@@ -647,7 +714,7 @@ pub(super) async fn gitlab(
     if !can_push {
         return Err(Denial::WriteDenied);
     }
-    let project = gitlab_project(t, expected).await?;
+    let project = gitlab_project(t, expected, observed).await?;
     let role = gitlab_effective_role(t, &project.id, &owner.user_id).await?;
     if role < GITLAB_DEVELOPER {
         return Err(Denial::WriteDenied);
@@ -656,7 +723,7 @@ pub(super) async fn gitlab(
     // state and expiry. Only direct project/ancestor rows attest a grant.
     let select = || gitlab_select_grant(t, &project, &owner.user_id, role, bot);
     let grant = select().await?;
-    if gitlab_project(t, Some(&project.id)).await? != project
+    if gitlab_project(t, Some(&project.id), observed).await? != project
         || gitlab_effective_role(t, &project.id, &owner.user_id).await? != role
         || select().await? != grant
     {

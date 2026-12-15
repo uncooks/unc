@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { GithubAppTokenRefusedError } from "@/server/git/errors";
 import { setGitCredentialResolverForTests } from "@/server/git/credentials";
@@ -298,7 +299,14 @@ describe("pushCoordinator — unconditional push", () => {
           await pushCoordinatorWithSshKey(
             db,
             s.taskId,
-            (await sealTestSecret(db, s.accountId, "TEST-SSH-KEY")).envelope,
+            (
+              await sealTestSecret(
+                db,
+                s.accountId,
+                "TEST-SSH-KEY",
+                sshKeyBinding("https://github.com/o/r"),
+              )
+            ).envelope,
           );
         else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
         expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[0]).toBe(

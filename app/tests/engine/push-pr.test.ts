@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import * as publicationFence from "@/server/engine/results/publication-fence";
 import { RoutingRetry } from "@/server/integrations/routing/settlement-errors";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
@@ -1126,7 +1127,14 @@ describe("autoCreatePullRequest — follow-up branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       const prArtifacts = await db
@@ -1171,7 +1179,14 @@ describe("autoCreatePullRequest — follow-up branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       const prArtifacts = await db
@@ -1238,7 +1253,14 @@ describe("autoCreatePullRequest — follow-up branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       const prArtifacts = await db
@@ -1261,7 +1283,14 @@ describe("autoCreatePullRequest — follow-up branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
       const afterSecondPush = await db
         .select()
@@ -1290,7 +1319,14 @@ describe("autoCreatePullRequest — PR base branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       expect(mockCreatePullRequest).toHaveBeenCalledOnce();
@@ -1310,7 +1346,14 @@ describe("autoCreatePullRequest — PR base branch", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       expect(mockCreatePullRequest).toHaveBeenCalledOnce();
@@ -1405,7 +1448,14 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
         await pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "key-bytes",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         );
         const failed = await gitPushEffect(db, s.taskId);
         expect(failed.state).toBe("pending");
@@ -1459,7 +1509,14 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
       const failed = await gitPushEffect(db, s.taskId);
       expect(failed.state).toBe("pending");
@@ -1490,7 +1547,14 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
         await pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "key-bytes",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         );
         const effect = await gitPushEffect(db, s.taskId);
         const [push] = await db
@@ -1586,7 +1650,14 @@ describe("autoCreatePullRequest — provider failures and reconciliation", () =>
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       expect(mockFindPullRequests).toHaveBeenCalledWith(

@@ -53,6 +53,12 @@ import {
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import { verifiedPatCoverage, patSecretTimestamp } from "@/server/git/pat-storage";
 import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-url";
+import {
+  historicalRepositoryCoordinates,
+  readTaskPinnedRepository,
+  recordRepositoryObservations,
+  recordRepositoryObservationsInTransaction,
+} from "@/server/git/repository-conflict";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { APP_SECRET_COLUMNS, appSecretColumnRef } from "@/server/app-secrets/columns";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
@@ -121,6 +127,99 @@ describePostgres("project remote storage", () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.destroy();
+  });
+
+  it("latches exact authenticated observations without grants and preserves frozen identity", async () => {
+    const { db } = first;
+    await db.insert(projects).values({ accountId: "other", id: "foreign", slug: "foreign" });
+    const [remote, siblingProject, foreign, gitlab] = await db.transaction(async (tx) => [
+      await insertProjectRemote(tx, repo),
+      await insertProjectRemote(tx, { ...repo, projectId: "two" }),
+      await insertProjectRemote(tx, { ...repo, accountId: "other", projectId: "foreign" }),
+      await insertProjectRemote(tx, {
+        ...owner,
+        gitProvider: "gitlab",
+        repoUrl: "https://forge.example:8443/Team/gitlab",
+        origin: "https://forge.example:8443",
+        forgeRepoId: "40",
+        defaultBranch: "main",
+        state: "attached",
+        name: "gitlab",
+      }),
+    ]);
+    await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
+    await first.query(
+      "INSERT INTO tasks(id,project_id,slug,number,title,content,execution_policy,created_by) VALUES ('task','one','work',1,'Work','','{}','owner')",
+    );
+    await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, "task"));
+    const target = { ...owner, taskId: "task" };
+    const frozen = { gitProvider: "github" as const, repoUrl: repo.repoUrl, repoId: "42" };
+    const observation = { ...frozen, repoUrl: "https://github.com/team/repo" };
+    const replacement = { ...observation, repoId: "99" };
+    const pin = await readTaskPinnedRepository(db, target);
+    expect(await readTaskPinnedRepository(db, { ...target, accountId: "other" })).toBeNull();
+    expect(historicalRepositoryCoordinates(pin, frozen, observation)).toMatchObject({
+      gitProvider: "github",
+      repoId: "42",
+      repoUrl: "https://github.com/team/repo",
+    });
+    expect(historicalRepositoryCoordinates(pin, frozen, null)).toBeNull();
+    expect(historicalRepositoryCoordinates(pin, frozen, replacement)).toBeNull();
+    expect(
+      historicalRepositoryCoordinates(pin, { ...frozen, repoUrl: other.repoUrl }, observation),
+    ).toBeNull();
+
+    expect(
+      await recordRepositoryObservations(db, owner.accountId, [
+        observation,
+        { ...replacement, repoUrl: "http://github.com/team/repo" },
+        { ...replacement, repoId: "bad" },
+        { gitProvider: "gitlab", repoUrl: "https://forge.example:8443/team/gitlab", repoId: "99" },
+        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
+      ]),
+    ).toBe(0);
+    expect(await readProjectRemote(db, { ...owner, id: gitlab.id })).toEqual(gitlab);
+
+    const second = await env.session("second");
+    await db.transaction(async (tx) => {
+      expect(await readTaskPinnedRepository(tx, target, { lock: "share" })).toEqual(pin);
+      await expect(
+        second.db.transaction((writer) =>
+          recordRepositoryObservationsInTransaction(
+            writer,
+            owner.accountId,
+            [replacement],
+            undefined,
+            { noWait: true },
+          ),
+        ),
+      ).rejects.toMatchObject({ cause: { code: "55P03" } });
+    });
+    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    const marked = await readTaskPinnedRepository(second.db, target);
+    expect(marked).toEqual({ ...pin, repositoryConflictRevision: expect.any(String) });
+    expect(historicalRepositoryCoordinates(marked, frozen, observation)).toBeNull();
+    expect(
+      await readProjectRemote(db, { ...owner, projectId: "two", id: siblingProject.id }),
+    ).toMatchObject({ repositoryConflictRevision: expect.any(String) });
+    expect(
+      await readProjectRemote(db, { accountId: "other", projectId: "foreign", id: foreign.id }),
+    ).toEqual(foreign);
+    expect(await recordRepositoryObservations(db, owner.accountId, [observation])).toBe(0);
+    expect(await readTaskPinnedRepository(db, target)).toEqual(marked);
+    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    expect((await readTaskPinnedRepository(db, target))?.repositoryConflictRevision).not.toBe(
+      marked?.repositoryConflictRevision,
+    );
+    expect(
+      await recordRepositoryObservations(db, owner.accountId, [
+        {
+          gitProvider: "gitlab",
+          repoUrl: "https://forge.example:8443/Team/gitlab.git/",
+          repoId: "99",
+        },
+      ]),
+    ).toBe(1);
   });
 
   it("serializes first attachments, default switch and retirement while retaining pinned history", async () => {
@@ -933,6 +1032,20 @@ describePostgres("project remote storage", () => {
       clock.mockRestore();
     }
     expect(await offlineBackfill(db, manifest, apply)).toEqual(report);
+    expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
+    expect(
+      await recordRepositoryObservations(db, owner.accountId, [
+        {
+          gitProvider: "github",
+          repoUrl: root.repoUrl,
+          repoId: "99",
+        },
+      ]),
+    ).toBe(1);
+    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(
+      "remote checkpoint mismatch",
+    );
+    await db.update(projectGitRemotes).set({ repositoryConflictRevision: null });
     expect(await offlineBackfill(db, manifest, verify)).toEqual(report);
     expect(await getEnvelopeWithIdentity(db, source)).toBeNull();
     const remote = await originalWebhookRemote(db, owner);
