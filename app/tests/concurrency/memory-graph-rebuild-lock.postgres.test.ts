@@ -1175,6 +1175,9 @@ describePostgres("memory chunk-graph rebuild vs incremental reindex", () => {
               const strict = all.filter((e) => boundary !== undefined && e.distance < boundary);
               const key = (e: Edge) =>
                 `${e.neighbor_chunk_id}:${String(e.sim)}:${String(e.distance)}`;
+              // The fill guard's own count matches the independent candidate set.
+              for (const e of optimized.filter((row) => row.chunk_id === id))
+                expect(Number(e.expected)).toBe(expected.length);
               for (const selected of [baseline, optimized]) {
                 const edges = selected.filter((e) => e.chunk_id === id);
                 expect(edges.length).toBe(expected.length);
