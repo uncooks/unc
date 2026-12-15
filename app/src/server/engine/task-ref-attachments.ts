@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { ulid } from "ulid";
 import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import type { ParsedAuthoredTaskRef } from "@/lib/document-ref-ingress";
@@ -23,7 +23,11 @@ import {
   tasks,
   wireframes,
 } from "@/server/db/schema";
-import { activeTaskAttachmentSql, type TaskAttachmentRow } from "@/server/db/task-attachment-rows";
+import {
+  activeTaskAttachmentSql,
+  taskAttachmentConflictWhereSql,
+  type TaskAttachmentRow,
+} from "@/server/db/task-attachment-rows";
 import { taskVisibleToUserSql, taskWritableByHumanSql } from "@/server/db/task-visibility";
 import { getTransactionParent } from "@/server/db/transaction-scope";
 import { resolveDocumentGoalContext } from "@/server/engine/goal-document-staging";
@@ -40,6 +44,7 @@ import {
   findWireframeCitationInTransaction,
   wireframeParticipationSql,
 } from "@/server/engine/wireframe-attachments";
+import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
@@ -87,6 +92,7 @@ interface Preparation {
   authorityLocked: boolean;
   ownersLocked: boolean;
   inaccessibleHandoffOwners: Set<string>;
+  lockedLinkTargets: Set<string>;
 }
 
 const preparations = new WeakMap<PreparedTaskRefAttachments, Preparation>();
@@ -132,6 +138,24 @@ function rowIdentity(row: TaskAttachmentRow): string {
   // The table's typed-branch CHECK guarantees the fields used for this kind.
   return attachmentIdentity(row.sourceProjectId, row as RefAttachmentKey);
 }
+
+const t = taskAttachments;
+const conflictTarget = {
+  document: [t.taskId, t.documentId],
+  wireframe: [t.taskId, t.wireframeId, t.wireframeRole],
+  wireframeRevision: [t.taskId, t.wireframeRevisionId],
+  task: [t.taskId, t.retentionSourceTaskId],
+  todo: [t.taskId, t.todoId],
+  plan: [t.taskId, t.retentionSourceTaskId, t.planCycle],
+  planRevision: [t.taskId, t.planId],
+  result: [t.taskId, t.resultId],
+  resultAttempt: [t.taskId, t.resultAttemptId],
+  resultItem: [t.taskId, t.resultItemId],
+  validation: [t.taskId, t.validationId],
+  validationFinding: [t.taskId, t.validationFindingId],
+  artifact: [t.taskId, t.artifactId],
+  observation: [t.taskId, t.observationId],
+} satisfies Record<RefAttachmentKey["kind"], SQLWrapper[]>;
 
 function isManagedRow(row: TaskAttachmentRow) {
   return row.kind !== "document" && row.wireframeRole !== "participation";
@@ -199,6 +223,7 @@ async function discover(tx: Tx, input: PrepareTaskRefsInput): Promise<Discovery>
               eq(taskAttachments.taskProjectId, input.projectId),
               activeTaskAttachmentSql(taskAttachments),
               eq(taskAttachments.setup, true),
+              projectAccessSql(taskAttachments.sourceProjectId),
             ),
           )
           .orderBy(taskAttachments.id)
@@ -291,6 +316,7 @@ export async function discoverTaskRefAttachmentsInTransaction(
     authorityLocked: false,
     ownersLocked: false,
     inaccessibleHandoffOwners: new Set(),
+    lockedLinkTargets: new Set(),
   });
   return prepared;
 }
@@ -304,7 +330,7 @@ function preparation(tx: Tx, prepared: PreparedTaskRefAttachments, rootOnly = fa
   return state;
 }
 
-/** Root authority prefix, after the caller's account/project prefix and before task owners. */
+/** Root prefix after account authority. Membership and links precede entity owners. */
 export async function lockTaskRefAttachmentAuthorityInTransaction(
   tx: Tx,
   prepared: PreparedTaskRefAttachments,
@@ -327,8 +353,8 @@ export async function lockTaskRefAttachmentAuthorityInTransaction(
       accepted.flatMap(({ target }) => (target ? [target.project.id] : [])),
     );
     if (citedProjects.length) {
-      await tx
-        .select({ id: projectLinks.id })
+      const links = await tx
+        .select({ targetId: projectLinks.targetProjectId })
         .from(projectLinks)
         .where(
           and(
@@ -339,6 +365,7 @@ export async function lockTaskRefAttachmentAuthorityInTransaction(
         )
         .orderBy(projectLinks.sourceProjectId, projectLinks.targetProjectId)
         .for("share");
+      state.lockedLinkTargets = new Set(links.map((link) => link.targetId));
     }
   }
   for (const handoff of handoffs) {
@@ -355,14 +382,20 @@ export async function lockTaskRefAttachmentAuthorityInTransaction(
 /** Root task phase. Include other participating owner IDs via extraTaskIds. */
 export async function lockTaskRefAttachmentOwnersInTransaction(
   tx: Tx,
-  prepared: PreparedTaskRefAttachments,
+  prepared: PreparedTaskRefAttachments | readonly PreparedTaskRefAttachments[],
+  extraTaskIds: readonly string[] = [],
 ): Promise<void> {
-  const state = preparation(tx, prepared, true);
-  if (state.ownersLocked) return;
-  if (!state.authorityLocked) throw new Error("Task ref authority prefix is required");
-  const rows = await lockTaskBatch(tx, prepared.taskIds);
-  if (rows.length !== prepared.taskIds.length) throw new NormalWorkPreparationChangedError();
-  state.ownersLocked = true;
+  const proofs = "taskIds" in prepared ? [prepared] : prepared;
+  const states = proofs.map((proof) => preparation(tx, proof, true));
+  if (states.some((state) => !state.authorityLocked))
+    throw new Error("Task ref authority prefix is required");
+  if (states.every((state) => state.ownersLocked) && !extraTaskIds.length) return;
+  if (states.some((state) => state.ownersLocked))
+    throw new Error("Task ref owner batch cannot grow after acquisition");
+  const taskIds = sorted([...extraTaskIds, ...proofs.flatMap((proof) => proof.taskIds)]);
+  const rows = await lockTaskBatch(tx, taskIds);
+  if (rows.length !== taskIds.length) throw new NormalWorkPreparationChangedError();
+  for (const state of states) state.ownersLocked = true;
 }
 
 /** Convenience for roots without an existing provider/owner prefix. */
@@ -372,8 +405,8 @@ export async function prelockTaskRefAttachmentsInTransaction(
 ): Promise<void> {
   const state = preparation(tx, prepared, true);
   await lockNormalWorkAccounts(tx, { accountIds: [state.discovery.input.accountId] });
-  await lockNormalWorkProjects(tx, prepared.projectIds);
   await lockTaskRefAttachmentAuthorityInTransaction(tx, prepared);
+  await lockNormalWorkProjects(tx, prepared.projectIds);
   await lockTaskRefAttachmentOwnersInTransaction(tx, prepared);
 }
 
@@ -517,13 +550,18 @@ async function agentCanRead(
   session: ResolvedMcpSession,
   citation: string,
   target: ExactRefTarget,
+  lockedLinkTargets: ReadonlySet<string>,
 ) {
   const result = await bestEffortInSavepoint(
     tx,
     "task citation authority",
     async (sp) => {
       const authority = await assertRefReadableInTransaction(sp, session, citation);
-      if (!sameRefIdentity(authority.target, target)) throw new NormalWorkPreparationChangedError();
+      if (
+        !sameRefIdentity(authority.target, target) ||
+        (authority.branch === "link" && !lockedLinkTargets.has(target.project.id))
+      )
+        throw new NormalWorkPreparationChangedError();
       return authority;
     },
     {
@@ -600,7 +638,13 @@ export async function validateTaskRefAttachmentsInTransaction(
       !deniedByHandoff &&
       (actor.kind === "human"
         ? await humanCanRead(tx, input, taskId, actor.userId, target)
-        : await agentCanRead(tx, actor.session, citation.canonicalRef, target));
+        : await agentCanRead(
+            tx,
+            actor.session,
+            citation.canonicalRef,
+            target,
+            state.lockedLinkTargets,
+          ));
     if (!readable) {
       if (actor.kind === "agent" && !local)
         throw new McpToolError(`Ref ${citation.value} is not readable by the sending task`);
@@ -675,49 +719,44 @@ export async function applyTaskRefAttachmentsInTransaction(
       .set({ setup: false, updatedAt: new Date() })
       .where(and(inArray(taskAttachments.id, keep), activeTaskAttachmentSql(taskAttachments)));
 
-  if (grants.size) {
-    const existing = await tx
-      .select()
-      .from(taskAttachments)
-      .where(and(eq(taskAttachments.taskId, taskId), activeTaskAttachmentSql(taskAttachments)));
-    const byIdentity = new Map(existing.filter(isManagedRow).map((row) => [rowIdentity(row), row]));
-    const flag = input.origin === "setup" ? { setup: true } : { independent: true };
-    const rows: (typeof taskAttachments.$inferInsert)[] = [];
-    const strengthen: string[] = [];
-    for (const [identity, { key, sourceProjectId }] of grants) {
-      const row = byIdentity.get(identity);
-      if (row) {
-        if (!row[input.origin]) strengthen.push(row.id);
-      } else {
-        const actor = input.actor;
-        rows.push({
-          id: ulid(),
-          ...key,
-          ...flag,
-          accountId: input.accountId,
-          taskProjectId: input.projectId,
-          taskId,
-          sourceProjectId,
-          wireframeRole: isWireframe(key) ? "citation" : null,
-          citationUserId: actor.kind === "human" ? actor.userId : actor.session.userId,
-          citationAgentId: actor.kind === "agent" ? actor.session.agentId : undefined,
-        });
-      }
-    }
-    if (strengthen.length)
-      await tx
-        .update(taskAttachments)
-        .set({ ...flag, updatedAt: new Date() })
-        .where(
-          and(inArray(taskAttachments.id, strengthen), activeTaskAttachmentSql(taskAttachments)),
-        );
-    if (rows.length) await tx.insert(taskAttachments).values(rows);
+  const flag = input.origin === "setup" ? { setup: true } : { independent: true };
+  const existingFlag = input.origin === "setup" ? t.setup : t.independent;
+  const byKind = new Map<RefAttachmentKey["kind"], (typeof taskAttachments.$inferInsert)[]>();
+  for (const { key, sourceProjectId } of grants.values()) {
+    const actor = input.actor;
+    const rows = byKind.get(key.kind) ?? [];
+    rows.push({
+      id: ulid(),
+      ...key,
+      ...flag,
+      accountId: input.accountId,
+      taskProjectId: input.projectId,
+      taskId,
+      sourceProjectId,
+      wireframeRole: isWireframe(key) ? "citation" : null,
+      citationUserId: actor.kind === "human" ? actor.userId : actor.session.userId,
+      citationAgentId: actor.kind === "agent" ? actor.session.agentId : undefined,
+    });
+    byKind.set(key.kind, rows);
   }
-  return {
-    releasedSourceTaskIds: sorted(
-      release.flatMap((row) =>
-        !row.independent && row.retentionSourceTaskId ? [row.retentionSourceTaskId] : [],
-      ),
+  for (const [kind, rows] of byKind) {
+    await tx
+      .insert(taskAttachments)
+      .values(rows)
+      .onConflictDoUpdate({
+        target: conflictTarget[kind],
+        targetWhere: taskAttachmentConflictWhereSql(taskAttachments, kind),
+        set: { ...flag, updatedAt: new Date() },
+        setWhere: and(activeTaskAttachmentSql(taskAttachments), sql`NOT ${existingFlag}`),
+      });
+  }
+
+  const releasedSourceTaskIds = sorted(
+    release.flatMap((row) =>
+      !row.independent && row.retentionSourceTaskId ? [row.retentionSourceTaskId] : [],
     ),
-  };
+  );
+  for (const sourceTaskId of releasedSourceTaskIds)
+    await armTaskDataRetention(tx, sourceTaskId, { taskAlreadyLocked: true });
+  return { releasedSourceTaskIds };
 }
