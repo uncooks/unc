@@ -10,6 +10,7 @@ import type { RuntimeAdapterType, RuntimeModelTier } from "@/lib/adapter-types";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
 import type { PendingAgentInputKind, GitProvider } from "@/server/db/schema";
 import type { LegacyTaskStatus, TaskStateTransitionEvent } from "@/lib/task-state/events";
+import type { GoalBaseProvisionIntent } from "@/lib/task-state/first-start-provision";
 import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
 import { z } from "zod";
 /** Typed JSON payloads stored in jsonb columns (no `unknown`). */
@@ -1059,7 +1060,7 @@ export type InternalDocumentEventPayload =
 
 /** Strict JSON payload stored in `events.payload`. */
 export type InternalBrowserCommandEventPayload =
-  | import("@/lib/task-state/first-start-provision").GoalBaseProvisionIntent
+  | GoalBaseProvisionIntent
   | Readonly<{
       type: "TaskExecutionCommandAccepted";
       paused: boolean;
