@@ -50,6 +50,17 @@ const other = {
   name: " Another ",
 };
 const invalidUrls = [
+  "https:/github.com/team/archive/%2e%2e/repo",
+  "https:/github.com/team/repo",
+  "https:github.com/team/repo",
+  "https:///github.com/team/repo",
+  "https:////github.com/team/repo",
+  "http:/gitlab.example/team/repo",
+  "https://github.com/team/..git",
+  "https://github.com/team/...git",
+  "https://github.com/team/invalid+name",
+  "https://github.com/-team/repo",
+  "https://gitlab.example/team/-repo",
   "https://user:private@github.com/org/repo",
   "https://github.com/org/repo?private",
   "https://github.com/org/repo#private",
@@ -217,7 +228,7 @@ describePostgres("project remote storage", () => {
     expect(decryptAppSecret(ref, encryptAppSecret(ref, "hook"))).toBe("hook");
   });
 
-  it("attaches and repairs GitHub dot repositories without invalidating mixed PAT coverage", async () => {
+  it("attaches and repairs GitHub repositories with punctuation without invalidating mixed PAT coverage", async () => {
     const { db } = first;
     const dot = { ...repo, repoUrl: "https://github.com/octo-org/.github" };
     const privateDot = { ...other, repoUrl: "https://github.com/octo-org/.github-private.git" };
@@ -258,7 +269,12 @@ describePostgres("project remote storage", () => {
     const coverage = [
       dot,
       privateDot,
-      { repoUrl: "https://github.com/octo-org/app", forgeRepoId: "44" },
+      ...["app", "-repo", "..dots", "_repo", "42", "A_b..c-d", "...", "--", "_"].map(
+        (name, index) => ({
+          repoUrl: "https://github.com/octo-org/" + name + ".git/",
+          forgeRepoId: String(44 + index),
+        }),
+      ),
     ].map(({ repoUrl, forgeRepoId }) => ({
       repoUrl,
       forgeRepoId,

@@ -219,7 +219,13 @@ export function parseGitLabRepoUrl(repoUrl: string): ParsedGitLabRepo {
 
 /** Storage boundary for verified clone roots, not arbitrary forge web pages. */
 export function repositoryCoordinates(input: string) {
-  const repoUrl = canonicalRepoUrl(input);
+  // WHATWG accepts missing or extra scheme slashes and can erase traversal
+  // before the raw path check sees a recognizable authority.
+  const raw = input.trim();
+  const invalid = "Expected a credential-free repository clone URL";
+  if (!/^https?:\/\/[^/\\?#@\s]+\//i.test(raw) || /[?#@]/.test(raw))
+    throw new GitProviderError(invalid);
+  const repoUrl = canonicalRepoUrl(raw);
   const url = new URL(repoUrl);
   const gitProvider = inferGitProvider(repoUrl);
   const repoUrlKey = repositoryIdentityKey(repoUrl, gitProvider);
@@ -227,16 +233,16 @@ export function repositoryCoordinates(input: string) {
   if (
     !repoUrlKey ||
     repoUrl.length > 4096 ||
-    /[?#@]/.test(input) ||
     segments.length < 2 ||
     segments.some((part, index) => {
-      const name = gitProvider === "github" && index === 1 ? part.replace(/^\./, "") : part;
+      if (gitProvider === "github" && index === 1)
+        return !/^[a-zA-Z0-9_.-]+$/.test(part) || part === "." || part === "..";
       return (
-        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name) || part.endsWith(".") || /\.git$/i.test(part)
+        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".") || /\.git$/i.test(part)
       );
     }) ||
     (gitProvider === "github" && (url.origin !== "https://github.com" || segments.length !== 2))
   )
-    throw new GitProviderError("Expected a credential-free repository clone URL");
+    throw new GitProviderError(invalid);
   return { repoUrl, repoUrlKey, gitProvider, origin: gitTokenBinding(repoUrl).target };
 }
