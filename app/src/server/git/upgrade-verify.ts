@@ -9,6 +9,7 @@ import { upgradeRun, withMaintenanceRead, type UpgradeScope } from "../runtime/m
 import { checkUpgrade, type UpgradeReceipt, type UpgradeState } from "./upgrade-state";
 import { lockedAttempt, lockUpgradeOwner, upgradeInput, type UpgradeInput } from "./upgrade-source";
 import { observerClock } from "./observer-inventory";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { digest, matchesClone } from "./legacy-authority";
 import { createGitProviderForSnapshot } from "./provider";
 import { getForgeTokenMinter } from "./forge-token-minter";
@@ -131,7 +132,7 @@ async function observe(
     const { state } = await lockedAttempt(tx, scope);
     await save(tx, scope.projectId, {
       ...state,
-      mint: digest([credential.envelope]),
+      mint: hashTaskStatePayload([credential.envelope]),
       until: Math.min(deadline, expires),
     });
   });
@@ -331,7 +332,10 @@ async function verifyOne(
     if (state.status === "checking" && state.until && state.until > at) return;
     const input = await upgradeInput(tx, project, state.moved);
     if (!input || !isDeepStrictEqual(input.source, state.source)) {
+      if (state.status === "changed") return;
       state.status = "changed";
+      delete state.mint;
+      delete state.verifiedAt;
       delete state.until;
       delete state.attempt;
       await save(tx, id, state);
@@ -346,6 +350,10 @@ async function verifyOne(
       state.until > at
     )
       return;
+    delete state.attempt;
+    delete state.mint;
+    delete state.verifiedAt;
+    delete state.until;
     if (!ready) {
       if (state.status !== "pending") await save(tx, id, { ...state, status: "pending" });
       report(id, state, "pending");

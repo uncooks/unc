@@ -155,7 +155,7 @@ async function scopedWork(tx: Tx, all: Work[]) {
  and (t.project_id is null or t.target->>'projectId'=t.project_id)
  and d.installation_id=t.installation_id) valid
  from webhook_installation_targets t join webhook_deliveries d on d.id=t.receipt_id
- where t.outcome is null or t.claim_token is not null or t.claim_until>now()`);
+ where t.outcome is null or t.claim_token is not null or t.claim_until is not null`);
   for (const target of targets.rows) {
     const work = { kind: fanout, id: target.id };
     requireEvidence(
@@ -177,10 +177,10 @@ async function scopedWork(tx: Tx, all: Work[]) {
     rows: [report],
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release-owned read-only task preflight.
   } = await tx.execute<{
-    execution_blockers: { project_id: string; owner_id: string; reason: string }[];
+    execution_blockers: { project_id: string; task_id: string; owner_id: string; reason: string }[];
   }>(await script("task-repository-preflight.sql"));
   for (const b of report?.execution_blockers ?? [])
-    add(b.project_id, { kind: b.reason, id: b.owner_id });
+    add(b.project_id, { kind: b.reason, id: JSON.stringify([b.task_id, b.owner_id]) });
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release-owned read-only tag receipt preflight.
   const tags = await tx.execute<{ id: string }>(await script("gitlab-tag-replay-preflight.sql"));
   for (const r of tags.rows) unscoped.push({ kind: "missing tag receipt", id: r.id });

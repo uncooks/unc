@@ -1,3 +1,4 @@
+import { derivedWireCommandId } from "../runtime/derived-command-id";
 import { and, eq, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { taskCodeTargetSchema } from "../db/json-types";
@@ -93,7 +94,14 @@ async function frozenSelection(
     const parsed = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(effect.payload);
     if (!parsed.success) return;
     const p = parsed.data;
-    if (p.taskId !== id || p.projectId !== projectId || effect.target !== p.attemptId) return;
+    if (
+      p.taskId !== id ||
+      p.projectId !== projectId ||
+      effect.target !== p.attemptId ||
+      p.publicationCommandId !== "result-publication:" + p.attemptId ||
+      p.runtimeCommandId !== derivedWireCommandId("result-publish:" + p.attemptId)
+    )
+      return;
     const owner =
       await tx.execute(sql`select 1 from result_attempts a join result_items i on i.attempt_id=a.id
     join events e on e.task_id=a.task_id and 'lifecycle:'||e.id=${effect.originKey}
@@ -101,6 +109,7 @@ async function frozenSelection(
     and a.coordinator_agent_id=${p.coordinatorAgentId} and a.cycle=${effect.originCycle}
     and i.id=${p.primaryItemId} and i.role='primary' and i.registered_type='repository_snapshot'
     and i.snapshot_provider=${p.provider} and i.snapshot_branch=${p.headBranch} and lower(i.snapshot_head_sha)=${p.submittedHeadSha}
+    and i.project_id=a.project_id and e.payload->>'cycle'=a.cycle::text
     and e.event_type='ResultPublicationRequested' and e.payload->>'attemptId'=a.id and e.payload->>'resultId'=a.result_id and e.payload->>'itemId'=i.id`);
     if (
       !owner.rows.length ||
@@ -131,11 +140,18 @@ async function frozenSelection(
     return;
   for (const r of publications) {
     if (
+      r.publicationCommandId !== "result-publication:" + r.attemptId ||
       r.projectId !== projectId ||
       r.provider !== repo.gitProvider ||
       !pullRequestBelongsToRepository(r.providerPullRequestUrl, repo.repoUrl, r.provider)
     )
       return;
+    const item = await tx.execute(sql`
+      select 1 from result_items where id=${r.primaryItemId} and attempt_id=${r.attemptId}
+        and project_id=${projectId} and snapshot_source_task_id=${id}
+        and role='primary' and registered_type='repository_snapshot' and snapshot_provider=${r.provider}
+        and snapshot_branch=${r.headBranch} and lower(snapshot_head_sha)=lower(${r.submittedHeadSha})`);
+    if (!item.rows.length) return;
     bases.add(r.baseBranch);
   }
   const [base] = bases;

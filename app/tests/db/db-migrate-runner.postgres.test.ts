@@ -13,7 +13,7 @@ import { setTestDb } from "@/server/db/client";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
-import { projectRouter } from "@/server/trpc/routers/project";
+import { createProjectInAccount, projectRouter } from "@/server/trpc/routers/project";
 import { taskActionsContext } from "../helpers/action-envelope";
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { cp } from "node:fs/promises";
@@ -258,16 +258,43 @@ describePostgres("migration runner", () => {
     });
     expect(await checkUpgrade(db)).toEqual(first);
     expect(await cli().done).toMatchObject({ code: 0 });
-    await db.insert(projects).values({
-      id: "new",
+    const repoUrl = "https://github.com/team/repo";
+    const gitToken = await sealTestSecret(
+      db,
       accountId,
-      slug: "repo",
-      gitProvider: "github",
-      repoUrl: "https://github.com/team/repo",
-      defaultBranch: "main",
-      forgeRepoId: "42",
-    });
-    await seedProjectGitToken(db, { accountId, projectId: "new" });
+      "synthetic",
+      gitTransportTokenBinding(repoUrl),
+    );
+    const validate = vi
+      .spyOn(RuntimeGitProvider.prototype, "validateCredentials")
+      .mockResolvedValue({
+        repoId: "42",
+        login: "owner",
+        email: null,
+      });
+    await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
+    setTestDb(db);
+    try {
+      vi.stubEnv("UNC_E2E_REAL_GIT", "1");
+      const project = await createProjectInAccount(db, accountId, {
+        slug: "repo",
+        gitProvider: "github",
+        repoUrl,
+        defaultBranch: "main",
+        gitToken,
+        createdBy: "owner",
+        onboardingManagerTasks: false,
+      });
+      expect(project?.id).toBeTruthy();
+      expect(validate).toHaveBeenCalledWith("main");
+      expect(
+        (await client.query("select scope,scope_id from secrets where name='git_token'")).rows,
+      ).toEqual([{ scope: "project", scope_id: project?.id }]);
+    } finally {
+      vi.unstubAllEnvs();
+      validate.mockRestore();
+      setTestDb(null);
+    }
     expect(await checkUpgrade(db)).toEqual(first);
     expect(await cli().done).toMatchObject({ code: 0 });
     expect(await checkUpgrade(db)).toEqual(first);
@@ -423,6 +450,23 @@ describePostgres("migration runner", () => {
     await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     const db = drizzle({ client: appPool, relations: appRelations });
     const { id: accountId } = await seedAccount(db, { slug: "fanout" });
+    await db.insert(accountIntegrations).values({
+      id: "shared",
+      accountId,
+      provider: "github_app",
+      displayName: "App",
+      externalId: "52",
+      accessMode: "all_projects",
+      config: {
+        targetLogin: "team",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: "2025-01-01T00:00:00Z",
+      },
+      coverage: [{ repoId: "42", fullName: "team/repo", key: "team/repo" }],
+    });
     await client.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at)
     values ('receipt','installation','52','delivery',repeat('a',64),'pull_request','done',now())`);
     for (const [index, id] of ["A", "B", "C"].entries()) {
@@ -591,7 +635,7 @@ describePostgres("migration runner", () => {
       forgeRepoId: "42",
     });
     await db.insert(users).values({ id: "user", name: "User", email: "user@example.test" });
-    for (const [index, id] of ["exact", "missing", "replaced"].entries()) {
+    for (const [index, id] of ["exact", "missing", "published", "replaced"].entries()) {
       const target = {
         kind: "trigger_pr_head",
         repository: { repoUrl, provider: "github", forgeRepoId: id === "replaced" ? "41" : "42" },
@@ -601,15 +645,26 @@ describePostgres("migration runner", () => {
       };
       await client.query(
         `insert into tasks(id,project_id,slug,number,title,content,execution_policy,created_by,delivery_code,code_target)
-       values ($1,'p',$1,$2,'test','','{}','user','required',$3)`,
-        [id, index + 1, id === "missing" ? null : target],
+       values ($1::text,'p',$1::text,$2,'test','','{}','user','required',$3)`,
+        [id, index + 1, id === "missing" || id === "published" ? null : target],
       );
     }
     await client.query(
       `insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,state,send_attempts)
-    values ('unknown','exact','p','runtime',1,$1,'github','42','main','topic','ssh',60,now(),'awaiting_result',1)`,
+    values ('unknown','published','p','runtime',1,$1,'github','42','main','topic','ssh',60,now(),'awaiting_result',1)`,
       [repoUrl],
     );
+    await client.query(`
+      insert into task_results(id,project_id,task_id,cycle,number) values ('result','p','published',1,1);
+      insert into result_attempts(id,project_id,task_id,result_id,cycle,attempt_number,command_id,summary,request_hash,validation_required)
+        values ('attempt','p','published','result',1,1,'cmd','summary',repeat('a',64),false);
+      insert into result_items(id,project_id,attempt_id,position,registered_type,role,title,display_metadata,snapshot_source_task_id,snapshot_branch,snapshot_head_sha,snapshot_provider)
+        values ('item','p','attempt',0,'repository_snapshot','primary','code','{}','published','topic',repeat('a',40),'github');
+      insert into result_attempt_publications(id,project_id,task_id,result_id,attempt_id,primary_item_id,provider,provider_pull_request_id,
+        provider_pull_request_number,provider_pull_request_url,base_branch,head_branch,submitted_head_sha,publication_command_id)
+        values ('pr','p','published','result','attempt','item','github','10',1,'https://github.com/team/repo/pull/1',
+          'release/2','topic',repeat('a',40),'result-publication:attempt');
+    `);
     expect(await cli().done).toMatchObject({ code: 0 });
     const [project] = await db.select().from(projects);
     expect(project?.gitUpgrade?.tasks).toEqual(["missing", "replaced"]);
@@ -623,6 +678,7 @@ describePostgres("migration runner", () => {
     ).toEqual([
       { id: "exact", base_branch: "release/1", pinned: true },
       { id: "missing", base_branch: null, pinned: false },
+      { id: "published", base_branch: "release/2", pinned: true },
       { id: "replaced", base_branch: null, pinned: false },
     ]);
     expect((await client.query("select state,send_attempts from git_push_requests")).rows).toEqual([
@@ -692,6 +748,26 @@ describePostgres("migration runner", () => {
       expect(
         (await client.query("select coverage->0->>'repoUrl' url from account_integrations")).rows,
       ).toEqual([{ url: effective }]);
+      await client.query(
+        "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id='exact'",
+      );
+      probe.mockResolvedValueOnce({
+        gitProvider: "gitlab",
+        repoId: "42",
+        repoUrl: effective,
+        owner: { login: "owner", userId: "1", email: null },
+        expiresAt: null,
+        membershipExpiresAt: "2099-03-01T00:00:00Z",
+      });
+      await verifyUpgradeConnections(db);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(
+        (
+          await client.query(
+            "select coverage->0->>'membershipExpiresAt' deadline from account_integrations",
+          )
+        ).rows,
+      ).toEqual([{ deadline: "2099-03-01T00:00:00Z" }]);
     } finally {
       vi.restoreAllMocks();
       setTestDb(null);

@@ -13,7 +13,9 @@ import {
 } from "@/server/git/observer-journal";
 import { runObserverAction } from "@/server/git/observer-scan";
 import { RuntimeGitProvider } from "@/server/git/provider";
-import { maintenanceHttp } from "@/server/runtime/maintenance";
+import { migrateStoppedGit } from "@/server/git/upgrade-convert";
+import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
+import { installUpgradeHold, maintenanceHttp } from "@/server/runtime/maintenance";
 import { startScheduler } from "@/server/scheduler/runner";
 import * as remoteConnection from "@/server/git/remote-connection";
 import {
@@ -241,7 +243,13 @@ import {
   type PostgresTestEnv,
   type PostgresSession,
 } from "../helpers/postgres";
-import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
+import {
+  openTestSecret,
+  sealTestSecret,
+  seedAccount,
+  seedProjectGitToken,
+  unverifiedPat,
+} from "../helpers/secrets";
 import {
   createFakeGithubApp,
   FAKE_GITHUB_APP_CREDENTIALS,
@@ -4261,6 +4269,50 @@ describePostgres("project remote storage", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("reclaims an interrupted check on a matched replica and dispatches only the original PAT read", async () => {
+    const { db } = first;
+    await first.query("delete from instance_settings where key='git_upgrade'");
+    await db
+      .update(projects)
+      .set({
+        repoUrl: root.repoUrl,
+        defaultBranch: "main",
+        gitProvider: "github",
+        forgeRepoId: "42",
+      })
+      .where(eq(projects.id, owner.projectId));
+    await seedProjectGitToken(db, owner);
+    const receipt = await db.transaction(migrateStoppedGit);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    setTestDb(db);
+    try {
+      installUpgradeHold(receipt.run);
+      expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", "127.0.0.1")).toBe(false);
+      await verifyUpgradeConnections(db);
+      await first.query(`update projects set git_upgrade=git_upgrade || jsonb_build_object(
+        'status','checking','attempt',gen_random_uuid(),'until',1) where id='one'`);
+      const replica = await activationReplica({});
+      try {
+        await replica.scan(async () => {
+          await verifyUpgradeConnections(db);
+          return {};
+        });
+        expect(replica.ops).toEqual([
+          { type: "verifyGitPatRepository", expectedRepositoryId: "42", cutoverExpiry: true },
+        ]);
+        expect(
+          await first.query("select git_upgrade->>'status' status from projects where id='one'"),
+        ).toEqual([{ status: "verified" }]);
+      } finally {
+        await replica.close();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      setTestDb(null);
+    }
+  }, 120_000);
 
   function activationReply(op: ProviderOperation, observed: boolean | null) {
     switch (op.type) {

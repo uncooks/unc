@@ -1,6 +1,14 @@
+import { isDeepStrictEqual } from "node:util";
+import { upgradeRun, type UpgradeScope } from "../runtime/maintenance";
+import type { RuntimeCommandBody } from "../runtime/protocol";
+import { observerClock } from "./observer-inventory";
+import { upgradeReceipt } from "./upgrade-state";
+import { CoverageChangedError } from "./coverage-changed-error";
+
 import { and, eq, sql } from "drizzle-orm";
 import { bindingMatches, gitTransportTokenBinding } from "@/lib/sealed-secret";
 import {
+  instanceSettings,
   projectGitRemotes,
   projects,
   accountKeys,
@@ -9,7 +17,8 @@ import {
   accountIntegrationProjects,
 } from "@/server/db/schema";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "../kbs/secrets-store";
-import { digest, legacyOriginId, legacyPatId } from "./legacy-authority";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { legacyOriginId, legacyPatId } from "./legacy-authority";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "./repo-url";
 import { lockRemoteCoverage, savedUpgradeCandidate } from "./remote-connection";
 import { lockGithubAppCredentialGeneration } from "./github-app/config";
@@ -146,7 +155,7 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
     const source = {
       kind: "project_pat" as const,
       id,
-      binding: digest([
+      binding: hashTaskStatePayload([
         ...frozen,
         slot,
         stored.secretUpdatedAt,
@@ -175,19 +184,11 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
   const source: NonNullable<UpgradeState["source"]> = {
     kind: native.anchor.kind,
     id: native.anchor.integrationId,
-    binding: digest([...frozen, native]),
+    binding: hashTaskStatePayload([...frozen, native]),
   };
   return { ...base, source, native, pat: null };
 }
 export type UpgradeInput = NonNullable<Awaited<ReturnType<typeof upgradeInput>>>;
-
-import { isDeepStrictEqual } from "node:util";
-import { upgradeRun, type UpgradeScope } from "../runtime/maintenance";
-import type { RuntimeCommandBody } from "../runtime/protocol";
-import { observerClock } from "./observer-inventory";
-import { upgradeReceipt } from "./upgrade-state";
-import { instanceSettings } from "@/server/db/schema";
-import { CoverageChangedError } from "./coverage-changed-error";
 
 export async function lockedAttempt(tx: Tx, scope: UpgradeScope) {
   const [row] = await tx
@@ -232,7 +233,7 @@ export async function assertUpgradeDispatch(
   if (input.native?.anchor.kind === "github_app") {
     if (
       op.type !== "probe" ||
-      state.mint !== digest([token]) ||
+      state.mint !== hashTaskStatePayload([token]) ||
       op.expectedRepositoryId !== input.forgeRepoId
     )
       throw new CoverageChangedError();
