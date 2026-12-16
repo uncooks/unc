@@ -1046,6 +1046,8 @@ type OptionalForgeRead<T> =
 
 interface OptionalForgeReadOptions {
   projectId?: string;
+  /** Revalidate the caller's authority before writing or clearing an independent cause. */
+  assertCurrent?: () => Promise<void>;
 }
 
 /**
@@ -1077,14 +1079,24 @@ export async function forgeOptionalReadDetailed<T>(
         : null,
   });
   if (admission.blocked) return { status: "blocked" };
+  let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
-    if (admission.observedFailure) await clearExternalFailureCause(db, admission);
+    if (admission.observedFailure) {
+      if (options.assertCurrent) {
+        guardedSettlement = true;
+        await options.assertCurrent();
+      }
+      await clearExternalFailureCause(db, admission);
+    }
     return { status: "ok", data: result };
   } catch (error) {
-    if (error instanceof UnsentDispatchContentionError) throw error;
-    if (error instanceof Error)
+    // A local settlement refusal must propagate without becoming a provider failure.
+    if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
+    if (error instanceof Error) {
+      await options.assertCurrent?.();
       await recordExternalFailure(db, externalFailureReport(admission, error));
+    }
     if (
       error instanceof ExternalCauseBlockedError ||
       error instanceof ExternalAdmissionSupersededError

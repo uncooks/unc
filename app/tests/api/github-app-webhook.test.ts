@@ -117,7 +117,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { POST as postAppWebhook } from "@/app/api/webhooks/github-app/route";
 import { POST as postProjectWebhook } from "@/app/api/webhooks/[projectId]/route";
-import { encryptAppSecret, decryptAppSecret } from "@/server/app-secrets";
+import { encryptAppSecret, decryptAppSecret, encryptGithubAppSecret } from "@/server/app-secrets";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import * as webhookSetup from "@/server/git/webhook-setup";
 import {
@@ -444,6 +444,93 @@ describe("GitHub App lifecycle reconcile", () => {
     expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
     expect(await isPending()).toBe(true);
     expect(await db.select().from(externalFailureCauses)).toEqual([]);
+  });
+
+  it.each([
+    ["inline", "metadata"],
+    ["scheduled", "metadata"],
+    ["inline", "token"],
+    ["scheduled", "token"],
+  ])("allows restored metadata after local issuer removal (%s, before %s)", async (mode, stage) => {
+    vi.unstubAllEnvs();
+    const app = FAKE_GITHUB_APP_CREDENTIALS;
+    const value = {
+      ...fakeStoredGithubApp(userId),
+      clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+      privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+      webhookSecretCiphertext: encryptGithubAppSecret("webhookSecret", SECRET),
+    };
+    const restore = () => db.insert(instanceSettings).values({ key: "github_app", value });
+    await restore();
+    github.deps.minter = new InAppForgeTokenMinter({
+      db,
+      fetch: github.fetch,
+      apiOrigin: FAKE_GITHUB_API,
+    });
+    github.install(42, { repos: [A] });
+    const before = github.requests.length;
+    const installation = "/app/installations/42";
+    const metadata = () =>
+      Response.json({
+        id: app.appId,
+        slug: app.slug,
+        name: "unc",
+        html_url: value.htmlUrl,
+        owner: null,
+        permissions: {},
+        events: ["push"],
+      });
+    github.setIntercept(async ({ path }) => {
+      if (path === (stage === "metadata" ? installation : "/app"))
+        await db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+      return path === "/app" ? metadata() : undefined;
+    });
+    const response = await deliver(sign(lifecyclePayload("removed")), {
+      event: mode === "inline" ? "installation_repositories" : "ping",
+    });
+    if (mode === "inline") {
+      expect(response.status).toBe(500);
+      expect((await receipts())[0]).toMatchObject({ status: "failed", lastError: "sync_conflict" });
+    } else {
+      expect(response.status).toBe(200);
+      expect(await runReconcileJob()).toEqual(["42"]);
+      expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+    }
+    expect(github.requests.slice(before).map((r) => r.path)).toEqual(
+      stage === "metadata" ? [installation] : [installation, "/app"],
+    );
+    expect(await db.select().from(externalFailureCauses)).toEqual([]);
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+    expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+    expect(await isPending()).toBe(true);
+
+    await restore();
+    const retry = github.requests.length;
+    github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+    expect(
+      (await deliver(sign(lifecyclePayload("removed")), { event: "installation_repositories" }))
+        .status,
+    ).toBe(200);
+    expect(github.requests.slice(retry).map((r) => r.path)).toContain("/app");
+    expect((await installationRow()).config).toMatchObject({ capabilities: { events: ["push"] } });
+    expect(await coverageIds()).toEqual([A.id]);
+    expect(await isPending()).toBe(false);
+  });
+
+  it("records a real metadata denial independently of healthy coverage", async () => {
+    github.install(42, { repos: [A] });
+    github.setIntercept(({ path }) =>
+      path === "/app" ? new Response("{}", { status: 403 }) : undefined,
+    );
+    expect(
+      (await deliver(sign(lifecyclePayload("removed")), { event: "installation_repositories" }))
+        .status,
+    ).toBe(200);
+    expect(await coverageIds()).toEqual([A.id]);
+    expect((await installationRow()).healthError).toBeNull();
+    const causes = await db.select().from(externalFailureCauses);
+    expect(causes).toMatchObject([{ workKind: "github_app_installation:getApp", httpStatus: 403 }]);
+    expect(causes[0]?.blockedAt).toBeInstanceOf(Date);
   });
 
   it.each(["inline", "scheduled"])(

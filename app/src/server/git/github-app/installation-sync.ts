@@ -263,6 +263,7 @@ async function fetchState(
   installationId: number,
   deps: GithubInstallationsDeps,
   integration: Snapshot["row"],
+  credentialGeneration: string,
 ): Promise<Fetched> {
   const installation = await forgeDueCall(
     () => getGithubInstallation(installationId, deps),
@@ -289,9 +290,16 @@ async function fetchState(
               workKind: "github_app_installation:getApp",
             },
             read,
+            {
+              assertCurrent: async () => {
+                if ((await readGithubAppCredentialGeneration(db)) !== credentialGeneration)
+                  throw new InstallationSyncError("conflict");
+              },
+            },
           )
         : await read();
-  } catch {
+  } catch (error) {
+    if (error instanceof InstallationSyncError) throw error;
     app = null;
   }
   const capabilities: GithubAppCapabilities = {
@@ -494,7 +502,13 @@ export async function syncInstallation(
       if (!credentialGeneration) throw new InstallationSyncError("conflict");
       const fetchMark = forgeDueFailureMark();
       try {
-        fetched = await fetchState(db, input.installationId, deps, snapshot.row);
+        fetched = await fetchState(
+          db,
+          input.installationId,
+          deps,
+          snapshot.row,
+          credentialGeneration,
+        );
       } catch (error) {
         if (error instanceof GithubPartialRepositoryListError)
           await settleInstallationObservations(
@@ -506,7 +520,10 @@ export async function syncInstallation(
           );
         // Credential loading can fail before any provider I/O. Attribute a failed
         // attempt to GitHub only while the issuer that authorized it is still live.
-        if ((await readGithubAppCredentialGeneration(db)) !== credentialGeneration) {
+        if (
+          (error instanceof InstallationSyncError && error.reason === "conflict") ||
+          (await readGithubAppCredentialGeneration(db)) !== credentialGeneration
+        ) {
           fetchMark.drop();
           throw new InstallationSyncError("conflict");
         }
@@ -519,7 +536,6 @@ export async function syncInstallation(
         );
         if (!held) throw failure;
         // Only a stale held snapshot makes the refetch failure authoritative.
-        // In particular, issuer revocation is a local conflict, not a provider failure.
         try {
           const outcome = await commitFetched(
             db,
