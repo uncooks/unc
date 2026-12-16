@@ -17,7 +17,7 @@ export interface RepositoryObservation extends Route {
 type Remote = typeof remotes.$inferSelect;
 type PinnedRepository = Remote & { forgeRepoId: string; state: "attached" };
 
-/** Compare the reviewed conflict, not unrelated settings edits or a later default. */
+/** The recovery version identifies the attached repository and its conflict revision. */
 export function recoveryVersion(remote: Remote) {
   if (remote.state !== "attached" || !remote.forgeRepoId || !remote.repositoryConflictRevision)
     return null;
