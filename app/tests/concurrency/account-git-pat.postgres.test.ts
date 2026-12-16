@@ -3739,6 +3739,37 @@ describePostgres("account Git PAT authority races", () => {
     ).toBe(true);
   });
 
+  it.each(["github", "gitlab"] as const)(
+    "pinned CI %s repolls B until the exact request is mergeable",
+    async (provider) => {
+      const f = await pinnedFixture(provider);
+      await f.attempt();
+      await f.run();
+      const { armRequest, pollRequest } = await import("@/server/integrations/forge/request-work");
+      const { requestsFor } = await import("@/server/integrations/forge/request-fence");
+      const { machineReviewReady } = await import("@/server/engine/review-readiness");
+      const claim = async () =>
+        f.db.transaction(async (tx) => {
+          const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
+          const owner = await lockedCiTask(tx, f.taskId, sha);
+          const r = owner && requestsFor(owner, sha, "main")[0];
+          if (!r) throw Error("missing request");
+          const id = await armRequest(tx, r, true);
+          if (!id) throw Error("missing work");
+          return id;
+        });
+      const ready = () =>
+        f.db.transaction((tx) => machineReviewReady(tx, f.taskId, new Date(0), clock));
+      const id = await claim();
+      expect(await pollRequest(reader.db, id)).toBe(true);
+      expect(await ready()).toBe(false);
+      f.hooks.mergeable = true;
+      expect(await claim()).toBe(id);
+      expect(await pollRequest(reader.db, id)).toBe(true);
+      expect(await ready()).toBe(true);
+      expect(await f.pr(f.sibling)).not.toHaveProperty("merge_conflict");
+    },
+  );
   async function pinnedFixture(
     provider: "github" | "gitlab" = "github",
     opts: { pushOnly?: boolean; unsupported?: boolean; otherToken?: boolean; mr?: number } = {},
@@ -3925,6 +3956,7 @@ describePostgres("account Git PAT authority races", () => {
       after?: () => Promise<void>;
       failedMr?: number;
       denyMr?: boolean;
+      mergeable?: boolean | null;
     } = {};
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const cmd = args[1];
@@ -3933,6 +3965,7 @@ describePostgres("account Git PAT authority races", () => {
         ![
           "readCommitChecks",
           "getPullRequestTarget",
+          "getPullRequest",
           "readFailedJobDetails",
           "listCiJobArtifacts",
         ].includes(cmd.op.type)
@@ -3948,7 +3981,23 @@ describePostgres("account Git PAT authority races", () => {
       expect(cmd.op).toMatchObject({ expectedRepositoryId: "41" });
       await hooks.after?.();
       let value: object;
-      if (cmd.op.type === "getPullRequestTarget") {
+      if (cmd.op.type === "getPullRequest") {
+        value = {
+          id: providerId,
+          number,
+          state: "open",
+          webUrl: prUrl,
+          mergeable: hooks.mergeable ?? null,
+          mergeabilityState: hooks.mergeable === true ? "settled" : "checking",
+          targetBranch: "main",
+          headBranch: "b1",
+          headSha: sha,
+          sourceRepositoryId: "41",
+          targetRepositoryId: "41",
+          mergeCommitSha: null,
+          mergedAt: null,
+        };
+      } else if (cmd.op.type === "getPullRequestTarget") {
         expect(args[7]).toBe(SCOPED_GITLAB_CI);
         if (hooks.denyMr) return { ...ack, result: denied };
         value = {

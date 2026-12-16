@@ -7,6 +7,13 @@ export const pinnedArchiveProvenanceSchema = z.strictObject({
   remoteId: z.string().min(1),
   accountId: z.string().min(1),
   repository: verifiedGitRepositorySchema,
+  poll: z
+    .strictObject({
+      artifactId: z.string().nullable(),
+      designationId: z.string().nullable(),
+      deliveryId: z.string(),
+    })
+    .optional(),
   memberCommandId: z.string().optional(),
   request: z
     .strictObject({

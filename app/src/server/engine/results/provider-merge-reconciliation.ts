@@ -357,6 +357,24 @@ async function checkArchiveRequest(db: AppDb | Tx, receipt: Receipt, pin: Pinned
   const [task] = await db.select().from(tasks).where(eq(tasks.id, receipt.taskId));
   if (!task || task.remoteId !== pin.remoteId || task.projectId !== receipt.projectId)
     throw new PinnedArchivePendingError("Task request changed");
+  if (pin.poll?.artifactId) {
+    const { artifacts } = await import("@/server/db/schema");
+    const [artifact] = await db
+      .select()
+      .from(artifacts)
+      .where(and(eq(artifacts.id, pin.poll.artifactId), eq(artifacts.taskId, task.id)));
+    if (
+      artifact?.type !== "pr" ||
+      artifact.prNumber !== terminal.number ||
+      artifact.prUrl !== proof.url ||
+      artifact.refData.providerId !== terminal.providerPullRequestId ||
+      artifact.refData.headBranch !== terminal.headBranch ||
+      artifact.refData.headSha !== terminal.terminalHeadSha ||
+      task.baseBranch !== proof.baseBranch
+    )
+      throw new PinnedArchivePendingError("Polled request changed");
+    return;
+  }
   if (proof.journalId) {
     const q = db
       .select()
@@ -569,10 +587,12 @@ async function selectPinnedArchivePublication(
   const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
   if (
     !taskId ||
-    receipt.eventKind !== "pull_request_merged" ||
-    (pin.memberCommandId
-      ? receipt.deliveryId !== "provider-status:" + pin.memberCommandId
-      : !receipt.deliveryId.startsWith(`provider-status:archive:${taskId}:`)) ||
+    (receipt.eventKind !== "pull_request_merged" && !pin.poll) ||
+    (pin.poll
+      ? receipt.deliveryId !== pin.poll.deliveryId
+      : pin.memberCommandId
+        ? receipt.deliveryId !== "provider-status:" + pin.memberCommandId
+        : !receipt.deliveryId.startsWith(`provider-status:archive:${taskId}:`)) ||
     receipt.provider !== owner.provider ||
     receipt.providerSubjectId !== terminal.providerPullRequestId ||
     receipt.providerSubjectNumber !== terminal.number
@@ -595,6 +615,7 @@ async function selectPinnedArchivePublication(
   )
     throw new PinnedArchivePendingError("Pinned Archive repository evidence changed");
   await checkArchiveRequest(db, receipt, pin);
+  if (pin.poll && receipt.eventKind === "pull_request_closed") return null;
   const candidates = (await candidatePublications(db, receipt)).filter(
     (row) => row.taskId === taskId,
   );
@@ -609,6 +630,14 @@ async function selectPinnedArchivePublication(
   if (!matching.length) {
     if (candidates.length)
       throw new PinnedArchivePendingError("Pinned Archive publication owner could not be verified");
+  }
+  if (pin.poll) {
+    if (!pin.poll.designationId) return null;
+    const exact = matching.find(
+      (p) => p.id === pin.poll?.designationId && p.submittedHeadSha === terminal.terminalHeadSha,
+    );
+    if (!exact) throw new PinnedArchivePendingError("Polled designation changed");
+    return exact;
   }
   if (pin.memberCommandId) {
     const [command] = await db
@@ -1835,6 +1864,7 @@ async function finalizeMatched(
       const [checkpoint] =
         archive &&
         !archive.pin.memberCommandId &&
+        !archive.pin.poll &&
         lockedReceipt.resolution === "pending" &&
         attempt.state === "accepted" &&
         payload.mergeCommitSha
@@ -2124,11 +2154,17 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
       return await settleWithoutReview(db, effect, receipt, null);
     }
     if (pinnedArchive) {
-      if (!ingress || (ingress.kind !== "terminal" && !pinnedArchive.memberCommandId))
+      if (
+        (!ingress && !(pinnedArchive.poll && receipt.eventKind === "pull_request_closed")) ||
+        (ingress &&
+          ingress.kind !== "terminal" &&
+          !pinnedArchive.memberCommandId &&
+          !pinnedArchive.poll)
+      )
         throw new PinnedArchivePendingError("Pinned Archive terminal ingress is unavailable");
       const archive: PinnedArchiveSettlement = {
         pin: pinnedArchive,
-        cycle: ingress.cycle,
+        cycle: ingress?.cycle ?? effect.originCycle,
         parent: effect,
       };
       const publication = await selectPinnedArchivePublication(db, receipt, archive);

@@ -176,7 +176,7 @@ export async function readPinnedArtifactCi(
 export function pinnedPrCovered(
   tx: Tx,
   pin: PinnedOwner["pin"],
-  artifact: PinnedOwner["prs"][number],
+  artifact: { prNumber: number | null; refData: import("@/server/db/json-types").ArtifactRefData },
   sha: string,
   anchor: Date,
   now: Date,

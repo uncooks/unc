@@ -20,13 +20,15 @@ export function routingDeliveryLaneSql(lane: RoutingDeliveryLane) {
     WHERE i.id = integration_inbox_deliveries.inbox_id
       AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
   )`;
-  return lane === "staged-forge" ? staged : sql`NOT ${staged}`;
+  return lane === "staged-forge"
+    ? staged
+    : sql`NOT ${staged} AND NOT EXISTS (SELECT 1 FROM integration_inbox i WHERE i.id=integration_inbox_deliveries.inbox_id AND i.access_target#>>'{frozen,mode}'='pinned_machine')`;
 }
 
 export function scalarMailboxSql(deliveryId: SQL = sql`task_input_mailbox.delivery_id`) {
   return sql`NOT EXISTS (
     SELECT 1 FROM integration_inbox_deliveries d
     JOIN integration_inbox i ON i.id = d.inbox_id
-    WHERE d.id = ${deliveryId} AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+    WHERE d.id = ${deliveryId} AND i.access_target#>>'{frozen,mode}' IN ('remote_ingress','pinned_machine')
   )`;
 }

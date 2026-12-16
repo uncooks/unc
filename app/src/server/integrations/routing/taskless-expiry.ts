@@ -53,7 +53,7 @@ const receiptUnreferenced = sql`NOT EXISTS (
 )`;
 
 function inboxUnleased(now: SQL) {
-  return sql`(CASE WHEN integration_inbox.connection_key = ${FORGE_STAGED_FACT_CONNECTION_KEY} THEN
+  return sql`(integration_inbox.access_target#>>'{frozen,mode}') IS DISTINCT FROM 'pinned_machine' AND (CASE WHEN integration_inbox.connection_key = ${FORGE_STAGED_FACT_CONNECTION_KEY} THEN
     CASE WHEN jsonb_typeof(integration_inbox.access_target#>'{frozen,completion,retainThroughMs}') = 'number'
       THEN integration_inbox.access_target#>>'{frozen,completion,kind}' IN ('handed_off', 'deletion_cancelled')
         AND (integration_inbox.access_target#>>'{frozen,completion,retainThroughMs}')::numeric

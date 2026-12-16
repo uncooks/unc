@@ -40,6 +40,11 @@ import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { currentProviderSendBinder, runProviderSend } from "./provider-send-binder";
 import { ensureProjectRepositoryId } from "./probe-repository";
 import { ProjectRepositoryMismatchError, ProviderCredentialBindingError } from "./errors";
+import {
+  assertRequest,
+  requestFenceSchema,
+  type RequestFence,
+} from "@/server/integrations/forge/request-fence";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconcile";
@@ -208,7 +213,7 @@ export interface HookCleanupLeaseOwner {
   deletion?: boolean;
 }
 interface ProviderSnapshot {
-  ciRead?: CiReadFence;
+  ciRead?: CiReadFence | RequestFence;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
@@ -1999,7 +2004,7 @@ function checkRemoteOperation(
   anchor: RemoteAnchor,
   op: ProviderOperation,
   actor?: SetupActor,
-  ci?: CiReadFence,
+  ci?: CiReadFence | RequestFence,
   maintenance?: ReturnType<typeof maintenanceRead>,
 ) {
   if (anchor.purpose === "held_signing") {
@@ -2030,6 +2035,16 @@ function checkRemoteOperation(
     throw new CoverageChangedError();
   if (ci) {
     if (actor) throw new CoverageChangedError();
+    if ("request" in ci) {
+      if (
+        op.type === "getPullRequest" &&
+        op.number === ci.request.number &&
+        op.expectedRepositoryId === anchor.forgeRepoId &&
+        anchor.remoteId === ci.request.remoteId
+      )
+        return;
+      throw new CoverageChangedError();
+    }
     if (
       anchor.remoteId &&
       anchor.forgeRepoId &&
@@ -2103,7 +2118,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     maintenance: maintenanceReadSchema.optional(),
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
-    ciRead: z.lazy(() => ciReadFenceSchema).optional(),
+    ciRead: z.lazy(() => z.union([ciReadFenceSchema, requestFenceSchema])).optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: historicalReadSchema.optional(),
     permissionAttempt: z
@@ -2191,7 +2206,15 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)));
             if (!key || key.status === "retired" || key.retireRequestedAt)
               throw new CoverageChangedError();
-            if (ciRead)
+            if (ciRead && "request" in ciRead) {
+              if (
+                command?.type !== "ProviderOp" ||
+                !isDeepStrictEqual(command.op, op) ||
+                command.provider !== anchor.provider
+              )
+                throw new CoverageChangedError();
+              await assertRequest(tx, anchor, ciRead);
+            } else if (ciRead)
               await assertCiRead(
                 tx,
                 anchor,

@@ -180,6 +180,8 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
       ) open_result ON true
       LEFT JOIN LATERAL (
         SELECT
+          result_attempt_publications.id AS designation_id,
+          result_attempt_publications.provider_pull_request_id AS request_id,
           result_attempt_publications.provider_pull_request_number AS pr_number,
           result_attempt_publications.submitted_head_sha AS head_sha,
           result_attempt_publications.created_at AS created_at
@@ -199,6 +201,17 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         LIMIT 1
       ) publish ON true
       LEFT JOIN LATERAL (
+        SELECT i.access_target#>>'{frozen,status}' AS status,r.forge_repo_id,r.git_provider,r.origin
+        FROM integration_inbox i JOIN project_git_remotes r ON r.id=tasks.remote_id
+          AND r.project_id=tasks.project_id AND r.account_id=i.account_id
+          AND r.forge_repo_id=i.payload->>'repoId' AND r.state='attached'
+        WHERE i.task_id=tasks.id AND i.connection_key='forge_machine:request:v1'
+          AND i.payload->>'remoteId'=tasks.remote_id AND i.payload->>'base'=tasks.base_branch
+          AND i.payload->>'designationId'=designation.designation_id
+          AND i.payload->>'requestId'=designation.request_id AND i.payload->>'sha'=designation.head_sha
+        LIMIT 1
+      ) machine ON true
+      LEFT JOIN LATERAL (
         SELECT artifacts.ref_data
         FROM artifacts
         WHERE artifacts.task_id = tasks.id
@@ -208,13 +221,16 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         LIMIT 1
       ) pr ON true
       LEFT JOIN LATERAL (
-        SELECT h.inventory_status, h.covered_demand_revision, h.demand_revision
+        SELECT CASE WHEN machine.git_provider='gitlab' THEN (
+          SELECT w->>'status' FROM jsonb_array_elements(h.pr_witnesses) w
+            WHERE w->>'coveredMrId'=designation.request_id AND w->>'prNumber'=designation.pr_number::text LIMIT 1)
+          ELSE h.inventory_status END AS inventory_status,h.covered_demand_revision,h.demand_revision
         FROM forge_ci_head_states h
         INNER JOIN projects p ON p.id = tasks.project_id AND p.account_id = h.account_id
-        WHERE h.provider = pr.ref_data->'repository'->>'provider'
-          AND h.host = pr.ref_data->'repository'->>'host'
-          AND h.forge_repo_id = pr.ref_data->'repository'->>'forgeRepoId'
-          AND h.head_sha = lower(pr.ref_data->>'headSha')
+        WHERE h.provider = coalesce(machine.git_provider::text,pr.ref_data->'repository'->>'provider')
+          AND h.host = coalesce(split_part(machine.origin,'://',2),pr.ref_data->'repository'->>'host')
+          AND h.forge_repo_id = coalesce(machine.forge_repo_id,pr.ref_data->'repository'->>'forgeRepoId')
+          AND h.head_sha = lower(CASE WHEN machine.status IS NOT NULL THEN designation.head_sha ELSE pr.ref_data->>'headSha' END)
         LIMIT 1
       ) ci_head ON true
     ) ELSE NULL END`;
@@ -233,6 +249,9 @@ const designatedHeadReported = sql`(
  * to the coordinator, and after that it is the reviewer's call.
  */
 const reviewChecksPendingCase = sql<boolean>`CASE
+  WHEN machine.status IS NOT NULL THEN machine.status<>'mergeable' OR NOT COALESCE(
+   ci_head.covered_demand_revision=ci_head.demand_revision
+   AND ci_head.inventory_status IN ('passed','empty','failed','cancelled'),false)
   WHEN pr.ref_data IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.repo_url IS NOT NULL)
     AND NOT COALESCE(ci_head.covered_demand_revision = ci_head.demand_revision
       AND ci_head.inventory_status IN ('passed', 'empty', 'failed', 'cancelled'), false) THEN true
@@ -251,6 +270,8 @@ const reviewAnchor = sql`greatest(task_states.phase_changed_at, designation.crea
  * deadline passed.
  */
 const ciReportDueByCase = sql<Date | null>`CASE
+  WHEN machine.status IS NOT NULL THEN CASE WHEN machine.status='mergeable' AND ci_head.inventory_status='empty'
+   AND ci_head.covered_demand_revision=ci_head.demand_revision AND ${reviewAnchor}+${reviewGrace}>${dbNow()} THEN ${reviewAnchor}+${reviewGrace} END
   WHEN pr.ref_data IS NULL THEN NULL
   WHEN open_result.attempt_id IS NOT NULL
     AND designation.pr_number IS NULL
