@@ -6,6 +6,7 @@ import { createTRPCClient, TRPCClientError, type TRPCClient } from "@trpc/client
 import superjson from "superjson";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAppTrpcLinks, MAX_BATCH_URL_LENGTH } from "@/lib/trpc-links";
+import { readAuthoritative } from "@/lib/authoritative-read";
 import { trpcVanillaClient } from "@/lib/trpc";
 import { armAuthRedirect, authLossLink, resetAuthRedirectForTests } from "@/lib/auth-redirect";
 import { commandFailure } from "@/lib/command-outbox";
@@ -347,6 +348,112 @@ describe("identical queries never overlap", () => {
     expect(defined(requests[1]).url).toContain("project.list");
     defined(requests[1]).respond(["fresh"]);
     await expect(listAgain).resolves.toEqual(["fresh"]);
+  });
+});
+
+describe("a direct read settled against the cache's own reads of the same query", () => {
+  const input = { accountId: "a" };
+  const queryKey = [["project", "listForAccount"], { input, type: "query" }];
+  const shown = [{ id: "other", slug: "old-name" }];
+  const renamed = [{ id: "other", slug: "new-name" }];
+
+  function setup() {
+    const { requests, fetchImpl } = controlledFetch();
+    const client = serialClient(fetchImpl);
+    const queryClient = new QueryClient();
+    const queryFn = ({ signal }: { signal: AbortSignal }) =>
+      client.project.listForAccount.query(input, { signal });
+    const read = () =>
+      readAuthoritative({
+        queryClient,
+        queryKey,
+        read: () => client.project.listForAccount.query(input),
+        join: () => queryClient.query({ queryKey, queryFn, staleTime: 0 }),
+        publish: (projects) => {
+          queryClient.setQueryData(queryKey, projects);
+        },
+        same: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+      });
+    /** Projects opened: its table reads the list unless the cached one is fresh. */
+    const open = () => {
+      const observer = new QueryObserver(queryClient, { queryKey, queryFn, staleTime: 10_000 });
+      return { observer, close: observer.subscribe(() => undefined) };
+    };
+    return { requests, queryClient, read, open };
+  }
+
+  it("leaves a closed list stale when it was already stale, so a later mark still reads it again", async () => {
+    const { requests, queryClient, read, open } = setup();
+    queryClient.setQueryData(queryKey, shown);
+    // Projects is closed: the create's own signal only marks the list stale.
+    await queryClient.invalidateQueries({ queryKey });
+    const reading = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(1);
+    });
+    // A rename in another tab marks it again, which changes nothing the cache records.
+    const marked = queryClient.getQueryState(queryKey);
+    await queryClient.invalidateQueries({ queryKey });
+    expect(queryClient.getQueryState(queryKey)).toBe(marked);
+    // The held answer was computed before the rename.
+    defined(requests[0]).respond(shown);
+    await expect(reading).resolves.toEqual(shown);
+    expect(queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+    // Reopened within the freshness window, the table still reads the list.
+    const projects = open();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    defined(requests[1]).respond(renamed);
+    await vi.waitFor(() => {
+      expect(projects.observer.getCurrentResult().data).toEqual(renamed);
+    });
+    projects.close();
+  });
+
+  it("waits through a queued table read cancelled and replaced, and publishes nothing older", async () => {
+    const { requests, queryClient, read, open } = setup();
+    const projects = open();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(1);
+    });
+    defined(requests[0]).respond(shown);
+    await vi.waitFor(() => {
+      expect(projects.observer.getCurrentResult().data).toEqual(shown);
+    });
+    const reading = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    // Returning to the tab reads the list again; the link queues it behind the held read.
+    void projects.observer.refetch();
+    expect(queryClient.isFetching({ queryKey, exact: true })).toBe(1);
+    // The held answer, computed before the rename, shows the created project.
+    const created = [...shown, { id: "created", slug: "synthetic-project" }];
+    const latest = [...renamed, { id: "created", slug: "synthetic-project" }];
+    defined(requests[1]).respond(created);
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    // A rename in another tab: its signal cancels that read and reads again.
+    const invalidated = queryClient.invalidateQueries({ queryKey });
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+    expect(defined(requests[2]).signal?.aborted).toBe(true);
+    // The cancelled read left the cache as it was, and the held answer was not published.
+    expect(queryClient.getQueryData(queryKey)).toEqual(shown);
+    defined(requests[3]).respond(latest);
+    // The lists disagree: one read sent after both decides.
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(5);
+    });
+    expect(queryClient.getQueryData(queryKey)).toEqual(latest);
+    defined(requests[4]).respond(latest);
+    await expect(reading).resolves.toEqual(latest);
+    await invalidated;
+    expect(queryClient.getQueryData(queryKey)).toEqual(latest);
+    projects.close();
   });
 });
 

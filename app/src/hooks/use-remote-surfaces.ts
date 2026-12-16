@@ -1,7 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
 import { trpc } from "@/components/providers";
+import { readAuthoritative, ReadConflictError } from "@/lib/authoritative-read";
 import type { RemoteSurfaces } from "@/server/trpc/routers/remote-cutover";
 
 export type RemoteSurfaceGroup = keyof RemoteSurfaces;
@@ -80,6 +83,7 @@ export function useRemoteSurfaces({ enabled = true }: { enabled?: boolean } = {}
  */
 export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | undefined) {
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const { surfaces } = useRemoteSurfaces();
   // The path a forced fetch refused, so the form stays stopped even if the read flips back.
   const [refused, setRefused] = useState<boolean | null>(null);
@@ -92,22 +96,31 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
       if (opened === undefined) throw new StaleRepositoryFormError();
       if (current && !current()) throw new SupersededActionError();
       // A read already in flight may have been answered before this action, and
-      // the cache would hand it over: only a request sent now decides.
-      const before = utils.remoteCutover.surfaces.getData();
+      // the cache would hand it over: only a request sent now decides. The
+      // page's own read still out, such as a focus refresh queued behind this
+      // one, is newer and is waited for, never cancelled.
       let fresh: RemoteSurfaces;
       try {
-        fresh = await utils.client.remoteCutover.surfaces.query();
+        fresh = await readAuthoritative({
+          queryClient,
+          queryKey: getQueryKey(trpc.remoteCutover.surfaces, undefined, "query"),
+          read: async () => {
+            try {
+              return await utils.client.remoteCutover.surfaces.query();
+            } catch (error) {
+              throw new RemoteSurfacesCheckError(error);
+            }
+          },
+          join: () => utils.remoteCutover.surfaces.fetch(undefined, { staleTime: 0 }),
+          publish: (surfaces) => {
+            utils.remoteCutover.surfaces.setData(undefined, surfaces);
+          },
+          same: (a, b) => a[group] === b[group],
+        });
       } catch (error) {
-        throw new RemoteSurfacesCheckError(error);
-      }
-      const observed = utils.remoteCutover.surfaces.getData();
-      if (observed === before) {
-        await utils.remoteCutover.surfaces.cancel();
-        utils.remoteCutover.surfaces.setData(undefined, fresh);
-      } else if (observed && observed[group] !== fresh[group]) {
-        // Another read answered while this one was out and disagrees: neither
-        // is known to be newer, so nothing is published and nothing is sent.
-        throw new StaleRepositoryFormError();
+        // Reads kept disagreeing about the served path: nothing is sent.
+        if (error instanceof ReadConflictError) throw new StaleRepositoryFormError();
+        throw error;
       }
       if (fresh[group] !== opened) {
         setRefused(opened);
@@ -115,7 +128,7 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
       }
       if (current && !current()) throw new SupersededActionError();
     },
-    [utils, group, opened],
+    [utils, queryClient, group, opened],
   );
   const live = surfaces?.[group];
   const stale =

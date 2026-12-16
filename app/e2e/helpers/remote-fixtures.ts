@@ -388,7 +388,10 @@ export class RemoteFixtures {
   private readonly grants: Grant[] = [];
   private readonly repositories = new Map<string, { forgeRepoId: string; defaultBranch: string }>();
   private readonly faults = new Map<RemoteProcedure, Fault[]>();
-  private readonly surfaceHolds: Extract<Fault, { kind: "hold" }>[] = [];
+  private readonly surfaceHolds: {
+    fault: Extract<Fault, { kind: "hold" }>;
+    atArrival: boolean;
+  }[] = [];
   private readonly served: { path: string; code: string; message: string; status: number }[] = [];
   private aborted = 0;
   private pending = 0;
@@ -595,10 +598,13 @@ export class RemoteFixtures {
     return response;
   }
 
-  /** The next surfaces read waits for `release`, then answers the surfaces set at that time. */
-  holdSurfaces(): HeldResponse {
+  /**
+   * The next surfaces read waits for `release`, then answers the surfaces set
+   * at that time, or with `answer: "arrival"` the ones set when it arrived.
+   */
+  holdSurfaces(answer: "release" | "arrival" = "release"): HeldResponse {
     const { fault, response } = this.held("respond");
-    this.surfaceHolds.push(fault);
+    this.surfaceHolds.push({ fault, atArrival: answer === "arrival" });
     return response;
   }
 
@@ -1049,9 +1055,11 @@ export class RemoteFixtures {
   private async answer(operation: Operation): Promise<Answer> {
     if (operation.path === SURFACES_PATH) {
       const held = this.surfaceHolds.shift();
+      const arrived = { ...this.surfaces };
       if (held) {
-        held.arrive();
-        await held.released;
+        held.fault.arrive();
+        await held.fault.released;
+        if (held.atArrival) return { kind: "result", data: arrived };
       }
       return { kind: "result", data: { ...this.surfaces } };
     }

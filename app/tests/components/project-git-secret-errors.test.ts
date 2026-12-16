@@ -84,6 +84,9 @@ const mocks = vi.hoisted(() => {
     surfacesSetData: vi.fn(),
     /** The cached surfaces answer the fence compares around its forced read. */
     surfacesCached: undefined as object | undefined,
+    /** Whether the page's own surfaces read is out, and joining it. */
+    surfacesFetching: false,
+    surfacesJoin: vi.fn(() => Promise.resolve()),
     surfacesRefetch: vi.fn(),
     /** Opens a settings subview and returns its entry id, as the shell does. */
     subviewOpen: vi.fn((view: { content: ReactNode }) => {
@@ -183,14 +186,28 @@ vi.mock("react", async (original) => ({
 vi.mock("@tanstack/react-query", async (original) => ({
   ...(await original<typeof import("@tanstack/react-query")>()),
   useQueryClient: () => ({
-    isFetching: ({ queryKey }: { queryKey: [object] }) =>
-      ("projectId" in queryKey[0] ? mocks.remotesFetching : mocks.projectsFetching) ? 1 : 0,
-    getQueryState: (queryKey: [object]) =>
-      "projectId" in queryKey[0]
-        ? queryState(mocks.remotesView ?? undefined, false)
-        : queryState(mocks.projectsCached, mocks.projectsInvalidated),
+    isFetching: ({ queryKey }: { queryKey: CachedQueryKey }) =>
+      ({
+        remotes: mocks.remotesFetching,
+        projects: mocks.projectsFetching,
+        surfaces: mocks.surfacesFetching,
+      })[cachedQuery(queryKey)]
+        ? 1
+        : 0,
+    getQueryState: (queryKey: CachedQueryKey) =>
+      ({
+        remotes: () => queryState(mocks.remotesView ?? undefined, false),
+        projects: () => queryState(mocks.projectsCached, mocks.projectsInvalidated),
+        surfaces: () => queryState(mocks.surfacesCached, false),
+      })[cachedQuery(queryKey)](),
   }),
 }));
+type CachedQueryKey = [object | undefined];
+/** Which cached read a query key names: the mocked keys carry only the input. */
+function cachedQuery([input]: CachedQueryKey): "remotes" | "projects" | "surfaces" {
+  if (!input) return "surfaces";
+  return "projectId" in input ? "remotes" : "projects";
+}
 interface QueryStateFixture {
   data: object | undefined;
   isInvalidated: boolean;
@@ -212,7 +229,7 @@ function queryState(data: object | undefined, invalidated: boolean): QueryStateF
 // The tRPC proxy is mocked, so its query keys are too: the input tells the queries apart.
 vi.mock("@trpc/react-query", async (original) => ({
   ...(await original<typeof import("@trpc/react-query")>()),
-  getQueryKey: (_procedure: object, input: object) => [input],
+  getQueryKey: (_procedure: object, input?: object) => [input],
 }));
 vi.mock("@/hooks/use-project-setting", () => ({
   useProjectSettingSource: () => ({
@@ -272,6 +289,7 @@ vi.mock("@/components/providers", () => {
             cancel: mocks.surfacesCancel,
             setData: mocks.surfacesSetData,
             getData: () => mocks.surfacesCached,
+            fetch: mocks.surfacesJoin,
             invalidate: mocks.surfacesInvalidate,
           },
         },
@@ -490,6 +508,7 @@ beforeEach(() => {
   mocks.surfacesFetch.mockImplementation(() => Promise.resolve(mocks.surfaces));
   mocks.surfacesCancel.mockImplementation(() => Promise.resolve());
   mocks.surfacesCached = undefined;
+  mocks.surfacesFetching = false;
   mocks.scalarReply = null;
   mocks.debounced = null;
   mocks.accountProjects.mockResolvedValue([]);
@@ -1793,14 +1812,10 @@ describe("project remotes contract", () => {
       expect(mocks.probe).not.toHaveBeenCalled();
       expect(mocks.remotes.probe).not.toHaveBeenCalled();
       expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
-      // The fence sends its own read rather than reusing one in flight, then
-      // cancels older reads so the answer it acted on is the one cached.
-      const [sent] = mocks.surfacesFetch.mock.invocationCallOrder;
-      const [cancelled] = mocks.surfacesCancel.mock.invocationCallOrder;
-      const [cached] = mocks.surfacesSetData.mock.invocationCallOrder;
-      expect(sent).toBeLessThan(cancelled ?? 0);
-      expect(cancelled).toBeLessThan(cached ?? 0);
-      expect(mocks.surfacesSetData).toHaveBeenCalledWith(undefined, {
+      // The fence sends its own read rather than reusing one in flight, and
+      // caches the answer it acted on without cancelling the page's reads.
+      expect(mocks.surfacesCancel).not.toHaveBeenCalled();
+      expect(mocks.surfacesSetData).toHaveBeenCalledExactlyOnceWith(undefined, {
         remotes: true,
         removal: true,
         branchEditing: false,
@@ -2882,6 +2897,58 @@ describe("actions bound to the form that started them", () => {
       find(tree, (props) => props["data-testid"] === "new-project-connect-repository");
 
     it.each([
+      ["answered", false],
+      ["queued behind it", true],
+    ])(
+      "sends no remotes create when a newer capability read %s shows the rollback",
+      async (_label, queued) => {
+        const remotes = { remotes: true, removal: true, branchEditing: false };
+        const rollback = { remotes: false, removal: false, branchEditing: false };
+        mocks.remotes.probe.mockResolvedValue(PREVIEW);
+        const held = Promise.withResolvers<object>();
+        // The check before the probe answers; the final one before the create is held.
+        mocks.surfacesFetch
+          .mockImplementationOnce(() => Promise.resolve(mocks.surfaces))
+          .mockReturnValueOnce(held.promise);
+        const focus = Promise.withResolvers<undefined>();
+        if (queued)
+          mocks.surfacesJoin.mockImplementationOnce(() =>
+            focus.promise.then(() => {
+              mocks.surfacesCached = rollback;
+              mocks.surfacesFetching = false;
+            }),
+          );
+        const form = mountNewProject();
+        submit(form.view());
+        await vi.waitFor(() => {
+          expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
+        });
+        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+        mocks.surfacesSetData.mockClear();
+        // The server rolled back while the final check was out; this tab read it again.
+        mocks.surfaces = rollback;
+        if (queued) mocks.surfacesFetching = true;
+        else mocks.surfacesCached = rollback;
+        held.resolve(remotes);
+        if (queued) {
+          await vi.waitFor(() => {
+            expect(mocks.surfacesJoin).toHaveBeenCalledOnce();
+          });
+          expect(mocks.surfacesSetData).not.toHaveBeenCalled();
+          expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
+          focus.resolve(undefined);
+        }
+        await vi.waitFor(() => {
+          expect(mocks.surfacesSetData.mock.calls).toEqual([[undefined, rollback]]);
+        });
+        expect(mocks.surfacesFetch).toHaveBeenCalledTimes(3);
+        expect(mocks.surfacesCancel).not.toHaveBeenCalled();
+        expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
+        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([
       [
         "Cancel",
         (form: ReturnType<typeof mountNewProject>) => saveButton(form.view()).onCancel?.(),
@@ -3040,13 +3107,11 @@ describe("actions bound to the form that started them", () => {
     });
 
     it.each([
-      ["answered", "answered"],
-      ["still out", "out"],
-      ["only marked stale, with no table mounted", "invalidated"],
-    ] as const)(
+      ["answered", false],
+      ["still out", true],
+    ])(
       "keeps a newer project list another read %s over the delayed read after an unknown create",
-      async (_label, other) => {
-        const inFlight = other === "out";
+      async (_label, inFlight) => {
         mocks.scalarReply = (input) =>
           "slug" in input
             ? Promise.reject(uncertain())
@@ -3070,9 +3135,8 @@ describe("actions bound to the form that started them", () => {
         await vi.waitFor(() => {
           expect(mocks.accountProjects).toHaveBeenCalledOnce();
         });
-        if (other === "out") mocks.projectsFetching = true;
-        else if (other === "answered") mocks.projectsCached = renamed;
-        else mocks.projectsInvalidated = true;
+        if (inFlight) mocks.projectsFetching = true;
+        else mocks.projectsCached = renamed;
         held.resolve(shown);
         if (inFlight) {
           // The table's read queued behind this one: it is waited for, not cancelled.
@@ -3098,6 +3162,46 @@ describe("actions bound to the form that started them", () => {
       },
     );
 
+    it.each([
+      ["marked stale while the read was out", false],
+      ["already stale when the read went out", true],
+    ])(
+      "never publishes over a closed Projects list %s, so a later mark stands",
+      async (_label, alreadyStale) => {
+        mocks.scalarReply = (input) =>
+          "slug" in input
+            ? Promise.reject(uncertain())
+            : Promise.resolve({ defaultBranch: "main", gitProvider: "github" });
+        const shown = [{ id: "other", slug: "old-name" }];
+        mocks.projectsCached = shown;
+        // Projects is closed: the create's own signal only marks the list stale.
+        mocks.projectsInvalidated = alreadyStale;
+        const held = Promise.withResolvers<object[]>();
+        mocks.accountProjects
+          .mockReturnValueOnce(held.promise)
+          .mockResolvedValueOnce([{ id: "other", slug: "new-name" }]);
+        const view = mountScalar(false);
+        submit(view());
+        await vi.waitFor(() => {
+          expect(mocks.accountProjects).toHaveBeenCalledOnce();
+        });
+        // A rename in another tab marks it again; a second mark changes nothing cached.
+        mocks.projectsInvalidated = true;
+        held.resolve(shown);
+        await vi.waitFor(() => {
+          expect(saveButton(view()).disabled).toBe(false);
+        });
+        // A mark seen while the read was out is checked with one read sent after it.
+        expect(mocks.accountProjects).toHaveBeenCalledTimes(alreadyStale ? 1 : 2);
+        // Publishing would clear the mark: reopening Projects reads the list itself.
+        expect(mocks.projectsSetData).not.toHaveBeenCalled();
+        expect(mocks.projectsFetch).not.toHaveBeenCalled();
+        expect(hasTestId(view(), "new-project-unconfirmed")).toBe(true);
+        expect(field(view(), "new-project-slug").value).toBe("synthetic-project");
+        expect(creates()).toBe(1);
+      },
+    );
+
     it("stops a token create when the contract moves while the token is sealed", async () => {
       const key = Promise.withResolvers<{ kid: string; publicKey: string }>();
       mocks.publicKey.mockReturnValueOnce(key.promise);
@@ -3115,23 +3219,53 @@ describe("actions bound to the form that started them", () => {
       expect(mocks.probe).not.toHaveBeenCalled();
     });
 
-    it("publishes no held reply that an observed cutover answered after it", async () => {
-      const held = Promise.withResolvers<object>();
-      mocks.surfacesFetch.mockReturnValueOnce(held.promise);
-      const view = mountScalar(false);
-      submit(view());
-      await vi.waitFor(() => {
-        expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
-      });
-      // Another read already showed the cutover while this one was out.
-      mocks.surfacesCached = { remotes: true, removal: true, branchEditing: false };
-      held.resolve({ remotes: false, removal: false, branchEditing: false });
-      await held.promise;
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(mocks.surfacesSetData).not.toHaveBeenCalled();
-      expect(mocks.probe).not.toHaveBeenCalled();
-    });
+    it.each([
+      ["answered", false],
+      ["queued behind it", true],
+    ])(
+      "sends no legacy create when a newer capability read %s shows the cutover",
+      async (_label, queued) => {
+        const legacy = { remotes: false, removal: false, branchEditing: false };
+        const cutover = { remotes: true, removal: true, branchEditing: false };
+        const held = Promise.withResolvers<object>();
+        mocks.surfacesFetch.mockReturnValueOnce(held.promise);
+        const focus = Promise.withResolvers<undefined>();
+        if (queued)
+          mocks.surfacesJoin.mockImplementationOnce(() =>
+            focus.promise.then(() => {
+              mocks.surfacesCached = cutover;
+              mocks.surfacesFetching = false;
+            }),
+          );
+        const view = mountScalar(false);
+        submit(view());
+        await vi.waitFor(() => {
+          expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
+        });
+        // The server cut over while the final check was out; this tab read it again.
+        mocks.surfaces = cutover;
+        if (queued) mocks.surfacesFetching = true;
+        else mocks.surfacesCached = cutover;
+        held.resolve(legacy);
+        if (queued) {
+          // The focus read was sent after the check: it is waited for, not cancelled.
+          await vi.waitFor(() => {
+            expect(mocks.surfacesJoin).toHaveBeenCalledOnce();
+          });
+          expect(mocks.surfacesSetData).not.toHaveBeenCalled();
+          expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
+          focus.resolve(undefined);
+        }
+        // The reads disagreed, so one sent after both decided: the path moved.
+        await vi.waitFor(() => {
+          expect(mocks.surfacesSetData.mock.calls).toEqual([[undefined, cutover]]);
+        });
+        expect(mocks.surfacesFetch).toHaveBeenCalledTimes(2);
+        expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
+        expect(mocks.surfacesCancel).not.toHaveBeenCalled();
+        expect(mocks.probe).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe("onboarding Project step", () => {

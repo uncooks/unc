@@ -51,6 +51,11 @@ export async function settleObservedReads<T>(reads: ObservedReads<T>): Promise<v
  * checked once more with a read sent after it. A second change publishes
  * nothing and rejects with `ReadConflictError`; a failed read rejects with its
  * error. The cache is never taken for an answer.
+ *
+ * A query already marked stale is never published over: marking it again
+ * changes nothing the cache records, so a later mark is invisible here and
+ * publishing would erase it. The answer is returned, and the next read of the
+ * cache decides what it shows.
  */
 export async function readAuthoritative<T>(query: CachedQueryRead<T>): Promise<T> {
   const state = () => query.queryClient.getQueryState<T>(query.queryKey);
@@ -60,7 +65,7 @@ export async function readAuthoritative<T>(query: CachedQueryRead<T>): Promise<T
     await settleObservedReads(query);
     const after = state();
     if (after === before) {
-      query.publish(value);
+      if (!after?.isInvalidated) query.publish(value);
       return value;
     }
     if (after && !after.isInvalidated && after.data !== undefined && query.same(after.data, value))

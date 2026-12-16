@@ -2896,6 +2896,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       ).toBeVisible({ timeout: UI_TIMEOUT });
       await expect(branch).toHaveValue("release");
       expect(f.callsTo("projectRemotes.updateBranch")).toEqual([]);
+      // The refused Save button is gone, and the dialog takes focus back from it
+      // on the next frame: typing waits for that frame, or the dialog steals the field.
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
 
       await branch.fill("develop");
       await expect(saveCheck).toBeVisible();
@@ -3579,6 +3582,54 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       expect.objectContaining({ projectId: project.id, version: current }),
     ]);
   });
+
+  for (const move of [
+    {
+      label: "the scalar contract to remotes",
+      opened: { ...SURFACES_OFF },
+      moved: { remotes: true, removal: true, branchEditing: true },
+    },
+    {
+      label: "remotes back to the scalar contract",
+      opened: { remotes: true, removal: true, branchEditing: true },
+      moved: { ...SURFACES_OFF },
+    },
+  ]) {
+    test(`a create held at its last path check sends nothing once a focus read queued behind it shows a move from ${move.label}`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      f.surfaces = { ...move.opened };
+      const create = await openNewProject(page, "desktop");
+      await create.getByTestId("new-project-slug").fill(uniqueSlug("fence"));
+      // Without Git the path check is the only await before the create.
+      await create.getByTestId("new-project-connect-repository").click();
+      await expect.poll(() => f.pendingCalls).toBe(0);
+      // The check's answer is taken when it arrives, then held.
+      const held = f.holdSurfaces("arrival");
+      const before = f.mark();
+      await create.getByTestId("new-project-save").click();
+      await held.arrived;
+      // The served path moves, and returning to the tab reads it again: the
+      // request link queues that read behind the held check.
+      f.surfaces = { ...move.moved };
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      });
+      expect(f.callsTo("remoteCutover.surfaces", before)).toHaveLength(1);
+      held.release();
+      // The held answer waits for the newer read; they disagree, so one read sent after both decides.
+      await expect
+        .poll(() => f.callsTo("remoteCutover.surfaces", before).length, { timeout: UI_TIMEOUT })
+        .toBe(3);
+      await expect(create.getByTestId("new-project-path-changed")).toHaveText(PATH_CHANGED, {
+        timeout: UI_TIMEOUT,
+      });
+      await expect.poll(() => f.pendingCalls).toBe(0);
+      for (const path of ["project.createForAccount", "projectRemotes.createForAccount"])
+        expect(f.callsTo(path, before), path).toEqual([]);
+    });
+  }
 
   test("a credential URL typed on the scalar contract is never sent to remotes coverage after the switch", async ({
     page,

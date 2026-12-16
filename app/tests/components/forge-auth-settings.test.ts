@@ -9,7 +9,7 @@ import { browserServerReachability } from "@/lib/server-reachability";
 import { PlaybookPicker } from "@/components/playbook-picker";
 import { TRPCClientError } from "@trpc/client";
 import { GITLAB_BOT_NOT_A_BOT_MESSAGE } from "@/lib/gitlab-bot";
-import { onlineManager, QueryClient } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { RuntimeCreateForm } from "@/components/runtime-create-form";
 import { ProjectCreateForm } from "@/components/project-create-form";
 import {
@@ -128,6 +128,8 @@ const mocks = vi.hoisted(() => ({
   statusSetData: vi.fn(),
   /** Whether the page's own status read is out, and joining it. */
   statusFetching: false,
+  /** How the page's status query settles each answer, as the page passed it. */
+  statusSharing: null as StatusSharing | null,
   statusFetch: vi.fn(() => Promise.resolve()),
   appConfigured: false,
   createdPublic: false,
@@ -413,9 +415,17 @@ vi.mock("@tanstack/react-query", async (original) => ({
   useQueryClient: () => ({
     clear: mocks.clear,
     getMutationCache: () => mutationClient.getMutationCache(),
-    isFetching: () => (mocks.statusFetching ? 1 : 0),
+    isFetching: ({ queryKey }: { queryKey: [string[]] }) =>
+      queryKey[0].join(".") === "bootstrap.status" && mocks.statusFetching ? 1 : 0,
+    // No other read of the remaining queries lands while a direct read is out.
+    getQueryState: () => undefined,
   }),
 }));
+interface StatusFixture {
+  isFirstRun: boolean;
+  progress: { revision: number } | null;
+}
+type StatusSharing = (cached: StatusFixture | undefined, next: StatusFixture) => StatusFixture;
 vi.mock("@/lib/sealed-secret", async (original) => {
   const actual = await original<typeof import("@/lib/sealed-secret")>();
   const { TEST_SEALED_ENVELOPE } = await import("../fixtures/sealed-envelope");
@@ -461,9 +471,9 @@ vi.mock("@/components/providers", () => ({
       directory: { listAccountIntegrations: { invalidate: () => Promise.resolve() } },
       remoteCutover: {
         surfaces: {
-          cancel: () => Promise.resolve(),
           setData: () => undefined,
           getData: () => undefined,
+          fetch: () => Promise.resolve(),
           invalidate: mocks.surfacesInvalidate,
         },
       },
@@ -492,22 +502,29 @@ vi.mock("@/components/providers", () => ({
     bootstrap: {
       status: {
         _def: () => ({ path: ["bootstrap", "status"] }),
-        useQuery: () => ({
-          data: {
-            isFirstRun: false,
-            progress: mocks.onboardingCompleted
-              ? null
-              : {
-                  accountId: "a",
-                  runtimeId: "runtime",
-                  step: mocks.onboardingStep,
-                  revision: mocks.onboardingRevision,
-                  sources: mocks.onboardingSources ?? { github: false, gitlab: false, pat: false },
-                  draft: mocks.onboardingDraft ?? EMPTY_ONBOARDING_DRAFT,
-                },
-          },
-          isLoading: false,
-        }),
+        useQuery: (_input: undefined, options: { structuralSharing: StatusSharing }) => {
+          mocks.statusSharing = options.structuralSharing;
+          return {
+            data: {
+              isFirstRun: false,
+              progress: mocks.onboardingCompleted
+                ? null
+                : {
+                    accountId: "a",
+                    runtimeId: "runtime",
+                    step: mocks.onboardingStep,
+                    revision: mocks.onboardingRevision,
+                    sources: mocks.onboardingSources ?? {
+                      github: false,
+                      gitlab: false,
+                      pat: false,
+                    },
+                    draft: mocks.onboardingDraft ?? EMPTY_ONBOARDING_DRAFT,
+                  },
+            },
+            isLoading: false,
+          };
+        },
       },
       save: { useMutation: () => ({ mutateAsync: mocks.saveProgress }) },
       replaceOnboardingRuntime: { useMutation: () => ({ mutateAsync: vi.fn(), isPending: false }) },
@@ -515,6 +532,7 @@ vi.mock("@/components/providers", () => ({
     uncCloud: { prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) } },
     remoteCutover: {
       surfaces: {
+        _def: () => ({ path: ["remoteCutover", "surfaces"] }),
         useQuery: () => ({
           data: mocks.surfaces,
           isPending: false,
@@ -4184,6 +4202,45 @@ describe("onboarding repository choice", () => {
       await expect(settled).resolves.toBe("superseded");
       expect(mocks.statusSetData).not.toHaveBeenCalled();
       expect(mocks.statusRead).toHaveBeenCalledOnce();
+    });
+
+    it("keeps Project when a status read sent at Git answers after Skip saved it", async () => {
+      capturePage("git");
+      const sharing = mocks.statusSharing;
+      if (!sharing) throw new Error("The page passed no status settlement");
+      const client = new QueryClient();
+      const queryKey = [["bootstrap", "status"], { type: "query" }];
+      const git = { isFirstRun: false, progress: { ...progressAt(2, "git"), accountId: "a" } };
+      const project = {
+        isFirstRun: false,
+        progress: { ...progressAt(3, "project"), accountId: "a" },
+      };
+      client.setQueryData(queryKey, git);
+      // Returning to the tab at Git reads the status; its answer is computed at Git and held.
+      const focus = Promise.withResolvers<StatusFixture>();
+      const observer = new QueryObserver(client, {
+        queryKey,
+        queryFn: () => focus.promise,
+        structuralSharing: (cached, next) =>
+          sharing(cached as StatusFixture | undefined, next as StatusFixture),
+        staleTime: Infinity,
+      });
+      const unsubscribe = observer.subscribe(() => undefined);
+      const refreshed = observer.refetch();
+      // Skip saves, and its answer publishes the Project step.
+      client.setQueryData(queryKey, project);
+      focus.resolve(git);
+      await refreshed;
+      // The older answer landed last, and Project stays on screen with its draft.
+      expect(client.getQueryData(queryKey)).toStrictEqual(project);
+      expect(observer.getCurrentResult().data).toStrictEqual(project);
+      // Completion stands the same way: no progress read after it brings a step back.
+      const completed = { isFirstRun: false, progress: null };
+      client.setQueryData(queryKey, completed);
+      client.setQueryData(queryKey, project);
+      expect(client.getQueryData(queryKey)).toStrictEqual(completed);
+      unsubscribe();
+      client.clear();
     });
 
     it("never replaces a completed status with an older progress read", async () => {

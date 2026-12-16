@@ -9,7 +9,7 @@ import {
   reachabilityFetch,
   subscribeOnline,
 } from "@/lib/server-reachability";
-import { useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
 import { settleObservedReads } from "@/lib/authoritative-read";
 import { errorText } from "@/lib/error-text";
@@ -61,6 +61,21 @@ import {
 
 type Progress = NonNullable<RouterOutputs["bootstrap"]["status"]["progress"]>;
 type BootStatus = RouterOutputs["bootstrap"]["status"];
+
+/**
+ * Setup progress only moves forward, whichever read answers last: a status
+ * behind the cached progress revision keeps the cached one, and so does any
+ * progress once the page saw setup complete (`sawProgress` and none cached).
+ */
+function newestStatus(
+  cached: BootStatus | undefined,
+  next: BootStatus,
+  sawProgress: boolean,
+): BootStatus {
+  if (!cached || !next.progress) return next;
+  if (!cached.progress) return sawProgress ? cached : next;
+  return next.progress.revision < cached.progress.revision ? cached : next;
+}
 function projectRepository(
   progress: Progress,
   stagedToken: OnboardingStagedToken | null,
@@ -186,10 +201,23 @@ function OnboardingContent() {
   const session = authClient.useSession();
   const utils = trpc.useUtils();
   const queryClient = useQueryClient();
-  const boot = trpc.bootstrap.status.useQuery(undefined, { retry: false });
+  const progressRef = useRef<Progress | null>(null);
+  const boot = trpc.bootstrap.status.useQuery(undefined, {
+    retry: false,
+    // Every answer lands through here, a refresh's as well as a direct read's:
+    // an older status never replaces the progress this page already shows.
+    structuralSharing: (cached, next) =>
+      replaceEqualDeep(
+        cached,
+        newestStatus(
+          cached as BootStatus | undefined,
+          next as BootStatus,
+          progressRef.current !== null,
+        ),
+      ),
+  });
   const { mutateAsync: saveProgress } = trpc.bootstrap.save.useMutation();
   const replaceMutation = trpc.bootstrap.replaceOnboardingRuntime.useMutation();
-  const progressRef = useRef<Progress | null>(null);
   const progress = boot.data?.progress ?? null;
   const [externalRevision, setExternalRevision] = useState(0);
   const externalRevisionRef = useRef(0);

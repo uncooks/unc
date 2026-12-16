@@ -248,7 +248,7 @@ vi.mock("@/components/providers", () => {
         directory: { listAccountIntegrations: query },
         // Every scalar save first reads the served contract, which keeps the legacy rows.
         remoteCutover: {
-          surfaces: { cancel: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
+          surfaces: { fetch: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
         },
         client: {
           remoteCutover: {
@@ -302,6 +302,7 @@ vi.mock("@/components/providers", () => {
       // The served router has no project remotes procedures: the legacy rows render.
       remoteCutover: {
         surfaces: {
+          _def: () => ({ path: ["remoteCutover", "surfaces"] }),
           useQuery: () => ({
             data: { remotes: false, removal: false, branchEditing: false },
             isPending: false,
