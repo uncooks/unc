@@ -1,4 +1,4 @@
-import { CancelledError, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { getQueryKey } from "@trpc/react-query";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -32,32 +32,64 @@ export type RemoteWriteResult =
 export const UNCONFIRMED_REMOTE_CHANGE =
   "Couldn't confirm the change. Current settings are shown — check before trying again.";
 
-/** Invalidation alone joins a cold read, whose old default could then look fresh.
- * Cancel synchronously before starting the replacement, even without cached data. */
+// A cancelled warm retry restores its previous error. A failed replacement
+// also leaves isInvalidated set, so distinguish the two by their error counts.
+const retiredErrors = new WeakMap<object, number>();
+const retireDestination = {
+  predicate(query: Pick<Query, "state">) {
+    retiredErrors.set(query, query.state.errorUpdateCount);
+    return true;
+  },
+};
+
+// Cancel before invalidating: an inactive fetch can otherwise complete and
+// clear invalidation, and a cold observer can join the superseded request.
 export function refreshProjectDefault(utils: TrpcUtils, projectId: string) {
   const key = { id: projectId };
-  return Promise.all([utils.project.get.cancel(key), utils.project.get.invalidate(key)]);
+  return Promise.all([
+    utils.project.get.cancel(key),
+    utils.project.get.invalidate(key, retireDestination),
+  ]);
 }
 
-/** Destination reads can be cancelled by a signal or a local write. A cold
- * cancellation rejects, but a warm one can resolve with the reverted row.
- * Only consume the settled cache after invalidation has cleared, never that
- * return value. Without an observer the caller starts the replacement. */
+export function refreshWorkflowList(utils: TrpcUtils, projectId: string) {
+  const key = { projectId };
+  return Promise.all([
+    utils.workflow.list.cancel(key),
+    utils.workflow.list.invalidate(key, retireDestination),
+  ]);
+}
+
+function currentData<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  before?: { dataUpdateCount: number; errorUpdateCount: number },
+) {
+  const query = client.getQueryCache().find<T>({ queryKey });
+  if (!query) throw new Error("Destination is no longer available");
+  const { state } = query;
+  if (state.fetchStatus !== "idle") return;
+  if (state.status === "error") {
+    if (
+      state.errorUpdateCount <=
+      Math.max(retiredErrors.get(query) ?? 0, before?.errorUpdateCount ?? 0)
+    )
+      return;
+    throw state.error;
+  }
+  if (state.isInvalidated || state.dataUpdateCount <= (before?.dataUpdateCount ?? 0)) return;
+  if (!state.data) throw new Error("Destination is no longer available");
+  return state.data;
+}
+
 async function readFresh<T>(client: QueryClient, key: QueryKey, fetch: () => Promise<T>) {
   for (;;) {
-    const before = client.getQueryState(key)?.dataUpdateCount ?? 0;
-    try {
-      await fetch();
-    } catch (error) {
-      if (!(error instanceof CancelledError) || !error.revert) throw error;
-    }
-    const state = client.getQueryState<T>(key);
-    if (!state) throw new Error("Destination is no longer available");
-    if (state.fetchStatus !== "idle") continue;
-    if (state.status === "error") throw state.error ?? new Error("Destination read failed");
-    if (state.isInvalidated || state.dataUpdateCount === before) continue;
-    if (!state.data) throw new Error("Destination is no longer available");
-    return state.data;
+    const before = client.getQueryState(key);
+    // Either settlement can belong to a superseded request. Read the current
+    // error or data from the cache; without an observer we start the replacement.
+    await fetch().catch(() => undefined);
+    const data = currentData<T>(client, key, before);
+    if (data !== undefined) return data;
   }
 }
 
@@ -73,30 +105,30 @@ export function readWorkflowList(utils: TrpcUtils, client: QueryClient, projectI
   );
 }
 
-/** Read both halves of a move decision at one cache boundary. A workflow
- * refresh can finish (or start) while the repository is being checked. If
- * we have to wait for it, recheck the project too before choosing a product. */
-export async function readMoveDestination(
+type MoveDestination = {
+  workflows: inferRouterOutputs<AppRouter>["workflow"]["list"];
+  destinationProject: inferRouterOutputs<AppRouter>["project"]["get"];
+};
+
+/** Either answer can change while waiting for its peer. Check both again
+ * and dispatch in the same turn, with no promise boundary after the check. */
+export async function readMoveDestination<T>(
   utils: TrpcUtils,
   client: QueryClient,
   projectId: string,
+  decide: (destination: MoveDestination) => T,
 ) {
   const workflowsKey = getQueryKey(trpc.workflow.list, { projectId }, "query");
   const projectKey = getQueryKey(trpc.project.get, { id: projectId }, "query");
   for (;;) {
     await readWorkflowList(utils, client, projectId);
     await readCurrentProject(utils, client, projectId);
-    const workflows =
-      client.getQueryState<inferRouterOutputs<AppRouter>["workflow"]["list"]>(workflowsKey);
-    const project =
-      client.getQueryState<inferRouterOutputs<AppRouter>["project"]["get"]>(projectKey);
-    if (!workflows || !project) throw new Error("Destination is no longer available");
-    if (workflows.fetchStatus !== "idle" || project.fetchStatus !== "idle") continue;
-    if (workflows.status === "error" || project.status === "error")
-      throw workflows.error ?? project.error ?? new Error("Could not check the destination");
-    if (workflows.isInvalidated || project.isInvalidated) continue;
-    if (!workflows.data || !project.data) throw new Error("Destination is no longer available");
-    return { workflows: workflows.data, destinationProject: project.data };
+    const workflows = currentData<MoveDestination["workflows"]>(client, workflowsKey);
+    const destinationProject = currentData<MoveDestination["destinationProject"]>(
+      client,
+      projectKey,
+    );
+    if (workflows && destinationProject) return decide({ workflows, destinationProject });
   }
 }
 

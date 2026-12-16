@@ -19,6 +19,7 @@ import {
   refreshEligibility,
   refreshDefaultChecks,
   refreshProjectDefault,
+  refreshWorkflowList,
 } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
@@ -926,10 +927,6 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
-        // An imperative move can be the only reader. Invalidation alone
-        // leaves its warm, inactive request free to clear the stale mark.
-        add(utils.workflow.list.cancel({ projectId }));
-        add(utils.workflow.list.invalidate({ projectId }));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
         add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
@@ -954,9 +951,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
-        add(refreshDefaultChecks(utils, projectId));
         add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
-        add(refreshProjectDefault(utils, projectId));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
@@ -1110,12 +1105,14 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "workflowChanged":
-          pendingRef.current.workflowProjects.add(signal.projectId);
-          scheduleFlush();
-          break;
-
         case "roleChanged":
-          pendingRef.current.roleProjects.add(signal.projectId);
+          // A move may commit before the coalesced refresh, even without
+          // an observer. Retire each superseded decision input on receipt.
+          void trackResourceRead(
+            observeClientWork(refreshWorkflowList(utils, signal.projectId).then(() => undefined)),
+          );
+          if (signal.type === "roleChanged") pendingRef.current.roleProjects.add(signal.projectId);
+          else pendingRef.current.workflowProjects.add(signal.projectId);
           scheduleFlush();
           break;
 
@@ -1141,6 +1138,15 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
 
         case "projectChanged":
           cancelHistoricalBranchOpensForProject(signal.projectId);
+          // Fence branch verdicts before publishing the replacement default.
+          void trackResourceRead(
+            observeClientWork(
+              Promise.allSettled([
+                refreshDefaultChecks(utils, signal.projectId),
+                refreshProjectDefault(utils, signal.projectId),
+              ]).then(() => undefined),
+            ),
+          );
           void trackResourceRead(observeClientWork(invalidateListedProjectDoneReads(queryClient)));
           setLatestProjectChange({ projectId: signal.projectId, slug: signal.slug });
           pendingRef.current.projectProjects.add(signal.projectId);

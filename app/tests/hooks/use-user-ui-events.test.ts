@@ -478,11 +478,17 @@ describe("connection edge during visibility catch-up", () => {
       const { read, release } = f.holdRead(
         getQueryKey(trpc.project.get, { id: scope.projectId }, "query"),
       );
+      const list = f.holdRead(
+        getQueryKey(trpc.playbook.listForProject, { projectId: scope.projectId }, "query"),
+      );
       f.send({ type: "projectChanged", projectId: scope.projectId, slug: "renamed" });
       if (state === "in flight") await vi.advanceTimersByTimeAsync(200);
-      expect(read).toHaveBeenCalledTimes(state === "queued" ? 0 : 1);
+      expect(list.read).toHaveBeenCalledTimes(state === "queued" ? 0 : 1);
+      expect(read).toHaveBeenCalledOnce();
       expectEdge("live");
       f.visible();
+      expect(list.read).toHaveBeenCalledOnce();
+      list.release();
       expect(read).toHaveBeenCalledOnce();
       expectEdge("updating");
       release();
@@ -594,7 +600,7 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
-  it.each(["success", "failure"])(
+  it.each(["success", "failure", "before flush", "prior error"])(
     "replaces a warm unobserved workflow list mid-drag before deciding the move: %s",
     async (outcome) => {
       const projectId = scope.projectId;
@@ -607,17 +613,25 @@ describe("connection edge during visibility catch-up", () => {
       const key = getQueryKey(trpc.workflow.list, { projectId }, "query");
       const warm = ["archived", "remaining"];
       f.queryClient.setQueryData(key, warm);
+      if (outcome === "prior error") {
+        await expect(
+          f.queryClient.fetchQuery({
+            queryKey: key,
+            queryFn: () => Promise.reject(new Error("prior failure")),
+          }),
+        ).rejects.toThrow("prior failure");
+        expect(f.queryClient.getQueryData(key)).toEqual(warm);
+      }
       const create = vi.fn();
       const refused = vi.fn();
-      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId).then(
-        create,
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
         refused,
       );
       await settle();
       expect(f.queryClient.getQueryCache().find({ queryKey: key })?.getObserversCount()).toBe(0);
       expect(fetchWorkflows).toHaveBeenCalledOnce();
       f.send({ type: "workflowChanged", projectId });
-      await vi.advanceTimersByTimeAsync(200);
+      if (outcome === "success" || outcome === "failure") await vi.advanceTimersByTimeAsync(200);
       previous.resolve(warm);
       await settle();
       expect(fetchWorkflows).toHaveBeenCalledTimes(2);
@@ -645,6 +659,89 @@ describe("connection edge during visibility catch-up", () => {
   );
 
   it.each(["success", "failure"])(
+    "discards an invalidated background error while the companion project is held: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const project = Promise.withResolvers<string>();
+      const replacement = Promise.withResolvers<string[]>();
+      const workflows = vi
+        .fn(() => replacement.promise)
+        .mockResolvedValueOnce(["archived", "remaining"]);
+      const f = providerHarness(() => project.promise, workflows);
+      const key = getQueryKey(trpc.workflow.list, { projectId }, "query");
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
+        refused,
+      );
+      await settle();
+      expect(
+        f.queryClient.getQueryState(getQueryKey(trpc.project.get, { id: projectId }, "query"))
+          ?.fetchStatus,
+      ).toBe("fetching");
+      await expect(
+        f.queryClient.fetchQuery({
+          queryKey: key,
+          queryFn: () => Promise.reject(new Error("background failure")),
+        }),
+      ).rejects.toThrow("background failure");
+      f.send({ type: "workflowChanged", projectId });
+      project.resolve("attached");
+      await settle();
+      expect(workflows).toHaveBeenCalledTimes(2);
+      expect(refused).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") replacement.reject(new Error("current failure"));
+      else replacement.resolve(["remaining"]);
+      await decision;
+      if (outcome === "failure") {
+        expect(refused).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ message: "current failure" }),
+        );
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith({
+          workflows: ["remaining"],
+          destinationProject: "attached",
+        });
+        expect(refused).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("replaces successive default replies before the flush", async () => {
+    const id = scope.projectId;
+    const first = Promise.withResolvers<string>();
+    const second = Promise.withResolvers<string>();
+    const third = Promise.withResolvers<string>();
+    const read = vi
+      .fn(() => third.promise)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const f = providerHarness(read, () => Promise.resolve(["workflow"]));
+    f.queryClient.setQueryData(getQueryKey(trpc.project.get, { id }, "query"), "initial");
+    const create = vi.fn();
+    const decision = readMoveDestination(trpc.useUtils(), f.queryClient, id, create);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    f.send({ type: "projectChanged", projectId: id, slug: "second" });
+    first.resolve("superseded");
+    await settle();
+    expect(read).toHaveBeenCalledTimes(2);
+    f.send({ type: "projectChanged", projectId: id, slug: "third" });
+    second.resolve("also superseded");
+    await settle();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(create).not.toHaveBeenCalled();
+    third.resolve("current");
+    await decision;
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      workflows: ["workflow"],
+      destinationProject: "current",
+    });
+  });
+
+  it.each(["success", "failure"])(
     "rechecks both move inputs across alternating changes: %s",
     async (outcome) => {
       const projectId = scope.projectId;
@@ -659,8 +756,7 @@ describe("connection edge during visibility catch-up", () => {
       const f = providerHarness(readProject, readWorkflows);
       const create = vi.fn();
       const refused = vi.fn();
-      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId).then(
-        create,
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
         refused,
       );
       await settle();
@@ -789,6 +885,8 @@ describe("connection edge during visibility catch-up", () => {
     );
     f.visible();
     f.send({ type: "projectChanged", projectId, slug: "project" });
+    expect(check.read).toHaveBeenCalledOnce();
+    expect(pinned.read).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).not.toHaveBeenCalled();
