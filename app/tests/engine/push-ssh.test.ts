@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { sealTestSecret } from "../helpers/secrets";
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
@@ -8,11 +9,14 @@ import {
   events,
   gitPushRequests,
   projectBranchRules,
+  projects,
+  remoteBranchRules,
   secrets,
   taskEffects,
   tasks,
 } from "@/server/db/schema";
 import { SIGNED_COMMITS_REQUIRED } from "@/lib/connection-label";
+import { insertProjectRemote } from "@/server/git/project-remotes";
 import { pushCoordinatorWithSshKey } from "@/server/engine/push";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask as scaffoldTaskFixture } from "../helpers/fixtures";
@@ -122,7 +126,14 @@ describe("pushCoordinatorWithSshKey", () => {
         pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "SECRET-ADVISORY-SSH")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "SECRET-ADVISORY-SSH",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         ),
       ).rejects.toThrow(/separate development task created by a project member/i);
 
@@ -143,7 +154,12 @@ describe("pushCoordinatorWithSshKey", () => {
           "-----BEGIN OPENSSH PRIVATE KEY-----\nMOCK-FAKE-KEY\n-----END OPENSSH PRIVATE KEY-----\n";
 
         if (target) await installTestCodeTarget(db, s.taskId);
-        const sealedSecret = await sealTestSecret(db, s.accountId, SECRET);
+        const sealedSecret = await sealTestSecret(
+          db,
+          s.accountId,
+          SECRET,
+          sshKeyBinding("https://github.com/o/r"),
+        );
         await pushCoordinatorWithSshKey(db, s.taskId, sealedSecret.envelope);
 
         // Runtime command was sent with the GitPushSsh variant.
@@ -192,13 +208,107 @@ describe("pushCoordinatorWithSshKey", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            s.accountId,
+            "key-bytes",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
 
       expect(vi.mocked(sendRuntimeCommand)).toHaveBeenCalledTimes(1);
       const taskAfter = await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1);
       // dirty should remain (or become) false.
       expect(taskAfter[0]?.dirty).toBe(false);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    "exact",
+    "sibling remote",
+    "wrong forge ID",
+    "other branch",
+    "false",
+    "absent",
+  ] as const)("uses only the pinned route's affirmative signed policy: %s", async (policy) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldSshTask(db);
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          state: "attached",
+          accountId: s.accountId,
+          projectId: s.projectId,
+          gitProvider: route.verifiedOwner.provider,
+          repoUrl: route.repoUrl,
+          origin: route.verifiedOwner.forgeOrigin,
+          forgeRepoId: route.verifiedOwner.repositoryId,
+          defaultBranch: "main",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({ remoteId: remote.id, baseBranch: "main" })
+        .where(eq(tasks.id, s.taskId));
+      await db
+        .update(projects)
+        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
+        .where(eq(projects.id, s.projectId));
+      await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+      if (policy !== "absent") {
+        const policyRemote =
+          policy === "sibling remote"
+            ? await db.transaction((tx) =>
+                insertProjectRemote(tx, {
+                  state: "attached",
+                  accountId: s.accountId,
+                  projectId: s.projectId,
+                  gitProvider: route.verifiedOwner.provider,
+                  name: "sibling",
+                  repoUrl: "https://github.com/o/sibling",
+                  origin: route.verifiedOwner.forgeOrigin,
+                  forgeRepoId: "8",
+                  defaultBranch: "main",
+                }),
+              )
+            : remote;
+        await db.insert(remoteBranchRules).values({
+          projectId: s.projectId,
+          remoteId: policyRemote.id,
+          forgeRepoId:
+            policy === "wrong forge ID"
+              ? "99"
+              : policy === "sibling remote"
+                ? "8"
+                : route.verifiedOwner.repositoryId,
+          branch: policy === "other branch" ? "release" : "main",
+          requiresSignedCommits: policy !== "false",
+          checkedAt: new Date(),
+        });
+      }
+      const { envelope } = await sealTestSecret(
+        db,
+        s.accountId,
+        "key",
+        sshKeyBinding(route.repoUrl),
+      );
+      const push = pushCoordinatorWithSshKey(db, s.taskId, envelope);
+      if (policy === "exact") {
+        await expect(push).rejects.toMatchObject({
+          name: "RepoNotReadyError",
+          problems: [{ code: SIGNED_COMMITS_REQUIRED }],
+        });
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } else {
+        await expect(push).resolves.toBeUndefined();
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
+          expect.objectContaining({ type: "GitPushSsh", repoUrl: route.repoUrl }),
+        ]);
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -219,7 +329,14 @@ describe("pushCoordinatorWithSshKey", () => {
         await pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "key-bytes",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         );
         expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type)).toEqual([
           "GitPushSsh",
@@ -251,7 +368,14 @@ describe("pushCoordinatorWithSshKey", () => {
         const push = pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "key-bytes",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         );
         await expect(push).rejects.toThrow("Branch main requires signed commits");
         await expect(push).rejects.toMatchObject({
@@ -304,7 +428,14 @@ describe("pushCoordinatorWithSshKey", () => {
         await pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+          (
+            await sealTestSecret(
+              db,
+              s.accountId,
+              "key-bytes",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         );
         expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type)).toEqual([
           "GitPushSsh",
@@ -326,7 +457,14 @@ describe("pushCoordinatorWithSshKey", () => {
           pushCoordinatorWithSshKey(
             db,
             s.taskId,
-            (await sealTestSecret(db, s.accountId, "key-bytes")).envelope,
+            (
+              await sealTestSecret(
+                db,
+                s.accountId,
+                "key-bytes",
+                sshKeyBinding("https://github.com/o/r"),
+              )
+            ).envelope,
           ),
         ).rejects.toThrow("code_target_repository_mismatch");
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
@@ -345,7 +483,8 @@ describe("pushCoordinatorWithSshKey", () => {
         pushCoordinatorWithSshKey(
           db,
           s.taskId,
-          (await sealTestSecret(db, s.accountId, "key")).envelope,
+          (await sealTestSecret(db, s.accountId, "key", sshKeyBinding("https://github.com/o/r")))
+            .envelope,
         ),
       ).rejects.toThrow(/runtime/i);
       expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
@@ -360,7 +499,12 @@ describe("pushCoordinatorWithSshKey", () => {
       const s = await scaffoldSshTask(db);
 
       const KEY = "SECRET-SSH-KEY-SENTINEL-XYZ";
-      const sealedKey = await sealTestSecret(db, s.accountId, KEY);
+      const sealedKey = await sealTestSecret(
+        db,
+        s.accountId,
+        KEY,
+        sshKeyBinding("https://github.com/o/r"),
+      );
       await pushCoordinatorWithSshKey(db, s.taskId, sealedKey.envelope);
       const stored = await db.select().from(secrets).where(eq(secrets.accountId, s.accountId));
       expect(stored.map((row) => row.name)).toEqual(["git_token"]);

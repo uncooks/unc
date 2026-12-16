@@ -265,7 +265,7 @@ async function confirm(
   lock?: () => Promise<void>,
 ) {
   if (!prepared.handle) {
-    await lockRemoteCoverage(tx, prepared.accountId, lock);
+    await lockRemoteCoverage(tx, prepared.accountId, { sessionGate: lock });
     return prepared.preview;
   }
   try {
@@ -364,7 +364,7 @@ async function change(
   const { accountId, projectId, remoteId, version } = input;
   const blockers = await db.transaction(async (tx) => {
     const lock = () => lockRemoteActor(tx, accountId, userId);
-    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, lock);
+    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
     else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);

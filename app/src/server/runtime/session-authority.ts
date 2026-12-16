@@ -75,10 +75,14 @@ export interface SessionAuthority {
   /** FOR SHARE re-read; call before taking any owner-row lock in a transaction. */
   assertHeld(
     tx: AppDbOrTx,
-    options?: { readReceiptCounter?: true },
+    options?: { readReceiptCounter?: true; nonWaiting?: true },
   ): Promise<RuntimeAuthoritySnapshot> | Promise<void>;
   /** Short transaction wrapper that locks authority before invoking the write. */
-  runFenced<T>(db: AppDb, fn: (tx: AppDbOrTx) => Promise<T>): Promise<T | undefined>;
+  runFenced<T>(
+    db: AppDb,
+    fn: (tx: AppDbOrTx) => Promise<T>,
+    options?: { nonWaiting?: true },
+  ): Promise<T | undefined>;
 }
 
 export function sessionAuthority(
@@ -104,7 +108,12 @@ export function sessionAuthority(
         admissions.set(tx, admitted);
         return held;
       }
-      const gates = await lockRuntimeAuthorityGates(tx, [runtimeId]);
+      const gates = await lockRuntimeAuthorityGates(
+        tx,
+        [runtimeId],
+        "share",
+        options?.nonWaiting ? { noWait: true } : undefined,
+      );
       if (!gates.includes(runtimeId)) throw superseded();
       // A separate statement observes a takeover committed while gate acquisition waited.
       const rows = await tx
@@ -153,10 +162,14 @@ export function sessionAuthority(
       }
       return snapshot;
     },
-    async runFenced<T>(db: AppDb, fn: (tx: AppDbOrTx) => Promise<T>): Promise<T | undefined> {
+    async runFenced<T>(
+      db: AppDb,
+      fn: (tx: AppDbOrTx) => Promise<T>,
+      options?: { nonWaiting?: true },
+    ): Promise<T | undefined> {
       try {
         return await db.transaction(async (tx) => {
-          await authority.assertHeld(tx);
+          await authority.assertHeld(tx, options);
           return withPostcommitPublicationAuthority(tx, authority, () => fn(tx));
         });
       } catch (error) {
