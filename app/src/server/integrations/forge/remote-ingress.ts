@@ -12,7 +12,6 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
-import { legacyOriginId } from "@/server/git/legacy-authority";
 import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
 import type {
   RemoteHookAdmittedDelivery,
@@ -27,10 +26,10 @@ import {
   forgeRoutingAttemptId,
   readForgeRepositoryDefaultProject,
 } from "../routing/admission";
+import { readForgeMutationOrigin } from "../routing/mutation-origin";
 import type { NormalizedOccurrence } from "../routing/registry";
 import {
   forgeConnectionKey,
-  forgeFrozenAuthoritySchema,
   forgePayloadSchema,
   forgeRemoteSubscriptionConfigSchema,
   forgeRepositorySchema,
@@ -45,18 +44,22 @@ import {
   isForgeRemoteActivated,
   matchesForgeRemoteSubscription,
   prepareForgeRemoteAuthority,
-  resolveRetainedForgeRemoteAuthority,
   revalidateForgeRemoteAuthority,
 } from "./remote-authority";
 import {
-  forgeRoutingEvidenceSchema,
   forgeRoutingSnapshotSchema,
   type ForgeRoutingEvidence,
   type ForgeRoutingSnapshot,
 } from "./remote-ingress-contracts";
-import { lockForgeCanonicalRouting, readForgeCanonicalOwner } from "./remote-routing-owner";
+import {
+  lockForgeCanonicalRouting,
+  readForgeCanonicalOwner,
+  sameForgeRoutingRepository as sameRepository,
+  verifyRetainedForgeRoutingOrigin,
+} from "./remote-routing-owner";
 import { identifyForgePrOwner } from "./routing-types";
 import { stageForgeRepositoryFact } from "./state-facts";
+import { forgeSemanticContentHash } from "./semantic-content";
 
 type Routing = ForgeRoutingEvidence["routing"];
 
@@ -66,17 +69,6 @@ function connectionOf(authority: ForgeRemoteAuthority) {
     provider: authority.provider,
     connectionKey: forgeConnectionKey(authority.provider, authority.config),
   };
-}
-
-function sameRepository(
-  left: Pick<ForgeRemoteAuthority, "provider" | "repository">,
-  right: Pick<ForgeRemoteAuthority, "provider" | "repository">,
-) {
-  return (
-    left.provider === right.provider &&
-    left.repository.id === right.repository.id &&
-    new URL(left.repository.url).origin === new URL(right.repository.url).origin
-  );
 }
 
 function normalizationRepository(input: RemoteHookRetryEnvelope, authority: ForgeRemoteAuthority) {
@@ -248,39 +240,6 @@ async function frozenSubscriptions(
   });
 }
 
-async function readOriginalProject(
-  tx: Tx,
-  source: ForgeRemoteAuthority,
-  occurrence: NormalizedOccurrence,
-) {
-  if (occurrence.eventClass !== "input_mutation" || !occurrence.subjectKey) return null;
-  const rows = await tx
-    .select({
-      frozen: integrationInbox.accessTarget,
-      selected: integrationInboxDeliveries.createProjectId,
-      destination: integrationInboxDeliveries.destinationProjectId,
-    })
-    .from(integrationInboxDeliveries)
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-    .where(
-      and(
-        eq(integrationInbox.accountId, source.accountId),
-        eq(integrationInbox.provider, source.provider),
-        eq(integrationInbox.subjectKey, occurrence.subjectKey),
-        inArray(integrationInbox.eventClass, ["fresh", "state_fact"]),
-      ),
-    )
-    .orderBy(asc(integrationInboxDeliveries.admittedAt), asc(integrationInboxDeliveries.id));
-  const selected = new Set<string>();
-  for (const row of rows) {
-    const prior = forgeRoutingEvidenceSchema.safeParse(row.frozen.frozen);
-    const projectId = row.destination ?? row.selected;
-    if (projectId && prior.success && sameRepository(prior.data.authority, source))
-      selected.add(projectId);
-  }
-  return selected.size > 1 ? { refused: "ambiguous_owner" } : ([...selected][0] ?? null);
-}
-
 async function freezeRouting(
   tx: Tx,
   occurrence: NormalizedOccurrence,
@@ -343,18 +302,20 @@ async function freezeRouting(
   let { createProjectId, projectRefusal } = overflow
     ? { createProjectId: null, projectRefusal: "too_many_forge_destinations" }
     : await selectCreationProject(tx, occurrence, source, designation, eligibleProjectIds);
-  if (owner || ownerRefusal) {
+  const original = await readForgeMutationOrigin(tx, occurrence, source);
+  if (original && typeof original !== "string") {
+    createProjectId = null;
+    ownerRefusal = original.refused;
+  } else if (owner || ownerRefusal) {
     createProjectId =
       occurrence.eventClass === "input_mutation" ? (owner?.projectId ?? null) : null;
-  } else {
-    const original = await readOriginalProject(tx, source, occurrence);
-    if (typeof original === "string") {
-      createProjectId = original;
-      projectRefusal = null;
-    } else if (original) {
+    if (original && original !== owner?.projectId) {
       createProjectId = null;
-      ownerRefusal = original.refused;
+      ownerRefusal = "owner_changed";
     }
+  } else if (original) {
+    createProjectId = original;
+    projectRefusal = null;
   }
   if (createProjectId && !destinations.has(createProjectId)) {
     createProjectId = null;
@@ -412,13 +373,13 @@ async function firstBind(
   const observedRepository = normalizationRepository(input, authority);
   // Hash the legacy-compatible web URL projection, but persist the exact
   // attached repository for permission checks, enrichment and routing.
-  const observedHashes =
+  const observedOccurrences =
     observedRepository.url !== authority.repository.url
       ? new Map(
           normalize(input.event, input.payload, {
             ...context,
             authority: { ...authority, repository: observedRepository },
-          }).map((item) => [item.occurrenceId, item.payloadHash]),
+          }).map((item) => [item.occurrenceId, item]),
         )
       : null;
   const occurrences: ForgeRoutingSnapshot["occurrences"] = [];
@@ -436,6 +397,7 @@ async function firstBind(
       input.source.kind === "direct"
         ? ["direct", input.target.remoteId]
         : ["installation", input.source.installationId];
+    const observed = observedOccurrences?.get(item.occurrenceId) ?? item;
     occurrences.push({
       occurrenceId: forgeRoutingAttemptId([
         input.target.accountId,
@@ -445,7 +407,7 @@ async function firstBind(
         input.deliveryId,
         item.occurrenceId,
       ]),
-      payloadHash: observedHashes?.get(item.occurrenceId) ?? item.payloadHash,
+      payloadHash: observed.payloadHash,
       eventClass: item.eventClass,
       envelope: { ...item.envelope, provider: authority.provider },
       payload,
@@ -456,7 +418,14 @@ async function firstBind(
       subjectRevision: item.subjectRevision,
       isDelete: item.isDelete,
       reopenAuthority: item.reopenAuthority,
-      routing: await freezeRouting(tx, item, authority, discovery),
+      routing: {
+        ...(await freezeRouting(tx, item, authority, discovery)),
+        semanticHash: forgeSemanticContentHash({
+          payload: observed.payload,
+          actor: observed.envelope.actor,
+          eventType: observed.envelope.type,
+        }),
+      },
     });
   }
   return forgeRoutingSnapshotSchema.parse({ version: 1, authority, occurrences });
@@ -549,12 +518,18 @@ export async function readHistoricalForgeRoutingWinner(
   tx: Tx,
   evidence: ForgeRoutingEvidence,
   payloadHash: string,
+  semanticHash: string | undefined,
 ) {
   const { authority, routing } = evidence;
   assertRemoteCoverageHeld(tx, authority.accountId);
   const rows = await tx
     .select({
       receiptId: integrationReceipts.id,
+      receiptHash: integrationReceipts.payloadHash,
+      inboxHash: integrationInbox.payloadHash,
+      payload: integrationInbox.payload,
+      actor: integrationInbox.actor,
+      eventType: integrationInbox.eventType,
       taskId: tasks.id,
       projectId: tasks.projectId,
       remoteId: tasks.remoteId,
@@ -575,26 +550,25 @@ export async function readHistoricalForgeRoutingWinner(
         eq(integrationReceipts.accountId, authority.accountId),
         eq(integrationReceipts.provider, authority.provider),
         eq(integrationReceipts.occurrenceId, routing.semanticId),
-        eq(integrationReceipts.payloadHash, payloadHash),
         eq(integrationInbox.occurrenceId, routing.semanticId),
-        eq(integrationInbox.payloadHash, payloadHash),
+        eq(integrationInbox.accountId, authority.accountId),
+        eq(integrationInbox.provider, authority.provider),
+        eq(integrationInbox.connectionKey, integrationReceipts.connectionKey),
+        eq(integrationInboxDeliveries.taskId, tasks.id),
+        eq(integrationInboxDeliveries.destinationProjectId, tasks.projectId),
         eq(integrationInboxDeliveries.status, "settled"),
         inArray(integrationReceipts.decision, ["created", "followup"]),
       ),
     )
     .orderBy(asc(integrationReceipts.createdAt), asc(integrationReceipts.id));
   for (const row of rows) {
-    const legacy = forgeFrozenAuthoritySchema.safeParse(row.accessTarget.frozen);
     if (
-      !legacy.success ||
-      !sameRepository(legacy.data, authority) ||
-      forgeConnectionKey(legacy.data.provider, legacy.data.config) !== row.connectionKey
+      row.receiptHash !== row.inboxHash ||
+      (row.receiptHash !== payloadHash &&
+        (!semanticHash || forgeSemanticContentHash(row) !== semanticHash))
     )
       continue;
-    const owner = { accountId: authority.accountId, projectId: row.projectId };
-    const remoteId = legacyOriginId(owner);
-    if (row.remoteId !== null && row.remoteId !== remoteId) continue;
-    if (await resolveRetainedForgeRemoteAuthority(tx, { ...owner, remoteId }, legacy.data))
+    if (await verifyRetainedForgeRoutingOrigin(tx, authority, row))
       return { receiptId: row.receiptId, taskId: row.taskId };
   }
   return null;

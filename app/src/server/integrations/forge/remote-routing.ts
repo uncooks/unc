@@ -2,7 +2,13 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { CandidateSnapshot } from "@/server/db/json-types";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
-import { integrationReceipts, projectSubscriptions, tasks } from "@/server/db/schema";
+import {
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  projectSubscriptions,
+  tasks,
+} from "@/server/db/schema";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
@@ -10,6 +16,7 @@ import type { AuthorityCheck, InboxDelivery, InboxOccurrence } from "../routing/
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
 import { readHistoricalForgeRoutingWinner } from "./remote-ingress";
+import { forgeSemanticContentHash } from "./semantic-content";
 import {
   forgeConnectionKey,
   forgeRemoteSubscriptionConfigSchema,
@@ -188,10 +195,11 @@ export function forgeTaskPinMatches(
 interface RoutingWinner {
   evidence: ForgeRoutingEvidence;
   hash: string;
+  version: 1 | 2;
 }
 const reservation = new WeakMap<Tx, Map<string, RoutingWinner>>();
 const semanticAliasSchema = z.strictObject({
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   receiptId: z.uuid(),
   projectId: z.string().min(1),
   remoteId: z.string().min(1),
@@ -210,6 +218,43 @@ function semanticKey(evidence: ForgeRoutingEvidence) {
     connectionKey: forgeRoutingRepositoryKey(evidence.authority),
     occurrenceId: evidence.routing.semanticId,
   };
+}
+
+async function readRetainedAliasContent(
+  tx: Tx,
+  winner: typeof integrationReceipts.$inferSelect,
+  alias: z.infer<typeof semanticAliasSchema>,
+) {
+  const [original] = await tx
+    .select({
+      actor: integrationInbox.actor,
+      eventType: integrationInbox.eventType,
+      payload: integrationInbox.payload,
+      frozen: integrationInbox.accessTarget,
+    })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+    .where(
+      and(
+        eq(integrationInboxDeliveries.receiptId, alias.receiptId),
+        eq(integrationInboxDeliveries.status, "settled"),
+        eq(integrationInboxDeliveries.destinationProjectId, alias.projectId),
+        eq(integrationInboxDeliveries.taskId, winner.taskId ?? ""),
+        eq(integrationInbox.accountId, winner.accountId),
+        eq(integrationInbox.provider, winner.provider),
+        eq(integrationInbox.payloadHash, winner.payloadHash),
+      ),
+    );
+  if (!original) return undefined;
+  const evidence = forgeRoutingEvidenceSchema.safeParse(original.frozen.frozen);
+  if (
+    !evidence.success ||
+    forgeRoutingRepositoryKey(evidence.data.authority) !== winner.connectionKey ||
+    evidence.data.routing.semanticId !== winner.occurrenceId ||
+    frozenForgeDestination(evidence.data, alias.projectId)?.anchor.remoteId !== alias.remoteId
+  )
+    return undefined;
+  return evidence.data.routing.semanticHash ?? forgeSemanticContentHash(original);
 }
 
 /** Merely observes the current winner; no unsuccessful attempt claims an alias. */
@@ -233,18 +278,27 @@ export async function prepareForgeRoutingWinner(
         eq(integrationReceipts.occurrenceId, key.occurrenceId),
       ),
     );
+  const semanticHash = evidence.routing.semanticHash ?? forgeSemanticContentHash(inbox);
   if (winner) {
-    if (
-      !semanticAliasSchema.safeParse(winner.actionResult).success ||
-      winner.payloadHash !== inbox.payloadHash
-    )
-      throw new RoutingRefusal("forge_occurrence_conflict");
+    const alias = semanticAliasSchema.safeParse(winner.actionResult).data;
+    const matches =
+      alias?.version === 2
+        ? semanticHash !== undefined && winner.payloadHash === semanticHash
+        : alias?.version === 1 &&
+          (winner.payloadHash === inbox.payloadHash ||
+            (semanticHash !== undefined &&
+              semanticHash === (await readRetainedAliasContent(tx, winner, alias))));
+    if (!matches) throw new RoutingRefusal("forge_occurrence_conflict");
     throw new ForgeSemanticDuplicate();
   }
-  if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash))
+  if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
     throw new ForgeSemanticDuplicate();
   const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
-  winners.set(delivery.id, { evidence, hash: inbox.payloadHash });
+  winners.set(delivery.id, {
+    evidence,
+    hash: semanticHash ?? inbox.payloadHash,
+    version: semanticHash === undefined ? 1 : 2,
+  });
   reservation.set(tx, winners);
 }
 
@@ -266,7 +320,7 @@ export async function commitForgeRoutingWinner(
     taskId,
     decision: "deduped",
     actionResult: {
-      version: 1,
+      version: winner.version,
       receiptId: delivery.receiptId,
       projectId,
       remoteId: destination.anchor.remoteId,

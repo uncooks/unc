@@ -1,9 +1,22 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { integrationSubjects, taskSubscriptions } from "@/server/db/schema";
+import {
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationSubjects,
+  taskSubscriptions,
+  tasks,
+} from "@/server/db/schema";
+import { legacyOriginId } from "@/server/git/legacy-authority";
 import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
-import type { ForgeRemoteAuthority } from "./contracts";
+import {
+  forgeConnectionKey,
+  forgeFrozenAuthoritySchema,
+  parseForgeConnectionKey,
+  type ForgeRemoteAuthority,
+} from "./contracts";
+import { resolveRetainedForgeRemoteAuthority } from "./remote-authority";
 import { jsonValueSchema } from "@/lib/json-value";
 
 interface SubjectKeys {
@@ -89,6 +102,119 @@ export async function readForgeConversationClaims(
   });
 }
 
+export function sameForgeRoutingRepository(
+  left: Pick<ForgeRemoteAuthority, "provider" | "repository">,
+  right: Pick<ForgeRemoteAuthority, "provider" | "repository">,
+) {
+  return (
+    left.provider === right.provider &&
+    left.repository.id === right.repository.id &&
+    repositoryCoordinates(left.repository.url).origin ===
+      repositoryCoordinates(right.repository.url).origin
+  );
+}
+
+/** A scalar connection key or matching provider object by itself is not migration evidence. */
+export async function verifyRetainedForgeRoutingOrigin(
+  tx: Tx,
+  authority: ForgeRemoteAuthority,
+  row: {
+    accessTarget: (typeof integrationInbox.$inferSelect)["accessTarget"];
+    connectionKey: string;
+    projectId: string;
+    remoteId?: string | null;
+  },
+) {
+  const legacy = forgeFrozenAuthoritySchema.safeParse(row.accessTarget.frozen);
+  if (
+    !legacy.success ||
+    !sameForgeRoutingRepository(legacy.data, authority) ||
+    forgeConnectionKey(legacy.data.provider, legacy.data.config) !== row.connectionKey
+  )
+    return false;
+  const owner = { accountId: authority.accountId, projectId: row.projectId };
+  const remoteId = legacyOriginId(owner);
+  return (
+    (row.remoteId == null || row.remoteId === remoteId) &&
+    Boolean(await resolveRetainedForgeRemoteAuthority(tx, { ...owner, remoteId }, legacy.data))
+  );
+}
+
+type Subject = typeof integrationSubjects.$inferSelect;
+
+/** The committing caller holds the shared repository subject lock. Keep the legacy slot
+ * in place so the original delivery, revision and pending input retain their identity. */
+export async function readForgeRoutingSubject(
+  tx: Tx,
+  authority: ForgeRemoteAuthority,
+  subjectKey: string | null | undefined,
+): Promise<{ subject: Subject; legacy: boolean } | { refused: string } | null> {
+  if (!subjectKey) return null;
+  const namespace = forgeRoutingRepositoryKey(authority);
+  const rows = await tx
+    .select({
+      subject: integrationSubjects,
+      original: {
+        accountId: integrationInbox.accountId,
+        provider: integrationInbox.provider,
+        connectionKey: integrationInbox.connectionKey,
+        subjectKey: integrationInbox.subjectKey,
+        eventClass: integrationInbox.eventClass,
+        accessTarget: integrationInbox.accessTarget,
+      },
+      originalTaskId: integrationInboxDeliveries.taskId,
+      originalDestination: integrationInboxDeliveries.destinationProjectId,
+      originalSelection: integrationInboxDeliveries.createProjectId,
+      ownerProject: tasks.projectId,
+      ownerRemote: tasks.remoteId,
+    })
+    .from(integrationSubjects)
+    .leftJoin(
+      integrationInboxDeliveries,
+      eq(integrationSubjects.canonicalDeliveryId, integrationInboxDeliveries.id),
+    )
+    .leftJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+    .leftJoin(tasks, eq(integrationSubjects.taskId, tasks.id))
+    .where(
+      and(
+        eq(integrationSubjects.accountId, authority.accountId),
+        eq(integrationSubjects.provider, authority.provider),
+        eq(integrationSubjects.subjectKey, subjectKey),
+      ),
+    );
+  let resolved: { subject: Subject; legacy: boolean } | null = null;
+  for (const row of rows) {
+    const { subject, original } = row;
+    const legacy = subject.connectionKey !== namespace;
+    if (legacy) {
+      if (!parseForgeConnectionKey(authority.provider, subject.connectionKey)) continue;
+      const frozen = forgeFrozenAuthoritySchema.safeParse(original?.accessTarget.frozen);
+      if (frozen.success && !sameForgeRoutingRepository(frozen.data, authority)) continue;
+      const projectId = row.originalDestination ?? row.originalSelection;
+      if (
+        !original ||
+        original.accountId !== authority.accountId ||
+        original.provider !== authority.provider ||
+        original.connectionKey !== subject.connectionKey ||
+        original.subjectKey !== subjectKey ||
+        (original.eventClass !== "fresh" && original.eventClass !== "state_fact") ||
+        !projectId ||
+        (subject.taskId &&
+          (row.originalTaskId !== subject.taskId || row.ownerProject !== projectId)) ||
+        !(await verifyRetainedForgeRoutingOrigin(tx, authority, {
+          ...original,
+          projectId,
+          remoteId: row.ownerRemote,
+        }))
+      )
+        return { refused: "subject_origin_unverified" };
+    }
+    if (resolved) return { refused: "ambiguous_owner" };
+    resolved = { subject, legacy };
+  }
+  return resolved;
+}
+
 export async function readForgeCanonicalOwner(
   tx: Tx,
   authority: ForgeRemoteAuthority,
@@ -96,19 +222,9 @@ export async function readForgeCanonicalOwner(
 ): Promise<{ taskId: string } | { refused: string } | null> {
   const claims = await readForgeConversationClaims(tx, authority, keys.conversationKey);
   const owners = new Set(claims.map((row) => row.taskId));
-  if (keys.subjectKey) {
-    const subjects = await tx
-      .select({ taskId: integrationSubjects.taskId })
-      .from(integrationSubjects)
-      .where(
-        and(
-          eq(integrationSubjects.accountId, authority.accountId),
-          eq(integrationSubjects.provider, authority.provider),
-          eq(integrationSubjects.subjectKey, keys.subjectKey),
-        ),
-      );
-    for (const row of subjects) if (row.taskId) owners.add(row.taskId);
-  }
+  const result = await readForgeRoutingSubject(tx, authority, keys.subjectKey);
+  if (result && "refused" in result) return result;
+  if (result?.subject.taskId) owners.add(result.subject.taskId);
   if (owners.size > 1) return { refused: "ambiguous_owner" };
   const taskId = owners.values().next().value;
   return taskId ? { taskId } : null;
