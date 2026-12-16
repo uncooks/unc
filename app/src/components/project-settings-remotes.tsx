@@ -633,7 +633,9 @@ function RemoteBranchEditor({
     <SettingsRow label="Default branch" htmlFor={id} description={description}>
       <div
         className="min-w-0"
-        onInputCapture={() => {
+        // Bubble phase, batched with the field's own change. A capture-phase update
+        // re-renders the field between React's two passes and drops the keystroke.
+        onInput={() => {
           setNotice(null);
         }}
       >

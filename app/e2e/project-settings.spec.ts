@@ -2856,17 +2856,20 @@ test.describe("Project settings — project remotes on the fixture contract", ()
         .toBe(1);
       await expect.poll(() => f.pendingCalls).toBe(0);
       await expect(branch).toHaveValue("develop");
+      await expect(saveCheck).toBeVisible();
       await page.keyboard.press("Tab");
       await expect(saveCheck).toBeFocused();
       await page.keyboard.press("Enter");
-      await expect(section.getByRole("alert")).toHaveText(
-        "Settings changed while you were editing. Review and save again.",
-        { timeout: UI_TIMEOUT },
-      );
+      await expect(
+        section.getByRole("alert").filter({
+          hasText: "Settings changed while you were editing. Review and save again.",
+        }),
+      ).toBeVisible({ timeout: UI_TIMEOUT });
       await expect(branch).toHaveValue("release");
       expect(f.callsTo("projectRemotes.updateBranch")).toEqual([]);
 
       await branch.fill("develop");
+      await expect(saveCheck).toBeVisible();
       await page.keyboard.press("Tab");
       await expect(saveCheck).toBeFocused();
       await page.keyboard.press("Enter");
