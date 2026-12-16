@@ -6,12 +6,12 @@ import {
   useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
   type RefObject,
 } from "react";
-import { Send } from "lucide-react";
 import { toast } from "sonner";
 import { errorText } from "@/lib/error-text";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
@@ -20,7 +20,6 @@ import { formatArtifactCommentsMessage } from "@/lib/artifact-view";
 import {
   CommentProseProvider,
   CommentUploadsProvider,
-  useCommentUploadGate,
   type CommentEditorHandle,
   type CommentUploadGate,
 } from "@/components/inline-comment";
@@ -29,7 +28,9 @@ import { useRegionCommentActions } from "@/components/comments/use-region-commen
 import { CommentBar } from "@/components/comments/comment-bar";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
 import { CommentLayerProvider, useCommentLayerScope } from "@/components/comments/comment-layers";
-import { useCommentActionModEnter, useReviewRoot } from "@/hooks/use-review-root";
+import { useReviewRoot } from "@/hooks/use-review-root";
+import { useTrayNote } from "@/components/comments/use-tray-note";
+import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { AnchoredCommentPopover } from "@/components/comments/anchored-comment-popover";
 import {
   toggleCommentPopover,
@@ -37,7 +38,6 @@ import {
 } from "@/components/comments/popover-layout";
 import { clientRectToContentRect } from "@/components/comments/use-text-comment-anchors";
 import type { TextAnchorMeasurement } from "@/components/comments/types";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { ZoomPan, type ZoomPanHandle } from "@/components/zoom-pan";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import { useSubmitCommand } from "@/hooks/use-submit-command";
@@ -135,11 +135,9 @@ export function ArtifactCommentSurface({
   const regionActions = useRegionCommentActions(setRegions, setEditingId);
   const [pins, setPins] = useState<ArtifactPin[]>([]);
   const [activePin, setActivePin] = useState<CommentPopoverState | null>(null);
-  const [note, setNote] = useState("");
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const noteEditorRef = useRef<MilkdownComposerHandle | null>(null);
   const reviewRef = useRef<PlanReviewHandle | null>(null);
   const zoomRef = useRef<ZoomPanHandle | null>(null);
   const revealPinRef = useRef<((id: string) => void) | null>(null);
@@ -156,14 +154,14 @@ export function ArtifactCommentSurface({
     revealPinRef.current = reveal;
   }, []);
   const pinEditor = useRef<CommentEditorHandle | null>(null);
-  const uploadGate = useCommentUploadGate();
   const submitCommand = useSubmitCommand();
   // The drafts are this surface's state, so their uploads belong to this instance.
   const instanceId = useId();
-  const uploadOwnership = useComposerUploadOwnership(
-    `artifact-comments:${artifactId}:${instanceId}`,
-    { storage: "page" },
-  );
+  const owner = `artifact-comments:${artifactId}:${instanceId}`;
+  const uploadOwnership = useComposerUploadOwnership(owner, { storage: "page" });
+  const drafts = useCommandDraftStore();
+  const { root: reviewRoot, rootRef: reviewRootRef } = useReviewRoot();
+  const layers = useCommentLayerScope();
   const addUploads = useCallback(
     (ids: string[]) => {
       uploadOwnership?.add(ids);
@@ -174,37 +172,71 @@ export function ArtifactCommentSurface({
     (read: () => string) => uploadOwnership?.holdText(read) ?? (() => undefined),
     [uploadOwnership],
   );
-  const noteRef = useRef(note);
-  const liveNote = useCallback(() => noteEditorRef.current?.getMarkdown() ?? noteRef.current, []);
-  useEffect(() => holdText(liveNote), [holdText, liveNote]);
+  const prepareText = (markdown: string, pinBodies = pins) => {
+    if (
+      isBlankMarkdown(markdown) &&
+      !regions.some((comment) => !isBlankMarkdown(comment.body)) &&
+      !pinBodies.some((pin) => !isBlankMarkdown(pin.body))
+    )
+      return null;
+    return formatArtifactCommentsMessage({
+      title,
+      ref: artifactRef,
+      regions,
+      points: imageSize
+        ? pinBodies.map((pin) => ({
+            x: Math.round(pin.fx * imageSize.width),
+            y: Math.round(pin.fy * imageSize.height),
+            body: pin.body,
+          }))
+        : [],
+      note: markdown,
+    });
+  };
+  const limitReason = (text: string) =>
+    text.length > 65535 ? "Comments must fit in a message of 65,535 characters." : null;
+  const note = useTrayNote<string>({
+    owner,
+    field: "note",
+    root: reviewRoot,
+    layers,
+    blocked: sending,
+    prepare: (markdown) => {
+      const text = prepareText(markdown);
+      return text === null ? { kind: "empty" } : { kind: "submit", payload: text };
+    },
+    limits: limitReason,
+    submit: send,
+    discardUploads: (ids) => {
+      void uploadOwnership?.discardUploaded(ids);
+    },
+  });
+  const { discard, readLive, holdSwitch } = note;
+  const uploadGate: CommentUploadGate = useMemo(
+    () => ({ uploading: note.uploading, report: () => undefined, holdSwitch }),
+    [note.uploading, holdSwitch],
+  );
+  useEffect(() => holdText(readLive), [holdText, readLive]);
   // Dismissal or a step to another artifact drops the drafts; their files go with them.
   useEffect(
     () => () => {
-      if (!sendingRef.current) void uploadOwnership?.discardAll();
+      discard();
+      queueMicrotask(() => void uploadOwnership?.discardAll());
     },
-    [uploadOwnership],
+    [discard, uploadOwnership],
   );
 
-  const live = useRef({ uploading: false, dirty: false });
-  useEffect(() => {
-    noteRef.current = note;
-    live.current = {
-      uploading: uploadGate.uploading,
-      dirty: regions.length > 0 || pins.length > 0 || !isBlankMarkdown(note),
-    };
-  });
+  const dirtyAnchors = regions.length > 0 || pins.length > 0;
   useEffect(() => {
     gateRef.current = {
-      busy: () => live.current.uploading || sendingRef.current,
-      dirty: () => live.current.dirty || !isBlankMarkdown(liveNote()),
-      hold: () => {
-        uploadGate.holdSwitch();
-      },
+      busy: () => drafts.trayNotes.isUploading(owner) || sendingRef.current,
+      dirty: () => dirtyAnchors || !isBlankMarkdown(readLive()),
+      hold: holdSwitch,
     };
     return () => {
       gateRef.current = null;
     };
-  }, [gateRef, uploadGate, liveNote]);
+  }, [gateRef, drafts, owner, dirtyAnchors, readLive, holdSwitch]);
 
   const addPin = useCallback(
     (fx: number, fy: number) => {
@@ -249,38 +281,13 @@ export function ArtifactCommentSurface({
     setPins([]);
   }
 
-  /** `typed` is the note field's submitted Markdown, newer than its debounced state. */
-  async function send(typed?: string) {
-    if (sendingRef.current || uploadGate.uploading) return;
+  async function send(text: string) {
+    if (sendingRef.current || drafts.trayNotes.isUploading(owner)) return;
     sendingRef.current = true;
     setSending(true);
     let sent = false;
     try {
       reviewRef.current?.close();
-      const noteText = typed ?? liveNote();
-      const pinBodies = pins.map((pin) => ({
-        ...pin,
-        body: (pin.id === activePin?.id ? pinEditor.current?.getBody() : undefined) ?? pin.body,
-      }));
-      const size = imageSize;
-      const text = formatArtifactCommentsMessage({
-        title,
-        ref: artifactRef,
-        regions,
-        points: size
-          ? pinBodies.map((pin) => ({
-              x: Math.round(pin.fx * size.width),
-              y: Math.round(pin.fy * size.height),
-              body: pin.body,
-            }))
-          : [],
-        note: noteText,
-      });
-      const hasContent =
-        !isBlankMarkdown(noteText) ||
-        regions.some((comment) => !isBlankMarkdown(comment.body)) ||
-        pinBodies.some((pin) => !isBlankMarkdown(pin.body));
-      if (!hasContent) return;
       const enqueue = async () => {
         const result = await submitCommand({
           kind: "sendCoordinatorInput",
@@ -289,7 +296,7 @@ export function ArtifactCommentSurface({
           ownerRef: taskId,
           surface: "chat",
           label: text,
-          draft: { values: { text: "", documentRefs: [] } },
+          draftFields: [],
           input: { projectId, taskId, text, commandId: crypto.randomUUID() },
         });
         if (!result.ok) toast.error("Comments not sent", { description: result.error });
@@ -299,7 +306,7 @@ export function ArtifactCommentSurface({
       sent = await (uploadOwnership ? uploadOwnership.track(text, enqueue, () => "") : enqueue());
       if (sent) {
         clearDrafts();
-        setNote("");
+        discard();
       }
     } catch (error) {
       toast.error("Comments not sent", {
@@ -312,16 +319,15 @@ export function ArtifactCommentSurface({
     if (sent) onSent();
   }
 
-  // Cmd/Ctrl+Enter on the surface, or the note's submit shortcut, sends once
-  // no comment, list or picker is open.
-  const { root: reviewRoot, rootRef: reviewRootRef } = useReviewRoot();
-  const layers = useCommentLayerScope();
-  const { runPrimary, onRootKeyDown } = useCommentActionModEnter(reviewRoot, layers.isOpen, {
-    run: (typed) => {
-      void send(typed);
-    },
-    blocked: busy,
-  });
+  function sendFromButton() {
+    // A pointer press can close an anchored editor; include its live text.
+    const pinBodies = pins.map((pin) => ({
+      ...pin,
+      body: (pin.id === activePin?.id ? pinEditor.current?.getBody() : undefined) ?? pin.body,
+    }));
+    const text = prepareText(note.flush(), pinBodies);
+    if (text !== null && !limitReason(text)) void send(text);
+  }
 
   const comments: ArtifactComments = {
     reviewRoot,
@@ -357,25 +363,26 @@ export function ArtifactCommentSurface({
             id: comment.id,
             number: index + 1,
             label: comment.body || "New comment",
+            anchor: comment.line === undefined ? undefined : `Line ${String(comment.line)}`,
             detail: comment.quote,
           }))
       : pins.map((pin, index) => ({
           id: pin.id,
           number: index + 1,
           label: pin.body || "New comment",
-          detail: imageSize
+          anchor: imageSize
             ? `(${String(Math.round(pin.fx * imageSize.width))}, ${String(Math.round(pin.fy * imageSize.height))}) px`
             : undefined,
         }));
 
   return (
-    <CommentUploadsProvider value={uploadGate.report}>
+    <CommentUploadsProvider beginBatch={note.beginBatch}>
       <CommentProseProvider value={{ projectId, taskId, onUploaded: addUploads }}>
         <CommentLayerProvider value={layers}>
           <div
             ref={reviewRootRef}
             tabIndex={-1}
-            onKeyDown={onRootKeyDown}
+            onKeyDown={note.onRootKeyDown}
             className="flex min-h-0 flex-1 flex-col gap-2 outline-none"
             data-testid="artifact-comments"
           >
@@ -383,8 +390,9 @@ export function ArtifactCommentSurface({
               {children}
             </ArtifactCommentsContext.Provider>
             <CommentBar
-              className="px-0"
-              emptyMessage={
+              verb="send"
+              disabledReason={note.disabledReason}
+              hint={
                 kind === "region"
                   ? "Select text to add a comment."
                   : "Click the image to add a comment."
@@ -403,28 +411,14 @@ export function ArtifactCommentSurface({
                 void uploadOwnership?.discardAll();
               }}
               disabled={sending}
-              uploading={uploadGate.uploading}
-              surfaceNote={
-                <SurfaceNoteField
-                  value={note}
-                  onChange={setNote}
-                  onBlur={setNote}
-                  composerRef={noteEditorRef}
-                  onSubmit={runPrimary}
-                  disabled={sending}
-                />
-              }
+              uploading={note.uploading}
+              surfaceNote={<SurfaceNoteField {...note.fieldProps} disabled={sending} />}
               action={{
-                label: "Send",
                 count: filledCount,
-                size: "sm",
                 pending: sending,
-                icon: <Send className="size-3.5" />,
                 "data-testid": "artifact-comments-send",
-                disabled: busy || (filledCount === 0 && isBlankMarkdown(note)),
-                onClick: () => {
-                  void send();
-                },
+                disabled: busy || (filledCount === 0 && note.empty),
+                onClick: sendFromButton,
               }}
             />
           </div>
@@ -683,11 +677,16 @@ export function ArtifactImageReview({ src, alt }: { src: string; alt: string }) 
         }}
         // A pin press toggles through its own handler; any press while an upload
         // is in flight keeps the card and hands focus back to the uploading editor.
-        ignoreOutsidePress={(event) =>
-          (event.target instanceof Element &&
-            event.target.closest("[data-artifact-pin]") !== null) ||
-          uploadGate.holdSwitch()
-        }
+        ignoreOutsidePress={(event) => {
+          if (uploadGate.holdSwitch()) {
+            // Don't let the pointer's default focus change undo the upload hold.
+            event.preventDefault();
+            return true;
+          }
+          return (
+            event.target instanceof Element && event.target.closest("[data-artifact-pin]") !== null
+          );
+        }}
         card={{
           body: active?.body ?? "",
           pending: sending,

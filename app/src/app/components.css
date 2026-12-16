@@ -2617,16 +2617,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: var(--text-14);
-  }
-  .comment-navigator-detail,
-  .comment-navigator-empty {
     color: var(--t2);
     font-size: var(--text-12);
-  }
-  .comment-navigator-empty {
-    padding: 8px;
-    margin: 0;
   }
   .comment-bar {
     display: flex;
@@ -3185,6 +3177,11 @@ a.chat-child-transition:hover strong {
     min-width: 0;
     padding-left: 8px;
   }
+  /* A control that has nothing to offer right now (a scope switcher with one
+     scope) renders nothing; its slot must not keep its padding. */
+  .ref-header-view:empty {
+    display: none;
+  }
   .ref-header-cluster {
     grid-area: cluster;
     display: flex;
@@ -3213,6 +3210,11 @@ a.chat-child-transition:hover strong {
   }
   .ref-header-identity:not([data-lead]) > *,
   .ref-header-identity > .ref-header-chain {
+    grid-column: 1 / -1;
+  }
+  /* A tree ends on the title row, indented under its ancestors; the lines
+     about the whole surface return to the left edge. */
+  .ref-header-identity:has(> .ref-header-chain) > :is(.ref-header-meta, .ref-header-description) {
     grid-column: 1 / -1;
   }
   .ref-header-identity > .ref-header-lead {
@@ -3300,29 +3302,13 @@ a.chat-child-transition:hover strong {
     --u-rank-high: #6d9f86;
     --u-accent: #7669ad;
     --u-accent-tint: #f1effb;
-    padding: 0 28px 32px;
+    /* The title, hub and board sit in the shared ref header above. */
+    padding: 20px 28px 32px;
     color: var(--t1);
   }
   .dark .uncover-page {
     --u-accent: #b6a7ea;
     --u-accent-tint: rgba(166, 146, 223, 0.17);
-  }
-  .uncover-page .u-title {
-    margin: 26px 0 18px;
-  }
-  .uncover-page .u-eyebrow {
-    margin: 0 0 6px;
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--t2);
-    overflow-wrap: anywhere;
-  }
-  /* Size and weight ride on the title's utilities, which replace `DrawerTitle`'s own. */
-  .uncover-page .u-heading {
-    margin: 0;
-    letter-spacing: -0.025em;
-    text-wrap: balance;
-    overflow-wrap: anywhere;
   }
   .uncover-page .u-head {
     background: var(--content);

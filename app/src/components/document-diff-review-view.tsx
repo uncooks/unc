@@ -5,26 +5,14 @@ import {
   RenderedFieldDiffSection,
 } from "@/components/diff-review/field-diff-section";
 
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type Dispatch,
-  type RefObject,
-  type SetStateAction,
-} from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { CommentBar } from "@/components/comments/comment-bar";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
+import { useTrayNote } from "@/components/comments/use-tray-note";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
 import { ChangeRail } from "@/components/diff-review/change-rail";
 import { DocumentScalarChanges } from "@/components/document-scalar-changes";
-import { DocumentSectionStrip } from "@/components/document-section-strip";
 import { CommentCard } from "@/components/comments/comment-card";
 import {
   getChangeKey,
@@ -35,14 +23,14 @@ import {
 import {
   CommentUploadsProvider,
   useCommentProse,
-  useCommentUploadGate,
+  type CommentUploadGate,
   type CommentSaveOptions,
 } from "@/components/inline-comment";
 import type { PlanComment, PlanReviewHandle } from "@/components/plan-review";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useIsNarrow } from "@/hooks/use-mobile";
-import { useCommentActionModEnter, useReviewRoot } from "@/hooks/use-review-root";
+import { useReviewRoot } from "@/hooks/use-review-root";
 import { CommentLayerProvider, useCommentLayerScope } from "@/components/comments/comment-layers";
 import {
   boundedCommentQuote,
@@ -64,45 +52,13 @@ export type DocumentDiff = BrowserDocumentDiffRead;
 export interface DocumentDiffReviewSubmitter {
   pending: boolean;
   note: string;
-  feedback: DocumentDiffFeedbackDraft;
+  owner: string;
+  discardLateUploads: (ids: string[]) => void;
   submit: (
     comments: DocumentDiffCommentDraft[],
     feedback: string,
     held: () => readonly DocumentDiffCommentDraft[],
   ) => Promise<boolean>;
-}
-
-interface DocumentDiffFeedbackDraft {
-  value: string;
-  onChange: Dispatch<SetStateAction<string>>;
-  composerRef: RefObject<MilkdownComposerHandle | null>;
-}
-
-/** Preserve the editor's live text when switching to a body without comments. */
-function DocumentDiffFeedbackField({
-  draft,
-  onSubmit,
-  disabled,
-}: {
-  draft: DocumentDiffFeedbackDraft;
-  onSubmit: (text: string) => void;
-  disabled: boolean;
-}) {
-  const latest = useRef(draft);
-  useLayoutEffect(() => {
-    latest.current = draft;
-  });
-  useLayoutEffect(
-    () => () => {
-      const { value, onChange, composerRef } = latest.current;
-      const live = composerRef.current?.getMarkdown();
-      if (live !== undefined && live !== value) onChange(live);
-    },
-    [],
-  );
-  return (
-    <SurfaceNoteField {...draft} onBlur={draft.onChange} onSubmit={onSubmit} disabled={disabled} />
-  );
 }
 
 export { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/lib/document-diff-copy";
@@ -164,6 +120,7 @@ export function DocumentDiffReviewView({
   taskId,
   holdText,
   onCleared,
+  onSectionsRoot,
 }: {
   diff: DocumentDiff;
   /** Collapsed renders the body as marked-up markdown; line comments need the expanded diff. */
@@ -188,6 +145,11 @@ export function DocumentDiffReviewView({
   holdText?: (read: () => string) => () => void;
   /** Clear emptied the batch; runs after the editors that held its text close. */
   onCleared?: () => void;
+  /**
+   * Receives the rendered body (null for the line diff, which has no
+   * headings), so the host's header can stand the section strip on its rule.
+   */
+  onSectionsRoot?: (root: HTMLElement | null) => void;
 }) {
   const scope = useId();
   // The focusable root: the keyboard lands here when a comment closes, and a
@@ -220,10 +182,6 @@ export function DocumentDiffReviewView({
   const revealCounter = useRef(0);
   const [navigatorOnlyId, setNavigatorOnlyId] = useState<string | null>(null);
   const [sendPending, setSendPending] = useState(false);
-  // Uploads into any comment field. Send waits for them.
-  // `holdSwitch` keeps an editor with an upload in flight open until it saves.
-  const uploadGate = useCommentUploadGate();
-  const { uploading, report: reportUpload, holdSwitch } = uploadGate;
   // While the batch sends, every card is read-only and its Save waits: a send
   // that lands closes the view, and an edit made meanwhile was not in it.
   const pending = submitter.pending || sendPending;
@@ -243,9 +201,39 @@ export function DocumentDiffReviewView({
         ? "diff"
         : mode;
   const bodyRendered = view !== "lines";
+  const sectionsRoot = bodyRendered ? bodyRoot : null;
+  useEffect(() => {
+    onSectionsRoot?.(sectionsRoot);
+  }, [onSectionsRoot, sectionsRoot]);
   // Comments are taken in New and in the expanded review; the diff and the old
   // snapshot are for reading.
   const commentUi = view === "new" || view === "lines";
+  const layers = useCommentLayerScope();
+  const filled = filledDocumentDiffComments(comments);
+  const note = useTrayNote<string>({
+    owner: submitter.owner,
+    field: "feedback",
+    root,
+    layers,
+    blocked: pending || !commentUi,
+    discardUploads: submitter.discardLateUploads,
+    prepare: (markdown) =>
+      filled.length === 0 && isBlankMarkdown(markdown)
+        ? { kind: "empty" }
+        : { kind: "submit", payload: markdown },
+    limits: (markdown) => {
+      if (filled.length > 200) return "A batch can contain at most 200 comments.";
+      if (filled.some((comment) => comment.body.length > 8192))
+        return "Each comment must be 8,192 characters or fewer.";
+      return markdown.trim().length > 8192 ? "Feedback must be 8,192 characters or fewer." : null;
+    },
+    submit: submitBatch,
+  });
+  const { uploading, holdSwitch } = note;
+  const uploadGate: CommentUploadGate = useMemo(
+    () => ({ uploading, holdSwitch, report: () => undefined }),
+    [uploading, holdSwitch],
+  );
   useEffect(() => {
     if (!switchGuardRef) return;
     switchGuardRef.current = holdSwitch;
@@ -316,7 +304,7 @@ export function DocumentDiffReviewView({
                 field: "body",
                 side: anchor.side,
                 line: anchor.line,
-                quote: change.content === "" ? " " : change.content,
+                quote: boundedCommentQuote(change.content || " "),
                 body: "",
                 changeKey,
               },
@@ -375,7 +363,6 @@ export function DocumentDiffReviewView({
 
   // Prev/next change navigation: the diff bodies only.
   const changeRail = comparable && (view === "diff" || view === "lines");
-  const filledComments = filledDocumentDiffComments(comments);
   const selectionComments = useMemo<PlanComment[]>(
     () =>
       comments.flatMap((comment) =>
@@ -393,31 +380,20 @@ export function DocumentDiffReviewView({
       ),
     [comments],
   );
-  const submit = (typed?: string) => {
-    if (pending || uploading) return;
-    const feedback =
-      typed ?? submitter.feedback.composerRef.current?.getMarkdown() ?? submitter.feedback.value;
-    if (filledComments.length === 0 && isBlankMarkdown(feedback)) return;
-    const sent = comments.filter((comment) => comment.body.trim());
-    const sentIds = new Set(sent.map((comment) => comment.id));
+  async function submitBatch(feedback: string) {
+    const sent = new Map(
+      comments
+        .filter((comment) => comment.body.trim())
+        .map((comment) => [comment.id, comment.body]),
+    );
     setSendPending(true);
-    void submitter
-      .submit(comments, feedback, () => commentsRef.current)
-      .then((accepted) => {
-        setSendPending(false);
-        if (!accepted) return;
-        setComments((current) => current.filter((comment) => !sentIds.has(comment.id)));
-        setEditing(null);
-        onSubmittedRef.current?.();
-      });
-  };
-  // A line comment, the comment list or a picker open holds the batch.
-  const layers = useCommentLayerScope();
-  const { runPrimary, onRootKeyDown } = useCommentActionModEnter(
-    root,
-    layers.isOpen,
-    commentUi ? { run: submit, blocked: pending || uploading } : null,
-  );
+    const accepted = await submitter.submit(comments, feedback, () => commentsRef.current);
+    setSendPending(false);
+    if (!accepted) return;
+    setComments((current) => current.filter((comment) => sent.get(comment.id) !== comment.body));
+    setEditing(null);
+    onSubmittedRef.current?.();
+  }
 
   // Navigation to a comment the current body does not render: the host
   // switches, then the effect below reveals it once that body has mounted.
@@ -475,10 +451,14 @@ export function DocumentDiffReviewView({
 
   const batch = commentUi ? (
     <CommentBar
+      verb="send"
+      hint="Select text or a line to add a comment."
+      disabledReason={note.disabledReason}
       items={orderedComments.map((comment) => ({
         id: comment.id,
-        label: commentContext(comment),
-        detail: comment.body,
+        label: comment.body || "New comment",
+        anchor: commentContext(comment),
+        detail: comment.quote,
       }))}
       onClear={() => {
         if (pending || uploading) return;
@@ -491,24 +471,12 @@ export function DocumentDiffReviewView({
       disabled={pending}
       uploading={uploading}
       keyboardInset={kbInset}
-      surfaceNote={
-        <DocumentDiffFeedbackField
-          draft={submitter.feedback}
-          onSubmit={runPrimary}
-          disabled={pending}
-        />
-      }
+      surfaceNote={<SurfaceNoteField {...note.fieldProps} disabled={pending} />}
       action={{
-        label: "Send",
-        count: filledComments.length,
-        size: "sm",
-        disabled:
-          pending ||
-          uploading ||
-          (filledComments.length === 0 && isBlankMarkdown(submitter.feedback.value)),
-        onClick: () => {
-          submit();
-        },
+        count: filled.length,
+        pending,
+        disabled: pending || uploading || (filled.length === 0 && note.empty),
+        onClick: note.runPrimary,
         "data-testid": "document-diff-comments-submit",
       }}
     />
@@ -526,17 +494,9 @@ export function DocumentDiffReviewView({
       ref={rootRef}
       tabIndex={-1}
       data-testid="document-diff-review-root"
-      className="relative flex min-h-0 flex-1 flex-col border-t border-line outline-none"
-      onKeyDown={onRootKeyDown}
+      className="relative flex min-h-0 flex-1 flex-col outline-none"
+      onKeyDown={note.onRootKeyDown}
     >
-      {/* The body's sections, standing on the divider under the drawer header.
-          The line diff renders no headings, so it has none. The translate
-          makes the strip a stacking context, so it carries the z-index its
-          hover card needs to paint over the scroller below. */}
-      <DocumentSectionStrip
-        content={bodyRendered ? bodyRoot : null}
-        className="absolute -top-px left-3 z-30 -translate-y-full"
-      />
       <ScrollArea className="min-h-0 flex-1">
         <div ref={setFieldsRoot} className="space-y-5 p-4">
           {view === "diff" || view === "lines" ? (
@@ -657,7 +617,7 @@ export function DocumentDiffReviewView({
     </div>
   );
   return (
-    <CommentUploadsProvider value={reportUpload}>
+    <CommentUploadsProvider beginBatch={note.beginBatch}>
       <CommentLayerProvider value={layers}>{content}</CommentLayerProvider>
     </CommentUploadsProvider>
   );

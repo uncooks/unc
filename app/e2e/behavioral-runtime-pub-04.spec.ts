@@ -70,7 +70,7 @@ test("PUB-04: A UI merge loses its response", async ({ page }, testInfo) => {
         await expect(panel.getByTestId("result-decisions")).toBeVisible();
         const merge = panel.getByTestId("result-accept-and-merge-primary");
         await expect(merge).toBeDisabled();
-        await expect(panel.getByTestId("result-request-changes-toggle")).toBeDisabled();
+        await expect(panel.getByTestId("result-request-changes-submit")).toBeDisabled();
         await expect(panel.getByTestId("result-accept-and-merge-chevron")).toBeDisabled();
         await expect(merge.getByRole("status", { name: "Loading" })).toHaveCount(1);
         await expect(page.getByTestId("transcript-user-act-result-accepted")).toHaveCount(0);

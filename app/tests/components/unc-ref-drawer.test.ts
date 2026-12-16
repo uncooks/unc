@@ -27,6 +27,7 @@ import {
   taskLinkFullPagePath,
   type TaskBodyTarget,
 } from "@/components/unc-ref/task-body";
+import { HANDOFF_UNAVAILABLE_COPY, HandoffBody } from "@/components/unc-ref/handoff-body";
 import { taskEntityQueryFlags } from "@/hooks/use-task-entity-cache";
 import { taskStateCompactLabel } from "@/lib/task-state/presentation";
 import { taskEntityFixture } from "../helpers/task-entity";
@@ -49,9 +50,11 @@ import {
 } from "@/components/ref-header/ref-header";
 import { jsxNodes } from "../helpers/shallow-component";
 
-const { readTaskEntity, readTaskMeta } = vi.hoisted(() => ({
+const { readTaskEntity, readTaskMeta, readArtifactSlice, readProjectSlug } = vi.hoisted(() => ({
   readTaskEntity: vi.fn(),
   readTaskMeta: vi.fn(),
+  readArtifactSlice: vi.fn(),
+  readProjectSlug: vi.fn<(projectId: string | null | undefined) => string | null>(() => "proj"),
 }));
 
 // Finish the helper import before queuing mocks so it cannot race their registration.
@@ -138,11 +141,18 @@ vi.mock("@/components/providers", async (importOriginal) => {
         documentsSlice: {
           useQuery: () => ({ isPending: false, isError: false, data: { attachments: [] } }),
         },
+        // The fixture has no related task, so the chain is complete locally and never fetched.
+        relatedChain: { useQuery: () => ({ data: undefined }) },
+        artifactSlice: { useQuery: readArtifactSlice },
       }),
-      useUtils: () => ({}),
+      useUtils: () => ({ task: { artifactSlice: { reset: vi.fn() } } }),
     }),
   };
 });
+vi.mock("@/contexts/project-slugs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/project-slugs")>()),
+  useProjectSlug: readProjectSlug,
+}));
 vi.mock("@/components/markdown-view", () => ({
   MarkdownView: ({ value }: { value: string }) =>
     createElement("pre", { "data-markdown": "" }, value),
@@ -516,18 +526,22 @@ describe("unc-ref-task-body", () => {
     );
   };
 
-  it("puts the one labelled icon link in the header for ready and missing id targets", () => {
+  /** The shared header's markup, ahead of the body. */
+  const headerOf = (html: string) =>
+    /<header\b[^>]*data-slot="ref-header"[\s\S]*?<\/header>/.exec(html)?.[0] ?? "";
+
+  it("puts the one icon link to the full page in the header for ready and missing id targets", () => {
     for (const [target, data] of [
       [{ number: 42 }, entity],
       [{ taskId: entity.id }, null],
     ] as const) {
       const html = render(target, data);
-      const header = /<div data-slot="drawer-header"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
+      const header = headerOf(html);
       expect(html.match(/href="\/api\/go\/task\/01JTASKULID"/g)).toHaveLength(1);
       expect(header).toMatch(
         /<a\b[^>]*aria-label="Open full task page"[^>]*data-testid="task-drawer-open-full-page"[^>]*>/,
       );
-      expect(header).toMatch(/<svg\b[^>]*class="[^"]*lucide-external-link/);
+      expect(header).toMatch(/<svg\b[^>]*class="[^"]*lucide-arrow-up-right/);
       expect(header).not.toContain(">Open full task page<");
     }
   });
@@ -538,12 +552,111 @@ describe("unc-ref-task-body", () => {
     expect(html).not.toContain("task-drawer-open-full-page");
   });
 
-  it("shows the compact status dot before the task number", () => {
+  it("leads the title with the compact status dot and names the task by its ref", () => {
     const html = render({ number: 42 }, entity);
+    const header = headerOf(html);
     const label = taskStateCompactLabel(entity, entity);
-    const titleRow = /<h2>(.*?)<\/h2>/.exec(html)?.[1] ?? "";
-    expect(titleRow).toContain(`role="img" aria-label="${label}" title="${label}"`);
-    expect(titleRow.indexOf(`aria-label="${label}"`)).toBeLessThan(titleRow.indexOf("#42"));
+    expect(header).toContain(`role="img" aria-label="${label}" title="${label}"`);
+    expect(header.indexOf(`aria-label="${label}"`)).toBeLessThan(
+      header.indexOf("<h2>Target task</h2>"),
+    );
+    expect(header).toContain('data-copy-ref="unc://proj/task/42"');
+    expect(header).toContain(`<span>${label}</span>`);
+  });
+
+  it("shows no ref until the task and its project's slug resolve", () => {
+    // A task opened by id names no ref of its own: there is no href to fall back on.
+    expect(headerOf(render({ taskId: entity.id }, null))).not.toContain("data-copy-ref");
+    readProjectSlug.mockReturnValueOnce(null);
+    expect(headerOf(render({ number: 42 }, entity))).not.toContain("data-copy-ref");
+  });
+
+  it("shows the requested ref while the task it names is missing", () => {
+    readTaskEntity.mockReturnValue({
+      data: null,
+      isPending: false,
+      isLoading: false,
+      isError: false,
+      reset: vi.fn(),
+    });
+    readTaskMeta.mockReturnValue({ data: undefined, isPending: false, isError: false });
+    const html = renderToStaticMarkup(
+      createElement(
+        RequestedRefContext.Provider,
+        { value: "unc://proj/task/42" },
+        createElement(TaskBody, {
+          target: { number: 42 },
+          projectId: entity.projectId,
+          onClose: vi.fn(),
+        }),
+      ),
+    );
+    expect(headerOf(html)).toContain('data-copy-ref="unc://proj/task/42"');
+    expect(headerOf(html)).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Task<\/h2>/);
+  });
+
+  describe("handoff", () => {
+    const handoffRow = {
+      title: "Source: Ship the importer",
+      refData: {
+        handoff_id: "handoff-1",
+        target_task_id: entity.id,
+        target_project_id: entity.projectId,
+      },
+    };
+    const renderHandoff = (slice: object) => {
+      readArtifactSlice.mockReturnValue(slice);
+      readTaskEntity.mockReturnValue({
+        data: entity,
+        isPending: false,
+        isLoading: false,
+        isError: false,
+        reset: vi.fn(),
+      });
+      readTaskMeta.mockReturnValue({
+        data: { task: { brief: "", content: "", baseBranch: null } },
+        isPending: false,
+        isError: false,
+      });
+      return renderToStaticMarkup(
+        createElement(HandoffBody, {
+          projectId: "owner-project",
+          taskId: "owner-task",
+          handoffId: "handoff-1",
+          onClose: vi.fn(),
+        }),
+      );
+    };
+
+    it("opens the target task with the handoff row as context", () => {
+      const html = renderHandoff({
+        isPending: false,
+        isError: false,
+        data: { artifacts: [handoffRow] },
+      });
+      expect(headerOf(html)).toContain("<h2>Target task</h2>");
+      expect(headerOf(html)).toContain(
+        '<span data-testid="task-drawer-context">Source: Ship the importer</span>',
+      );
+    });
+
+    it("reads a row the viewer can no longer follow as missing", () => {
+      const html = renderHandoff({
+        isPending: false,
+        isError: false,
+        data: {
+          artifacts: [{ ...handoffRow, refData: { handoff_id: "handoff-1" } }],
+        },
+      });
+      expect(html).toContain(HANDOFF_UNAVAILABLE_COPY);
+      expect(headerOf(html)).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Task<\/h2>/);
+    });
+
+    it("offers Retry when the artifacts fail to load", () => {
+      const html = renderHandoff({ isPending: false, isError: true, data: undefined });
+      expect(html).toContain(">Retry<");
+      expect(html).not.toContain(HANDOFF_UNAVAILABLE_COPY);
+    });
   });
 
   it.each([

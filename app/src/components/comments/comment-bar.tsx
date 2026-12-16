@@ -84,7 +84,6 @@ export function CommentBar(props: CommentBarProps) {
       action={action}
       listLabel={navigator.listLabel}
       count={navigator.count}
-      emptyMessage={navigator.emptyMessage}
       disabled={navigator.disabled}
       uploading={navigator.uploading}
     />

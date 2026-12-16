@@ -59,8 +59,69 @@ function targetOf(input: DocumentDiffInput): {
   return input.target;
 }
 
+/** The copy control on a drawer header's ref line; `data-copy-ref` is the ref it writes. */
+function headerRef(drawer: Locator): Locator {
+  return drawer
+    .locator('[data-slot="ref-header"]')
+    .getByRole("button", { name: "Copy ref", exact: true });
+}
+
 async function revealTaskDescription(page: Page): Promise<void> {
   await page.getByRole("button", { name: "Expand description" }).click();
+}
+
+async function expectLateTrayUploadDiscarded(
+  page: Page,
+  drawer: Locator,
+  reopen: () => Promise<void>,
+  beforeClose?: () => Promise<void>,
+): Promise<void> {
+  const field = drawer.getByRole("textbox", { name: "General comment", exact: true });
+  let release: () => void = () => undefined;
+  let start: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const upload = async (route: Route) => {
+    start();
+    await held;
+    await route.continue();
+  };
+  await page.route("**/api/upload", upload);
+  try {
+    await field.fill("Discard this document feedback.");
+    await field.evaluate((element) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["discard"], "discard-document.txt", { type: "text/plain" }));
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: transfer,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await started;
+    await beforeClose?.();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0, { timeout: UI_TIMEOUT });
+    await reopen();
+    await expect(field).toBeVisible({ timeout: UI_TIMEOUT });
+    const removed = page.waitForResponse(
+      (response) => response.ok() && response.url().includes("upload.delete"),
+      { timeout: UI_TIMEOUT },
+    );
+    release();
+    await removed;
+    await expect(field).not.toContainText("Discard this document feedback.");
+    await expect(field).not.toContainText("discard-document.txt");
+  } finally {
+    release();
+    await page.unroute("**/api/upload", upload);
+  }
 }
 
 test.describe("document attachments and review drawers", () => {
@@ -335,6 +396,9 @@ test.describe("document attachments and review drawers", () => {
     await expect(documentDrawer.getByTestId("document-revision-view")).toBeVisible({
       timeout: UI_TIMEOUT,
     });
+    await expectLateTrayUploadDiscarded(page, documentDrawer, async () => {
+      await attachments.getByRole("button", { name: /Consumed handbook/ }).click();
+    });
     await documentDrawer
       .getByRole("textbox", { name: "General comment", exact: true })
       .fill("Re-read the current handbook.");
@@ -358,7 +422,6 @@ test.describe("document attachments and review drawers", () => {
     // task's required-Result policy while giving the coordinator a second try.
     await page.getByRole("button", { name: "Open Result review" }).click();
     const resultPanel = page.getByTestId("result-panel");
-    await resultPanel.getByTestId("result-request-changes-toggle").click();
     await resultPanel.getByLabel("Requested changes").fill("Attach the handbook proposal.");
     await resultPanel.getByTestId("result-request-changes-submit").click();
     // A request that lands closes the drawer; the attempt's standing is the
@@ -420,15 +483,11 @@ test.describe("document attachments and review drawers", () => {
     const diffDrawer = page.locator('[data-slot="drawer-content"]').filter({
       hasText: "Release handbook, reviewed",
     });
-    // The header is the title alone; the document ref is the corner copy button.
-    const copyRef = diffDrawer.getByRole("button", { name: "Copy document ref", exact: true });
-    await expect(copyRef).toHaveAttribute(
-      "data-copy-ref",
-      `unc://${projectSlug}/document/${String(proposalDocument.seq)}`,
-      { timeout: UI_TIMEOUT },
-    );
+    // The header names the exact proposal under review, never the document.
+    await expect(headerRef(diffDrawer)).toHaveAttribute("data-copy-ref", proposalRef, {
+      timeout: UI_TIMEOUT,
+    });
     await expect(diffDrawer.locator(".chip")).toHaveCount(0);
-    await expect(diffDrawer).not.toContainText(proposalRef);
     await expect(diffDrawer).not.toContainText("Body");
   });
 
@@ -460,9 +519,9 @@ test.describe("document attachments and review drawers", () => {
     // Named, not filtered by text: the Result drawer underneath lists the same
     // document as an item row, so a text filter matches both drawers.
     const diffDrawer = page.getByRole("dialog", { name: "Release handbook, reviewed" });
-    await expect(
-      diffDrawer.getByRole("button", { name: "Copy document ref", exact: true }),
-    ).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(headerRef(diffDrawer)).toHaveAttribute("data-copy-ref", proposalRef, {
+      timeout: UI_TIMEOUT,
+    });
     await expect(diffDrawer).not.toContainText(proposalAttemptRef);
     await expect(diffDrawer).toContainText(
       "Review feedback only. The Result remains pending and is not rejected.",
@@ -573,16 +632,19 @@ test.describe("document attachments and review drawers", () => {
     const diffDrawer = page.locator('[data-slot="drawer-content"]').filter({
       hasText: "Release handbook, reviewed",
     });
-    const copyRef = diffDrawer.getByRole("button", { name: "Copy document ref", exact: true });
-    await expect(copyRef).toHaveAttribute("data-copy-ref", documentRef, { timeout: UI_TIMEOUT });
+    // Collapsed on New, the header names the revision the change went to.
+    const copyRef = headerRef(diffDrawer);
+    await expect(copyRef).toHaveAttribute("data-copy-ref", `${documentRef}-2`, {
+      timeout: UI_TIMEOUT,
+    });
     await expect(diffDrawer).not.toContainText(`${documentRef}-1`);
     await expect(diffDrawer).not.toContainText(proposalAttemptRef);
-    // The copy button writes the document ref.
+    // The copy button writes that exact ref.
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await copyRef.click();
     await expect
       .poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: UI_TIMEOUT })
-      .toBe(documentRef);
+      .toBe(`${documentRef}-2`);
 
     // Touch: the first tap copies; the ref tooltip is mouse-only.
     const touch = await browser.newContext({
@@ -601,9 +663,7 @@ test.describe("document attachments and review drawers", () => {
         ),
       ).toBe(true);
       await touchPage.getByTestId(`sidebar-document-${documentRef}`).tap({ timeout: UI_TIMEOUT });
-      const touchCopy = touchPage
-        .locator('[data-slot="drawer-content"]')
-        .getByRole("button", { name: "Copy document ref", exact: true });
+      const touchCopy = headerRef(touchPage.locator('[data-slot="drawer-content"]'));
       await expect(touchCopy).toBeVisible({ timeout: UI_TIMEOUT });
       await touchPage.evaluate(() => navigator.clipboard.writeText("stale clipboard"));
       await touchCopy.tap();
@@ -611,7 +671,7 @@ test.describe("document attachments and review drawers", () => {
         .poll(() => touchPage.evaluate(() => navigator.clipboard.readText()), {
           timeout: UI_TIMEOUT,
         })
-        .toBe(documentRef);
+        .toBe(`${documentRef}-2`);
     } finally {
       await touch.close();
     }
@@ -702,7 +762,6 @@ test.describe("document attachments and review drawers", () => {
     await gotoResolved(page, `${baseURL()}/api/go/task/${task.id}`);
     await page.getByRole("button", { name: "Open Result review" }).click();
     const requestPanel = page.getByTestId("result-panel");
-    await requestPanel.getByTestId("result-request-changes-toggle").click();
     await requestPanel.getByLabel("Requested changes").fill("Include the runbook revision.");
     await requestPanel.getByTestId("result-request-changes-submit").click();
     await expect(page.getByRole("dialog", { name: "Result" })).toHaveCount(0, {
@@ -758,12 +817,10 @@ test.describe("document attachments and review drawers", () => {
       resultAttemptRef: attempt.ref,
     });
     const diffDrawer = page.getByRole("dialog", { name: "Change notice runbook, revised" });
-    const copyRef = diffDrawer.getByRole("button", { name: "Copy document ref", exact: true });
-    await expect(copyRef).toHaveAttribute(
-      "data-copy-ref",
-      `unc://${projectSlug}/document/${String(created.seq)}`,
-      { timeout: UI_TIMEOUT },
-    );
+    // Collapsed on New, the header names the revision under review.
+    await expect(headerRef(diffDrawer)).toHaveAttribute("data-copy-ref", revisionRef, {
+      timeout: UI_TIMEOUT,
+    });
     // Collapsed, the drawer opens on New: the revised document alone, and the
     // only collapsed body that takes comments.
     await expect(
@@ -789,6 +846,8 @@ test.describe("document attachments and review drawers", () => {
     await diffDrawer.getByTestId("content-mode-old").click();
     // Old is titled as the base was.
     const oldDrawer = page.getByRole("dialog", { name: "Change notice runbook", exact: true });
+    // ...and names the base revision.
+    await expect(headerRef(oldDrawer)).toHaveAttribute("data-copy-ref", baseRef);
     await expect(oldDrawer.getByTestId("document-diff-old-body")).toContainText(
       "Step one: page the on-call.",
     );
@@ -997,7 +1056,7 @@ test.describe("document attachments and review drawers", () => {
     const openCollapsedDiff = async () => {
       await resultPanel.getByTestId("result-item-document_revision").click();
       // The reopened diff can come from the fresh cache, so wait for its loaded content.
-      await expect(copyRef).toBeVisible({ timeout: UI_TIMEOUT });
+      await expect(headerRef(diffDrawer)).toBeVisible({ timeout: UI_TIMEOUT });
       await expect(diffDrawer.getByTestId("document-diff-field-body")).toBeVisible();
       const collapse = diffDrawer.getByRole("button", { name: "Collapse drawer", exact: true });
       if (await collapse.isVisible()) await collapse.click();
@@ -1090,6 +1149,17 @@ test.describe("document attachments and review drawers", () => {
     // Clicking outside the drawer closes it.
     await page.mouse.click(100, 400);
     await expect(diffDrawer).toHaveCount(0, { timeout: UI_TIMEOUT });
+    await expect.poll(uploadCount, { timeout: UI_TIMEOUT }).toBe(sentUploads);
+    await openCollapsedDiff();
+    await expectLateTrayUploadDiscarded(page, diffDrawer, openCollapsedDiff, async () => {
+      const general = diffDrawer.getByRole("textbox", { name: "General comment", exact: true });
+      const send = diffDrawer.getByTestId("document-diff-comments-submit");
+      await diffDrawer.getByTestId("content-mode-old").click();
+      await expect(oldDrawer.getByRole("textbox", { name: "General comment" })).toHaveCount(0);
+      await oldDrawer.getByTestId("content-mode-new").click();
+      await expect(general).toContainText("Discard this document feedback.");
+      await expect(send).toBeDisabled();
+    });
     await expect.poll(uploadCount, { timeout: UI_TIMEOUT }).toBe(sentUploads);
   });
 
@@ -1237,7 +1307,8 @@ test.describe("document attachments and review drawers", () => {
     );
 
     await page.locator(`a.md-ref[href="${unwritten}"]`).first().click();
-    const frozen = page.getByRole("dialog", { name: "Document" });
+    // The drawer is named by the document it holds.
+    const frozen = page.getByRole("dialog", { name: "Escalation ladder" });
     await expect(frozen.getByTestId("document-revision-view")).toBeVisible({
       timeout: UI_TIMEOUT,
     });

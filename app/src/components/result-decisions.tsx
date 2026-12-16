@@ -3,11 +3,9 @@
 import { errorDetail } from "@/lib/error-text";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 
-import { useCommandDraftState, useCommandDraftStore } from "@/components/command-draft-provider";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
 import { useRef, useState } from "react";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { trpc } from "@/components/providers";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -16,9 +14,15 @@ import {
   publicationChoiceExpiresAt,
   type PublicationChoice,
 } from "@/components/result-publication-confirmation";
-import { Button } from "@/components/ui/button";
-import { PendingIcon } from "@/components/ui/pending-icon";
-import { Check, CheckCheck, GitMerge, MessageSquareText, Send, Upload } from "lucide-react";
+import { Check, CheckCheck, GitMerge, Upload } from "lucide-react";
+import { CommentBar } from "@/components/comments/comment-bar";
+import {
+  CommentLayerProvider,
+  useCommentLayer,
+  useCommentLayerScope,
+} from "@/components/comments/comment-layers";
+import { useTrayNote } from "@/components/comments/use-tray-note";
+import { useReviewRoot } from "@/hooks/use-review-root";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
 import { SplitButton, type SplitButtonItem } from "@/components/ui/split-button";
 import { useResultReview, type ResultReviewContextSlice } from "@/hooks/use-result-review";
@@ -67,7 +71,7 @@ export function ResultMergeIssueText({ issue }: { issue: ResultMergeIssue }) {
  * spinner; the plain decision (Publish, Approve or Accept) then leads its menu,
  * whose spinner follows that review. Without a merge, Publish is the primary
  * document action and library acceptance its menu variant. Request changes
- * opens the feedback field.
+ * sends the feedback from the comment tray.
  */
 export function ResultDecisions({
   projectId,
@@ -96,16 +100,11 @@ export function ResultDecisions({
 }) {
   const readiness = useTaskDetailReadiness(projectId, taskId);
   const owner = `result:${result.id}:${attempt.id}`;
-  const [changesOpen, setChangesOpen] = useCommandDraftState(owner, "changesOpen", false);
-  const [feedback, setFeedback] = useCommandDraftState(owner, "feedback", "");
-  const [uploading, setUploading] = useState(false);
-  useRetainTranscriptRow(changesOpen || uploading);
-  // `feedback` trails the field by the editor's debounce; Send reads the field.
-  const feedbackRef = useRef<MilkdownComposerHandle | null>(null);
+  const { root, rootRef } = useReviewRoot();
+  const layers = useCommentLayerScope();
   // The feedback lives in the command draft store under `owner`, so its
   // uploads belong to that owner for as long as the page keeps the draft.
   const uploadOwnership = useComposerUploadOwnership(owner, { storage: "page" });
-  const drafts = useCommandDraftStore();
   const preparePublication = trpc.task.prepareResultDocumentPublication.useMutation();
   const [publicationOpening, setPublicationOpening] = useState<{
     nonce: string;
@@ -138,19 +137,9 @@ export function ResultDecisions({
     context,
     onAccepted: onClose,
     onChangesRequested: onClose,
+    uploadOwnership,
     reopenOnRefusal: onClose !== undefined,
   });
-
-  const submitChanges = (typed: string) => {
-    const held = () => {
-      const stored = drafts.get(owner).feedback;
-      return feedbackRef.current?.getMarkdown() ?? (typeof stored === "string" ? stored : "");
-    };
-    const send = () => enqueueChanges(typed);
-    void (uploadOwnership ? uploadOwnership.track(typed, send, held) : send()).catch(
-      () => undefined,
-    );
-  };
 
   // A queued decision or a server-side merge keeps the row mounted and inert,
   // so the buttons hold their place while the outcome is still open.
@@ -165,6 +154,36 @@ export function ResultDecisions({
   // An accepted admission still applying its documents takes no further decision.
   const applyingDocuments = attempt.documentApplicationPending;
   const busy = pendingCommand !== undefined || result.mergePending || applyingDocuments;
+
+  const hasReview = !readOnly && reviewTarget?.attemptId === attempt.id;
+  const changesBlocked = !hasReview || !readiness.actionsConfirmed || busy || changes.isPending;
+  useCommentLayer(publicationOpening !== null, layers);
+  const note = useTrayNote<string>({
+    owner,
+    field: "feedback",
+    root,
+    layers,
+    blocked: changesBlocked,
+    prose: {
+      projectId,
+      taskId,
+      attachesDocuments: true,
+      onUploaded: (ids) => {
+        uploadOwnership?.add(ids);
+      },
+    },
+    discardUploads: (ids) => {
+      void uploadOwnership?.discardUploaded(ids);
+    },
+    prepare: (markdown) =>
+      isBlankMarkdown(markdown) ? { kind: "empty" } : { kind: "submit", payload: markdown },
+    limits: (markdown) =>
+      markdown.trim().length > 8192 ? "Feedback must be 8,192 characters or fewer." : null,
+    submit: (markdown) => {
+      void enqueueChanges(markdown).catch(() => undefined);
+    },
+  });
+  useRetainTranscriptRow(note.focused || note.uploading);
 
   // Validation never disables Accept: accepting cancels a running round.
   const acceptDisabled =
@@ -391,8 +410,60 @@ export function ResultDecisions({
   // A running validation already shows its spinner, so it adds no line here.
   const acceptAwaits =
     result.memberAcceptBlock === null ? null : ACCEPT_AWAITS_COPY[result.memberAcceptBlock];
+  const decisionButtons =
+    primary === null ? null : (
+      <SplitButton
+        // A new primary decision is a new control: a designation landing
+        // while Accept holds focus must not let Enter send a merge.
+        key={primary}
+        // The decision awaits the member: the attention tone, as on the
+        // status line's Review result.
+        variant="outline"
+        tone="attention"
+        primaryLabel={
+          primary === "publish"
+            ? "Publish"
+            : primary === "approve"
+              ? "Approve"
+              : primary === "accept"
+                ? "Accept"
+                : "Accept and merge"
+        }
+        primaryIcon={
+          primary === "publish" ? Upload : primary === "accept_and_merge" ? GitMerge : Check
+        }
+        onPrimary={() => {
+          if (primary === "publish") openPublication("accept_and_publish");
+          else if (primary === "accept_and_merge") {
+            setSendingMerge(true);
+            void submitDecision(primary).finally(() => {
+              setSendingMerge(false);
+            });
+          } else void submitDecision(primary);
+        }}
+        items={acceptMenu}
+        primaryPending={primary === "accept_and_merge" ? merging : review.isPending && !merging}
+        primaryDisabled={acceptDisabled}
+        menuPending={primary === "accept_and_merge" ? review.isPending && !merging : merging}
+        testIdPrefix={
+          primary === "publish"
+            ? "result-publish"
+            : primary === "approve"
+              ? "result-approve"
+              : primary === "accept"
+                ? "result-accept"
+                : "result-accept-and-merge"
+        }
+      />
+    );
   return (
-    <div className={cn("flex flex-col gap-2", className)} data-testid="result-decisions">
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      onKeyDown={note.onRootKeyDown}
+      className={cn("flex flex-col gap-2", className)}
+      data-testid="result-decisions"
+    >
       {!readOnly && attempt.documentApplicationIssue ? (
         <p role="status" className="text-sm text-muted-foreground">
           {attempt.documentApplicationIssue}
@@ -426,121 +497,33 @@ export function ResultDecisions({
           <ResultMergeIssueText issue={result.mergeIssue} />
         </p>
       ) : null}
-      {!readOnly ? (
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            variant="outline"
-            disabled={!readiness.actionsConfirmed || busy || changes.isPending}
-            data-testid="result-request-changes-toggle"
-            onClick={() => {
-              setChangesOpen((open) => !open);
+      {hasReview ? (
+        <CommentLayerProvider value={layers}>
+          <CommentBar
+            verb="request-changes"
+            disabledReason={note.disabledReason}
+            surfaceNote={
+              <SurfaceNoteField
+                {...note.fieldProps}
+                ariaLabel="Requested changes"
+                placeholder="What needs to change?"
+                required
+                disabled={changesBlocked}
+                offerJoinableRoles
+              />
+            }
+            action={{
+              disabled: changesBlocked || note.empty || note.uploading,
+              pending: changes.isPending,
+              "data-testid": "result-request-changes-submit",
+              "data-uploading": note.uploading ? "true" : undefined,
+              onClick: note.runPrimary,
             }}
-          >
-            <MessageSquareText className="size-4" />
-            Request changes
-          </Button>
-          {primary !== null ? (
-            <SplitButton
-              // A new primary decision is a new control: a designation landing
-              // while Accept holds focus must not let Enter send a merge.
-              key={primary}
-              // The decision awaits the member: the attention tone, as on the
-              // status line's Review result.
-              variant="outline"
-              tone="attention"
-              primaryLabel={
-                primary === "publish"
-                  ? "Publish"
-                  : primary === "approve"
-                    ? "Approve"
-                    : primary === "accept"
-                      ? "Accept"
-                      : "Accept and merge"
-              }
-              primaryIcon={
-                primary === "publish" ? Upload : primary === "accept_and_merge" ? GitMerge : Check
-              }
-              onPrimary={() => {
-                if (primary === "publish") openPublication("accept_and_publish");
-                else if (primary === "accept_and_merge") {
-                  setSendingMerge(true);
-                  void submitDecision(primary).finally(() => {
-                    setSendingMerge(false);
-                  });
-                } else void submitDecision(primary);
-              }}
-              items={acceptMenu}
-              primaryPending={
-                primary === "accept_and_merge" ? merging : review.isPending && !merging
-              }
-              primaryDisabled={acceptDisabled}
-              menuPending={primary === "accept_and_merge" ? review.isPending && !merging : merging}
-              testIdPrefix={
-                primary === "publish"
-                  ? "result-publish"
-                  : primary === "approve"
-                    ? "result-approve"
-                    : primary === "accept"
-                      ? "result-accept"
-                      : "result-accept-and-merge"
-              }
-            />
-          ) : null}
-        </div>
-      ) : null}
-      {!readOnly && changesOpen ? (
-        <div className="flex flex-col gap-2">
-          <SurfaceNoteField
-            ariaLabel="Requested changes"
-            placeholder="What needs to change?"
-            required
-            autoFocus
-            value={feedback}
-            onChange={setFeedback}
-            composerRef={feedbackRef}
-            onUploadPendingChange={setUploading}
-            onSubmit={(typed) => {
-              if (!changes.isPending) submitChanges(typed);
-            }}
-            disabled={!readiness.actionsConfirmed || busy || changes.isPending}
-            prose={{
-              projectId,
-              taskId,
-              attachesDocuments: true,
-              onUploaded: (ids) => {
-                uploadOwnership?.add(ids);
-              },
-            }}
-            offerJoinableRoles
+            decisions={decisionButtons}
           />
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              variant="ghost"
-              onClick={() => {
-                setChangesOpen(false);
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="outline"
-              disabled={
-                !readiness.actionsConfirmed ||
-                isBlankMarkdown(feedback) ||
-                busy ||
-                changes.isPending ||
-                uploading
-              }
-              data-testid="result-request-changes-submit"
-              onClick={() => {
-                submitChanges(feedbackRef.current?.getMarkdown() ?? feedback);
-              }}
-            >
-              <PendingIcon pending={changes.isPending} icon={Send} />
-              Send
-            </Button>
-          </div>
-        </div>
+        </CommentLayerProvider>
+      ) : !readOnly && decisionButtons ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">{decisionButtons}</div>
       ) : null}
       <Dialog
         open={publicationOpening !== null}

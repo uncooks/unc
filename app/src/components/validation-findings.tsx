@@ -6,12 +6,8 @@ import { getQueryKey } from "@trpc/react-query";
 import { wasClientQueryFetched } from "@/lib/client-cache/query-state";
 import { FindingReadinessProvider, validationTargetConfirmed } from "@/contexts/finding-readiness";
 import { trpc } from "@/components/providers";
-import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -406,38 +402,41 @@ export function ValidationFindingsBody({
   // of those a spinner nothing ever clears.
   if (state !== "ready" || !target) {
     return (
-      <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-        <DrawerHeader>
-          <DrawerTitle>Validation</DrawerTitle>
-        </DrawerHeader>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        header={<RefHeader surface="drawer" kind="validation" kindLabel="Validation" />}
+      >
         <RefDrawerState
           state={state === "ready" ? "missing" : state}
           label={focusFindingRef ?? "This validation"}
           missingText="Validation not found"
           onRetry={retry}
         />
-      </DrawerContent>
+      </RefDrawerContent>
     );
   }
 
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="validation"
+      kindLabel={target.target.kind === "result" ? findings.resultReviewLabel : "Plan validation"}
+      // "All passes" names no single pass, so it shows no ref even when the
+      // drawer was opened from one pass's href.
+      refValue={findings.report.activePass ? undefined : null}
+      facts={
+        <>
+          {findings.report.activePass ? null : <span>All passes</span>}
+          <span>{targetSummary(target.all)}</span>
+        </>
+      }
+      // The pass picker changes WHAT the drawer shows, so it is a view control.
+      viewControls={<FindingsPassSelect findings={findings} />}
+    />
+  );
   return (
-    <DrawerContent
-      className={UNC_REF_DRAWER_CONTENT_CLASS}
-      // The pass picker changes WHAT the drawer shows, so it rides in the
-      // expand button's cluster (the diff drawer's scope switcher precedent):
-      // overlaid top right on a wide drawer, a row of its own on a narrow one.
-      expandControls={<FindingsPassSelect findings={findings} />}
-    >
-      {/* Right padding reserves the overlaid cluster's width where it is
-            overlaid (the pass picker and the expand glyph); below `@2xl` the
-            cluster is a row of its own and the title keeps the full width. */}
-      <DrawerHeader className="@2xl/drawer:pr-56">
-        <DrawerTitle>
-          {target.target.kind === "result" ? findings.resultReviewLabel : "Plan validation"}
-        </DrawerTitle>
-        <DrawerDescription>{targetSummary(target.all)}</DrawerDescription>
-      </DrawerHeader>
-      <ScrollArea className="min-h-0 flex-1 px-4 pb-4">
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
+      <ScrollArea className="min-h-0 flex-1 px-4 py-4">
         <FindingsReport
           findings={findings}
           projectId={projectId}
@@ -446,6 +445,6 @@ export function ValidationFindingsBody({
           onClose={onClose}
         />
       </ScrollArea>
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

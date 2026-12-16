@@ -578,8 +578,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     const openedRef = opened.resultRef.replace(/-\d+$/, "");
     await page.getByTestId(`sidebar-document-${openedRef}`).click();
     // A document the task created opens as its revision diff, rendering the
-    // created revision's markdown alone under a title-only header; the
-    // document ref is the corner copy button.
+    // created revision's markdown alone; the header names that revision.
     const drawer = page.getByRole("dialog", { name: opened.title });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(drawer.getByTestId("document-diff-new-body")).toBeVisible();
@@ -587,9 +586,10 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await expect(drawer.getByTestId("content-mode-new")).toHaveCount(0);
     await expect(drawer.getByRole("button", { name: "Expand drawer", exact: true })).toHaveCount(0);
     await expect(
-      drawer.getByRole("button", { name: "Copy document ref", exact: true }),
-    ).toHaveAttribute("data-copy-ref", openedRef);
-    await expect(drawer).not.toContainText(opened.resultRef);
+      drawer
+        .locator('[data-slot="ref-header"]')
+        .getByRole("button", { name: "Copy ref", exact: true }),
+    ).toHaveAttribute("data-copy-ref", opened.resultRef);
   });
 
   test("global search opens a document result on its canonical page", async ({ page }) => {

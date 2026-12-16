@@ -1,13 +1,10 @@
 "use client";
 
 import { useRef, useState, type ReactNode } from "react";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { Drawer } from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { DocumentSectionStrip } from "@/components/document-section-strip";
 import { DiffSkeleton } from "@/components/diff-review/diff-skeleton";
 import { DocumentDiffReview } from "@/components/document-diff-review";
 import {
@@ -18,7 +15,6 @@ import {
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { trpc } from "@/components/providers";
 import { MemoryChangeReview } from "@/components/memory-change-review";
-import { CopyRefButton } from "@/components/copyable-ref";
 import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import { documentDiffComparable } from "@/components/document-diff-review-view";
 import { UNC_REF_DRAWER_COPY, useRefQueryState } from "@/components/unc-ref-state";
@@ -88,13 +84,8 @@ function DocumentDiffDrawer({
           expanded={entry.expanded}
           onExpandedChange={onExpandedChange}
           testId="memory-change-drawer"
-          expandControls={
-            entry.expanded ? undefined : (
-              <ContentModeSwitcher mode={memoryMode} onModeChange={setMemoryMode} />
-            )
-          }
         >
-          <MemoryChangeReview entry={entry} mode={memoryMode} />
+          <MemoryChangeReview entry={entry} mode={memoryMode} onModeChange={setMemoryMode} />
         </ReviewDrawerContent>
       ) : (
         <DocumentDiffDrawerContent
@@ -115,45 +106,54 @@ function ReviewDrawerContent({
   expanded,
   onExpandedChange,
   testId,
-  expandControls,
   expandable,
+  header,
   children,
 }: {
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   testId?: string;
-  expandControls?: ReactNode;
   expandable?: boolean;
+  /** Omitted when the body renders its own `RefHeader` (the memory review). */
+  header?: ReactNode;
   children: ReactNode;
 }) {
   const isNarrow = useIsNarrow();
   return (
-    <DrawerContent
+    <RefDrawerContent
       className={drawerContentClass}
       data-testid={testId}
       expanded={expanded}
       onExpandedChange={onExpandedChange}
       expandLabel={expanded ? "Collapse" : "Expand"}
-      expandControls={expandControls}
       expandable={expandable}
       style={expanded ? { maxWidth: isNarrow ? "100vw" : REVIEW_MAX_WIDTH } : undefined}
+      header={header}
     >
       {children}
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }
 
 /**
- * The document review drawer's content: the exact diff read, the
- * old | changes | new switcher beside the copy button, and the review body.
- * The header is the title alone: identity lives in that copy button.
- *
- * Shared by the change-review stack and the document revision ref drawer. The
- * read is bounded like every ref body: a request that never settles turns into
- * the neutral error with a Retry that resets the exact query. A `NOT_FOUND` is
- * an answer, not a failure: it renders `onUnavailable` when the host has a
- * fallback, and the unavailable copy otherwise.
+ * The side a document review's header names. Old shows the side the change
+ * came from; every other view the side it went to, a revision or a proposal.
+ * Never the bare document ref: the review is of one exact change.
  */
+export function documentDiffShownSide(
+  diff: {
+    from: { title: string } | null;
+    to: { title: string };
+    fromRef: string | null;
+    toRef: string;
+  },
+  { comparable, expanded, mode }: { comparable: boolean; expanded: boolean; mode: ContentMode },
+): { title: string; ref: string } {
+  return comparable && !expanded && mode === "old" && diff.from && diff.fromRef
+    ? { title: diff.from.title, ref: diff.fromRef }
+    : { title: diff.to.title, ref: diff.toRef };
+}
+
 export function DocumentDiffDrawerContent({
   projectId,
   taskId,
@@ -210,83 +210,79 @@ export function DocumentDiffDrawerContent({
     if (!held()) onExpandedChange(next);
   };
 
+  const [sectionsRoot, setSectionsRoot] = useState<HTMLElement | null>(null);
+
   if (state === "missing" && onUnavailable !== undefined) return onUnavailable;
 
   const diff = state === "ready" ? query.data : undefined;
   const comparable = diff ? documentDiffComparable(diff) : false;
+  const shown = diff ? documentDiffShownSide(diff, { comparable, expanded, mode }) : undefined;
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="document"
+      kindLabel="Document"
+      title={shown?.title}
+      refValue={shown?.ref}
+      description={
+        diff
+          ? diff.target.kind === "proposal_diff"
+            ? "Proposed document changes"
+            : "Document revision changes"
+          : state === "loading"
+            ? undefined
+            : state === "missing"
+              ? DOCUMENT_DIFF_UNAVAILABLE_COPY
+              : UNC_REF_DRAWER_COPY.error
+      }
+      viewControls={
+        comparable && !expanded ? (
+          <ContentModeSwitcher mode={mode} onModeChange={changeMode} />
+        ) : undefined
+      }
+    >
+      {/* The body's sections, standing on the header's bottom rule. The line
+          diff renders no headings, so it has none. */}
+      {diff ? (
+        <DocumentSectionStrip content={sectionsRoot} className="absolute bottom-0 left-4 z-30" />
+      ) : null}
+    </RefHeader>
+  );
   return (
     <ReviewDrawerContent
       expanded={expanded && comparable}
       onExpandedChange={changeExpanded}
       expandable={comparable}
-      expandControls={
-        diff ? (
-          <>
-            {comparable && !expanded ? (
-              <ContentModeSwitcher mode={mode} onModeChange={changeMode} />
-            ) : null}
-            <CopyRefButton value={diff.documentRef} label="Copy document ref" />
-          </>
-        ) : undefined
-      }
+      header={header}
     >
       {state === "loading" ? (
-        <>
-          <DrawerHeader className="pr-28">
-            <DrawerTitle>Loading document changes…</DrawerTitle>
-            <DrawerDescription />
-          </DrawerHeader>
-          <DiffSkeleton />
-        </>
+        <DiffSkeleton />
       ) : !diff ? (
-        <>
-          <DrawerHeader className="pr-28">
-            <DrawerTitle>Document change unavailable</DrawerTitle>
-            <DrawerDescription>
-              {state === "missing" ? DOCUMENT_DIFF_UNAVAILABLE_COPY : UNC_REF_DRAWER_COPY.error}
-            </DrawerDescription>
-          </DrawerHeader>
-          <div className="flex flex-1 items-center justify-center px-6 text-center">
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={retry}
-              data-testid="document-diff-retry"
-            >
-              Retry
-            </button>
-          </div>
-        </>
+        <div className="flex flex-1 items-center justify-center px-6 text-center">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={retry}
+            data-testid="document-diff-retry"
+          >
+            Retry
+          </button>
+        </div>
       ) : (
-        <>
-          {/* Right padding reserves the overlaid switcher, copy and Expand
-              cluster where it is overlaid; below `@2xl` it is a row of its own. */}
-          <DrawerHeader className="@2xl/drawer:pr-72">
-            <DrawerTitle className="min-w-0 truncate text-14 font-medium text-t1">
-              {comparable && !expanded && mode === "old" && diff.from
-                ? diff.from.title
-                : diff.to.title}
-            </DrawerTitle>
-            <DrawerDescription className="sr-only">
-              {diff.target.kind === "proposal_diff"
-                ? "Proposed document changes"
-                : "Document revision changes"}
-            </DrawerDescription>
-          </DrawerHeader>
-          <DocumentDiffReview
-            projectId={projectId}
-            taskId={taskId}
-            diff={diff}
-            expanded={expanded && comparable}
-            mode={mode}
-            switchGuardRef={switchGuardRef}
-            onRequestView={(view) => {
-              if (view.mode !== undefined) setMode(view.mode);
-              onExpandedChange(view.expanded);
-            }}
-            onSubmitted={onClose}
-          />
-        </>
+        <DocumentDiffReview
+          projectId={projectId}
+          taskId={taskId}
+          diff={diff}
+          expanded={expanded && comparable}
+          mode={mode}
+          switchGuardRef={switchGuardRef}
+          onSectionsRoot={setSectionsRoot}
+          onRequestView={(view) => {
+            if (view.mode !== undefined) setMode(view.mode);
+            onExpandedChange(view.expanded);
+          }}
+          onSubmitted={onClose}
+        />
       )}
     </ReviewDrawerContent>
   );

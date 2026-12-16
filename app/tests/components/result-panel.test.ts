@@ -25,6 +25,15 @@ import { replanningInstructionsSchema } from "@/lib/lifecycle-events";
 import { deriveTaskAvailableActions } from "@/lib/task-state/action-policy";
 
 describe("result-panel", () => {
+  it("captures only feedback when requesting changes, and no draft fields on acceptance", () => {
+    const source = readFileSync(path.resolve("src/hooks/use-result-review.ts"), "utf8");
+    const [accept, requestChanges] = source.split("const submitChanges =");
+    expect(accept).toMatch(/"reviewResult",[\s\S]*?\{ draftFields: \[\] \}/);
+    expect(requestChanges).toMatch(
+      /"submitReviewComments",[\s\S]*?feedback: trimmed,[\s\S]*?\{ draftFields: \["feedback"\] \}/,
+    );
+  });
+
   describe("publication recovery controls", () => {
     const failed: ResultPublicationView = {
       attemptId: "attempt",
