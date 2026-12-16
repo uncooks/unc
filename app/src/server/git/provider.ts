@@ -1798,7 +1798,15 @@ const providerDispatchPolicy = defineDispatchPolicy(
             }
             if (maintenance && maintenance.kind !== "upgrade" && maintenance.automatic) {
               const { assertClearanceDispatch } = await import("./upgrade-clearance");
-              automaticUntil = await assertClearanceDispatch(tx, maintenance, command);
+              try {
+                automaticUntil = await assertClearanceDispatch(tx, maintenance, command);
+              } catch (error) {
+                // Preserve certified pre-send refusal across the relay.
+                const { BackfillBlock } = await import("./backfill-evidence");
+                if (error instanceof BackfillBlock)
+                  throw new CommandNotDispatchedError("Automatic Git read no longer authorized");
+                throw error;
+              }
             }
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
             if (snapshot.setupActor)

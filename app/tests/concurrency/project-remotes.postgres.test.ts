@@ -15,6 +15,7 @@ import { runObserverAction } from "@/server/git/observer-scan";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { migrateStoppedGit } from "@/server/git/upgrade-convert";
 import { verifyUpgradeClearance } from "@/server/git/upgrade-clearance";
+import { checkpoint, serializeUpgrade } from "@/server/git/upgrade-checkpoint";
 import { startUpgradeVerification, verifyUpgradeConnections } from "@/server/git/upgrade-verify";
 import { installUpgradeHold, maintenanceHttp } from "@/server/runtime/maintenance";
 import { startScheduler } from "@/server/scheduler/runner";
@@ -4381,7 +4382,13 @@ describePostgres("project remote storage", () => {
     120000,
   );
 
-  async function automaticReconnect(stall?: ProviderOperation["type"]) {
+  it(
+    "accounts for an automatic bot inventory expiring before the first socket clock check",
+    () => automaticReconnect("checkpoint"),
+    120000,
+  );
+
+  async function automaticReconnect(stall?: "checkpoint" | "gitlabBotCoverage" | "branch_rules") {
     const { db } = first;
     const origin = "http://forge.example:444";
     const repoUrl = origin + "/Team/Repo.git";
@@ -4389,6 +4396,17 @@ describePostgres("project remote storage", () => {
     await first.query("delete from instance_settings where key='git_upgrade'");
     const remote = await db.transaction((tx) =>
       insertProjectRemote(tx, { ...repo, gitProvider: "gitlab", repoUrl, origin }),
+    );
+    // The bot's complete inventory omits this same-host ungranted attachment.
+    const sibling = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...repo,
+        projectId: "two",
+        gitProvider: "gitlab",
+        origin,
+        repoUrl: origin + "/Team/Sibling.git",
+        forgeRepoId: "43",
+      }),
     );
     await seedGitlabBot(db, {
       ...owner,
@@ -4443,12 +4461,15 @@ describePostgres("project remote storage", () => {
       const clock = vi
         .spyOn(observerInventory, "observerClock")
         .mockImplementation(() => Promise.resolve(now));
-      const blocker = await env.session("account-holder");
+      const blocker = await env.session("socket-blocker");
       let blocked = false;
+      const target = stall === "checkpoint" ? "gitlabBotCoverage" : stall;
       const replica = await activationReplica({}, undefined, effective, async (op, dispatch) => {
-        if (op.type !== stall) return dispatch();
+        if (blocked || op.type !== target) return dispatch();
         const { operation } = await blocker.db.transaction(async (tx) => {
-          await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
+          if (stall === "checkpoint") await serializeUpgrade(tx);
+          else
+            await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
           const operation = dispatch();
           const pids = await env.waitUntilBlocked(first, { operation });
           blocked = pids.includes(blocker.pid);
@@ -4463,12 +4484,16 @@ describePostgres("project remote storage", () => {
         if (stall) {
           expect(blocked).toBe(true);
           expect(replica.ops.map((o) => o.type)).toEqual(
-            stall === "gitlabBotCoverage"
+            target === "gitlabBotCoverage"
               ? ["gitlabBotIdentity"]
               : ["gitlabBotIdentity", "gitlabBotCoverage"],
           );
           expect(await proof()).toBeNull();
-          return;
+          const held = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(baseline.observers[0]?.routes).toContain(sibling.id);
+          expect(held.scans[0]?.unknown).toEqual([]);
+          replica.ops.length = 0;
+          await replica.scan(start);
         }
         expect(replica.ops.map((o) => o.type)).toEqual([
           "gitlabBotIdentity",
