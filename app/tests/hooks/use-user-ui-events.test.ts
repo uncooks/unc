@@ -9,7 +9,12 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
-import { addRemote, readCurrentProject, setDefaultRemote } from "@/lib/project-remote-writes";
+import {
+  addRemote,
+  readCurrentProject,
+  readMoveDestination,
+  setDefaultRemote,
+} from "@/lib/project-remote-writes";
 import { UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -296,7 +301,10 @@ describe("user socket visibility catch-up", () => {
 
 describe("connection edge during visibility catch-up", () => {
   const scope = { projectId: "p-1", taskId: "t" };
-  function providerHarness(projectRead?: () => Promise<string>) {
+  function providerHarness(
+    projectRead?: () => Promise<string>,
+    workflowRead?: () => Promise<string[]>,
+  ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, refetchOnMount: false } },
     });
@@ -309,8 +317,14 @@ describe("connection edge during visibility catch-up", () => {
         () =>
           ({ op }) =>
             observable((observer) => {
-              if (op.path === "project.get" && projectRead) {
-                void projectRead().then(
+              const destinationRead =
+                op.path === "project.get"
+                  ? projectRead
+                  : op.path === "workflow.list"
+                    ? workflowRead
+                    : null;
+              if (destinationRead) {
+                void destinationRead().then(
                   (data) => {
                     observer.next({ result: { data } });
                     observer.complete();
@@ -576,6 +590,52 @@ describe("connection edge during visibility catch-up", () => {
       } else {
         expect(create).toHaveBeenCalledExactlyOnceWith("current");
         expect(failed).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["success", "failure"])(
+    "rechecks both move inputs across alternating changes: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const project = Promise.withResolvers<string>();
+      const workflow = Promise.withResolvers<string[]>();
+      const readProject = vi
+        .fn(() => Promise.resolve("attached"))
+        .mockReturnValueOnce(project.promise);
+      const readWorkflows = vi
+        .fn(() => workflow.promise)
+        .mockResolvedValueOnce(["archived", "remaining"]);
+      const f = providerHarness(readProject, readWorkflows);
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId).then(
+        create,
+        refused,
+      );
+      await settle();
+      expect(readProject).toHaveBeenCalledOnce();
+      f.send({ type: "workflowChanged", projectId });
+      await vi.advanceTimersByTimeAsync(200);
+      project.resolve("no Git");
+      await settle();
+      expect(readWorkflows).toHaveBeenCalledTimes(2);
+      expect(create).not.toHaveBeenCalled();
+      f.send({ type: "projectChanged", projectId, slug: "current" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") workflow.reject(new Error("Cannot refresh workflows"));
+      else workflow.resolve(["remaining"]);
+      await decision;
+      if (outcome === "failure") {
+        expect(refused).toHaveBeenCalledOnce();
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith({
+          workflows: ["remaining"],
+          destinationProject: "attached",
+        });
+        expect(refused).not.toHaveBeenCalled();
       }
     },
   );

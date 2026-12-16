@@ -558,6 +558,62 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     expect(probesAfter(fixtures, from)).toHaveLength(2);
   });
 
+  await test.step("a served-path change retains unsaved Project fields on Create and focus", async () => {
+    const slug = page.getByTestId("new-project-slug");
+    const description = page.getByTestId("new-project-description");
+    const create = page.getByTestId("new-project-save");
+    await expect(create).toBeEnabled();
+    const before = fixtures.mark();
+    const held = fixtures.holdSurfaces();
+    fixtures.surfaces = { remotes: false, removal: false, recovery: false, branchEditing: false };
+    // Dispatch the edit and submit in one turn, before any autosave timer can run.
+    await slug.evaluate(async (input) => {
+      if (!(input instanceof HTMLInputElement)) throw new Error("Missing slug");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "before-autosave",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      await Promise.resolve();
+      input.form?.requestSubmit();
+    });
+    await held.arrived;
+    expect(fixtures.callsTo("bootstrap.save", before)).toEqual([]);
+    held.release();
+    await expect(page.getByTestId("new-project-path-changed")).toBeVisible();
+    await expect(slug).toHaveValue("before-autosave");
+    await expect(create).toBeEnabled();
+    await expect.poll(async () => (await progressOf(client))?.draft.slug).toBe("before-autosave");
+    // An invalid slug holds the entire local patch back while a visibility
+    // refresh switches the form back, without any submit or reload.
+    const longSlug = "z".repeat(129);
+    await slug.fill(longSlug);
+    await description.fill("Local description");
+    fixtures.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+    const focus = fixtures.holdSurfaces();
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true })),
+    );
+    await focus.arrived;
+    const refreshed = page.waitForResponse((r) => r.url().includes("remoteCutover.surfaces"));
+    focus.release();
+    await refreshed;
+    await expect(slug).toHaveValue(longSlug);
+    await expect(description).toHaveValue("Local description");
+    expect((await progressOf(client))?.draft.description).not.toBe("Local description");
+    await slug.fill("focus-edit");
+    await expect
+      .poll(async () => (await progressOf(client))?.draft)
+      .toMatchObject({ slug: "focus-edit", description: "Local description" });
+    for (const path of [
+      "project.createForAccount",
+      "project.probeRepository",
+      "projectRemotes.createOnboarding",
+      "projectRemotes.probeOnboarding",
+    ])
+      expect(fixtures.callsTo(path, before)).toEqual([]);
+  });
+
   await test.step("Skip queued behind an autosave cannot complete another tab's Project draft", async () => {
     const second = await page.context().newPage();
     const arrived = Promise.withResolvers<undefined>();

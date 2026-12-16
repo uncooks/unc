@@ -154,6 +154,7 @@ interface FixtureRemote {
   /** A fixed connection; otherwise the project's grants decide it on each read. */
   connection: Connection | null;
   conflict?: string | null;
+  cleanup?: NonNullable<Outputs["removalPreflight"]["retirement"]>;
   blockers: string[];
 }
 
@@ -562,6 +563,12 @@ export class RemoteFixtures {
     this.requireProject(projectId).serial += 1;
   }
 
+  hookCleanup(projectId: string, name: string, status: NonNullable<FixtureRemote["cleanup"]>) {
+    const remote = this.remoteNamed(projectId, name);
+    remote.cleanup = status;
+    if (status.kind === "settled") this.requireProject(projectId).serial++;
+  }
+
   /** A removal blocker on one remote, at the same settings version. */
   block(projectId: string, name: string, blocker: string): void {
     this.remoteNamed(projectId, name).blockers.push(blocker);
@@ -750,6 +757,12 @@ export class RemoteFixtures {
     if (!project) throw new Refusal("NOT_FOUND", "Project not found");
     if (this.version(project) !== version) throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
     return project;
+  }
+
+  private removalTarget(project: FixtureProject, remoteId: string) {
+    const remote = project.remotes.find((row) => row.id === remoteId);
+    if (remote?.state === "retiring") return remote;
+    return this.attachedTarget(project, remoteId);
   }
 
   private attachedTarget(project: FixtureProject, remoteId: string): FixtureRemote {
@@ -981,9 +994,10 @@ export class RemoteFixtures {
     removalPreflight: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
+      const target = this.removalTarget(project, remoteId);
       return Promise.resolve({
-        retirement: null,
-        blockers: this.blockers(project, this.attachedTarget(project, remoteId)),
+        retirement: target.state === "retiring" ? (target.cleanup ?? null) : null,
+        blockers: this.blockers(project, target),
       });
     },
     reverify: ({ accountId, projectId, remoteId, recoveryVersion }) => {
@@ -1003,11 +1017,16 @@ export class RemoteFixtures {
     remove: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
-      const target = this.attachedTarget(project, remoteId);
+      const target = this.removalTarget(project, remoteId);
       const blockers = this.blockers(project, target);
       if (blockers.length) throw new Refusal("PRECONDITION_FAILED", blockers.join(" "));
-      target.state = "retired";
       target.isDefault = false;
+      if (target.cleanup && target.cleanup.kind !== "settled") {
+        if (target.state === "attached") project.serial++;
+        target.state = "retiring";
+        return Promise.resolve({ blockers: [], retirement: target.cleanup });
+      }
+      target.state = "retired";
       project.serial += 1;
       return Promise.resolve({ blockers: [], retirement: { kind: "settled" as const } });
     },

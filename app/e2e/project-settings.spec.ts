@@ -2679,6 +2679,59 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       expect(callsFor(f, "projectRemotes.remove", last.id)).toHaveLength(1);
     });
 
+    test(`installed hook removal can be finished after reload or a lost reply (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "hooked");
+      const remoteId = f.seedRemote(project, { name: "origin", repoUrl: repoUrl(project.slug) });
+      f.hookCleanup(project.id, "origin", {
+        kind: "pending",
+        notBefore: new Date("2031-02-04T20:00:00Z"),
+      });
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      await section.getByTestId("project-remote-edit").click();
+      await page.getByTestId("project-remote-remove-origin").click();
+      if (viewport === "390") f.failAfterCommit("remove", "abort");
+      await page.getByTestId("project-remote-remove-submit").click();
+      const retiring = section.getByTestId("project-remote-retirement");
+      await expect(retiring).toContainText("Hook cleanup pending");
+      await expect(retiring).toContainText("2031");
+      const generation = crypto.randomUUID();
+      f.hookCleanup(project.id, "origin", {
+        kind: "manual",
+        block: { code: "callback_changed", generation },
+        owner: { kind: "cleanup", cleanupId: "hook-owner" },
+      });
+      // Settings consumes the deep link. Reload the page and reopen the same project.
+      await page.reload();
+      await openSettings(page, project.id, viewport);
+      await expect(retiring).toContainText("Manual review required");
+      for (const text of [generation, "callback_changed", "hook-owner"])
+        await expect(retiring).toContainText(text);
+      await expect(retiring.getByRole("button")).toHaveCount(1);
+      const check = retiring.getByRole("button", { name: "Check again" });
+      f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Could not read settings.");
+      await check.click();
+      await expect(retiring.getByRole("alert")).toBeVisible();
+      f.hookCleanup(project.id, "origin", { kind: "settled" });
+      await check.click();
+      const finish = retiring.getByRole("button", { name: "Finish removal" });
+      await expect(finish).toBeEnabled();
+      expect(f.callsTo("projectRemotes.remove")).toHaveLength(1);
+      const version = f.versionOf(project.id);
+      f.failAfterCommit("remove", "error");
+      await finish.click();
+      await expect(retiring).toHaveCount(0);
+      await expect(section.getByTestId("project-repo-less-note")).toBeVisible();
+      expect(f.callsTo("projectRemotes.remove").map((call) => call.input)).toEqual([
+        expect.objectContaining({ projectId: project.id, remoteId }),
+        expect.objectContaining({ projectId: project.id, remoteId, version }),
+      ]);
+      expect(f.remotesOf(project.id)).toMatchObject([{ id: remoteId, state: "retired" }]);
+    });
+
     test(`the last removal committed without an acknowledgement reconciles to no Git; a refusal keeps the dialog (${viewport})`, async ({
       page,
     }) => {

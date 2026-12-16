@@ -83,6 +83,7 @@ import {
   type ProjectRemotesView,
   type RemoteOwner,
   type RemoteWriteResult,
+  type Retirement,
 } from "@/lib/project-remote-writes";
 import { trpcErrorCode } from "@/lib/write-outcome";
 
@@ -155,7 +156,7 @@ export function useProjectRemotes(owner: RemoteOwner) {
   return {
     view,
     attached: view?.remotes.filter((remote) => remote.state === "attached") ?? [],
-    /** Rows left by an unfinished attach or removal: shown, never acted on. */
+    /** Only retiring rows can resume removal. */
     recovery: view?.remotes.filter((remote) => remote.state !== "attached") ?? [],
     pending: query.isPending,
     error: view ? null : error,
@@ -231,8 +232,20 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
       key={remote.id}
       label={<span className="text-t3">{remote.name}</span>}
       description={`${shortRepositoryUrl(remote.repoUrl)} · ${RECOVERY_STATE_LABEL[remote.state] ?? remote.state}`}
+      className={STACK_NARROW}
       data-testid={`project-remote-recovery-${remote.name}`}
-    />
+    >
+      {view && remote.state === "retiring" && surfaces?.removal ? (
+        <RemoveRemoteDialog
+          key={view.version}
+          owner={owner}
+          remote={remote}
+          view={view}
+          last={false}
+          open
+        />
+      ) : null}
+    </SettingsRow>
   ));
   let body: ReactNode;
   if (remotes.pending) body = <SettingsLoading />;
@@ -847,8 +860,33 @@ function RemoteBranchEditor({
 /** Where the removal check of one dialog session stands. */
 type RemovalCheck =
   | { status: "checking" }
-  | { status: "answered"; version: string; blockers: string[] }
+  | { status: "answered"; version: string; blockers: string[]; retirement: Retirement }
   | { status: "failed"; message: string };
+
+function RetirementStatus({ status }: { status: NonNullable<Retirement> }) {
+  if (status.kind === "settled") return <p>Hook cleanup complete.</p>;
+  if (status.kind === "pending")
+    return (
+      <p>
+        Hook cleanup pending.{" "}
+        {status.notBefore
+          ? `Check again after ${status.notBefore.toLocaleString()}.`
+          : "Check again before finishing removal."}
+      </p>
+    );
+  const { block, owner } = status;
+  return (
+    <SettingsAttentionCallout>
+      Manual review required. Ask an administrator to verify the hook on this repository and resolve
+      the block before checking again.
+      <span className="block wrap-anywhere">
+        {block.code} · {owner.kind}{" "}
+        {owner.kind === "registration" ? owner.attemptId : owner.cleanupId} · generation{" "}
+        {block.generation}
+      </span>
+    </SettingsAttentionCallout>
+  );
+}
 
 const REMOVAL_CHECK_FAILED = "Couldn't check whether this remote can be removed.";
 
@@ -873,8 +911,9 @@ function RemoveRemoteDialog({
   view: ProjectRemotesView;
   last: boolean;
   open: boolean;
-  onClose: () => void;
+  onClose?: () => void;
 }) {
+  const retiring = remote.state === "retiring";
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
   const fence = useCutoverFence("removal", true);
@@ -889,13 +928,17 @@ function RemoveRemoteDialog({
   /** A removal is being prepared or sent: a second press sends nothing. */
   const removing = useRef(false);
   const live = (id: number) => session.current === id;
-  const clean = check.status === "answered" && check.blockers.length === 0;
+  const status = check.status === "answered" ? check.retirement : null;
+  const clean =
+    check.status === "answered" &&
+    check.blockers.length === 0 &&
+    (!retiring || (status != null && status.kind !== "manual"));
   const blockers = check.status === "answered" ? check.blockers : refusal ? [refusal] : [];
 
   /** Ends the session; the next opening starts from a fresh check. */
   function close(): void {
     session.current += 1;
-    onClose();
+    onClose?.();
   }
 
   /**
@@ -911,7 +954,12 @@ function RemoveRemoteDialog({
       });
       if (!live(id)) return;
       setRefusal(null);
-      setCheck({ status: "answered", version, blockers: answer.blockers });
+      setCheck({
+        status: "answered",
+        version,
+        blockers: answer.blockers,
+        retirement: answer.retirement,
+      });
     } catch (error) {
       if (!live(id)) return;
       if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
@@ -926,6 +974,7 @@ function RemoveRemoteDialog({
   /** A fresh read of the remotes, then one preflight for the version it shows. */
   async function recover(id: number): Promise<void> {
     setCheck({ status: "checking" });
+    setCheckFailed(false);
     let fresh: ProjectRemotesView;
     try {
       fresh = await readView();
@@ -935,10 +984,13 @@ function RemoveRemoteDialog({
       return;
     }
     if (!live(id)) return;
-    if (!fresh.remotes.some((row) => row.id === remote.id && row.state === "attached")) {
+    // A retiring row owns the next preflight, including after reload. Never
+    // transfer this session to a replacement with the same name.
+    if (!fresh.remotes.some((row) => row.id === remote.id && row.state === remote.state)) {
       close();
       return;
     }
+    if (retiring) setNotice(null);
     await preflight(id, fresh.version, false);
   }
 
@@ -969,6 +1021,8 @@ function RemoveRemoteDialog({
     const recovers = (result: RemoteWriteResult) =>
       live(id) &&
       (result.kind === "uncertain" ||
+        (result.kind === "done" &&
+          (retiring || (!!result.retirement && result.retirement.kind !== "settled"))) ||
         (result.kind === "refused" &&
           (result.code === "CONFLICT" || result.code === "PRECONDITION_FAILED")));
     setPending(true);
@@ -979,7 +1033,10 @@ function RemoveRemoteDialog({
       const result = await removeRemote(utils, target, recovers);
       if (!live(id)) return;
       if (result.kind === "done") {
-        close();
+        if (recovers(result)) {
+          setNotice(retiring ? null : "Removal is pending. Check again before retrying.");
+          await recover(id);
+        } else close();
         return;
       }
       if (result.kind === "refused") {
@@ -1006,6 +1063,49 @@ function RemoveRemoteDialog({
     event.preventDefault();
     void confirmRemove();
   }
+
+  if (retiring)
+    return (
+      <div
+        className="flex min-w-0 flex-col gap-2 text-13 text-t2"
+        data-testid="project-remote-retirement"
+      >
+        {check.status === "checking" ? <span>Checking hook cleanup…</span> : null}
+        {status ? <RetirementStatus status={status} /> : null}
+        {blockers.map((blocker) => (
+          <p role="alert" key={blocker}>
+            {blocker}
+          </p>
+        ))}
+        {check.status === "failed" ? <p role="alert">{check.message}</p> : null}
+        {notice ? <p role="alert">{notice}</p> : null}
+        {checkFailed ? <p role="alert">Couldn’t check repository setup.</p> : null}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={pending || check.status === "checking"}
+            onClick={() => {
+              void recover(session.current);
+            }}
+          >
+            Check again
+          </button>
+          {clean ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={pending || fence.stale}
+              onClick={() => {
+                void confirmRemove();
+              }}
+            >
+              {status?.kind === "settled" ? "Finish removal" : "Continue removal"}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
 
   return (
     <Dialog

@@ -16,6 +16,7 @@ export interface RemoteOwner {
   projectId: string;
 }
 export type RemoteTarget = Inputs["remove"];
+export type Retirement = Outputs["removalPreflight"]["retirement"];
 
 /**
  * How a remote write ended. `uncertain` may sit on a committed write whose
@@ -23,7 +24,7 @@ export type RemoteTarget = Inputs["remove"];
  * decides from them, never by sending the write again.
  */
 export type RemoteWriteResult =
-  | { kind: "done" }
+  | { kind: "done"; retirement?: Retirement }
   /** Nothing was written. `error` is the refusal as received, for callers that classify it. */
   | { kind: "refused"; code: string; message: string; error: Error }
   | { kind: "uncertain" };
@@ -62,13 +63,43 @@ export async function readCurrentProject(utils: TrpcUtils, client: QueryClient, 
 }
 
 /** An initial workflow list can be cancelled when membership changes. */
-export async function readWorkflowList(utils: TrpcUtils, projectId: string) {
+export async function readWorkflowList(utils: TrpcUtils, projectId: string, staleTime?: number) {
   for (;;) {
     try {
-      return await utils.workflow.list.fetch({ projectId });
+      return await utils.workflow.list.fetch(
+        { projectId },
+        staleTime === undefined ? undefined : { staleTime },
+      );
     } catch (error) {
       if (!(error instanceof CancelledError) || !error.revert) throw error;
     }
+  }
+}
+
+/** Read both halves of a move decision at one cache boundary. A workflow
+ * refresh can finish (or start) while the repository is being checked. If
+ * we have to wait for it, recheck the project too before choosing a product. */
+export async function readMoveDestination(
+  utils: TrpcUtils,
+  client: QueryClient,
+  projectId: string,
+) {
+  const workflowsKey = getQueryKey(trpc.workflow.list, { projectId }, "query");
+  const projectKey = getQueryKey(trpc.project.get, { id: projectId }, "query");
+  for (;;) {
+    await readWorkflowList(utils, projectId, 0);
+    await readCurrentProject(utils, client, projectId);
+    const workflows =
+      client.getQueryState<inferRouterOutputs<AppRouter>["workflow"]["list"]>(workflowsKey);
+    const project =
+      client.getQueryState<inferRouterOutputs<AppRouter>["project"]["get"]>(projectKey);
+    if (!workflows || !project) throw new Error("Destination is no longer available");
+    if (workflows.fetchStatus !== "idle" || project.fetchStatus !== "idle") continue;
+    if (workflows.status === "error" || project.status === "error")
+      throw workflows.error ?? project.error ?? new Error("Could not check the destination");
+    if (workflows.isInvalidated || project.isInvalidated) continue;
+    if (!workflows.data || !project.data) throw new Error("Destination is no longer available");
+    return { workflows: workflows.data, destinationProject: project.data };
   }
 }
 
@@ -148,17 +179,18 @@ type OwnsRead = (result: RemoteWriteResult) => boolean;
  * offers, so attaching or removing a repository marks it stale on every
  * settlement, without waiting for a signal or a mounted observer.
  */
-async function settle(
+async function settle<T extends object>(
   utils: TrpcUtils,
   owner: RemoteOwner,
-  write: () => Promise<object>,
+  write: () => Promise<T>,
   library: boolean,
   ownsRead?: OwnsRead,
+  retirement?: (answer: T) => Retirement,
 ): Promise<RemoteWriteResult> {
   let result: RemoteWriteResult;
   try {
-    await write();
-    result = { kind: "done" };
+    const answer = await write();
+    result = retirement ? { kind: "done", retirement: retirement(answer) } : { kind: "done" };
   } catch (error) {
     // A missing procedure means the served contract changed: re-resolve it.
     if (trpcErrorCode(error) === "NOT_FOUND") void utils.remoteCutover.surfaces.invalidate();
@@ -216,6 +248,7 @@ export function removeRemote(
     () => utils.client.projectRemotes.remove.mutate(target),
     true,
     ownsRead,
+    (answer) => answer.retirement,
   );
 }
 

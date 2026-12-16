@@ -1263,10 +1263,16 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       await page.setViewportSize({ width: 1440, height: 2200 });
       const target = await createProjectWithCoordinator("move", false);
       const id = target.projectId;
+      const fallback = await client.workflow.create.mutate({
+        projectId: id,
+        name: "Still-available",
+        coordinatorRoleId: target.coordinatorRoleId,
+      });
+      if (!fallback) throw new Error("Missing fallback workflow");
       const repo = { projectId: id, repoUrl: "https://github.com/move/demo", forgeRepoId: "1" };
       const pin = await client.task.createQuick.mutate({
         projectId: id,
-        workflowId: target.workflowId,
+        workflowId: fallback.id,
         brief: "History",
         deliverable: "answer",
         requirePlanApproval: false,
@@ -1330,6 +1336,8 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       try {
         await dragRowToProject(page, draft.id, id);
         await first.promise;
+        // The workflow answer is already in hand while project.get is held.
+        await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
         const flush = page.waitForRequest((r) => r.url().includes("project.list"));
         if (attach)
           await client.e2e.historicalBranchFixture.mutate({ kind: "sibling-default", ...repo });
@@ -1359,6 +1367,7 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       expect(copies).toHaveLength(1);
       const copy = await client.task.get.query({ projectId: id, id: copies[0]?.id ?? "missing" });
       expect(copy?.deliveryCode).toBe(attach ? "required" : "not_required");
+      expect(copy?.workflowId).toBe(fallback.id);
     });
   }
 });

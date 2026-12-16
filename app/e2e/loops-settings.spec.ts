@@ -442,6 +442,9 @@ test.describe("Loops settings", () => {
   }) => {
     const f = await setup(page, request, { repo: true });
     runtime = f.runtime;
+    const preview = Promise.withResolvers<undefined>();
+    const allowPreview = Promise.withResolvers<undefined>();
+    let saves = 0;
     let replacement = false;
     let restored = false;
     let arrived = Promise.withResolvers<undefined>();
@@ -449,6 +452,16 @@ test.describe("Loops settings", () => {
     await page.route("**/api/trpc/**", async (route) => {
       const url = new URL(route.request().url());
       const names = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+      if (names.includes("loop.create") || names.includes("loop.publish")) saves++;
+      if (
+        names.includes("loop.previewSchedule") &&
+        !url.searchParams.get("input")?.includes('"from"')
+      ) {
+        const response = await route.fetch();
+        preview.resolve(undefined);
+        await allowPreview.promise;
+        return route.fulfill({ response });
+      }
       const index = names.indexOf("project.checkBranchExists");
       if (index === -1) return route.continue();
       expect(names.filter((name) => name === "project.checkBranchExists")).toHaveLength(1);
@@ -467,6 +480,12 @@ test.describe("Loops settings", () => {
       await route.fulfill({ json: batch });
     });
     await page.getByTestId("loops-create").click();
+    await page.getByTestId("loop-name").fill("Checked schedule");
+    await chooseOption(page.getByTestId("loop-provider"), "schedule");
+    await page.getByTestId("loop-schedule-cron").fill("15 8 * * MON");
+    await page.getByTestId("loop-schedule-timezone").fill("Europe/London");
+    await fillMilkdown(page.getByTestId("loop-title"), "Weekly report");
+    await execution(page, f);
     await page.getByTestId("loop-product-code").click();
     const save = page.getByTestId("loop-save");
     const branch = page.getByTestId("loop-base-branch");
@@ -474,6 +493,8 @@ test.describe("Loops settings", () => {
     await branch.fill("release");
     await first;
     await expect(save).toBeEnabled();
+    await save.click();
+    await preview.promise;
     replacement = true;
     try {
       await f.client.e2e.historicalBranchFixture.mutate({
@@ -485,7 +506,12 @@ test.describe("Loops settings", () => {
       await arrived.promise;
       await expect(save).toBeDisabled();
       await expect(branch).toHaveValue("release");
+      await page.getByTestId("loop-name").fill("Edited schedule");
+      allowPreview.resolve(undefined);
+      await expect(page.getByText("Check the base branch and save again.").first()).toBeVisible();
+      expect(saves).toBe(0);
     } finally {
+      allowPreview.resolve(undefined);
       release.resolve(undefined);
     }
     const missing = page.getByText("Base branch does not exist");
@@ -511,6 +537,14 @@ test.describe("Loops settings", () => {
     }
     await expect(save).toBeEnabled();
     await expect(missing).toHaveCount(0);
+    await expect(branch).toHaveValue("release");
+    await expect(page.getByTestId("loop-name")).toHaveValue("Edited schedule");
+    await save.click();
+    await expect(page.getByTestId("loop-editor")).toBeHidden();
+    expect(saves).toBe(1);
+    expect(await f.client.loop.list.query({ projectId: f.project.id })).toContainEqual(
+      expect.objectContaining({ name: "Edited schedule" }),
+    );
   });
 
   test("Require plan approval is offered for Code loops and for conversation Other loops", async ({

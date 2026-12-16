@@ -1,7 +1,7 @@
 "use client";
 
 import { getMutationKey, getQueryKey } from "@trpc/react-query";
-import { useIsMutating } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useAsyncControl } from "@/hooks/use-async-control";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { useSettingSource } from "@/hooks/use-setting-source";
@@ -231,6 +231,7 @@ function LoopEditorForm({
   const [revealDraft, setRevealDraft] = useState<LoopEditorState | null>(null);
   const submission = useEditorSubmission(`loop:${projectId}:${initialLoopId ?? "new"}`);
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const create = trpc.loop.create.useMutation();
   const publish = trpc.loop.publish.useMutation();
   const remove = trpc.loop.delete.useMutation();
@@ -529,6 +530,21 @@ function LoopEditorForm({
             workflowOptions.find((option) => option.id === draft.workflowId)?.isCollabWorkflow ===
             true,
         });
+        // A schedule preview can span a default switch. Check the exact
+        // submitted branch in the cache, even before React renders the signal.
+        if (needsBranchCheck) {
+          const current = queryClient.getQueryState<{ exists: boolean }>(
+            getQueryKey(trpc.project.checkBranchExists, { projectId, branch }, "query"),
+          );
+          if (
+            current?.fetchStatus !== "idle" ||
+            current.isInvalidated ||
+            current.status !== "success" ||
+            current.data?.exists !== true ||
+            liveState.current.baseBranch !== draft.baseBranch
+          )
+            throw new Error("Check the base branch and save again.");
+        }
         if (loopId) {
           const { projectId: omittedProjectId, ...definition } = input;
           void omittedProjectId;

@@ -249,15 +249,15 @@ export function ProjectCreateForm({
   const [created, setCreated] = useState(false);
   const hasRepository = onboarding ? repository !== null : connectRepository;
   const safeRepoUrl = onboarding ? (repository?.repoUrl ?? "") : repoUrl.trim();
-  // The contract this form was opened under. An ordinary form follows a switch
-  // and says so; onboarding remounts under the page's path key instead.
+  // Follow a served-contract change without replacing the local Project draft.
+  // In-flight actions retain the fence for the path that started them.
   const remoteSurfaces = useRemoteSurfaces();
   const liveRemotes = remoteSurfaces.surfaces?.remotes;
   const [openedRemotes, setOpenedRemotes] = useState<boolean | undefined>(liveRemotes);
   const [pathChanged, setPathChanged] = useState(false);
   if (openedRemotes === undefined && liveRemotes !== undefined) setOpenedRemotes(liveRemotes);
   const fence = useCutoverFence("remotes", openedRemotes);
-  if (!onboarding && fence.stale && liveRemotes !== undefined && liveRemotes !== openedRemotes) {
+  if (fence.stale && liveRemotes !== undefined && liveRemotes !== openedRemotes) {
     setOpenedRemotes(liveRemotes);
     setPathChanged(true);
   }
@@ -344,7 +344,7 @@ export function ProjectCreateForm({
     return () => {
       clearTimeout(t);
     };
-  }, [draftKey, slugTooLong, composedRevision]);
+  }, [draftKey, slugTooLong, composedRevision, openedRemotes]);
   /**
    * Onboarding: resolves to the revision the flush saved, or null when it was
    * refused. A submit's flush carries the submit's `current`, so a Skip or an
@@ -356,8 +356,9 @@ export function ProjectCreateForm({
       draftTimer.current = null;
     }
     if (!onboarding) return undefined;
-    queuedDraft.current = draftKey;
-    return onboarding.saveDraft(
+    // A refused capability check saves nothing. Keep that patch dirty so
+    // autosave on the new contract still carries the original form revision.
+    const saved = await onboarding.saveDraft(
       draft,
       composedRevision,
       current
@@ -367,6 +368,8 @@ export function ProjectCreateForm({
           }
         : undefined,
     );
+    if (saved != null) queuedDraft.current = draftKey;
+    return saved;
   }
   function changeRepository(url: string) {
     setRepoUrl(url);

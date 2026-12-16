@@ -471,7 +471,8 @@ function OnboardingContent() {
   const current = progress
     ? ["organization", "runtime", "connect", "git", "project"].indexOf(progress.step)
     : 0;
-  // The repository steps run on the contract the server serves; a switch remounts them.
+  // Git remounts with the served contract. Project owns its unsaved fields
+  // across capability changes; only a newer external revision replaces them.
   const remoteSurfaces = useRemoteSurfaces({
     enabled: progress?.step === "git" || progress?.step === "project",
   });
@@ -957,7 +958,7 @@ function OnboardingContent() {
                   >
                     {surfacesUnresolved ?? (
                       <ProjectCreateForm
-                        key={`${String(externalRevision)}:${remotePath}`}
+                        key={externalRevision}
                         onCreatingChange={setProjectCreating}
                         accountId={progress.accountId}
                         repository={projectRepository(progress, stagedToken)}

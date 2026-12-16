@@ -1,7 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { readCurrentProject, readWorkflowList } from "@/lib/project-remote-writes";
+import { readMoveDestination } from "@/lib/project-remote-writes";
 
 import { isManagerKind } from "@/lib/manager-task";
 import { TaskLink, useTaskNavigate } from "@/components/task-link";
@@ -1459,12 +1459,12 @@ export function ProjectNavBlock({
     }
     let loaded;
     try {
-      const [source, workflows] = await Promise.all([
-        utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 }),
-        readWorkflowList(utils, destinationProjectId),
-      ]);
-      // Decide the product last: a default may change during the other reads.
-      const destinationProject = await readCurrentProject(utils, queryClient, destinationProjectId);
+      const source = await utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 });
+      const { workflows, destinationProject } = await readMoveDestination(
+        utils,
+        queryClient,
+        destinationProjectId,
+      );
       loaded = [source, workflows, destinationProject] as const;
     } catch (error) {
       failed((error as Error).message);
