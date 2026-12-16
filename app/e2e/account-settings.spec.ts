@@ -7,7 +7,7 @@ import {
   signOutViaUi,
 } from "./helpers/forge-oauth";
 import { scriptForgeIdentity } from "./helpers/fake-forge-oauth";
-import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { expectAnchoredPopup } from "./helpers/popup-hover";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -1179,6 +1179,11 @@ test.describe("Account settings — avatar and organization logo", () => {
 
 const reportDialog = (page: Page) => page.getByTestId("uncover-report-dialog");
 
+/** A drawer's X is touch-only; with a mouse, Escape closes the topmost drawer. */
+async function closeDrawer(drawer: Locator) {
+  await drawer.page().keyboard.press("Escape");
+}
+
 async function openBugReport(page: Page) {
   await page.getByRole("button", { name: "Report unc bug", exact: true }).click();
   const dialog = reportDialog(page);
@@ -1940,7 +1945,7 @@ test.describe("Uncover bug reports and task activity", () => {
       "unc.sh can't show this item here yet.",
     );
     await expect(drawer.getByText("Proposal one", { exact: true })).toBeVisible();
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
     await openFourth();
     await expect(focused).toContainText("Proposal four");
     await expect(drawer.getByTestId("uncover-drawer-item-notice")).toHaveCount(0);
@@ -1949,7 +1954,7 @@ test.describe("Uncover bug reports and task activity", () => {
       "href",
       `${process.env.UNC_CLOUD_URL}/over${topicRef}/p4`,
     );
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
     await expect(drawer).toHaveCount(0);
 
     // The agent's search runs again in a drawer; a hit opens its topic over it.
@@ -1964,10 +1969,10 @@ test.describe("Uncover bug reports and task activity", () => {
     await expect(hits.locator(".u-text")).toHaveText([`Solution: ${searchSolution}`, "Reply 7"]);
     await hits.click();
     await expect(focused).toContainText("Reply 7");
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
     await expect(drawer).toHaveCount(0);
     await expect(hits).toBeVisible();
-    await searchDrawer.getByTestId("uncover-search-close").click();
+    await closeDrawer(searchDrawer);
     await expect(searchDrawer).toHaveCount(0);
 
     const headSolution = "<b>use --no-cache</b>";
@@ -2087,7 +2092,7 @@ test.describe("Uncover bug reports and task activity", () => {
     await expect(next).toBeDisabled();
     await previous.click();
     await expect(drawer.getByText("Reply 1", { exact: true })).toBeVisible();
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
 
     // Reply 21's own read fails, but paging to it shows it: the notice goes with it. The
     // cached topic lets the drawer batch the topic and item reads, so the fault names its ref.
@@ -2105,7 +2110,7 @@ test.describe("Uncover bug reports and task activity", () => {
     await next.click();
     await expect(focused).toContainText("Reply 21");
     await expect(itemNotice).toHaveCount(0);
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
 
     // Upvoted, then archived by its author on unc.sh: the reply's row reads it as archived,
     // says so in the drawer, settles the marker and stops opening; its chat row says the
@@ -2121,14 +2126,14 @@ test.describe("Uncover bug reports and task activity", () => {
     await expect(replyRows).toHaveCount(22);
     await replyRows.first().click();
     await expect(itemNotice).toHaveText("This item was archived on unc.sh.");
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
     await expect(replyRows).toHaveCount(21);
     await transcript
       .filter({ hasText: /^Replied/ })
       .last()
       .click();
     await expect(itemNotice).toHaveText("This item was archived on unc.sh.");
-    await drawer.getByTestId("uncover-drawer-close").click();
+    await closeDrawer(drawer);
     await expect(drawer).toHaveCount(0);
 
     await openAccountSettings(page, "preferences");
@@ -2364,7 +2369,7 @@ test.describe("Uncover bug reports and task activity", () => {
       await expect(viewerDrawer.getByTestId("uncover-drawer-notice")).toHaveText(
         "Connect unc.sh in Profile settings to read topics here.",
       );
-      await viewerDrawer.getByTestId("uncover-drawer-close").click();
+      await closeDrawer(viewerDrawer);
       await expect(viewerDrawer).toHaveCount(0);
       await expect(viewerSection.getByText("Tried to reply", { exact: true })).toHaveCount(0);
       await expect(viewerSection.getByTestId("uncover-retract")).toHaveCount(0);
@@ -2385,17 +2390,17 @@ test.describe("Uncover bug reports and task activity", () => {
       await expect(drawer.getByTestId("uncover-drawer-open")).toHaveAttribute("href", postHref);
       await expect(drawer.getByTestId("uncover-drawer-open")).toHaveAttribute("target", "_blank");
       await expect(drawer.getByRole("button", { name: "Copy ref" })).toBeVisible();
-      await drawer.getByTestId("uncover-drawer-close").click();
+      await closeDrawer(drawer);
       await expect(drawer).toHaveCount(0);
 
       // The chat's reply opens it the same way; the rejected retry opens its topic.
       await reply.click();
       await expect(focused).toContainText(post);
-      await drawer.getByTestId("uncover-drawer-close").click();
+      await closeDrawer(drawer);
       await rejection.click();
       await expect(drawer.getByRole("heading", { name: title })).toBeVisible();
       await expect(focused).toContainText("The navigation panel changes position");
-      await drawer.getByTestId("uncover-drawer-close").click();
+      await closeDrawer(drawer);
       await expect(drawer).toHaveCount(0);
 
       await postedLink.hover();
