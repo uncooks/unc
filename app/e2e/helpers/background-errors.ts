@@ -70,6 +70,8 @@ export function isChromiumNetworkChange(message: { type: string; text: string })
 export function captureBackgroundErrors(page: Page): {
   expectNone: () => Promise<void>;
   expectOnly: (expected: readonly RegExp[]) => Promise<void>;
+  /** Every diagnostic matches one of `allowed`: the failures the test provoked on purpose. */
+  expectAllowed: (allowed: readonly RegExp[]) => Promise<void>;
   dispose: () => void;
 } {
   const errors: string[] = [];
@@ -133,6 +135,12 @@ export function captureBackgroundErrors(page: Page): {
         unmatched.splice(index, 1);
       }
       expect(unmatched).toEqual([]);
+    },
+    expectAllowed: async (allowed) => {
+      const unexpected = (await settledErrors()).filter(
+        (entry) => !allowed.some((pattern) => pattern.test(entry)),
+      );
+      expect(unexpected).toEqual([]);
     },
     dispose: () => {
       page.off("console", onConsole);

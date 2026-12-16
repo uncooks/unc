@@ -1,3 +1,5 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
@@ -39,7 +41,7 @@ import {
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { and, asc, eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
 import {
   agents,
@@ -409,24 +411,13 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       resultRequirement: "optional",
       runtimeId,
     });
-    const project = must(
-      (await seed.db.select().from(projects).where(eq(projects.id, s.projectId)))[0],
-      "project missing",
-    );
-    await seed.db
-      .update(agents)
-      .set({
-        executionProjectId: s.projectId,
-        executionRepo: {
-          kind: "git",
-          projectId: s.projectId,
-          repoUrl: must(project.repoUrl, "repo missing"),
-          gitProvider: "github",
-          defaultBranch: "main",
-          readOnly: false,
-        },
-      })
-      .where(eq(agents.id, s.coordinator.id));
+    await seedVerifiedGitTaskAgents(seed.db, s);
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "probe")
+      .mockImplementation(fixtureGitProbe);
+    onTestFinished(() => {
+      probe.mockRestore();
+    });
     if (live) {
       await seed.db.transaction(async (tx) => {
         const current = must(

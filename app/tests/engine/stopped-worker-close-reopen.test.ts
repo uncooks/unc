@@ -1,6 +1,12 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  seedVerifiedGitAgents,
+  seedVerifiedGitTaskAgents,
+} from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
@@ -70,6 +76,13 @@ vi.mock("@/server/runtime/commands", async (original) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
   };
 });
+
+function verifyFixtureCheckout() {
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
+}
 
 describe("stopped-worker-close-reopen", () => {
   /**
@@ -265,6 +278,8 @@ describe("stopped-worker-close-reopen", () => {
       if (!s.worker) throw new Error("missing worker");
       const stopped = s.worker;
       const control = await seedLiveWorker(s, "worker_2", 2);
+      await seedVerifiedGitAgents(db, s, [s.coordinator.id, stopped.id, control.id]);
+      verifyFixtureCheckout();
 
       // Cycle 1: the coordinator stops the worker, it dreams, then exits.
       expect((await mcpStopAgent(db, buildMcpSession(s, "coordinator"), stopped.wireName)).ok).toBe(
@@ -370,6 +385,8 @@ describe("stopped-worker-close-reopen", () => {
 
     it("a new assignment still revives the stopped worker after close and reopen", async () => {
       const s = await seedIdleDreamTask(db);
+      await seedVerifiedGitTaskAgents(db, s);
+      verifyFixtureCheckout();
       if (!s.worker) throw new Error("missing worker");
       const stopped = s.worker;
       await mcpStopAgent(db, buildMcpSession(s, "coordinator"), stopped.wireName);
@@ -864,6 +881,8 @@ describe("dormancy-nudge-first", () => {
   /** Worker idle, coordinator rested by the idle timeout, one commit, no Result. */
   async function seedRestedCoordinatorTask(idleMs?: number) {
     const s = await seedIdleDreamTask(db, {}, idleMs);
+    await seedVerifiedGitTaskAgents(db, s);
+    verifyFixtureCheckout();
     if (!s.worker) throw new Error("missing worker");
     await seedCommit(s.taskId, s.coordinator.id);
     await restDreamAgents(db, [s.coordinator.id]);

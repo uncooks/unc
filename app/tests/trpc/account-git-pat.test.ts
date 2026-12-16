@@ -1,5 +1,9 @@
+import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
+import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import * as userSignals from "@/server/engine/user-signals";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { remoteSurfaces } from "@/server/trpc/routers/remote-cutover";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -19,6 +23,7 @@ import {
   tasks,
   onboardingProgress,
   projectWebhookReconciles,
+  projectHookCleanups,
   secrets,
 } from "@/server/db/schema";
 import { resolveTargetConnection } from "@/server/git/connection";
@@ -607,7 +612,50 @@ describe("account Git PAT administration", () => {
       "main",
     );
     await api.remove({ ...(await current()), ...a });
-    await api.remove({ ...(await current()), ...b });
+    // Installed hook cleanup outlives the initiating call. A read of settled
+    // cleanup does not finalize the row: only an explicit current remove can.
+    await db
+      .update(projectGitRemotes)
+      .set({
+        webhookId: "17",
+        webhookSecret: "opaque-test-cipher",
+        webhookCallbackUrl: `https://unc.test/api/webhooks/${p1}/${b.remoteId}`,
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: "exact-registrar",
+        webhookInstalledGeneration: crypto.randomUUID(),
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId: "exact-registrar",
+          accessRevision: 0,
+          lifecycleRevision: 0,
+          slot: { secretId: "slot", updatedAt: new Date().toISOString(), kid: "key" },
+        },
+      })
+      .where(eq(projectGitRemotes.id, b.remoteId));
+    const initial = { ...(await current()), ...b };
+    expect((await api.remove(initial)).retirement?.kind).toBe("pending");
+    await expect(api.remove(initial)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect((await api.removalPreflight({ ...(await current()), ...b })).retirement?.kind).toBe(
+      "pending",
+    );
+    const [claimed] = await db
+      .update(projectHookCleanups)
+      .set({
+        claimToken: crypto.randomUUID(),
+        claimUntil: sql`clock_timestamp() + interval '3 minutes'`,
+      })
+      .where(eq(projectHookCleanups.remoteId, b.remoteId))
+      .returning();
+    if (!claimed) throw new Error("Missing installed hook cleanup");
+    const cleanup = createRemoteHookCleanup({
+      dispatch: remoteHookDispatch,
+      admission: remoteHookDelivery,
+    });
+    await cleanup.worker.complete(db, claimed, { next: null }, new Date());
+    const finish = { ...(await current()), ...b };
+    expect((await api.removalPreflight(finish)).retirement?.kind).toBe("settled");
+    expect((await api.get(target)).remotes).toMatchObject([{ id: b.remoteId, state: "retiring" }]);
+    expect((await api.remove(finish)).retirement?.kind).toBe("settled");
     expect(await api.get(target)).toMatchObject({ remotes: [], defaultRemoteId: null });
     await expect(api.add(add)).rejects.toMatchObject({ code: "CONFLICT" });
     await db.execute(
@@ -2012,6 +2060,75 @@ describe("account Git PAT administration", () => {
     expect(await setup()).toEqual([]);
     expect(await eligible(p1)).toEqual([]);
     expect(await caller.accountGitPat.listForProject({ projectId: p1 })).toEqual([]);
+  });
+
+  it("keeps the project remotes contract typed but unserved until the cutover", async () => {
+    expect(
+      Object.keys(appRouter._def.procedures).filter((path) => path.startsWith("projectRemotes.")),
+    ).toEqual([]);
+    expect(await caller.remoteCutover.surfaces()).toEqual({
+      remotes: false,
+      removal: false,
+      recovery: false,
+      branchEditing: false,
+    });
+    // A fully mounted contract reports every group; a partial mount reports only whole groups.
+    const mounted = Object.fromEntries(
+      Object.keys(projectRemotesRouter._def.procedures).map((name) => [
+        `projectRemotes.${name}`,
+        {},
+      ]),
+    );
+    expect(remoteSurfaces(mounted)).toEqual({
+      remotes: true,
+      removal: true,
+      recovery: true,
+      branchEditing: true,
+    });
+    const withoutRecovery = Object.fromEntries(
+      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.reverify"),
+    );
+    expect(remoteSurfaces(withoutRecovery)).toEqual({
+      remotes: true,
+      removal: true,
+      recovery: false,
+      branchEditing: true,
+    });
+    const partial = Object.fromEntries(
+      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.remove"),
+    );
+    expect(remoteSurfaces(partial)).toEqual({
+      remotes: true,
+      removal: false,
+      recovery: true,
+      branchEditing: true,
+    });
+    const statuses: number[] = [];
+    const client = createTRPCClient<AppRouter>({
+      links: [
+        httpLink({
+          url: "http://test.local/trpc",
+          transformer: superjson,
+          fetch: async (url, init) => {
+            const response = await fetchRequestHandler({
+              endpoint: "/trpc",
+              req: new Request(url, init),
+              router: appRouter,
+              createContext: () => ctx,
+            });
+            statuses.push(response.status);
+            return response;
+          },
+        }),
+      ],
+    });
+    await expect(client.projectRemotes.list.query({ accountId })).rejects.toMatchObject({
+      data: { code: "NOT_FOUND" },
+    });
+    await expect(
+      client.projectRemotes.coverage.query({ accountId, repoUrl: alpha }),
+    ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+    expect(statuses).toEqual([404, 404]);
   });
 
   it("returns no secret or raw diagnostic through the HTTP error formatter", async () => {

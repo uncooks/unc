@@ -37,7 +37,7 @@ import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { effectRetryReset } from "./retry-state";
+import { dependencyOwnsRetry, effectRetryReset } from "./retry-state";
 import type { Tx } from "@/server/task-state/tx";
 import { rearmEffect, type RearmEffectOptions } from "./rearm";
 import type { TaskEffectRow } from "./claim";
@@ -533,6 +533,7 @@ export async function deferEffectForRuntime(
     effect: TaskEffectRow;
     leaseToken: string;
     now?: Date;
+    resetDependencyRetry?: boolean;
     capacityWaiting?: boolean;
     provisionWaitUntil?: Date | null;
     parkUnsent?: boolean;
@@ -643,7 +644,8 @@ export async function deferEffectForRuntime(
     ),
     changes: {
       ...input.contention?.rearm.changes,
-      ...(input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned)
+      ...(input.resetDependencyRetry ||
+      (input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned))
         ? effectRetryReset
         : {}),
       ...(input.contention ? { attempts: sql`greatest(0, ${taskEffects.attempts} - 1)` } : {}),
@@ -714,6 +716,8 @@ export async function failEffect(
     .for("update")
     .limit(1);
   if (!current) return { outcome: "lost_lease" };
+  if (classification === "pending" && !external && (await dependencyOwnsRetry(db, current)))
+    return deferEffectForRuntime(db, { ...input, resetDependencyRetry: true });
   const externalCause =
     external && classification === "pending"
       ? await recordExternalFailure(db, external, {

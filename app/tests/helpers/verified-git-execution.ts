@@ -3,6 +3,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, agents, projects, secrets } from "@/server/db/schema";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
+import type { RuntimeGitProvider } from "@/server/git/provider";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { scaffoldTask, type ScaffoldOpts, type ScaffoldResult } from "./fixtures";
@@ -17,27 +18,66 @@ export const FIXTURE_GIT_ROUTE = {
   },
 } as const;
 
+/** Keep the forge probe separate from the agent command stream under test. */
+export function fixtureGitProbe(this: RuntimeGitProvider) {
+  const { provider, repoUrl, forgeRepoId } = this.repository;
+  const { verifiedOwner } = FIXTURE_GIT_ROUTE;
+  if (
+    provider !== verifiedOwner.provider ||
+    repoUrl !== FIXTURE_GIT_ROUTE.repoUrl ||
+    forgeRepoId !== verifiedOwner.repositoryId
+  )
+    throw new Error("Unexpected repository in execution fixture");
+  return Promise.resolve({
+    gitProvider: verifiedOwner.provider,
+    repoId: verifiedOwner.repositoryId,
+    defaultBranch: "main",
+  });
+}
+
+interface GitBinding {
+  repoUrl: string;
+  verifiedOwner: VerifiedRepositoryOwner;
+}
+
 /** Give an existing fixture coordinator explicit, frozen Git execution authority. */
 export async function seedVerifiedGitCoordinator(
   db: AppDb,
   scaffold: ScaffoldResult,
-  binding: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner } = FIXTURE_GIT_ROUTE,
+  binding: GitBinding = FIXTURE_GIT_ROUTE,
 ): Promise<void> {
   await seedVerifiedGitAgents(db, scaffold, [scaffold.coordinator.id], binding);
 }
 
-/** Give session-bearing fork fixtures a verified host checkout for each agent. */
+/** Bind the coordinator and any pre-created worker without starting a session. */
 export async function seedVerifiedGitTaskAgents(db: AppDb, scaffold: ScaffoldResult) {
   const agentIds = [scaffold.coordinator.id];
   if (scaffold.worker) agentIds.push(scaffold.worker.id);
   await seedVerifiedGitAgents(db, scaffold, agentIds, FIXTURE_GIT_ROUTE);
 }
 
-async function seedVerifiedGitAgents(
+export function verifiedGitExecution(projectId: string, binding: GitBinding = FIXTURE_GIT_ROUTE) {
+  const { repoUrl, verifiedOwner } = binding;
+  return {
+    executionProjectId: projectId,
+    executionRepo: {
+      kind: "git" as const,
+      projectId,
+      repoUrl,
+      effectiveRepoUrl: repoUrl,
+      gitProvider: verifiedOwner.provider,
+      verifiedOwner,
+      defaultBranch: "main",
+      readOnly: false,
+    },
+  };
+}
+
+export async function seedVerifiedGitAgents(
   db: AppDb,
   scaffold: ScaffoldResult,
   agentIds: number[],
-  binding: { repoUrl: string; verifiedOwner: VerifiedRepositoryOwner },
+  binding: GitBinding = FIXTURE_GIT_ROUTE,
 ): Promise<void> {
   const { repoUrl, verifiedOwner } = binding;
   await db
@@ -46,19 +86,7 @@ async function seedVerifiedGitAgents(
     .where(eq(projects.id, scaffold.projectId));
   await db
     .update(agents)
-    .set({
-      executionProjectId: scaffold.projectId,
-      executionRepo: {
-        kind: "git",
-        projectId: scaffold.projectId,
-        repoUrl,
-        effectiveRepoUrl: repoUrl,
-        gitProvider: verifiedOwner.provider,
-        verifiedOwner,
-        defaultBranch: "main",
-        readOnly: false,
-      },
-    })
+    .set(verifiedGitExecution(scaffold.projectId, binding))
     .where(and(eq(agents.taskId, scaffold.taskId), inArray(agents.id, agentIds)));
 }
 

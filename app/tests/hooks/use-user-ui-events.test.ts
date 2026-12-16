@@ -9,6 +9,12 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
+import {
+  addRemote,
+  readCurrentProject,
+  readMoveDestination,
+  setDefaultRemote,
+} from "@/lib/project-remote-writes";
 import { UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -295,7 +301,10 @@ describe("user socket visibility catch-up", () => {
 
 describe("connection edge during visibility catch-up", () => {
   const scope = { projectId: "p-1", taskId: "t" };
-  function providerHarness() {
+  function providerHarness(
+    projectRead?: () => Promise<string>,
+    workflowRead?: () => Promise<string[]>,
+  ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, refetchOnMount: false } },
     });
@@ -308,6 +317,29 @@ describe("connection edge during visibility catch-up", () => {
         () =>
           ({ op }) =>
             observable((observer) => {
+              const destinationRead =
+                op.path === "project.get"
+                  ? projectRead
+                  : op.path === "workflow.list"
+                    ? workflowRead
+                    : null;
+              if (destinationRead) {
+                void destinationRead().then(
+                  (data) => {
+                    observer.next({ result: { data } });
+                    observer.complete();
+                  },
+                  (error: Error) => {
+                    observer.error(TRPCClientError.from(error));
+                  },
+                );
+                return;
+              }
+              if (op.path === "projectRemotes.setDefault" || op.path === "projectRemotes.add") {
+                observer.next({ result: { data: { blockers: [], retirement: null } } });
+                observer.complete();
+                return;
+              }
               if (op.path !== "task.entity") {
                 observer.error(new TRPCClientError<AppRouter>(`Unexpected RPC: ${op.path}`));
                 return;
@@ -330,6 +362,7 @@ describe("connection edge during visibility catch-up", () => {
       workflow: utils.workflow,
       runtime: utils.runtime,
       directory: utils.directory,
+      projectRemotes: utils.projectRemotes,
       client,
     });
     mocks.queryClient.mockReturnValue(queryClient);
@@ -361,6 +394,7 @@ describe("connection edge during visibility catch-up", () => {
     }
     return {
       holdRead,
+      queryClient,
       fetchedEntity,
       version: () => cache.effectiveVersion(scope.taskId),
       send: (frame: UserSignal) => {
@@ -444,11 +478,17 @@ describe("connection edge during visibility catch-up", () => {
       const { read, release } = f.holdRead(
         getQueryKey(trpc.project.get, { id: scope.projectId }, "query"),
       );
+      const list = f.holdRead(
+        getQueryKey(trpc.playbook.listForProject, { projectId: scope.projectId }, "query"),
+      );
       f.send({ type: "projectChanged", projectId: scope.projectId, slug: "renamed" });
       if (state === "in flight") await vi.advanceTimersByTimeAsync(200);
-      expect(read).toHaveBeenCalledTimes(state === "queued" ? 0 : 1);
+      expect(list.read).toHaveBeenCalledTimes(state === "queued" ? 0 : 1);
+      expect(read).toHaveBeenCalledOnce();
       expectEdge("live");
       f.visible();
+      expect(list.read).toHaveBeenCalledOnce();
+      list.release();
       expect(read).toHaveBeenCalledOnce();
       expectEdge("updating");
       release();
@@ -457,6 +497,491 @@ describe("connection edge during visibility catch-up", () => {
       expect(read).toHaveBeenCalledOnce();
     },
   );
+
+  it.each(["projectChanged", "local settlement"])(
+    "cannot publish ready A from a cold project.get after %s while B is held",
+    async (source) => {
+      const f = providerHarness();
+      const key = getQueryKey(trpc.project.get, { id: scope.projectId }, "query");
+      const a = Promise.withResolvers<{ ready: boolean }>();
+      const b = Promise.withResolvers<{ ready: boolean }>();
+      const read = vi.fn(() => b.promise).mockReturnValueOnce(a.promise);
+      const observer = new QueryObserver(f.queryClient, { queryKey: key, queryFn: read });
+      const seen: boolean[] = [];
+      cleanups.push(
+        observer.subscribe((result) => {
+          if (result.data) seen.push(result.data.ready);
+        }),
+      );
+      expect(read).toHaveBeenCalledOnce();
+      if (source === "projectChanged")
+        f.send({ type: "projectChanged", projectId: scope.projectId, slug: "changed" });
+      const write =
+        source === "local settlement"
+          ? setDefaultRemote(trpc.useUtils(), {
+              accountId: "account",
+              projectId: scope.projectId,
+              remoteId: "B",
+              version: "reviewed",
+            })
+          : null;
+      await vi.advanceTimersByTimeAsync(200);
+      a.resolve({ ready: true });
+      await settle();
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(2);
+      b.resolve({ ready: false });
+      await settle();
+      if (write) await expect(write).resolves.toEqual({ kind: "done" });
+      expect(seen).toEqual([false]);
+    },
+  );
+
+  it.each([
+    { warm: true, observed: false, fail: false },
+    { warm: true, observed: true, fail: false },
+    { warm: false, observed: false, fail: false },
+    { warm: true, observed: false, fail: true },
+    { warm: true, observed: true, fail: true },
+  ])(
+    "holds the destination across a signal and a local write: %o",
+    async ({ warm, observed, fail }) => {
+      const first = Promise.withResolvers<string>();
+      const middle = Promise.withResolvers<string>();
+      const last = Promise.withResolvers<string>();
+      const read = vi
+        .fn(() => last.promise)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(middle.promise);
+      const f = providerHarness(read);
+      const id = scope.projectId;
+      const key = getQueryKey(trpc.project.get, { id }, "query");
+      if (warm) f.queryClient.setQueryData(key, "cached");
+      if (observed) {
+        const observer = new QueryObserver(f.queryClient, { queryKey: key, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+      }
+      const utils = trpc.useUtils();
+      const create = vi.fn();
+      const failed = vi.fn();
+      const decision = readCurrentProject(utils, f.queryClient, id).then(create, failed);
+      await settle();
+      expect(read).toHaveBeenCalledOnce();
+      f.send({ type: "projectChanged", projectId: id, slug: "changed" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(read).toHaveBeenCalledTimes(2);
+      first.resolve("superseded");
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+      const write = setDefaultRemote(utils, {
+        projectId: id,
+        accountId: "account",
+        remoteId: "B",
+        version: "v",
+      });
+      await settle();
+      middle.reject(new Error("superseded failure"));
+      await settle();
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(create).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+      if (fail) last.reject(new Error("current failure"));
+      else last.resolve("current");
+      await Promise.all([decision, write]);
+      if (fail) {
+        expect(create).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ message: "current failure" }),
+        );
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith("current");
+        expect(failed).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["success", "failure", "before flush", "prior error"])(
+    "replaces a warm unobserved workflow list mid-drag before deciding the move: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const previous = Promise.withResolvers<string[]>();
+      const current = Promise.withResolvers<string[]>();
+      const project = Promise.withResolvers<string>();
+      const fetchWorkflows = vi.fn(() => current.promise).mockReturnValueOnce(previous.promise);
+      const fetchProject = vi.fn(() => project.promise);
+      const f = providerHarness(fetchProject, fetchWorkflows);
+      const key = getQueryKey(trpc.workflow.list, { projectId }, "query");
+      const warm = ["archived", "remaining"];
+      f.queryClient.setQueryData(key, warm);
+      if (outcome === "prior error") {
+        await expect(
+          f.queryClient.query({
+            queryKey: key,
+            queryFn: () => Promise.reject(new Error("prior failure")),
+          }),
+        ).rejects.toThrow("prior failure");
+        expect(f.queryClient.getQueryData(key)).toEqual(warm);
+      }
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
+        refused,
+      );
+      await settle();
+      expect(f.queryClient.getQueryCache().find({ queryKey: key })?.getObserversCount()).toBe(0);
+      expect(fetchWorkflows).toHaveBeenCalledOnce();
+      f.send({ type: "workflowChanged", projectId });
+      if (outcome === "success" || outcome === "failure") await vi.advanceTimersByTimeAsync(200);
+      previous.resolve(warm);
+      await settle();
+      expect(fetchWorkflows).toHaveBeenCalledTimes(2);
+      expect(fetchProject).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") {
+        current.reject(new Error("Workflows unavailable"));
+        await decision;
+        expect(refused).toHaveBeenCalledOnce();
+        expect(create).not.toHaveBeenCalled();
+        return;
+      }
+      current.resolve(["remaining"]);
+      await settle();
+      expect(fetchProject).toHaveBeenCalledOnce();
+      expect(create).not.toHaveBeenCalled();
+      project.resolve("attached");
+      await decision;
+      expect(create).toHaveBeenCalledExactlyOnceWith({
+        workflows: ["remaining"],
+        destinationProject: "attached",
+      });
+      expect(refused).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["success", "failure"])(
+    "discards an invalidated background error while the companion project is held: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const project = Promise.withResolvers<string>();
+      const replacement = Promise.withResolvers<string[]>();
+      const workflows = vi
+        .fn(() => replacement.promise)
+        .mockResolvedValueOnce(["archived", "remaining"]);
+      const f = providerHarness(() => project.promise, workflows);
+      const key = getQueryKey(trpc.workflow.list, { projectId }, "query");
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
+        refused,
+      );
+      await settle();
+      expect(
+        f.queryClient.getQueryState(getQueryKey(trpc.project.get, { id: projectId }, "query"))
+          ?.fetchStatus,
+      ).toBe("fetching");
+      await expect(
+        f.queryClient.query({
+          queryKey: key,
+          queryFn: () => Promise.reject(new Error("background failure")),
+        }),
+      ).rejects.toThrow("background failure");
+      f.send({ type: "workflowChanged", projectId });
+      project.resolve("attached");
+      await settle();
+      expect(workflows).toHaveBeenCalledTimes(2);
+      expect(refused).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") replacement.reject(new Error("current failure"));
+      else replacement.resolve(["remaining"]);
+      await decision;
+      if (outcome === "failure") {
+        expect(refused).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ message: "current failure" }),
+        );
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith({
+          workflows: ["remaining"],
+          destinationProject: "attached",
+        });
+        expect(refused).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("replaces successive default replies before the flush", async () => {
+    const id = scope.projectId;
+    const first = Promise.withResolvers<string>();
+    const second = Promise.withResolvers<string>();
+    const third = Promise.withResolvers<string>();
+    const read = vi
+      .fn(() => third.promise)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const f = providerHarness(read, () => Promise.resolve(["workflow"]));
+    f.queryClient.setQueryData(getQueryKey(trpc.project.get, { id }, "query"), "initial");
+    const create = vi.fn();
+    const decision = readMoveDestination(trpc.useUtils(), f.queryClient, id, create);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    f.send({ type: "projectChanged", projectId: id, slug: "second" });
+    first.resolve("superseded");
+    await settle();
+    expect(read).toHaveBeenCalledTimes(2);
+    f.send({ type: "projectChanged", projectId: id, slug: "third" });
+    second.resolve("also superseded");
+    await settle();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(create).not.toHaveBeenCalled();
+    third.resolve("current");
+    await decision;
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      workflows: ["workflow"],
+      destinationProject: "current",
+    });
+  });
+
+  it.each(["success", "failure"])(
+    "rechecks both move inputs across alternating changes: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const project = Promise.withResolvers<string>();
+      const workflow = Promise.withResolvers<string[]>();
+      const readProject = vi
+        .fn(() => Promise.resolve("attached"))
+        .mockReturnValueOnce(project.promise);
+      const readWorkflows = vi
+        .fn(() => workflow.promise)
+        .mockResolvedValueOnce(["archived", "remaining"]);
+      const f = providerHarness(readProject, readWorkflows);
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId, create).catch(
+        refused,
+      );
+      await settle();
+      expect(readProject).toHaveBeenCalledOnce();
+      f.send({ type: "workflowChanged", projectId });
+      await vi.advanceTimersByTimeAsync(200);
+      project.resolve("no Git");
+      await settle();
+      expect(readWorkflows).toHaveBeenCalledTimes(2);
+      expect(create).not.toHaveBeenCalled();
+      f.send({ type: "projectChanged", projectId, slug: "current" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") workflow.reject(new Error("Cannot refresh workflows"));
+      else workflow.resolve(["remaining"]);
+      await decision;
+      if (outcome === "failure") {
+        expect(refused).toHaveBeenCalledOnce();
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith({
+          workflows: ["remaining"],
+          destinationProject: "attached",
+        });
+        expect(refused).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["workflow.list", "workflow.childConfigs"])(
+    "replaces cold %s across an archive even when the warm peer lands first",
+    async (cold) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const before = Promise.withResolvers<string[]>();
+      const after = Promise.withResolvers<string[]>();
+      const pair = [
+        ["workflow.list", getQueryKey(trpc.workflow.list, { projectId }, "query")],
+        [
+          "workflow.childConfigs",
+          getQueryKey(trpc.workflow.childConfigs, { projectId, includeGoal: true }, "query"),
+        ],
+      ] as const;
+      const observers = pair.map(([name, queryKey]) => {
+        const read = vi.fn(() => Promise.resolve(["retained"]));
+        if (name === cold)
+          read.mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise);
+        else f.queryClient.setQueryData(queryKey, ["retained", "archived"]);
+        const observer = new QueryObserver(f.queryClient, { queryKey, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+        return { name, observer };
+      });
+      f.send({ type: "workflowChanged", projectId });
+      await vi.advanceTimersByTimeAsync(200);
+      before.resolve(["retained", "archived"]);
+      await settle();
+      for (const { name, observer } of observers)
+        expect(observer.getCurrentResult().data).toEqual(name === cold ? undefined : ["retained"]);
+      after.resolve(["retained"]);
+      await settle();
+      for (const { observer } of observers)
+        expect(observer.getCurrentResult().data).toEqual(["retained"]);
+    },
+  );
+
+  it.each(["projectChanged", "local settlement"])(
+    "replaces cold child, library and coverage reads on %s",
+    async (source) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const owner = { projectId, accountId: "account" };
+      const before = Promise.withResolvers<string>();
+      const after = Promise.withResolvers<string>();
+      const queries = [
+        getQueryKey(trpc.workflow.childConfigs, { projectId, includeGoal: true }, "query"),
+        getQueryKey(trpc.playbook.listForProject, { projectId }, "query"),
+        getQueryKey(
+          trpc.projectRemotes.coverage,
+          { ...owner, repoUrl: "https://github.com/org/demo" },
+          "query",
+        ),
+        getQueryKey(trpc.projectRemotes.get, owner, "query"),
+        getQueryKey(trpc.project.listForAccount, { accountId: owner.accountId }, "query"),
+      ].map((queryKey) => {
+        const read = vi.fn(() => after.promise).mockReturnValueOnce(before.promise);
+        const observer = new QueryObserver(f.queryClient, { queryKey, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+        expect(read).toHaveBeenCalledOnce();
+        return observer;
+      });
+      if (source === "projectChanged")
+        f.send({ type: "projectChanged", projectId, slug: "changed" });
+      const write =
+        source === "local settlement"
+          ? addRemote(trpc.useUtils(), { ...owner, version: "v1", preview: {} as never })
+          : null;
+      await vi.advanceTimersByTimeAsync(200);
+      before.resolve("no Git");
+      await settle();
+      for (const query of queries) expect(query.getCurrentResult().data).toBeUndefined();
+      after.resolve("attached");
+      await settle();
+      if (write) await expect(write).resolves.toEqual({ kind: "done" });
+      for (const query of queries) expect(query.getCurrentResult().data).toBe("attached");
+    },
+  );
+
+  it.each([
+    { source: "signal", inactive: false, priorError: false },
+    { source: "signal", inactive: true, priorError: true },
+    { source: "local", inactive: false, priorError: true },
+    { source: "local", inactive: true, priorError: false },
+  ])(
+    "retires unobserved warm default branch reads: %o",
+    async ({ source, inactive, priorError }) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const branch = { projectId, branch: "release" };
+      const queryKey = getQueryKey(trpc.project.checkBranchExists, branch, "query");
+      const pinKey = getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
+        "query",
+      );
+      const a = Promise.withResolvers<boolean>();
+      const b = Promise.withResolvers<boolean>();
+      const c = Promise.withResolvers<boolean>();
+      const pin = Promise.withResolvers<boolean>();
+      const queryFn = vi
+        .fn(() => c.promise)
+        .mockReturnValueOnce(a.promise)
+        .mockReturnValueOnce(b.promise);
+      const options = { queryKey, queryFn, staleTime: 10_000, refetchOnMount: true };
+      f.queryClient.setQueryData(queryKey, true);
+      if (priorError)
+        await expect(
+          f.queryClient.query({
+            queryKey,
+            queryFn: () => Promise.reject(new Error("prior failure")),
+          }),
+        ).rejects.toThrow("prior failure");
+      const observer = new QueryObserver(f.queryClient, { ...options, enabled: false });
+      if (!inactive) cleanups.push(observer.subscribe(() => undefined));
+      const previous = f.queryClient.query({ ...options, staleTime: 0 });
+      const pinned = f.queryClient.query({ queryKey: pinKey, queryFn: () => pin.promise });
+      expect(queryFn).toHaveBeenCalledOnce();
+      const signal = () => {
+        f.send({ type: "projectChanged", projectId, slug: "current" });
+      };
+      if (source === "signal") signal();
+      else
+        await setDefaultRemote(trpc.useUtils(), {
+          accountId: "account",
+          projectId,
+          remoteId: "B",
+          version: "reviewed",
+        });
+      expect(f.queryClient.getQueryState(queryKey)).toMatchObject({
+        fetchStatus: "idle",
+        isInvalidated: true,
+      });
+      expect(f.queryClient.getQueryState(pinKey)?.fetchStatus).toBe("fetching");
+      a.resolve(true);
+      await previous;
+      await settle();
+      expect(f.queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+      if (inactive) cleanups.push(observer.subscribe(() => undefined));
+      observer.setOptions({ ...options, enabled: true });
+      expect(queryFn).toHaveBeenCalledTimes(2);
+      signal();
+      expect(queryFn).toHaveBeenCalledTimes(3);
+      b.resolve(true);
+      await settle();
+      expect(observer.getCurrentResult().fetchStatus).toBe("fetching");
+      c.reject(new Error("current failure"));
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "error", fetchStatus: "idle" });
+      queryFn.mockResolvedValueOnce(false);
+      signal();
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "success", data: false });
+      queryFn.mockResolvedValueOnce(true);
+      signal();
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "success", data: true });
+      pin.resolve(false);
+      await expect(pinned).resolves.toBe(false);
+      expect(f.queryClient.getQueryState(pinKey)).toMatchObject({
+        data: false,
+        isInvalidated: false,
+      });
+    },
+  );
+
+  it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
+    const f = providerHarness();
+    const projectId = scope.projectId;
+    const branch = { projectId, branch: "release" };
+    const check = f.holdRead(getQueryKey(trpc.project.checkBranchExists, branch, "query"));
+    const pinned = f.holdRead(
+      getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
+        "query",
+      ),
+    );
+    const coverage = f.holdRead(
+      getQueryKey(
+        trpc.projectRemotes.coverage,
+        { projectId, accountId: "account", repoUrl: "https://github.com/org/repo" },
+        "query",
+      ),
+    );
+    f.visible();
+    f.send({ type: "projectChanged", projectId, slug: "project" });
+    expect(check.read).toHaveBeenCalledOnce();
+    expect(pinned.read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(check.read).toHaveBeenCalledOnce();
+    expect(pinned.read).not.toHaveBeenCalled();
+    expect(coverage.read).toHaveBeenCalledOnce();
+    check.release();
+    coverage.release();
+    await settle();
+  });
 
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();

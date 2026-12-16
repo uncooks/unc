@@ -1,5 +1,8 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { readMoveDestination } from "@/lib/project-remote-writes";
+
 import { isManagerKind } from "@/lib/manager-task";
 import { TaskLink, useTaskNavigate } from "@/components/task-link";
 import { NotificationCards } from "@/components/notification-cards";
@@ -1196,6 +1199,7 @@ export function ProjectNavBlock({
 
   // Up next membership writes and label folds are per user.
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const groupFolds = useSidebarGroupFolds(projectId);
   // Seen rows are per project, and a linked collab child drawn in this pane
   // lives in another one: its row is in its own project's list, the key
@@ -1453,18 +1457,13 @@ export function ProjectNavBlock({
       failed("Your edit to it was not saved; fix or undo it first");
       return;
     }
-    let loaded;
+    let source;
     try {
-      loaded = await Promise.all([
-        utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 }),
-        utils.workflow.list.fetch({ projectId: destinationProjectId }),
-        utils.project.get.fetch({ id: destinationProjectId }),
-      ]);
+      source = await utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 });
     } catch (error) {
       failed((error as Error).message);
       return;
     }
-    const [source, workflows, destinationProject] = loaded;
     if (!moveSourceEligible(source)) {
       failed(source ? "It already started" : "Task not found");
       return;
@@ -1482,51 +1481,61 @@ export function ProjectNavBlock({
       failed("Its text has a non-breaking space that would not be copied exactly");
       return;
     }
-    const pick = pickMoveWorkflow({
-      sourceKind: source.kind,
-      sourceDeliveryCode: source.deliveryCode,
-      destinationHasRepo: destinationProject.repoUrl !== null,
-      destinationCodeReady: canCreateCodeDeliverable(destinationProject),
-      workflows,
-    });
-    if ("refused" in pick) {
-      failed(
-        pick.refused === "no_workflow"
-          ? `${destinationName} has no workflow`
-          : `${destinationName} has no workflow this task can use`,
-      );
-      return;
-    }
-    const { choice } = pick;
-    // Code on a repository whose connection is not ready stays Code and is
-    // refused with the connection problem.
-    const connectionBlocked =
-      choice.deliverable === "code" ? codeDeliverableBlockedReason(destinationProject) : null;
-    if (connectionBlocked) {
-      failed(connectionBlocked);
-      return;
-    }
-
-    let created: { id: string; number: number; seenSeq: number };
+    let moved;
     try {
-      created = await createQuickMut.mutateAsync({
-        projectId: destinationProjectId,
-        brief: text.seedBrief,
-        workflowId: choice.workflowId,
-        // Exact: a destination workflow whose kind changed since it was read
-        // refuses the copy instead of landing as another kind.
-        kind: choice.kind,
-        deliverable: choice.deliverable,
-        requirePlanApproval: moveRequirePlanApproval(
-          source.kind,
-          choice.kind,
-          source.requirePlanApproval,
-        ),
-      });
+      moved = await readMoveDestination(
+        utils,
+        queryClient,
+        destinationProjectId,
+        async ({ workflows, destinationProject }) => {
+          const pick = pickMoveWorkflow({
+            sourceKind: source.kind,
+            sourceDeliveryCode: source.deliveryCode,
+            destinationHasRepo: destinationProject.repoUrl !== null,
+            destinationCodeReady: canCreateCodeDeliverable(destinationProject),
+            workflows,
+          });
+          if ("refused" in pick) {
+            failed(
+              pick.refused === "no_workflow"
+                ? `${destinationName} has no workflow`
+                : `${destinationName} has no workflow this task can use`,
+            );
+            return;
+          }
+          const { choice } = pick;
+          // Code on a repository whose connection is not ready stays Code and is
+          // refused with the connection problem.
+          const connectionBlocked =
+            choice.deliverable === "code" ? codeDeliverableBlockedReason(destinationProject) : null;
+          if (connectionBlocked) {
+            failed(connectionBlocked);
+            return;
+          }
+
+          const created = await createQuickMut.mutateAsync({
+            projectId: destinationProjectId,
+            brief: text.seedBrief,
+            workflowId: choice.workflowId,
+            // Exact: a destination workflow whose kind changed since it was read
+            // refuses the copy instead of landing as another kind.
+            kind: choice.kind,
+            deliverable: choice.deliverable,
+            requirePlanApproval: moveRequirePlanApproval(
+              source.kind,
+              choice.kind,
+              source.requirePlanApproval,
+            ),
+          });
+          return { choice, created };
+        },
+      );
     } catch (error) {
       failed((error as Error).message);
       return;
     }
+    if (!moved) return;
+    const { choice, created } = moved;
     noteTaskSeen(destinationProjectId, created);
     try {
       if (text.update) {

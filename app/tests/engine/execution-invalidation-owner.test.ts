@@ -504,6 +504,49 @@ it("settles Start with a manual cleanup reason on lost stop ACK even when the ru
   }
 });
 
+it.each(["coordinator", "worker"])(
+  "recovers a dormant %s Start after invalidating an outstanding park stop",
+  async (mode) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await fixture(db, { withWorker: mode === "worker" });
+      const { taskId } = f.input;
+      const anchor = new Date("2026-07-01T11:59:00Z");
+      await updateTaskPolicy(db, taskId, {
+        kind: "collab",
+        origin: "channel",
+        dormancyStartedAt: anchor,
+      });
+      const parked = await applyDormancyPark(db, {
+        taskId,
+        anchor,
+        now: new Date("2026-07-01T12:00:00Z"),
+        agents: await db.select().from(agents),
+      });
+      expect(parked.parked).toBe(true);
+
+      await f.invalidate();
+      await f.connect();
+      const input = { ...f.input, agentId: f.worker?.id ?? f.agentId };
+      await requestBrowserAgentRespawn(db, input);
+      await flushBackgroundWork();
+      await requestBrowserAgentRespawn(db, input);
+      await flushBackgroundWork();
+      expect(await f.owner()).toMatchObject({
+        runtimeId: f.runtimeId,
+        executionGeneration: 5,
+        errorType: null,
+      });
+      expect((await f.effects()).filter((e) => e.effectKind === "runtime_wake")).toHaveLength(1);
+      expect(
+        commands().filter((c) => c.type === "SpawnAgent" && c.agentId === String(f.agentId)),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
 it.each(["coordinator", "worker", "code target"])(
   "refuses unsafe Start before any reset or wake: %s",
   async (mode) => {
@@ -539,6 +582,8 @@ it.each(["coordinator", "worker", "code target"])(
           agents: await db.select().from(agents),
         });
         expect(parked.parked).toBe(true);
+        const other = await createTestRuntime(db, { accountId: f.accountId });
+        await db.update(tasks).set({ runtimeId: other.runtimeId }).where(eq(tasks.id, taskId));
       }
       await f.invalidate();
       if (mode === "code target") {

@@ -1,3 +1,4 @@
+import { dependencyOwnsRetry, effectRetryReset } from "./retry-state";
 import type { PlanCase } from "@/server/scheduler/due-work";
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 import { EFFECT_SEMANTICS } from "@/lib/task-state/effects";
@@ -46,7 +47,7 @@ import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { effectiveEffectDueSql } from "./eligibility";
 import { settleEffectOwnerMutations } from "./settlement";
-import { wakeEffectRecipients } from "./rearm";
+import { rearmEffect, wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
 import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
 
@@ -429,6 +430,14 @@ async function settleExhaustedEffects(
     const [row] = await exhaustedEffectCandidatesQuery(tx, options, kinds, candidate.id);
     if (!row) return { outcome: "lost_lease" };
     const exhaustedAt = await dueWorkTime(tx, options.now);
+    if (await dependencyOwnsRetry(tx, row)) {
+      await rearmEffect(tx, row.id, {
+        now: exhaustedAt,
+        clearRetryGate: true,
+        changes: effectRetryReset,
+      });
+      return { outcome: "applied" };
+    }
     const external = await prepareExternalEffectAdmission(tx, row, exhaustedAt);
     if (external?.blocked) await settleExternalEffectDomain(tx, row, external);
     const retry = retryAfterFailure(

@@ -2966,7 +2966,8 @@ function TaskRightSidebar() {
                     groupProjectId={group.projectId}
                     value={goalChildOverrides}
                     onChange={persistCollabChildOverrides}
-                    render={(control) => (
+                    render={(control) => collabChildSelect(group, control)}
+                    row={(content) => (
                       // The slug truncates first so the select stays usable.
                       <div
                         className="flex h-[26px] min-w-0 items-center gap-1.5"
@@ -2978,7 +2979,7 @@ function TaskRightSidebar() {
                         <span className="sect shrink-0" aria-hidden="true">
                           ·
                         </span>
-                        <div className="shrink-0">{collabChildSelect(group, control)}</div>
+                        <div className="min-w-0 truncate">{content}</div>
                       </div>
                     )}
                   />
