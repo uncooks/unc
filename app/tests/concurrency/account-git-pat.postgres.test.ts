@@ -2560,8 +2560,13 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "terminal"],
     ["github", "goal"],
     ["gitlab", "goal-lost"],
+    ["github", "goal-at-push"],
+    ["gitlab", "goal-at-push"],
+    ["github", "goal-at-result"],
+    ["gitlab", "goal-at-result"],
     ["github", "ssh-stale"],
     ["github", "adopt"],
+    ["github", "journal-adopt"],
     ["github", "legacy"],
     ["gitlab", "http-ack"],
     ["gitlab", "refusal"],
@@ -2869,6 +2874,16 @@ describePostgres("account Git PAT authority races", () => {
             [accountId],
           );
         let captured: RuntimeRelayRequest | undefined;
+        const installReachedOwner = () =>
+          insertPendingEffect(holder, {
+            taskId,
+            lifecycleEventId,
+            kind: "goal_reached_publish",
+            target: "goal",
+          });
+        const goalAtSocket = scenario === "goal-at-push" || scenario === "goal-at-result";
+        const afterPromotion = gh === (scenario === "goal-at-push");
+        let reservationId: string | undefined;
         function send(request: RuntimeRelayRequest) {
           return replicas
             ? replicas.caller.send(request)
@@ -2949,6 +2964,38 @@ describePostgres("account Git PAT authority races", () => {
               return send(request);
             const first = !captured;
             captured = request;
+            if (goalAtSocket && first) {
+              const [row] = await journal();
+              if (!row) throw new Error("Missing reservation");
+              reservationId = row.id;
+              expect(row.ownerKey).toBe("pinned-pr-v1:reserved:" + reservationId);
+              if (!afterPromotion) {
+                await installReachedOwner();
+                return send(request);
+              }
+              // Queue the reached owner behind promotion and ahead of the
+              // final physical send. No other session can send in this gap.
+              const gate = gateBeforeCommit(socket);
+              setTestDb(gate.db);
+              const attempt = send(request);
+              void attempt.catch(() => undefined);
+              try {
+                await Promise.race([gate.entered, attempt]);
+                await holder.query("begin");
+                const lock = holder.query("select id from tasks where id=$1 for no key update", [
+                  taskId,
+                ]);
+                expect(await env.waitUntilBlocked(holder)).toContain(socket.pid);
+                gate.release();
+                await lock;
+                await installReachedOwner();
+                await holder.query("commit");
+              } finally {
+                gate.release();
+                setTestDb(socket.db);
+              }
+              return attempt;
+            }
             if (scenario === "recover") await checkAdmission(request);
             if (scenario === "revoked") await rotate();
             if (scenario === "drain" && first) {
@@ -3180,6 +3227,97 @@ describePostgres("account Git PAT authority races", () => {
           await expectOneArtifact();
           return;
         }
+        if (scenario === "journal-adopt") {
+          await db
+            .update(projects)
+            .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
+            .where(eq(projects.id, projectId));
+          const fence = await preparePinnedFence(db, input);
+          const seedLegacy = async (id: string, number: number) => {
+            const [operation] = await db
+              .insert(forgeSelfOperations)
+              .values({
+                id: randomUUID(),
+                accountId,
+                taskId,
+                provider,
+                host: repository.host,
+                repoId: "41",
+                target: source.headBranch,
+                sha: source.headSha,
+                kind: "pr_open",
+                ownerKey: "push:" + randomUUID(),
+                dispatchedAt: new Date(),
+                prEvidence: {
+                  projectId,
+                  repoUrl,
+                  cycle: 1,
+                  headBranch: source.headBranch,
+                  baseBranch: source.baseBranch,
+                  deadlineAt: new Date().toISOString(),
+                  completedAt: new Date().toISOString(),
+                  request: {
+                    id,
+                    number,
+                    url: transport + "/pull/" + number,
+                    sourceRepositoryId: "41",
+                    targetRepositoryId: "41",
+                  },
+                },
+              })
+              .returning();
+            if (!operation) throw new Error("Missing legacy operation");
+            return operation;
+          };
+          const legacy = await seedLegacy(status.id, status.number);
+          const ready = await publish();
+          const staged = (await journal()).find((row) => row.kind === "pr_adopt");
+          expect(staged?.ownerKey).toBe("pinned-pr-v1:adopt:" + staged?.id);
+          expect(ready).toMatchObject({ kind: "ready", operationId: staged?.id });
+          expect(await result()).toMatchObject({ kind: "ready", operationId: staged?.id });
+          expect(await publish()).toMatchObject({ kind: "ready", operationId: staged?.id });
+          expect(await journal()).toHaveLength(2);
+          const unrelated = await seedLegacy("501", 4);
+          const stamp = new Date();
+          await writer.query(
+            "update task_states set phase='closed', outcome='abandoned',closure_cause='user',phase_changed_at=$2,finished_at=$2 where task_id=$1",
+            [taskId, stamp],
+          );
+          await db.transaction(async (tx) => {
+            await armPrCleanup(tx, taskId);
+            const locked = await lockPrTask(tx, taskId);
+            if (!locked) throw new Error("Missing task");
+            await armLatePrCleanup(tx, locked, legacy);
+          });
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
+          ).toMatchObject([{ target: "operation:" + unrelated.id }]);
+          const queuedId = await insertPendingEffect(reader, {
+            taskId,
+            lifecycleEventId,
+            kind: "pr_close",
+            target: "operation:" + legacy.id,
+          });
+          const [queued] = await db
+            .update(taskEffects)
+            .set({
+              ...lease,
+              leaseToken: randomUUID(),
+              payload: {
+                closure: { kind: "abandoned", stamp: stamp.toISOString() },
+                repository: fence.repository,
+                request: { kind: "operation", id: legacy.id },
+              },
+            })
+            .where(eq(taskEffects.id, queuedId))
+            .returning();
+          if (!queued) throw new Error("Missing queued cleanup");
+          const calls = vi.mocked(sendRuntimeCommand).mock.calls.length;
+          expect(await handlePrCloseEffect(db, queued)).toEqual({ outcome: "succeeded" });
+          expect(sendRuntimeCommand).toHaveBeenCalledTimes(calls);
+          expect(posts).toBe(0);
+          return;
+        }
         if (scenario === "adopt" || scenario === "legacy") {
           await db
             .update(projects)
@@ -3236,6 +3374,31 @@ describePostgres("account Git PAT authority races", () => {
           ).rejects.toThrow("Repository connection changed");
           expect(await journal()).toHaveLength(0);
           expect(frames).toBe(0);
+          return;
+        }
+        if (goalAtSocket) {
+          await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
+          await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          const push = scenario === "goal-at-push";
+          await expect(push ? publish() : result()).resolves.toEqual({
+            kind: push ? "skip_goal_owner" : "defer_goal_owner",
+          });
+          expect(reservationId).toBeDefined();
+          const released = await journal();
+          expect(released).toMatchObject([
+            {
+              id: reservationId,
+              ownerKey:
+                "pinned-pr-v1:" + (afterPromotion ? "possible" : "reserved") + ":" + reservationId,
+              prEvidence: { knownUnsent: true },
+            },
+          ]);
+          expect(released[0]?.prEvidence?.completedAt).toBeTypeOf("string");
+          await expect(publish()).resolves.toEqual({ kind: "skip_goal_owner" });
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          expect(await journal()).toEqual(released);
+          expect(creates).toBe(0);
+          expect(posts).toBe(0);
           return;
         }
         if (scenario === "goal" || scenario === "goal-lost") {

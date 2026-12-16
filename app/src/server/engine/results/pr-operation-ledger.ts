@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { or, inArray } from "drizzle-orm";
 import { artifacts } from "@/server/db/schema";
 import { authorizesPrArtifactRepository } from "../pr-artifact-repository";
-import { pinnedKey } from "./pinned-pr-key";
+import { PINNED_PR_PREFIX, pinnedKey } from "./pinned-pr-key";
 import {
   lockPinnedPublication,
   operationForCall,
@@ -406,11 +406,13 @@ export async function pinnedEvidence(
         (known && (known.id !== req.id || known.number !== req.number || known.url !== req.url))
       )
         return blocked;
-      known = {
-        kind: "known",
-        ...req,
-        operationId: row.id,
-      };
+      // Legacy evidence authorizes inspection, not staged ownership. Prefer
+      // the staged UUID regardless of the order of the matching rows.
+      known ??= { kind: "known", ...req };
+      if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) {
+        if (known.operationId && known.operationId !== row.id) return blocked;
+        known.operationId = row.id;
+      }
     }
   }
   const existing = await tx
@@ -449,7 +451,7 @@ export async function pinnedEvidence(
       return { kind: "recover", operation: pending };
     if (pending.ownerKey !== pinnedKey("reserved", pending.id)) return blocked;
   }
-  // Re-read the artifact and all competing owners under the reservation locks.
+  // Re-read legacy evidence and all competing owners under the reservation locks.
   // Never synthesize an adoption to bypass a possible send.
   let adoption: RequestIdentity | null = null;
   if (known) {

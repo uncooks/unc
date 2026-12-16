@@ -142,6 +142,14 @@ export async function armLatePrCleanup(
     row.prEvidence.projectId !== locked.task.projectId
   )
     return;
+  const request = knownRequest(row);
+  if (
+    request &&
+    (await stagedOperations(tx, locked.task.id)).some((staged) =>
+      stagedCleanupTarget(staged, repository, request),
+    )
+  )
+    return;
   await armOne(
     tx,
     locked.task.id,
@@ -187,6 +195,9 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
     )
       continue;
     const id = evidence.request?.id;
+    const request = knownRequest(row);
+    if (request && operations.some((staged) => stagedCleanupTarget(staged, repository, request)))
+      continue;
     if (id && seen.has(`${row.provider}:${row.host}:${row.repoId}:${id}`)) continue;
     if (id) seen.add(`${row.provider}:${row.host}:${row.repoId}:${id}`);
     await armOne(tx, taskId, state.cycle, {
@@ -532,6 +543,18 @@ async function settleCloseDispatch(
   });
 }
 
+function stagedOperations(db: AppDb | Tx, taskId: string) {
+  return db
+    .select()
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        eq(forgeSelfOperations.taskId, taskId),
+        sql`${forgeSelfOperations.ownerKey} like ${PINNED_PR_PREFIX + "%"}`,
+      ),
+    );
+}
+
 // Only the pinned cleanup reader can turn a staged reservation into close authority.
 function stagedCleanupTarget(
   row: PrOperation,
@@ -567,16 +590,18 @@ async function handlePrCloseEffectInner(
       !closureMatches({ task, state }, effect.originCycle, closure)
     )
       return { outcome: "succeeded" };
-    const staged = await db
-      .select()
-      .from(forgeSelfOperations)
-      .where(
-        and(
-          eq(forgeSelfOperations.taskId, task.id),
-          sql`${forgeSelfOperations.ownerKey} like ${PINNED_PR_PREFIX + "%"}`,
-        ),
-      );
+    const staged = await stagedOperations(db, task.id);
     if (staged.some((row) => stagedCleanupTarget(row, repository, payload.request)))
+      return { outcome: "succeeded" };
+    const [operation] =
+      payload.request.kind === "operation"
+        ? await db
+            .select()
+            .from(forgeSelfOperations)
+            .where(eq(forgeSelfOperations.id, payload.request.id))
+        : [];
+    const counterpart = operation && knownRequest(operation);
+    if (counterpart && staged.some((row) => stagedCleanupTarget(row, repository, counterpart)))
       return { outcome: "succeeded" };
     const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
     if (
@@ -596,10 +621,6 @@ async function handlePrCloseEffectInner(
     let request: Request | null;
     if (payload.request.kind === "known") request = payload.request;
     else {
-      const [operation] = await db
-        .select()
-        .from(forgeSelfOperations)
-        .where(eq(forgeSelfOperations.id, payload.request.id));
       if (
         !operation?.prEvidence ||
         operation.taskId !== task.id ||

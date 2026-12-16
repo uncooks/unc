@@ -1,5 +1,6 @@
 import {
   preparePinnedFence,
+  PinnedGoalOwnerRefusal,
   pinnedGoalMode,
   lockPinnedPublication,
   type PublicationSource,
@@ -1029,9 +1030,15 @@ export async function continuePinnedPublication(
   if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
     return { kind: live.mode };
   const title = automaticPullRequestTitle(live.task);
-  const outcome = await ensurePinnedRequest(db, f, title, () =>
-    composeTaskPullRequestBody(db, live.task),
-  );
+  let outcome: PinnedOutcome;
+  try {
+    outcome = await ensurePinnedRequest(db, f, title, () =>
+      composeTaskPullRequestBody(db, live.task),
+    );
+  } catch (error) {
+    if (error instanceof PinnedGoalOwnerRefusal) return { kind: error.outcome };
+    throw error;
+  }
   if (outcome.kind === "unresolved" && live.mode === "inspect") return { kind: "defer_goal_owner" };
   if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
   const recorded = await recordPullRequestArtifact(db, {

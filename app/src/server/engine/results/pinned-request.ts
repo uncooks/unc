@@ -12,12 +12,14 @@ import type { AppDb } from "@/server/db/client";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
   preparePinnedFence,
+  PinnedGoalOwnerRefusal,
   type PinnedFence,
   type PinnedOwner,
   type PinnedCall,
 } from "./pinned-publication-fence";
 import {
   pinnedEvidence,
+  releasePinnedAttempt,
   settlePinnedRequest,
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
@@ -60,6 +62,15 @@ export async function pinnedAction<T>(
     if (admission.observedFailure) await clearExternalFailureCause(db, admission);
     return result;
   } catch (error) {
+    if (error instanceof PinnedGoalOwnerRefusal) {
+      // Only the socket's promotion winner can certify a possible send as
+      // unsent. The caller may retire its own unpromoted reservation.
+      if (name === "createPullRequest" && call.operationId) {
+        const id = call.operationId;
+        await db.transaction((tx) => releasePinnedAttempt(tx, id, "reserved"));
+      }
+      throw error;
+    }
     const report = error instanceof Error ? externalFailureFromError(error) : undefined;
     if (report) await recordExternalFailure(db, report);
     throw error;

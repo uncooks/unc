@@ -20,6 +20,7 @@ import {
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
   finishRemoteFence,
   lockRemoteCoverage,
@@ -385,6 +386,15 @@ export async function operationForCall(tx: Tx, anchor: RemoteAnchor, o: PinnedOw
   return row;
 }
 
+// The socket owner can observe a new reached owner after reservation.
+// Preserve its arbitration across the replica boundary, not as a forge failure.
+export class PinnedGoalOwnerRefusal extends Error {
+  constructor(readonly outcome: "skip_goal_owner" | "defer_goal_owner") {
+    super("The reached goal owner controls publication");
+  }
+}
+registerRuntimePolicyError("PinnedGoalOwnerRefusal", PinnedGoalOwnerRefusal.prototype);
+
 export async function validatePinnedCall(
   tx: Tx,
   anchor: RemoteAnchor,
@@ -394,12 +404,11 @@ export async function validatePinnedCall(
 ) {
   const o = call.owner;
   const live = await fencePinnedOwner(tx, anchor, o);
-  if (
-    live.mode === "defer_goal_owner" ||
-    live.mode === "skip_goal_owner" ||
-    !("expectedRepositoryId" in op) ||
-    op.expectedRepositoryId !== anchor.forgeRepoId
-  )
+  if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
+    throw new PinnedGoalOwnerRefusal(live.mode);
+  if (live.mode === "inspect" && op.type === "createPullRequest")
+    throw new PinnedGoalOwnerRefusal("defer_goal_owner");
+  if (!("expectedRepositoryId" in op) || op.expectedRepositoryId !== anchor.forgeRepoId)
     return refuse();
   if ("operationId" in o && call.operationId !== o.operationId) return refuse();
   const row = call.operationId ? await operationForCall(tx, anchor, o, call.operationId) : null;
