@@ -54,6 +54,7 @@ import {
 } from "@/components/repository-cutover";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
+  RemoteSurfacesCheckError,
   StaleRepositoryFormError,
   useCutoverFence,
   useRemoteSurfaces,
@@ -239,6 +240,8 @@ export function ProjectCreateForm({
   const pathUnresolved = openedRemotes === undefined;
   const verification = useRemoteVerification(accountId);
   const [unconfirmed, setUnconfirmed] = useState(false);
+  /** The served contract could not be read before a request, so that request was not sent. */
+  const [checkFailed, setCheckFailed] = useState(false);
   const trimmedRepoUrl = repoUrl.trim();
   const strict =
     !onboarding && remotesPath && trimmedRepoUrl ? strictRepositoryUrl(trimmedRepoUrl) : null;
@@ -349,6 +352,10 @@ export function ProjectCreateForm({
   const fail = (error: unknown, format?: (error: unknown) => string) => {
     // The form already shows the switch: it follows the new contract or remounts.
     if (error instanceof StaleRepositoryFormError) return;
+    if (error instanceof RemoteSurfacesCheckError) {
+      setCheckFailed(true);
+      return;
+    }
     const refused = inputErrors(error);
     const next: Partial<Record<ProjectField, string>> = {};
     const slugRefusal = refused.slug ?? refused["draft.slug"];
@@ -482,6 +489,11 @@ export function ProjectCreateForm({
       await projectCreated(p);
       void utils.projectRemotes.list.invalidate({ accountId });
     } catch (error) {
+      // The check stopped the create before it was sent: nothing is uncertain.
+      if (error instanceof RemoteSurfacesCheckError) {
+        setCheckFailed(true);
+        return;
+      }
       // Only a failed create refreshes progress. After a success the page
       // navigates to the project, and a status read that already shows setup
       // complete would send it home first.
@@ -501,6 +513,7 @@ export function ProjectCreateForm({
     if (pathUnresolved) return;
     verification.clear();
     setUnconfirmed(false);
+    setCheckFailed(false);
     if (!onboarding && remotesPath) {
       if (description.length > PROJECT_DESCRIPTION_MAX || slugTooLong) return;
       await createOnRemotes();
@@ -622,6 +635,10 @@ export function ProjectCreateForm({
 
   function submit(e: React.SyntheticEvent<HTMLFormElement>): void {
     e.preventDefault();
+    startCreate();
+  }
+
+  function startCreate(): void {
     if (submitting.current) return;
     submitting.current = true;
     setPending(true);
@@ -829,6 +846,10 @@ export function ProjectCreateForm({
       {remoteSurfaces.error && pathUnresolved ? (
         <div className="mt-4">
           <RemoteSurfacesRetry onRetry={remoteSurfaces.retry} />
+        </div>
+      ) : checkFailed ? (
+        <div className="mt-4" data-testid="new-project-check-failed">
+          <RemoteSurfacesRetry onRetry={startCreate} />
         </div>
       ) : null}
       {/* Back rides the left slot — the same slot the workflow and role forms

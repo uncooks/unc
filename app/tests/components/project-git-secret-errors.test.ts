@@ -1487,6 +1487,33 @@ describe("project remotes contract", () => {
       expect(saveButton(view()).disabled).toBe(true);
     });
 
+    it("sends no create when the served contract cannot be read, and Retry sends it", async () => {
+      coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
+      mocks.remotes.probe.mockResolvedValue(PREVIEW);
+      mocks.remotes.createForAccount.mockResolvedValue({
+        id: "created",
+        slug: "synthetic-project",
+      });
+      const { view } = mountNewProject();
+      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
+      submit(view());
+      const retry = await vi.waitFor(() => {
+        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(view()).find(
+          (node) => node.type === RemoteSurfacesRetry,
+        );
+        if (!found) throw new Error("Retry missing");
+        return found;
+      });
+      expect(mocks.remotes.probe).not.toHaveBeenCalled();
+      expect(mocks.remotes.createForAccount).not.toHaveBeenCalled();
+      expect(hasTestId(view(), "new-project-unconfirmed")).toBe(false);
+      retry.props.onRetry();
+      await vi.waitFor(() => {
+        expect(mocks.remotes.createForAccount).toHaveBeenCalledOnce();
+      });
+      expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+    });
+
     it("creates with the exact verified preview and no token field", async () => {
       coverageAnswers(new Map([[COVERED_URL, { data: READY, at: 1 }]]));
       mocks.remotes.probe.mockResolvedValue(PREVIEW);
@@ -1744,6 +1771,29 @@ describe("project remotes contract", () => {
       const sent = mocks.remotes.createOnboarding.mock.lastCall?.[0] as object;
       expect(sent).not.toHaveProperty("preview");
       expect(sent).not.toHaveProperty("gitToken");
+    });
+
+    it("sends no create when the served contract cannot be read, and Retry sends it", async () => {
+      mocks.remotes.createOnboarding.mockResolvedValue({ id: "created", slug: draft.slug });
+      const form = mountOnboarding(null);
+      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
+      submit(form.view());
+      const retry = await vi.waitFor(() => {
+        const found = jsxNodes<{ onRetry: () => void; children?: ReactNode }>(form.view()).find(
+          (node) => node.type === RemoteSurfacesRetry,
+        );
+        if (!found) throw new Error("Retry missing");
+        return found;
+      });
+      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
+      expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(false);
+      // Nothing was sent, so progress cannot have moved.
+      expect(form.refresh).not.toHaveBeenCalled();
+      retry.props.onRetry();
+      await vi.waitFor(() => {
+        expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
+      });
+      expect(jsxNodes(form.view()).some((node) => node.type === RemoteSurfacesRetry)).toBe(false);
     });
 
     it("stops on a refused flush without probing or creating", async () => {
