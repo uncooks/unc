@@ -1,3 +1,5 @@
+import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
@@ -2179,7 +2181,29 @@ describe("task.respawnAgent", () => {
       for (const id of ids) await rearmEffect(db, id, { clearRetryGate: true });
       if (ids.length) await runEffectSweep(db, { kinds: [kind], effectIds: ids });
     };
+    const confirmWake = async () => {
+      const replacement = await current();
+      await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          type: "AgentSpawned",
+          pid: 5151,
+          agentId: String(agent.id),
+          executionGeneration: replacement.executionGeneration,
+          spawnIncarnationId: must(replacement.turnIncarnationId, "wake incarnation"),
+        }),
+        testSignalContext({
+          runtimeId,
+          connectionId: authority.connectionId,
+          sessionAuthority: authority,
+          signalId: crypto.randomUUID(),
+        }),
+      );
+      await flushBackgroundWork();
+    };
     return {
+      confirmWake,
+      agentId,
       start,
       connect,
       effects,
@@ -2203,6 +2227,11 @@ describe("task.respawnAgent", () => {
         await f.connect();
         await f.start();
         await f.start();
+        if (worker) {
+          await f.confirmWake();
+          await f.sweep("agent_spawn_request");
+          await f.sweep("runtime_spawn");
+        }
         const effects = await f.effects();
         expect(effects.filter((e) => e.effectKind === "runtime_wake")).toHaveLength(1);
         expect(effects.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(
@@ -2304,6 +2333,7 @@ describe("task.respawnAgent", () => {
           await f.connect();
           await f.sweep("db_repair");
           await f.sweep("runtime_wake");
+          await f.confirmWake();
           await f.sweep("agent_spawn_request");
           await f.sweep("runtime_spawn");
           await f.start();
@@ -2340,6 +2370,112 @@ describe("task.respawnAgent", () => {
           expect(await resolveAgentCommandAttempts(db, f.task.id, [worker.id])).toMatchObject([
             { state: "dead", reason: refused.lastError },
           ]);
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["worker-first", "wake-first", "refused", "displaced", "start-failure"] as const)(
+    "reserves the pinned slot for the exact dormant coordinator: %s",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await dormantInvalidation(db, true);
+        await f.offline();
+        await f.start();
+        const worker = must(
+          (await f.effects()).find((e) => e.effectKind === "agent_spawn_request"),
+          "dependent worker",
+        );
+        const old = new Date(Date.now() - RETRY_GIVE_UP_MS - 60000);
+        await db
+          .update(runtimes)
+          .set({ maxAgents: 1, connectedAt: old })
+          .where(eq(runtimes.id, f.runtimeId));
+        await f.connect();
+        await f.sweep("runtime_stop");
+        await f.sweep("db_repair");
+        const wake = must(
+          (await f.effects()).find((e) => e.effectKind === "runtime_wake"),
+          "pending coordinator",
+        );
+        expect(wake.state).toBe("pending");
+        const writes: string[] = [];
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          if (args[1].type === "SpawnAgent") {
+            writes.push(args[1].agentId);
+            if (mode === "refused") throw new CommandAckRejectedError("wake", "spawn failed");
+          }
+          return ack;
+        });
+        if (mode !== "wake-first") {
+          const leased = mode === "refused";
+          await db
+            .update(taskEffects)
+            .set({
+              retryAttempts: 1,
+              retryFirstFailedAt: old,
+              retryLastError:
+                mode === "start-failure" ? "spawn failed" : "Waiting for coordinator wake",
+              ...(leased
+                ? {
+                    state: "leased" as const,
+                    leaseToken: crypto.randomUUID(),
+                    leaseExpiresAt: old,
+                    attemptState: "claimed" as const,
+                  }
+                : {}),
+            })
+            .where(eq(taskEffects.id, worker.id));
+          if (leased) expect(await sweepExpiredLeases(db)).toMatchObject({ rearmed: 1 });
+          await f.sweep("agent_spawn_request");
+          await f.sweep("runtime_spawn");
+          expect(writes).toEqual([]);
+          const waiting = (await f.effects()).find((e) => e.id === worker.id);
+          if (mode === "start-failure") {
+            expect(waiting?.state).toBe("dead");
+            return;
+          }
+          expect(waiting).toMatchObject({
+            state: "pending",
+            result: null,
+            retryAttempts: 0,
+            retryFirstFailedAt: null,
+          });
+        }
+        await f.sweep("runtime_wake");
+        expect(writes).toEqual([String(f.agent.id)]);
+        await f.sweep("agent_spawn_request");
+        expect((await f.effects()).filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(0);
+        if (mode !== "refused") await f.confirmWake();
+        if (mode === "displaced")
+          await db
+            .update(agents)
+            .set({ turnIncarnationId: crypto.randomUUID() })
+            .where(eq(agents.id, f.agent.id));
+        await db.update(runtimes).set({ maxAgents: 2 }).where(eq(runtimes.id, f.runtimeId));
+        await f.sweep("agent_spawn_request");
+        await f.sweep("runtime_spawn");
+        await f.start();
+        await f.sweep("agent_spawn_request");
+        await f.sweep("runtime_spawn");
+        const final = await f.effects();
+        if (mode === "refused" || mode === "displaced") {
+          expect(writes).toEqual([String(f.agent.id)]);
+          expect(final.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(0);
+          const reason =
+            mode === "refused"
+              ? must(final.find((e) => e.id === wake.id)?.lastError, "wake refusal")
+              : "Coordinator wake owner changed";
+          expect(await resolveAgentCommandAttempts(db, f.task.id, [worker.id])).toMatchObject([
+            { state: "dead", reason },
+          ]);
+        } else {
+          expect(writes).toEqual([String(f.agent.id), String(f.agentId)]);
+          expect(final.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(1);
         }
       } finally {
         await destroyTestDatabase(pglite);

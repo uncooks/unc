@@ -46,7 +46,7 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
 import { rearmEffect, wakeEffectRecipients } from "@/server/task-state/effects/rearm";
-import { effectRetryReset } from "@/server/task-state/effects/retry-state";
+import { dependencyOwnsRetry, effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { taskEntityDependencySourceEnum } from "@/server/task-state/entity-dependencies";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { effectiveRuntimeMaxAgents } from "@/lib/runtime-limits";
@@ -57,7 +57,10 @@ import {
   automaticRestartBudget,
   isReversibleIdleRest,
 } from "./idle-agent-rest";
-import { spawnRequestConversionEligibilitySql } from "./spawn-request-eligibility";
+import {
+  coordinatorWakeEvidenceSql,
+  spawnRequestConversionEligibilitySql,
+} from "./spawn-request-eligibility";
 // Durable ownership for a spawn required by queued delivery.
 //
 // The pending input and one database-only agent_spawn_request commit together.
@@ -1817,41 +1820,29 @@ export async function checkInvalidatedCoordinator(
 async function coordinatorWakeGate(tx: Tx, effect: typeof taskEffects.$inferSelect) {
   const parentId = requestMarkers(effect).coordinatorWakeId;
   if (!parentId) return null;
-  const [parent] = await tx
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.id, parentId),
-        eq(taskEffects.taskId, effect.taskId),
-        eq(taskEffects.originCycle, effect.originCycle),
-        eq(taskEffects.effectKind, "db_repair"),
-        sql`${taskEffects.payload} ? 'invalidationBinding'`,
-      ),
-    );
-  if (parent?.result && "childEffectId" in parent.result) {
-    const [child] = await tx
-      .select()
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.id, parent.result.childEffectId),
-          eq(taskEffects.taskId, effect.taskId),
-          eq(taskEffects.effectKind, "runtime_wake"),
-          eq(taskEffects.agentId, parent.target),
-          eq(taskEffects.executionGeneration, parent.result.executionGeneration),
-          eq(taskEffects.spawnIncarnationId, parent.result.spawnIncarnationId),
-        ),
-      );
-    if (child && child.state !== "dead") return null;
-    return { outcome: "refused" as const, reason: child?.lastError ?? "Coordinator wake failed" };
+  const [wake] = (
+    await tx.execute<{
+      converted: boolean;
+      parent_state: string;
+      child_state: string | null;
+      reason: string | null;
+      current_owner: boolean;
+    }>(coordinatorWakeEvidenceSql(parentId, effect.taskId, effect.originCycle))
+  ).rows;
+  if (wake?.converted) {
+    if (wake.child_state === "dead" || !wake.current_owner)
+      return {
+        outcome: "refused" as const,
+        reason: wake.reason ?? "Coordinator wake owner changed",
+      };
+    if (wake.child_state === "succeeded") return null;
+  } else if (!wake || (wake.parent_state !== "pending" && wake.parent_state !== "leased")) {
+    return {
+      outcome: "refused" as const,
+      reason: wake?.reason ?? "Coordinator wake did not start",
+    };
   }
-  if (parent && (parent.state === "pending" || parent.state === "leased"))
-    return { outcome: "retryable" as const, reason: "Waiting for coordinator wake" };
-  return {
-    outcome: "refused" as const,
-    reason: parent?.lastError ?? "Coordinator wake did not start",
-  };
+  return { outcome: "waiting" as const, reason: "Waiting for coordinator wake" };
 }
 
 async function preflightBoundStart(
@@ -1879,6 +1870,10 @@ async function preflightBoundStart(
     )
       return { outcome: "retryable", reason: "spawn request lease changed" };
     const [task] = await tx.select().from(tasks).where(eq(tasks.id, effect.taskId));
+    if (await dependencyOwnsRetry(tx, effect)) {
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Only the locked, unconverted request's inherited dependency clock.
+      await tx.update(taskEffects).set(effectRetryReset).where(eq(taskEffects.id, effect.id));
+    }
     const parent = await coordinatorWakeGate(tx, effect);
     if (!parent && !binding) return null;
     const block =
@@ -1891,7 +1886,7 @@ async function preflightBoundStart(
         ? await checkInvalidatedStart(tx, task, agent, binding)
         : { outcome: "refused" as const, reason: "Invalidated execution owner changed" });
     if (block.outcome === "ready") return null;
-    if (block.outcome === "retryable") return block;
+    if (block.outcome === "retryable" || block.outcome === "waiting") return block;
     if (!fence) return settleSpawnRequestWithoutChild(tx, effect, block.reason);
     await fence.complete(tx, block.reason);
     await wakeSettledSpawnRequest(tx, effect);
