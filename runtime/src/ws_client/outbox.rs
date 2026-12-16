@@ -3285,6 +3285,25 @@ impl DurableSignalOutbox {
         {
             return Err(redacted_error("exited agent update identity changed"));
         }
+        // A Pending discard fences every subsequent spawn. Check the key
+        // in the same writer turn so a stale Stop cannot strand that fence.
+        if current.keep_worktree
+            && !requested.keep_worktree
+            && requested.worktree_disposition == ExitedAgentDisposition::Pending
+            && current.bare_repo.is_some()
+        {
+            if let Some(proof) = self.exited.sidecars.session_journal.review_for_cleanup(
+                &current.agent_id,
+                current.execution_generation,
+                current.spawn_incarnation_id,
+            )? {
+                if current.worktree.as_ref() != Some(&proof.workspace)
+                    || current.bare_repo.as_ref() != Some(&proof.bare)
+                {
+                    return Err(redacted_error("review checkout cleanup identity changed"));
+                }
+            }
+        }
         current.keep_worktree &= requested.keep_worktree;
         if !current.keep_worktree
             && current.worktree_disposition == ExitedAgentDisposition::Retained

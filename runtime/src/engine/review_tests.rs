@@ -51,7 +51,7 @@ impl Fixture {
         }
     }
 
-    async fn attempt(&self, n: u64, sha: &str, kind: Attempt) {
+    async fn run_until_terminal(&self, n: u64, sha: &str, kind: Attempt) -> Signal {
         use Attempt::*;
         let token = Uuid::from_u128(n.into());
         let mut command = tests::mock_spawn_command(&self.id, n, token);
@@ -82,7 +82,10 @@ impl Fixture {
             _ => {}
         }
         let mut signals = self.engine.subscribe_signals();
+        // An ACK can retire the durable key before its cleanup releases the lease.
+        let lease = self.engine.claim_agent_operation(&self.id).await;
         self.engine.assert_spawn_settled_for_test(&self.id).await;
+        drop(lease);
         let waiting = matches!(kind, KeepDuringToolchains | DiscardDuringToolchains);
         if waiting {
             let home = tempfile::tempdir().unwrap();
@@ -231,10 +234,25 @@ impl Fixture {
             ) => {}
             _ => panic!("{n} {kind:?}: {outcome:?}"),
         }
+        outcome
+    }
+
+    async fn attempt(&self, n: u64, sha: &str, kind: Attempt) {
+        use Attempt::*;
+        let outcome = Box::pin(self.run_until_terminal(n, sha, kind)).await;
         if matches!(kind, DiscardDuringToolchains | DiscardAfterVerification) {
             self.engine.assert_spawn_settled_for_test(&self.id).await;
             return;
         }
+        let supersedes = matches!(
+            kind,
+            Conflict | StopBeforeLaunch | LaunchFailure | FetchFailure
+        ) && n > 1;
+        self.wait_for_ack(n, outcome, supersedes).await;
+    }
+
+    async fn wait_for_ack(&self, n: u64, outcome: Signal, supersedes: bool) {
+        let token = Uuid::from_u128(n.into());
         // Wait on the ACKed key and its service disposition, never resubmit a spawn.
         loop {
             let key = (self.id.0.clone(), Some(n), Some(token));
@@ -251,11 +269,7 @@ impl Fixture {
                             ExitedAgentTerminalKind::AgentExited
                         }
                     );
-                    if matches!(
-                        kind,
-                        Conflict | StopBeforeLaunch | LaunchFailure | FetchFailure
-                    ) && n > 1
-                    {
+                    if supersedes {
                         assert!(
                             record
                                 .superseded
@@ -328,7 +342,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         .install_durable_signal_store(store.clone())
         .await
         .unwrap();
-    let _peer = crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
+    let (_peer, ack_gate) =
+        crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     let layout = engine
         .repo_store()
         .unwrap()
@@ -344,6 +359,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("discard", LaunchFailure),
         ("early-discard", DiscardDuringToolchains),
         ("discard-conflict", Conflict),
+        ("delayed-discard", Conflict),
+        ("stale-discard", Review),
         ("discard-missing", Conflict),
     ] {
         let r = Fixture {
@@ -390,6 +407,62 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             fs::write(r.path.join("notes"), "keep").unwrap();
             if kind == Conflict {
                 fs::write(r.path.join("seed"), "dirty").unwrap();
+            }
+            if matches!(name, "delayed-discard" | "stale-discard") {
+                let hold = ack_gate.lock().await;
+                let outcome = Box::pin(r.run_until_terminal(2, &r.second, kind)).await;
+                engine.handle_command(r.stop(2, true)).await.unwrap();
+                let exit = |n: u64| (name.to_owned(), Some(n), Some(Uuid::from_u128(n.into())));
+                assert!(!store
+                    .exited_agent(exit(2))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase
+                    .is_acknowledged());
+                assert!(store.exited_agent(exit(1)).await.unwrap().is_some());
+                let stop = engine.handle_command(r.stop(1, false)).await;
+                if kind == Conflict {
+                    stop.unwrap();
+                    assert!(!r.path.exists());
+                    assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                    assert!(store.exited_agent(exit(1)).await.unwrap().is_none());
+                    assert_eq!(
+                        store
+                            .session_locator(name.into())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .execution
+                            .unwrap()
+                            .key
+                            .generation,
+                        1
+                    );
+                } else {
+                    let err = stop.unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("review checkout cleanup owner changed"),
+                        "{err}"
+                    );
+                    let retained = store.exited_agent(exit(1)).await.unwrap().unwrap();
+                    assert!(retained.keep_worktree);
+                    assert_eq!(
+                        retained.worktree_disposition,
+                        ExitedAgentDisposition::Retained
+                    );
+                    assert_eq!(r.proof().await.execution.key.generation, 2);
+                    assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                }
+                drop(hold);
+                r.wait_for_ack(2, outcome, kind == Review).await;
+                r.attempt(3, &r.second, Review).await;
+                if kind == Review {
+                    assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                    assert_eq!(r.proof().await.workspace, proof.workspace);
+                }
+                return;
             }
             r.attempt(2, &r.second, kind).await;
             if kind == DiscardDuringToolchains {

@@ -167,6 +167,31 @@ impl SessionJournal {
             .is_some_and(|agent| agent.review.is_some())
     }
 
+    /// A failed resume can advance the attempt without transferring the
+    /// checkout. Only the proof owner or the exact admitted attempt can discard it.
+    pub(super) fn review_for_cleanup(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        incarnation: Option<Uuid>,
+    ) -> io::Result<Option<&ReviewProof>> {
+        let Some(agent) = self.agents.get(id) else {
+            return Ok(None);
+        };
+        let Some(proof) = agent.review.as_ref() else {
+            return Ok(None);
+        };
+        let exact = |key: &SessionExecutionKey| {
+            key.agent_id == id
+                && Some(key.generation) == generation
+                && Some(key.incarnation) == incarnation
+        };
+        if !exact(&proof.execution.key) && !exact(&agent.attempt) {
+            return Err(redacted_error("review checkout cleanup owner changed"));
+        }
+        Ok(Some(proof))
+    }
+
     pub(super) fn execution(&self, agent: &str) -> Option<&SessionExecution> {
         self.agents.get(agent).and_then(|a| a.execution.as_ref())
     }
@@ -335,6 +360,24 @@ impl DurableSignalStore {
             })
             .await
             .map_err(|_| redacted_error("review journal unavailable"))
+    }
+
+    pub(crate) async fn review_for_cleanup(
+        &self,
+        id: String,
+        generation: Option<u64>,
+        incarnation: Option<Uuid>,
+    ) -> io::Result<Option<ReviewProof>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .sidecars
+                    .session_journal
+                    .review_for_cleanup(&id, generation, incarnation)
+                    .map(|proof| proof.cloned())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
     }
 
     pub(crate) async fn record_review(&self, proof: ReviewProof) -> io::Result<()> {

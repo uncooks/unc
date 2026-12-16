@@ -279,17 +279,13 @@ impl RuntimeEngine {
         let Some(store) = self.signal_tx.durable_store() else {
             return Ok(None);
         };
-        let Some(proof) = store.review_proof(id.to_owned()).await? else {
+        let Some(proof) = store
+            .review_for_cleanup(id.to_owned(), generation, incarnation)
+            .await?
+        else {
             return Ok(None);
         };
-        let attempt = store
-            .session_attempt(id.to_owned())
-            .await?
-            .ok_or_else(ambiguous_cwd)?;
-        if Some(attempt.generation) != generation
-            || Some(attempt.incarnation) != incarnation
-            || proof.execution.cwd.as_deref() != cwd.to_str()
-        {
+        if proof.execution.cwd.as_deref() != cwd.to_str() {
             return Err(ambiguous_cwd());
         }
         if let Some(session) = store
@@ -297,7 +293,7 @@ impl RuntimeEngine {
             .await?
             .filter(|s| s.cwd.is_some())
         {
-            if session.key.task_id != attempt.task_id
+            if session.key.task_id != proof.execution.key.task_id
                 || session.repo != proof.execution.repo
                 || session.cwd != proof.execution.cwd
             {

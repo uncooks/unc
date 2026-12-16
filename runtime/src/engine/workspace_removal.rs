@@ -286,24 +286,18 @@ pub(super) fn unlink_git_workspace(
             .and_then(|p| p.to_str())
             .ok_or_else(review::mismatch)?;
         let runtime = tokio::runtime::Handle::current();
-        if let Some(saved) = runtime.block_on(journal.review_proof(id.to_owned()))? {
-            let key = owner.ok_or_else(review::mismatch)?;
+        let key = owner.filter(|key| key.agent_id.0 == id);
+        if let Some(saved) = runtime.block_on(journal.review_for_cleanup(
+            id.to_owned(),
+            key.and_then(|k| k.execution_generation),
+            key.and_then(|k| k.spawn_incarnation_id),
+        ))? {
             let address = &saved.execution;
             let target = proof
                 .as_ref()
                 .map(|p| p.workspace_identity)
                 .or(current_workspace);
-            let exact = |execution: &crate::ws_client::SessionExecutionKey| {
-                key.agent_id.0 == execution.agent_id
-                    && key.execution_generation == Some(execution.generation)
-                    && key.spawn_incarnation_id == Some(execution.incarnation)
-            };
-            if (!exact(&address.key)
-                && !runtime
-                    .block_on(journal.session_attempt(id.to_owned()))?
-                    .as_ref()
-                    .is_some_and(exact))
-                || address.cwd.as_deref() != abs.to_str()
+            if address.cwd.as_deref() != abs.to_str()
                 || !address.repo.as_ref().is_some_and(|r| {
                     r.endpoint_key == resolved.marker().endpoint_key
                         && r.owner == resolved.marker().owner
