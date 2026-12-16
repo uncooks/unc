@@ -1737,11 +1737,13 @@ fn read_state_file(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether the worktree registration `dir` provably has no checkout: it is
-/// not locked, its `gitdir` backlink is an absolute `<checkout>/.git`, and
-/// `<checkout>` does not exist. An orphan's `RemoveWorktree` unlinks the
-/// checkout and leaves such a registration. Anything less, such as a missing,
-/// relative or malformed backlink or an unreadable path, proves nothing.
+/// Whether the worktree registration `dir` is stale by git's own rule for an
+/// unlocked registration: its `gitdir` backlink, an absolute
+/// `<checkout>/.git`, names a `<checkout>` that does not exist. An orphan's
+/// `RemoveWorktree` unlinks the checkout and leaves such a registration. A
+/// checkout moved without `git worktree repair` looks the same; git prunes
+/// that registration too, and the runtime never moves checkouts. A missing,
+/// relative or malformed backlink, or an unreadable path, is not stale.
 fn checkout_is_gone(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -1763,8 +1765,8 @@ fn checkout_is_gone(dir: &Path) -> bool {
 
 /// Branches the bare `HEAD` and every worktree registration hold: a
 /// registration's `HEAD`, the branch a rebase or bisect will return to, and
-/// the branches a rebase updates. A registration whose checkout is provably
-/// gone holds nothing. Anything unreadable is an error, so the caller leaves
+/// the branches a rebase updates. A stale registration (see
+/// [`checkout_is_gone`]) holds nothing. Anything unreadable is an error, so the caller leaves
 /// the clone alone.
 fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
     let mut holds = HashSet::new();
