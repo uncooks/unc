@@ -1,3 +1,5 @@
+import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
+import { pinnedPrCovered } from "@/server/integrations/forge/ci-readiness";
 import { and, desc, eq, notInArray } from "drizzle-orm";
 import { isManagerTask } from "@/lib/manager-task";
 import { hasConversationRetention } from "@/lib/task-policy";
@@ -70,19 +72,7 @@ export async function readReviewReadiness(
   now: Date,
   expectedAttemptId?: string,
 ): Promise<boolean> {
-  const [liveRound] = await db
-    .select({ id: validationRounds.id })
-    .from(validationRounds)
-    .where(
-      and(
-        eq(validationRounds.taskId, taskId),
-        eq(validationRounds.targetKind, "result"),
-        notInArray(validationRounds.status, ["settled", "cancelled"]),
-      ),
-    )
-    .limit(1);
-  if (liveRound) return false;
-
+  if (await liveResultRound(db, taskId)) return false;
   const [result] = await db
     .select({ attemptId: taskResults.currentAttemptId })
     .from(taskResults)
@@ -109,19 +99,7 @@ export async function readReviewReadiness(
     .orderBy(desc(resultAttemptPublications.createdAt))
     .limit(1);
   if (!designation) {
-    const [publish] = await db
-      .select({ state: taskEffects.state })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, taskId),
-          eq(taskEffects.effectKind, "result_publish"),
-          eq(taskEffects.target, attemptId),
-        ),
-      )
-      .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
-      .limit(1);
-    if (publish && (publish.state === "pending" || publish.state === "leased")) return false;
+    if (await publishing(db, taskId, attemptId)) return false;
     return isNewestPrCiSettled(db, taskId, phaseChangedAt, now);
   }
 
@@ -150,4 +128,61 @@ export async function readReviewReadiness(
       ? designation.createdAt
       : phaseChangedAt;
   return readAuthoritativeCiReadiness(db, taskId, pr.refData, anchor, now);
+}
+
+async function liveResultRound(db: AppDb | Tx, taskId: string) {
+  const [liveRound] = await db
+    .select({ id: validationRounds.id })
+    .from(validationRounds)
+    .where(
+      and(
+        eq(validationRounds.taskId, taskId),
+        eq(validationRounds.targetKind, "result"),
+        notInArray(validationRounds.status, ["settled", "cancelled"]),
+      ),
+    )
+    .limit(1);
+  return !!liveRound;
+}
+async function publishing(db: AppDb | Tx, taskId: string, attemptId: string) {
+  const [publish] = await db
+    .select({ state: taskEffects.state })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, taskId),
+        eq(taskEffects.effectKind, "result_publish"),
+        eq(taskEffects.target, attemptId),
+      ),
+    )
+    .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
+    .limit(1);
+  return publish?.state === "pending" || publish?.state === "leased";
+}
+
+/** @public Only the exact published attempt can pass this gate. */
+export async function readPinnedReviewReadiness(
+  tx: Tx,
+  input: { taskId: string; attemptId: string; sha: string; phaseChangedAt: Date; now: Date },
+) {
+  const { taskId, attemptId, sha, phaseChangedAt, now } = input;
+  const owner = await lockedCiTask(tx, taskId, sha);
+  const attempt = owner?.attempt;
+  if (
+    !owner ||
+    !attempt?.pr ||
+    attempt.link.attemptId !== attemptId ||
+    (await liveResultRound(tx, taskId)) ||
+    (await deferredResultRoundOwed(tx, { taskId, attemptId })) ||
+    (await publishing(tx, taskId, attemptId))
+  )
+    return false;
+  return pinnedPrCovered(
+    tx,
+    owner.pin,
+    attempt.pr,
+    sha,
+    attempt.designation.createdAt > phaseChangedAt ? attempt.designation.createdAt : phaseChangedAt,
+    now,
+  );
 }

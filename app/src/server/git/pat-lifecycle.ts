@@ -713,98 +713,115 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
     }
   }
 
-  const failure = await db.transaction(async (tx) => {
-    const current = await lockStoredPat(tx, target, snapshot);
-    const now = await wallClock(tx);
-    const existingExpiry = change.kind === "replace" ? null : current.config.expiresAt;
-    // A previously known expiry already excludes this credential. New expiry
-    // evidence must be settled, rather than rejected before it can exclude it.
-    requireFreshProof(start, existingExpiry, now);
-    const expiresAt = earliestPatExpiry(
-      existingExpiry,
-      "proof" in outcome ? outcome.proof.expiresAt : outcome.expiresAt,
-    );
-    const expired = patExpired(expiresAt, now);
-    const observedCoverage = "proof" in outcome ? outcome.proof.coverage : outcome.observedCoverage;
-    const expiredMembership = patMembershipExpired(observedCoverage, now);
-    const owner = integrationOwner(target.accountId, target.integrationId);
-    const lifecycleRevision = current.row.lifecycleRevision + 1;
-    const refreshSeq = current.config.refreshSeq + (change.kind === "refresh" ? 1 : 0);
-    if ("denied" in outcome || expired || expiredMembership) {
-      const denied = expired
-        ? "git_pat_expired"
-        : "denied" in outcome &&
-            (!expiredMembership || patVerificationAffectsHealth(outcome.denied))
-          ? outcome.denied
-          : "git_pat_membership_expired";
-      if (change.kind === "refresh") {
-        const sameGeneration =
-          current.slot !== null &&
-          current.config.verifiedSecret?.id === current.slot.id &&
-          current.config.verifiedSecret.updatedAt === current.slot.updatedAt;
-        const narrowed = sameGeneration
-          ? narrowPatMembershipDeadlines(coverage, observedCoverage)
-          : null;
-        const healthLoss = patVerificationAffectsHealth(denied);
-        if (healthLoss || narrowed) {
-          await tx
-            .update(integrations)
-            .set({
-              config: {
-                ...current.config,
-                refreshSeq,
-                expiresAt: expired ? expiresAt : existingExpiry,
-              },
-              ...(narrowed ? { coverage: narrowed } : {}),
-              ...(healthLoss ? { healthCheckedAt: now, healthError: denied } : {}),
+  const save = () =>
+    db.transaction(async (tx) => {
+      const current = await lockStoredPat(tx, target, snapshot);
+      const now = await wallClock(tx);
+      const existingExpiry = change.kind === "replace" ? null : current.config.expiresAt;
+      // A previously known expiry already excludes this credential. New expiry
+      // evidence must be settled, rather than rejected before it can exclude it.
+      requireFreshProof(start, existingExpiry, now);
+      const expiresAt = earliestPatExpiry(
+        existingExpiry,
+        "proof" in outcome ? outcome.proof.expiresAt : outcome.expiresAt,
+      );
+      const expired = patExpired(expiresAt, now);
+      const observedCoverage =
+        "proof" in outcome ? outcome.proof.coverage : outcome.observedCoverage;
+      const expiredMembership = patMembershipExpired(observedCoverage, now);
+      const owner = integrationOwner(target.accountId, target.integrationId);
+      const lifecycleRevision = current.row.lifecycleRevision + 1;
+      const refreshSeq = current.config.refreshSeq + (change.kind === "refresh" ? 1 : 0);
+      if ("denied" in outcome || expired || expiredMembership) {
+        const denied = expired
+          ? "git_pat_expired"
+          : "denied" in outcome &&
+              (!expiredMembership || patVerificationAffectsHealth(outcome.denied))
+            ? outcome.denied
+            : "git_pat_membership_expired";
+        if (change.kind === "refresh") {
+          const sameGeneration =
+            current.slot !== null &&
+            current.config.verifiedSecret?.id === current.slot.id &&
+            current.config.verifiedSecret.updatedAt === current.slot.updatedAt;
+          const narrowed = sameGeneration
+            ? narrowPatMembershipDeadlines(coverage, observedCoverage)
+            : null;
+          const healthLoss = patVerificationAffectsHealth(denied);
+          if (healthLoss || narrowed) {
+            await tx
+              .update(integrations)
+              .set({
+                config: {
+                  ...current.config,
+                  refreshSeq,
+                  expiresAt: expired ? expiresAt : existingExpiry,
+                },
+                ...(narrowed ? { coverage: narrowed } : {}),
+                ...(healthLoss ? { healthCheckedAt: now, healthError: denied } : {}),
+                lifecycleRevision,
+                updatedAt: now,
+              })
+              .where(owner);
+            await emitIntegrationChange(tx, {
+              accountId: target.accountId,
+              integrationId: target.integrationId,
+              provider: "git_pat",
+              kind: "sync_failed",
               lifecycleRevision,
-              updatedAt: now,
-            })
-            .where(owner);
-          await emitIntegrationChange(tx, {
-            accountId: target.accountId,
-            integrationId: target.integrationId,
-            provider: "git_pat",
-            kind: "sync_failed",
-            lifecycleRevision,
-            accessRevision: current.row.accessRevision,
-          });
+              accessRevision: current.row.accessRevision,
+            });
+          }
         }
+        return denied;
       }
-      return denied;
-    }
-    const verifiedSecret =
-      change.kind === "replace"
-        ? await writePatToken(tx, target.accountId, target.integrationId, token)
-        : current.slot && { id: current.slot.id, updatedAt: current.slot.updatedAt };
-    if (!verifiedSecret) throw changed();
-    await tx
-      .update(integrations)
-      .set({
-        config: {
-          ...current.config,
-          owner: outcome.proof.owner,
-          expiresAt,
-          verifiedSecret,
-          refreshSeq,
-        },
-        coverage: outcome.proof.coverage,
-        healthCheckedAt: now,
-        healthError: null,
+      const verifiedSecret =
+        change.kind === "replace"
+          ? await writePatToken(tx, target.accountId, target.integrationId, token)
+          : current.slot && { id: current.slot.id, updatedAt: current.slot.updatedAt };
+      if (!verifiedSecret) throw changed();
+      if (change.kind === "replace") {
+        const { bumpCredentialEpoch, clearExternalFailureCauses } =
+          await import("@/server/external-failure/cause");
+        const credentialKey = "pat:" + verifiedSecret.id;
+        await bumpCredentialEpoch(tx, target.accountId, credentialKey);
+        await clearExternalFailureCauses(
+          tx,
+          { accountId: target.accountId, credentialKey },
+          "credential_replaced",
+        );
+      }
+      await tx
+        .update(integrations)
+        .set({
+          config: {
+            ...current.config,
+            owner: outcome.proof.owner,
+            expiresAt,
+            verifiedSecret,
+            refreshSeq,
+          },
+          coverage: outcome.proof.coverage,
+          healthCheckedAt: now,
+          healthError: null,
+          lifecycleRevision,
+          updatedAt: now,
+        })
+        .where(owner);
+      await emitIntegrationChange(tx, {
+        accountId: target.accountId,
+        integrationId: target.integrationId,
+        provider: "git_pat",
+        kind: change.kind === "replace" ? "lifecycle" : "synced",
         lifecycleRevision,
-        updatedAt: now,
-      })
-      .where(owner);
-    await emitIntegrationChange(tx, {
-      accountId: target.accountId,
-      integrationId: target.integrationId,
-      provider: "git_pat",
-      kind: change.kind === "replace" ? "lifecycle" : "synced",
-      lifecycleRevision,
-      accessRevision: current.row.accessRevision,
+        accessRevision: current.row.accessRevision,
+      });
+      return null;
     });
-    return null;
-  });
+  const failure =
+    change.kind === "replace"
+      ? await (await import("@/server/db/retry")).withDbRetry(save)
+      : await save();
   if (failure) throw refused(failure);
   return { integrationId: target.integrationId };
 }
