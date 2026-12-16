@@ -1,7 +1,7 @@
 "use client";
 
 import { errorText } from "@/lib/error-text";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef } from "react";
 import { toast } from "sonner";
 
 import {
@@ -12,6 +12,7 @@ import {
 } from "@/components/document-diff-review-view";
 import type { ContentMode } from "@/components/content-mode-switcher";
 import { CommentProseProvider } from "@/components/inline-comment";
+import { useCommandDraftState, useCommandDraftStore } from "@/components/command-draft-provider";
 import {
   documentDiffCommentsRequest,
   resolveDocumentDiffCommentAttempt,
@@ -48,7 +49,9 @@ export function DocumentDiffReview({
 }) {
   // The drafts are the view's state, so their uploads belong to this instance.
   const instanceId = useId();
-  const uploadOwnership = useComposerUploadOwnership(`document-diff:${taskId}:${instanceId}`, {
+  const owner = `document-diff:${taskId}:${instanceId}`;
+  const drafts = useCommandDraftStore();
+  const uploadOwnership = useComposerUploadOwnership(owner, {
     storage: "page",
   });
   const proseScope = useMemo(
@@ -66,7 +69,7 @@ export function DocumentDiffReview({
     (read: () => string) => uploadOwnership?.holdText(read) ?? (() => undefined),
     [uploadOwnership],
   );
-  const [feedback, setFeedback] = useState("");
+  const [feedback, setFeedback] = useCommandDraftState(owner, "feedback", "");
   const feedbackRef = useRef<MilkdownComposerHandle | null>(null);
   const feedbackValue = useRef(feedback);
   useEffect(() => {
@@ -85,9 +88,10 @@ export function DocumentDiffReview({
   // a send still in flight keeps its reservation.
   useEffect(
     () => () => {
+      drafts.discard(owner);
       queueMicrotask(() => void uploadOwnership?.discardAll());
     },
-    [uploadOwnership],
+    [drafts, owner, uploadOwnership],
   );
   const commandRef = useRef<ResultCommandAttempt | null>(null);
   const mutation = trpc.document.submitDiffComments.useMutation();
@@ -118,6 +122,14 @@ export function DocumentDiffReview({
         commandRef.current.commandId,
         feedback,
       );
+      const commandId = request.commandId;
+      drafts.set(owner, "feedback", feedback);
+      const captured = drafts.capture(
+        owner,
+        commandId,
+        {},
+        request.feedback === undefined ? [] : ["feedback"],
+      );
       const outcome = { undelivered: false };
       const send = async () => {
         const result = await mutateAsync(request);
@@ -135,11 +147,12 @@ export function DocumentDiffReview({
       } catch (error) {
         // Keep the command identity. A timeout can happen after the durable event
         // commits, and the server deduplicates the retry by this exact id/hash.
+        drafts.forget(commandId);
         toast.error(errorText(error, "Comments were not sent"));
         return false;
       }
       commandRef.current = null;
-      setFeedback("");
+      drafts.settle(commandId, captured);
       if (outcome.undelivered)
         toast.info(
           "Comments recorded. The task is closed, so the coordinator will not receive them",
@@ -150,6 +163,8 @@ export function DocumentDiffReview({
     [
       diff.resultAttemptRef,
       diff.target,
+      drafts,
+      owner,
       mutateAsync,
       projectId,
       taskId,

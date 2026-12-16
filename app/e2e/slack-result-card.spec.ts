@@ -267,7 +267,7 @@ test.describe("Slack Result card public lifecycle", () => {
     expect(await drawerScrollLeft(page)).toBe(0);
     const publish = decisions.getByTestId("result-publish-primary");
     await expect(publish).toHaveText("Publish");
-    await expect(decisions.getByTestId("result-request-changes-toggle")).toHaveText(
+    await expect(decisions.getByTestId("result-request-changes-submit")).toHaveText(
       "Request changes",
     );
     await expect(decisions.getByTestId("result-publish-chevron")).toBeVisible();

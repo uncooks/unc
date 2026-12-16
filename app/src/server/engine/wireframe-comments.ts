@@ -77,7 +77,7 @@ function invalid(message: string): never {
 function validateInput(input: SubmitWireframeCommentsInput): void {
   const count = input.comments.length + Number(input.feedback !== undefined);
   if (count < 1 || count > WIREFRAME_COMMENT_LIMITS.comments) {
-    invalid("Wireframe comments must contain 1 to 32 notes");
+    invalid("Wireframe batches must contain 1 to 32 comments");
   }
   if (
     input.feedback !== undefined &&

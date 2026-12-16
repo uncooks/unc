@@ -169,7 +169,7 @@ function captureNoteSends(page: Page): string[] {
   return bodies;
 }
 
-test("wireframe notes: Send closes the drawer and records the batch", async ({
+test("wireframe comments: Send closes the drawer and records the batch", async ({
   context,
   page,
   request,
@@ -183,7 +183,7 @@ test("wireframe notes: Send closes the drawer and records the batch", async ({
     .getByRole("textbox", { name: "General comment", exact: true })
     .fill("Keep the layout accessible.");
   await drawer.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(page.getByText("Wireframe notes sent", { exact: true })).toBeVisible();
+  await expect(page.getByText("Wireframe comments sent", { exact: true })).toBeVisible();
   await expect(drawer).toHaveCount(0);
   expect(sends).toHaveLength(1);
   expect(sends[0]).toContain("Move the primary action closer to the heading.");
@@ -235,7 +235,7 @@ test("wireframe general comment sends alone; history discards and Clear preserve
   );
 });
 
-test("wireframe notes: Mod-Enter saves and closes a note; on the viewer it sends, never past an open note", async ({
+test("wireframe comments: Mod-Enter saves and closes a note; on the viewer it sends, never past an open note", async ({
   context,
   page,
   request,
@@ -273,7 +273,7 @@ test("wireframe notes: Mod-Enter saves and closes a note; on the viewer it sends
   await expect(row.locator("strong", { hasText: "spacing" })).toHaveCount(1);
 });
 
-test("wireframe notes: a blank note sends nothing, and a failed send keeps the drawer and the note", async ({
+test("wireframe comments: a blank note sends nothing, and a failed send keeps the drawer and the note", async ({
   context,
   page,
   request,
@@ -318,7 +318,7 @@ test("wireframe notes: a blank note sends nothing, and a failed send keeps the d
   expect(commandId(sends[1])).toBe(commandId(sends[0]));
 });
 
-test("wireframe notes: scaled dots and rail track canvas scrolling and navigation", async ({
+test("wireframe comments: scaled dots and rail track canvas scrolling and navigation", async ({
   context,
   page,
   request,
@@ -437,7 +437,7 @@ test("wireframe notes: scaled dots and rail track canvas scrolling and navigatio
   await expect(drawer.locator("[data-comment-rail]")).toHaveCount(0);
 });
 
-test("wireframe notes: uploads survive Escape and stay gated until their reference lands", async ({
+test("wireframe comments: uploads survive Escape and stay gated until their reference lands", async ({
   context,
   page,
   request,

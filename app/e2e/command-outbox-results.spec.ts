@@ -70,8 +70,6 @@ test.describe("Result and diff command recovery", () => {
           ),
         prepare: async () => {
           if (decision === "changes") {
-            if (!(await page.getByRole("textbox", { name: "Requested changes" }).isVisible()))
-              await page.getByTestId("result-request-changes-toggle").first().click();
             await fillCommandEditor(page, FEEDBACK, '[aria-label="Requested changes"]');
           }
         },
@@ -124,7 +122,6 @@ test.describe("Result and diff command recovery", () => {
       .getByRole("button", { name: "Open Result review" })
       .click();
     const panel = page.getByTestId("result-panel");
-    await panel.getByTestId("result-request-changes-toggle").click();
     await fillCommandEditor(page, FEEDBACK, '[aria-label="Requested changes"]');
     const gate = await gateCommandProcedure(page, "task.submitReviewComments");
     const restore = await blockCommandStorageWrites(page);

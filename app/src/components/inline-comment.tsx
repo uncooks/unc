@@ -107,9 +107,12 @@ export function CommentUploadsProvider({
   beginBatch?: BeginTrayUpload;
   children: ReactNode;
 }) {
+  const parentBatch = useContext(TrayUploadContext);
   return (
     <CommentUploadsContext.Provider value={value ?? null}>
-      <TrayUploadContext.Provider value={beginBatch}>{children}</TrayUploadContext.Provider>
+      <TrayUploadContext.Provider value={beginBatch ?? parentBatch}>
+        {children}
+      </TrayUploadContext.Provider>
     </CommentUploadsContext.Provider>
   );
 }

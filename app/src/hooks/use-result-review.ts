@@ -1,6 +1,7 @@
 "use client";
 
 import { errorDetail } from "@/lib/error-text";
+import { isBlankMarkdown } from "@/lib/blank-markdown";
 import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 import { useRef } from "react";
@@ -278,6 +279,7 @@ export function useResultReview({
         merging ? "Merging…" : closeTask ? "Accepted and closed" : "Accepted",
         undefined,
         reopenOnRefusal ? { reopen: attempt.ref } : undefined,
+        { draftFields: [] },
       )
       .then((saved) => {
         if (saved.ok) onAccepted?.();
@@ -292,7 +294,14 @@ export function useResultReview({
   /** Resolves true once the change request is persisted on this device. */
   const submitChanges = (feedback: string): Promise<boolean> => {
     const trimmed = feedback.trim();
-    if (!readiness.actionsConfirmed || !trimmed || !reviewTarget || !attempt) {
+    if (
+      !readiness.actionsConfirmed ||
+      isBlankMarkdown(trimmed) ||
+      trimmed.length > 8192 ||
+      reviewTarget?.attemptId !== attempt?.id ||
+      !reviewTarget ||
+      !attempt
+    ) {
       return Promise.resolve(false);
     }
     if (command.pending) return Promise.resolve(false);
@@ -315,6 +324,7 @@ export function useResultReview({
         "Changes requested",
         undefined,
         reopenOnRefusal ? { reopen: attempt.ref } : undefined,
+        { draftFields: ["feedback"] },
       )
       .then((saved) => {
         if (saved.ok) onChangesRequested?.();

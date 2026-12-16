@@ -408,7 +408,6 @@ export async function actOnFinding(
 export async function requestResultChanges(page: Page, feedback: string): Promise<void> {
   await openResultReview(page);
   const panel = page.getByTestId("result-panel");
-  await panel.getByTestId("result-request-changes-toggle").click();
   await panel.getByRole("textbox", { name: "Requested changes" }).fill(feedback);
   const submit = panel.getByTestId("result-request-changes-submit");
   await expect(submit).toBeEnabled({ timeout: 20_000 });

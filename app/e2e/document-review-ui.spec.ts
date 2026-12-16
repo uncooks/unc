@@ -358,7 +358,6 @@ test.describe("document attachments and review drawers", () => {
     // task's required-Result policy while giving the coordinator a second try.
     await page.getByRole("button", { name: "Open Result review" }).click();
     const resultPanel = page.getByTestId("result-panel");
-    await resultPanel.getByTestId("result-request-changes-toggle").click();
     await resultPanel.getByLabel("Requested changes").fill("Attach the handbook proposal.");
     await resultPanel.getByTestId("result-request-changes-submit").click();
     // A request that lands closes the drawer; the attempt's standing is the
@@ -702,7 +701,6 @@ test.describe("document attachments and review drawers", () => {
     await gotoResolved(page, `${baseURL()}/api/go/task/${task.id}`);
     await page.getByRole("button", { name: "Open Result review" }).click();
     const requestPanel = page.getByTestId("result-panel");
-    await requestPanel.getByTestId("result-request-changes-toggle").click();
     await requestPanel.getByLabel("Requested changes").fill("Include the runbook revision.");
     await requestPanel.getByTestId("result-request-changes-submit").click();
     await expect(page.getByRole("dialog", { name: "Result" })).toHaveCount(0, {
