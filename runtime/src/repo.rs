@@ -1571,12 +1571,17 @@ pub enum PruneSkip {
     Budget,
 }
 
-/// One ref of a clone, as `git for-each-ref` reports it.
+/// One ref of a clone, as `git for-each-ref` reports it. Git permits ref
+/// names that are not UTF-8.
 struct ListedRef {
-    name: String,
+    /// `None` when the name is not UTF-8. The prune names refs as UTF-8, so
+    /// such a ref is never a candidate.
+    name: Option<String>,
     oid: String,
     object_type: String,
-    /// The final target of a symbolic ref; empty for a direct ref.
+    /// The final target of a symbolic ref, decoded lossily: a target that is
+    /// not UTF-8 holds no branch the prune could delete. Empty for a direct
+    /// ref.
     symref: String,
 }
 
@@ -1635,17 +1640,23 @@ fn read_failed(budget: &PruneBudget, what: &str, detail: impl std::fmt::Display)
     }
 }
 
+/// The child's stdout as bytes: ref names in it need not be UTF-8.
 fn git_stdout(
     bare: &Path,
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let out = prune_git(bare, args, input, timeout).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("{}: {}", out.status, stderr_tail(&out.stderr)));
     }
-    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    Ok(out.stdout)
+}
+
+fn stdout_lines(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
 }
 
 fn list_refs(bare: &Path, timeout: Duration) -> Result<Vec<ListedRef>, String> {
@@ -1658,23 +1669,24 @@ fn list_refs(bare: &Path, timeout: Duration) -> Result<Vec<ListedRef>, String> {
         None,
         timeout,
     )?;
-    out.lines()
+    stdout_lines(&out)
         .map(|line| {
-            let mut fields = line.split('\0');
+            let mut fields = line.split(|&byte| byte == 0);
+            let lossy = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
             match (fields.next(), fields.next(), fields.next(), fields.next()) {
                 (Some(name), Some(oid), Some(object_type), Some(symref)) => Ok(ListedRef {
-                    name: name.to_owned(),
-                    oid: oid.to_owned(),
-                    object_type: object_type.to_owned(),
-                    symref: symref.to_owned(),
+                    name: std::str::from_utf8(name).ok().map(str::to_owned),
+                    oid: lossy(oid),
+                    object_type: lossy(object_type),
+                    symref: lossy(symref),
                 }),
-                _ => Err(format!("unexpected for-each-ref line {line:?}")),
+                _ => Err(format!("unexpected for-each-ref line {:?}", lossy(line))),
             }
         })
         .collect()
 }
 
-/// Every `refs/heads/*` name present, symbolic or not.
+/// Every UTF-8 `refs/heads/*` name present, symbolic or not.
 fn present_heads(bare: &Path, timeout: Duration) -> Result<HashSet<String>, String> {
     let out = git_stdout(
         bare,
@@ -1682,8 +1694,8 @@ fn present_heads(bare: &Path, timeout: Duration) -> Result<HashSet<String>, Stri
         None,
         timeout,
     )?;
-    Ok(out
-        .lines()
+    Ok(stdout_lines(&out)
+        .filter_map(|name| std::str::from_utf8(name).ok())
         .filter_map(|name| name.strip_prefix("refs/heads/"))
         .map(str::to_owned)
         .collect())
@@ -1693,10 +1705,16 @@ fn is_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A hold file's content, decoded lossily: a branch name that is not UTF-8
+/// is never a candidate, and a lossy name only holds more.
+fn read_hold_file(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Hold the branch a `HEAD` file names. A detached `HEAD` holds nothing; an
 /// absent or unreadable one, or one that is neither form, is an error.
 fn hold_head(path: &Path, holds: &mut HashSet<String>) -> Result<(), String> {
-    let head = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let head = read_hold_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let head = head.trim();
     if let Some(target) = head.strip_prefix("ref:") {
         if let Some(branch) = target.trim().strip_prefix("refs/heads/") {
@@ -1712,7 +1730,7 @@ fn hold_head(path: &Path, holds: &mut HashSet<String>) -> Result<(), String> {
 
 /// A state file that is absent when no operation is in progress.
 fn read_state_file(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match read_hold_file(path) {
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -1794,7 +1812,10 @@ fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, Prune
     {
         return Err(rule(&format!("origin/HEAD names {target:?}")));
     }
-    match refs.iter().find(|listed| listed.name == target) {
+    match refs
+        .iter()
+        .find(|listed| listed.name.as_deref() == Some(target))
+    {
         Some(listed) if listed.symref.is_empty() && listed.object_type == "commit" => {
             Ok(listed.oid.clone())
         }
@@ -1840,6 +1861,26 @@ pub fn prune_branches_chunk(
     if std::fs::symlink_metadata(bare.join("reftable")).is_ok() {
         return Err(PruneSkip::Rule("reftable ref storage".into()));
     }
+    // A registration whose checkout is gone still names a branch in its
+    // `HEAD`; a checkout unlinked without its clone (an orphan's removal)
+    // leaves one behind. `git worktree prune` drops such registrations, as
+    // every repository-scoped worktree removal does, so they stop holding
+    // their branches. Locked registrations stay. A failed prune keeps them,
+    // and they keep holding.
+    match prune_git(bare, &["worktree", "prune"], None, read_bound(budget)?) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => tracing::warn!(
+            bare = %bare.display(),
+            status = %out.status,
+            stderr = %stderr_tail(&out.stderr),
+            "worktree registration prune failed"
+        ),
+        Err(error) => tracing::warn!(
+            bare = %bare.display(),
+            %error,
+            "worktree registration prune did not complete"
+        ),
+    }
     let mut holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
     let refs =
         list_refs(bare, read_bound(budget)?).map_err(|e| read_failed(budget, "for-each-ref", e))?;
@@ -1853,7 +1894,7 @@ pub fn prune_branches_chunk(
         .into_iter()
         .filter(|listed| listed.symref.is_empty() && listed.object_type == "commit")
         .filter_map(|listed| {
-            let name = listed.name.strip_prefix("refs/heads/")?.to_owned();
+            let name = listed.name?.strip_prefix("refs/heads/")?.to_owned();
             Some((name, listed.oid))
         })
         .filter(|(name, _)| {
@@ -1879,15 +1920,16 @@ pub fn prune_branches_chunk(
         input.push_str(oid);
         input.push('\n');
     }
-    let unmerged: HashSet<String> = git_stdout(
-        bare,
-        &["rev-list", "--stdin"],
-        Some(input.as_bytes()),
-        read_bound(budget)?,
+    let unmerged: HashSet<String> = stdout_lines(
+        &git_stdout(
+            bare,
+            &["rev-list", "--stdin"],
+            Some(input.as_bytes()),
+            read_bound(budget)?,
+        )
+        .map_err(|e| read_failed(budget, "rev-list", e))?,
     )
-    .map_err(|e| read_failed(budget, "rev-list", e))?
-    .lines()
-    .map(str::to_owned)
+    .map(|line| String::from_utf8_lossy(line).into_owned())
     .collect();
     let (merged, unmerged): (Vec<_>, Vec<_>) = candidates
         .into_iter()
@@ -2987,6 +3029,9 @@ mod tests {
             repo.branch("done", &repo.base);
             let wt = repo.bare.join("worktrees/agent");
             std::fs::create_dir_all(&wt).unwrap();
+            // Locked: `git worktree prune` keeps a registration without a
+            // checkout only then.
+            std::fs::write(wt.join("locked"), "fixture\n").unwrap();
             if label != "absent HEAD" && label != "unreadable HEAD" {
                 std::fs::write(wt.join("HEAD"), format!("{}\n", repo.tip)).unwrap();
             }
@@ -3187,6 +3232,9 @@ mod tests {
             let wt = repo.bare.join("worktrees").join(name);
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::write(wt.join("HEAD"), head).unwrap();
+            // Locked: `git worktree prune` keeps a registration without a
+            // checkout only then.
+            std::fs::write(wt.join("locked"), "fixture\n").unwrap();
             for (path, content) in files {
                 std::fs::create_dir_all(wt.join(path).parent().unwrap()).unwrap();
                 std::fs::write(wt.join(path), content).unwrap();
@@ -3222,6 +3270,57 @@ mod tests {
         for name in held.iter().chain(&["alias", "main"]) {
             assert!(repo.has_branch(name), "{name} must survive");
         }
+    }
+
+    #[test]
+    fn refs_named_in_other_encodings_do_not_stop_the_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        repo.branch("target", &repo.base);
+        // Names migrated from a Latin-1 repository: `é` as the byte 0xE9.
+        let raw: [&[u8]; 3] = [
+            b"refs/tags/caf\xe9",
+            b"refs/heads/caf\xe9",
+            b"refs/heads/al\xe9as",
+        ];
+        assert!(repo.try_git_bytes(&[b"update-ref", raw[0], repo.base.as_bytes()]));
+        assert!(repo.try_git_bytes(&[b"update-ref", raw[1], repo.base.as_bytes()]));
+        assert!(repo.try_git_bytes(&[b"symbolic-ref", raw[2], b"refs/heads/target"]));
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        assert!(!repo.has_branch("done"));
+        assert!(repo.has_branch("target"), "a symbolic ref holds its target");
+        for name in raw {
+            assert!(
+                repo.try_git_bytes(&[b"rev-parse", b"--verify", b"--quiet", name]),
+                "{} must survive",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+
+    #[test]
+    fn a_registration_whose_checkout_is_gone_stops_holding_unless_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let checkout = |name: &str| dir.path().join(format!("checkout-{name}"));
+        for name in ["orphaned", "locked", "live"] {
+            repo.branch(name, &repo.base);
+            repo.git(&["worktree", "add", checkout(name).to_str().unwrap(), name]);
+        }
+        repo.git(&["worktree", "lock", checkout("locked").to_str().unwrap()]);
+        // An orphan's removal unlinks the checkout and leaves its registration.
+        for name in ["orphaned", "locked"] {
+            std::fs::remove_dir_all(checkout(name)).unwrap();
+        }
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        assert!(!repo.has_branch("orphaned"));
+        assert!(!repo.bare.join("worktrees/checkout-orphaned").exists());
+        assert!(repo.has_branch("locked") && repo.has_branch("live"));
     }
 
     #[test]
@@ -3459,6 +3558,17 @@ pub(crate) mod prune_fixture {
         pub(crate) fn try_git(&self, args: &[&str]) -> bool {
             git_command(Some(&self.bare))
                 .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        /// `args` may hold ref names that are not UTF-8.
+        pub(crate) fn try_git_bytes(&self, args: &[&[u8]]) -> bool {
+            use std::os::unix::ffi::OsStrExt;
+            git_command(Some(&self.bare))
+                .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
                 .output()
                 .unwrap()
                 .status
