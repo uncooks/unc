@@ -189,6 +189,7 @@ vi.mock("@/components/ui/drawer", async () => {
         children,
       );
     },
+    DrawerClose: ({ children }: { children?: ReactNode }) => h("div", null, children),
     DrawerHeader: ({ children }: { children?: ReactNode }) => h("header", null, children),
     DrawerTitle: ({ children }: { children?: ReactNode }) => h("h2", null, children),
     DrawerDescription: ({ children }: { children?: ReactNode }) => h("div", null, children),

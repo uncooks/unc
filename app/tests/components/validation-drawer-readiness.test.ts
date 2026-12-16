@@ -41,7 +41,13 @@ vi.mock("@/components/unc-ref-state", () => ({
 }));
 vi.mock("@/components/ui/drawer", () => {
   const box = ({ children }: PropsWithChildren) => createElement("div", null, children);
-  return { DrawerContent: box, DrawerDescription: box, DrawerHeader: box, DrawerTitle: box };
+  return {
+    DrawerClose: box,
+    DrawerContent: box,
+    DrawerDescription: box,
+    DrawerHeader: box,
+    DrawerTitle: box,
+  };
 });
 vi.mock("@/components/ui/scroll-area", () => ({
   ScrollArea: ({ children }: PropsWithChildren) => createElement("div", null, children),

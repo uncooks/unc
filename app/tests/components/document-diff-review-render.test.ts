@@ -49,6 +49,7 @@ vi.mock("@/components/ui/drawer", async (importOriginal) => {
   const box = ({ children }: { children?: ReactNode }) => createElement("div", null, children);
   return {
     ...(await importOriginal<typeof import("@/components/ui/drawer")>()),
+    DrawerClose: box,
     DrawerHeader: box,
     DrawerTitle: box,
     DrawerDescription: box,

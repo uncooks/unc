@@ -169,6 +169,11 @@ export class ComposerUploadOwnership {
     await this.discardExcept(new Set());
   }
 
+  /** Delete only files delivered to a discarded draft generation. */
+  async discardUploaded(ids: readonly string[]): Promise<void> {
+    this.forget(await this.deleteUploads(ids));
+  }
+
   private async discardExcept(keep: ReadonlySet<string>): Promise<void> {
     const held = new Set(keep);
     for (const read of heldTextReaders.get(this.key) ?? []) {

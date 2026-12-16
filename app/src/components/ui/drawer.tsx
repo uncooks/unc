@@ -246,43 +246,53 @@ function DrawerContent({
             A bare expand glyph is 24px and has neither problem, so it keeps the
             corner at every width.
           */}
-          <div
-            data-vaul-no-drag
-            className={cn(
-              "z-10 flex items-center gap-2",
-              expandControls == null
-                ? "absolute top-2 right-2"
-                : "@max-2xl/drawer:flex-wrap @max-2xl/drawer:justify-end @max-2xl/drawer:gap-y-1.5 @max-2xl/drawer:border-b @max-2xl/drawer:border-[var(--line)] @max-2xl/drawer:px-3 @max-2xl/drawer:py-2 @2xl/drawer:absolute @2xl/drawer:top-2 @2xl/drawer:right-2",
-            )}
-          >
-            {expandControls}
-            {expandable ? (
-              <button
-                type="button"
-                aria-label={expanded ? "Collapse drawer" : "Expand drawer"}
-                onClick={() => {
-                  setExpanded(!expanded);
-                }}
-                data-slot="drawer-expand"
-                className={cn(
-                  "inline-flex items-center justify-center transition-colors focus-visible:[outline:var(--focus-ring)] focus-visible:outline-offset-1",
-                  expandLabel == null
-                    ? "size-6 rounded-md text-muted-foreground/50 hover:bg-accent hover:text-accent-foreground"
-                    : // Labelled: the app-wide ghost button, so it reads as the
-                      // control it is rather than as decoration in a corner.
-                      "btn btn-ghost",
-                )}
-              >
-                {expanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
-                {expandLabel}
-              </button>
-            ) : null}
-          </div>
+          {expandControls != null || expandable ? (
+            <div
+              data-vaul-no-drag
+              className={cn(
+                "z-10 flex items-center gap-2",
+                expandControls == null
+                  ? "absolute top-2 right-2"
+                  : "@max-2xl/drawer:flex-wrap @max-2xl/drawer:justify-end @max-2xl/drawer:gap-y-1.5 @max-2xl/drawer:border-b @max-2xl/drawer:border-[var(--line)] @max-2xl/drawer:px-3 @max-2xl/drawer:py-2 @2xl/drawer:absolute @2xl/drawer:top-2 @2xl/drawer:right-2",
+              )}
+            >
+              {expandControls}
+              {expandable ? (
+                <button
+                  type="button"
+                  aria-label={expanded ? "Collapse drawer" : "Expand drawer"}
+                  onClick={() => {
+                    setExpanded(!expanded);
+                  }}
+                  data-slot="drawer-expand"
+                  className={cn(
+                    "inline-flex items-center justify-center transition-colors focus-visible:[outline:var(--focus-ring)] focus-visible:outline-offset-1",
+                    expandLabel == null
+                      ? "size-6 rounded-md text-muted-foreground/50 hover:bg-accent hover:text-accent-foreground"
+                      : // Labelled: the app-wide ghost button, so it reads as the
+                        // control it is rather than as decoration in a corner.
+                        "btn btn-ghost",
+                  )}
+                >
+                  {expanded ? (
+                    <Minimize2 className="size-3.5" />
+                  ) : (
+                    <Maximize2 className="size-3.5" />
+                  )}
+                  {expandLabel}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {children}
         </div>
       </DrawerPrimitive.Content>
     </DrawerPortal>
   );
+}
+
+function DrawerClose({ ...props }: React.ComponentProps<typeof DrawerPrimitive.Close>) {
+  return <DrawerPrimitive.Close data-slot="drawer-close" {...props} />;
 }
 
 function DrawerHeader({ className, ...props }: React.ComponentProps<"div">) {
@@ -322,6 +332,7 @@ function DrawerDescription({
 }
 export {
   Drawer,
+  DrawerClose,
   DrawerPortal,
   DrawerOverlay,
   DrawerContent,

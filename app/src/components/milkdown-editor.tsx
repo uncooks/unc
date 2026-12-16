@@ -287,6 +287,8 @@ export interface MilkdownComposerHandle {
    * `"end"` also puts the caret after the last character.
    */
   focus: (at?: "end") => void;
+  /** Replace the document synchronously when moving a shared draft between editors. */
+  setMarkdown?: (markdown: string) => void;
   /** Empty the document in the caller's own turn, not on a later render. */
   clear: () => void;
   /**
@@ -819,6 +821,7 @@ interface MilkdownLinkEnvironment {
 function MilkdownInner({
   value,
   onChange,
+  captureChange,
   editable = false,
   readOnly = false,
   placeholder,
@@ -860,6 +863,7 @@ function MilkdownInner({
     singleLine?: boolean;
     value: string;
     onChange?: (md: string) => void;
+    captureChange?: MilkdownEditorProps["captureChange"];
     editable?: boolean;
     placeholder?: string;
     streaming?: boolean;
@@ -908,6 +912,8 @@ function MilkdownInner({
   }) {
   const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
+  const captureChangeRef = useRef(captureChange);
+  const scheduledChange = useRef<((markdown: string) => void) | undefined>(undefined);
   const onMetaEnterRef = useRef(onMetaEnter);
   const enterSubmitsRef = useRef(enterSubmits);
   const onBlurRef = useRef(onBlur);
@@ -939,6 +945,7 @@ function MilkdownInner({
   const [echoGate] = useState(() => new EchoGate());
   useEffect(() => {
     onChangeRef.current = onChange;
+    captureChangeRef.current = captureChange;
     onMetaEnterRef.current = onMetaEnter;
     enterSubmitsRef.current = enterSubmits;
     onBlurRef.current = onBlur;
@@ -973,7 +980,8 @@ function MilkdownInner({
       if (echoGate.isEcho(view.state.doc)) return;
       if (markdown === valueRef.current) return;
       valueRef.current = markdown;
-      onChangeRef.current?.(markdown);
+      if (captureChangeRef.current) scheduledChange.current?.(markdown);
+      else onChangeRef.current?.(markdown);
     },
     [echoGate],
   );
@@ -1233,6 +1241,7 @@ function MilkdownInner({
               delay: 200,
               onDocChange: (doc) => {
                 echoGate.docChanged(doc);
+                scheduledChange.current = captureChangeRef.current?.();
               },
               onFlush: (view) => {
                 try {
@@ -1272,6 +1281,30 @@ function MilkdownInner({
     });
   }, [editable, readOnly, loading]);
 
+  const setMarkdown = useCallback(
+    (markdown: string) => {
+      const editor = getEditorRef.current();
+      if (!editor) return;
+      try {
+        editor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          const doc = ctx.get(parserCtx)(markdown);
+          // Keep the part of the selection that survives an external draft write.
+          const tr = createValueSwapTransaction(view.state, doc);
+          if (tr) {
+            view.dispatch(tr);
+            echoGate.record(view.state.doc);
+          }
+          valueRef.current = markdown;
+          setEmptyAttr(view, markdown);
+        });
+      } catch {
+        /* editor not ready */
+      }
+    },
+    [echoGate, setEmptyAttr],
+  );
+
   // The composer handle: act on the document now, not through React state.
   useEffect(() => {
     if (!composerRef) return;
@@ -1297,6 +1330,7 @@ function MilkdownInner({
     };
     ref.current = {
       getMarkdown: () => readComposer(false).text,
+      setMarkdown,
       getChannelSubmission: channelPlugins.length > 0 ? () => readComposer(true) : undefined,
       roundTrip: (markdown: string) => {
         const editor = getEditorRef.current();
@@ -1388,7 +1422,7 @@ function MilkdownInner({
     return () => {
       ref.current = null;
     };
-  }, [channelPlugins, composerRef, echoGate, setEmptyAttr]);
+  }, [channelPlugins, composerRef, echoGate, setEmptyAttr, setMarkdown]);
 
   // Populate onInsertRef with a function that inserts at the caret, and clear
   // it when this editor goes, so an upload that lands later takes the owner's
@@ -1547,32 +1581,8 @@ function MilkdownInner({
     // would drop any prop change that arrived mid-create. Bailing leaves it
     // pending and the re-run on `loading` applies it.
     if (loading) return;
-    const editor = getEditorRef.current();
-    if (!editor) return;
-    valueRef.current = value;
-
-    try {
-      editor.action((ctx) => {
-        const view = ctx.get(editorViewCtx);
-        const parser = ctx.get(parserCtx);
-        const doc = parser(value);
-        // Only the span between the common prefix and suffix of top-level
-        // blocks is replaced. The helper retains relative positions within
-        // that span and lets ProseMirror map positions outside it, including
-        // shifts caused by remote text inserted above the caret.
-        const tr = createValueSwapTransaction(view.state, doc);
-        if (tr) {
-          view.dispatch(tr);
-          // Read back from the view, as in `clear`: an appended transaction may
-          // have added the trailing paragraph within this same dispatch.
-          echoGate.record(view.state.doc);
-        }
-        view.dom.toggleAttribute("data-empty", !value.trim());
-      });
-    } catch {
-      // Editor may not be ready yet
-    }
-  }, [value, loading, echoGate]);
+    setMarkdown(value);
+  }, [value, loading, setMarkdown]);
 
   // Labeled task pills into another project name its slug. The slug can
   // arrive after the editor.
@@ -1823,6 +1833,8 @@ export type MilkdownEditorProps = MilkdownFieldProps & {
   singleLine?: boolean;
   value: string;
   onChange?: (md: string) => void;
+  /** Capture the writer at the edit, not when its debounced flush fires. */
+  captureChange?: () => ((markdown: string) => void) | undefined;
   editable?: boolean;
   placeholder?: string;
   /** Subtle pulse while streaming token deltas. */
@@ -1961,6 +1973,7 @@ export function MilkdownEditor(props: MilkdownEditorProps) {
   );
   const {
     onChange,
+    captureChange,
     onMetaEnter,
     onEscape,
     onBlur,
@@ -1976,6 +1989,7 @@ export function MilkdownEditor(props: MilkdownEditorProps) {
   const change = useEventCallback((markdown: string) => {
     onChange?.(markdown);
   });
+  const capture = useEventCallback(() => captureChange?.());
   const metaEnter = useEventCallback(() => {
     onMetaEnter?.();
   });
@@ -2022,6 +2036,7 @@ export function MilkdownEditor(props: MilkdownEditorProps) {
       linkInterceptor={linkInterceptor}
       refContextSlug={refContextSlug}
       onChange={onChange ? change : undefined}
+      captureChange={captureChange ? capture : undefined}
       onMetaEnter={onMetaEnter ? metaEnter : undefined}
       onEscape={onEscape ? escape : undefined}
       onBlur={onBlur ? blur : undefined}
