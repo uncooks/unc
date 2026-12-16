@@ -1,6 +1,10 @@
-import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { resolveProjectRepositoryId } from "@/server/git/connection";
+import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
 export { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
@@ -31,7 +35,7 @@ import {
   TaskResumeCapacityError,
   TaskExecutionCommandError,
 } from "@/server/engine/task-pause";
-import { uploads } from "@/server/db/schema";
+import { forgeSelfOperations, uploads } from "@/server/db/schema";
 import { extractUploadIds } from "@/lib/upload-refs";
 import { deleteUploads } from "@/server/storage/uploads";
 
@@ -252,7 +256,7 @@ import { taskSupportsValidation } from "@/lib/validation-effort";
 import { pushCoordinator, pushCoordinatorWithSshKey } from "@/server/engine/push";
 import { readSshPushRoute } from "@/server/engine/git-push-requests";
 import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
-import { hasRepo, requireRepo } from "@/server/engine/repo";
+import { hasRepo, projectRepoSelection, requireRepo } from "@/server/engine/repo";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { GitProviderError } from "@/server/git/errors";
 import type { GitActor } from "@/server/git/credentials";
@@ -473,62 +477,149 @@ function gitProviderFailureSummary(error: GitProviderError): string {
   return error.statusCode === null ? kind : `${kind}, HTTP ${String(error.statusCode)}`;
 }
 
-/**
- * The live provider status of the task's pull request when its merge can still
- * complete the current cycle, or `null` when the task has no pull request, it
- * is open or closed, or an earlier cycle already consumed the merge. A provider
- * read failure refuses the archive: a merged task must complete, never quietly
- * cancel.
- */
+/** Capture only the immutable request coordinates, not its mutable head or status. */
+async function readArchivePullRequestReference(
+  db: AppDbOrTx,
+  task: Pick<typeof tasks.$inferSelect, "id" | "projectId">,
+  accountId: string,
+) {
+  const [artifact] = await db
+    .select({
+      id: artifacts.id,
+      prNumber: artifacts.prNumber,
+      prUrl: artifacts.prUrl,
+      refData: artifacts.refData,
+    })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, task.id), eq(artifacts.type, "pr")))
+    .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
+    .limit(1);
+  if (artifact) {
+    return {
+      kind: "artifact" as const,
+      number: artifact.prNumber,
+      providerId:
+        typeof artifact.refData.providerId === "string" ? artifact.refData.providerId : null,
+      artifact: {
+        ...artifact,
+        refData: {
+          providerId: artifact.refData.providerId ?? null,
+          repository: artifact.refData.repository ?? null,
+        },
+      },
+    };
+  }
+  const [publication] = await db
+    .select({
+      id: resultAttemptPublications.id,
+      provider: resultAttemptPublications.provider,
+      number: resultAttemptPublications.providerPullRequestNumber,
+      providerId: resultAttemptPublications.providerPullRequestId,
+      url: resultAttemptPublications.providerPullRequestUrl,
+    })
+    .from(resultAttemptPublications)
+    .where(
+      and(
+        eq(resultAttemptPublications.taskId, task.id),
+        eq(resultAttemptPublications.projectId, task.projectId),
+      ),
+    )
+    .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id))
+    .limit(1);
+  if (!publication) return null;
+  // A publication URL alone cannot prove the identity of a repository replaced at the same path.
+  const [repository, ambiguous] = await db
+    .selectDistinct({
+      host: forgeSelfOperations.host,
+      forgeRepoId: forgeSelfOperations.repoId,
+    })
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        eq(forgeSelfOperations.accountId, accountId),
+        eq(forgeSelfOperations.taskId, task.id),
+        eq(forgeSelfOperations.provider, publication.provider),
+        inArray(forgeSelfOperations.kind, ["pr_open", "pr_adopt"]),
+        sql`${forgeSelfOperations.prEvidence}->>'projectId' = ${task.projectId}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'id' = ${publication.providerId}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'number' = ${String(publication.number)}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'url' = ${publication.url}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'targetRepositoryId' = ${forgeSelfOperations.repoId}`,
+        sql`${forgeSelfOperations.prEvidence}->>'knownUnsent' IS DISTINCT FROM 'true'`,
+      ),
+    )
+    .limit(2);
+  return {
+    kind: "publication" as const,
+    ...publication,
+    repository: ambiguous ? null : (repository ?? null),
+  };
+}
+
+type ArchivePullRequestReference = NonNullable<
+  Awaited<ReturnType<typeof readArchivePullRequestReference>>
+>;
+
+function archiveRepositoryChanged() {
+  return new TRPCError({
+    code: "PRECONDITION_FAILED",
+    message: "Could not verify the pull request in its original repository; retry",
+  });
+}
+
+/** Read the verified owner's PR, never the same local number on a replacement repository. */
 async function readArchivePullRequestMerge(
   db: AppDb,
   project: typeof projects.$inferSelect,
   task: typeof tasks.$inferSelect,
   cycle: number,
   actor: GitActor,
-): Promise<{
-  status: Omit<PullRequestStatus, "mergedAt"> & { mergedAt: Date };
-  provider: NonNullable<typeof projects.$inferSelect.gitProvider>;
-  repository: NonNullable<Awaited<ReturnType<typeof freezeProviderTerminalRepository>>> | null;
-} | null> {
-  const [pullRequest] = await db
-    .select({ prNumber: artifacts.prNumber })
-    .from(artifacts)
-    .where(and(eq(artifacts.taskId, task.id), eq(artifacts.type, "pr")))
-    .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
-    .limit(1);
-  let number = pullRequest?.prNumber ?? null;
-  if (number === null) {
-    const [publication] = await db
-      .select({ number: resultAttemptPublications.providerPullRequestNumber })
-      .from(resultAttemptPublications)
-      .where(eq(resultAttemptPublications.taskId, task.id))
-      .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id))
-      .limit(1);
-    number = publication?.number ?? null;
-  }
-  if (number === null) return null;
+  reference: ArchivePullRequestReference,
+) {
+  const { number } = reference;
   const selected = await readTaskExecutionRepository(db, task, project);
   if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project)))
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: `Could not verify pull request #${String(number)} status: task repository is unavailable`,
-    });
+    throw archiveRepositoryChanged();
   const providerName =
     selected.kind === "pinned" ? selected.verifiedOwner.provider : requireRepo(project).gitProvider;
+  const repoUrl = selected.kind === "pinned" ? selected.repoUrl : requireRepo(project).repoUrl;
+  const repository =
+    selected.kind === "pinned"
+      ? {
+          host: new URL(selected.verifiedOwner.forgeOrigin).host,
+          forgeRepoId: selected.verifiedOwner.repositoryId,
+        }
+      : await db.transaction((tx) => freezeProviderTerminalRepository(tx, project.id, project));
+  if (!repository || !reference.providerId || number === null) throw archiveRepositoryChanged();
+  const source = { ...repository, provider: providerName, repoUrl };
+  if (
+    reference.kind === "artifact"
+      ? !authorizesPrArtifactRepository(reference.artifact, source)
+      : reference.provider !== providerName ||
+        !isDeepStrictEqual(reference.repository, repository) ||
+        !pullRequestBelongsToRepository(reference.url, repoUrl, providerName) ||
+        Number(/\/(\d+)\/?$/.exec(new URL(reference.url).pathname)?.[1]) !== number
+  )
+    throw archiveRepositoryChanged();
+
   let status: PullRequestStatus;
   try {
     const provider =
       selected.kind === "pinned"
         ? await createRemoteProvider(db, selected.ref)
-        : await createGitProviderForProject(db, { projectId: project.id, taskId: task.id, actor });
+        : await createGitProviderForProject(db, {
+            projectId: project.id,
+            taskId: task.id,
+            actor,
+            expectedRepository: source,
+          });
     if (
       selected.kind === "pinned" &&
       (provider.repository.provider !== providerName ||
-        provider.repository.forgeRepoId !== selected.verifiedOwner.repositoryId ||
-        effectiveGitRepoUrl(provider.repository.repoUrl) !== selected.repoUrl)
+        provider.repository.forgeRepoId !== repository.forgeRepoId ||
+        effectiveGitRepoUrl(provider.repository.repoUrl) !== repoUrl)
     )
-      throw new Error("Task repository changed before reading pull request status");
+      throw archiveRepositoryChanged();
     status = await provider.getPullRequestStatus({ number });
   } catch (error) {
     console.warn(`[archive] PR #${String(number)} status read failed:`, error);
@@ -549,7 +640,14 @@ async function readArchivePullRequestMerge(
       cause: error,
     });
   }
-  if (status.state !== "merged") return null;
+  if (
+    status.number !== number ||
+    status.id !== reference.providerId ||
+    (status.targetRepositoryId != null && status.targetRepositoryId !== repository.forgeRepoId)
+  )
+    throw archiveRepositoryChanged();
+  const verification = { selected, source };
+  if (status.state !== "merged") return { verification, merge: null };
   if (status.mergedAt === null) {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
@@ -567,18 +665,40 @@ async function readArchivePullRequestMerge(
       mergedAt,
     )
   )
-    return null;
-  return {
-    status: { ...status, mergedAt },
-    provider: providerName,
-    repository:
-      selected.kind === "pinned"
-        ? {
-            host: new URL(selected.verifiedOwner.forgeOrigin).host,
-            forgeRepoId: selected.verifiedOwner.repositoryId,
-          }
-        : await db.transaction((tx) => freezeProviderTerminalRepository(tx, project.id, project)),
-  };
+    return { verification, merge: null };
+  return { verification, merge: { ...status, mergedAt } };
+}
+
+async function archiveEvidenceStillCurrent(
+  tx: AppDbOrTx,
+  task: typeof tasks.$inferSelect,
+  project: typeof projects.$inferSelect,
+  reference: ArchivePullRequestReference | null,
+  verification: Awaited<ReturnType<typeof readArchivePullRequestMerge>>["verification"] | undefined,
+) {
+  if (
+    task.projectId !== project.id ||
+    !isDeepStrictEqual(
+      await readArchivePullRequestReference(tx, task, project.accountId),
+      reference,
+    )
+  )
+    return false;
+  if (!verification) return true;
+  const [currentProject] = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, project.id));
+  if (!currentProject || currentProject.accountId !== project.accountId) return false;
+  const selection = await readTaskExecutionRepository(tx, task, currentProject);
+  if (!isDeepStrictEqual(selection, verification.selected)) return false;
+  if (selection.kind !== "legacy") return true;
+  const { source } = verification;
+  return (
+    currentProject.repoUrl === source.repoUrl &&
+    currentProject.gitProvider === source.provider &&
+    (await resolveProjectRepositoryId(tx, currentProject)) === source.forgeRepoId
+  );
 }
 
 /**
@@ -1960,31 +2080,52 @@ export const taskOrchestrationRouter = router({
       // is asked live; an unreadable status refuses the archive rather than
       // guessing. A setup-only cancel has no pull request and never takes
       // this path: its guard lives on the abandon close below.
-      const merge =
+      const reference =
         expectedPhase === undefined
-          ? await readArchivePullRequestMerge(ctx.db, project, task, state.cycle, {
-              userId: ctx.session.user.id,
-            })
+          ? await readArchivePullRequestReference(ctx.db, task, project.accountId)
           : null;
-      if (merge !== null) {
-        const { repository, status: mergedStatus, provider: gitProvider } = merge;
-        const ingested = await ingestProviderTerminalEvent(ctx.db, {
-          ...providerStatusTerminalInput({
-            repository,
-            projectId: project.id,
-            provider: gitProvider,
-            commandRowId: input.commandId,
-            taskId: task.id,
-            providerPullRequestId: mergedStatus.id,
-            number: mergedStatus.number,
-            headBranch: mergedStatus.headBranch,
-            terminalHeadSha: mergedStatus.headSha,
-            mergeCommitSha: mergedStatus.mergeCommitSha,
-            occurredAt: mergedStatus.mergedAt,
-            deliveryId: archiveDeliveryId,
-          }),
-          participantUserId: ctx.session.user.id,
-        });
+      const archive = reference
+        ? await readArchivePullRequestMerge(
+            ctx.db,
+            project,
+            task,
+            state.cycle,
+            { userId: ctx.session.user.id },
+            reference,
+          )
+        : null;
+      if (archive?.merge) {
+        const { merge: mergedStatus, verification } = archive;
+        const { provider: gitProvider, host, forgeRepoId } = verification.source;
+        const ingested = await ingestProviderTerminalEvent(
+          ctx.db,
+          {
+            ...providerStatusTerminalInput({
+              repository: { host, forgeRepoId },
+              projectId: project.id,
+              provider: gitProvider,
+              commandRowId: input.commandId,
+              taskId: task.id,
+              providerPullRequestId: mergedStatus.id,
+              number: mergedStatus.number,
+              headBranch: mergedStatus.headBranch,
+              terminalHeadSha: mergedStatus.headSha,
+              mergeCommitSha: mergedStatus.mergeCommitSha,
+              occurredAt: mergedStatus.mergedAt,
+              deliveryId: archiveDeliveryId,
+            }),
+            participantUserId: ctx.session.user.id,
+          },
+          {
+            assertLockedTask: async (tx, current) => {
+              if (
+                !current ||
+                !(await archiveEvidenceStillCurrent(tx, current, project, reference, verification))
+              )
+                throw archiveRepositoryChanged();
+            },
+          },
+        );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion
         // this archive can claim.
@@ -2007,6 +2148,8 @@ export const taskOrchestrationRouter = router({
         await runGuardedTerminalCommand(ctx.db, {
           participantUserId: ctx.session.user.id,
           beforeTaskLock: async (tx) => {
+            if (archive && !(await lockProjectRow(tx, project.id, "share")))
+              throw archiveRepositoryChanged();
             if (task.parentTaskId !== null) {
               await acquireGoalChildEntry(tx, task.id, task.parentTaskId);
             }
@@ -2020,14 +2163,18 @@ export const taskOrchestrationRouter = router({
             fromPhase: state.phase,
             closure: { outcome: "abandoned", cause: "user" },
           },
-          ...(expectedPhase !== undefined
-            ? {
-                precondition: (_tx, locked) =>
-                  Promise.resolve(
-                    locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
-                  ),
-              }
-            : {}),
+          precondition: (tx, locked) =>
+            expectedPhase !== undefined
+              ? Promise.resolve(
+                  locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
+                )
+              : archiveEvidenceStillCurrent(
+                  tx,
+                  locked.task,
+                  project,
+                  reference,
+                  archive?.verification,
+                ),
         });
       } catch (error) {
         if (

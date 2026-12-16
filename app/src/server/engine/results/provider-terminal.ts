@@ -152,6 +152,11 @@ export interface ProviderTerminalIngressInput {
   cleanupOnly?: boolean;
 }
 
+interface ProviderTerminalIngressOptions {
+  /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
+  assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
+}
+
 export interface ProviderTerminalIngressResult {
   /** Set when a member's own merge cancelled the attempt's running validation. */
   memberValidationCancellation?: MemberMergeValidationCancellation;
@@ -460,6 +465,7 @@ async function cancelValidationForMemberMerge(
 export async function ingestInTransaction(
   tx: Tx,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
   const identity = await revalidateProviderTerminalRepository(tx, input);
   const payload = parseProviderEventPayload(input.eventKind, input.eventPayload);
@@ -642,6 +648,7 @@ export async function ingestInTransaction(
     .where(eq(tasks.id, resolved.taskId))
     .for(TASK_ROW_LOCK)
     .limit(1);
+  await options?.assertLockedTask?.(tx, task);
   if (closeEvidence && (await bindCleanupCloseReceipt(tx, resolved.taskId, closeEvidence))) {
     await tx
       .update(providerEventReceipts)
@@ -894,10 +901,11 @@ export async function ingestInTransaction(
 export async function ingestProviderTerminalEvent(
   db: AppDb,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
   let collected = false as boolean;
   const result = await withTerminalLeaseNotificationTransaction(db, async (tx) => {
-    const ingested = await ingestInTransaction(tx, input);
+    const ingested = await ingestInTransaction(tx, input, options);
     // Inside a collected root commit the ingest publishes in that commit's group.
     collected = collectPostcommitPublication(
       tx,
