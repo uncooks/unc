@@ -880,19 +880,36 @@ function RepositoryPairField({
 /**
  * Retry on a Base branch line: it reads again and never commits. Pressed, it
  * stays pending, with focus, until its read settles. A pointer press does not
- * take focus, so an open editor keeps it.
+ * take focus, so an open editor keeps it. Unmounted while it has focus (its
+ * line went), it hands focus to the Base branch control.
  */
 function BaseBranchRetry({
   pending,
   onRetry,
+  handoff,
   testId,
 }: {
   pending: boolean;
   onRetry: (button: HTMLElement) => Promise<void>;
+  /** Where focus goes when the focused Retry unmounts. */
+  handoff: () => HTMLElement | null;
   testId?: string;
 }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const target = useRef(handoff);
+  useLayoutEffect(() => {
+    target.current = handoff;
+  }, [handoff]);
+  useLayoutEffect(() => {
+    const node = button.current;
+    return () => {
+      // Focus moved elsewhere first stays where it is.
+      if (node !== null && document.activeElement === node) target.current()?.focus();
+    };
+  }, []);
   return (
     <Button
+      ref={button}
       size="xs"
       variant="ghost"
       data-testid={testId}
@@ -2248,63 +2265,47 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       checkNotChecked);
   // A pressed Retry keeps its line, with the message it had, until its read
   // settles.
+  // A pressed check Retry belongs to the pair on screen: it keeps its line
+  // through a signal, while the setup is read again and no pair is readable.
+  const retryPairKey = shownPair ? pairKey(shownPair) : null;
   const heldCheckRetry =
-    retrying?.kind === "check" && retrying.key === readPairKey ? retrying : null;
+    retrying?.kind === "check" && retrying.key === retryPairKey ? retrying : null;
   const checkLine = heldCheckRetry?.message ?? repositoryMessage;
   const checkLineRetry = heldCheckRetry !== null || offerCheckRetry;
   const setupLine = repository.failed || retrying?.kind === "setup";
-  /** Hand focus from a settled Retry, before its line goes, to the Base branch control. */
-  const focusBaseBranch = (button: HTMLElement) => {
-    if (document.activeElement !== button) return;
-    baseRowRef.current
-      ?.querySelector<HTMLElement>('[data-testid="task-setup-base-branch"]')
-      ?.focus();
-  };
-  const retrySetup = async (button: HTMLElement) => {
+  /** The Base branch control a focused Retry hands focus to as its line goes. */
+  const baseBranchControl = useCallback(
+    () =>
+      baseRowRef.current?.querySelector<HTMLElement>('[data-testid="task-setup-base-branch"]') ??
+      null,
+    [],
+  );
+  const retrySetup = async () => {
     if (retryingNow.current) return;
     retryingNow.current = true;
     setRetrying({ kind: "setup" });
     try {
-      if (await repository.retry()) focusBaseBranch(button);
+      await repository.retry();
     } finally {
       retryingNow.current = false;
       setRetrying(null);
     }
   };
-  const retryCheck = async (button: HTMLElement) => {
-    if (retryingNow.current || !checkInput || readPairKey === null || readAccessKey === null)
-      return;
+  const retryCheck = async () => {
+    if (retryingNow.current || !checkInput || retryPairKey === null || readPairKey === null) return;
     if (checkLine === null) return;
     const input = checkInput;
     retryingNow.current = true;
-    setRetrying({ kind: "check", key: readPairKey, message: checkLine });
+    setRetrying({ kind: "check", key: retryPairKey, message: checkLine });
     try {
-      // The line shows what the read answered. What this read itself
-      // answered decides whether its Retry goes: an answer (the branch's data,
-      // or a signed-commit policy, which is not retried) or a stale card
-      // revision, which reads the setup again instead. A failure or a refusal
-      // keeps it, whatever an older answer still grants.
-      const settled = await freshRead(
+      // The line shows what the read answered once it settles: an answer
+      // drops it, a failure or a refusal keeps it with its Retry.
+      await freshRead(
         queryClient,
         repositoryReadQueryKey("project.checkBranchExists", input),
         () => checkUtils.cancel(input),
         () => checkUtils.fetch(input, { staleTime: 0 }),
-      ).then(
-        () => "answer" as const,
-        (error: Error) =>
-          repositoryErrorCode(error) === "CONFLICT"
-            ? ("conflict" as const)
-            : repositoryErrorOutcome(error, input.branch) === "grant"
-              ? ("answer" as const)
-              : ("failure" as const),
-      );
-      const ledger = repositoryAccessLedger(queryClient);
-      if (
-        settled !== "failure" &&
-        ledger.pair(readAccessKey).state !== "denied" &&
-        (settled === "conflict" || ledger.read("checkBranchExists", input) === "usable")
-      )
-        focusBaseBranch(button);
+      ).catch(() => undefined);
     } finally {
       retryingNow.current = false;
       setRetrying(null);
@@ -3426,10 +3427,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         <BaseBranchRetry
                           pending={retrying?.kind === "setup"}
                           onRetry={retrySetup}
+                          handoff={baseBranchControl}
                         />
                       </span>
                     )}
-                    {converted && !setupLine && checkLine !== null && (
+                    {/* A pressed check Retry keeps its line under the setup's
+                        until its read settles. */}
+                    {converted && (!setupLine || heldCheckRetry !== null) && checkLine !== null && (
                       <span
                         className={cn(
                           "flex max-w-full flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
@@ -3444,6 +3448,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                             testId="task-setup-base-branch-retry"
                             pending={heldCheckRetry !== null}
                             onRetry={retryCheck}
+                            handoff={baseBranchControl}
                           />
                         )}
                       </span>

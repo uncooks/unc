@@ -637,9 +637,46 @@ interface ElementProps {
   };
 }
 
+/** The element the check line's Retry renders as, and a press hands its handler. */
+const retryButton: HTMLElement = { focus: vi.fn() } as never;
+/** The element the setup line's Retry renders as. */
+const setupRetryButton: HTMLElement = { focus: vi.fn() } as never;
+
 function mountedSetup() {
   const frame = harness.mount();
-  const view = () => frame(() => callChild(TaskSetupView(scope)));
+  // Retry controls mount and unmount with their lines, by kind: their
+  // effects hand focus on as a line goes.
+  const retries = new Map<string, ReturnType<typeof harness.mount>>();
+  const syncRetries = (tree: ReactNode) => {
+    const nodes = new Map(
+      jsxNodes<ElementProps>(tree)
+        .filter(({ type }) => typeof type === "function" && type.name === "BaseBranchRetry")
+        .map((node) => [(node.props as { testId?: string }).testId ?? "setup", node] as const),
+    );
+    for (const [kind, retry] of retries) {
+      if (nodes.has(kind)) continue;
+      retry.unmount();
+      retries.delete(kind);
+    }
+    for (const [kind, node] of nodes) {
+      let retry = retries.get(kind);
+      if (!retry) {
+        retry = harness.mount();
+        retries.set(kind, retry);
+      }
+      retry(() => {
+        const button = callChild(node) as ReactElement<{ ref?: { current: object | null } }>;
+        if (button.props.ref)
+          button.props.ref.current = kind === "setup" ? setupRetryButton : retryButton;
+        return button;
+      });
+    }
+  };
+  const view = () => {
+    const tree = frame(() => callChild(TaskSetupView(scope)));
+    syncRetries(tree);
+    return tree;
+  };
   let root = view();
   const find = (match: (node: ReactElement<ElementProps>) => boolean) => {
     const node = jsxNodes<ElementProps>(root).find(match);
@@ -1735,8 +1772,6 @@ describe("repository pair in a project with remotes", () => {
     onRetry: (button: HTMLElement) => Promise<void>;
     testId?: string;
   }
-  /** The Retry control a press hands its handler. */
-  const retryButton: HTMLElement = { focus: vi.fn() } as never;
   interface EditorProps {
     repoUrl?: string;
     repoFiles?: {
@@ -1860,7 +1895,7 @@ describe("repository pair in a project with remotes", () => {
     const pressRetry = (kind: "setup" | "check") => {
       const control = retry(kind);
       if (!control) throw new Error(`Expected the ${kind} Retry`);
-      return control.onRetry(retryButton);
+      return control.onRetry(kind === "setup" ? setupRetryButton : retryButton);
     };
     // Where focus is, for a Retry handing it back; and what the Base branch
     // control receives.
@@ -3380,8 +3415,53 @@ describe("repository pair in a project with remotes", () => {
       if (!stays) ui.focus.activeElement = { other: true };
       held.resolve(answer);
       await retrying;
+      // The answered line goes: its Retry hands focus on as it unmounts.
+      await ui.settle();
+      expect(ui.retry("check")).toBeNull();
       expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
     });
+
+    it.each([
+      ["a signal", false, true],
+      ["a signal after a failed setup refresh", true, true],
+      ["a signal, focus moved meanwhile", false, false],
+    ] as const)(
+      "keeps a held keyboard check Retry mounted and focused through %s",
+      async (_shape, failedFirst, stays) => {
+        fakes.mountedCheck.mockRejectedValueOnce(
+          rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
+        );
+        const ui = pairUi();
+        await ui.settle();
+        ui.baseRow();
+        const held = Promise.withResolvers<object>();
+        fakes.checkBranch.mockImplementation(() => held.promise);
+        ui.focus.activeElement = retryButton;
+        const retrying = ui.pressRetry("check");
+        await ui.advance();
+        if (failedFirst) failSetupRead();
+        const setupRead = Promise.withResolvers<undefined>();
+        fakes.fetchSetup.mockImplementationOnce(async () => {
+          await setupRead.promise;
+          return serveSetup();
+        });
+        await signal();
+        await ui.settle();
+        // No pair is readable while the setup is read again: the line, its
+        // pending Retry and focus stay.
+        expect(ui.retry("check")).toMatchObject({ pending: true });
+        expect(ui.message()).toBe("Provider failed");
+        if (failedFirst) expect(ui.retry("setup")).not.toBeNull();
+        expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
+        if (!stays) ui.focus.activeElement = { other: true };
+        held.resolve(answer);
+        await retrying;
+        setupRead.resolve(undefined);
+        await ui.settle();
+        expect(ui.retry("check")).toBeNull();
+        expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
+      },
+    );
 
     it("counts no grant from before a repository signal", async () => {
       const ui = pairUi();
