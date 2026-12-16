@@ -3985,7 +3985,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           },
         })
         .where(eq(tasks.id, s.taskId));
-      await laggingPr();
+      const artifact = await laggingPr();
       await record({ commitSha: FORGE_SHA });
       if (proof !== "missing")
         await push({
@@ -4022,6 +4022,22 @@ describe("forge frozen ownership and enrichment seams", () => {
         taskId: s.taskId,
         pushOwner: pinned,
       });
+      if (proof === "missing") {
+        await db
+          .update(artifacts)
+          .set({ refData: { ...artifact.refData, headSha: "c".repeat(40) } })
+          .where(eq(artifacts.id, artifact.id));
+        expect(
+          await owner({
+            ...lookup,
+            expectedPushOwner: pinned,
+            livePullRequestHead: {
+              ...lookup.livePullRequestHead,
+              artifactHeads: [{ artifactId: artifact.id, headSha: FORGE_SHA }],
+            },
+          }),
+        ).toEqual({ kind: "stale", reason: "stale_head" });
+      }
       await push({ codeTargetEpoch: 1, createdAt: new Date("2026-10-25") });
       expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
         kind: "stale",

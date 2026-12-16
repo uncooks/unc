@@ -431,7 +431,12 @@ export async function resolveCodeOwnership(
       expected.codeTargetEpoch !== pushOwner.codeTargetEpoch)
   )
     return { kind: "stale", reason: "stale_head" };
-  if (selected[1].observationChanged) throw new CodeOwnershipObservationChanged();
+  if (selected[1].observationChanged) {
+    // A staged read binds the selected destination. Dropping its projection could bind a
+    // different late holder on retry, so settle the changed proof without another read.
+    if (input.remoteMode) return { kind: "stale", reason: "stale_head" };
+    throw new CodeOwnershipObservationChanged();
+  }
   if ((input.runId || input.jobId) && !recordTaskIds.has(selected[0])) {
     const runs = relevantArtifacts
       .filter(
