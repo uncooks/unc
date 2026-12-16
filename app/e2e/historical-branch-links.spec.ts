@@ -16,6 +16,7 @@ import { sealForAccount } from "./helpers/sealed-secrets";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
 /**
  * Historical branch rows open only after a fresh server check of the
@@ -30,6 +31,8 @@ import { createTrpcClient } from "./helpers/trpc-client";
  *   stand-in forge host served by `context.route`.
  * - [simulated close] / [simulated access signal]: a socket close or a
  *   `projectListChanged` publish with no real access change behind it.
+ * - [simulated stall]: a held reply that never arrives in time, on the page's
+ *   controlled clock.
  *
  * Repository evidence (task pinned to remote A, a succeeded push request with
  * its `branch-pushed` artifact, and the transcript event in its v35, SSH or
@@ -355,6 +358,63 @@ async function expectVerifiedOpen(
   await tab.close();
 }
 
+/**
+ * [simulated stall] The reply stalls past the click's deadline: the tab
+ * closes, the denial shows, the row is free again. A retry sends a fresh
+ * request, the stalled reply landing meanwhile changes nothing, and the retry's
+ * verified reply opens once. The clock is paused while a reply is held.
+ */
+async function expectStallThenRetry(
+  page: Page,
+  hold: Awaited<ReturnType<typeof holdResolver>>,
+  forge: Awaited<ReturnType<typeof forgeRoutes>>,
+  row: Locator,
+  input: object,
+) {
+  const hitsBefore = forge.hits.length;
+  // Earlier toasts expire first, so the denial seen below is this open's.
+  await page.clock.fastForward(10_000);
+  await expect(page.getByText(DENIED)).toHaveCount(0);
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+  const opened = page.context().waitForEvent("page");
+  await row.click();
+  const stalledTab = await opened;
+  const stalled = await hold.next();
+  expect(stalled.request().postDataJSON()).toEqual(superjson.serialize(input));
+  await expect(row).toHaveAttribute("aria-busy", "true");
+  await page.clock.fastForward(HISTORICAL_BRANCH_OPEN_DEADLINE_MS - 1_000);
+  expect(stalledTab.isClosed()).toBe(false);
+  await page.clock.fastForward(1_000);
+  await expect.poll(() => stalledTab.isClosed()).toBe(true);
+  await page.clock.resume();
+  await expect(page.getByText(DENIED).first()).toBeVisible();
+  await expect(row).not.toHaveAttribute("aria-busy", "true");
+  await expect(row).toContainText(BRANCH);
+
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+  const reopened = page.context().waitForEvent("page");
+  await row.click();
+  const retryTab = await reopened;
+  const retry = await hold.next();
+  expect(retry.request().postDataJSON()).toEqual(superjson.serialize(input));
+  // The stalled reply arrives while the retry waits.
+  await hold.answer(stalled, VERIFIED_URL);
+  await expect(row).toHaveAttribute("aria-busy", "true");
+  expect(retryTab.isClosed()).toBe(false);
+  expect(retryTab.url()).toBe("about:blank");
+  expect(forge.hits).toHaveLength(hitsBefore);
+  await hold.answer(retry, VERIFIED_URL);
+  await retryTab.waitForURL(VERIFIED_URL);
+  await expect(row).not.toHaveAttribute("aria-busy", "true");
+  expect(forge.hits.slice(hitsBefore)).toEqual([{ url: VERIFIED_URL, referer: undefined }]);
+  expect(await retryTab.evaluate(() => [window.opener === null, document.referrer])).toEqual([
+    true,
+    "",
+  ]);
+  await retryTab.close();
+  await page.clock.resume();
+}
+
 /** Held reply → `invalidate` → reserved tab closed, reply dropped, no toast. */
 async function expectHeldReplyDropped(
   page: Page,
@@ -548,11 +608,28 @@ for (const mobile of [false, true]) {
       });
       const tabs = trackTabs(page.context());
       const calls = captureResolver(page);
-      await page.reload();
-      await suppressToastPointerEvents(page);
+      // Written while no page is on the task, so only the replay can carry it.
+      await page.goto("about:blank");
+      const marker = `Replay-only marker ${uniqueSuffix()}`;
+      await s.client.e2e.injectChatMessage.mutate({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        kind: "user",
+        text: marker,
+      });
+      await openTask(page, s.taskId, mobile);
       const cached = transcriptBranch(page, v35.eventId);
       await expect(cached).toBeVisible();
       expect(released).toBe(false);
+      // The replay holding the marker has reached the browser and is held.
+      await expect
+        .poll(() =>
+          frames.some(({ message }) =>
+            (typeof message === "string" ? message : message.toString("utf8")).includes(marker),
+          ),
+        )
+        .toBe(true);
+      await expect(page.getByText(marker)).toHaveCount(0);
       await expectNoBranchLink(page);
       expect(calls).toEqual([]);
       await expectDenied(page, tabs, () => activate(cached, mobile), calls);
@@ -560,6 +637,8 @@ for (const mobile of [false, true]) {
 
       released = true;
       for (const { socket, message } of frames.splice(0)) socket.send(message);
+      // The replay is applied before the rows are checked again.
+      await expect(page.getByText(marker)).toBeVisible();
       await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
       await expectNoBranchLink(page);
       await expectDenied(
@@ -728,26 +807,82 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await s.runtime.close();
   });
 
-  test("[simulated reply] with A retired and no repository left, the retained branch stays and opens through the resolver", async ({
+  test("[simulated stall] a stalled sidebar, v35 or SSH open ends at its deadline; a retry asks afresh and the late reply changes nothing", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.fixture({ kind: "sibling-default", projectId: s.projectId, ...SIBLING });
+    await s.push("none", "a");
+    const v35 = await s.push("v35", "b");
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await page.clock.install();
+    await openTask(page, s.taskId, false);
+    await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
+    const ssh = await s.push("ssh", "c");
+    await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
+    await expect(sidebarBranch(page)).toBeVisible();
+    await expectStallThenRetry(page, hold, forge, sidebarBranch(page), {
+      taskId: s.taskId,
+      artifactId: ssh.artifactId,
+    });
+    for (const eventId of [v35.eventId, ssh.eventId]) {
+      await expectStallThenRetry(page, hold, forge, transcriptBranch(page, eventId), {
+        taskId: s.taskId,
+        eventId,
+      });
+    }
+    expect(forge.hits).toHaveLength(3);
+    expect(forge.stale).toEqual([]);
+    await s.runtime.close();
+  });
+
+  test("[real router] with A retired and no repository left, a retained PR does not hide the branch, and its opens are denied before and after reload", async ({
     page,
   }) => {
     const s = await scenario(page, seed);
     const pushed = await s.push("none", "a");
-    await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
+    const pr = await s.client.e2e.injectPrArtifact.mutate({
+      projectId: s.projectId,
+      taskId: s.taskId,
+      forgeRepoId: A.forgeRepoId,
+      prNumber: 77,
+      prUrl: `${A.repoUrl}/pull/77`,
+      providerId: "77",
+      ciState: "none",
+    });
+    const prRow = page.locator(`[data-testid="pr-row"][data-artifact-id="${pr.artifactId}"]`);
     const forge = await forgeRoutes(page.context());
-    const hold = await holdResolver(page);
+    const tabs = trackTabs(page.context());
+    const calls = captureResolver(page);
     await openTask(page, s.taskId, false);
-    await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Git actions" })).toHaveCount(0);
-    await expectVerifiedOpen(
-      page,
-      hold,
-      forge,
-      sidebarBranch(page),
-      { taskId: s.taskId, artifactId: pushed.artifactId },
-      false,
-    );
-    await page.screenshot({ path: test.info().outputPath("retained-branch-desktop.png") });
+    // With the Git controls, the PR stands in for its branch.
+    await expect(page.getByRole("button", { name: "Git actions" })).toBeVisible();
+    await expect(prRow).toBeVisible();
+    await expect(sidebarBranch(page)).toHaveCount(0);
+
+    await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
+    for (const reload of [false, true]) {
+      if (reload) {
+        await page.reload();
+        await suppressToastPointerEvents(page);
+      }
+      await expect(sidebarBranch(page)).toContainText(BRANCH);
+      await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Git actions" })).toHaveCount(0);
+      await expect(prRow).toHaveCount(0);
+      await expectDenied(page, tabs, () => sidebarBranch(page).click(), calls);
+      expect(calls.at(-1)?.body).toEqual(
+        superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),
+      );
+      await expect(sidebarBranch(page)).toContainText(BRANCH);
+      await expectNoBranchLink(page);
+      if (!reload) {
+        await page.screenshot({ path: test.info().outputPath("retained-branch-desktop.png") });
+      }
+    }
+    expect(calls).toHaveLength(2);
+    expect(forge).toEqual({ hits: [], stale: [] });
     await s.runtime.close();
   });
 

@@ -13,7 +13,18 @@
  * open leaves an orphaned blank tab behind. Every open in this document is
  * owned by one registry, which page unload, sign-out, auth loss and observed
  * access or project changes cancel synchronously.
+ *
+ * Each click also has its own deadline. A reply that stalls in transit would
+ * otherwise hold the blank tab and the row's busy state with no way to retry:
+ * when the deadline passes the tab closes, the open reports a denial, and a
+ * late reply is dropped. The next click sends a fresh request.
  */
+
+/**
+ * How long one click waits for its proof. It covers a slow forge check behind
+ * the call; past it, the user can retry rather than watch a blank tab.
+ */
+export const HISTORICAL_BRANCH_OPEN_DEADLINE_MS = 30_000;
 
 /** The task that owns the history plus the exact artifact or transcript event. */
 export type HistoricalBranchItem =
@@ -65,7 +76,8 @@ export function navigateReservedTab(tab: ReservedTab, url: string): void {
 
 /**
  * - `navigated`: the reserved tab is on its way to the verified branch.
- * - `denied`: the server returned no link or failed; the tab is closed.
+ * - `denied`: the server returned no link, failed, or missed the click's
+ *   deadline; the tab is closed and any later reply is dropped.
  * - `blocked`: the browser refused the tab; nothing was sent.
  * - `stale`: cancelled or no longer current; the tab is closed, the reply ignored.
  * - `ignored`: the same item is already opening, or opens are closed for this session.
@@ -96,6 +108,7 @@ interface Flight {
 }
 
 const CANCELLED = Symbol("cancelled");
+const EXPIRED = Symbol("expired");
 const flights = new Set<Flight>();
 /** Latched by sign-out and auth loss; the next authenticated mount reopens. */
 let closed = false;
@@ -161,16 +174,30 @@ export function startHistoricalBranchOpen(
       { once: true },
     );
   });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<typeof EXPIRED>((resolve) => {
+    deadline = setTimeout(() => {
+      resolve(EXPIRED);
+    }, HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
+  });
   const outcome = (async (): Promise<HistoricalBranchOutcome> => {
     let url: string | null;
     try {
-      const reply = await Promise.race([deps.resolve(item, signal), cancelled]);
+      const reply = await Promise.race([deps.resolve(item, signal), cancelled, expired]);
       if (reply === CANCELLED) return "stale";
+      if (reply === EXPIRED) {
+        // Aborting drops the reply still in transit; this open is over.
+        const live = current();
+        discard(flight);
+        return live ? "denied" : "stale";
+      }
       url = reply;
     } catch {
       const live = current();
       discard(flight);
       return live ? "denied" : "stale";
+    } finally {
+      clearTimeout(deadline);
     }
     if (!current()) {
       discard(flight);

@@ -459,7 +459,10 @@ What the browser does:
   blank document: a `no-referrer` meta policy plus a `rel="noreferrer"`
   anchor, so the forge sees no `Referer` and no opener. The URL is used once.
 - Null, a non-web URL or an error closes the tab, keeps the text and shows
-  "Couldn't verify this branch". A blocked tab sends nothing and shows
+  "Couldn't verify this branch". So does a reply still missing when the
+  click's browser deadline passes (`HISTORICAL_BRANCH_OPEN_DEADLINE_MS`, 30
+  seconds): the request is aborted, the row is free, a late reply is dropped
+  and the next click sends a fresh request. A blocked tab sends nothing and shows
   "Couldn't open a new tab for this branch".
 - A reply that is no longer current closes the tab silently. That covers a
   newer open, the row's task, item or viewer changing or unmounting (checked
@@ -487,15 +490,20 @@ What is proven, and how:
   router: no resolver request on load, reload or replay; an open beside a
   same-tick Fetch goes out as its own unbatched POST with the exact input;
   after a same-path replacement the sidebar, v35, live SSH and cached v35 rows
-  (stale URL written into the IndexedDB journal, replay held) stay readable,
-  carry no href and every open is denied, including modified clicks, Enter
-  and retry.
+  (stale URL written into the IndexedDB journal, replay held until a
+  replay-only marker is shown applied) stay readable, carry no href and every
+  open is denied, including modified clicks, Enter and retry. With A retired
+  and no repository left, a task holding a PR and its branch shows the branch
+  alone, and its opens are denied before and after reload.
 - The same spec with a simulated resolver reply stands in for forge proof:
   a delayed verified answer for `fix/retry+metrics` navigates exactly once to
   `…/tree/fix/retry%2Bmetrics` with a null `window.opener` and no `Referer`.
   Held replies are dropped after in-app navigation, reload, a real remote
   transition (`projectChanged`), a `projectListChanged` publish, a simulated
   1008 close, RPC auth loss and sign-out. A withdrawn-access error denies.
+  On the page's controlled clock, a reply stalled past the deadline closes the
+  tab and denies for the sidebar, v35 and SSH rows; the retry asks again and
+  opens once while the stalled reply changes nothing.
 - Not proven here: a real forge proof. This lane has no forge, so every real
   answer is a denial and every success is simulated.
 

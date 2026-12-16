@@ -5,6 +5,7 @@ import {
   cancelAllHistoricalBranchOpens,
   cancelHistoricalBranchOpensForProject,
   closeHistoricalBranchOpens,
+  HISTORICAL_BRANCH_OPEN_DEADLINE_MS,
   historicalBranchItemKey,
   navigateReservedTab,
   reopenHistoricalBranchOpens,
@@ -255,6 +256,36 @@ describe("historical branch opens", () => {
     expect(h.navigate).not.toHaveBeenCalled();
   });
 
+  it("closes a stalled open at its deadline, drops the late reply and lets a retry send", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const h = harness();
+      const stalled = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      await vi.advanceTimersByTimeAsync(HISTORICAL_BRANCH_OPEN_DEADLINE_MS - 1);
+      expect(h.tabs[0]?.closes).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(stalled.outcome).resolves.toBe("denied");
+      expect(h.tabs[0]?.closes).toBe(1);
+      expect(h.signals[0]?.aborted).toBe(true);
+
+      const retry = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      expect(h.tabs).toHaveLength(2);
+      expect(h.replies).toHaveLength(2);
+      // The stalled reply lands while the retry is still waiting.
+      h.replies[0]?.resolve(URL_A);
+      await Promise.resolve();
+      expect(h.navigate).not.toHaveBeenCalled();
+      expect(h.tabs[1]?.closes).toBe(0);
+      h.replies[1]?.resolve(URL_A);
+      await expect(retry.outcome).resolves.toBe("navigated");
+      expect(h.navigate).toHaveBeenCalledExactlyOnceWith(h.tabs[1], URL_A);
+      // A settled open leaves no deadline behind.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps opens of another project when one project changes", async () => {
     const h = harness();
     const handle = startHistoricalBranchOpen(SIDEBAR, "other", h.deps);
@@ -386,6 +417,38 @@ describe("useHistoricalBranchOpen", () => {
     hooks.mutate.mockReturnValue(new Promise(() => undefined));
     commit(EVENT).open?.();
     expect(hooks.mutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("ends a stalled open at its deadline with the denial toast, then lets a retry send", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      commit(SIDEBAR).open?.();
+      expect(commit(SIDEBAR).pending).toBe(true);
+      await vi.advanceTimersByTimeAsync(HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
+      expect(hooks.toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't verify this branch");
+      expect(tab.closes).toBe(1);
+      expect(commit(SIDEBAR).pending).toBe(false);
+
+      const retryReply = deferred<string | null>();
+      hooks.mutate.mockReturnValue(retryReply.promise);
+      const retryTab = fakeTab(tab.document);
+      hooks.open.mockReturnValue(retryTab);
+      commit(SIDEBAR).open?.();
+      expect(hooks.mutate).toHaveBeenCalledTimes(2);
+      expect(commit(SIDEBAR).pending).toBe(true);
+      reply.resolve(URL_A);
+      await Promise.resolve();
+      expect(clicks).toEqual([]);
+      expect(retryTab.closes).toBe(0);
+      expect(commit(SIDEBAR).pending).toBe(true);
+      retryReply.resolve(URL_A);
+      await vi.waitFor(() => {
+        expect(clicks).toEqual([URL_A]);
+      });
+      expect(hooks.toast.error).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
