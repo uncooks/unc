@@ -677,11 +677,16 @@ export function ArtifactImageReview({ src, alt }: { src: string; alt: string }) 
         }}
         // A pin press toggles through its own handler; any press while an upload
         // is in flight keeps the card and hands focus back to the uploading editor.
-        ignoreOutsidePress={(event) =>
-          (event.target instanceof Element &&
-            event.target.closest("[data-artifact-pin]") !== null) ||
-          uploadGate.holdSwitch()
-        }
+        ignoreOutsidePress={(event) => {
+          if (uploadGate.holdSwitch()) {
+            // Don't let the pointer's default focus change undo the upload hold.
+            event.preventDefault();
+            return true;
+          }
+          return (
+            event.target instanceof Element && event.target.closest("[data-artifact-pin]") !== null
+          );
+        }}
         card={{
           body: active?.body ?? "",
           pending: sending,
