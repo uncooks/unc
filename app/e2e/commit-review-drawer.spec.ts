@@ -2162,4 +2162,62 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       Math.abs((await x(longLabel)) - (await x(fileLabel("app/drizzle/migrations/_journal.json")))),
     ).toBeLessThanOrEqual(1);
   });
+
+  // Last in the serial run: it moves the project's default repository.
+  test("after the project's default moves to a sibling, the commit drawer shows branch refs as text", async ({
+    page,
+  }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, seed);
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    const sibling = { repoUrl: "https://github.com/acme/api-next", forgeRepoId: "202" };
+    // The task keeps its commits and its pin to A; the project now defaults
+    // to a sibling, and its current repository is that sibling.
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "pin",
+      projectId,
+      taskId,
+      repoUrl: "https://github.com/acme/api",
+      gitProvider: "github",
+      forgeRepoId: "101",
+    });
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "sibling-default",
+      projectId,
+      ...sibling,
+    });
+    await client.e2e.historicalBranchFixture.mutate({ kind: "scalar", projectId, ...sibling });
+
+    await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
+    await suppressToastPointerEvents(page);
+    await openCommitDrawer(page);
+    const content = page.locator('[data-slot="drawer-content"]');
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
+      "unc/commit-review-454/coordinator",
+    );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    // The sha keeps its link.
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveAttribute(
+      "href",
+      `${sibling.repoUrl}/commit/${SHA}`,
+    );
+
+    // Expanded to the task scope, the base ref is text too.
+    await enterReview(page);
+    await page.getByTestId("diff-scope-task").click();
+    await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
+    await expect(content.getByTestId("commit-drawer-branch").first()).toBeVisible();
+    await expect(content.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api/tree");
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api-next/tree");
+
+    // The separate scope drawer keeps its existing branch links.
+    await page.keyboard.press("Escape");
+    await expect(content).toHaveCount(0);
+    await page.getByTestId("sidebar-git-heading").click();
+    await expect(page.getByTestId("commit-drawer-branch-link").first()).toBeVisible();
+  });
 });
