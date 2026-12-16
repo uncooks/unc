@@ -77,6 +77,17 @@ export const NO_CREDENTIAL_SETTINGS_MESSAGE =
   "Nothing can clone or push to this repository. Set a Git token below, or install the App or add the bot in org integrations.";
 export const AMBIGUOUS_COVERAGE_MESSAGE =
   "More than one integration covers this repository at the same level. Remove one integration's access to this project in org integrations.";
+/** Coverage line of a project remotes form when no integration covers the URL. */
+export const NO_INTEGRATION_COVERS_MESSAGE = "No integration covers this repository.";
+/** Settings callout of a project remote nothing can reach. Remotes carry no token. */
+export const REMOTE_NO_CREDENTIAL_MESSAGE =
+  "Nothing can clone or push to this repository. Give an integration access to it in org integrations.";
+
+/** The copy a project remote's settings callout shows for one problem. */
+export function remoteProblemMessage(problem: ConnectionProblem): string {
+  return problem.code === NO_CREDENTIAL_PROBLEM ? REMOTE_NO_CREDENTIAL_MESSAGE : problem.message;
+}
+
 /** Form-level error when nothing covers a repository and no token was given. */
 export const UNCOVERED_REPOSITORY_MESSAGE =
   "No GitHub App or GitLab bot covers this repository. Install the App or add the bot for it, or enter a personal access token.";

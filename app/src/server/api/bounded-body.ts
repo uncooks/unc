@@ -18,7 +18,7 @@ export class BoundedBodyError extends Error {
  * the whole read has one deadline.
  */
 export async function readBoundedRequestBytes(
-  request: Request,
+  request: Pick<Request, "headers" | "body">,
   limits: { maxBytes: number; timeoutMs?: number },
 ): Promise<Uint8Array<ArrayBuffer>> {
   const declaredLength = request.headers.get("content-length");
@@ -75,7 +75,7 @@ export async function readBoundedRequestBytes(
  * one deadline for the whole read.
  */
 export async function readBoundedRequestBody(
-  request: Request,
+  request: Pick<Request, "headers" | "body">,
   limits: { maxBytes: number; timeoutMs: number },
 ): Promise<string> {
   const bytes = await readBoundedRequestBytes(request, limits);

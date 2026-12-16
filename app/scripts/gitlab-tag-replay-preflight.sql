@@ -1,5 +1,5 @@
 -- With writers stopped, require one original receipt per legacy timestamp-free tag.
-select i.id
+select i.id, i.access_target#>>'{frozen,target,projectId}' as project_id
 from integration_inbox i
 where i.connection_key='forge_staged_fact:v1'
   and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null

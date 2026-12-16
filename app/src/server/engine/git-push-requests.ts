@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
@@ -1114,6 +1115,8 @@ export async function driveGitPush(
   pushId: string,
   options: DriveGitPushOptions,
 ): Promise<GitPushRequestRow | null> {
+  const owner = await loadGitPushRequest(db, pushId);
+  if (owner && (await projectUpgradeHeld(db, owner.projectId))) return owner;
   const witness = createSendWitness();
   return withUnsentDispatchContention(
     "GitPush preparation",
@@ -2778,6 +2781,7 @@ export async function claimGitPushDeadlines(
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];
     for (const row of rows) {
+      if (await projectUpgradeHeld(tx, row.projectId)) continue;
       const [claimed] = await tx
         .update(gitPushRequests)
         .set({

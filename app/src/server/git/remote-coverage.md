@@ -701,3 +701,53 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 ### Release blockers
 
 Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Use the staged hook teardown contract: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
+
+## UI cutover
+
+The client is built on the projectRemotes contract but switches on what the server serves. remoteCutover.surfaces reports four groups from appRouter._def.procedures: remotes (list, get, coverage, probe, probeOnboarding, createForAccount, createOnboarding, add, setDefault), removal (removalPreflight, remove), branchEditing (updateBranch) and recovery (reverify). A group is on only when every procedure in it is mounted. Until then New project, the Projects table, onboarding and Repository & Git settings use the scalar procedures unchanged. The UI does not ship separately: release it only together with the mount and the e2e reruns below.
+
+- **Switch.** Mounting projectRemotes in the served record of trpc/router.ts is the only switch. There is no flag and no NODE_ENV gate. Every write forces a fresh surfaces read as its last await before sending, and sends only if the form, draft and path that started it are still current. On a mismatch it sends nothing and shows the stale notice. Remounted forms then use the served contract.
+- **Scalar retirement in the same release.** surfaces detects capability; it does not fence writes. A tab loaded before the switch can still call the scalar procedures. Retire every scalar Git route at the same offline switch, together with its token reads and secret writes:
+  - project.probeRepository;
+  - project.repositoryCoverage;
+  - the Git fields of project.createForAccount, including the onboarding intent it carries;
+  - project.update repository URL, default branch and git token replacement.
+
+  After that, a stale scalar write fails with NOT_FOUND instead of writing the old shape. Keep the non-Git fields of project.update.
+
+- **Account PAT listing.** Ordinary forms never ask for a token. A PAT reaches a project only through account PAT management with an explicit grant. Org Integrations must list the account PATs and focus the one named by a connection's integrationId. Re-verify this on the mounted router with the e2e case "a PAT-backed remote's Connection Open → opens its integration". Onboarding keeps its PAT step and sends the sealed token only for the PAT source.
+- **Integration signals.** Coverage reads refetch on mount, on focus and after a denial (staleTime 0), so returning from Integrations shows the new answer. No user signal is published when an integration's grants change, or when it is installed, suspended, revoked or deleted. Publish projectChanged for affected projects on both grant and lifecycle changes before cross-tab live updates can be relied on.
+- **removal gate.** Mount removalPreflight and remove only after every claim writer locks project before remote/task and rechecks attachment (see Release blockers). The dialog treats preflight as advisory. A stale answer (CONFLICT or PRECONDITION_FAILED) starts one recovery per dialog session: a fresh get, then at most one preflight at the returned version. Check again repeats that recovery on request.
+- **branchEditing gate.** The staged save checks the exact repository and branch and rechecks authority. Deploy compatible replicas and runtimes together and verify the mounted save before enabling branch editing. The branch editor is built and tested against the typed contract but stays read-only until branchEditing is on.
+- **Playbook eligibility.** Listing and installation use attachment metadata. At offline cutover switch mountedMetadataMode from pre-cutover (scalar fallback only with no remote history) to remote-only. Verify both operations against the mounted router after first attach, disconnection, last removal and reattachment. Only attachment counts, not readiness.
+- **Recovery.** Mount reverify only with authenticated conflict producers, reconciled evidence and matching socket owners. Check the reviewed identity with admin and member accounts. Refresh project and connection views without replaying work.
+- **Per-remote hooks and Forge.** Settings show one connection per remote. They send no scalar hook or Forge request for a non-default remote. Webhook and Forge actions per remote come with their repository-scoped server contracts.
+- **Rollback boundary.** Before the first write through the new contract, rolling back means redeploying without the mount; the UI then returns to the scalar path. Any new-path write ends that window: a create with or without Git, a first attach, an add, a default change, a branch save, identity verification or a removal. After one, the scalar fields no longer describe the project (there is no scalar mirror), so roll forward instead.
+
+### Verification at cutover
+
+Fixture lanes run on every build. They stub the projectRemotes contract in the browser and prove client behaviour only:
+
+- e2e/project-settings.spec.ts, its remotes describe block;
+- e2e/onboarding-remote-fixtures.spec.ts.
+
+Convert them to the mounted router at cutover and retire e2e/helpers/remote-fixtures.ts with them. Keep their assertions.
+
+Mandatory at cutover, against the mounted router:
+
+- The live lane, on its own instance: `pnpm test:e2e project-remotes-cutover.spec.ts`. It intercepts nothing, uses real Git (UNC_E2E_REAL_GIT=1), and fails setup unless the real surfaces report remotes and removal. Its updateBranch case requires branchEditing. Add a CI step in shard 1 after the onboarding remote fixtures step: `unset PLAYWRIGHT_BASE_URL; pnpm test:e2e project-remotes-cutover.spec.ts`.
+- e2e/onboarding-first-run.spec.ts, with its legacy assertions moved to the served contract. Keep the URL sanitization, the no-secret check and the second-tab race.
+- The PAT Connection Open case above.
+
+The remaining gates are not covered by any lane: Release blockers, the removal, recovery and branchEditing gates, playbook eligibility, integration signals and scalar retirement.
+
+### Legacy removal points
+
+Remove these after the scalar retirement above:
+
+- components/project-settings-repository.tsx: RepositoryRows, RepoAttachForm with AttachConfirmDialog and localAttachErrors, GitTokenForm and the legacy branch of ProjectSettingsRepository. ProjectConnectionRow, BranchNameTemplateField and WebhookRow stay.
+- components/project-create-form.tsx: the scalar normal and onboarding paths (probeRepository, createForAccount, GitTokenRow and PAT sealing in normal mode).
+- components/onboarding-git.tsx: the scalar branch of continueWithRepository (project.probeRepository).
+- components/repository-fields.tsx: the legacy branch of useRepositoryCoverage.
+- contexts/user-ui-events.tsx, app/onboarding/page.tsx and onboarding-git.tsx: project.repositoryCoverage invalidations.
+- Once no rollback is possible: hooks/use-remote-surfaces.ts, components/repository-cutover.tsx, the remoteCutover router and every surfaces check.

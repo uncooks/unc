@@ -51,6 +51,13 @@ type InlineEditProps<R> = {
       queue?: AsyncWriteQueue;
       /** Approve, cancel, or hand off a submission before starting the remote write. */
       requestSave?: (value: string, decide: (approved: boolean) => void) => void;
+      /**
+       * Whether a draft exists: from the first edit until it saves or is
+       * discarded. A draft kept through a failed save, or past focus moving to
+       * the Save check and on out, still counts. Reported on each change, and
+       * to each new callback; pass a stable one.
+       */
+      onDraftChange?: (drafting: boolean) => void;
       onSave?: never;
       onChange?: never;
     }
@@ -66,6 +73,7 @@ type InlineEditProps<R> = {
       validate?: never;
       queue?: never;
       requestSave?: never;
+      onDraftChange?: never;
     }
 );
 
@@ -105,6 +113,7 @@ export function InlineEdit<R>({
   validate,
   queue,
   requestSave,
+  onDraftChange,
   onChange,
   onBlur,
   id,
@@ -151,6 +160,10 @@ export function InlineEdit<R>({
     keepOnBlur: boolean;
   }>();
   const saveRequest = React.useRef<{ value: string } | null>(null);
+  const drafting = remoteDraft !== undefined;
+  React.useEffect(() => {
+    onDraftChange?.(drafting);
+  }, [drafting, onDraftChange]);
   const shown = save ? (remoteDraft?.value ?? remote.value) : controlled ? value : draft;
   const dirty = save ? normalize(shown) !== remote.value : !controlled && draft !== value;
   const error = dirty ? (validate?.(shown) ?? null) : null;
