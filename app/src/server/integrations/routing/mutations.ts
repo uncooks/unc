@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  frozenForgeDestination,
   lockRemoteRouting,
   prepareForgeRoutingWinner,
   readFrozenForgeOwner,
@@ -155,10 +156,11 @@ export async function lockOriginalDestination(
   // Root-owned provider prefixes may batch project locks until all fences return.
   if (
     staged?.stagingAuthority !== undefined &&
-    !(await checkStagedMutationAuthority(
+    !(await checkStagedOriginalDestination(
       tx,
+      input.inbox,
       staged.inbox,
-      staged.stagingAuthority ?? null,
+      staged.stagingAuthority,
       input.projectId,
     ))
   )
@@ -289,6 +291,37 @@ export async function checkStagedMutationAuthority(
     }) ?? true
   );
 }
+
+/** A taskless Forge edit or retraction can affect only its exact frozen destination. */
+async function checkStagedOriginalDestination(
+  tx: Tx,
+  original: InboxOccurrence,
+  staged: InboxOccurrence,
+  authority: JsonValue | null,
+  projectId?: string,
+): Promise<boolean> {
+  const remote = remoteRoutingEvidence(original);
+  if (remote) {
+    if (projectId === undefined) {
+      const owner = await readFrozenForgeOwner(tx, original);
+      if (owner && "refused" in owner) return false;
+      projectId = owner?.task.projectId ?? remote.routing.createProjectId ?? undefined;
+    }
+    if (!projectId) return false;
+    const stagedRemote = remoteRoutingEvidence(staged);
+    const destination = frozenForgeDestination(remote, projectId);
+    const stagedDestination = stagedRemote && frozenForgeDestination(stagedRemote, projectId);
+    if (
+      !destination ||
+      !stagedDestination ||
+      stagedDestination.anchor.remoteId !== destination.anchor.remoteId ||
+      stagedDestination.activationEpoch !== destination.activationEpoch
+    )
+      return false;
+  }
+  return checkStagedMutationAuthority(tx, staged, authority, projectId);
+}
+
 async function subjectLock(tx: Tx, inbox: InboxOccurrence) {
   if (!inbox.subjectKey) return;
   await lockRemoteRouting(tx, inbox);
@@ -314,6 +347,7 @@ export async function readOriginalSubjectProjection(
   original: InboxOccurrence,
   deliveryId: string,
   subject: Subject,
+  projectId?: string,
 ) {
   const stored = await loadEffectiveInboxByDeliveryId(tx, deliveryId);
   if (stored)
@@ -412,7 +446,7 @@ export async function readOriginalSubjectProjection(
     try {
       if (
         stagingAuthority !== undefined &&
-        !(await checkStagedMutationAuthority(tx, staged, stagingAuthority))
+        !(await checkStagedOriginalDestination(tx, original, staged, stagingAuthority, projectId))
       )
         throw new RoutingRefusal("staged_sender_ineligible");
       await authorizeUnroutedActor(tx, { inbox: staged }, false);
@@ -541,13 +575,18 @@ export async function prepareOriginalSubject(
 const preparedOriginalSubjects = new WeakMap<Tx, Map<string, Subject>>();
 
 /** Caller holds routing keys, before acquiring any pending-input owner lock. */
-export async function lockOriginalSubject(tx: Tx, inbox: InboxOccurrence, delivery: InboxDelivery) {
+export async function lockOriginalSubject(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  delivery: InboxDelivery,
+  projectId?: string,
+) {
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return true;
   await subjectLock(tx, inbox);
   const slot = await readSubject(tx, inbox);
   if (slot && provisionalForgeSubject(inbox, slot)) {
-    const projection = await readOriginalSubjectProjection(tx, inbox, delivery.id, slot);
+    const projection = await readOriginalSubjectProjection(tx, inbox, delivery.id, slot, projectId);
     if (projection.slot.tombstone) return false;
     const staged = stagedRoutingSource(inbox);
     if (

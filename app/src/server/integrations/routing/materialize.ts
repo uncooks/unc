@@ -298,7 +298,7 @@ export async function materializeIntegrationTask(
     { projectId: revision.projectId, createdBy: revision.runAsUserId },
     channelDestinations,
   );
-  if (!(await lockOriginalSubject(tx, inbox, delivery))) {
+  if (!(await lockOriginalSubject(tx, inbox, delivery, revision.projectId))) {
     await settleRoutingDelivery(tx, delivery, "ignored", "tombstoned");
     return null;
   }

@@ -34,6 +34,7 @@ import {
 } from "@/server/integrations/routing/metadata-authority";
 import {
   createIntegrationDeliveryJob,
+  planRouting,
   processIntegrationDelivery,
   processStagedForgeDelivery,
 } from "@/server/integrations/routing/processor";
@@ -2596,6 +2597,86 @@ describePostgres("remote webhook transport", () => {
         expect(await first.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: task.id }]);
         expect(await aliases()).toHaveLength(1);
         expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["edited", "a"],
+      ["deleted", "a"],
+      ["edited", "b"],
+    ] as const)(
+      "projects an out-of-order B %s mutation only for its frozen destination (original %s)",
+      async (action, projectId) => {
+        const { a, b } = await splitCredentials();
+        const originalText = "@unc implement the original checklist";
+        const editText = "@unc implement the amended checklist";
+        const raw = comment(991, 990, originalText);
+        expect(
+          (
+            await signedDirect(b, "destination-mutation-first", {
+              ...raw,
+              action,
+              comment: {
+                id: 990,
+                body: action === "edited" ? editText : originalText,
+                updated_at: "2026-10-20T10:01:00.000Z",
+                user: actor,
+              },
+              ...(action === "edited" ? { changes: { body: { from: originalText } } } : {}),
+            })
+          ).status,
+        ).toBe(200);
+        const mutation = must((await deliveries())[0], "B-only mutation");
+        expect(mutation.createProjectId).toBe("b");
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)).toMatchObject({
+          status: "settled",
+          decision: "followup",
+        });
+        const slots = await first.db.select().from(integrationSubjects);
+        expect(slots).toMatchObject([{ taskId: null, tombstone: action === "deleted" }]);
+        if (action === "edited")
+          expect(slots[0]?.winningContent?.text).toContain("amended checklist");
+
+        const signed =
+          projectId === "a"
+            ? signedNative("destination-original-second", raw)
+            : signedDirect(b, "destination-original-second", raw);
+        expect((await signed).status).toBe(200);
+        const original = must(
+          (await deliveries()).find(({ id }) => id !== mutation.id),
+          "original",
+        );
+        expect(original.createProjectId).toBe(projectId);
+        const kept = projectId === "a" ? "original checklist" : "amended checklist";
+        const ignored = projectId === "a" ? "amended checklist" : "original checklist";
+        const preview = await first.db.transaction((tx) =>
+          planRouting(tx, original, { dryRun: true }),
+        );
+        expect(preview).toMatchObject({ decision: "created", candidate: { projectId } });
+        expect(preview.renderedIntent?.content?.text).toContain(kept);
+        expect(preview.renderedIntent?.content?.text).not.toContain(ignored);
+
+        let applications = 0;
+        await processStagedForgeDelivery(second.db, original.id, {
+          beforeCreateApplication: async () => {
+            applications++;
+            expect(await first.db.select().from(integrationSubjects)).toEqual(slots);
+          },
+        });
+        expect((await deliveries()).find(({ id }) => id === original.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          reason: null,
+        });
+        expect(applications).toBe(1);
+        const task = await assertCreated(projectId === "a" ? a : b);
+        expect(task.content).toContain(kept);
+        expect([task.title, task.brief, task.content].join("\n")).not.toContain(ignored);
+        expect(await first.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: task.id }]);
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
       },
     );
 

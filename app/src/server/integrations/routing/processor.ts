@@ -464,6 +464,7 @@ async function routeLateForgeOwner(db: AppDb, context: RoutingStageContext, task
     ...context.delivery.routingTrace.slice(-63),
     { step: "authority", reason: "late_forge_owner" },
   ];
+  if (await prepareOriginalSubject(db, context)) return;
   if (!context.createOnly) {
     if (await routeExistingClaims(db, context)) return;
     if ((await routeFollowUpLoops(db, context)).handled) return;

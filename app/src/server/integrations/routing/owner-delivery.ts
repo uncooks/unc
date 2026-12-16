@@ -55,6 +55,7 @@ import {
   lockOriginalSubject,
   handoffOriginalSubject,
   lockOriginalDestination,
+  readOriginalSubjectProjection,
   readSubject,
 } from "./mutations";
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
@@ -355,7 +356,7 @@ export async function commitRoutingOwnerInput(
     profile,
     profile.claim,
   );
-  if (!(await lockOriginalSubject(tx, context.inbox, live))) {
+  if (!(await lockOriginalSubject(tx, context.inbox, live, profile.task.projectId))) {
     // The reopen already attached this delivery's documents; their notices stay owed.
     if (reopenedOwner)
       await reserveDocumentAttachmentNoticesInTransaction(
@@ -666,7 +667,7 @@ export async function applyRoutingOwnerInTransaction(
     throw new RoutingRefusal("remote_forge_reopen_unsupported");
   // Refusal and the commit-time tombstone keep their own reasons over an empty message.
   const emptyCheck =
-    "refused" in principal || (await isTombstonedSubject(tx, context.inbox))
+    "refused" in principal || (await isTombstonedSubject(tx, context, profile.task.projectId))
       ? undefined
       : context.inbox;
   const taskSnapshot =
@@ -941,8 +942,13 @@ export async function routeToOwner(
 }
 
 /** Unlocked hint only; `lockOriginalSubject` at commit stays authoritative. */
-async function isTombstonedSubject(tx: Tx, inbox: InboxOccurrence) {
+async function isTombstonedSubject(tx: Tx, context: RoutingStageContext, projectId: string) {
+  const { inbox, delivery } = context;
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return false;
-  return (await readSubject(tx, inbox))?.tombstone === true;
+  const slot = await readSubject(tx, inbox);
+  if (!slot?.tombstone) return false;
+  if (!remoteRoutingEvidence(inbox)) return true;
+  return (await readOriginalSubjectProjection(tx, inbox, delivery.id, slot, projectId)).slot
+    .tombstone;
 }
