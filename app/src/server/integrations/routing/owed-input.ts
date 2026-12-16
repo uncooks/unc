@@ -42,6 +42,7 @@ export async function retainMailAdmission(
     originalUserId?: string;
     reopen?: boolean;
     replace?: PendingInputDispatchGuard | null;
+    correctionSource?: InboxOccurrence;
   },
   inbox: InboxOccurrence,
   staged?: InboxOccurrence,
@@ -117,6 +118,12 @@ export async function retainMailAdmission(
     stagedSource: staged?.accessTarget,
     stagedActor: staged?.actor,
   };
+  if (!previous && !claim && input.originalId && input.correctionSource) {
+    const source = input.correctionSource;
+    if (source.id !== original.inboxId || source.subjectKey !== inbox.subjectKey)
+      throw new RoutingRetry("subject_changed");
+    obligation.targetProof = await correctionTarget(tx, entry, obligation, source);
+  }
   if (previous) {
     // Transfer the new payload into the existing order slot, not the queue tail.
     await tx.delete(mail).where(eq(mail.id, entry.id));
@@ -450,6 +457,58 @@ export async function carryMail(tx: Tx, taskId: string, cycle: number) {
   await wakeMailHead(tx, taskId);
 }
 
+/** Only this subject's own canonical cycle can attest an earlier push. The
+ * correction has its own acceptance clock and slot, even if the original
+ * has already left pending input. Rebuild the proof from live evidence. */
+async function correctionTarget(
+  tx: Tx,
+  entry: Slot,
+  basis: ForgeMailObligation,
+  source: InboxOccurrence,
+) {
+  const { taskFollowupCycleOwners: cycles } = await import("@/server/db/schema");
+  const [applied] = await tx
+    .select({ slot: mail, eventId: cycles.reopenedEventId })
+    .from(mail)
+    .innerJoin(cycles, and(eq(cycles.taskId, mail.taskId), eq(cycles.cycle, basis.cycle)))
+    .where(
+      and(
+        eq(mail.taskId, entry.taskId),
+        sql`${mail.presentation}#>>'{obligation,originalId}'=${basis.originalId}`,
+        sql`${mail.presentation}#>>'{obligation,targetProof,eventId}'=${cycles.reopenedEventId}`,
+      ),
+    )
+    .orderBy(mail.sequence)
+    .limit(1);
+  const old = applied?.slot.presentation?.obligation;
+  const prior = old?.targetProof;
+  if (!applied || !old || !prior) return;
+  if (
+    old.claim ||
+    old.cycle !== basis.cycle ||
+    old.revisionId !== basis.revisionId ||
+    old.originalUserId !== basis.originalUserId ||
+    prior.originalId !== basis.originalId ||
+    prior.taskId !== entry.taskId ||
+    prior.slotId !== applied.slot.id
+  )
+    throw new RoutingRefusal("owner_changed");
+  const { resolveRetainedForgeOwner } = await import("../forge/routing-types");
+  const live = await resolveRetainedForgeOwner(tx, source, undefined);
+  if (live && "taskId" in live && live.taskId === entry.taskId) return;
+  const issue = await mailTargetIssuer(
+    tx,
+    entry.taskId,
+    prior.launchEpoch,
+    prior.launchEpoch,
+    prior.head,
+    applied.eventId,
+  );
+  const proof = await issue?.(entry.id, basis.originalId, source, prior);
+  if (!proof) throw new RoutingRefusal("owner_changed");
+  return proof;
+}
+
 /** The reopen still owns the task at its old epoch. Persist only the exact
  * push and artifact this slot can prove before that epoch advances. */
 export async function recordMailAdoption(
@@ -459,10 +518,47 @@ export async function recordMailAdoption(
   head: string,
   eventId: string,
 ) {
+  const issue = await mailTargetIssuer(tx, taskId, epoch - 1, epoch, head, eventId);
+  if (!issue) return;
+  const rows = await tx
+    .select()
+    .from(mail)
+    .where(
+      and(
+        eq(mail.taskId, taskId),
+        sql`presentation->'obligation' is not null and (drained_at is null or exists(select from pending_agent_inputs p where p.task_id=${taskId} and p.integration_delivery_id=task_input_mailbox.delivery_id))`,
+      ),
+    );
+  for (const row of rows) {
+    const basis = row.presentation?.obligation;
+    if (!basis || basis.claim || !row.presentation) continue;
+    const [original] = await tx
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.id, basis.originalId));
+    const source = original && (await loadEffectiveInbox(tx, original));
+    if (!source) continue;
+    const targetProof = await issue(row.id, basis.originalId, source, basis.targetProof);
+    if (!targetProof) continue;
+    await tx
+      .update(mail)
+      .set({ presentation: { ...row.presentation, obligation: { ...basis, targetProof } } })
+      .where(eq(mail.id, row.id));
+  }
+}
+
+async function mailTargetIssuer(
+  tx: Tx,
+  taskId: string,
+  currentEpoch: number,
+  epoch: number,
+  head: string,
+  eventId: string,
+) {
   const { gitPushRequests, artifacts } = await import("@/server/db/schema");
   const { forgePayloadSchema } = await import("../forge/contracts");
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
-  if (!task?.codeTarget || !task.remoteId || task.codeTargetEpoch + 1 !== epoch) return;
+  if (!task?.codeTarget || !task.remoteId || task.codeTargetEpoch !== currentEpoch) return;
   const [push] = await tx
     .select()
     .from(gitPushRequests)
@@ -482,62 +578,53 @@ export async function recordMailAdoption(
     push.codeTargetEpoch === null
   )
     return;
-  const rows = await tx
-    .select()
-    .from(mail)
-    .where(
-      and(
-        eq(mail.taskId, taskId),
-        sql`presentation->'obligation' is not null and (drained_at is null or exists(select from pending_agent_inputs p where p.task_id=${taskId} and p.integration_delivery_id=task_input_mailbox.delivery_id))`,
-      ),
-    );
-  for (const row of rows) {
-    const basis = row.presentation?.obligation;
-    if (!basis || basis.claim || !row.presentation) continue;
-    const [original] = await tx
-      .select()
-      .from(deliveries)
-      .where(eq(deliveries.id, basis.originalId));
-    const source = original && (await loadEffectiveInbox(tx, original));
-    if (!source) continue;
+  const remoteId = task.remoteId;
+  const pushEpoch = push.codeTargetEpoch;
+  return async (
+    slotId: string,
+    originalId: string,
+    source: InboxOccurrence,
+    prior: ForgeMailObligation["targetProof"],
+  ) => {
     const payload = forgePayloadSchema.safeParse(source.payload).data;
-    if (!payload || !("target" in payload) || payload.target.kind !== "pr") continue;
+    if (!payload || !("target" in payload) || payload.target.kind !== "pr") return;
     const number = payload.target.number;
     const [artifact] = await tx
       .select()
       .from(artifacts)
       .where(
-        and(eq(artifacts.taskId, taskId), eq(artifacts.prNumber, number), eq(artifacts.type, "pr")),
+        and(
+          eq(artifacts.taskId, taskId),
+          eq(artifacts.prNumber, number),
+          eq(artifacts.type, "pr"),
+          prior ? eq(artifacts.id, prior.artifactId) : undefined,
+        ),
       );
     if (
       !artifact ||
       artifact.refData.headBranch !== push.branch ||
       artifact.refData.headSha !== head
     )
-      continue;
-    const prior = basis.targetProof;
-    if (!prior && push.codeTargetEpoch !== task.codeTargetEpoch) continue;
+      return;
+    if (prior ? prior.pushId !== push.id || prior.epoch !== pushEpoch : pushEpoch !== currentEpoch)
+      return;
     const { resolveRetainedForgeOwner } = await import("../forge/routing-types");
     const resolved = await resolveRetainedForgeOwner(tx, source, undefined, prior);
-    if (!resolved || !("taskId" in resolved) || resolved.taskId !== taskId) continue;
-    const targetProof = {
+    if (!resolved || !("taskId" in resolved) || resolved.taskId !== taskId) return;
+    return {
       taskId,
       projectId: task.projectId,
-      remoteId: task.remoteId,
-      slotId: row.id,
-      originalId: basis.originalId,
+      remoteId,
+      slotId,
+      originalId,
       pushId: push.id,
       branch: push.branch,
       head,
       artifactId: artifact.id,
       number,
-      epoch: push.codeTargetEpoch,
+      epoch: pushEpoch,
       launchEpoch: epoch,
       eventId,
     };
-    await tx
-      .update(mail)
-      .set({ presentation: { ...row.presentation, obligation: { ...basis, targetProof } } })
-      .where(eq(mail.id, row.id));
-  }
+  };
 }

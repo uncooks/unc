@@ -1765,11 +1765,26 @@ describePostgres("remote webhook transport", () => {
         }),
         context(),
       );
+      return async (startedDeliveryId: string, stateSequence: number) => {
+        await handleRuntimeSignal(
+          identifiedRuntimeSignal({
+            ...identity,
+            type: "AgentStateChanged",
+            stateSequence,
+            turnEpoch: stateSequence - 2,
+            state: { newState: "working" },
+            startedDeliveryId,
+          }),
+          context(),
+        );
+      };
     }
 
     const resolverMailScenarios = [
       "open",
       "reopen",
+      "post-start edit",
+      "post-start changed head",
       "checkout before drain",
       "checkout before dispatch",
       "different checkout",
@@ -1849,6 +1864,7 @@ describePostgres("remote webhook transport", () => {
           );
           await finishClose(taskId);
         }
+        const postStart = mode === "post-start edit" || mode === "post-start changed head";
         const text = "@unc implement this follow-up";
         const payload = prComment(702, text);
         expect((await signedDirect(b, "resolver-follow", payload)).status).toBe(200);
@@ -1863,6 +1879,8 @@ describePostgres("remote webhook transport", () => {
             epoch: 0,
             launchEpoch: 1,
           });
+        }
+        const edit = async () => {
           expect(
             (
               await signedDirect(b, "resolver-edit", {
@@ -1879,12 +1897,17 @@ describePostgres("remote webhook transport", () => {
             ).status,
           ).toBe(200);
           await deferredPostCommitWork.run([], () => processPending());
+        };
+        if (mode !== "open" && !postStart) {
+          const original = must((await first.db.select().from(taskInputMailbox))[0], "original");
+          await edit();
           const edited = await first.db.select().from(taskInputMailbox);
           expect(edited, await reportDeliveries()).toHaveLength(1);
           expect(edited[0]?.id).toBe(original.id);
           expect(edited[0]?.deliveryId).not.toBe(original.deliveryId);
           expect(edited[0]?.payload).toContain("edited text");
         }
+        const started = postStart ? await confirmReopenCheckout(taskId, headSha) : null;
         if (mode === "checkout before drain") await confirmReopenCheckout(taskId, headSha);
         const before = operations.length;
         await drainStagedHead();
@@ -1893,10 +1916,10 @@ describePostgres("remote webhook transport", () => {
           .from(pendingAgentInputs)
           .where(eq(pendingAgentInputs.kind, "integration_delivery"));
         expect(mail, await reportDeliveries()).toHaveLength(1);
-        expect(mail[0]?.payload).toContain(mode === "open" ? text : "edited text");
+        expect(mail[0]?.payload).toContain(mode === "open" || postStart ? text : "edited text");
         expect(
           operations.slice(before).filter(({ op }) => op.type === "getCollaboratorPermission"),
-        ).toHaveLength(mode === "open" ? 1 : 2);
+        ).toHaveLength(mode === "open" || postStart ? 1 : 2);
         if (mode === "unrelated epoch")
           await first.db.update(tasks).set({ codeTargetEpoch: 2 }).where(eq(tasks.id, taskId));
         if (mode === "checkout before dispatch" || mode === "different checkout") {
@@ -1904,7 +1927,7 @@ describePostgres("remote webhook transport", () => {
             taskId,
             mode === "different checkout" ? "e".repeat(40) : headSha,
           );
-        } else if (mode !== "checkout before drain")
+        } else if (!postStart && mode !== "checkout before drain")
           await first.db
             .update(agents)
             .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
@@ -1923,7 +1946,63 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         } else {
           expect(inputFrames).toHaveLength(1);
-          expect(inputFrames[0]).toContain(mode === "open" ? text : "edited text");
+          expect(inputFrames[0]).toContain(mode === "open" || postStart ? text : "edited text");
+        }
+        if (started) {
+          const consume = async (sequence: number) => {
+            const [pending] = await first.db.select().from(pendingAgentInputs);
+            const guard = pending?.dispatchGuard;
+            if (guard?.kind !== "integration_input" || !guard.attempt)
+              throw new Error("Missing frame");
+            await started(guard.attempt.attemptId, sequence);
+            expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          };
+          await consume(3);
+          if (mode === "post-start changed head")
+            await first.db
+              .update(tasks)
+              .set({ codeTargetRemoteHeadSha: "d".repeat(40) })
+              .where(eq(tasks.id, taskId));
+          await edit();
+          const slots = await first.db
+            .select()
+            .from(taskInputMailbox)
+            .orderBy(taskInputMailbox.sequence);
+          if (mode === "post-start changed head") {
+            expect(slots).toHaveLength(1);
+            expect(inputFrames).toHaveLength(1);
+            return;
+          }
+          expect(slots, await reportDeliveries()).toHaveLength(2);
+          const correction = must(slots[1], "correction");
+          expect(correction.presentation?.obligation?.targetProof).toMatchObject({
+            slotId: correction.id,
+            originalId: slots[0]?.deliveryId,
+            epoch: 0,
+            launchEpoch: 1,
+            eventId: slots[0]?.presentation?.obligation?.targetProof?.eventId,
+          });
+          await drainStagedHead();
+          await deferredPostCommitWork.run([], () =>
+            dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
+              throwOnDirectFailure: true,
+            }),
+          );
+          expect(inputFrames).toHaveLength(2);
+          expect(inputFrames[1]).toContain("source message edited: edited text");
+          await consume(4);
+          await edit();
+          const unrelated = await signedDirect(
+            b,
+            "unrelated-comment",
+            prComment(703, "@unc check this PR"),
+          );
+          expect(unrelated.status).toBe(200);
+          await deferredPostCommitWork.run([], () => processPending());
+          expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(2);
+          expect(
+            await createStagedForgeMailboxJob(second.db).claim(second.db, { limit: 1 }),
+          ).toEqual([]);
         }
       },
     );

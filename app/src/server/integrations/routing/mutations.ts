@@ -1082,6 +1082,16 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     });
     return true;
   }
+  const admission = snapshot && subjectRoutingBasis(snapshot);
+  const correctionSource =
+    owner?.codeTarget &&
+    remoteRoutingEvidence(inbox) &&
+    !admission?.claimId &&
+    decisionOriginal &&
+    admission?.originalId === decisionOriginal.id
+      ? await loadEffectiveInboxByDeliveryId(db, decisionOriginal.id)
+      : undefined;
+  const sourceWitness = correctionSource ? await prepareRoutingWitness(db, correctionSource) : null;
   let documentAttachments = emptyHumanTextAttachments();
   const sameSlot = (slot?: Subject) =>
     slot?.connectionKey === snapshot?.connectionKey &&
@@ -1123,7 +1133,27 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     let userId: string | undefined;
     let sourceAuthorization: RoutingSourceAuthorization | undefined;
     let stagingAuthority: JsonObject | undefined;
+    let originalUserId: string | undefined;
     if (owner) {
+      if (correctionSource) {
+        const access = await lockOriginalDestination(tx, {
+          inbox: correctionSource,
+          projectId: owner.projectId,
+          stage: "mutation",
+          machineUserId: owner.createdBy,
+          subscriptionId: decisionOriginal?.selectedSubscriptionId ?? undefined,
+        });
+        if (!("refused" in access)) {
+          const author = await authorizeRoutingActor(
+            tx,
+            correctionSource,
+            owner.projectId,
+            owner.createdBy,
+            sourceWitness,
+          );
+          if (!("refused" in author)) originalUserId = author.userId;
+        }
+      }
       delivery.destinationProjectId = owner.projectId;
       const destination = { inbox, projectId: owner.projectId, stage: "mutation" };
       await lockRoutingAuthorityFences(tx, [
@@ -1565,6 +1595,8 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (remote && input?.mailboxId && slot.canonicalDeliveryId) {
       const basis = subjectRoutingBasis(slot);
       if (!basis?.revisionId) throw new RoutingRefusal("owner_unauthorized");
+      if (correctionSource && (!originalUserId || originalUserId !== basis.originalUserId))
+        throw new RoutingRefusal("context_only");
       const { retainMailAdmission } = await import("./owed-input");
       input.mailboxId = await retainMailAdmission(
         tx,
@@ -1575,6 +1607,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           claimId: basis.claimId,
           delivery: live,
           originalId: slot.canonicalDeliveryId,
+          correctionSource,
           originalUserId: basis.originalUserId,
           reopen: basis.reopen,
           replace: removed ? pending?.dispatchGuard : null,
