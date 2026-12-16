@@ -3982,9 +3982,9 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.db.select().from(providerEventReceipts)).toMatchObject([
       { eventKind: "pull_request_closed", resolution: "ignored" },
     ]);
-    expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
-      { status: "pending", dueAt: expect.any(Date) },
-    ]);
+    const polls = await f.db.select().from(integrationInboxDeliveries);
+    expect(polls).toMatchObject([{ status: "pending" }]);
+    expect(polls[0]?.dueAt).toBeInstanceOf(Date);
     await f.db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, id));
     const repoll = async () => {
       await writer.query(
