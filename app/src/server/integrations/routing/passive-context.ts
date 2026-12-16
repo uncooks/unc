@@ -159,6 +159,8 @@ export async function tryRecordOwnedSourceContext(
     await lockRemoteRouting(tx, inbox);
     const canonical = await readFrozenForgeOwner(tx, inbox);
     if (canonical && "refused" in canonical) throw new RoutingRefusal(canonical.refused);
+    if (context.lateForgeOwnerTaskId && canonical?.taskId !== context.lateForgeOwnerTaskId)
+      throw new RoutingRefusal("owner_changed");
     if ((await classifySelfActivity(tx, inbox)) || (await isRoutingRootEcho(tx, inbox)))
       return false;
     const profile = selected ?? (await findOwnedChannelContextProfile(tx, inbox));

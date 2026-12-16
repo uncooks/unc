@@ -1,4 +1,5 @@
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
+import { isStagedForgeDelivery } from "./delivery-lane";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { withWakeBotDelivery, claimWakeBotDelivery, readWakeBotPrincipal } from "./wake-bots";
 import { isAuthorizedAddress } from "./address";
@@ -57,6 +58,7 @@ export async function routeRearmedIntegrationInput(
   context: RoutingStageContext,
 ): Promise<boolean> {
   const { inbox, delivery } = context;
+  if (isStagedForgeDelivery(inbox)) throw new RoutingRefusal("remote_forge_rearm_unsupported");
   const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
   const [task] = delivery.taskId
     ? await db.select().from(tasks).where(eq(tasks.id, delivery.taskId))

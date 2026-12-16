@@ -69,7 +69,7 @@ import { resolveTaskChannelDestinations } from "./channel-destinations";
 import type { PreparedTaskChannelDestinations } from "./channel-destinations";
 import { findRoutingHolder, lockRoutingKeys } from "./claims";
 import { linkDeliveryAttachments } from "./attachments";
-import { RoutingRetry, RoutingRefusal, settleRoutingDelivery } from "./settlement";
+import { RoutingRefusal, settleRoutingDelivery } from "./settlement";
 import { businessDedupeKey } from "./holder-keys";
 export type RoutingRevision = typeof projectLoopRevisions.$inferSelect;
 export class RoutingHolderHandoff extends Error {
@@ -120,15 +120,29 @@ export async function probeMaterializationHolder(
   tx: Tx,
   input: { inbox: InboxOccurrence; revision: RoutingRevision; intent: RenderedIntent },
 ): Promise<IntegrationScopedKey[]> {
-  const canonicalOwner = await readFrozenForgeOwner(tx, input.inbox);
-  if (canonicalOwner && "refused" in canonicalOwner)
-    throw new RoutingRefusal(canonicalOwner.refused);
-  if (canonicalOwner) throw new RoutingRetry("holder_changed");
+  await checkForgeCreateOwner(tx, input.inbox);
   const keys = materializationKeys(input.inbox, input.revision, input.intent);
   await lockRoutingKeys(tx, keys);
   const holder = await findRoutingHolder(tx, keys, input.inbox.accountId, input.inbox);
   if (holder.length) throw new RoutingHolderHandoff(holder.map((claim) => claim.id));
   return keys;
+}
+
+export class LateForgeOwnerHandoff extends Error {
+  constructor(readonly taskId: string) {
+    super("late_forge_owner");
+  }
+}
+
+/** Caller holds the repository arbitration locks, including on the final create path. */
+export async function checkForgeCreateOwner(tx: Tx, inbox: InboxOccurrence) {
+  const evidence = remoteRoutingEvidence(inbox);
+  if (!evidence) return;
+  const owner = await readFrozenForgeOwner(tx, inbox);
+  if (!owner) return;
+  if ("refused" in owner) throw new RoutingRefusal(owner.refused);
+  if (evidence.routing.owner) throw new RoutingRefusal("owner_unauthorized");
+  throw new LateForgeOwnerHandoff(owner.taskId);
 }
 
 /** Authority and delivery are locked by the caller; all creation is rolled back on refusal. */
@@ -349,7 +363,7 @@ export async function materializeIntegrationTask(
       source: getIntegrationProvider(inbox.provider).source,
       workflowId: workflow.id,
       runtimeId: runtime.runtime.id,
-      autoStartRequestedAt: new Date(),
+      autoStartRequestedAt: remote ? null : new Date(),
       labelId: revision.labelId,
       title: intent.title?.text ?? "",
       brief: intent.brief?.text ?? "",

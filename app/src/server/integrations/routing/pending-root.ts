@@ -1,4 +1,5 @@
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { readRoutingProfile } from "./claim-profile";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
@@ -260,6 +261,11 @@ export async function isRoutingRootEcho(db: AppDb | Tx, inbox: InboxOccurrence):
 /** Parent-bearing occurrences cannot fall through to loops while their root is unknown. */
 export async function routePendingRoot(db: AppDb, context: RoutingStageContext): Promise<boolean> {
   const { inbox } = context;
+  if (isStagedForgeDelivery(inbox)) {
+    if (inbox.parentSubjectKey || context.delivery.status === "held")
+      throw new RoutingRefusal("remote_forge_pending_root_unsupported");
+    return routeExistingClaims(db, context);
+  }
   const confirmed = readConfirmedRootInbox(inbox, context.delivery);
   inbox.routingKeys = confirmed.routingKeys;
   inbox.parentSubjectKey = confirmed.parentSubjectKey;
@@ -551,6 +557,7 @@ export async function confirmPendingRoot(
         eq(integrationInbox.provider, connection.provider),
         eq(integrationInbox.connectionKey, connection.connectionKey),
         eq(integrationInboxDeliveries.status, "held"),
+        routingDeliveryLaneSql("scalar"),
         or(
           eq(integrationInbox.parentSubjectKey, claim.key),
           sql`${integrationInboxDeliveries.preparedOccurrence}->>'parentRootMarker' = ${claim.key}`,

@@ -6,6 +6,7 @@ import {
   integrationInbox,
   integrationInboxDeliveries,
   integrationReceipts,
+  projectLoops,
   projectSubscriptions,
   tasks,
 } from "@/server/db/schema";
@@ -176,6 +177,57 @@ export function matchesFrozenForgeCandidate(inbox: InboxOccurrence, candidate: C
       saved.priority === candidate.priority &&
       saved.enabled === candidate.enabled,
   );
+}
+
+/** A published candidate retains its revision, but cannot retain a revoked route binding. */
+export async function checkFrozenForgeCandidateRoute(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  candidate: CandidateSnapshot,
+  lock = false,
+): Promise<AuthorityCheck> {
+  const evidence = remoteRoutingEvidence(inbox);
+  if (!evidence) return { ok: true };
+  const exact = evidence.routing.candidates.find(
+    (saved) =>
+      saved.subscriptionId === candidate.subscriptionId &&
+      saved.revisionId === candidate.revisionId,
+  );
+  const destination = frozenForgeDestination(evidence, candidate.projectId);
+  if (!exact?.enabled || !destination || !matchesFrozenForgeCandidate(inbox, candidate))
+    return { refused: "destination_access_revoked" };
+  const query = tx
+    .select({ subscription: projectSubscriptions, loop: projectLoops })
+    .from(projectSubscriptions)
+    .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+    .where(eq(projectSubscriptions.id, candidate.subscriptionId));
+  const [binding] = await (lock
+    ? query.for("share", { of: [projectLoops, projectSubscriptions], noWait: true })
+    : query);
+  if (!binding) return { refused: "destination_access_revoked" };
+  const { subscription, loop } = binding;
+  const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
+  if (
+    !subscription.enabled ||
+    !loop.enabled ||
+    loop.deletedAt ||
+    loop.id !== candidate.loopId ||
+    loop.projectId !== candidate.projectId ||
+    loop.action !== candidate.action ||
+    subscription.accountId !== inbox.accountId ||
+    subscription.projectId !== candidate.projectId ||
+    subscription.provider !== inbox.provider ||
+    subscription.authorityKind !== inbox.accessTarget.kind ||
+    subscription.connectionKey !== inbox.connectionKey ||
+    !subscription.eventTypes.includes(inbox.eventType) ||
+    (exact.routingKey !== undefined && exact.routingKey !== subscription.routingKey) ||
+    (subscription.routingKey !== null &&
+      !inbox.routingKeys.some(({ key }) => key === subscription.routingKey)) ||
+    !config.success ||
+    !matchesForgeRemoteSubscription(destination, config.data)
+  )
+    return { refused: "destination_access_revoked" };
+  return { ok: true };
 }
 
 export async function readFrozenForgeOwner(

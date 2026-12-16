@@ -14,6 +14,8 @@ import {
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "../forge/staged-fact-namespace";
+import { lockRemoteRouting } from "../forge/remote-routing";
+import { isStagedForgeDelivery } from "./delivery-lane";
 import { expireOutboxOps } from "../outbound/expiry";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import type {
@@ -58,7 +60,8 @@ function inboxUnleased(now: SQL) {
     ELSE true END) AND NOT EXISTS (
     SELECT 1 FROM integration_inbox_deliveries d
     WHERE d.inbox_id = integration_inbox.id
-      AND (d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
+      AND ((integration_inbox.access_target#>>'{frozen,mode}' = 'remote_ingress'
+        AND d.status <> 'settled') OR d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
         SELECT 1 FROM integration_outbox o
         WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
           AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}
@@ -129,6 +132,9 @@ async function expireInbox(
   const [snapshot] = await tx.select().from(integrationInbox).where(eq(integrationInbox.id, id));
   if (!snapshot) return false;
   const [observed] = await deliveryByInbox(tx, id);
+  const staged = isStagedForgeDelivery(snapshot);
+  if (staged && observed?.status !== "settled") return false;
+  if (staged) await lockRemoteRouting(tx, snapshot);
   const rootId = observed ? cohortRootId(observed) : null;
   const decisionKey = observed?.decisionKey;
   const identityKey = observed?.identityKey;
@@ -159,6 +165,11 @@ async function expireInbox(
       inArray(integrationInbox.id, [...new Set([id, ...prelockMembers.map((row) => row.inboxId)])]),
     );
   const byId = new Map(prelockInboxes.map((row) => [row.id, row]));
+  const pendingStaged = (row: InboxDelivery) => {
+    const inbox = byId.get(row.inboxId);
+    return row.status !== "settled" && inbox && isStagedForgeDelivery(inbox);
+  };
+  if (prelockMembers.some(pendingStaged)) return false;
   const fences = prelockMembers
     .flatMap((row) => {
       const inbox = byId.get(row.inboxId);
@@ -222,7 +233,8 @@ async function expireInbox(
     .select({ id: integrationInboxDeliveries.id })
     .from(integrationInboxDeliveries)
     .where(cohortWhere);
-  if (currentMembers.some((row) => !lockedMemberIds.has(row.id))) return false;
+  if (currentMembers.some((row) => !lockedMemberIds.has(row.id)) || members.some(pendingStaged))
+    return false;
   if (
     members.some(
       (row) => !prepared.has(lockScope(row)) || (row.taskId && !lockedTaskIds.has(row.taskId)),
