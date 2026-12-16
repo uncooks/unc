@@ -5570,9 +5570,12 @@ async function handleRuntimeSignalCore(
           break;
         }
         case "RepoFetchDue": {
+          // A fetch hint never holds the signal lane for the fetch's ACK.
           await runRuntimeEffect(
             async () => {
-              await handleRepoFetchDue(getDb(), runtimeId, signal);
+              runInBackground("repo-fetch-due", () =>
+                handleRepoFetchDue(getDb(), runtimeId, signal),
+              );
             },
             () => undefined,
           );

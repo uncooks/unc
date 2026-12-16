@@ -31,7 +31,7 @@ import * as prHooks from "@/server/git/pr-hooks";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { InstallationTokenCache } from "@/server/git/github-app/installation-token-cache";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
-import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
+import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { buildSpawnGitConfig, projectRepoSelection } from "@/server/engine/repo";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -2868,6 +2868,12 @@ describe("supervisor fetch hints", () => {
             authScheme: next.authScheme,
           },
         ]);
+        const bodies = vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body);
+        expect(bodies.map((body) => (body as { deadlineMs?: number }).deadlineMs)).toEqual([
+          now + REPO_FETCH_DUE_DEADLINE_MS,
+          now + 55_000 + REPO_FETCH_DUE_DEADLINE_MS,
+        ]);
+        for (const body of bodies) expect(body).not.toHaveProperty("branch");
         expect(resolver.mock.calls).toEqual([
           [db, { projectId: s.projectId, op: "fetch", actor: null }],
           [db, { projectId: s.projectId, op: "fetch", actor: null }],
