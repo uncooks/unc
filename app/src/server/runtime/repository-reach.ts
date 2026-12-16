@@ -756,9 +756,8 @@ export function runtimeRepositoryDemandSql(
       pinnedCi
         ? sql`OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d
       JOIN integration_inbox i ON i.id=d.inbox_id
-      JOIN task_states st ON st.task_id=i.task_id
       WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
-        AND st.phase<>'closed' AND d.status='pending' AND ${liveRequestOwnerSql(sql`i`)}
+        AND d.status='pending' AND ${liveRequestOwnerSql(sql`i`)}
         AND ((d.claim_token IS NULL AND d.due_at<=${clock}) OR d.claim_until<=${clock})
         AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})`
         : sql``

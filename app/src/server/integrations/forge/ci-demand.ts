@@ -52,6 +52,7 @@ export interface ForgeCiDemand {
   pendingAttempt?: { attemptId: string; taskId: string; projectId: string };
   observation?: boolean;
   terminal?: boolean;
+  terminalPipelineId?: string;
   /** Pipeline-level terminal hook: the read is due now instead of after the debounce. */
   settled?: boolean;
   branch?: string;
@@ -170,6 +171,17 @@ export async function mergeCiHeadDemand(
         ? witness
         : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
     );
+  if (authority.provider === "gitlab" && input.terminal) {
+    const zero = witnesses.find((w) => w.prNumber === 0);
+    const hints = current.terminalDemand ? (zero?.terminalHints ?? [{ id: null }]) : [];
+    const hint = { id: input.terminalPipelineId ?? null, mr: input.prNumber };
+    if (!hints.some((h) => h.id === hint.id && h.mr === hint.mr)) hints.push(hint);
+    if (zero) witnesses.splice(witnesses.indexOf(zero), 1);
+    witnesses.push({
+      ...(zero ?? { prNumber: 0, pipelineSha: null }),
+      terminalHints: hints.length > 100 ? [{ id: null }] : hints,
+    });
+  }
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
   const [armed] = await tx
     .update(forgeCiHeadStates)

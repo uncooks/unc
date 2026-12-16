@@ -1003,6 +1003,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
       type: z.literal("readCommitChecks"),
       verifyEmptyCommit: z.literal(true).optional(),
       separatePipelines: z.literal(true).optional(),
+      proveTagExclusions: z.literal(true).optional(),
       expectedPullRequestId: forgeWireIdSchema.optional(),
       retainedPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
       expectedRepositoryId: forgeWireIdSchema,
@@ -1085,7 +1086,7 @@ export function repositoryHookCapability(op: ProviderOperation) {
 }
 
 export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
-export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v5";
+export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v6";
 export const PINNED_GITLAB_CI = [GITLAB_CI_PROOF, SCOPED_GITLAB_CI] as const;
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
@@ -1223,6 +1224,7 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
     .object({
       status: z.literal("ok"),
       commonPipelineIds: z.array(forgeWireIdSchema).optional(),
+      excludedTagPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
       commonReplacements: z
         .array(z.strictObject({ previous: forgeWireIdSchema, current: forgeWireIdSchema }))
         .max(100)

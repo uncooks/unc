@@ -135,6 +135,9 @@ function normalizeForgeCoreObservation(
             ...(headSha ? { headSha } : {}),
             ...(provider === "gitlab"
               ? {
+                  ...(event === "Pipeline Hook" && id(attrs.id)
+                    ? { terminalPipelineId: id(attrs.id) }
+                    : {}),
                   ...(pipelineSha ? { pipelineSha } : {}),
                   ...(sourceSha ? { sourceSha } : {}),
                   ...(typeof object(raw.merge_request).iid === "number"

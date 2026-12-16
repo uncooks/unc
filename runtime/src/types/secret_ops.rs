@@ -394,6 +394,8 @@ pub enum ProviderOperation {
     ReadCommitChecks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         separate_pipelines: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prove_tag_exclusions: Option<bool>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         retained_pipeline_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

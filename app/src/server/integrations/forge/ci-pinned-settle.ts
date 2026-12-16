@@ -1,3 +1,4 @@
+import { isJsonObject } from "@/lib/json-value";
 import { isCiRefDataKey, readCiRun } from "@/lib/ci-status";
 import {
   updateWebhookArtifactInTransaction,
@@ -89,15 +90,14 @@ async function receipt(
   }
   // No webhook is required for a branch-filtered follow-up. Conflicting
   // witnesses must not select an arbitrary branch on a shared commit.
-  const branches = new Set(row.observedBranches);
+  const branches = new Set(scope ? [] : row.observedBranches);
   for (const o of owners) {
     for (const name of [
-      o.pushBranch,
-      o.attempt?.designation?.headBranch,
-      ...o.branches.map((a) => a.refData.branch),
-      ...o.prs
-        .filter((a) => !scope?.mr || a.prNumber === scope.mr)
-        .map((a) => a.refData.headBranch),
+      ...(!scope?.mr ? [o.pushBranch, ...o.branches.map((a) => a.refData.branch)] : []),
+      ...(!scope || scope.mr === o.attempt?.designation?.providerPullRequestNumber
+        ? [o.attempt?.designation?.headBranch]
+        : []),
+      ...o.prs.filter((a) => !scope || a.prNumber === scope.mr).map((a) => a.refData.headBranch),
     ])
       if (typeof name === "string" && name) branches.add(name);
   }
@@ -186,7 +186,11 @@ function commonProgress(artifact: Pr, sample: Inventory) {
 }
 
 function progressLane(artifact: Pr, sample: Inventory) {
-  const id = commonProgress(artifact, sample) ?? Number(sample.mrPipelineId);
+  const singleBranch =
+    sample.commonPipelineIds?.length === 1 && artifact.refData.excludedTagCi
+      ? sample.commonPipelineIds[0]
+      : undefined;
+  const id = commonProgress(artifact, sample) ?? Number(sample.mrPipelineId ?? singleBranch);
   return sample.settlements.filter((s) => s.progress?.pipelineId === id);
 }
 
@@ -282,6 +286,20 @@ async function apply(
   return result;
 }
 
+function scopedInventory(exact: Inventory, pipelineId: string | null) {
+  const ids = new Set(exact.commonPipelineIds);
+  if (pipelineId) ids.add(pipelineId);
+  const items = exact.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
+  return {
+    items,
+    status: "ok" as const,
+    settlements: exact.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
+    failedJobs: exact.failedJobs.filter((j) =>
+      items.some((i) => i.kind === "job" && i.id === j.jobId),
+    ),
+  };
+}
+
 /** Zero is the branch-only scope. MR numbers are positive. */
 function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, Inventory>) {
   const { row, owners } = claim;
@@ -299,19 +317,10 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
   return [...groups]
     .filter(([mr]) => !mr || byMr.has(mr))
     .map(([mr, recipients]) => {
-      const pipelineId = byMr.get(mr)?.mrPipelineId ?? null;
-      const exact = byMr.get(mr) ?? read;
-      const ids = new Set(exact.commonPipelineIds);
-      if (pipelineId) ids.add(pipelineId);
-      const items = exact.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
-      const sample: Inventory = {
-        ...exact,
-        items,
-        settlements: exact.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
-        failedJobs: exact.failedJobs.filter((j) =>
-          items.some((i) => i.kind === "job" && i.id === j.jobId),
-        ),
-      };
+      const exact = byMr.get(mr) ?? byMr.values().next().value ?? read;
+      const pipelineId = mr ? (exact.mrPipelineId ?? null) : null;
+      const sample = scopedInventory(exact, pipelineId);
+      const { items } = sample;
       const status = items.length ? aggregateCiOutcome(items) : ("empty" as const);
       const coveredMrId = owners.flatMap(pinnedRequests).find((r) => r.prNumber === mr)
         ?.refData.providerId;
@@ -349,6 +358,54 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
     });
 }
 
+function nextWitnesses(
+  row: Claim["row"],
+  owners: Claim["owners"],
+  byMr: ReadonlyMap<number, Inventory>,
+  witnesses: Claim["row"]["prWitnesses"],
+  remaining: NonNullable<Claim["row"]["prWitnesses"][number]["terminalHints"]>,
+) {
+  // Preserve episode identity through a hold, never the readiness of a stale sample.
+  for (const w of row.prWitnesses) {
+    if (witnesses.some((v) => v.prNumber === w.prNumber) || (!w.episodeStart && !w.coveredMrId))
+      continue;
+    witnesses.push({ ...w, status: "unknown", terminalHints: undefined });
+  }
+  for (const owner of owners)
+    for (const a of owner.prs) {
+      const mr = a.prNumber;
+      const retained = readCiRun(a.refData)?.pipelineId;
+      if (!mr || retained === undefined || typeof a.refData.providerId !== "string") continue;
+      const prior = row.prWitnesses.find(
+        (w) => w.prNumber === mr && w.coveredMrId === a.refData.providerId,
+      );
+      if (
+        byMr.get(mr)?.mrPipelineId !== String(retained) &&
+        prior?.pipelineId !== String(retained) &&
+        prior?.retainedMrPipelineId !== String(retained)
+      )
+        continue;
+      let w = witnesses.find((w) => w.prNumber === mr);
+      if (!w) {
+        w = {
+          prNumber: mr,
+          coveredMrId: a.refData.providerId,
+          pipelineSha: null,
+          status: "unknown",
+        };
+        witnesses.push(w);
+      }
+      if (w.coveredMrId === a.refData.providerId) w.retainedMrPipelineId = String(retained);
+    }
+  if (remaining.length) {
+    const zero = witnesses.find((w) => !w.prNumber);
+    if (zero) zero.terminalHints = remaining;
+    else witnesses.unshift({ prNumber: 0, pipelineSha: null, terminalHints: remaining });
+  }
+  if (witnesses.length > 128) throw new Error("Too many pinned CI witnesses");
+  return witnesses;
+}
+
 export async function settlePinnedCi(
   db: AppDb,
   claim: Claim,
@@ -368,13 +425,8 @@ export async function settlePinnedCi(
     read.status === "ok" &&
     (await settledGeneration(db, { ...row, pendingAttempts: [] }, terminal, read)) !==
       row.generation;
-  const scopes =
+  const candidates =
     row.provider === "gitlab" && read.status === "ok" ? gitlabScopes(claim, read, byMr) : null;
-  const changed =
-    newEpisode ||
-    (scopes
-      ? scopes.some((s) => s.terminal && (s.fresh || s.pending))
-      : pendingAttempts.length > 0);
   const generation = row.generation + 1;
   // Only an exact sibling sample can disprove a retained union watermark.
   const inherited = (artifact: Claim["owners"][number]["prs"][number]) => {
@@ -385,49 +437,101 @@ export async function settlePinnedCi(
       !target ||
       row.provider !== "gitlab" ||
       !byMr.has(target) ||
-      row.prWitnesses.some((w) => w.prNumber === target && w.pipelineId === String(id))
+      byMr.get(target)?.commonPipelineIds?.includes(String(id)) === true ||
+      row.prWitnesses.some(
+        (w) =>
+          w.prNumber === target &&
+          (w.pipelineId === String(id) || w.retainedMrPipelineId === String(id)),
+      )
     )
       return false;
     return (
       byMr.get(target)?.mrPipelineId !== String(id) &&
-      [...byMr].some(([n, s]) => n !== target && s.mrPipelineId === String(id))
+      [...byMr].some(
+        ([n, s]) =>
+          n !== target &&
+          s.mrPipelineId === String(id) &&
+          !s.commonPipelineIds?.includes(String(id)),
+      )
     );
   };
-  const lags = (current: Claim["owners"]) =>
-    read.status === "ok" &&
-    (current.some(
-      (o) =>
-        row.provider === "gitlab" &&
-        pinnedRequests(o).some(
-          (r) => !byMr.has(r.prNumber ?? 0) && !displaced?.has(r.prNumber ?? 0),
-        ),
-    ) ||
-      current.some((o) =>
-        o.prs.some((a) => {
-          if (row.provider === "github")
-            return inventoryLagsProgress(a.refData, read, row.provider);
-          if (inherited(a) || displaced?.has(a.prNumber ?? 0)) return false;
-          const sample = byMr.get(a.prNumber ?? 0);
-          const observed = readCiRun(a.refData)?.pipelineId;
-          return (
-            !sample ||
-            (observed !== undefined &&
-              commonProgress(a, sample) === undefined &&
-              (!sample.mrPipelineId || Number(sample.mrPipelineId) < observed)) ||
-            progressLane(a, sample).some((s) => !acceptsCiProgress(a.refData, s.progress, true))
+  const excludedTag = (a: Pr) =>
+    byMr
+      .get(a.prNumber ?? 0)
+      ?.excludedTagPipelineIds?.includes(String(readCiRun(a.refData)?.pipelineId));
+  const hints =
+    row.provider === "gitlab" && row.terminalDemand
+      ? (row.prWitnesses.find((w) => w.prNumber === 0)?.terminalHints ?? [{ id: null }])
+      : [];
+  function holds(current: Claim["owners"]) {
+    const held = new Set<number>();
+    if (read.status !== "ok") return held;
+    if (row.provider === "github") {
+      if (
+        current.some((o) => o.prs.some((a) => inventoryLagsProgress(a.refData, read, row.provider)))
+      )
+        held.add(0);
+      return held;
+    }
+    for (const o of current) {
+      for (const r of pinnedRequests(o)) {
+        const mr = r.prNumber ?? 0;
+        if (!byMr.has(mr) && !displaced?.has(mr)) held.add(mr);
+      }
+      for (const a of o.prs) {
+        const mr = a.prNumber ?? 0;
+        const sample = byMr.get(mr);
+        if (!sample || inherited(a) || excludedTag(a)) continue;
+        const observed = readCiRun(a.refData)?.pipelineId;
+        if (
+          observed !== undefined &&
+          commonProgress(a, sample) === undefined &&
+          sample.mrPipelineId !== String(observed)
+        ) {
+          // A newer MR clock can supersede only an exact prior MR witness.
+          const prior = row.prWitnesses.find(
+            (w) => w.prNumber === mr && w.coveredMrId === a.refData.providerId,
           );
-        }),
-      ));
+          if (
+            !sample.mrPipelineId ||
+            Number(sample.mrPipelineId) <= observed ||
+            (prior?.pipelineId !== String(observed) &&
+              prior?.retainedMrPipelineId !== String(observed))
+          )
+            held.add(mr);
+        }
+        if (progressLane(a, sample).some((s) => !acceptsCiProgress(a.refData, s.progress, true)))
+          held.add(mr);
+      }
+    }
+    for (const scope of candidates ?? []) {
+      if (
+        !scope.mr &&
+        [...byMr.values()].some((s) => !isDeepStrictEqual(scopedInventory(s, null), scope.sample))
+      )
+        held.add(0);
+      if (
+        !scope.sample.items.length &&
+        hints.some(
+          (h) =>
+            (!h.mr || h.mr === scope.mr) &&
+            (!h.id || !(byMr.get(scope.mr) ?? read).excludedTagPipelineIds?.includes(h.id)),
+        )
+      )
+        held.add(scope.mr);
+    }
+    return held;
+  }
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
     !displaced?.size &&
     newEpisode &&
     outcome === "failed" &&
     owners.length === 1 &&
-    (!scopes || (scopes.length === 1 && scopes[0]?.terminal === "failed")) &&
+    (!candidates || (candidates.length === 1 && candidates[0]?.terminal === "failed")) &&
     (await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
-      return !lags((await assertCiRead(tx, reader, fence)).owners);
+      return !holds((await assertCiRead(tx, reader, fence)).owners).size;
     }));
   const logs = canPrepare
     ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
@@ -436,22 +540,67 @@ export async function settlePinnedCi(
     const result = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence);
-      const lag = lags(current.owners);
+      const held = holds(current.owners);
+      const scopes = candidates?.filter((s) => !held.has(s.mr));
+      const lag = held.size > 0 && !scopes?.length;
+      const changed = scopes
+        ? scopes.some((s) => s.terminal && (s.fresh || s.pending))
+        : newEpisode || pendingAttempts.length > 0;
+      const proven = new Map([...byMr].filter(([mr]) => !held.has(mr)));
+      const remaining = hints.filter(({ id, mr }) => {
+        const affected = scopes?.filter((s) => !mr || s.mr === mr);
+        if (!affected?.length || read.status !== "ok") return true;
+        if (!id) return !terminal || !!held.size || !!displaced?.size;
+        return !affected.some((s) => {
+          const inventory = byMr.get(s.mr) ?? read;
+          if (inventory.excludedTagPipelineIds?.includes(id)) return true;
+          if (!s.terminal) return false;
+          if (s.sample.items.some((i) => i.pipelineId === id)) return true;
+          if (
+            inventory.commonReplacements?.some(
+              (r) => r.previous === id && s.sample.items.some((i) => i.pipelineId === r.current),
+            )
+          )
+            return true;
+          return (
+            !!s.witness.pipelineId &&
+            Number(s.witness.pipelineId) > Number(id) &&
+            row.prWitnesses.some(
+              (w) =>
+                w.prNumber === s.mr &&
+                w.coveredMrId === s.witness.coveredMrId &&
+                (w.pipelineId === id || w.retainedMrPipelineId === id),
+            )
+          );
+        });
+      });
       if (!lag && read.status === "ok") {
         for (const owner of current.owners)
           for (const artifact of owner.prs) {
-            const sample = byMr.get(artifact.prNumber ?? 0);
-            const common = sample && commonProgress(artifact, sample);
+            const sample = proven.get(artifact.prNumber ?? 0);
+            if (!sample) continue;
+            const common = commonProgress(artifact, sample);
             const migrating =
-              sample?.mrPipelineId &&
-              common !== undefined &&
-              sample.mrPipelineId !== String(common);
-            if (!inherited(artifact) && !migrating) continue;
+              sample.mrPipelineId && common !== undefined && sample.mrPipelineId !== String(common);
+            const tag = excludedTag(artifact);
+            if (!tag && !inherited(artifact) && !migrating) continue;
             const previous = artifact.refData;
             const retained = Object.entries(previous).filter(([k]) => isCiRefDataKey(k));
             const clean = {
               ...Object.fromEntries(Object.entries(previous).filter(([k]) => !isCiRefDataKey(k))),
-              displacedCi: { headSha: row.headSha, evidence: Object.fromEntries(retained) },
+              ...(tag
+                ? {
+                    excludedTagCi: {
+                      ...(previous.excludedTagCi && isJsonObject(previous.excludedTagCi)
+                        ? previous.excludedTagCi
+                        : {}),
+                      [row.headSha + ":" + String(readCiRun(previous)?.pipelineId)]:
+                        Object.fromEntries(retained),
+                    },
+                  }
+                : {
+                    displacedCi: { headSha: row.headSha, evidence: Object.fromEntries(retained) },
+                  }),
             };
             await updateWebhookArtifactInTransaction(
               tx,
@@ -468,19 +617,14 @@ export async function settlePinnedCi(
         current.deferred.some((other) => isDeepStrictEqual(other, link)),
       );
       const empty = read.status === "ok" && !read.items.length;
+      const emptyHold = empty && row.terminalDemand && !scopes;
       const missing = read.status === "missing_commit";
-      const status = missing
-        ? null
-        : lag || (empty && row.terminalDemand)
-          ? "unknown"
-          : empty
-            ? "empty"
-            : outcome;
+      const status = missing ? null : lag || emptyHold ? "unknown" : empty ? "empty" : outcome;
       const publications =
         read.status === "ok" &&
         !lag &&
         (!empty || (row.provider === "gitlab" && status === "empty"))
-          ? await apply(tx, { ...claim, owners: current.owners }, read, byMr, !!terminal)
+          ? await apply(tx, { ...claim, owners: current.owners }, read, proven, !!terminal)
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";
       const scopedSettlement = !lag && scopes?.some((s) => s.terminal && (s.fresh || s.pending));
@@ -529,15 +673,14 @@ export async function settlePinnedCi(
           ...(scopedSettlement ? { generation } : {}),
           ...(row.provider === "gitlab"
             ? {
-                prWitnesses:
-                  scopes && !lag
-                    ? [
-                        ...scopes.map((s) => s.witness),
-                        ...row.prWitnesses
-                          .filter((w) => w.episodeStart && !scopes.some((s) => s.mr === w.prNumber))
-                          .map((w) => ({ ...w, status: "unknown" as const })),
-                      ].slice(0, 128)
-                    : row.prWitnesses.filter((w) => !!w.episodeStart),
+                terminalDemand: remaining.length > 0,
+                prWitnesses: nextWitnesses(
+                  row,
+                  current.owners,
+                  byMr,
+                  scopes?.map((s) => s.witness) ?? [],
+                  remaining,
+                ),
               }
             : {}),
           settledDemand: false,
@@ -545,7 +688,7 @@ export async function settlePinnedCi(
             ? {
                 generation: changed ? generation : row.generation,
                 lastOutcome: terminal,
-                terminalDemand: false,
+                ...(row.provider === "github" ? { terminalDemand: false } : {}),
                 lastFingerprint: ciGenerationFingerprint(terminal, read.items, branch),
               }
             : {}),
@@ -556,10 +699,16 @@ export async function settlePinnedCi(
         if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
       }
       let next: DueWorkOutcome = { next: null };
-      if (lag || displaced?.size || (empty && row.terminalDemand) || status === "pending") {
+      if (
+        held.size ||
+        displaced?.size ||
+        (remaining.length && read.status === "ok") ||
+        emptyHold ||
+        status === "pending"
+      ) {
         const key = displaced?.size
           ? "displaced"
-          : lag
+          : held.size
             ? "lagging"
             : empty
               ? "empty_terminal"

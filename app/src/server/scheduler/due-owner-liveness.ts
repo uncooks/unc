@@ -73,25 +73,61 @@ export function forgeCiHeadHasOwnerSql(): SQL<boolean> {
 
 /** Frozen request owners, independent of the current credential or runtime. */
 export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
-  const sha = sql`${i}.payload->>'sha'`;
-  return sql<boolean>`(
-    (${i}.payload->>'artifactId' IS NULL OR EXISTS (
-      SELECT 1 FROM artifacts pr WHERE pr.task_id = ${i}.task_id AND pr.type = 'pr'
-        AND pr.id = ${i}.payload->>'artifactId' AND ${artifactHeadShaSql(sql`pr`)} = ${sha}
-    )) AND
-    (${i}.payload->>'designationId' IS NULL OR EXISTS (
-      SELECT 1 FROM result_attempt_publications rp
-      WHERE rp.id = ${i}.payload->>'designationId' AND rp.task_id = ${i}.task_id
-        AND rp.submitted_head_sha = ${sha}
-        AND ${liveCiAttemptSql(
-          {
-            attemptId: sql`rp.attempt_id`,
-            taskId: sql`rp.task_id`,
-            projectId: sql`rp.project_id`,
-          },
-          sha,
-        )}
-    ))
+  const r = sql`${i}.payload`;
+  const sha = sql`${r}->>'sha'`;
+  // A publication replaces just its matching artifact poll. Do not copy
+  // a changed task base into an adopted request without provider evidence.
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM tasks rt
+    JOIN task_states rs ON rs.task_id=rt.id AND rs.phase<>'closed'
+    JOIN project_git_remotes rm ON rm.id=rt.remote_id AND rm.project_id=rt.project_id
+    LEFT JOIN LATERAL (
+      SELECT rp.id,rp.base_branch FROM result_attempt_publications rp
+      WHERE rp.task_id=rt.id AND rp.project_id=rt.project_id AND rp.provider=rm.git_provider
+        AND rp.submitted_head_sha=${sha} AND rp.head_branch=${r}->>'branch'
+        AND rp.provider_pull_request_number::text=${r}->>'number'
+        AND rp.provider_pull_request_id=${r}->>'requestId'
+        AND rp.provider_pull_request_url=${r}->>'url'
+        AND ${liveCiAttemptSql({ attemptId: sql`rp.attempt_id`, taskId: sql`rp.task_id`, projectId: sql`rp.project_id` }, sha)}
+    ) publication ON true
+    WHERE rt.id=${i}.task_id AND rt.id=${r}->>'taskId' AND rt.project_id=${r}->>'projectId'
+      AND rt.base_branch=${r}->>'base' AND rm.id=${r}->>'remoteId'
+      AND rm.state='attached' AND rm.forge_repo_id=${r}->>'repoId'
+      AND rm.account_id=${i}.account_id AND rm.git_provider=${i}.provider
+      AND publication.id IS NOT DISTINCT FROM (${r}->>'designationId')
+      AND (publication.id IS NULL OR publication.base_branch=rt.base_branch)
+      AND CASE WHEN ${r}->>'artifactId' IS NULL THEN
+        publication.id IS NOT NULL AND lower(rt.code_target_remote_head_sha)=${sha}
+        AND rt.code_target->>'branch'=${r}->>'branch' AND rt.code_target->>'baseBranch'=rt.base_branch
+        AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
+        AND EXISTS (SELECT 1 FROM integration_inbox_deliveries link
+          JOIN integration_inbox src ON src.id=link.inbox_id
+          WHERE link.id=rt.inbox_delivery_id AND link.task_id=rt.id AND link.status='settled'
+            AND link.decision='created' AND src.payload#>>'{target,number}'=${r}->>'number')
+      ELSE EXISTS (
+        SELECT 1 FROM artifacts pr WHERE pr.task_id=rt.id AND pr.project_id=rt.project_id
+          AND pr.type='pr' AND pr.id=${r}->>'artifactId' AND ${artifactHeadShaSql(sql`pr`)}=${sha}
+          AND pr.pr_number::text=${r}->>'number' AND pr.pr_url=${r}->>'url'
+          AND pr.ref_data->>'providerId'=${r}->>'requestId' AND pr.ref_data->>'headBranch'=${r}->>'branch'
+          AND pr.ref_data#>>'{repository,forgeRepoId}'=rm.forge_repo_id
+          AND pr.ref_data#>>'{repository,provider}'=rm.git_provider
+          AND pr.ref_data#>>'{repository,host}'=split_part(rm.origin,'://',2)
+          AND (publication.id IS NOT NULL OR rt.base_branch=coalesce(pr.ref_data->>'providerTargetBranch',(
+            SELECT CASE WHEN count(DISTINCT op.pr_evidence->>'baseBranch')=1 THEN min(op.pr_evidence->>'baseBranch') END
+            FROM forge_self_operations op
+            WHERE op.task_id=rt.id AND op.account_id=rm.account_id AND op.provider=rm.git_provider
+              AND op.host=pr.ref_data#>>'{repository,host}' AND op.repo_id=rm.forge_repo_id
+              AND op.kind IN ('pr_open','pr_adopt') AND op.target=${r}->>'branch'
+              AND op.pr_evidence->>'completedAt' IS NOT NULL
+              AND op.pr_evidence->>'projectId'=rt.project_id AND op.pr_evidence->>'repoUrl'=rm.repo_url
+              AND op.pr_evidence->>'headBranch'=op.target
+              AND op.pr_evidence#>>'{request,id}'=${r}->>'requestId'
+              AND op.pr_evidence#>>'{request,number}'=${r}->>'number'
+              AND op.pr_evidence#>>'{request,url}'=${r}->>'url'
+              AND op.pr_evidence#>>'{request,sourceRepositoryId}'=rm.forge_repo_id
+              AND op.pr_evidence#>>'{request,targetRepositoryId}'=rm.forge_repo_id
+          )))
+      ) END
   )`;
 }
 

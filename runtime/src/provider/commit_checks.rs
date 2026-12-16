@@ -126,6 +126,7 @@ struct Inventory<'a> {
     mr_pipeline_id: Option<Value>,
     common_pipeline_ids: Option<Vec<String>>,
     common_replacements: Vec<Value>,
+    excluded_tags: Option<Vec<String>>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -140,6 +141,7 @@ impl<'a> Inventory<'a> {
             mr_pipeline_id: None,
             common_pipeline_ids: None,
             common_replacements: vec![],
+            excluded_tags: None,
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -222,6 +224,9 @@ impl<'a> Inventory<'a> {
                 result["commonReplacements"] = json!(self.common_replacements);
             }
         }
+        if let Some(tags) = self.excluded_tags {
+            result["excludedTagPipelineIds"] = json!(tags);
+        }
         if let Some(id) = self.mr_pipeline_id {
             result["mrPipelineId"] = id;
         }
@@ -235,13 +240,14 @@ pub(super) async fn read(
     pr: Option<u64>,
     verify_empty: bool,
     expected_mr_id: Option<&str>,
-    separate: bool,
+    scoped_tag_proof: Option<bool>,
     retained: &[String],
 ) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
-    if separate {
+    if let Some(prove_tags) = scoped_tag_proof {
+        inventory.excluded_tags = prove_tags.then(Vec::new);
         inventory.common_pipeline_ids = Some(vec![]);
     }
     let result = match t.provider {
@@ -538,6 +544,7 @@ async fn read_gitlab(
     let mut latest = BTreeMap::new();
     let mut pipeline_sources = BTreeMap::new();
     let mut retained_branches = vec![];
+    let mut optional = vec![];
     let scoped = i.common_pipeline_ids.is_some();
     let mut bound = None;
     for pipeline in pipelines {
@@ -559,11 +566,14 @@ async fn read_gitlab(
             // Verify retained clocks even when they lose the reduction. A
             // higher id alone cannot distinguish a different lane or a tag.
             let requested = retained.contains(&id.to_string());
-            if !requested
+            if (!requested || i.excluded_tags.is_some())
                 && latest
                     .get(&key)
                     .is_some_and(|p| numeric_id(p).is_ok_and(|newer| newer > id))
             {
+                if requested {
+                    optional.push((key, id));
+                }
                 continue;
             }
             let detail = i.get(&format!("/pipelines/{id}"), &[]).await?;
@@ -575,6 +585,11 @@ async fn read_gitlab(
                 return Err(incomplete());
             }
             if detail["tag"].as_bool().ok_or_else(incomplete)? {
+                if requested {
+                    if let Some(tags) = &mut i.excluded_tags {
+                        tags.push(id.to_string());
+                    }
+                }
                 continue;
             }
             if requested {
@@ -788,6 +803,33 @@ async fn read_gitlab(
         }
         if reply.json()?["id"] != sha {
             return Err(incomplete());
+        }
+    }
+    // Spend remaining budget only after every required inventory read.
+    // Unavailable historical detail proves neither replacement nor exclusion.
+    for (key, previous) in optional {
+        let Ok(detail) = i.get(&format!("/pipelines/{previous}"), &[]).await else {
+            continue;
+        };
+        if numeric_id(&detail).ok() != Some(previous)
+            || detail["sha"] != sha
+            || detail["ref"] != key.0
+            || detail["source"] != key.1
+        {
+            continue;
+        }
+        match detail["tag"].as_bool() {
+            Some(true) => {
+                if let Some(tags) = &mut i.excluded_tags {
+                    tags.push(previous.to_string());
+                }
+            }
+            Some(false) => {
+                let current = numeric_id(latest.get(&key).ok_or_else(incomplete)?)?;
+                i.common_replacements
+                    .push(json!({"previous":previous.to_string(),"current":current.to_string()}));
+            }
+            None => {}
         }
     }
     Ok(())

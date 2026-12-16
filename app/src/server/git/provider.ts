@@ -1240,7 +1240,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         expectedRepositoryId: this.expectedRepositoryId(),
         ...input,
         ...(this.snapshot.ciRead && this.snapshot.provider === "gitlab"
-          ? { verifyEmptyCommit: true as const, separatePipelines: true as const }
+          ? {
+              verifyEmptyCommit: true as const,
+              separatePipelines: true as const,
+              proveTagExclusions: true as const,
+            }
           : {}),
       },
       providerOpResultSchemas.readCommitChecks,
@@ -2054,6 +2058,7 @@ function checkRemoteOperation(
         (anchor.provider !== "gitlab" ||
           (op.verifyEmptyCommit &&
             op.separatePipelines &&
+            op.proveTagExclusions &&
             (op.pullRequestNumber === undefined) === (op.expectedPullRequestId === undefined)))) ||
         (op.type === "getPullRequestTarget" && anchor.provider === "gitlab") ||
         op.type === "readFailedJobDetails" ||

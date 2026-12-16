@@ -153,12 +153,15 @@ export async function readRemoteAuthoritativeCiReadiness(
       ),
     )
     .for("share");
+  const status =
+    remote.provider === "gitlab"
+      ? head?.prWitnesses.find((w) => w.prNumber === 0)?.status
+      : head?.inventoryStatus;
   return (
     !!head &&
     head.coveredDemandRevision === head.demandRevision &&
-    (head.inventoryStatus === "passed" ||
-      (head.inventoryStatus === "empty" &&
-        now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS))
+    (status === "passed" ||
+      (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS))
   );
 }
 

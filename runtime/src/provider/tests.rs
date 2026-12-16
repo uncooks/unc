@@ -10675,8 +10675,9 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
             "source": if id <= 10 || id == 15 {"push"} else {"merge_request_event"},
             "status": if id < 13 && !(id == 10 && failed) {"success"} else {"failed"}});
         if e.uri.contains("/pipelines?") {
-            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10),pipeline(9),pipeline(8)]));
+            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10),pipeline(9),pipeline(8),pipeline(7)]));
         }
+        if e.uri.ends_with("/pipelines/7") { return response(503,json!({})); }
         for id in [8, 9, 10, 15] {
             if e.uri.ends_with(&format!("/pipelines/{id}")) {
                 let mut detail = pipeline(id);
@@ -10707,7 +10708,8 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
         op["verifyEmptyCommit"] = json!(true);
         op["separatePipelines"] = json!(true);
         if number == Some(5) {
-            op["retainedPipelineIds"] = json!(["8", "9", "12"]);
+            op["proveTagExclusions"] = json!(true);
+            op["retainedPipelineIds"] = json!(["7", "8", "9", "12", "15", "16"]);
         }
         if let Some(n) = number {
             op["expectedPullRequestId"] = json!((n - 1).to_string());
@@ -10718,6 +10720,11 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
         }
         let result = gl(&t, op).await.unwrap();
         assert_eq!(result["commonPipelineIds"], json!(["10"]));
+        if number == Some(5) {
+            assert_eq!(result["excludedTagPipelineIds"], json!(["15", "9"]));
+        } else {
+            assert!(result.get("excludedTagPipelineIds").is_none());
+        }
         if number == Some(5) {
             assert_eq!(
                 result["commonReplacements"],

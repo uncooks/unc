@@ -1240,6 +1240,7 @@ describePostgres("remote webhook transport", () => {
                   refData: {
                     headSha,
                     headBranch,
+                    providerTargetBranch: baseBranch,
                     providerId: String(mr + 100),
                     repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: repoId },
                   },
@@ -2108,6 +2109,7 @@ describePostgres("remote webhook transport", () => {
                     refData: {
                       headSha,
                       headBranch,
+                      providerTargetBranch: baseBranch,
                       providerId: "987",
                       repository: { provider: "github", host: "github.com", forgeRepoId: repoId },
                     },

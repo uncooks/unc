@@ -85,6 +85,10 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     )
   )
     return false;
+  const proof =
+    await tx.execute(sql`select 1 from (select ${r.taskId}::text task_id, ${owner.pin.accountId}::text account_id,
+    ${owner.pin.provider}::text provider, ${JSON.stringify(r)}::jsonb payload) candidate where ${liveRequestOwnerSql(sql`candidate`)}`);
+  if (!proof.rows.length) return false;
   const { delivery, created } = await insertMachineWork(tx, {
     connectionKey: REQUEST_KEY,
     taskId: r.taskId,
@@ -121,6 +125,7 @@ export async function requestReady(tx: Tx, r: RequestProof) {
         eq(inbox.taskId, r.taskId),
         eq(inbox.connectionKey, REQUEST_KEY),
         eq(inbox.occurrenceId, hashTaskStatePayload(r)),
+        liveRequestOwnerSql(sql`${inbox}`),
         sql`${inbox.accessTarget}#>>'{frozen,status}'='mergeable'`,
       ),
     )
@@ -140,11 +145,27 @@ export async function pollRequest(db: AppDb, id: string) {
           eq(work.id, id),
           eq(work.status, "pending"),
           eq(inbox.connectionKey, REQUEST_KEY),
+          liveRequestOwnerSql(sql`${inbox}`),
           sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
         ),
       )
       .for("update", { of: work, skipLocked: true });
-    if (!item) return null;
+    if (!item) {
+      const [obsolete] = await tx
+        .select({ taskId: inbox.taskId })
+        .from(work)
+        .innerJoin(inbox, eq(inbox.id, work.inboxId))
+        .where(
+          and(
+            eq(work.id, id),
+            eq(work.status, "pending"),
+            eq(inbox.connectionKey, REQUEST_KEY),
+            sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
+          ),
+        );
+      if (obsolete?.taskId) await retireSupersededRequests(tx, obsolete.taskId);
+      return null;
+    }
     const token = randomUUID();
     await tx
       .update(work)
@@ -192,6 +213,7 @@ export async function pollRequest(db: AppDb, id: string) {
           (data) => ({
             ...Object.fromEntries(Object.entries(data).filter(([k]) => !isCiRefDataKey(k))),
             headSha: status.headSha.toLowerCase(),
+            providerTargetBranch: status.targetBranch,
           }),
           undefined,
           source,

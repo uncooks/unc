@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   integrationInbox as inbox,
@@ -88,6 +89,7 @@ export async function assertRequest(tx: Tx, anchor: RemoteAnchor | undefined, fe
         eq(work.id, fence.deliveryId),
         eq(work.claimToken, fence.token),
         eq(inbox.connectionKey, REQUEST_KEY),
+        liveRequestOwnerSql(sql`${inbox}`),
       ),
     )
     .for("update", { noWait: true });

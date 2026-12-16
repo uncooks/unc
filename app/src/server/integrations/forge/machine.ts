@@ -1,4 +1,4 @@
-import { and, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, ne, sql, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   tasks,
@@ -81,8 +81,11 @@ export function createForgeMachine(
       .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
       .where(
         and(
-          isNotNull(tasks.remoteId),
-          ne(taskStates.phase, "closed"),
+          or(
+            and(isNotNull(tasks.remoteId), ne(taskStates.phase, "closed")),
+            sql`exists(select 1 from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
+           where i.task_id=${tasks.id} and i.connection_key=${REQUEST_KEY} and d.status='pending')`,
+          ),
           after ? gt(tasks.id, after) : undefined,
         ),
       )

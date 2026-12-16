@@ -446,6 +446,7 @@ export const forgeCoreStatePayloadSchema = z.strictObject({
       pipelineSha: fullGitShaSchema.optional(),
       sourceSha: fullGitShaSchema.optional(),
       mergeRequestIid: coreNumber.optional(),
+      terminalPipelineId: forgeIdSchema.optional(),
       terminal: z.boolean().optional(),
       branch: z.string().min(1).max(1024).optional(),
     })
