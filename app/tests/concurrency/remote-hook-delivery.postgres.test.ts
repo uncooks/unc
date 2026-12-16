@@ -1218,11 +1218,14 @@ describePostgres("remote webhook transport", () => {
 
     it.each([
       ["Pipeline Hook", "direct"],
+      ["Pipeline Hook", "retained"],
+      ["Pipeline Hook", "ci-only"],
+      ["Pipeline Hook", "common"],
       ["Pipeline Hook", "witnessed"],
       ["Pipeline Hook", "unproved"],
       ["Job Hook", "witnessed"],
     ] as const)(
-      "machine signed GitLab %s %s refreshes only the original associated MR",
+      "machine signed GitLab %s %s refreshes only the original associated requests",
       async (event, mode) => {
         const exact = event === "Pipeline Hook" && mode !== "unproved";
         const row = await remote("a", "ra", "shared", "gitlab");
@@ -1260,8 +1263,8 @@ describePostgres("remote webhook transport", () => {
                   prUrl: row.target.repoUrl + "/-/merge_requests/" + mr,
                   refData: {
                     headSha,
-                    headBranch,
-                    providerTargetBranch: baseBranch,
+                    ...(mode === "ci-only" ? {} : { headBranch }),
+                    ...(mode === "retained" ? {} : { providerTargetBranch: baseBranch }),
                     providerId: String(mr + 100),
                     repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: repoId },
                   },
@@ -1272,12 +1275,12 @@ describePostgres("remote webhook transport", () => {
           return id;
         };
         const original = await add(1, 12);
-        await add(2, 13);
+        const peerTask = await add(2, 13);
         consumer = createForgeRemoteIngress({
           stageVerified: (_, d) => Promise.resolve(d.binding),
         });
-        const synthetic = mode === "direct" ? headSha : "d".repeat(40);
-        if (mode === "witnessed") {
+        const synthetic = mode === "witnessed" || mode === "unproved" ? "d".repeat(40) : headSha;
+        if (mode === "witnessed" || mode === "common") {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
@@ -1291,7 +1294,7 @@ describePostgres("remote webhook transport", () => {
           ...(event === "Pipeline Hook"
             ? {
                 object_kind: "pipeline",
-                merge_request: { iid: 12 },
+                ...(mode === "common" ? {} : { merge_request: { iid: 12 } }),
                 object_attributes: { id: 99, sha: synthetic, status: "failed", ref: headBranch },
               }
             : {
@@ -1327,10 +1330,25 @@ describePostgres("remote webhook transport", () => {
         await recoverMachineFacts(first.db);
         expect(
           await first.query(
-            "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
+            "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
           ),
-        ).toEqual([{ task_id: original }]);
-        if (exact)
+        ).toEqual(
+          mode === "retained" || mode === "ci-only"
+            ? []
+            : (mode === "common" ? [original, peerTask] : [original])
+                .sort()
+                .map((task_id) => ({ task_id })),
+        );
+        if (mode === "common")
+          expect(
+            await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
+          ).toMatchObject([
+            {
+              terminal_demand: true,
+              pr_witnesses: [{ prNumber: 12 }, { prNumber: 0, terminalHints: [{ id: "99" }] }],
+            },
+          ]);
+        else if (exact)
           expect(
             await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
           ).toMatchObject([
@@ -1365,9 +1383,17 @@ describePostgres("remote webhook transport", () => {
           );
           expect(result?.terminal_demand).toBe(true);
           expect(result?.due_at).toBeInstanceOf(Date);
-          expect(result?.pr_witnesses).toContainEqual(
-            expect.objectContaining({ prNumber: 13, status: "empty" }),
-          );
+          const peer = expect.objectContaining({ prNumber: 13, status: "empty" }) as object;
+          if (mode === "common") {
+            expect(result?.pr_witnesses).not.toContainEqual(peer);
+            expect(operations.map((r) => r.op)).toContainEqual(
+              expect.objectContaining({
+                type: "readCommitChecks",
+                pullRequestNumber: 13,
+                retainedPipelineIds: ["99"],
+              }),
+            );
+          } else expect(result?.pr_witnesses).toContainEqual(peer);
           expect(result?.pr_witnesses).not.toContainEqual(
             expect.objectContaining({ prNumber: 12, status: "empty" }),
           );

@@ -229,42 +229,38 @@ async function apply(
         // ciRun has one numeric clock, while the badge covers every proven
         // branch job plus this MR (including pipeline-only failures).
         const status = aggregateCiOutcome(sample.items);
-        const diagnostics =
-          status === "failed"
-            ? sample.settlements.flatMap((s) =>
-                s.kind === "completed"
-                  ? s.failed.map((name) => s.errorByCheck?.[name] ?? name)
-                  : [],
-              )
-            : [];
-        const failures = diagnostics.length
-          ? diagnostics
-          : sample.items
-              .filter((i) => CI_FAILED_CONCLUSIONS.has(i.conclusion ?? ""))
-              .map((i) => i.name);
+        const failed = new Map<string, string>();
+        if (status === "failed") {
+          for (const s of sample.settlements)
+            if (s.kind === "completed")
+              for (const name of s.failed) failed.set(name, s.errorByCheck?.[name] ?? name);
+          if (!failed.size)
+            for (const item of sample.items)
+              if (CI_FAILED_CONCLUSIONS.has(item.conclusion ?? ""))
+                failed.set(item.name, item.name);
+        }
+        const gitlabCiScope = {
+          status:
+            status === "passed"
+              ? "success"
+              : status === "failed" || status === "cancelled"
+                ? "failure"
+                : "running",
+          failures: [...failed.keys()]
+            .sort()
+            .map((name) => ({ name, error: failed.get(name) ?? name })),
+        };
         await updateWebhookArtifactInTransaction(
           tx,
           artifact,
-          "gitlab-scope",
+          "gitlab-scope:" + claim.fence.claimToken,
           (data) => {
             if (!sample.items.length) {
               return Object.fromEntries(
                 Object.entries(data).filter(([key]) => !isCiRefDataKey(key)),
               );
             }
-            const next = { ...data };
-            delete next.ci_gitlab_scope_err;
-            if (status === "failed" && failures.length)
-              next.ci_gitlab_scope_err = [...new Set(failures)].join("\n");
-            return {
-              ...next,
-              ci_gitlab_scope:
-                status === "passed"
-                  ? "success"
-                  : status === "failed" || status === "cancelled"
-                    ? "failure"
-                    : "running",
-            };
+            return { ...data, gitlabCiScope };
           },
           undefined,
           pinnedSource(owner.pin),
@@ -357,6 +353,7 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
       return {
         mr,
         recipients,
+        exact,
         sample,
         terminal,
         fresh,
@@ -532,7 +529,7 @@ export async function settlePinnedCi(
         hints.some(
           (h) =>
             (!h.mr || h.mr === scope.mr) &&
-            (!h.id || !(byMr.get(scope.mr) ?? read).excludedTagPipelineIds?.includes(h.id)),
+            (!h.id || !scope.exact.excludedTagPipelineIds?.includes(h.id)),
         )
       )
         held.add(scope.mr);
@@ -569,7 +566,7 @@ export async function settlePinnedCi(
         if (!affected?.length || read.status !== "ok") return true;
         if (!id) return !terminal || !!held.size || !!displaced?.size;
         return !affected.some((s) => {
-          const inventory = byMr.get(s.mr) ?? read;
+          const inventory = s.exact;
           if (inventory.excludedTagPipelineIds?.includes(id)) return true;
           if (!s.terminal) return false;
           if (s.sample.items.some((i) => i.pipelineId === id)) return true;

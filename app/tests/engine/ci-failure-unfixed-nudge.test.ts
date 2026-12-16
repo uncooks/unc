@@ -300,10 +300,10 @@ async function seedCiPolicy(db: TestDb, s: Scaffold, provider: "github" | "gitla
 }
 
 /** A task in review with a submitted attempt and settled red CI on `HEAD`. */
-async function reviewWithRedCi(db: TestDb) {
+async function reviewWithRedCi(db: TestDb, provider: "github" | "gitlab" = "github") {
   const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
   const coord = await idleCoordinator(db, s);
-  await seedCiPolicy(db, s);
+  await seedCiPolicy(db, s, provider);
   await ensureDeliverableReviewFixture(db, s.taskId);
   await seedAttempt(db, s, "submitted");
   const prId = await seedPr(db, s, {
@@ -356,6 +356,44 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
     }
   });
 
+  it("ignores stale scalar failures and delivers only current scoped GitLab names", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, coord, prId } = await reviewWithRedCi(db, "gitlab");
+      const data = {
+        headSha: HEAD,
+        repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: "7" },
+        ci_test_app: "failure",
+        ci_test_app_err: "obsolete",
+      };
+      await db
+        .update(artifacts)
+        .set({ refData: { ...data, gitlabCiScope: { status: "success", failures: [] } } })
+        .where(eq(artifacts.id, prId));
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(false);
+      expect(await reminders(db, s.taskId)).toHaveLength(0);
+      await db
+        .update(artifacts)
+        .set({
+          refData: {
+            ...data,
+            gitlabCiScope: {
+              status: "failure",
+              failures: [{ name: "current build", error: "current error" }],
+            },
+          },
+        })
+        .where(eq(artifacts.id, prId));
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, coord)).toBe(true);
+      const text = textOf((await reminders(db, s.taskId))[0]);
+      expect(text).toContain("current build");
+      expect(text).toContain("current error");
+      expect(text).not.toMatch(/obsolete|test-app/);
+      expect(sent.commands).toContainEqual(expect.objectContaining({ type: "SendInput", text }));
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("reminds under a selected App coverage repository identity", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

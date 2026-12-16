@@ -461,7 +461,7 @@ import { useNow } from "@/hooks/use-now";
 import {
   deriveCiProgress,
   deriveCiState,
-  gitlabScopeStatus,
+  readGitlabCiScope,
   readCiRun,
   type CiJobStatus,
   type CiProgress,
@@ -1333,7 +1333,7 @@ export function prCiHandoff(
   handoff: CiOutcomeHandoff | null,
   refData: ArtifactRefData,
 ): CiOutcomeHandoff | null {
-  const scope = gitlabScopeStatus(refData);
+  const scope = readGitlabCiScope(refData)?.status;
   if (scope === "success" || scope === "running") return null;
   return handoff &&
     typeof refData.headSha === "string" &&

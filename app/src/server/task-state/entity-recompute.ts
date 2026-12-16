@@ -326,7 +326,7 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
   CROSS JOIN LATERAL (
     SELECT h.head_sha, CASE
       WHEN h.provider='gitlab' AND (
-        handoff_pr.ref_data->>'ci_gitlab_scope' IN ('success','running')
+        handoff_pr.ref_data#>>'{gitlabCiScope,status}' IN ('success','running')
         OR (h.covered_demand_revision=h.demand_revision AND EXISTS (
           SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
           WHERE w->>'prNumber'=handoff_pr.pr_number::text

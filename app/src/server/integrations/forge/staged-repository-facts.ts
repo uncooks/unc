@@ -71,6 +71,11 @@ const frozenSchema = z.strictObject({
           sha: z.string(),
           pushId: z.string().nullable(),
           requests: z.array(requestSchema),
+          ciArtifacts: z
+            .array(
+              z.strictObject({ artifactId: z.string(), number: z.number(), requestId: z.string() }),
+            )
+            .optional(),
           pipelineBinding: z
             .strictObject({
               id: z.string(),
@@ -518,42 +523,62 @@ async function freezeRecipients(
       if (typeof sha !== "string") continue;
       const owner = await lockedCiTask(tx, task.id, sha);
       if (!owner || owner.pin.remoteId !== target.remoteId) continue;
-      const requests = requestsFor(owner, sha, task.base).filter((r) => {
-        if (!ci) return numbers.has(r.number) || branches.has(r.branch);
+      const matchesCi = (r: { number: number; requestId: string }) => {
+        if (!ci) return false;
         if (ci.mergeRequestIid)
           return ci.mergeRequestIid === r.number && (!ci.sourceSha || ci.sourceSha === sha);
+        if (ci.headSha === sha) return true;
         if (known.length)
           return known.some(
             (k) => k.sha === sha && k.number === r.number && (!k.id || k.id === r.requestId),
           );
-        // A synthetic pipeline SHA need not equal any source commit. Request
-        // reads verify each candidate independently; no hook state is applied.
-        return ci.headSha === sha || (target.provider === "gitlab" && !ci.sourceSha);
+        // A synthetic SHA can request verification, never a terminal hint by itself.
+        return target.provider === "gitlab" && !ci.sourceSha;
+      };
+      const requests = requestsFor(owner, sha, task.base).filter((r) =>
+        ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch),
+      );
+      // Preserve CI-only owners even when a missing URL or branch precludes a poll.
+      const ciArtifacts = owner.prs.flatMap((a) => {
+        if (
+          !ci ||
+          !a.prNumber ||
+          typeof a.refData.providerId !== "string" ||
+          requests.some((r) => r.artifactId === a.id)
+        )
+          return [];
+        const witness = { artifactId: a.id, number: a.prNumber, requestId: a.refData.providerId };
+        return matchesCi(witness) ? [witness] : [];
       });
       const pushId = (
-        ci
-          ? !known.length && !ci.mergeRequestIid && ci.headSha === sha
-          : task.branch && branches.has(task.branch)
+        ci ? !ci.mergeRequestIid && ci.headSha === sha : task.branch && branches.has(task.branch)
       )
         ? owner.pushId
         : null;
       // Synthetic merge commits identify a source head only through an exact
       // provider pipeline and MR witness present at first bind.
       const bound =
-        ci?.terminal && pipelineId && !ci.sourceSha && known.length === 1 && known[0]?.exact
-          ? requests.find(
+        ci?.terminal &&
+        pipelineId &&
+        ci.pipelineSha &&
+        ci.pipelineSha !== sha &&
+        !ci.sourceSha &&
+        known.length === 1 &&
+        known[0]?.exact
+          ? [...requests, ...ciArtifacts].find(
               (r) =>
                 known[0]?.sha === sha &&
                 known[0].number === r.number &&
                 known[0].id === r.requestId,
             )
           : undefined;
-      if (requests.length || pushId)
+      if (requests.length || ciArtifacts.length || pushId)
         recipients.push({
           taskId: task.id,
           sha,
           pushId,
           requests,
+          ...(ciArtifacts.length && { ciArtifacts }),
           ...(bound &&
             pipelineId && {
               pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
@@ -635,19 +660,40 @@ export async function recoverMachineFacts(db: AppDb) {
           let live = !!r.pushId && r.pushId === owner.pushId;
           let exactMr = false;
           let witnessedMr: number | undefined;
-          for (const request of r.requests)
-            if (await armRequest(tx, request, true)) {
-              live = true;
-              if (ci?.mergeRequestIid === request.number) exactMr = true;
-              const binding = r.pipelineBinding;
-              if (
-                binding &&
-                binding.id === m.terminalPipelineId &&
-                binding.mr === request.number &&
-                binding.requestId === request.requestId
-              )
-                witnessedMr = request.number;
-            }
+          for (const poll of r.requests) await armRequest(tx, poll, true);
+          // lockedCiOwners already proves repository and head. Recheck only
+          // the frozen artifact or linked designation, not polling's target base.
+          for (const request of [...r.requests, ...(r.ciArtifacts ?? [])]) {
+            const d = owner.attempt?.designation;
+            const current =
+              request.artifactId !== null
+                ? owner.prs.some(
+                    (a) =>
+                      a.id === request.artifactId &&
+                      a.prNumber === request.number &&
+                      a.refData.providerId === request.requestId,
+                  )
+                : owner.linked &&
+                  d &&
+                  "designationId" in request &&
+                  d.id === request.designationId &&
+                  d.providerPullRequestNumber === request.number &&
+                  d.providerPullRequestId === request.requestId;
+            if (!current) continue;
+            live = true;
+            if (ci?.mergeRequestIid === request.number) exactMr = true;
+            const binding = r.pipelineBinding;
+            if (
+              binding &&
+              ci?.pipelineSha &&
+              ci.pipelineSha !== r.sha &&
+              !ci.sourceSha &&
+              binding.id === m.terminalPipelineId &&
+              binding.mr === request.number &&
+              binding.requestId === request.requestId
+            )
+              witnessedMr = request.number;
+          }
           const terminal =
             ci?.terminal &&
             (witnessedMr !== undefined ||

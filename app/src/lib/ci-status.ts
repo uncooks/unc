@@ -9,7 +9,7 @@ import type { ArtifactRefData } from "@/server/db/json-types";
  * `derivePrStatus` and other PR-state readers in sync.
  */
 export interface CiState {
-  /** At least one `ci_<name>` key present — the PR has CI checks reported. */
+  /** A scoped outcome or a `ci_<name>` key is present — the PR has CI checks reported. */
   hasCiData: boolean;
   /** A failed check or an unresolved merge conflict. */
   hasFailure: boolean;
@@ -19,24 +19,37 @@ export interface CiState {
   errorLines: string[];
 }
 
-export function gitlabScopeStatus(refData: ArtifactRefData) {
-  return isRecord(refData.repository) &&
-    refData.repository.provider === "gitlab" &&
-    typeof refData.ci_gitlab_scope === "string"
-    ? refData.ci_gitlab_scope
-    : null;
+/** Provider job names are normalized into ci_*; only this separate field
+ * represents a complete GitLab branch + MR sample. */
+export function readGitlabCiScope(refData: ArtifactRefData) {
+  const scope = refData.gitlabCiScope;
+  if (!isRecord(refData.repository) || refData.repository.provider !== "gitlab" || !isRecord(scope))
+    return null;
+  const { status, failures } = scope;
+  if (status !== "success" && status !== "running" && status !== "failure") return null;
+  return {
+    status,
+    failures:
+      status === "failure" && Array.isArray(failures)
+        ? failures.flatMap((f) =>
+            isRecord(f) && typeof f.name === "string" && typeof f.error === "string"
+              ? [{ name: f.name, error: f.error }]
+              : [],
+          )
+        : [],
+  };
 }
 
 export function deriveCiState(refData: ArtifactRefData): CiState {
-  let hasCiData = false;
-  let hasFailure = false;
-  let hasRunning = false;
-  const errorLines: string[] = [];
+  const scope = readGitlabCiScope(refData);
+  let hasCiData = scope !== null;
+  let hasFailure = scope?.status === "failure";
+  let hasRunning = scope?.status === "running";
+  const errorLines = scope?.failures.map((f) => f.error) ?? [];
 
-  const scoped = gitlabScopeStatus(refData) !== null;
   for (const [key, value] of Object.entries(refData)) {
     if (key.startsWith("ci_") && !key.endsWith("_err")) {
-      if (scoped && key !== "ci_gitlab_scope") continue;
+      if (scope) continue;
       hasCiData = true;
       if (value === "failure") {
         hasFailure = true;
@@ -71,10 +84,12 @@ export function ciCheckKey(name: string): string {
 }
 
 /**
- * The `ci_<name>` keys whose check failed, sorted. Merge conflicts are not
+ * Failure identities for reminder dedupe. Scoped names retain their full identity. Merge conflicts are not
  * checks and are left out.
  */
 export function failingCiCheckKeys(refData: ArtifactRefData): string[] {
+  const scope = readGitlabCiScope(refData);
+  if (scope) return scope.failures.map((f) => "gitlab:" + JSON.stringify(f.name));
   return Object.entries(refData)
     .filter(([key, value]) => key.startsWith("ci_") && !key.endsWith("_err") && value === "failure")
     .map(([key]) => key)
@@ -91,6 +106,8 @@ export function failingCiCheckNames(
   refData: ArtifactRefData,
   fallback: ReadonlyMap<string, string> = new Map(),
 ): string[] {
+  const scope = readGitlabCiScope(refData);
+  if (scope) return scope.failures.map((f) => f.name);
   const newest = new Map<string, CiJobProgress>();
   for (const job of Object.values(readCiRun(refData)?.jobs ?? {})) {
     if (job.status !== "failure") continue;
@@ -115,7 +132,7 @@ export function isCiAllGreen(state: CiState): boolean {
 
 /**
  * Per-job CI progress, stored at `refData.ciRun` next to the `ci_<key>` gate
- * keys. The `ci_*` keys stay the only input to the dot mark and
+ * keys. The scoped outcome or scalar gates drive the dot mark and
  * review gates, reconciliation and failure notices. `ciRun` feeds the
  * sidebar's status line and job table, and the failing check names CI
  * reminders show.
@@ -179,7 +196,11 @@ export function canonicalCiRunUpdate(update: CiRunUpdate): CiRunUpdate {
 /** Keys that belong to a head's CI state: reset on a new head, moved on publication. */
 export function isCiRefDataKey(key: string): boolean {
   return (
-    key.startsWith("ci_") || key === CI_RUN_KEY || key === "ciClearedJobs" || key === "ciFinalJobs"
+    key === "gitlabCiScope" ||
+    key.startsWith("ci_") ||
+    key === CI_RUN_KEY ||
+    key === "ciClearedJobs" ||
+    key === "ciFinalJobs"
   );
 }
 

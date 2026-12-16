@@ -480,6 +480,9 @@ export async function collectCiInventory(
         return { inventory: { status: "unknown" }, byMr: new Map() };
       }
     }
+    // A standalone branch read is already the complete inventory. Keep
+    // replacement proofs attached to that sample, not a union of MR reads.
+    if (!mr && pinned && row.provider === "gitlab") return { inventory: read, byMr, displaced };
     if (mr && pinned) {
       // Preserve common progress alongside the exact request. Artifact
       // watermarks select their own lane, never another MR's numeric clock.

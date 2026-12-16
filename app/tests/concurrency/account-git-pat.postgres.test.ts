@@ -2869,6 +2869,33 @@ describePostgres("account Git PAT authority races", () => {
     expect(await a.ready()).toBe(true);
   });
 
+  it("pinned CI consumes a standalone branch replacement and stays settled after restart", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab", { pushOnly: true });
+    await f.db.update(heads).set({
+      terminalDemand: true,
+      prWitnesses: [{ prNumber: 0, pipelineSha: null, terminalHints: [{ id: "11" }] }],
+    });
+    const sample = inventory();
+    const current = { ...sample, items: sample.items.map((i) => ({ ...i, id: "12" })) };
+    f.replies.push(
+      { ...current, commonReplacements: [{ previous: "11", current: "12" }] },
+      current,
+    );
+    expect(await f.run()).toMatchObject({
+      inventoryStatus: "passed",
+      terminalDemand: false,
+      dueAt: null,
+    });
+    await machine().restart();
+    expect(await f.read()).toMatchObject({
+      inventoryStatus: "passed",
+      terminalDemand: false,
+      dueAt: null,
+    });
+    expect(await f.db.select().from(integrationInbox)).toHaveLength(1);
+  });
+
   it("pinned CI keeps push-only pending recovery until a newer landing", async () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     f.replies.push(inventory(null));
@@ -3444,11 +3471,11 @@ describePostgres("account Git PAT authority races", () => {
         { ...empty, mrPipelineId: null },
       );
       expect(await f.run()).toMatchObject({ inventoryStatus: "failed" });
-      expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
+      expect(await f.pr()).toMatchObject({ gitlabCiScope: { status: "failure" } });
       expect(deriveCiState((await f.pr()) ?? {}).errorLines).toEqual(["build"]);
       await a.request();
       expect(await f.run()).toMatchObject({ inventoryStatus: "unknown" });
-      expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
+      expect(await f.pr()).toMatchObject({ gitlabCiScope: { status: "failure" } });
       expect(await f.run()).toMatchObject({ inventoryStatus: "empty" });
       const pr = await f.pr();
       expect(pr).toMatchObject({ merge_conflict });
@@ -3510,7 +3537,7 @@ describePostgres("account Git PAT authority races", () => {
       expect(await a.ready()).toBe(false);
       expect(await b.ready()).toBe(conclusion === "success");
       expect(await peer.pr()).toMatchObject({
-        ci_gitlab_scope: conclusion,
+        gitlabCiScope: { status: conclusion },
         ciRun: { pipelineId: 12 },
       });
       expect(await peer.pr()).not.toHaveProperty("ci_old");
@@ -3575,7 +3602,7 @@ describePostgres("account Git PAT authority races", () => {
       expect(await first.pr()).toEqual(data);
       expect(await a.ready()).toBe(false);
       expect(await b.ready()).toBe(true);
-      expect(await other.pr()).toMatchObject({ ci_gitlab_scope: "success" });
+      expect(await other.pr()).toMatchObject({ gitlabCiScope: { status: "success" } });
       expect(lag.terminalDemand).toBe(true);
       const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
       const projection = () =>
@@ -3628,6 +3655,31 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("pinned CI projects each repeated branch rerun without an MR clock", async () => {
+    const f = await pinnedFixture("gitlab");
+    const a = await f.attempt();
+    const { derivePrStatus } = await import("@/lib/pr-status");
+    for (const [id, running] of [
+      [11, false],
+      [12, true],
+      [12, false],
+      [13, true],
+    ] as const) {
+      await a.request();
+      const sample = inventory(running ? null : "success");
+      f.replies.push({
+        ...sample,
+        items: sample.items.map((i) => ({ ...i, id: String(id) })),
+        settlements: [],
+        mrPipelineId: null,
+      });
+      expect((await f.run()).inventoryStatus).toBe(running ? "pending" : "passed");
+      const data = (await f.pr()) ?? {};
+      expect(data).not.toHaveProperty("ciRun");
+      expect(derivePrStatus(data, undefined)?.mark).toBe(running ? "green-pulse" : "green");
+      expect(await a.ready()).toBe(!running);
+    }
+  });
   it("pinned CI preserves tag history across branch and exact MR transition", async () => {
     const f = await pinnedFixture("gitlab");
     const a = await f.attempt();
@@ -3648,7 +3700,7 @@ describePostgres("account Git PAT authority races", () => {
       const data = await f.pr();
       expect(data).toMatchObject({
         excludedTagCi: { [sha + ":20"]: evidence },
-        ci_gitlab_scope: "success",
+        gitlabCiScope: { status: "success" },
       });
       expect(data).not.toHaveProperty("ci_release");
       expect(await a.ready()).toBe(true);
@@ -3663,6 +3715,7 @@ describePostgres("account Git PAT authority races", () => {
       excludedTagCi: { [sha + ":20"]: evidence },
     });
     expect(await f.pr()).not.toHaveProperty("ciRun");
+    expect(await f.pr()).not.toHaveProperty("gitlabCiScope");
   });
 
   it.each(["tag", "legacy", "additional"])(

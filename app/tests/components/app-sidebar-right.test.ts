@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { derivePrStatus } from "@/lib/pr-status";
-import { deriveCiProgress } from "@/lib/ci-status";
+import { ciCheckKey, deriveCiProgress } from "@/lib/ci-status";
 import { createEntityUrls } from "@/lib/entity-urls";
 import { formatBytes } from "@/lib/format-bytes";
 import {
@@ -1105,6 +1105,21 @@ describe("PR row CI progress", () => {
     expect(html).not.toMatch(/data-testid="pr-ci-dot"[^>]*aria-label="PR #1: CI"/);
   });
 
+  it("a scalar gitlab-scope job cannot override build failure or mask handoff", () => {
+    const data = {
+      headSha: "abc",
+      repository: { provider: "gitlab" },
+      [ciCheckKey("gitlab-scope")]: "success",
+      ci_build: "failure",
+      ci_build_err: "build",
+    };
+    expect(derivePrStatus(data, undefined)).toMatchObject({ mark: "red", errorLines: ["build"] });
+    const handoff = { headSha: "abc", stage: "preparing" as const };
+    expect(prCiHandoff(handoff, data)).toEqual(handoff);
+    const scoped = { ...data, gitlabCiScope: { status: "success", failures: [] } };
+    expect(derivePrStatus(scoped, undefined)?.mark).toBe("green");
+    expect(prCiHandoff(handoff, scoped)).toBeNull();
+  });
   it("keeps the PR dot pulsing with the handoff sentence while the failure reaches the coordinator", () => {
     const failedRefData: ArtifactRefData = {
       ...runningRefData,
@@ -1152,7 +1167,11 @@ describe("PR row CI progress", () => {
       expect(
         prCiHandoff(
           { headSha: "ABCDEF0123456789", stage },
-          { ...failedRefData, repository: { provider: "gitlab" }, ci_gitlab_scope: "success" },
+          {
+            ...failedRefData,
+            repository: { provider: "gitlab" },
+            gitlabCiScope: { status: "success", failures: [] },
+          },
         ),
       ).toBeNull();
       const html = render({ headSha: "ABCDEF0123456789", stage });
