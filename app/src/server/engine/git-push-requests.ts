@@ -1,3 +1,4 @@
+import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -992,6 +993,12 @@ async function replacementOwnerMatches(
     if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
     if (effect.effectKind === "result_publish") {
       if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
+      if (
+        pinnedFence(row) &&
+        !settlement &&
+        (await loadGoalPublicationOwner(tx, row.taskId, effect.originCycle))
+      )
+        return false;
     } else if (checkGoalCycle) {
       const [goal] = await tx
         .select({ kind: tasks.kind, progressPct: tasks.progressPct })

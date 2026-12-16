@@ -5425,6 +5425,14 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
   it.each([
+    ["github", "reached-release"],
+    ["gitlab", "reached-release"],
+    ["github", "reached-empty"],
+    ["gitlab", "reached-empty"],
+    ["github", "linked-result"],
+    ["gitlab", "linked-result"],
+    ["github", "result-first"],
+    ["gitlab", "result-first"],
     ["github", "recover"],
     ["gitlab", "recover"],
     ["github", "terminal"],
@@ -6015,6 +6023,8 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 };
               if (
+                scenario === "reached-release" ||
+                scenario === "result-first" ||
                 scenario === "no-commits" ||
                 scenario === "moved" ||
                 scenario === "http-ack" ||
@@ -6172,6 +6182,264 @@ describePostgres("account Git PAT authority races", () => {
           expect(created).toMatchObject([
             { payload: { artifactId: saved[0]?.id, url: status.webUrl } },
           ]);
+        }
+        if (
+          scenario === "result-first" ||
+          scenario === "linked-result" ||
+          scenario.startsWith("reached-")
+        ) {
+          const reached = scenario.startsWith("reached-") ? await installReachedOwner() : null;
+          if (reached) {
+            await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
+            await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          }
+          if (scenario === "linked-result") {
+            const inboxId = randomUUID(),
+              deliveryId = randomUUID(),
+              receivedAt = new Date();
+            const actor = { providerUserId: "7", isBot: false, machine: false };
+            await db.insert(integrationInbox).values({
+              id: inboxId,
+              accountId,
+              provider,
+              receivedAt,
+              connectionKey: "pat:" + projectId,
+              occurrenceId: randomUUID(),
+              payloadHash: "a".repeat(64),
+              actor,
+              eventClass: "provider_state_fact",
+              eventType: "pr",
+              envelope: {
+                provider,
+                type: "pr",
+                actor,
+                subject: {},
+                receivedAt: receivedAt.toISOString(),
+              },
+              accessTarget: {
+                kind: provider + "_repository",
+                frozen: {
+                  provider,
+                  accountId,
+                  repository,
+                  config: { via: "pat", projectId },
+                  lifecycleRevision: null,
+                  accessRevision: null,
+                  secretId: null,
+                  secretUpdatedAt: null,
+                },
+              },
+              payload: {
+                kind: "pr",
+                target: { kind: "pr", number: 3 },
+                action: "opened",
+                title: "work",
+                body: "",
+                labels: [],
+                confidential: false,
+                command: null,
+                repository,
+                headRepository: repository,
+                url: status.webUrl,
+                headBranch: "work",
+                baseBranch: "main",
+                headSha: source.headSha,
+              },
+            });
+            await db.insert(integrationInboxDeliveries).values({
+              id: deliveryId,
+              inboxId,
+              accountId,
+              taskId,
+              createProjectId: projectId,
+              status: "settled",
+              decision: "created",
+            });
+            const { taskCodeTargetSchema } = await import("@/server/db/json-types");
+            await db
+              .update(tasks)
+              .set({
+                inboxDeliveryId: deliveryId,
+                codeTargetRemoteHeadSha: source.headSha,
+                codeTarget: taskCodeTargetSchema.parse({
+                  kind: "trigger_pr_head",
+                  repository: { forgeRepoId: "41", provider, repoUrl },
+                  branch: "work",
+                  baseBranch: "main",
+                  initialHeadSha: source.headSha,
+                }),
+              })
+              .where(eq(tasks.id, taskId));
+          }
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { insertGitPushRequest } = await import("@/server/engine/git-push-requests");
+          const { armResultPublicationRequested } =
+            await import("@/server/engine/results/publication-request");
+          const { readLifecycleOwnerIds } = await import("@/server/engine/task-owner-state");
+          const { handleResultPublishEffect } = await import("@/server/engine/results/publication");
+          const { loadCurrentPushId } = await import("@/server/task-state/effects/current-push");
+          await db.delete(taskEffects).where(eq(taskEffects.id, resultRef.id));
+          await db.delete(gitPushRequests).where(eq(gitPushRequests.id, source.pushRequestId));
+          await db.insert(artifacts).values({
+            id: ulid(),
+            taskId,
+            agentId: coord,
+            projectId,
+            title: "work",
+            type: "commit",
+            refData: { branch: "work", sha: source.headSha },
+          });
+          await db
+            .update(resultAttempts)
+            .set({ validationStanding: "unavailable" })
+            .where(eq(resultAttempts.id, attemptId));
+          const arm = () =>
+            db.transaction(async (tx) =>
+              armResultPublicationRequested(tx, {
+                taskId,
+                resultId,
+                attemptId,
+                cycle: 1,
+                previousLifecycleEventId: lifecycleEventId,
+                ownerSnapshot: await readLifecycleOwnerIds(tx, taskId, 1),
+              }),
+            );
+          expect(await arm()).toBe(true);
+          const claim = async () => {
+            const [owner] = await db
+              .update(taskEffects)
+              .set({ ...lease, leaseToken: randomUUID() })
+              .where(
+                and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "result_publish")),
+              )
+              .returning();
+            if (!owner?.leaseToken) throw new Error("Missing publication lease");
+            return owner;
+          };
+          const owner = await claim();
+          const pushId = reached
+            ? randomUUID()
+            : await loadCurrentPushId(db, owner.id, "result_publish");
+          const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
+          if (!project) throw new Error("Missing project");
+          expect(
+            await db.transaction((tx) =>
+              insertGitPushRequest(tx, {
+                taskId,
+                project,
+                coordinator: { id: coord, branchName: "work" },
+                runtimeId,
+                pushId,
+                ownerEffectId: reached ?? owner.id,
+                sourceSha: source.headSha,
+                origin: reached ? "goal" : "publication",
+              }),
+            ),
+          ).toBe("inserted");
+          await db
+            .update(gitPushRequests)
+            .set({
+              state: "succeeded",
+              headSha: source.headSha,
+              sendAttempts: 1,
+              completedAt: new Date(),
+            })
+            .where(eq(gitPushRequests.id, pushId));
+          const run = (o: typeof owner) =>
+            withProviderEffectDispatch(db, { id: o.id, leaseToken: o.leaseToken ?? "" }, () =>
+              handleResultPublishEffect(db, o),
+            );
+          const designations = () =>
+            db
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.taskId, taskId));
+          if (reached) {
+            const reachedRef = { id: reached, leaseToken: randomUUID() };
+            await db
+              .update(taskEffects)
+              .set({ ...lease, leaseToken: reachedRef.leaseToken })
+              .where(eq(taskEffects.id, reached));
+            const published = scenario === "reached-release";
+            if (published)
+              expect(
+                await withProviderEffectDispatch(db, reachedRef, () =>
+                  continuePinnedPublication(db, {
+                    ...source,
+                    pushRequestId: pushId,
+                    producer: { kind: "push", effect: reachedRef },
+                  }),
+                ),
+              ).toMatchObject({ kind: "ready" });
+            await db
+              .update(taskEffects)
+              .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+              .where(eq(taskEffects.id, reached));
+            await run(owner);
+            expect(await designations()).toHaveLength(published ? 1 : 0);
+            expect(
+              await db.select().from(gitPushRequests).where(eq(gitPushRequests.taskId, taskId)),
+            ).toMatchObject([{ id: pushId, origin: "goal" }]);
+            expect(posts).toBe(published ? 1 : 0);
+            if (!published) {
+              await run(await claim());
+              expect(await journal()).toHaveLength(0);
+              expect(posts).toBe(0);
+            } else await expectOneArtifact();
+            return;
+          }
+          if (scenario === "linked-result") {
+            const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
+            const { linkedRequestNumber } = await import("@/server/engine/results/linked-request");
+            const [linked] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+            if (!linked) throw new Error("Missing linked task");
+            expect(await linkedRequestNumber(db, linked, { ...target, provider })).toBe(3);
+            expect(
+              await linkedRequestNumber(
+                db,
+                { ...linked, inboxDeliveryId: null },
+                { ...target, provider },
+              ),
+            ).toBeNull();
+            status.number = 4;
+            await run(owner);
+            expect(await designations()).toHaveLength(0);
+            status.number = 3;
+            expect(await run(await claim())).toMatchObject({ outcome: "settled" });
+            expect(await designations()).toMatchObject([
+              { attemptId, providerPullRequestNumber: 3 },
+            ]);
+            expect(await exactDesignationCurrent(db, { taskId, attemptId })).toBe(true);
+            expect(await journal()).toHaveLength(0);
+            expect(posts).toBe(0);
+            expect(await db.select().from(artifacts).where(eq(artifacts.type, "pr"))).toHaveLength(
+              0,
+            );
+            return;
+          }
+          await writer.query(
+            "alter table result_attempt_publications add constraint interrupt_designation check (false)",
+          );
+          try {
+            await run(owner);
+            expect(posts).toBe(1);
+            expect(await designations()).toHaveLength(0);
+            expect(await db.select().from(artifacts).where(eq(artifacts.type, "pr"))).toHaveLength(
+              0,
+            );
+          } finally {
+            await writer.query(
+              "alter table result_attempt_publications drop constraint interrupt_designation",
+            );
+          }
+          expect(await run(await claim())).toMatchObject({ outcome: "settled" });
+          expect(await arm()).toBe(false);
+          expect(await designations()).toMatchObject([
+            { attemptId, primaryItemId, providerPullRequestId: "500" },
+          ]);
+          expect(posts).toBe(1);
+          await expectOneArtifact();
+          return;
         }
         if (scenario === "http-ack") {
           const foreign = await scaffoldTask(db, {

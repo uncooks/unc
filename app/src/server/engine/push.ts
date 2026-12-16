@@ -1098,12 +1098,13 @@ async function recordPullRequestArtifact(
 export async function continuePinnedPublication(
   db: AppDb,
   source: PublicationSource,
+  prepared?: PinnedFence,
 ): Promise<PinnedOutcome> {
   const mode = await db.transaction((tx) => pinnedGoalMode(tx, source));
   if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
   let f: PinnedFence;
   try {
-    f = await preparePinnedFence(db, source);
+    f = prepared ?? (await preparePinnedFence(db, source));
   } catch (error) {
     if (error instanceof CoverageChangedError) {
       const current = await db.transaction((tx) => pinnedGoalMode(tx, source));

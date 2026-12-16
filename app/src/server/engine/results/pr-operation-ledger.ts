@@ -359,6 +359,7 @@ export async function pinnedEvidence(
       ? { kind: "recover", operation: row }
       : blocked;
   }
+  if (live.task.codeTarget) return blocked;
   const logicalHost = legacyGitlabHost(r.provider, r.repoUrl, r.host);
   let legacyJournal = false;
   const rows = await tx

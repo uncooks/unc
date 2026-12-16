@@ -205,6 +205,22 @@ export function pinnedBody(id: string, body: string) {
   return bytes.toString("utf8", 0, end);
 }
 
+export async function inspectLinkedRequest(db: AppDb, f: PinnedFence, number: number) {
+  const o = f.owner;
+  if (!("headSha" in o) || o.producer.kind !== "result") return null;
+  const status = await pinnedAction(db, f, { number }, "getPullRequest", (provider) =>
+    provider.getPullRequestStatus({ number }),
+  );
+  return valid(f, status) &&
+    status.number === number &&
+    status.headBranch === o.headBranch &&
+    status.targetBranch === o.baseBranch &&
+    status.state === "open" &&
+    status.headSha.toLowerCase() === o.headSha
+    ? status
+    : null;
+}
+
 export type PinnedOutcome =
   | { kind: "skip_goal_owner" | "blocked" | "terminal" | "defer_goal_owner" | "unresolved" }
   | { kind: "ready"; status: PullRequestStatus; operationId: string };

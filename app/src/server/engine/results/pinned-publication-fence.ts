@@ -1,3 +1,4 @@
+import { linkedRequestNumber } from "./linked-request";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
@@ -182,7 +183,7 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     !task ||
     task.remoteId !== remote.id ||
     task.projectId !== o.projectId ||
-    task.codeTarget ||
+    (task.codeTarget && o.producer.kind !== "result") ||
     task.baseBranch !== o.baseBranch ||
     task.deliveryCode !== "required" ||
     !state ||
@@ -293,6 +294,15 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       return refuse();
   } else {
     if (effect?.effectKind !== "result_publish" || task.goalTaskId) return refuse();
+    if (push.credentialFence && "checkout" in push.credentialFence) {
+      const { hasCurrentResultPublicationOwner } = await import("./publication");
+      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return refuse();
+      if (
+        mode === "inspect" &&
+        push.ownerEffectId !== (await loadGoalPublicationOwner(tx, task.id, o.cycle))?.id
+      )
+        return refuse();
+    }
     const p = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
     if (
       effect.target !== p.attemptId ||
@@ -339,6 +349,14 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       .for("share");
     if (!exact) return refuse();
   }
+  const linkedNumber = task.codeTarget ? await linkedRequestNumber(tx, task, anchor) : null;
+  if (
+    task.codeTarget &&
+    (!linkedNumber ||
+      o.headBranch !== task.codeTarget.branch ||
+      task.codeTargetRemoteHeadSha?.toLowerCase() !== o.headSha)
+  )
+    return refuse();
   const signed = await tx
     .select()
     .from(remoteBranchRules)
@@ -354,6 +372,7 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   return {
     task,
     mode,
+    linkedNumber,
     automation,
     actor: gitPushActor(push, task)?.userId ?? null,
   };
@@ -415,6 +434,18 @@ export async function validatePinnedCall(
     throw new PinnedGoalOwnerRefusal("defer_goal_owner");
   if (!("expectedRepositoryId" in op) || op.expectedRepositoryId !== anchor.forgeRepoId)
     return refuse();
+  if (live.task.codeTarget) {
+    if (
+      !("linkedNumber" in live) ||
+      op.type !== "getPullRequest" ||
+      op.number !== live.linkedNumber ||
+      op.number !== call.number ||
+      call.operationId ||
+      call.reviewLinkId
+    )
+      return refuse();
+    return;
+  }
   if ("operationId" in o && call.operationId !== o.operationId) return refuse();
   const row = call.operationId ? await operationForCall(tx, anchor, o, call.operationId) : null;
   const possible = row?.ownerKey === pinnedKey("possible", row?.id ?? "");
