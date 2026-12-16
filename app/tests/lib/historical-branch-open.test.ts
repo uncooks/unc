@@ -218,6 +218,27 @@ describe("historical branch opens", () => {
     await expect(first.outcome).resolves.toBe("navigated");
   });
 
+  it("lets a click on the same item start afresh once the user closed its tab", async () => {
+    const h = harness();
+    const first = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    expect(first.isWaiting()).toBe(true);
+    const tab = h.tabs[0];
+    if (tab) tab.closed = true;
+    expect(first.isWaiting()).toBe(false);
+    const second = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    expect(h.tabs).toHaveLength(2);
+    expect(h.replies).toHaveLength(2);
+    expect(h.signals[0]?.aborted).toBe(true);
+    await expect(first.outcome).resolves.toBe("stale");
+    h.replies[0]?.resolve(URL_A);
+    await Promise.resolve();
+    expect(h.navigate).not.toHaveBeenCalled();
+    h.replies[1]?.resolve(URL_A);
+    await expect(second.outcome).resolves.toBe("navigated");
+    expect(h.navigate).toHaveBeenCalledExactlyOnceWith(h.tabs[1], URL_A);
+    expect(second.isWaiting()).toBe(false);
+  });
+
   it("lets a newer open supersede an older one", async () => {
     const h = harness();
     const older = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
@@ -417,6 +438,33 @@ describe("useHistoricalBranchOpen", () => {
     hooks.mutate.mockReturnValue(new Promise(() => undefined));
     commit(EVENT).open?.();
     expect(hooks.mutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores repeat clicks on a live reservation, and starts afresh once its tab is closed", async () => {
+    commit(SIDEBAR).open?.();
+    commit(SIDEBAR).open?.();
+    expect(hooks.mutate).toHaveBeenCalledTimes(1);
+    expect(hooks.open).toHaveBeenCalledTimes(1);
+
+    tab.closed = true;
+    const retryReply = deferred<string | null>();
+    hooks.mutate.mockReturnValue(retryReply.promise);
+    const retryTab = fakeTab(tab.document);
+    hooks.open.mockReturnValue(retryTab);
+    commit(SIDEBAR).open?.();
+    expect(hooks.mutate).toHaveBeenCalledTimes(2);
+    expect(commit(SIDEBAR).pending).toBe(true);
+    reply.resolve(URL_A);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clicks).toEqual([]);
+    expect(commit(SIDEBAR).pending).toBe(true);
+    retryReply.resolve(URL_A);
+    await vi.waitFor(() => {
+      expect(clicks).toEqual([URL_A]);
+    });
+    expect(commit(SIDEBAR).pending).toBe(false);
+    expect(hooks.toast.error).not.toHaveBeenCalled();
   });
 
   it("ends a stalled open at its deadline with the denial toast, then lets a retry send", async () => {

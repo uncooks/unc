@@ -1066,14 +1066,6 @@ export interface PartitionedArtifacts {
 }
 
 /**
- * Partition the deduped artifact list into the four right-sidebar sections.
- * Branch is folded into PR — if a PR exists for the same branch, the branch
- * row is dropped from output (the user only ever needs one git-ref entry).
- *
- * Exported for tests: which section a type lands in is exactly the kind of
- * thing that silently drifts when a new artifact type shows up.
- */
-/**
  * The rows the sidebar lists: withdrawn commits dropped, then one row per
  * identity (a commit's sha, a PR's number, a branch, a child task, a memory).
  */
@@ -1114,6 +1106,16 @@ export function visibleSidebarArtifacts<T extends SidebarArtifact>(arts: readonl
   return out;
 }
 
+/**
+ * Partition the deduped artifact list into the right-sidebar sections. Git
+ * keeps the newest PR and the newest branch side by side, whatever branch the
+ * PR names. Only the full Git section lets the PR stand in for the branch; the
+ * retained section drawn without Git controls shows the branch even when a PR
+ * exists, so the partition must never drop it.
+ *
+ * Exported for tests: which section a type lands in is exactly the kind of
+ * thing that silently drifts when a new artifact type shows up.
+ */
 export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifacts {
   const childTasks: SidebarArtifact[] = [];
   const commits: SidebarArtifact[] = [];

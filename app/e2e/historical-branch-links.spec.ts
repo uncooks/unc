@@ -807,7 +807,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await s.runtime.close();
   });
 
-  test("[simulated stall] a stalled sidebar, v35 or SSH open ends at its deadline; a retry asks afresh and the late reply changes nothing", async ({
+  test("[simulated stall] a stalled sidebar, v35 or SSH open ends at its deadline; a retry asks afresh and the late reply changes nothing; closing the blank tab frees the row", async ({
     page,
   }) => {
     const s = await scenario(page, seed);
@@ -832,7 +832,25 @@ test.describe("historical branch links — desktop lifecycle", () => {
         eventId,
       });
     }
+
+    // Closing the blank tab gives up on that open: the next click asks afresh.
+    const opened = page.context().waitForEvent("page");
+    await sidebarBranch(page).click();
+    const abandoned = await opened;
+    const abandonedReply = await hold.next();
+    await abandoned.close();
+    const reopened = page.context().waitForEvent("page");
+    await sidebarBranch(page).click();
+    const retryTab = await reopened;
+    const retry = await hold.next();
+    await hold.answer(abandonedReply, VERIFIED_URL);
+    expect(retryTab.url()).toBe("about:blank");
     expect(forge.hits).toHaveLength(3);
+    await hold.answer(retry, VERIFIED_URL);
+    await retryTab.waitForURL(VERIFIED_URL);
+    await expect(sidebarBranch(page)).not.toHaveAttribute("aria-busy", "true");
+    await retryTab.close();
+    expect(forge.hits).toHaveLength(4);
     expect(forge.stale).toEqual([]);
     await s.runtime.close();
   });

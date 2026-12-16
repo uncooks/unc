@@ -462,7 +462,9 @@ What the browser does:
   "Couldn't verify this branch". So does a reply still missing when the
   click's browser deadline passes (`HISTORICAL_BRANCH_OPEN_DEADLINE_MS`, 30
   seconds): the request is aborted, the row is free, a late reply is dropped
-  and the next click sends a fresh request. A blocked tab sends nothing and shows
+  and the next click sends a fresh request. Repeat clicks while the reserved
+  tab is open add nothing; once the user closes that tab, the next click starts
+  a fresh check. A blocked tab sends nothing and shows
   "Couldn't open a new tab for this branch".
 - A reply that is no longer current closes the tab silently. That covers a
   newer open, the row's task, item or viewer changing or unmounting (checked

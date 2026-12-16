@@ -80,7 +80,8 @@ export function navigateReservedTab(tab: ReservedTab, url: string): void {
  *   deadline; the tab is closed and any later reply is dropped.
  * - `blocked`: the browser refused the tab; nothing was sent.
  * - `stale`: cancelled or no longer current; the tab is closed, the reply ignored.
- * - `ignored`: the same item is already opening, or opens are closed for this session.
+ * - `ignored`: the same item is already opening in a tab that is still open, or
+ *   opens are closed for this session.
  */
 export type HistoricalBranchOutcome = "navigated" | "denied" | "blocked" | "stale" | "ignored";
 
@@ -98,6 +99,11 @@ export interface HistoricalBranchOpenHandle {
   readonly outcome: Promise<HistoricalBranchOutcome>;
   /** Close the tab and drop the reply. A no-op once the open has settled. */
   cancel: () => void;
+  /**
+   * Still waiting, with its reserved tab open. A user who closed the tab has
+   * given up on this open, so a new click may start a fresh one.
+   */
+  isWaiting: () => boolean;
 }
 
 interface Flight {
@@ -138,6 +144,7 @@ function installPagehide(): void {
 const settled = (outcome: HistoricalBranchOutcome): HistoricalBranchOpenHandle => ({
   outcome: Promise.resolve(outcome),
   cancel: () => undefined,
+  isWaiting: () => false,
 });
 
 export function startHistoricalBranchOpen(
@@ -147,8 +154,11 @@ export function startHistoricalBranchOpen(
 ): HistoricalBranchOpenHandle {
   const key = historicalBranchItemKey(item);
   if (closed) return settled("ignored");
-  for (const flight of flights) if (flight.key === key) return settled("ignored");
-  // A newer open supersedes any other in flight.
+  for (const flight of flights) {
+    if (flight.key === key && !flight.tab.closed) return settled("ignored");
+  }
+  // A newer open supersedes any other in flight, including one whose tab the
+  // user closed.
   cancelAllHistoricalBranchOpens();
   const tab = deps.reserve();
   if (!tab) return settled("blocked");
@@ -221,6 +231,7 @@ export function startHistoricalBranchOpen(
     cancel: () => {
       discard(flight);
     },
+    isWaiting: () => flights.has(flight) && !tab.closed,
   };
 }
 

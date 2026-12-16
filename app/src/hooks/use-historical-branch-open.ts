@@ -51,7 +51,10 @@ export function useHistoricalBranchOpen(
 
   const open = () => {
     const token = owner.current;
-    if (!token?.live || token.handle) return;
+    if (!token?.live) return;
+    // Repeated clicks on a live reservation add nothing; a closed tab ends it.
+    if (token.handle?.isWaiting()) return;
+    token.handle?.cancel();
     const handle = startHistoricalBranchOpen(item, projectId, {
       reserve: () => window.open("about:blank", "_blank"),
       resolve: (input, signal) =>
