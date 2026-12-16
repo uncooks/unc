@@ -410,6 +410,11 @@ function DiagramViewer({ svg, host }: { svg: SVGSVGElement; host: DiagramComment
             onSave: (body) => {
               host.edit(activeComment.id, body);
             },
+            onAppendUpload: host.appendUpload
+              ? (markdown) => {
+                  host.appendUpload?.(activeComment.id, markdown);
+                }
+              : undefined,
             onDraftChange: (body) => {
               host.draft(activeComment.id, body);
             },

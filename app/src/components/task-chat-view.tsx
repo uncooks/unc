@@ -60,7 +60,6 @@ import { notFound, useSearchParams } from "next/navigation";
 import type { FindingsSelection } from "@/components/validation-findings";
 import { useUncLink } from "@/contexts/unc-link";
 import { WithdrawnCommitsProvider } from "@/contexts/withdrawn-commits";
-import type { PlanComment } from "@/components/plan-review";
 import {
   PlanApprovalView,
   planBodyModeAvailable,
@@ -378,16 +377,6 @@ export const TaskChatView = memo(function TaskChatView({
   const { pendingQuestion, questionCommand } = askUser;
   const draftStore = useCommandDraftStore();
   const planOwner = `plan:${pendingPlan?.id ?? "none"}`;
-  const [planComments, setPlanComments] = useCommandDraftState<PlanComment[]>(
-    planOwner,
-    "comments",
-    [],
-  );
-  const [editingCommentId, setEditingCommentId] = useCommandDraftState<string | null>(
-    planOwner,
-    "editingCommentId",
-    null,
-  );
   // The chat panel's own switcher state, kept with the plan's draft because the
   // panel unmounts the plan on every Discuss. The plan drawer keeps its own.
   const [chatBodyMode, setChatBodyMode] = useCommandDraftState<ContentMode>(
@@ -1503,17 +1492,6 @@ export const TaskChatView = memo(function TaskChatView({
     [agentAlive, hasRuntimes, handleNewConversation],
   );
 
-  // Stable object so `PlanApprovalView` sees one identity across renders.
-  const planDraft = useMemo(
-    () => ({
-      comments: planComments,
-      setComments: setPlanComments,
-      editingCommentId,
-      setEditingCommentId,
-    }),
-    [planComments, editingCommentId, setPlanComments, setEditingCommentId],
-  );
-
   const titleInput = useTaskChatTitle({
     canEditTitle: readiness.canEditTitle,
     editedTitle: headerUi.editedTitle,
@@ -1811,7 +1789,6 @@ export const TaskChatView = memo(function TaskChatView({
             setPlanView("closed");
           }}
           onOpenValidation={setSelectedValidationId}
-          draft={planDraft}
           header={
             <div className="mb-3 flex items-start justify-between gap-2">
               <h2 className="text-lg font-bold tracking-tight text-t1">Plan pending approval</h2>

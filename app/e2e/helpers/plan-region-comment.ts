@@ -57,7 +57,7 @@ export async function addPlanRegionComment(
     ).toBeVisible();
   }
   await savePlanRegionComment(scope);
-  await expect(scope.getByRole("button", { name: "Comment", exact: true })).toBeVisible();
+  await expect(scope.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 }
 
 export async function rejectPlanWithComment(

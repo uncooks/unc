@@ -85,6 +85,22 @@ export class TrayNoteRuntime {
     this.refresh(owner, field, entry, editor);
   }
 
+  /** Transfer from a sibling editor, or commit the current live text. */
+  commit(owner: string, field: string, editor: TrayNoteReader | null): string {
+    const entry = this.owners.get(owner);
+    if (
+      editor &&
+      entry?.editors.get(field)?.has(editor) &&
+      entry.leases.get(field)?.editor !== editor
+    ) {
+      this.takeLease(owner, field, editor);
+      // Transfer already committed the outgoing text. The incoming editor
+      // refreshed from the very draft that will be captured by this command.
+      return this.readDraft(owner, field);
+    }
+    return this.flush(owner, field);
+  }
+
   private refresh(owner: string, field: string, entry: Owner, editor: TrayNoteReader): void {
     entry.leases.delete(field);
     const markdown = this.readDraft(owner, field);

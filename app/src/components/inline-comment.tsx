@@ -246,6 +246,8 @@ export interface CommentEditorProps {
   saveBlocked?: boolean;
   editorRef?: RefObject<CommentEditorHandle | null>;
   onDraftChange?: (body: string) => void;
+  /** Append to the current stored anchor when an upload outlives its editor. */
+  onAppendUpload?: (markdown: string) => void;
   onUploadPendingChange?: (pending: boolean) => void;
   className?: string;
 }

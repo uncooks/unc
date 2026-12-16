@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { TrayNoteRuntime } from "@/lib/tray-note-runtime";
+import { PlanApprovalController } from "@/lib/plan-approval-controller";
 import { mergeRestoredDraft } from "@/lib/composer-draft";
 
 const EMPTY: JsonObject = {};
@@ -10,6 +11,20 @@ export class CommandDraftStore {
   private snapshots = new Map<string, JsonObject>();
   private listeners = new Set<() => void>();
   private hosts = new Map<string, Set<() => void>>();
+
+  private plans = new Map<string, PlanApprovalController>();
+
+  planApproval(planId: string): PlanApprovalController {
+    const saved = this.plans.get(planId);
+    if (saved) return saved;
+    const controller = new PlanApprovalController(this, planId);
+    this.plans.set(planId, controller);
+    return controller;
+  }
+
+  settlePlanApproval(planId: string, commandId: string): void {
+    this.plans.get(planId)?.settle(commandId);
+  }
 
   readonly trayNotes = new TrayNoteRuntime(
     (owner, field) => {
@@ -125,9 +140,10 @@ export class CommandDraftStore {
     this.trayNotes.reset();
     this.owners.clear();
     this.snapshots.clear();
+    this.plans.clear();
     this.publish();
   }
-  private publish(): void {
+  publish(): void {
     for (const listener of this.listeners) listener();
   }
 }
