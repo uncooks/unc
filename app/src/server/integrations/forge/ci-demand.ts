@@ -190,7 +190,8 @@ export async function mergeCiHeadDemand(
     .returning({
       observed: forgeDueObservationSql("forge_ci_head_states", forgeCiHeadStates.id, true),
     });
-  if (armed?.observed)
+  // Pinned preflight gates only operations required by the live, locked union.
+  if (lane === "scalar" && armed?.observed)
     await gateForgeDueDemand(tx, "forge_ci_head_states", current.id, undefined, true);
   if (lane === "scalar" && armed && !keepParked) wakeDueWorkColumns([forgeCiHeadStates.dueAt]);
 }

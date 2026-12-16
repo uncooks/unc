@@ -322,6 +322,7 @@ function forgeOwnerCauseSource(
   id: SQL,
   ownerInScope: boolean,
   keySource: ForgeKeySource = "standalone",
+  required?: readonly string[],
 ) {
   const d = descriptor(table);
   const projection = forgeDueKeyProjection(
@@ -333,15 +334,16 @@ function forgeOwnerCauseSource(
     ownerInScope,
     keySource,
   );
-  const operations = d.operations
+  const selected = required ?? d.operations;
+  const operations = selected
     ? sql`CROSS JOIN (VALUES ${sql.join(
-        d.operations.map((operation) => sql`(${`${d.kind}:${operation}`}::text)`),
+        selected.map((operation) => sql`(${`${d.kind}:${operation}`}::text)`),
         sql`, `,
       )}) ops(work_kind)`
     : sql``;
   // Operation changes only the ledger key, not which credential represents the owner.
   const key = projectedKey();
-  if (d.operations) key.workKind = sql`ops.work_kind`;
+  if (selected) key.workKind = sql`ops.work_kind`;
   return { source: sql`FROM (${projection.sql}) external_key ${operations}`, key };
 }
 
@@ -362,8 +364,9 @@ export function forgeDueClaimStateSql(
   table: string,
   id: SQL,
   now?: Date | SQL,
+  required?: readonly string[],
 ): SQL<DueExternalClaimState> {
-  const { source, key } = forgeOwnerCauseSource(table, id, true);
+  const { source, key } = forgeOwnerCauseSource(table, id, true, "standalone", required);
   return sql<DueExternalClaimState>`CASE WHEN ${externalBlockedWorkSql(table, id)} THEN 2
     ELSE coalesce((SELECT max(${externalCauseClaimStateSql(key, now)}) ${source}), 0) END`;
 }

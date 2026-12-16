@@ -945,6 +945,7 @@ export async function gateForgeDueDemand(
   credentialKeyOverride?: string,
   observed?: boolean,
   now?: Date,
+  required?: readonly string[],
 ): Promise<void> {
   if (observed === false) return;
   const d = descriptor(table);
@@ -957,7 +958,7 @@ export async function gateForgeDueDemand(
   const row = await owner(tx, d, id, now);
   if (!row || row.live || !(await lockPrefix(tx, d, row))) return;
   let admitted = false;
-  for (const operation of d.operations ?? [d.operation]) {
+  for (const operation of required ?? d.operations ?? [d.operation]) {
     if (table === "project_hook_cleanups" && !row.registration_id && operation !== d.operation)
       continue;
     const admission = await forgeDueAdmission(tx, table, id, now, operation, credentialKeyOverride);

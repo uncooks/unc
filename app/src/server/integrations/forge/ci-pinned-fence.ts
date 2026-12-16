@@ -63,7 +63,7 @@ export async function assertCiRead(
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
     throw new CoverageChangedError();
-  const { owners } = await lockedCiOwners(tx, sample);
+  const { owners, deferred } = await lockedCiOwners(tx, sample);
   const [row] = await tx
     .select()
     .from(forgeCiHeadStates)
@@ -88,5 +88,5 @@ export async function assertCiRead(
     !isCurrentCiRead(row, fence, await dueWorkTime(tx))
   )
     throw new CoverageChangedError();
-  return { row, owners };
+  return { row, owners, deferred };
 }

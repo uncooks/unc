@@ -8,6 +8,7 @@ import {
   recordExternalFailure,
   ExternalAdmissionSupersededError,
 } from "@/server/external-failure";
+import { forgeDueClaimStateSql } from "@/server/git/forge-due-sql";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   forgeAuthorityFailureKey,
@@ -27,7 +28,13 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { isCurrentCiRead } from "./ci-aggregate";
 import { assertCiRead, ciReadFence, type CiReadFence } from "./ci-pinned-fence";
-import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  coversPinnedMr,
+  pinnedMrs,
+  lockedCiOwners,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { settlePinnedCi, type PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   collectCiInventory,
@@ -53,7 +60,12 @@ async function placeable(tx: Tx, row: ForgeCiHeadState) {
   return result.rows[0]?.ok === true;
 }
 
-async function readerFor(tx: Tx, row: ForgeCiHeadState, owners: PinnedOwner[]) {
+async function readerFor(
+  tx: Tx,
+  row: ForgeCiHeadState,
+  owners: PinnedOwner[],
+  operations: string[],
+) {
   const pins = new Map(owners.map((o) => [o.pin.remoteId, o.pin]));
   const preferred = [...pins.values()].sort(
     (a, b) => Number(b.projectId === row.projectIds[0]) - Number(a.projectId === row.projectIds[0]),
@@ -63,8 +75,13 @@ async function readerFor(tx: Tx, row: ForgeCiHeadState, owners: PinnedOwner[]) {
     const blocked = async (op: string) =>
       (await externalCauseGate(tx, forgeAuthorityFailureKey(authority, "forge_ci_read", op)))
         .blocked;
-    if (!(await blocked("readCommitChecks")) && !(await blocked("getPullRequestTarget")))
-      return pin;
+    let eligible = true;
+    for (const operation of operations)
+      if (await blocked(operation)) {
+        eligible = false;
+        break;
+      }
+    if (eligible) return pin;
   }
   return null;
 }
@@ -98,7 +115,18 @@ async function preflight(
   )
     return null;
   const blocked = row.retryLastError === "external_cause_blocked";
-  if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince) return null;
+  // A restored MR owner can have no deadline after another project settled the SHA.
+  const missingMr =
+    row.provider === "gitlab" &&
+    !row.retryGaveUpAt &&
+    row.coveredDemandRevision === row.demandRevision &&
+    (row.inventoryStatus === "passed" ||
+      row.inventoryStatus === "failed" ||
+      row.inventoryStatus === "cancelled" ||
+      row.inventoryStatus === "empty") &&
+    owners.some((o) => o.prs.some((a) => !coversPinnedMr(row, a)));
+  if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !missingMr)
+    return null;
   if (!owners.length && liveWitness) {
     // Preserve the existing deadline, expired lease or park for a later reader.
     if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
@@ -114,9 +142,11 @@ async function preflight(
     });
     return null;
   }
-  const reader = await readerFor(tx, row, owners);
+  const operations = ["readCommitChecks"];
+  if (pinnedMrs(owners).length) operations.push("getPullRequestTarget");
+  const reader = await readerFor(tx, row, owners, operations);
   if (!reader) {
-    await gateForgeDueDemand(tx, table, id, undefined, true);
+    await gateForgeDueDemand(tx, table, id, undefined, true, undefined, operations);
     return null;
   }
   const authority = ciReaderAuthority(reader);
@@ -130,16 +160,23 @@ async function preflight(
     forgeAuthorityFailureKey(row.authority, "forge_ci_read", "readCommitChecks").credentialKey;
   const parked = !!row.runtimeUnplaceableSince;
   if (parked && !(await placeable(tx, row))) return null;
-  if (blocked && !changed) return null;
-  await tx
+  const kinds = operations.map(
+    (op) => forgeAuthorityFailureKey(authority, "forge_ci_read", op).workKind,
+  );
+  const obsolete = await tx
     .delete(externalFailureBlockedWork)
     .where(
       and(
         eq(externalFailureBlockedWork.workKind, table),
         eq(externalFailureBlockedWork.workId, id),
-        sql`${externalFailureBlockedWork.causeId} IN (SELECT id FROM external_failure_causes WHERE credential_key <> ${key})`,
+        sql`${externalFailureBlockedWork.causeId} IN (SELECT id FROM external_failure_causes WHERE credential_key <> ${key} OR work_kind NOT IN (${sql.join(
+          kinds.map((kind) => sql`${kind}`),
+          sql`, `,
+        )}) )`,
       ),
-    );
+    )
+    .returning();
+  if (blocked && !changed && !obsolete.length) return null;
   await update(tx, id, {
     authority,
     projectIds: [reader.projectId, ...row.projectIds.filter((p) => p !== reader.projectId)],
@@ -147,11 +184,16 @@ async function preflight(
     ...(blocked
       ? { retryGaveUpAt: null, retryFirstFailedAt: null, retryLastError: null, retryAttempts: 0 }
       : {}),
-    ...(parked || blocked ? { runtimeUnplaceableSince: null, dueAt: at } : {}),
+    ...(parked || blocked || (missingMr && !row.dueAt)
+      ? { runtimeUnplaceableSince: null, dueAt: at }
+      : {}),
   });
-  await gateForgeDueDemand(tx, table, id);
+  await gateForgeDueDemand(tx, table, id, undefined, undefined, undefined, operations);
   if (rearmOnly) return null;
+  const state = forgeDueClaimStateSql(table, sql`${heads.id}`, now, operations);
   const [claimed] = await claimDueRows(tx, {
+    externalSuppressed: sql<boolean>`(${state}) = 2`,
+    externalObservation: sql<boolean>`(${state}) > 0`,
     ...forgeCiColumns,
     lockedOwnersChecked: true,
     limit: 1,
@@ -197,12 +239,7 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
           });
           if (!ready) return await waitForRuntime(db, claim);
           const prs = owners.flatMap((o) => o.prs);
-          const numbers =
-            row.provider === "gitlab"
-              ? [...new Set(prs.flatMap((a) => (a.prNumber ? [a.prNumber] : [])))].sort(
-                  (a, b) => a - b,
-                )
-              : [];
+          const numbers = pinnedMrs(owners);
           const read = await collectCiInventory(db, row, await client(), numbers, prs);
           return await settlePinnedCi(db, claim, read, client, write);
         } catch (error) {

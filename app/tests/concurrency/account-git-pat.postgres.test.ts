@@ -1481,9 +1481,111 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.run()).toMatchObject({ generation: 2 });
     expect(await f.db.select().from(integrationInbox)).toHaveLength(2);
   });
+  it("pinned CI restores missing MR coverage after another project settles the SHA", async () => {
+    const first = await pinnedFixture("gitlab");
+    const a = await first.attempt();
+    const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const b = await other.attempt();
+    const { row } = await snapshot(first.baseline.integrationId);
+    await first.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row?.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, first.baseline.integrationId));
+    const pass = await other.run();
+    expect(pass.inventoryStatus).toBe("passed");
+    expect(other.mrReads).toEqual([8]);
+    expect(pass.pendingAttempts.map((p) => p.attemptId)).toEqual([a.attemptId]);
+    expect(await b.ready()).toBe(true);
+    await replaceGitPat(first.db, {
+      ...first.baseline,
+      token: await sign("fresh-gitlab-pat", GITLAB_ORIGIN),
+    });
+    expect(await a.ready()).toBe(false);
+    other.hooks.failedMr = 7;
+    await first.job.rearm(first.id);
+    expect(await first.run()).toMatchObject({
+      inventoryStatus: "failed",
+      pendingAttempts: [],
+      demandRevision: pass.demandRevision,
+    });
+    expect(other.mrReads).toEqual([8, 7, 8]);
+    expect(await a.ready()).toBe(false);
+    other.hooks.failedMr = undefined;
+    await a.request();
+    expect(await other.run()).toMatchObject({ inventoryStatus: "passed" });
+    expect(await a.ready()).toBe(true);
+  });
+
+  it("pinned CI sends MR prerequisites only to a compatible peer and recovers after capability loss", async () => {
+    const f = await pinnedFixture("gitlab");
+    const peer = f.compatible;
+    if (!peer) throw Error("missing peer");
+    f.hooks.before = async () => {
+      await connectTestRuntime(f.db, peer, { session: registerStubRuntimeSocket(peer) });
+      await f.db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, peer));
+    };
+    const waiting = await f.run();
+    expect(waiting.coveredDemandRevision).toBeNull();
+    expect(f.sends).toEqual([]);
+    f.hooks.before = undefined;
+    const next = await f.connect();
+    await f.job.rearm(f.id);
+    expect(await f.run()).toMatchObject({
+      inventoryStatus: "passed",
+      demandRevision: waiting.demandRevision,
+    });
+    expect(f.sends).toEqual(["getPullRequestTarget", "readCommitChecks"]);
+    expect(f.peers).toEqual([next, next]);
+  });
+
+  it("pinned CI skips logs behind a known pipeline watermark and recovers on fresh inventory", async () => {
+    const f = await pinnedFixture("gitlab");
+    const failure = inventory("failure");
+    const failedPipeline = (id: string) => ({
+      ...failure,
+      items: failure.items.map((item) => ({ ...item, kind: "pipeline", id })),
+    });
+    await f.db
+      .update(artifacts)
+      .set({ refData: { ...f.data, ciRun: { pipelineId: 12, jobs: {} } } })
+      .where(eq(artifacts.id, f.artifactId));
+    f.replies.push(failedPipeline("11"), failedPipeline("12"));
+    expect(await f.run()).toMatchObject({
+      generation: 0,
+      inventoryStatus: "unknown",
+      dueAt: expect.any(Date) as Date,
+    });
+    expect(f.sends).toEqual(["getPullRequestTarget", "readCommitChecks"]);
+    expect(await f.db.select().from(fileBlobs)).toHaveLength(0);
+    expect(await f.run()).toMatchObject({ generation: 1, inventoryStatus: "failed" });
+    expect(f.sends).toContain("readFailedJobDetails");
+  });
+
+  it("pinned CI retires an obsolete MR block only for push-only work on the same credential", async () => {
+    const f = await pinnedFixture("gitlab");
+    await f.push(sha);
+    f.hooks.denyMr = true;
+    expect(await f.run()).toMatchObject({ retryLastError: "external_cause_blocked", dueAt: null });
+    expect(await f.job.claim(f.id, clock)).toBeNull();
+    await f.db
+      .update(artifacts)
+      .set({ refData: { ...f.data, headSha: later } })
+      .where(eq(artifacts.id, f.artifactId));
+    await f.job.rearm(f.id);
+    expect(await f.run()).toMatchObject({ inventoryStatus: "passed", dueAt: null });
+    expect(f.sends).toEqual(["getPullRequestTarget", "readCommitChecks"]);
+    expect(
+      (await f.db.select().from(externalFailureCauses)).some(
+        (c) => c.workKind === "forge_ci_read:getPullRequestTarget" && c.blockedAt !== null,
+      ),
+    ).toBe(true);
+  });
+
   async function pinnedFixture(
     provider: "github" | "gitlab" = "github",
-    opts: { pushOnly?: boolean; unsupported?: boolean; otherToken?: boolean } = {},
+    opts: { pushOnly?: boolean; unsupported?: boolean; otherToken?: boolean; mr?: number } = {},
   ) {
     const db = writer.db;
     const github = provider === "github";
@@ -1538,11 +1640,14 @@ describePostgres("account Git PAT authority races", () => {
       name: SECRET_NAMES.gitToken,
       ...(await sign("synthetic-scalar", origin)),
     });
-    const prUrl = repoUrl + (github ? "/pull/7" : "/-/merge_requests/7");
+    const number = opts.mr ?? 7;
+    const providerId = String(494 + number);
+    const url = (n: number) => repoUrl + (github ? "/pull/" : "/-/merge_requests/") + n;
+    const prUrl = url(number);
     const data = {
       headSha: sha,
       headBranch: "b1",
-      providerId: "501",
+      providerId,
       repository: { provider, host: new URL(repoUrl).host, forgeRepoId: "41" },
     };
     const artifactId = randomUUID(),
@@ -1556,7 +1661,7 @@ describePostgres("account Git PAT authority races", () => {
           type: "pr",
           seq: 1,
           prUrl,
-          prNumber: 7,
+          prNumber: number,
           refData: data,
         },
         {
@@ -1566,7 +1671,7 @@ describePostgres("account Git PAT authority races", () => {
           type: "pr",
           seq: 2,
           prUrl: prUrl.replace(repoUrl, otherUrl),
-          prNumber: 7,
+          prNumber: number,
           refData: { ...data, repository: { ...data.repository, forgeRepoId: "42" } },
         },
       ]);
@@ -1602,7 +1707,7 @@ describePostgres("account Git PAT authority races", () => {
         .where(eq(runtimes.id, runtimeId));
       return runtimeId;
     }
-    if (!github && !opts.unsupported) await connect();
+    const compatible = !github && !opts.unsupported ? await connect() : null;
     const receipt: PinnedCiReceiptWriter = async (
       tx,
       { accountId, provider, occurrenceId, payload },
@@ -1655,10 +1760,16 @@ describePostgres("account Git PAT authority races", () => {
       return read();
     };
     const sends: string[] = [];
+    const peers: string[] = [];
+    const mrReads: number[] = [];
     const replies: object[] = [];
     const original = vi.mocked(sendRuntimeCommand).getMockImplementation();
-    const hooks: { before?: () => Promise<void>; after?: () => Promise<void>; failedMr?: number } =
-      {};
+    const hooks: {
+      before?: () => Promise<void>;
+      after?: () => Promise<void>;
+      failedMr?: number;
+      denyMr?: boolean;
+    } = {};
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const cmd = args[1];
       if (
@@ -1676,17 +1787,19 @@ describePostgres("account Git PAT authority races", () => {
       await hooks.before?.();
       const ack = await acceptRuntimeCommand(...args);
       sends.push(cmd.op.type);
+      peers.push(args[0]);
       expect(cmd.repoUrl).toBe(repoUrl);
       expect(cmd.op).toMatchObject({ expectedRepositoryId: "41" });
       await hooks.after?.();
       let value: object;
       if (cmd.op.type === "getPullRequestTarget") {
-        expect(cmd.op.number).toBe(7);
+        expect(args[7]).toBe(GITLAB_CI_EMPTY_PROOF);
+        if (hooks.denyMr) return { ...ack, result: denied };
         value = {
-          id: "501",
-          number: 7,
+          id: String(494 + cmd.op.number),
+          number: cmd.op.number,
           state: "open",
-          webUrl: prUrl,
+          webUrl: url(cmd.op.number),
           mergeable: true,
           targetBranch: "main",
           headBranch: "b1",
@@ -1704,14 +1817,18 @@ describePostgres("account Git PAT authority races", () => {
         if (!github) {
           expect(runtimeHasCapability(args[0], GITLAB_CI_EMPTY_PROOF)).toBe(true);
           if (cmd.op.type === "readCommitChecks" && cmd.op.pullRequestNumber) {
-            expect(cmd.op).toMatchObject({ pullRequestNumber: 7, expectedPullRequestId: "501" });
+            mrReads.push(cmd.op.pullRequestNumber);
+            expect(cmd.op.expectedPullRequestId).toBe(String(494 + cmd.op.pullRequestNumber));
           }
         }
         value =
           cmd.op.type === "readCommitChecks" &&
           hooks.failedMr &&
           cmd.op.pullRequestNumber === hooks.failedMr
-            ? inventory("failure")
+            ? {
+                ...inventory("failure"),
+                items: inventory("failure").items.map((item) => ({ ...item, id: "10" })),
+              }
             : (replies.shift() ?? inventory());
       }
       return { ...ack, result: "ok" in value ? value : { ok: true, value } };
@@ -1743,8 +1860,8 @@ describePostgres("account Git PAT authority races", () => {
         attemptId,
         primaryItemId,
         provider,
-        providerPullRequestId: "501",
-        providerPullRequestNumber: 7,
+        providerPullRequestId: providerId,
+        providerPullRequestNumber: number,
         providerPullRequestUrl: prUrl,
         baseBranch: "main",
         headBranch: "b1",
@@ -1779,6 +1896,9 @@ describePostgres("account Git PAT authority races", () => {
       pr,
       attempt,
       sends,
+      peers,
+      compatible,
+      mrReads,
       replies,
       artifactId,
       sibling,

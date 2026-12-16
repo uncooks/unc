@@ -180,7 +180,7 @@ export async function readPinnedReviewReadiness(
   return pinnedPrCovered(
     tx,
     owner.pin,
-    attempt.pr.refData,
+    attempt.pr,
     sha,
     attempt.designation.createdAt > phaseChangedAt ? attempt.designation.createdAt : phaseChangedAt,
     now,

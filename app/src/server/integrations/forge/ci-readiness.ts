@@ -1,4 +1,4 @@
-import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
+import { coversPinnedMr, lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -43,6 +43,7 @@ async function coveredCi(
   sha: string,
   anchor: Date,
   now: Date,
+  mr?: PinnedOwner["prs"][number],
 ) {
   const [head] = await db
     .select()
@@ -58,6 +59,7 @@ async function coveredCi(
     )
     .for("share");
   if (!head || head.coveredDemandRevision !== head.demandRevision) return false;
+  if (mr && !coversPinnedMr(head, mr)) return false;
   return (
     head.inventoryStatus === "passed" ||
     (head.inventoryStatus === "empty" &&
@@ -73,17 +75,26 @@ export async function readPinnedArtifactCi(
   const owner = await lockedCiTask(tx, input.taskId, input.sha);
   const artifact = owner?.prs.find((a) => a.id === input.artifactId);
   if (!owner || !artifact) return false;
-  return pinnedPrCovered(tx, owner.pin, artifact.refData, input.sha, input.anchor, input.now);
+  return pinnedPrCovered(tx, owner.pin, artifact, input.sha, input.anchor, input.now);
 }
 
 export function pinnedPrCovered(
   tx: Tx,
   pin: PinnedOwner["pin"],
-  ref: ArtifactRefData,
+  artifact: PinnedOwner["prs"][number],
   sha: string,
   anchor: Date,
   now: Date,
 ) {
+  const ref = artifact.refData;
   if (ref.merge_conflict === "true" || ref.merge_conflict === "checking") return false;
-  return coveredCi(tx, pin.accountId, pinnedSource(pin), sha, anchor, now);
+  return coveredCi(
+    tx,
+    pin.accountId,
+    pinnedSource(pin),
+    sha,
+    anchor,
+    now,
+    pin.provider === "gitlab" ? artifact : undefined,
+  );
 }

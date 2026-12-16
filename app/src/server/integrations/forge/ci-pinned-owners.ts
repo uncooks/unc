@@ -175,6 +175,27 @@ export interface PinnedOwner {
   attempt: Awaited<ReturnType<typeof attemptEvidence>>;
 }
 
+/** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
+export function coversPinnedMr(
+  head: Pick<typeof forgeCiHeadStates.$inferSelect, "prWitnesses">,
+  artifact: Artifact,
+) {
+  return head.prWitnesses.some(
+    (w) =>
+      w.prNumber === artifact.prNumber &&
+      "coveredMrId" in w &&
+      typeof w.coveredMrId === "string" &&
+      w.coveredMrId === artifact.refData.providerId,
+  );
+}
+
+export function pinnedMrs(owners: PinnedOwner[]) {
+  const numbers = owners.flatMap((o) =>
+    o.pin.provider === "gitlab" ? o.prs.flatMap((a) => (a.prNumber ? [a.prNumber] : [])) : [],
+  );
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
+
 /** Caller owns account coverage. Acquire pin and task prefixes before locking the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
@@ -226,8 +247,9 @@ export async function lockedCiOwners(
     pins.set(remoteId, { coordinates, reader: await pinFor(tx, ref) });
   }
   const owners: PinnedOwner[] = [];
+  const deferred: (typeof forgeCiHeadStates.$inferSelect)["pendingAttempts"] = [];
   let liveWitness = false;
-  if (!pins.size) return { owners, liveWitness };
+  if (!pins.size) return { owners, liveWitness, deferred };
   const locked = await tx
     .select()
     .from(tasks)
@@ -316,8 +338,9 @@ export async function lockedCiOwners(
     if (!prs.length && !branches.length && !pushId && !attempt) continue;
     liveWitness = true;
     if (reader) owners.push({ pin: reader, taskId: task.id, prs, branches, pushId, attempt });
+    else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness };
+  return { owners, liveWitness, deferred };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string) {

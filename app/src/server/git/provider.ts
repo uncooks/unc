@@ -73,6 +73,7 @@ import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import {
   providerOperationSchema,
+  GITLAB_CI_EMPTY_PROOF,
   repositoryHookCapability,
   repositoryReadCapability,
 } from "@/server/runtime/protocol";
@@ -128,6 +129,7 @@ import {
 } from "@/server/git/credentials";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import {
+  runtimeHasCapability,
   authorityForRuntime,
   localReadySessions,
   CommandAckLostError,
@@ -423,12 +425,17 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         ? AbortSignal.any([options.signal, leaseSignal])
         : leaseSignal;
     }
+    const pinnedCapability =
+      this.snapshot.ciRead && this.snapshot.provider === "gitlab"
+        ? GITLAB_CI_EMPTY_PROOF
+        : undefined;
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
-        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
+        requiredCapability:
+          pinnedCapability ?? repositoryHookCapability(op) ?? repositoryReadCapability(op),
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -521,6 +528,9 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
+          ...(pinnedCapability && !repositoryReadCapability(op)
+            ? ([pinnedCapability] as const)
+            : []),
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -1868,6 +1878,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               nonWaiting: historicalRead,
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
+            if (
+              ciRead &&
+              anchor.provider === "gitlab" &&
+              !runtimeHasCapability(runtime.id, GITLAB_CI_EMPTY_PROOF)
+            )
+              throw new RuntimeRequiredError();
             const [key] = await tx
               .select({
                 status: accountKeys.status,

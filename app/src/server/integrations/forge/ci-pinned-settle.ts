@@ -180,19 +180,30 @@ export async function settlePinnedCi(
       ? await settledGeneration(db, { ...row, pendingAttempts }, terminal, read)
       : row.generation;
   const changed = generation !== row.generation;
+  const lags = (current: Claim["owners"]) =>
+    read.status === "ok" &&
+    current.some((o) => o.prs.some((a) => inventoryLagsProgress(a.refData, read, row.provider)));
+  // Never start optional I/O for a generation already behind a locked watermark.
+  const canPrepare =
+    changed &&
+    outcome === "failed" &&
+    owners.length === 1 &&
+    (await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, row.accountId);
+      return !lags((await assertCiRead(tx, reader, fence)).owners);
+    }));
   const logs =
-    changed && outcome === "failed" && read.status === "ok" && owners.length === 1
+    canPrepare && read.status === "ok"
       ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
       : null;
   try {
     const result = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence);
-      const lag =
-        read.status === "ok" &&
-        current.owners.some((o) =>
-          o.prs.some((a) => inventoryLagsProgress(a.refData, read, row.provider)),
-        );
+      const lag = lags(current.owners);
+      const deferred = row.pendingAttempts.filter((link) =>
+        current.deferred.some((other) => isDeepStrictEqual(other, link)),
+      );
       const empty = read.status === "ok" && !read.items.length;
       const missing = read.status === "missing_commit";
       const status = missing
@@ -215,7 +226,32 @@ export async function settlePinnedCi(
         .set({
           inventoryStatus: status,
           coveredDemandRevision: missing ? null : row.demandRevision,
-          pendingAttempts: missing || settled || status === "empty" ? [] : pendingAttempts,
+          pendingAttempts: missing
+            ? []
+            : settled || status === "empty"
+              ? deferred
+              : [...pendingAttempts, ...deferred],
+          // Replace, never accumulate, the exact MR set behind this inventory.
+          ...(row.provider === "gitlab"
+            ? {
+                prWitnesses:
+                  read.status === "ok" && !lag
+                    ? current.owners.flatMap((o) =>
+                        o.prs.flatMap((a) =>
+                          a.prNumber && typeof a.refData.providerId === "string"
+                            ? [
+                                {
+                                  prNumber: a.prNumber,
+                                  pipelineSha: null,
+                                  coveredMrId: a.refData.providerId,
+                                },
+                              ]
+                            : [],
+                        ),
+                      )
+                    : [],
+              }
+            : {}),
           settledDemand: false,
           ...(settled
             ? {
