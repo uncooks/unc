@@ -970,6 +970,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("readCommitChecks"),
       verifyEmptyCommit: z.literal(true).optional(),
+      expectedPullRequestId: forgeWireIdSchema.optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),

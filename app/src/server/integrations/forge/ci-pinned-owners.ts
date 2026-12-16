@@ -6,6 +6,7 @@ import {
   artifacts,
   forgeCiHeadStates,
   gitPushRequests,
+  projectGitRemotes,
   projects,
   resultAttemptPublications,
   resultItems,
@@ -36,7 +37,8 @@ type Head = Pick<
 >;
 type Artifact = typeof artifacts.$inferSelect;
 type Pin = RemoteAnchor & { projectId: string; remoteId: string; forgeRepoId: string };
-export function pinnedSource(pin: Pin) {
+type Coordinates = Pick<Pin, "projectId" | "provider" | "repoUrl" | "forgeRepoId">;
+export function pinnedSource(pin: Coordinates) {
   return {
     provider: pin.provider,
     host: new URL(pin.repoUrl).host,
@@ -69,7 +71,6 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
 }
 
 async function pinFor(tx: Tx, ref: { accountId: string; projectId: string; remoteId: string }) {
-  await lockRemoteFenceTarget(tx, ref);
   try {
     const { anchor, nowMs } = await requireRemoteSelection(tx, ref);
     if (!anchor.forgeRepoId || !anchor.remoteId || !anchor.projectId) return null;
@@ -102,7 +103,7 @@ async function pinFor(tx: Tx, ref: { accountId: string; projectId: string; remot
 async function attemptEvidence(
   tx: Tx,
   taskId: string,
-  pin: Pin,
+  pin: Coordinates,
   sha: string,
   prs: Artifact[],
   branches: Artifact[],
@@ -178,7 +179,7 @@ export interface PinnedOwner {
 export async function lockedCiOwners(
   tx: Tx,
   scope: Head | { accountId: string; taskId: string; headSha: string },
-): Promise<PinnedOwner[]> {
+) {
   const sha = scope.headSha;
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
@@ -197,14 +198,36 @@ export async function lockedCiOwners(
       ),
     )
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
-  const pins = new Map<string, Pin>();
+  // Reader loss is reversible. Only the attached coordinates and live task
+  // evidence decide whether outstanding demand can be retired.
+  const pins = new Map<string, { coordinates: Coordinates; reader: Pin | null }>();
   for (const { projectId, remoteId } of candidates) {
     if (!remoteId || pins.has(remoteId)) continue;
-    const pin = await pinFor(tx, { accountId: scope.accountId, projectId, remoteId });
-    if (pin && (!("provider" in scope) || sameForgeSource(scope, pinnedSource(pin))))
-      pins.set(remoteId, pin);
+    const ref = { accountId: scope.accountId, projectId, remoteId };
+    await lockRemoteFenceTarget(tx, ref);
+    const [remote] = await tx
+      .select({
+        provider: projectGitRemotes.gitProvider,
+        repoUrl: projectGitRemotes.repoUrl,
+        forgeRepoId: projectGitRemotes.forgeRepoId,
+      })
+      .from(projectGitRemotes)
+      .where(
+        and(
+          eq(projectGitRemotes.accountId, scope.accountId),
+          eq(projectGitRemotes.projectId, projectId),
+          eq(projectGitRemotes.id, remoteId),
+          eq(projectGitRemotes.state, "attached"),
+        ),
+      );
+    if (!remote?.forgeRepoId) continue;
+    const coordinates = { ...remote, projectId, forgeRepoId: remote.forgeRepoId };
+    if ("provider" in scope && !sameForgeSource(scope, pinnedSource(coordinates))) continue;
+    pins.set(remoteId, { coordinates, reader: await pinFor(tx, ref) });
   }
-  if (!pins.size) return [];
+  const owners: PinnedOwner[] = [];
+  let liveWitness = false;
+  if (!pins.size) return { owners, liveWitness };
   const locked = await tx
     .select()
     .from(tasks)
@@ -216,10 +239,10 @@ export async function lockedCiOwners(
     )
     .orderBy(...parentFirstTaskOrder)
     .for(TASK_ROW_LOCK, { noWait: true });
-  const owners: PinnedOwner[] = [];
   for (const task of locked) {
-    const pin = task.remoteId ? pins.get(task.remoteId) : null;
-    if (!pin || task.projectId !== pin.projectId) continue;
+    const entry = task.remoteId ? pins.get(task.remoteId) : null;
+    if (!entry || task.projectId !== entry.coordinates.projectId) continue;
+    const { coordinates: pin, reader } = entry;
     const [live] = await tx
       .select({ id: taskStates.taskId })
       .from(taskStates)
@@ -290,10 +313,11 @@ export async function lockedCiOwners(
     const attempt = matches
       ? await attemptEvidence(tx, task.id, pin, sha, prs, branchEvidence, pushes)
       : null;
-    if (prs.length || branches.length || pushId || attempt)
-      owners.push({ pin, taskId: task.id, prs, branches, pushId, attempt });
+    if (!prs.length && !branches.length && !pushId && !attempt) continue;
+    liveWitness = true;
+    if (reader) owners.push({ pin: reader, taskId: task.id, prs, branches, pushId, attempt });
   }
-  return owners;
+  return { owners, liveWitness };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string) {
@@ -304,6 +328,8 @@ export async function lockedCiTask(tx: Tx, taskId: string, headSha: string) {
     .where(eq(tasks.id, taskId));
   if (!project || !/^[a-f0-9]{40}$/i.test(headSha)) return null;
   await lockRemoteCoverage(tx, project.accountId);
-  const [owner] = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase() });
+  const {
+    owners: [owner],
+  } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase() });
   return owner ?? null;
 }

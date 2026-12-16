@@ -50,14 +50,20 @@ export function ciReadFence(row: ForgeCiHeadState, owners: PinnedOwner[]): CiRea
 }
 
 /** The account coverage fence must span this check and the synchronous send or settlement. */
-export async function assertCiRead(tx: Tx, anchor: RemoteAnchor, fence: CiReadFence, mr?: number) {
+export async function assertCiRead(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  fence: CiReadFence,
+  mr?: number,
+  mrId?: string,
+) {
   const [sample] = await tx
     .select()
     .from(forgeCiHeadStates)
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
     throw new CoverageChangedError();
-  const owners = await lockedCiOwners(tx, sample);
+  const { owners } = await lockedCiOwners(tx, sample);
   const [row] = await tx
     .select()
     .from(forgeCiHeadStates)
@@ -69,7 +75,16 @@ export async function assertCiRead(tx: Tx, anchor: RemoteAnchor, fence: CiReadFe
     !row ||
     !isDeepStrictEqual(ciReaderAuthority(reader.pin), row.authority) ||
     !isDeepStrictEqual(fence, ciReadFence(row, owners)) ||
-    (mr !== undefined && !owners.some((o) => o.prs.some((a) => a.prNumber === mr))) ||
+    (mr !== undefined &&
+      !owners.some((o) =>
+        o.prs.some(
+          (a) =>
+            a.prNumber === mr &&
+            typeof a.refData.providerId === "string" &&
+            !!a.refData.providerId &&
+            (mrId === undefined || a.refData.providerId === mrId),
+        ),
+      )) ||
     !isCurrentCiRead(row, fence, await dueWorkTime(tx))
   )
     throw new CoverageChangedError();

@@ -620,7 +620,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number, false).await,
+        } => super::commit_checks::read(t, &sha, pull_request_number, false, None).await,
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,

@@ -580,6 +580,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         ReadCommitChecks {
             verify_empty_commit: None,
+            expected_pull_request_id: None,
             expected_repository_id: "8".into(),
             sha: "a".repeat(40),
             pull_request_number: Some(7),

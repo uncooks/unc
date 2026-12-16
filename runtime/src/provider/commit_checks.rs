@@ -217,13 +217,16 @@ pub(super) async fn read(
     sha: &str,
     pr: Option<u64>,
     verify_empty: bool,
+    expected_mr_id: Option<&str>,
 ) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
-        GitProviderKind::Gitlab => read_gitlab(&mut inventory, &sha, pr, verify_empty).await,
+        GitProviderKind::Gitlab => {
+            read_gitlab(&mut inventory, &sha, pr, verify_empty, expected_mr_id).await
+        }
     };
     match result {
         Ok(()) => Ok(inventory.finish()),
@@ -492,6 +495,7 @@ async fn read_gitlab(
     sha: &str,
     pr: Option<u64>,
     verify_empty: bool,
+    expected_mr_id: Option<&str>,
 ) -> Result<()> {
     let pipelines = i
         .pages(
@@ -514,6 +518,16 @@ async fn read_gitlab(
         let head = mr["diff_refs"]["head_sha"]
             .as_str()
             .or_else(|| mr["sha"].as_str());
+        // The target may advance between witness discovery and this inventory read.
+        if let Some(expected) = expected_mr_id {
+            if numeric_id(&mr)?.to_string() != expected
+                || mr["iid"].as_u64() != Some(number)
+                || head != Some(sha)
+                || (!mr["sha"].is_null() && mr["sha"] != sha)
+            {
+                return Err(incomplete());
+            }
+        }
         let pipeline = &mr["head_pipeline"];
         // A stale PR witness cannot lend authority to another head's pipeline.
         if head == Some(sha) && !pipeline.is_null() {

@@ -84,7 +84,7 @@ async function preflight(
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
   await lockRemoteCoverage(tx, sample.accountId);
-  const owners = await lockedCiOwners(tx, sample);
+  const { owners, liveWitness } = await lockedCiOwners(tx, sample);
   const [row] = await tx
     .select()
     .from(heads)
@@ -99,7 +99,12 @@ async function preflight(
     return null;
   const blocked = row.retryLastError === "external_cause_blocked";
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince) return null;
-  if (!owners.length) {
+  if (!owners.length && liveWitness) {
+    // Preserve the existing deadline, expired lease or park for a later reader.
+    if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
+    return null;
+  }
+  if (!liveWitness) {
     await update(tx, id, {
       dueAt: null,
       eligibleCheckedAt: null,

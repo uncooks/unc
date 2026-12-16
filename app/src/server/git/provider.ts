@@ -1022,7 +1022,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.getMemberAccessLevel,
     );
   }
-  readCommitChecks(input: { sha: string; pullRequestNumber?: number }) {
+  readCommitChecks(input: {
+    sha: string;
+    pullRequestNumber?: number;
+    expectedPullRequestId?: string;
+  }) {
     return this.run(
       {
         type: "readCommitChecks",
@@ -1765,7 +1769,9 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, ci?: 
       anchor.forgeRepoId &&
       ((op.type === "readCommitChecks" &&
         op.sha === ci.sha &&
-        (anchor.provider !== "gitlab" || op.verifyEmptyCommit)) ||
+        (anchor.provider !== "gitlab" ||
+          (op.verifyEmptyCommit &&
+            (op.pullRequestNumber === undefined) === (op.expectedPullRequestId === undefined)))) ||
         (op.type === "getPullRequestTarget" && anchor.provider === "gitlab") ||
         op.type === "readFailedJobDetails" ||
         op.type === "listCiJobArtifacts" ||
@@ -1881,6 +1887,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                   : op.type === "readCommitChecks"
                     ? op.pullRequestNumber
                     : undefined,
+                op.type === "readCommitChecks" ? op.expectedPullRequestId : undefined,
               );
             const now = await finishRemoteFence(
               tx,

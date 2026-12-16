@@ -348,7 +348,7 @@ export async function collectCiInventory(
       failure,
     );
   }
-  const validated: number[] = [];
+  const validated: { number: number; id: string }[] = [];
   for (const number of numbers) {
     if (
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
@@ -364,20 +364,15 @@ export async function collectCiInventory(
       pinned &&
       (target.number !== number ||
         target.headSha.toLowerCase() !== row.headSha ||
-        pinned.some(
-          (a) =>
-            a.prNumber === number &&
-            a.refData.providerId !== undefined &&
-            a.refData.providerId !== target.id,
-        ))
+        pinned.some((a) => a.prNumber === number && a.refData.providerId !== target.id))
     )
       throw new GitProviderError("MR witness changed", 503, "transient");
-    if (target.headSha.toLowerCase() === row.headSha) validated.push(number);
+    if (target.headSha.toLowerCase() === row.headSha) validated.push({ number, id: target.id });
   }
   const reads: InventoryRead[] = [];
   let unknown = false;
   // Each witnessed read includes exact-SHA pipelines as well as its validated synthetic MR pipeline.
-  for (const prNumber of validated.length ? validated : [undefined]) {
+  for (const mr of validated.length ? validated : [undefined]) {
     if (
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
     )
@@ -386,7 +381,9 @@ export async function collectCiInventory(
       () =>
         provider.readCommitChecks({
           sha: row.headSha,
-          ...(prNumber ? { pullRequestNumber: prNumber } : {}),
+          ...(mr
+            ? { pullRequestNumber: mr.number, ...(pinned ? { expectedPullRequestId: mr.id } : {}) }
+            : {}),
         }),
       (read) => read.status !== "unknown",
       pinned ? undefined : () => provider.probe(),

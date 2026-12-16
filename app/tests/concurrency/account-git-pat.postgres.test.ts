@@ -1304,6 +1304,48 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.db.select().from(externalFailureCauses)).toHaveLength(0);
   });
 
+  it("pinned CI retains current demand through expiry until verified PAT replacement", async () => {
+    const f = await pinnedFixture();
+    const a = await f.attempt();
+    const demand = await f.read();
+    const { row } = await snapshot(f.baseline.integrationId);
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row?.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, f.baseline.integrationId));
+    expect(await f.job.claim(f.id, clock)).toBeNull();
+    expect(await f.read()).toMatchObject({
+      demandRevision: demand.demandRevision,
+      pendingAttempts: demand.pendingAttempts,
+      dueAt: demand.dueAt,
+      claimToken: null,
+      eligibleCheckedAt: null,
+    });
+    expect(f.sends).toHaveLength(0);
+    expect(await f.db.select().from(externalFailureCauses)).toHaveLength(0);
+    await replaceGitPat(f.db, { ...f.baseline, token: await sign(REPLACEMENT) });
+    expect(await f.run()).toMatchObject({
+      demandRevision: demand.demandRevision,
+      inventoryStatus: "passed",
+    });
+    expect(await a.ready()).toBe(true);
+  });
+
+  it("pinned CI cannot use an MR number without its immutable identity", async () => {
+    const f = await pinnedFixture("gitlab");
+    const { providerId: _id, ...data } = f.data;
+    await f.db.update(artifacts).set({ refData: data }).where(eq(artifacts.id, f.artifactId));
+    expect(await f.run()).toMatchObject({
+      generation: 0,
+      inventoryStatus: null,
+      coveredDemandRevision: null,
+      dueAt: expect.any(Date) as Date,
+    });
+    expect(f.sends).toHaveLength(0);
+  });
+
   it("pinned CI retains suppression until verified same-slot replacement and retries only the DB save", async () => {
     const f = await pinnedFixture();
     f.replies.push(denied);
@@ -1658,7 +1700,12 @@ describePostgres("account Git PAT authority races", () => {
         value = { scope: "job:9", artifacts: [], truncated: false };
       else {
         expect(cmd.op).toMatchObject({ sha, ...(github ? {} : { verifyEmptyCommit: true }) });
-        if (!github) expect(runtimeHasCapability(args[0], GITLAB_CI_EMPTY_PROOF)).toBe(true);
+        if (!github) {
+          expect(runtimeHasCapability(args[0], GITLAB_CI_EMPTY_PROOF)).toBe(true);
+          if (cmd.op.type === "readCommitChecks" && cmd.op.pullRequestNumber) {
+            expect(cmd.op).toMatchObject({ pullRequestNumber: 7, expectedPullRequestId: "501" });
+          }
+        }
         value =
           cmd.op.type === "readCommitChecks" &&
           hooks.failedMr &&

@@ -1,4 +1,4 @@
-import { lockedCiTask, pinnedSource } from "./ci-pinned-owners";
+import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -78,7 +78,7 @@ export async function readPinnedArtifactCi(
 
 export function pinnedPrCovered(
   tx: Tx,
-  pin: Parameters<typeof pinnedSource>[0],
+  pin: PinnedOwner["pin"],
   ref: ArtifactRefData,
   sha: string,
   anchor: Date,

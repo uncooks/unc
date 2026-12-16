@@ -1352,6 +1352,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         ReadCommitChecks {
             verify_empty_commit,
+            expected_pull_request_id,
             sha,
             pull_request_number,
             ..
@@ -1361,6 +1362,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 &sha,
                 pull_request_number,
                 verify_empty_commit == Some(true),
+                expected_pull_request_id.as_deref(),
             )
             .await
         }

@@ -6230,6 +6230,56 @@ async fn github_commit_status_failure_episodes_keep_numeric_revisions() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_checks_revalidate_the_bound_mr_after_target_read() {
+    for (field, changed, pinned, status) in [
+        ("sha", json!("c".repeat(40)), true, "unknown"),
+        ("id", json!(5), true, "unknown"),
+        ("iid", json!(3), true, "unknown"),
+        ("id", json!(1), true, "ok"),
+        ("sha", json!("c".repeat(40)), false, "ok"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" || e.uri == "/api/v4/projects/17" {
+                return response(200, json!({"id":17,"path_with_namespace":"g/p"}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/repository/commits/") {
+                return response(200, json!({"id":"b".repeat(40)}));
+            }
+            assert_eq!(e.uri, "/api/v4/projects/17/merge_requests/2");
+            let mut mr = pull();
+            let mut count = seen.lock().unwrap();
+            *count += 1;
+            if *count == 2 {
+                mr[field] = changed.clone();
+            }
+            response(200, mr)
+        })
+        .await;
+        let target = gl(
+            &t,
+            json!({"type":"getPullRequestTarget","number":2,"expectedRepositoryId":"17"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target["headSha"], "b".repeat(40));
+        let mut op = commit_checks_op(Some(2));
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+            op["expectedPullRequestId"] = target["id"].clone();
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], status, "{field}");
+        assert_eq!(*calls.lock().unwrap(), 2);
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn gitlab_commit_checks_require_positive_proof_only_for_pinned_empty() {
     for (pinned, feature, status, id, expected) in [
         (false, true, 404, "", "ok"),
