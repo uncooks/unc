@@ -1,6 +1,10 @@
-import type { ForgeRemoteAuthority } from "../forge/contracts";
+import { forgeFrozenAuthoritySchema, type ForgeRemoteAuthority } from "../forge/contracts";
 import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
-import { readForgeRoutingSubject, sameForgeRoutingRepository } from "../forge/remote-routing-owner";
+import {
+  readForgeRoutingSubject,
+  sameForgeRoutingRepository,
+  verifyRetainedForgeRoutingOrigin,
+} from "../forge/remote-routing-owner";
 import { RoutingRefusal } from "./settlement-errors";
 import { and, asc, eq, inArray, isNotNull, or } from "drizzle-orm";
 import {
@@ -50,7 +54,8 @@ export async function readForgeMutationOrigin(
 
   const rows = await tx
     .select({
-      frozen: integrationInbox.accessTarget,
+      accessTarget: integrationInbox.accessTarget,
+      connectionKey: integrationInbox.connectionKey,
       selected: integrationInboxDeliveries.createProjectId,
       destination: integrationInboxDeliveries.destinationProjectId,
     })
@@ -68,10 +73,21 @@ export async function readForgeMutationOrigin(
   const marker = stagingProject(subject);
   if (marker) selected.add(marker);
   for (const row of rows) {
-    const prior = forgeRoutingEvidenceSchema.safeParse(row.frozen.frozen);
     const projectId = row.destination ?? row.selected;
-    if (projectId && prior.success && sameForgeRoutingRepository(prior.data.authority, authority))
-      selected.add(projectId);
+    if (!projectId) continue;
+    const prior = forgeRoutingEvidenceSchema.safeParse(row.accessTarget.frozen);
+    if (prior.success) {
+      if (sameForgeRoutingRepository(prior.data.authority, authority)) selected.add(projectId);
+      continue;
+    }
+    const legacy = forgeFrozenAuthoritySchema.safeParse(row.accessTarget.frozen);
+    if (legacy.success && sameForgeRoutingRepository(legacy.data, authority)) {
+      return {
+        refused: (await verifyRetainedForgeRoutingOrigin(tx, authority, { ...row, projectId }))
+          ? "subject_origin_not_settled"
+          : "subject_origin_unverified",
+      };
+    }
   }
   return selected.size > 1 ? { refused: "ambiguous_owner" } : ([...selected][0] ?? null);
 }

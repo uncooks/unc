@@ -114,6 +114,7 @@ import {
   integrationInboxDeliveries,
   integrationOutbox,
   integrationReceipts,
+  integrationSubjects,
   pendingAgentInputs,
   projectGitRemotes,
   projectLoops,
@@ -1312,6 +1313,56 @@ describePostgres("project remote storage", () => {
       priorDelivery,
       `pat:${owner.projectId}`,
     );
+    const legacyComment = {
+      ...priorPayload,
+      action: "created",
+      comment: {
+        id: 1701,
+        body: "@unc discuss the migration checklist",
+        html_url: `${priorUrl}/issues/17#issuecomment-1701`,
+        user: forgeActor,
+        updated_at: verifiedAt,
+      },
+    };
+    const originalCommentBody = JSON.stringify(legacyComment);
+    expect(
+      await ingestProjectWebhook(db, {
+        project: {
+          id: owner.projectId,
+          accountId: owner.accountId,
+          gitProvider: root.gitProvider,
+          repoUrl: root.repoUrl,
+          forgeRepoId: root.forgeRepoId,
+        },
+        route: "project",
+        event: "issue_comment",
+        payload: legacyComment,
+        payloadHash: createHash("sha256").update(originalCommentBody).digest("hex"),
+        deliveryId: "pre-cutover-comment",
+      }),
+    ).toMatchObject({ outcome: "done" });
+    const [commentDelivery] = await db
+      .select({
+        id: integrationInboxDeliveries.id,
+        subjectKey: integrationInbox.subjectKey,
+      })
+      .from(integrationInboxDeliveries)
+      .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+      .where(eq(integrationInbox.eventType, "github.comment.created"));
+    await processIntegrationDelivery(db, must(commentDelivery, "admitted scalar comment").id);
+    const subjectKey = must(commentDelivery?.subjectKey, "legacy comment subject");
+    const [commentSlot] = await db
+      .select()
+      .from(integrationSubjects)
+      .where(eq(integrationSubjects.subjectKey, subjectKey));
+    expect(commentSlot).toMatchObject({
+      connectionKey: `pat:${owner.projectId}`,
+      taskId: prior.taskId,
+      canonicalDeliveryId: commentDelivery?.id,
+      winningRevision: verifiedAt,
+    });
+    const legacySlot = must(commentSlot, "routed legacy comment subject");
+
     const nativePayload = {
       ...priorPayload,
       installation: { id: nativeInstallationId },
@@ -1392,6 +1443,8 @@ describePostgres("project remote storage", () => {
       prior,
       nativePrior,
       bareDelivery,
+      legacyComment,
+      legacySlot,
       readPublished,
     };
   }
@@ -1992,6 +2045,75 @@ describePostgres("project remote storage", () => {
           number: prNumber + 1,
         },
       });
+      expect(
+        await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
+      ).toHaveLength(5);
+
+      const commentSlots = () =>
+        db
+          .select()
+          .from(integrationSubjects)
+          .where(eq(integrationSubjects.subjectKey, fixture.legacySlot.subjectKey));
+      expect(await commentSlots()).toEqual([fixture.legacySlot]);
+      const mailboxId = must(fixture.legacySlot.mailboxEntryId, "retained comment input");
+      const commentMailbox = () =>
+        db.select().from(taskInputMailbox).where(eq(taskInputMailbox.id, mailboxId));
+      expect(await commentMailbox()).toMatchObject([
+        { taskId: fixture.prior.taskId, deliveryId: fixture.legacySlot.canonicalDeliveryId },
+      ]);
+      const editRevision = new Date(Date.parse(verifiedAt) + 60_000).toISOString();
+      const deleteRevision = new Date(Date.parse(verifiedAt) + 120_000).toISOString();
+      for (const [action, revision, reason] of [
+        ["edited", editRevision, "edited"],
+        ["deleted", deleteRevision, "deleted"],
+      ] as const) {
+        const body = JSON.stringify({
+          ...fixture.legacyComment,
+          action,
+          comment: {
+            ...fixture.legacyComment.comment,
+            body: "@unc unrelated-project implement a revised checklist",
+            updated_at: revision,
+          },
+        });
+        expect((await direct("issue_comment", body, `migrated-comment-${action}`)).status).toBe(
+          200,
+        );
+        const [mutation] = await db
+          .select({ id: integrationInboxDeliveries.id })
+          .from(integrationInboxDeliveries)
+          .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+          .where(eq(integrationInbox.eventType, `github.comment.${action}`));
+        const mutationId = must(mutation, "signed mutation attempt").id;
+        await processIntegrationDelivery(db, mutationId);
+        const [settled] = await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, mutationId));
+        expect(settled).toMatchObject({
+          status: "settled",
+          decision: "followup",
+          reason,
+          taskId: fixture.prior.taskId,
+          canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
+          destinationProjectId: owner.projectId,
+        });
+        expect(await commentSlots()).toMatchObject([
+          {
+            mailboxEntryId: action === "deleted" ? null : mailboxId,
+            connectionKey: fixture.legacySlot.connectionKey,
+            taskId: fixture.prior.taskId,
+            canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
+            winningRevision: action === "deleted" ? `~deleted:${revision}` : revision,
+            tombstone: action === "deleted",
+          },
+        ]);
+        if (action === "deleted") expect(await commentMailbox()).toEqual([]);
+        else
+          expect(await commentMailbox()).toMatchObject([
+            { taskId: fixture.prior.taskId, deliveryId: mutationId },
+          ]);
+      }
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(5);

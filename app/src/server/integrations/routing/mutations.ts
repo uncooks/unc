@@ -1106,7 +1106,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
             notificationId: null,
           });
         await tx.delete(taskInputMailbox).where(eq(taskInputMailbox.id, mailbox.id));
-        wakeDueWorkJobs(["integration-mailbox-drain"]);
+        if (!remoteRoutingEvidence(inbox)) wakeDueWorkJobs(["integration-mailbox-drain"]);
         await tx
           .update(integrationSubjects)
           .set({ mailboxEntryId: null })
@@ -1264,6 +1264,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
   });
   await publishHumanTextAttachments(db, documentAttachments);
   if (result?.event) await publishInsertedTaskEvent(db, result.event);
-  if (owner) await ensurePendingInputsDrainableForTask(db, owner.id);
+  if (owner && !remoteRoutingEvidence(inbox))
+    await ensurePendingInputsDrainableForTask(db, owner.id);
   return true;
 };
