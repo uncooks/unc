@@ -1,0 +1,65 @@
+# Pinned publication integration gates
+
+This is a server-only path. Neither a saved remote ID, a successful push, nor
+an available runtime enables it. Do not mount individual producers separately.
+
+- Deploy matching app replicas and runtimes with pinned-publication-v1. The
+  socket owner must execute the pinned policy. Drain legacy work and sockets
+  before switching. Never mix scalar and pinned writers on one task.
+- After pinned transport commits its succeeded push and repository-stamped
+  branch artifact, pass the saved task pair, coordinator generation, cycle,
+  exact push ID and SHA to continuePinnedPublication. Use the actual effect
+  lease inside withProviderEffectDispatch. An independent manual/SSH landing
+  has no effect. A coverage failure must not undo landing or resend Git.
+  Recheck exact push and branch artifact production in the integrated flow.
+- Only a ready outcome supplies an observed open request. Result publication
+  must recheck the exact frozen attempt, source item, validation release,
+  generation, lease, repository, saved base, latest head and shared ledger in
+  the designation transaction. Use the existing goal-owner wait/rearm mechanism
+  on defer_goal_owner. Even a settled reached owner never delegates creation to
+  Result. A terminal request is not permission for another CREATE. Repair,
+  Accept, review, merge and repository-lineage-probe must use the exact designation
+  and shared request ID, including push-originated operations without the
+  original coordinator generation. Do not look up only a Result effect key.
+  Fetch through current coverage on the original repository.
+- Activate pinned CI demand and settlement for account/provider/host/repository
+  ID/SHA and mergeability rechecks for the exact request and current head.
+  Include push, Result and adopted artifacts. Verify signed fact replay and
+  polling on matching and colliding repositories. Do not start scalar jobs.
+- CREATE checks the provider branch immediately before POST. The provider
+  does not accept a conditional SHA; a concurrent ref move can still create
+  a request. Preserve the identity but refuse a mismatched publication.
+  Ambiguous writes require complete bounded source history, a unique operation
+  marker and matching provider identity. Missing, edited or nonunique markers,
+  inaccessible history and incomplete scans require reconciliation, never
+  another POST. Neither local timestamps nor the client deadline bound ownership.
+
+## Blocking cleanup and expiry rehearsals
+
+Replace the legacy cleanup exclusions only together with the pinned consumer.
+Both normal and late arming must inspect eligible unresolved claims from every
+cycle of this task. Preserve the original UUID, cycle, project, repository,
+branches and SHA. Arm against the current closure stamp and cycle. Check
+current closure and lease at every dispatch and durable settlement.
+
+1. Cancel before promotion, reopen and reclose. The old closure cannot act.
+   Under task and physical branch locks the current closure may CAS the exact
+   still-reserved UUID to known unsent without provider access. Prove removal
+   unblocks and the displaced sender cannot promote. A lost CAS to promotion
+   requires the second path.
+2. Lose the ACK, cancel, reopen before settlement and reclose. Exercise
+   recoverTerminalRequest under the new close effect. Only the current closure
+   may bind the positive proof to the original possible-send row and apply
+   current close rules, once. Include retargeted, moved, merged and closed
+   requests. Never adopt a markerless human request. Inconclusive evidence
+   retains the original attachment blocker. No terminal path can create.
+3. Before activation extend task-retention-gate to preserve unresolved owners
+   independent of pending cleanup effects. Mature an abandoned task past expiry
+   with a reserved or possible-send UUID and no live retry. Prove task, evidence
+   and removal blocker survive; run cleanup after maturity. Incomplete proof
+   stays protected. Exact settlement with cleanup drained or certified no-write
+   for that UUID must allow otherwise eligible retention and removal.
+
+These rehearsals, integrated transport and Result replay, and real provider
+checks for both GitHub and GitLab are release requirements, not implied by
+isolated journal or simulated socket tests.

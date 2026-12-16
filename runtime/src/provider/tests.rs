@@ -9749,3 +9749,66 @@ async fn bound_gitlab_branch_check_requires_branch_specific_absence() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn pinned_publication_search_and_stale_create() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let (t, task) = fake(provider, move |event| {
+            let (path, q) = split_provider_uri(&event.uri);
+            assert_eq!(event.method, "GET");
+            match path {
+                "/repos/o/r" | "/api/v4/projects/g%2Fp" => response(200, json!({"id":17})),
+                "/repositories/17/branches/work"
+                | "/api/v4/projects/17/repository/branches/work" => response(
+                    200,
+                    json!({"name":"work","commit":{"sha":"other","id":"other"}}),
+                ),
+                "/repositories/17/pulls" | "/api/v4/projects/17/merge_requests" => {
+                    assert_eq!(q["state"], "all");
+                    assert!(
+                        !q.contains_key("created_after")
+                            && !q.contains_key("base")
+                            && !q.contains_key("target_branch")
+                    );
+                    let head = if github {
+                        q["head"].strip_prefix("o:").unwrap()
+                    } else {
+                        &q["source_branch"]
+                    };
+                    let page: usize = q["page"].parse().unwrap();
+                    // Only one of 6,000 requests belongs to work; busy fills both bounded pages.
+                    let count = if head == "busy" { 25 } else { 1 };
+                    let items = (0..count)
+                        .map(|i| {
+                            let n = 6000 - i - 25 * (page - 1);
+                            let mut item = if github {
+                                github_item(n, "work", "closed")
+                            } else {
+                                gitlab_item(n, "merged", false)
+                            };
+                            item["head"] = json!({"ref":head});
+                            item["source_branch"] = json!(head);
+                            item
+                        })
+                        .collect::<Vec<_>>();
+                    response(200, json!(items))
+                }
+                _ => panic!("unexpected {path}"),
+            }
+        })
+        .await;
+        for (branch, complete) in [("work", true), ("busy", false)] {
+            let mut op = item_list("pr", "all", None, 1);
+            op["recoveryBranch"] = json!(branch);
+            let out = forge_items_op(&t, op).await.unwrap();
+            assert_eq!(out["recoveryComplete"], complete);
+            if complete {
+                assert_eq!(out["items"][0]["number"], 6000);
+            }
+        }
+        let stale=forge_items_op(&t,json!({"type":"createPullRequest","expectedRepositoryId":"17","headBranch":"work","baseBranch":"main","title":"work","expectedHeadSha":"a".repeat(40)})).await.unwrap_err();
+        assert!(stale.message.contains("head changed"));
+        task.abort();
+    }
+}

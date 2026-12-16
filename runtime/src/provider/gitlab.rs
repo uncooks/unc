@@ -1234,12 +1234,24 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(out))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha {
+                let branch = t
+                    .get(
+                        &format!("/repository/branches/{}", segment(&head_branch)?),
+                        &[],
+                    )
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["id"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload =
                 json!({"source_branch":head_branch,"target_branch":base_branch,"title":title});
             if let Some(body) = body {

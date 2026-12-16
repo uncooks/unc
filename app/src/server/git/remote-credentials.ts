@@ -1,3 +1,4 @@
+import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
@@ -168,25 +169,44 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
   historicalRead?: true,
+  publication?: PinnedCall,
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      publication,
+      taskId: publication?.owner.taskId,
       setupActor,
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
       repoUrl: anchor.repoUrl,
       forgeRepoId: anchor.forgeRepoId,
-      resolve: (op, operation, fresh) =>
+      resolve: (op, operation, fresh, targetKind) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, { op: "push", operation: "push", actor: null, fresh: true })
-          : issue(db, anchor, { op, operation, fresh, actor: null }),
+          : issue(db, anchor, { op, operation, fresh, actor: null, targetKind }),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
-    { readOnly: true, historicalRead },
+    { readOnly: !publication || publication.owner.producer.kind === "cleanup", historicalRead },
   );
+}
+
+export function pinnedProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  call: PinnedCall,
+): Pick<
+  RuntimeGitProvider,
+  | "findPullRequests"
+  | "getPullRequestStatus"
+  | "recoverBranch"
+  | "readForgeItem"
+  | "createPullRequest"
+  | "requestReviewers"
+> {
+  return provider(db, anchor, undefined, undefined, undefined, call);
 }
 
 /** @public Only repository-bound reads are admitted, including on relay. An expected anchor prevents reselection. */

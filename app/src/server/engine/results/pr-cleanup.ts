@@ -1,3 +1,4 @@
+import { PINNED_PR_PREFIX } from "./pinned-pr-key";
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -128,6 +129,7 @@ export async function armLatePrCleanup(
   locked: LockedTask,
   row: PrOperation,
 ): Promise<void> {
+  if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) return;
   const closure = closureOf(locked);
   const repository = operationRepository(row);
   if (
@@ -173,6 +175,7 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
     );
   const seen = new Set<string>();
   for (const row of operations) {
+    if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) continue;
     const repository = operationRepository(row);
     const evidence = row.prEvidence;
     if (
@@ -195,6 +198,7 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
   const repository = await repositoryForTask(tx, task);
   if (!repository) return;
   const armKnown = async (request: Request) => {
+    if (operations.some((row) => stagedCleanupTarget(row, repository, request))) return;
     const key = `${repository.provider}:${repository.host}:${repository.forgeRepoId}:${request.id}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -528,6 +532,23 @@ async function settleCloseDispatch(
   });
 }
 
+// Only the pinned cleanup reader can turn a staged reservation into close authority.
+function stagedCleanupTarget(
+  row: PrOperation,
+  repo: Repository,
+  request: CleanupPayload["request"],
+) {
+  if (!row.ownerKey?.startsWith(PINNED_PR_PREFIX)) return false;
+  if (request.kind === "operation") return row.id === request.id;
+  return (
+    row.provider === repo.provider &&
+    row.host === repo.host &&
+    row.repoId === repo.forgeRepoId &&
+    row.prEvidence?.request?.id === request.id &&
+    row.prEvidence.request.number === request.number
+  );
+}
+
 async function handlePrCloseEffectInner(
   db: AppDb,
   effect: TaskEffectRow,
@@ -545,6 +566,17 @@ async function handlePrCloseEffectInner(
       task.codeTarget ||
       !closureMatches({ task, state }, effect.originCycle, closure)
     )
+      return { outcome: "succeeded" };
+    const staged = await db
+      .select()
+      .from(forgeSelfOperations)
+      .where(
+        and(
+          eq(forgeSelfOperations.taskId, task.id),
+          sql`${forgeSelfOperations.ownerKey} like ${PINNED_PR_PREFIX + "%"}`,
+        ),
+      );
+    if (staged.some((row) => stagedCleanupTarget(row, repository, payload.request)))
       return { outcome: "succeeded" };
     const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
     if (

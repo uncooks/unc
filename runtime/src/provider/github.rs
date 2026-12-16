@@ -507,12 +507,21 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Err(ProviderError::invalid("provider pagination limit exceeded"))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha {
+                let branch = t
+                    .get(&format!("/branches/{}", segment(&head_branch)?), &[])
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["sha"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload = json!({"head":head_branch,"base":base_branch,"title":title});
             if let Some(body) = body {
                 payload["body"] = json!(body);

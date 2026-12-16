@@ -1,3 +1,20 @@
+import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
+import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
+import { recoverTerminalRequest, pinnedBody } from "@/server/engine/results/pinned-request";
+import { preparePinnedFence } from "@/server/engine/results/pinned-publication-fence";
+import { pinnedEvidence, lockPrTask } from "@/server/engine/results/pr-operation-ledger";
+import {
+  armPrCleanup,
+  armLatePrCleanup,
+  handlePrCloseEffect,
+} from "@/server/engine/results/pr-cleanup";
+import { resultAttempts, taskResults, resultItems } from "@/server/db/schema";
+import { classifySelfActivity } from "@/server/integrations/routing/self-activity";
+import { continuePinnedPublication } from "@/server/engine/push";
+import { pinnedSocketPolicy } from "@/server/runtime/dispatch-policy";
+import { insertPendingEffect, loadBaselineLifecycleEvent } from "../helpers/postgres-task-state";
+import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
+import { projectGitRemotes, forgeSelfOperations } from "@/server/db/schema";
 import { randomUUID } from "node:crypto";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
@@ -2378,6 +2395,621 @@ describePostgres("account Git PAT authority races", () => {
         },
       );
     },
+  );
+  it.each([
+    ["github", "recover"],
+    ["gitlab", "recover"],
+    ["github", "terminal"],
+    ["gitlab", "terminal"],
+    ["github", "goal"],
+    ["gitlab", "refusal"],
+    ["gitlab", "revoked"],
+    ["github", "moved"],
+    ["gitlab", "race"],
+    ["gitlab", "expiry"],
+  ] as const)(
+    "pinned publication %s: %s",
+    async (provider, scenario) => {
+      const { db } = reader;
+      const gh = provider === "github";
+      const repoUrl = gh ? REPO : GITLAB_REPO,
+        origin = gh ? ORIGIN : GITLAB_ORIGIN;
+      const { runtimeId } = await createTestRuntime(db, { accountId });
+      await connectTestRuntime(db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, ["pinned-publication-v1"]),
+      });
+      const s = await scaffoldTask(db, {
+        accountId,
+        userId: actorUserId,
+        withWorker: false,
+        withRuntime: { coordinatorRuntimeId: runtimeId },
+      });
+      const { projectId, taskId } = s;
+      const coord = s.coordinator.id;
+      if (gh) await app("99");
+      else {
+        const pat = await create("gitlab");
+        await setGitPatAccess(writer.db, {
+          ...pat,
+          access: { mode: "selected_projects", projectIds: [projectId] },
+        });
+      }
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "synthetic-installation",
+        expiresAt: new Date(Date.now() + 3600000),
+        permissions: {
+          metadata: "read",
+          contents: "write",
+          pull_requests: "write",
+          workflows: "write",
+        },
+        repositoryIds: [41],
+        repositorySelection: "selected",
+      });
+      try {
+        const target = {
+          projectId,
+          accountId,
+          gitProvider: provider,
+          origin,
+          repoUrl,
+          defaultBranch: "main",
+          forgeRepoId: "41",
+          state: "attached" as const,
+        };
+        const b = await db.transaction((tx) => insertProjectRemote(tx, target));
+        const a = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...target,
+            name: "another",
+            repoUrl: gh ? OTHER_REPO : GITLAB_SIBLING,
+            forgeRepoId: "42",
+          }),
+        );
+        await db
+          .update(tasks)
+          .set({ runtimeId, remoteId: b.id, baseBranch: "main", deliveryCode: "required" })
+          .where(eq(tasks.id, taskId));
+        const [agent] = await db
+          .update(agents)
+          .set({ branchName: "work" })
+          .where(eq(agents.id, coord))
+          .returning();
+        if (!agent) throw new Error("no agent");
+        const lifecycleEventId = await loadBaselineLifecycleEvent(reader, taskId);
+        const source = {
+          taskId,
+          projectId,
+          coordinatorAgentId: coord,
+          executionGeneration: agent.executionGeneration,
+          cycle: 1,
+          headBranch: "work",
+          baseBranch: "main",
+          headSha: "a".repeat(40),
+          pushRequestId: randomUUID(),
+        };
+        const effect = {
+          id: await insertPendingEffect(reader, {
+            taskId,
+            lifecycleEventId,
+            kind: "git_push",
+            target: source.pushRequestId,
+          }),
+          leaseToken: randomUUID(),
+        };
+        const lease = {
+          state: "leased" as const,
+          leaseToken: effect.leaseToken,
+          leaseExpiresAt: new Date(Date.now() + 120000),
+        };
+        await db.update(taskEffects).set(lease).where(eq(taskEffects.id, effect.id));
+        await db.insert(gitPushRequests).values({
+          id: source.pushRequestId,
+          taskId,
+          projectId,
+          coordinatorAgentId: coord,
+          runtimeId,
+          branch: "work",
+          repoUrl,
+          gitProvider: provider,
+          forgeRepoId: "41",
+          defaultBranch: "main",
+          origin: "auto",
+          ownerEffectId: effect.id,
+          timeoutSeconds: 20,
+          deadlineAt: new Date(),
+          state: "succeeded",
+          headSha: source.headSha,
+          completedAt: new Date(),
+        });
+        await db.transaction((tx) => setDefaultProjectRemote(tx, a));
+        await db
+          .update(projectGitRemotes)
+          .set({ defaultBranch: "changed" })
+          .where(eq(projectGitRemotes.id, b.id));
+        const input = { ...source, producer: { kind: "push" as const, effect } };
+        const publish = () =>
+          withProviderEffectDispatch(db, effect, () => continuePinnedPublication(db, input));
+        const journal = () =>
+          writer.db
+            .select()
+            .from(forgeSelfOperations)
+            .where(eq(forgeSelfOperations.taskId, taskId));
+        const repository = {
+          host: new URL(repoUrl).host,
+          id: "41",
+          fullPath: new URL(repoUrl).pathname.slice(1),
+          url: repoUrl,
+        };
+        const human = () =>
+          db.transaction((tx) =>
+            classifySelfActivity(tx, {
+              provider,
+              accountId,
+              receivedAt: new Date(),
+              payload: {
+                kind: "pr",
+                action: gh ? "opened" : "open",
+                repository,
+                headRepository: repository,
+                headBranch: "work",
+                baseBranch: "main",
+                headSha: source.headSha,
+                target: { kind: "pr", number: 3 },
+                title: "work",
+                body: "human",
+                labels: [],
+                confidential: false,
+                command: null,
+                url: status.webUrl,
+              },
+            }),
+          );
+        const status = {
+          id: "500",
+          number: 3,
+          webUrl: repoUrl + (gh ? "/pull/3" : "/-/merge_requests/3"),
+          state: "open",
+          headSha: source.headSha,
+          headBranch: "work",
+          targetBranch: "main",
+          mergeable: true,
+          mergeCommitSha: null,
+          mergedAt: null,
+          sourceRepositoryId: "41",
+          targetRepositoryId: "41",
+        };
+        const item = {
+          targetKind: "pr",
+          number: 3,
+          title: "change",
+          state: "open",
+          url: status.webUrl,
+          labels: [],
+          updatedAt: "2024-01-01T00:00:00Z",
+          author: { login: "unc", bot: true },
+        };
+        let body = "",
+          posts = 0,
+          complete = true,
+          available = true;
+        const lost = makeGate();
+        const rotate = () =>
+          writer.query(
+            "update account_integrations set access_revision=access_revision+1 where account_id=$1",
+            [accountId],
+          );
+        let captured: Parameters<typeof sendRuntimeCommand> | undefined;
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const command = args[1];
+          if (command.type !== "ProviderOp" || !command.pinnedPublication)
+            throw new Error("Not pinned");
+          expect(command.repoUrl).toBe(repoUrl);
+          const op = command.op;
+          expect(op).toMatchObject({ expectedRepositoryId: "41" });
+          const policy = args[6]?.policy;
+          if (!policy || !args[3]) throw new Error("no policy");
+          const sent = vi.fn();
+          pinnedSocketPolicy(command, policy);
+          if (op.type === "createPullRequest" && scenario === "revoked") await rotate();
+          if (op.type === "createPullRequest" && scenario === "expiry") {
+            await holder.query("begin");
+            await holder.query("select id from tasks where id=$1 for no key update", [taskId]);
+            const attempt = executeDispatchPolicy(
+              { db, authority: args[3], command },
+              policy,
+              sent,
+            );
+            expect(await env.waitUntilBlocked(reader)).toContain(holder.pid);
+            await holder.query(
+              "update task_effects set lease_expires_at=clock_timestamp()-interval '1 second' where id=$1",
+              [effect.id],
+            );
+            await holder.query("commit");
+            await expect(attempt).rejects.toThrow();
+            expect(sent).not.toHaveBeenCalled();
+            throw new Error("expired lease");
+          }
+          if (gh) await runSendBoundary(args, sent);
+          else
+            await executeDispatchPolicy(
+              { db, authority: args[3], command },
+              dispatchPolicySchema.parse(JSON.parse(JSON.stringify(policy))),
+              sent,
+            );
+          expect(sent).toHaveBeenCalledOnce();
+          const ack = {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck" as const,
+            commandId: args[4] ?? "test",
+            accepted: true,
+          };
+          switch (op.type) {
+            case "findPullRequests":
+              return { ...ack, result: { ok: true, value: [] } };
+            case "createPullRequest":
+              expect(op).toMatchObject({
+                headBranch: "work",
+                baseBranch: "main",
+                expectedHeadSha: source.headSha,
+              });
+              captured = args;
+              body = op.body ?? "";
+              posts++;
+              if (scenario === "refusal" && posts === 1)
+                return {
+                  ...ack,
+                  result: {
+                    ok: false,
+                    error: { class: "unauthorized", message: "unauthorized", httpStatus: 401 },
+                  },
+                };
+              if (scenario === "race") {
+                lost.arrive();
+                await lost.released;
+              }
+              if (scenario === "moved") {
+                status.headSha = "b".repeat(40);
+                const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } =
+                  status;
+                return {
+                  ...ack,
+                  result: {
+                    ok: true,
+                    value: { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId },
+                  },
+                };
+              }
+              throw new Error("lost ACK");
+            case "listForgeItems":
+              return {
+                ...ack,
+                result: {
+                  ok: true,
+                  value: { items: available ? [item] : [], recoveryComplete: complete },
+                },
+              };
+            case "readForgeItem":
+              return {
+                ...ack,
+                result: {
+                  ok: true,
+                  value: {
+                    item: { ...item, body, confidential: false, createdAt: "2020-01-01T00:00:00Z" },
+                    truncated: false,
+                  },
+                },
+              };
+            case "getPullRequest":
+              return { ...ack, result: { ok: true, value: status } };
+            default:
+              throw new Error("unexpected " + op.type);
+          }
+        });
+        const resultId = randomUUID(),
+          attemptId = randomUUID(),
+          primaryItemId = randomUUID();
+        const resultOwner = { projectId, taskId, cycle: 1 };
+        await db.insert(taskResults).values({ ...resultOwner, id: resultId, number: 1 });
+        await db.insert(resultAttempts).values({
+          ...resultOwner,
+          id: attemptId,
+          resultId,
+          attemptNumber: 1,
+          coordinatorAgentId: coord,
+          commandId: randomUUID(),
+          summary: "work",
+          requestHash: "a".repeat(64),
+          validationRequired: false,
+        });
+        await db
+          .update(taskResults)
+          .set({ currentAttemptId: attemptId })
+          .where(eq(taskResults.id, resultId));
+        await db.insert(resultItems).values({
+          projectId,
+          attemptId,
+          id: primaryItemId,
+          position: 0,
+          registeredType: "repository_snapshot",
+          role: "primary",
+          title: "work",
+          displayMetadata: {},
+          snapshotSourceTaskId: taskId,
+          snapshotBranch: "work",
+          snapshotHeadSha: source.headSha,
+          snapshotProvider: provider,
+        });
+        const resultRef = { id: randomUUID(), leaseToken: randomUUID() };
+        await db.insert(taskEffects).values({
+          ...lease,
+          ...resultRef,
+          taskId,
+          originCycle: 1,
+          originKey: "lifecycle:" + lifecycleEventId,
+          effectKind: "result_publish",
+          target: attemptId,
+          resultPublishStage: "pr_lookup",
+          resultPublishCallAttempts: 0,
+          payload: {
+            projectId,
+            taskId,
+            resultId,
+            attemptId,
+            primaryItemId,
+            provider,
+            repoUrl,
+            baseBranch: "main",
+            headBranch: "work",
+            submittedHeadSha: source.headSha,
+            coordinatorAgentId: coord,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+            publicationCommandId: "publish",
+            runtimeCommandId: "runtime",
+          },
+        });
+        const result = () =>
+          withProviderEffectDispatch(writer.db, resultRef, () =>
+            continuePinnedPublication(writer.db, {
+              ...source,
+              producer: { kind: "result", effect: resultRef },
+            }),
+          );
+        if (scenario === "goal") {
+          await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
+          await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          const goal = await insertPendingEffect(reader, {
+            taskId,
+            lifecycleEventId,
+            kind: "goal_reached_publish",
+            target: "goal",
+          });
+          await expect(publish()).rejects.toThrow();
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          await writer.query("update task_effects set state='succeeded' where id=$1", [goal]);
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          expect(await journal()).toHaveLength(0);
+          expect(posts).toBe(0);
+          return;
+        }
+        if (scenario === "race") {
+          const first = publish();
+          await awaitGateBeforeSettle(lost, first, "promoted CREATE");
+          try {
+            expect(await result()).toMatchObject({ kind: "ready" });
+          } finally {
+            lost.release();
+          }
+          await expect(first).rejects.toThrow("lost ACK");
+          expect(await publish()).toMatchObject({ kind: "ready" });
+          expect(posts).toBe(1);
+          return;
+        }
+        if (scenario === "moved") {
+          await expect(publish()).resolves.toEqual({ kind: "blocked" });
+          await expect(result()).resolves.toEqual({ kind: "blocked" });
+          expect(await journal()).toMatchObject([{ prEvidence: { request: { id: "500" } } }]);
+          expect(posts).toBe(1);
+          return;
+        }
+        if (scenario === "revoked" || scenario === "expiry") {
+          await expect(publish()).rejects.toThrow();
+          expect(posts).toBe(0);
+          expect((await journal()).map((r) => r.ownerKey)).toEqual([
+            expect.stringContaining("reserved"),
+          ]);
+          return;
+        }
+        if (scenario === "refusal") {
+          await expect(publish()).rejects.toThrow();
+          expect(await journal()).toMatchObject([{ prEvidence: { knownUnsent: true } }]);
+          await rotate();
+          await expect(publish()).rejects.toThrow("lost ACK");
+          expect(posts).toBe(2);
+          expect(await journal()).toHaveLength(2);
+          return;
+        }
+        await expect(
+          continuePinnedPublication(db, { ...input, baseBranch: "changed" }),
+        ).rejects.toThrow();
+        await expect(
+          continuePinnedPublication(db, { ...input, headSha: "c".repeat(40) }),
+        ).rejects.toThrow();
+        await db
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: randomUUID() })
+          .where(eq(projectGitRemotes.id, b.id));
+        await expect(publish()).rejects.toThrow();
+        await db
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: null })
+          .where(eq(projectGitRemotes.id, b.id));
+        expect(posts).toBe(0);
+        const fence = await preparePinnedFence(db, input);
+        await holder.query("begin");
+        await holder.query("select id from tasks where id=$1 for no key update", [taskId]);
+        await db
+          .delete(projectHookReconciles)
+          .where(eq(projectHookReconciles.projectId, projectId));
+        await writer.query("delete from project_webhook_reconciles where project_id=$1", [
+          projectId,
+        ]);
+        const held = makeGate();
+        const reservation = db.transaction(async (tx) => {
+          const claim = await pinnedEvidence(tx, fence, true);
+          held.arrive();
+          await held.released;
+          return claim;
+        });
+        expect(await env.waitUntilBlocked(reader)).toContain(holder.pid);
+        await holder.query("commit");
+        await awaitGateBeforeSettle(held, reservation, "reservation");
+        const retirement = writer.db.transaction(async (tx) =>
+          removalBlockers(tx, await lockRemoteSettings(tx, { projectId, accountId }), b),
+        );
+        try {
+          expect(await env.waitUntilBlocked(writer)).toContain(reader.pid);
+        } finally {
+          held.release();
+        }
+        expect(await reservation).toMatchObject({ kind: "create" });
+        expect((await retirement).join(" ")).toContain("pending PR operation");
+        const sibling = await db.transaction((tx) =>
+          insertProjectRemote(tx, { ...target, projectId: OTHER_PROJECT }),
+        );
+        const siblingBlockers = await writer.db.transaction(async (tx) =>
+          removalBlockers(
+            tx,
+            await lockRemoteSettings(tx, { projectId: OTHER_PROJECT, accountId }),
+            sibling,
+          ),
+        );
+        expect(siblingBlockers.join(" ")).not.toContain("pending PR operation");
+        expect(await human()).toBe(false);
+        await expect(publish()).rejects.toThrow("lost ACK");
+        expect(posts).toBe(1);
+        const rows = await journal();
+        expect(rows).toHaveLength(2);
+        const row = rows.find((r) => !r.prEvidence?.knownUnsent);
+        expect(await human()).toBe(false);
+        if (!row || !captured) throw new Error("missing capture");
+        expect(body).toContain(row.id);
+        const replay: Parameters<typeof sendRuntimeCommand> = captured;
+        const policy = replay[6]?.policy;
+        if (!policy || !replay[3]) throw new Error("no authority");
+        const replayed = vi.fn();
+        expect(() => pinnedSocketPolicy(replay[1])).toThrow();
+        expect(() => pinnedSocketPolicy(replay[1], { kind: "session", args: null })).toThrow();
+        expect(() =>
+          pinnedSocketPolicy({ ...replay[1], repoUrl: OTHER_REPO } as RuntimeCommandBody, policy),
+        ).toThrow();
+        await expect(
+          executeDispatchPolicy({ db, authority: replay[3], command: replay[1] }, policy, replayed),
+        ).rejects.toThrow();
+        expect(replayed).not.toHaveBeenCalled();
+        expect(await journal()).toEqual(rows);
+        if (scenario === "terminal") {
+          const stamp = new Date();
+          await writer.query(
+            "update task_states set phase='closed', outcome='abandoned',closure_cause='user',phase_changed_at=$2,finished_at=$2 where task_id=$1",
+            [taskId, stamp],
+          );
+          await db.transaction(async (tx) => {
+            await armPrCleanup(tx, taskId);
+            const locked = await lockPrTask(tx, taskId);
+            if (locked) await armLatePrCleanup(tx, locked, row);
+          });
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
+          ).toHaveLength(0);
+          const close = {
+            id: await insertPendingEffect(reader, {
+              taskId,
+              lifecycleEventId,
+              kind: "pr_close",
+              target: "operation:" + row.id,
+            }),
+            leaseToken: randomUUID(),
+          };
+          const [queued] = await db
+            .update(taskEffects)
+            .set({
+              ...lease,
+              leaseToken: close.leaseToken,
+              payload: {
+                closure: { kind: "abandoned", stamp: stamp.toISOString() },
+                repository: fence.repository,
+                request: { kind: "operation", id: row.id },
+              },
+            })
+            .where(eq(taskEffects.id, close.id))
+            .returning();
+          if (!queued) throw new Error("missing effect");
+          const calls = vi.mocked(sendRuntimeCommand).mock.calls.length;
+          await handlePrCloseEffect(db, queued);
+          expect(sendRuntimeCommand).toHaveBeenCalledTimes(calls);
+          const cleanup = () =>
+            withProviderEffectDispatch(db, close, () =>
+              recoverTerminalRequest(db, {
+                taskId,
+                projectId,
+                cycle: 1,
+                operationId: row.id,
+                headBranch: "work",
+                baseBranch: "main",
+                producer: { kind: "cleanup", effect: close },
+              }),
+            );
+          const marked = body;
+          body = "human";
+          expect(await cleanup()).toBeNull();
+          body = marked;
+          status.targetBranch = "changed";
+          for (const state of ["open", "merged", "closed"]) {
+            status.state = state;
+            expect(await cleanup()).toEqual(status);
+          }
+          expect(posts).toBe(1);
+          return;
+        }
+        const clipped = pinnedBody(row.id, "𐀀".repeat(65536));
+        expect(Buffer.byteLength(clipped)).toBeLessThanOrEqual(65536);
+        expect(clipped.startsWith("<!-- unc:pr:" + row.id)).toBe(true);
+        available = false;
+        await expect(publish()).resolves.toEqual({ kind: "unresolved" });
+        available = true;
+        complete = false;
+        await expect(publish()).resolves.toEqual({ kind: "unresolved" });
+        complete = true;
+        const marker = body;
+        body = "human";
+        await expect(publish()).resolves.toEqual({ kind: "unresolved" });
+        body = marker;
+        await expect(publish()).resolves.toMatchObject({ kind: "ready" });
+        expect(await result()).toMatchObject({ kind: "ready" });
+        expect(await human()).toBe(true);
+        expect((await journal()).find((r) => r.id === row.id)?.prEvidence?.request).toMatchObject({
+          number: 3,
+          id: "500",
+        });
+        await expect(publish()).resolves.toMatchObject({ kind: "ready" });
+        status.state = "merged";
+        await expect(publish()).resolves.toEqual({ kind: "terminal" });
+        const saved = await db
+          .select()
+          .from(artifacts)
+          .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")));
+        expect(saved).toMatchObject([
+          { refData: { providerId: "500", repository: { forgeRepoId: "41" } } },
+        ]);
+        expect(posts).toBe(1);
+        if (gh) expect(mint).toHaveBeenCalled();
+      } finally {
+        mint.mockRestore();
+      }
+    },
+    60000,
   );
   async function app(externalId: string, write = true, covered = true) {
     const config = {

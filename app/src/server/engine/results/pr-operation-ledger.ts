@@ -1,3 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { or, inArray } from "drizzle-orm";
+import { artifacts } from "@/server/db/schema";
+import { authorizesPrArtifactRepository } from "../pr-artifact-repository";
+import { pinnedKey } from "./pinned-pr-key";
+import {
+  lockPinnedPublication,
+  operationForCall,
+  type PinnedFence,
+} from "./pinned-publication-fence";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
@@ -303,5 +313,200 @@ export async function recordAdoptedPr(
     }
     if (settled) await armLatePrCleanup(tx, locked, settled);
     return locked.state.phase !== "closed";
+  });
+}
+
+/** Only the promotion winner can certify refusal of a possible send. A reserved row
+ * may instead be displaced under the task/branch fence before it becomes sendable. */
+export async function releasePinnedAttempt(tx: Tx, id: string, phase: "reserved" | "possible") {
+  const [row] = await tx
+    .update(forgeSelfOperations)
+    .set({
+      prEvidence: sql`${forgeSelfOperations.prEvidence} || jsonb_build_object('knownUnsent',true,'completedAt',clock_timestamp())`,
+    })
+    .where(
+      and(
+        eq(forgeSelfOperations.id, id),
+        eq(forgeSelfOperations.kind, "pr_open"),
+        eq(forgeSelfOperations.ownerKey, pinnedKey(phase, id)),
+        sql`${forgeSelfOperations.prEvidence}->'request' IS NULL AND ${forgeSelfOperations.prEvidence}->'completedAt' IS NULL`,
+      ),
+    )
+    .returning();
+  return !!row;
+}
+
+type Evidence =
+  | { kind: "empty" | "blocked" | "defer_goal_owner" }
+  | { kind: "known"; id: string; number: number; url: string; operationId?: string }
+  | { kind: "recover" | "create"; operation: PrOperation };
+
+/** Task and physical branch locks span inspection and optional reservation. */
+export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): Promise<Evidence> {
+  const { owner: o, repository: r } = f;
+  const live = await lockPinnedPublication(tx, f);
+  if (live.mode === "defer_goal_owner") return { kind: live.mode };
+  const blocked = { kind: "blocked" } as const;
+  if ("operationId" in o) {
+    const row = await operationForCall(tx, f.anchor, o, o.operationId);
+    return row.ownerKey === pinnedKey("possible", row.id) && !row.prEvidence?.request
+      ? { kind: "recover", operation: row }
+      : blocked;
+  }
+  const rows = await tx
+    .select()
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        inArray(forgeSelfOperations.kind, ["pr_open", "pr_adopt"]),
+        isNotNull(forgeSelfOperations.taskId),
+        or(
+          eq(forgeSelfOperations.taskId, o.taskId),
+          and(
+            eq(forgeSelfOperations.provider, r.provider),
+            eq(forgeSelfOperations.host, r.host),
+            eq(forgeSelfOperations.repoId, r.forgeRepoId),
+            eq(forgeSelfOperations.target, o.headBranch),
+          ),
+        ),
+      ),
+    );
+  let known: Extract<Evidence, { kind: "known" }> | undefined;
+  let pending: PrOperation | undefined;
+  for (const row of rows) {
+    const ev = row.prEvidence;
+    if (ev?.knownUnsent) continue;
+    if (
+      !ev ||
+      row.taskId !== o.taskId ||
+      row.accountId !== f.anchor.accountId ||
+      row.provider !== r.provider ||
+      row.host !== r.host ||
+      row.repoId !== r.forgeRepoId ||
+      ev.repoUrl !== r.repoUrl ||
+      ev.projectId !== o.projectId ||
+      row.target !== o.headBranch ||
+      ev.headBranch !== o.headBranch ||
+      ev.baseBranch !== o.baseBranch
+    )
+      return blocked;
+    const req = ev.request;
+    if (!req) {
+      if (pending) return blocked;
+      pending = row;
+    } else {
+      if (
+        !ev.completedAt ||
+        !taskRepositoryPullRequest(req, r.forgeRepoId) ||
+        (known && (known.id !== req.id || known.number !== req.number || known.url !== req.url))
+      )
+        return blocked;
+      known = {
+        kind: "known",
+        ...req,
+        operationId: row.kind === "pr_open" ? row.id : known?.operationId,
+      };
+    }
+  }
+  const existing = await tx
+    .select()
+    .from(artifacts)
+    .where(
+      and(
+        eq(artifacts.type, "pr"),
+        or(
+          eq(artifacts.taskId, o.taskId),
+          and(
+            sql`${artifacts.refData}->>'headBranch'=${o.headBranch}`,
+            sql`${artifacts.refData}->'repository' @> ${JSON.stringify({ provider: r.provider, host: r.host, forgeRepoId: r.forgeRepoId })}::jsonb`,
+          ),
+        ),
+      ),
+    );
+  for (const item of existing) {
+    const id = item.refData.providerId;
+    if (
+      item.taskId !== o.taskId ||
+      !authorizesPrArtifactRepository(item, r) ||
+      item.refData.headBranch !== o.headBranch ||
+      typeof id !== "string" ||
+      !id ||
+      !item.prNumber ||
+      !item.prUrl ||
+      (known && (known.id !== id || known.number !== item.prNumber || known.url !== item.prUrl))
+    )
+      return blocked;
+    known ??= { kind: "known", id, number: item.prNumber, url: item.prUrl };
+  }
+  if (pending) {
+    if (known) return blocked;
+    if (pending.ownerKey === pinnedKey("possible", pending.id))
+      return { kind: "recover", operation: pending };
+    if (pending.ownerKey !== pinnedKey("reserved", pending.id)) return blocked;
+  }
+  if (known) return known;
+  if (live.mode === "inspect") return { kind: "defer_goal_owner" };
+  if (!reserve) return { kind: "empty" };
+  if (pending && !(await releasePinnedAttempt(tx, pending.id, "reserved"))) return blocked;
+  const id = randomUUID();
+  const at = new Date();
+  const [operation] = await tx
+    .insert(forgeSelfOperations)
+    .values({
+      id,
+      accountId: f.anchor.accountId,
+      taskId: o.taskId,
+      provider: r.provider,
+      host: r.host,
+      repoId: r.forgeRepoId,
+      target: o.headBranch,
+      sha: o.headSha,
+      kind: "pr_open",
+      ownerKey: pinnedKey("reserved", id),
+      dispatchedAt: at,
+      prEvidence: {
+        projectId: o.projectId,
+        repoUrl: r.repoUrl,
+        cycle: o.cycle,
+        headBranch: o.headBranch,
+        baseBranch: o.baseBranch,
+        deadlineAt: new Date(at.getTime() + PROVIDER_CALL_MS).toISOString(),
+      },
+    })
+    .returning();
+  if (!operation) throw new Error("Missing publication reservation");
+  return { kind: "create", operation };
+}
+
+/** Direct CREATE acknowledgments survive lost publication ownership. Recovery
+ * without an ACK must prove the live reader before binding the original row. */
+export async function settlePinnedRequest(
+  db: AppDb,
+  f: PinnedFence,
+  operation: PrOperation,
+  pr: CreatePullRequestResult,
+  recovery: boolean,
+) {
+  const request = prRequestIdentity(pr, f.repository.forgeRepoId);
+  if (!request?.id || !operation.prEvidence) throw new Error("Missing request evidence");
+  await db.transaction(async (tx) => {
+    if (recovery) await lockPinnedPublication(tx, f);
+    else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
+    const row = await operationForCall(tx, f.anchor, f.owner, operation.id);
+    const ev = row.prEvidence;
+    if (
+      !ev ||
+      row.ownerKey !== pinnedKey("possible", row.id) ||
+      (ev.request &&
+        (ev.request.id !== request.id ||
+          ev.request.number !== request.number ||
+          ev.request.url !== request.url))
+    )
+      throw new Error("Publication identity changed");
+    if (ev.request) return;
+    await tx
+      .update(forgeSelfOperations)
+      .set({ prEvidence: { ...ev, request, completedAt: new Date().toISOString() } })
+      .where(eq(forgeSelfOperations.id, row.id));
   });
 }

@@ -105,6 +105,7 @@ pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
 pub const REPOSITORY_EDITOR_READS_CAPABILITY: &str = "repository-editor-reads-v1";
 pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
+pub const PINNED_PUBLICATION_CAPABILITY: &str = "pinned-publication-v1";
 pub const REPOSITORY_BOUND_HOOKS_CAPABILITY: &str = "repository-bound-hooks-v1";
 pub const TOOLCHAINS_CAPABILITY: &str = "toolchains-v1";
 /// `SpawnAgent.continueInput` is honoured. A runtime without it ignores the
@@ -1035,6 +1036,7 @@ impl WsClient {
                     GUARDED_FEEDBACK_CAPABILITY.to_owned(),
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
+                    PINNED_PUBLICATION_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
                 ])
@@ -3356,6 +3358,7 @@ mod tests {
                     "guarded_feedback_v1",
                     SPAWN_CONTINUE_INPUT_CAPABILITY,
                     REPOSITORY_BOUND_READS_CAPABILITY,
+                    PINNED_PUBLICATION_CAPABILITY,
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
                 ])

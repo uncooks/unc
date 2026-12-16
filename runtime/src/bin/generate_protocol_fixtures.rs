@@ -552,6 +552,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             base_branch: "main".into(),
         },
         CreatePullRequest {
+            expected_head_sha: None,
             expected_repository_id: "8".into(),
             head_branch: "feature".into(),
             base_branch: "main".into(),
@@ -710,6 +711,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             login: "dependabot[bot]".into(),
         },
         ListForgeItems {
+            recovery_branch: None,
             expected_repository_id: "7".into(),
             target_kind: unc_runtime::types::ForgeCommentKind::Issue,
             state: unc_runtime::types::ForgeItemListState::Open,

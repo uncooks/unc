@@ -975,6 +975,12 @@ pub enum WireCommand {
         auth_scheme: crate::types::GitAuthScheme,
         #[serde(rename = "deadlineMs")]
         deadline_ms: u64,
+        #[serde(
+            default,
+            rename = "pinnedPublication",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pinned_publication: Option<bool>,
         op: crate::types::ProviderOperation,
         #[serde(rename = "resultFeatures", default)]
         result_features: Vec<crate::types::ProviderResultFeature>,
@@ -4549,6 +4555,7 @@ impl WireCommand {
                 }
             }
             Self::ProviderOp {
+                pinned_publication,
                 provider,
                 repo_url,
                 token,
@@ -4556,6 +4563,19 @@ impl WireCommand {
                 op,
                 ..
             } => {
+                if matches!(
+                    op,
+                    crate::types::ProviderOperation::CreatePullRequest {
+                        expected_head_sha: Some(_),
+                        ..
+                    } | crate::types::ProviderOperation::ListForgeItems {
+                        recovery_branch: Some(_),
+                        ..
+                    }
+                ) && *pinned_publication != Some(true)
+                {
+                    return Err("pinned publication required".into());
+                }
                 if !auth_scheme.matches_provider(*provider) {
                     return Err("authScheme does not match provider".into());
                 }
@@ -4903,6 +4923,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             deadline_ms,
             op,
             result_features,
+            pinned_publication: _,
             admitted_at,
         } => Ok(Command::ProviderOp {
             provider,
