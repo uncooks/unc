@@ -68,7 +68,7 @@ import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
  * credential-free `remote.origin.url` and injects the token per fetch, so the
  * agent's shell has nothing to push with.
  */
-import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -111,19 +111,19 @@ async function hostHasRepository(
   db: AppDbOrTx,
   host: Pick<LinkedRepoHostProject, "id" | "accountId" | "repoUrl">,
 ): Promise<boolean> {
-  if (host.repoUrl !== null) return true;
   const [remote] = await db
-    .select({ id: projectGitRemotes.id })
+    .select({
+      hasLiveRemote: sql<boolean | null>`bool_or(${projectGitRemotes.state} <> 'retired')`,
+    })
     .from(projectGitRemotes)
     .where(
       and(
         eq(projectGitRemotes.projectId, host.id),
         eq(projectGitRemotes.accountId, host.accountId),
-        ne(projectGitRemotes.state, "retired"),
       ),
-    )
-    .limit(1);
-  return remote !== undefined;
+    );
+  // Remote history establishes authority even when every remote is retired.
+  return remote?.hasLiveRemote ?? host.repoUrl !== null;
 }
 
 /** Call under the project lock that also fences repository attachment. */

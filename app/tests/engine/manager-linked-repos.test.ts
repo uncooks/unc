@@ -1217,7 +1217,7 @@ describe("manager start on an idle runtime", () => {
     async (variant) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffold(db);
+        const s = await scaffold(db, { hostRepo: variant === "retired_host" });
         const migrating = variant.startsWith("legacy_cutover");
         const shared =
           variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
@@ -1260,17 +1260,22 @@ describe("manager start on an idle runtime", () => {
             : null;
         if (variant === "retired_host") {
           const remote = await attachHostRepo(db, s);
+          const target = { accountId: s.accountId, projectId: s.hostId, id: remote.id };
           expect(
             await resolveLinkedRepoWorkspaces(db, {
               hostProject: await hostProject(db, s.hostId),
               runtimeId: s.runtimeId,
             }),
           ).toEqual([]);
-          await db.transaction(async (tx) => {
-            const target = { accountId: s.accountId, projectId: s.hostId, id: remote.id };
-            await retireProjectRemote(tx, target, "retiring");
-            await retireProjectRemote(tx, target, "retired");
-          });
+          await db.transaction((tx) => retireProjectRemote(tx, target, "retiring"));
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toEqual([]);
+          await db.transaction((tx) => retireProjectRemote(tx, target, "retired"));
+          expect(await hostProject(db, s.hostId)).toMatchObject({ repoUrl: remote.repoUrl });
         }
         if (variant === "explicit_empty")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.hostId));
@@ -1282,6 +1287,7 @@ describe("manager start on an idle runtime", () => {
         const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
         expect(firstOwner.state).toBe("succeeded");
         if (variant === "retired_host" || variant === "host_attached_after_mark") {
+          expect(firstOwner.payload).toMatchObject({ firstStartLinkedRepos: converted?.expected });
           const [originalWitness] = await db
             .select()
             .from(spawnCredentialWitnesses)
@@ -1299,6 +1305,8 @@ describe("manager start on an idle runtime", () => {
             type: "SpawnAgent",
             linkedRepos: converted?.expected,
           });
+          if (firstSpawn?.type !== "SpawnAgent") throw new Error("First spawn command missing");
+          expect(firstSpawn.gitConfig ?? null).toBeNull();
         }
         const freshLegacyToken =
           variant === "legacy_cleanup_busy"
