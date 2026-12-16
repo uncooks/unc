@@ -8,6 +8,8 @@ import { FindingReadinessProvider, validationTargetConfirmed } from "@/contexts/
 import { trpc } from "@/components/providers";
 import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
 import { RefHeader } from "@/components/ref-header/ref-header";
+import { useProjectSlug } from "@/contexts/project-slugs";
+import { formatValidationRef } from "@/lib/unc-ref";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -395,6 +397,7 @@ export function ValidationFindingsBody({
 }) {
   const findings = useValidationFindings({ projectId, taskId, selection });
   const { state, retry, target } = findings;
+  const slug = useProjectSlug(projectId);
 
   // `task.getValidationTarget` is the second hop, and it fails on its own terms:
   // the pass can be deleted between the resolver's answer and this read, and the
@@ -421,9 +424,15 @@ export function ValidationFindingsBody({
       surface="drawer"
       kind="validation"
       kindLabel={target.target.kind === "result" ? findings.resultReviewLabel : "Plan validation"}
-      // "All passes" names no single pass, so it shows no ref even when the
-      // drawer was opened from one pass's href.
-      refValue={findings.report.activePass ? undefined : null}
+      // The selected pass's own ref. "All passes" names no single pass, so it
+      // shows no ref even when the drawer was opened from one pass's href.
+      refValue={
+        findings.report.activePass
+          ? slug
+            ? formatValidationRef(slug, findings.report.activePass.number)
+            : undefined
+          : null
+      }
       facts={
         <>
           {findings.report.activePass ? null : <span>All passes</span>}

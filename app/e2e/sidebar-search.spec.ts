@@ -290,11 +290,13 @@ test.describe("Sidebar global search + N-done collapse", () => {
           ...(relatedTaskId ? { relatedTaskId } : {}),
         })
       ).id;
-    longChain.root.title = `long root ${uniqueSuffix()} is the oldest related ancestor and its title keeps going well past the sidebar row and the old label cap of the tooltip`;
+    // Near the 200-character title cap, so the three lines together stand
+    // taller than the short-viewport test's 240px even in the wide tooltip.
+    longChain.root.title = `long root ${uniqueSuffix()} is the oldest related ancestor and its title keeps going well past the sidebar row and the old label cap of the tooltip, then on past its width`;
     longChain.root.id = await createLong(longChain.root.title);
-    longChain.parent.title = `long parent ${uniqueSuffix()} ${"W".repeat(80)} then more words after it`;
+    longChain.parent.title = `long parent ${uniqueSuffix()} ${"W".repeat(145)} then more words after it`;
     longChain.parent.id = await createLong(longChain.parent.title, longChain.root.id);
-    longChain.child.title = `long child ${uniqueSuffix()} is the hovered task whose whole title the tooltip must show even though the sidebar row itself cuts it off early`;
+    longChain.child.title = `long child ${uniqueSuffix()} is the hovered task whose whole title the tooltip must show even though the sidebar row itself cuts it off early and well before its end`;
     longChain.child.id = await createLong(longChain.child.title, longChain.parent.id);
   });
 

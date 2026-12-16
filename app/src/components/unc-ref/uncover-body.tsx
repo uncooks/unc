@@ -153,6 +153,7 @@ export function UncoverBody({
   onClose: () => void;
 }) {
   const anchorPrefix = useId();
+  const popupRef = useRef<HTMLDivElement>(null);
   const utils = trpc.useUtils();
   const topicRef = item.topicRef ?? item.ref ?? "";
   const links = trpc.uncover.links.useQuery(undefined, { refetchOnMount: "always" });
@@ -505,6 +506,10 @@ export function UncoverBody({
   );
   return dialog ? (
     <DialogContent
+      ref={popupRef}
+      // The popup, not its first control: a header control's tooltip opens on
+      // keyboard focus and would take the first Escape.
+      initialFocus={popupRef}
       showCloseButton={false}
       className="flex max-h-[85svh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
       data-testid="uncover-activity-detail"

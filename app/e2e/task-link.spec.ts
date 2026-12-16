@@ -675,7 +675,10 @@ test.describe("unc:// task refs resolve to the real task", () => {
 
     const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: targetTitle });
     await expect(drawer).toBeVisible({ timeout: 10_000 });
-    await expect(drawer).toContainText(`#${String(targetNumber)}`);
+    // The header names the task by its ref in the project the link named.
+    await expect(
+      drawer.locator('[data-slot="ref-header"]').getByRole("button", { name: "Copy ref" }),
+    ).toHaveAttribute("data-copy-ref", `unc://${projectASlug}/task/${String(targetNumber)}`);
     await expect(drawer).not.toContainText("Task not found");
     // The same-numbered neighbour in project B is never what a project-A ref opens.
     await expect(
@@ -827,7 +830,9 @@ test.describe("unc:// task refs resolve to the real task", () => {
     await openHostTask(page, { email: seed.email, password: seed.password }, surfacesTaskId);
 
     await page.getByRole("link", { name: "the plan", exact: true }).click();
-    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Plan 1-1" });
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator('[data-slot="ref-header"] [data-copy-ref$="/plan/1-1"]'),
+    });
     await expect(drawer).toBeVisible({ timeout: 10_000 });
     await expect(drawer).toContainText("The body a plan ref opens.");
     await page.keyboard.press("Escape");
@@ -1726,6 +1731,22 @@ test.describe("unc:// task refs resolve to the real task", () => {
       await anchor.dispatchEvent("touchstart");
       await expect(page.getByTestId("document-drawer")).toBeVisible({ timeout: 10_000 });
     });
+  });
+
+  test("one Escape closes the drawer while a header action's tooltip is open", async ({ page }) => {
+    await openHostTask(page, { email: seed.email, password: seed.password }, hostTaskId);
+    await page.getByRole("link", { name: "the target", exact: true }).click();
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: targetTitle });
+    await expect(drawer).toBeVisible({ timeout: 10_000 });
+
+    // Keyboard focus on a header action opens its tooltip, a layer of its own.
+    await page.keyboard.press("Tab");
+    await drawer.getByTestId("task-drawer-open-full-page").focus();
+    await expect(
+      page.locator('[data-slot="tooltip-content"]').filter({ hasText: "Open full task page" }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
   });
 
   test("the named status dot and full-page icon clear the drawer's expand control", async ({
