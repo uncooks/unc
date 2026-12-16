@@ -540,6 +540,20 @@ async function runStopBoundary(
         { runtimeId: authority.runtimeId, connectionSeq: authority.activeConnectionSeq },
       );
       if (result.outcome === "lost_lease") throw new RuntimeStopLeaseLostError();
+      if (invalidationCleanup) {
+        const progress = invalidationProgress(result.effect);
+        await tx
+          .update(taskEffects)
+          .set({
+            result: {
+              invalidation: {
+                ...progress,
+                dispatchedWitnessId: progress?.witness?.eventId ?? null,
+              },
+            },
+          })
+          .where(eq(taskEffects.id, effect.id));
+      }
     }
     dispatch?.();
   });
@@ -836,7 +850,13 @@ export async function handleRuntimeStopEffect(
         const [accepted] = await db
           .update(taskEffects)
           .set({
-            result: { invalidation: { ...(live ? { witness: live } : {}), stopAccepted: true } },
+            result: {
+              invalidation: {
+                ...(live ? { witness: live } : {}),
+                dispatchedWitnessId: live?.eventId ?? null,
+                stopAccepted: true,
+              },
+            },
           })
           .where(
             and(

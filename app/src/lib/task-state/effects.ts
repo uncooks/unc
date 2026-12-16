@@ -920,6 +920,8 @@ export interface TaskEffectResultByKind {
     | {
         invalidation: {
           witness?: { eventId: string; executionGeneration: number; worktreePath: string };
+          /** StopAgent send fence: null names the baseline; absent means no version proof. */
+          dispatchedWitnessId?: string | null;
           stopAccepted?: true;
         };
       };

@@ -1128,18 +1128,25 @@ export async function joinInvalidationWitness(
       stop.executionGeneration === witness.executionGeneration)
   )
     return;
-  await storeInvalidationWitness(tx, stop.id, witness);
+  await storeInvalidationWitness(
+    tx,
+    stop.id,
+    witness,
+    invalidationProgress(stop)?.dispatchedWitnessId,
+  );
 }
 
 async function storeInvalidationWitness(
   tx: AppDbOrTx,
   effectId: string,
   witness: { eventId: string; executionGeneration: number; worktreePath: string },
+  dispatchedWitnessId?: string | null,
 ) {
+  // Keep the predecessor's send version, never its acceptance for another address.
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- result evidence inside the ActiveAgents lifecycle transaction.
   await tx
     .update(taskEffects)
-    .set({ result: { invalidation: { witness } } })
+    .set({ result: { invalidation: { witness, dispatchedWitnessId } } })
     .where(
       and(
         eq(taskEffects.id, effectId),

@@ -1,5 +1,8 @@
 import { ulid } from "ulid";
-import { readInvalidatedSessionOwner } from "@/server/engine/agent-execution-repo";
+import {
+  invalidationProgress,
+  readInvalidatedSessionOwner,
+} from "@/server/engine/agent-execution-repo";
 import { cleanupTaskWorktrees, purgeAgentSessionsEffect } from "@/server/engine/worktree-cleanup";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
@@ -819,6 +822,81 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
         ]);
       } finally {
         spy.mockRestore();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["baseline", "witness"])(
+    "recovers an expired lease according to which stop crossed the send fence: %s",
+    async (sent) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+        await invalidateWhileDisconnected(db, projectId);
+        registerStubRuntimeSocket(runtimeId);
+        const live = [
+          {
+            agentId: String(workerAgentId),
+            executionGeneration: 1,
+            spawnIncarnationId: SPAWN_INCARNATION_ID,
+            state: "working" as const,
+            pid: 42,
+            worktreePath: "/live",
+          },
+        ];
+        let recovered: Awaited<ReturnType<typeof sweepExpiredLeases>> | undefined;
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args);
+          if (sent === "baseline") {
+            registerStubRuntimeSocket(runtimeId);
+            await reconnectWithSnapshot(db, runtimeId, live);
+          }
+          await db
+            .update(taskEffects)
+            .set({ leaseExpiresAt: new Date(0) })
+            .where(eq(taskEffects.agentId, String(workerAgentId)));
+          recovered = await sweepExpiredLeases(db, {
+            reconciliationProvider: reconcileRuntimeEffectOwner,
+          });
+          throw new CommandAckRejectedError(String(args[4]), "execution generation mismatch");
+        });
+        await reconnectWithSnapshot(db, runtimeId, sent === "baseline" ? [] : live);
+        expect(sentCommands()).toMatchObject([
+          { type: "StopAgent", expectedExecutionGeneration: sent === "baseline" ? 0 : 1 },
+        ]);
+        const [stop] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.agentId, String(workerAgentId)));
+        if (!stop) throw new Error("Missing stop");
+        expect(stop).toMatchObject({
+          state: sent === "baseline" ? "pending" : "ambiguous",
+          result: { invalidation: { witness: { worktreePath: "/live" } } },
+        });
+        const progress = invalidationProgress(stop);
+        expect(progress?.dispatchedWitnessId).toBe(
+          sent === "baseline" ? null : progress?.witness?.eventId,
+        );
+        expect(recovered).toMatchObject({
+          succeeded: 0,
+          rearmed: sent === "baseline" ? 1 : 0,
+          ambiguous: sent === "baseline" ? 0 : 1,
+        });
+        if (sent === "baseline") {
+          const retry = await runEffectSweep(db, {
+            effectIds: [stop.id],
+            now: new Date(stop.availableAt.getTime() + 1),
+          });
+          expect(retry.completed).toBe(1);
+          expect(sentCommands().slice(1)).toMatchObject([
+            { type: "StopAgent", expectedExecutionGeneration: 1 },
+            { type: "RemoveWorktree", worktreePath: "/w" },
+            { type: "RemoveWorktree", worktreePath: "/live" },
+            { type: "PurgeAgentSession", worktreePath: "/live" },
+          ]);
+        }
+      } finally {
         await destroyTestDatabase(pglite);
       }
     },
