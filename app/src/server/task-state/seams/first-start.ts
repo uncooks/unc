@@ -81,7 +81,7 @@ import {
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
 import {
-  assertLockedTaskExecutionRepository,
+  taskRepositoryIdentity,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
   readPinnedRepositoryReadiness,
@@ -1698,7 +1698,17 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         });
       }
       if (taskRepository === null) throw new TaskRepositoryUnavailable();
-      const lockedRepository = await assertLockedTaskExecutionRepository(tx, task, taskRepository);
+      const lockedRepository = await readTaskExecutionRepository(tx, task);
+      if (
+        !isDeepStrictEqual(
+          taskRepositoryIdentity(lockedRepository),
+          taskRepositoryIdentity(taskRepository),
+        )
+      )
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository changed; reload and retry",
+        });
       if (task.codeTarget) {
         await assertCodeTargetExecutionBinding(
           tx,

@@ -2412,11 +2412,23 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     reply = fullReply;
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
-    await gitCaller(ctx).amendGoalBase({
-      projectId: ctx.projectId,
-      taskId: ctx.taskId,
-      baseBranch: "release",
+    const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "fixture-fetch-token",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [2],
+      repositorySelection: "selected",
     });
+    try {
+      await gitCaller(ctx).amendGoalBase({
+        projectId: ctx.projectId,
+        taskId: ctx.taskId,
+        baseBranch: "release",
+      });
+    } finally {
+      mint.mockRestore();
+    }
     expect(checkAmendBranch).toHaveBeenCalledWith(ctx.db, expect.objectContaining(checkout), {
       branch: "release",
     });
