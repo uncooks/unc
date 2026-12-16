@@ -2402,7 +2402,11 @@ export async function settleGitPush(
           pinnedOwner &&
           (!pin.sourceSha || !terminal.headSha || terminal.headSha === pin.sourceSha);
         let targetChanged = false;
-        if (terminal && currentPinned && terminal.state === "failed" && !currentTask?.dirty) {
+        if (
+          terminal?.state === "failed" &&
+          !currentTask?.dirty &&
+          (currentPinned || (pin && (await ownsAmendedDirtyClaim(ownerTx, terminal, currentTask))))
+        ) {
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, terminal.taskId));
           targetChanged = true;
         }
@@ -2892,6 +2896,33 @@ function failedSshSettlement(row: GitPushRequestRow) {
     : undefined;
 }
 
+// A base amendment moves the destination, not the unpublished checkout.
+// This comparison is only for returning a failed automatic claim, never for I/O or landing.
+async function ownsAmendedDirtyClaim(tx: Tx, row: GitPushRequestRow, task?: TaskRow) {
+  const pin = pinnedFence(row);
+  if (
+    !task?.remoteId ||
+    task.kind !== "goal" ||
+    task.codeTarget ||
+    !task.baseBranch ||
+    task.baseBranch === row.defaultBranch ||
+    row.origin !== "auto" ||
+    row.state !== "failed" ||
+    !pin ||
+    pin.actorId !== task.createdBy ||
+    pin.publishedByPushId ||
+    pin.recoveredByPushId ||
+    row.expectedRemoteHeadSha !== null ||
+    row.codeTargetEpoch !== null
+  )
+    return false;
+  const retained = { ...row, defaultBranch: task.baseBranch };
+  return (
+    (await isCurrentOwner(tx, retained, { sshCheckoutOnly: true })) &&
+    replacementOwnerMatches(tx, retained, true, true)
+  );
+}
+
 /**
  * Put back the `dirty` flag a push claimed, when `row` is still the current
  * owner. Declares nothing: `dirty` is not an entity field.
@@ -2903,7 +2934,15 @@ async function restoreDirtyIfCurrent(db: AppDb, row: GitPushRequestRow): Promise
       // `isCurrentOwner` locks the project; it goes before the task lock.
       await lockProjectRow(tx, row.projectId, "share");
       return boundary.mutateInTransaction(tx, row.taskId, async (ownerTx) => {
-        if (await isCurrentOwner(ownerTx, row, failedSshSettlement(row))) {
+        const current = await loadGitPushRequest(ownerTx, row.id);
+        const [task] = await ownerTx.select().from(tasks).where(eq(tasks.id, row.taskId));
+        if (
+          current?.id === row.id &&
+          current.state === "failed" &&
+          !pinnedFence(current)?.publishedByPushId &&
+          ((await isCurrentOwner(ownerTx, current, failedSshSettlement(current))) ||
+            (await ownsAmendedDirtyClaim(ownerTx, current, task)))
+        ) {
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, row.taskId));
         }
         return { value: undefined, sources: [] };
@@ -2983,6 +3022,8 @@ export async function applyGitPushOutcome(
       ? { historical: true as const }
       : undefined;
   if (!(await gitPushOwnerMatches(db, row, false, historical ?? failedSshSettlement(row)))) {
+    if (row.origin === "auto" && row.state === "failed" && pinnedFence(row))
+      await restoreDirtyIfCurrent(db, row);
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return "obsolete";
   }

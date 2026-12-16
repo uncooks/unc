@@ -1124,9 +1124,13 @@ describePostgres("SSH final permission against repository replacement and signed
     return latest;
   }
 
-  it.each(["same", "unlink", "grant"])(
-    "pinned token keeps the automatic writer through a goal base amendment (%s)",
-    async (mode) => {
+  it.each(
+    ["same", "unlink", "grant"].flatMap((mode) =>
+      [true, false].map((amendFirst) => ({ mode, amendFirst })),
+    ),
+  )(
+    "pinned token keeps the automatic writer through a goal base amendment ($mode, amend first $amendFirst)",
+    async ({ mode, amendFirst }) => {
       const f = await pinnedFixture();
       const { updateTaskPolicy } = await import("../helpers/fixtures");
       const { taskRouter } = await import("@/server/trpc/routers/task");
@@ -1151,6 +1155,14 @@ describePostgres("SSH final permission against repository replacement and signed
           defaultBranch: "main",
           credentialPrincipal: "user:link",
         });
+        const caller = taskRouter.createCaller(callerContext(seed.db, f.userId));
+        const amend = () =>
+          caller.amendGoalBase({
+            projectId: f.projectId,
+            taskId: f.taskId,
+            baseBranch: "stable/v2",
+          });
+        if (amendFirst) await amend();
         await signal(f, {
           type: "GitPushFinished",
           pushId: first.id,
@@ -1159,12 +1171,7 @@ describePostgres("SSH final permission against repository replacement and signed
           errorClass: "permanent",
         });
         expect(await loadGitPushRequest(seed.db, first.id)).toMatchObject({ state: "failed" });
-        const caller = taskRouter.createCaller(callerContext(seed.db, f.userId));
-        await caller.amendGoalBase({
-          projectId: f.projectId,
-          taskId: f.taskId,
-          baseBranch: "stable/v2",
-        });
+        if (!amendFirst) await amend();
         if (mode === "unlink")
           await writer.query("DELETE FROM credential_accounts WHERE id='link'");
         if (mode === "grant")
@@ -1314,6 +1321,12 @@ describePostgres("SSH final permission against repository replacement and signed
           state: "failed",
           credentialFence: { publishedByPushId: manual.pushId },
         });
+        await applyGitPushOutcome(seed.db, retry);
+        const [afterReplay] = await writer.db
+          .select({ dirty: tasks.dirty })
+          .from(tasks)
+          .where(eq(tasks.id, f.taskId));
+        expect(afterReplay?.dirty).toBe(false);
         await observe("c".repeat(40));
         await writer.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
         expect(await wake()).toMatchObject({ state: "running", origin: "auto" });
