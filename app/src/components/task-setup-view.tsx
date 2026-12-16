@@ -98,6 +98,7 @@ import {
   repositoryCheckInput,
   repositoryCheckRetryable,
   repositoryErrorCode,
+  repositoryErrorOutcome,
   repositoryFileLinkTarget,
   repositoryReadScope,
   repositoryRemote,
@@ -629,7 +630,8 @@ function BaseBranchField({
  * portaled but counts as inside, and so do the row's notices with their
  * Retry. Escape restores the pair the group opened with and writes nothing;
  * inside the popup it only closes the popup. While held, leaving the group
- * and Enter neither commit nor close; Escape still discards.
+ * and Enter neither commit nor close; Escape still discards. `onCommit` says
+ * whether the commit is explicit (Enter) or the group was left.
  */
 function RepositoryPairField({
   remotes,
@@ -657,7 +659,7 @@ function RepositoryPairField({
   onOpen: () => void;
   /** `typed` is a branch edit; a remote pick is not. */
   onChange: (next: RepositoryPairDraft, typed: boolean) => void;
-  onCommit: () => void;
+  onCommit: (explicit: boolean) => void;
   onCancel: () => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -703,15 +705,16 @@ function RepositoryPairField({
     onOpen();
     setEditing(true);
   };
-  const close = (commit: boolean, returnFocus: boolean) => {
-    if (commit) onCommit();
-    else onCancel();
-    focusRest.current = returnFocus;
+  /** Enter commits and Escape cancels, both handing focus to the value; leaving commits. */
+  const close = (how: "enter" | "escape" | "leave") => {
+    if (how === "escape") onCancel();
+    else onCommit(how === "enter");
+    focusRest.current = how !== "leave";
     setEditing(false);
   };
   /** Commit now; collapse once the press that took focus away is released. */
   const commitOnRelease = () => {
-    onCommit();
+    onCommit(false);
     const settle = () => {
       window.removeEventListener("pointerup", settle);
       window.removeEventListener("pointercancel", settle);
@@ -735,7 +738,7 @@ function RepositoryPairField({
   const leave = () => {
     if (held) return;
     if (pressed.current) commitOnRelease();
-    else close(true, false);
+    else close("leave");
   };
   // Leaving the notices is leaving the group.
   useEffect(() => {
@@ -788,14 +791,14 @@ function RepositoryPairField({
           if (!(event.target instanceof Node) || !groupRef.current?.contains(event.target)) return;
           if (event.key === "Escape") {
             event.preventDefault();
-            close(false, true);
+            close("escape");
           } else if (
             event.key === "Enter" &&
             event.target instanceof HTMLInputElement &&
             !event.nativeEvent.isComposing
           ) {
             event.preventDefault();
-            if (!held) close(true, true);
+            if (!held) close("enter");
           }
         }}
       >
@@ -1611,11 +1614,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // not checked until it is read again.
   const checkFreshness = useRepositoryReadFreshness("checkBranchExists", checkInput);
   const checkFetching = pairCheckQuery.fetchStatus === "fetching";
+  // The signed-commit policy is an answer for the pair, like the branch's data.
+  const checkPolicy =
+    readablePair !== null &&
+    baseBranchCheckError != null &&
+    repositoryErrorOutcome(baseBranchCheckError, readablePair.baseBranch) === "grant";
   const checkStale =
     readablePair !== null &&
-    !baseBranchCheckError &&
-    baseBranchCheck !== undefined &&
-    checkFreshness === "stale";
+    checkFreshness === "stale" &&
+    (checkPolicy || (!baseBranchCheckError && baseBranchCheck !== undefined));
   // Access granted while the check's own answer is stale or an older refusal
   // shows the check is behind: it runs once more so the row and Go follow.
   // Once per pair until a check grants access, so a check and a tree that
@@ -1644,7 +1651,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     readablePair !== null &&
     checkFreshness === "usable" &&
     repositoryResponseMatches(baseBranchCheck, readablePair);
-  const pairCheckError = readablePair !== null && !checkConflict ? baseBranchCheckError : null;
+  // A policy answer counts only while the ledger does, like `pairCheckMatches`.
+  const pairCheckError =
+    readablePair !== null && !checkConflict && (!checkPolicy || checkFreshness === "usable")
+      ? baseBranchCheckError
+      : null;
   // Only trust the result once the debounced value has caught up with the
   // current input — otherwise a stale "missing" from a prior keystroke would
   // flash while the user is still typing.
@@ -2022,9 +2033,19 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     if (shownPairDraft)
       changeRepositoryDraft({ remoteId: shownPairDraft.remoteId, branch: openedWith }, true);
   };
-  const commitRepositoryEdit = () => {
+  /**
+   * Several remotes, Enter (`explicit`) or leaving the group: the draft saves,
+   * unless it was held back during recovery and the group was only left.
+   */
+  const commitRepositoryEdit = (explicit: boolean) => {
     pairEditOpened.current = null;
-    if (editBaseBranch?.repository) saveBaseBranch(editBaseBranch, retireBranchDraft, true);
+    const draft = editBaseBranch;
+    if (!draft?.repository) return;
+    if (heldDrafts.current.has(draft)) {
+      if (!explicit) return;
+      heldDrafts.current.delete(draft);
+    }
+    saveBaseBranch(draft, retireBranchDraft, true);
   };
   /** Escape: the pair the editor opened with, unless that draft is settled. */
   const cancelRepositoryEdit = () => {
@@ -2204,8 +2225,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           (checkNotChecked ? BRANCH_NOT_CHECKED : null))
       : null;
   // Retry reads the branch check again: after a failed check, a refusal, or
-  // a check that is no verdict. A stale card revision reads the setup again
-  // on its own, and the signed-commit policy would only answer the same.
+  // a check that is no verdict (an outdated policy answer included). A stale
+  // card revision reads the setup again on its own, and a current
+  // signed-commit policy would only answer the same.
   const offerCheckRetry =
     converted !== null &&
     showRepositoryRow &&
@@ -2247,18 +2269,24 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     retryingNow.current = true;
     setRetrying({ kind: "check", key: readPairKey, message: checkLine });
     try {
-      await freshRead(
+      // The line shows what the read answered; a stale card revision is
+      // read again from the setup instead.
+      const conflict = await freshRead(
         () => checkUtils.cancel(input),
         () => checkUtils.fetch(input, { staleTime: 0 }),
+      ).then(
+        () => false,
+        (error: Error) => repositoryErrorCode(error) === "CONFLICT",
       );
-      // Its Retry goes once access is no longer denied and the answer counts.
+      // Its Retry goes once access is no longer denied and the answer counts
+      // (the branch's data, or a signed-commit policy, which is not retried),
+      // or when a stale card revision reads the setup again instead.
+      const ledger = repositoryAccessLedger(queryClient);
       if (
-        repositoryAccessLedger(queryClient).pair(readAccessKey).state !== "denied" &&
-        repositoryAccessLedger(queryClient).read("checkBranchExists", input) === "usable"
+        ledger.pair(readAccessKey).state !== "denied" &&
+        (conflict || ledger.read("checkBranchExists", input) === "usable")
       )
         focusBaseBranch(button);
-    } catch {
-      // The line shows what the read answered.
     } finally {
       retryingNow.current = false;
       setRetrying(null);

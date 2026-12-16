@@ -161,6 +161,8 @@ export function MentionPopover({
   const treeInput = repoFiles
     ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
     : null;
+  /** Whether the tree read in flight is the one an opening made on an outdated tree. */
+  const openingRead = useRef(false);
   const {
     data: filesData,
     isFetching: filesFetching,
@@ -168,7 +170,14 @@ export function MentionPopover({
     refetch: refetchFiles,
   } = trpc.project.listRepoFiles.useQuery(treeInput ?? { projectId }, {
     enabled: referenceOpen && hasRepo,
-    ...(repoFiles ? { retry: retryRepositoryRead } : {}),
+    // The read an opening makes on an outdated tree is its only one: a
+    // failure waits for the next opening instead of retrying.
+    ...(repoFiles
+      ? {
+          retry: (failures: number, error: object) =>
+            !openingRead.current && retryRepositoryRead(failures, error),
+        }
+      : {}),
   });
   // A scoped tree lists only an answer for its pair that the access ledger
   // still counts: asked after the pair's latest refusal and under the latest
@@ -188,16 +197,27 @@ export function MentionPopover({
   // read, and its refusal or failure does not ask again until `#` opens anew.
   const treeReadThisOpening = useRef(false);
   const treeOutdated = filesData !== undefined && (filesError || treeFreshness !== "usable");
+  const opened = useRef(false);
   useEffect(() => {
     if (!referenceOpen) {
+      opened.current = false;
       treeReadThisOpening.current = false;
+      openingRead.current = false;
       return;
+    }
+    if (!opened.current) {
+      opened.current = true;
+      openingRead.current = !!repoFiles && treeOutdated;
     }
     if (filesFetching) {
       treeReadThisOpening.current = true;
       return;
     }
-    if (!repoFiles || treeReadThisOpening.current || !treeOutdated) return;
+    if (treeReadThisOpening.current) {
+      openingRead.current = false;
+      return;
+    }
+    if (!repoFiles || !treeOutdated) return;
     treeReadThisOpening.current = true;
     void refetchFiles();
   }, [referenceOpen, filesFetching, repoFiles, treeOutdated, refetchFiles]);

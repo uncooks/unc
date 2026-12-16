@@ -1843,7 +1843,7 @@ test.describe("task setup: base branch with several remotes", () => {
     }
   });
 
-  test("# reads a tree a refusal outdated once per opening, inside its stale time and after", async ({
+  test("# reads a tree a refusal outdated once per opening, inside its stale time, after it and on a timeout", async ({
     page,
   }) => {
     test.setTimeout(120_000);
@@ -1893,7 +1893,18 @@ test.describe("task setup: base branch with several remotes", () => {
       await reopen();
       await expect(listed).toHaveCount(0);
       await clearOnly(page);
+      // A transient failure is the opening's one read too: the failure shows
+      // at once, with no retry pending, and nothing is asked until # opens anew.
       stub.deny(originId, false);
+      stub.failNext("project.listRepoFiles", originId, "main", "TIMEOUT", "Provider timed out");
+      const timedOut = stub.files().length + 1;
+      await reopen();
+      await expect(page.getByText("Could not load repository files")).toBeVisible();
+      await page.clock.fastForward(2_000);
+      await nextFrames(page);
+      expect(stub.files()).toHaveLength(timedOut);
+      await expect(listed).toHaveCount(0);
+      await clearOnly(page);
       await reopen();
       await expect(listed).toBeVisible();
       await clearOnly(page);
@@ -2304,6 +2315,14 @@ test.describe("task setup: base branch with several remotes", () => {
         await expect(branch).not.toHaveAttribute("aria-disabled");
         await nextFrames(page);
         expect(saves.count()).toBe(0);
+        // Tab away without an edit: the group closes on the draft, unwritten.
+        await page.keyboard.press("Tab");
+        await expect(rest).toHaveText("another/release/next");
+        await nextFrames(page);
+        expect(saves.count()).toBe(0);
+        // Enter in the reopened group is the explicit commit.
+        await rest.click();
+        await expect(branch).toHaveValue("release/next");
         await branch.press("Enter");
         await expect(rest).toHaveText("another/release/next");
         await expect

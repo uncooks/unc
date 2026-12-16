@@ -282,6 +282,7 @@ import {
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 
 const scope = { projectId: "project", taskId: "task" };
 const snapshotKey = getQueryKey(trpc.task.snapshot, scope, "query");
@@ -1695,7 +1696,8 @@ describe("repository pair in a project with remotes", () => {
     invalid: boolean;
     onOpen: () => void;
     onChange: (next: RepositoryPairDraft, typed: boolean) => void;
-    onCommit: () => void;
+    /** `explicit` is Enter; leaving the group is not. */
+    onCommit: (explicit: boolean) => void;
     onCancel: () => void;
   }
   interface RetryProps {
@@ -1802,8 +1804,14 @@ describe("repository pair in a project with remotes", () => {
       pair().onChange(next, typed);
       await settle();
     };
+    /** Enter in the open group. */
     const commit = async () => {
-      pair().onCommit();
+      pair().onCommit(true);
+      await settle();
+    };
+    /** Focus leaves the open group. */
+    const leave = async () => {
+      pair().onCommit(false);
       await settle();
     };
     const goDisabled = () => ui.pick("task-setup-primary").disabled === true;
@@ -1842,6 +1850,7 @@ describe("repository pair in a project with remotes", () => {
       settle,
       choose,
       commit,
+      leave,
       goDisabled,
       retry,
       pressRetry,
@@ -2627,8 +2636,8 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.retry("setup")).toMatchObject({ pending: true });
       expect(ui.pair()).toMatchObject({ value: draft, held: true });
       // Enter and leaving the group write nothing while held.
-      ui.pair().onCommit();
-      await ui.settle();
+      await ui.commit();
+      await ui.leave();
       expect(fakes.update).not.toHaveBeenCalled();
       held.resolve(undefined);
       await retrying;
@@ -2636,8 +2645,23 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.retry("setup")).toBeNull();
       expect(ui.pair()).toMatchObject({ value: draft, held: false });
       expect(fakes.update).not.toHaveBeenCalled();
+      // Recovered, the draft still waits for an explicit commit: Tab away
+      // writes nothing, Enter writes it once.
+      await ui.leave();
+      expect(ui.pair()).toMatchObject({ value: draft, held: false });
+      expect(fakes.update).not.toHaveBeenCalled();
+      ui.pair().onOpen();
       await ui.commit();
       expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
+      // A draft typed after recovery saves when the group is left.
+      ui.pair().onOpen();
+      ui.pair().onChange({ remoteId: "r-another", branch: "main" }, true);
+      await ui.settle();
+      await ui.leave();
+      expect(fakes.update.mock.calls).toEqual([
+        pairWrite("release/next", 5, "r-another"),
+        pairWrite("main", 6, "r-another"),
+      ]);
     },
   );
 
@@ -3050,6 +3074,47 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.message()).toBeNull();
       expect(ui.retry("check")).toBeNull();
     });
+
+    it.each([
+      ["gone", false],
+      ["still there", true],
+    ])(
+      "asks again for an outdated signing-rule answer; Retry finds the rule %s",
+      async (_rule, current) => {
+        const policy = () => rpcError("BAD_REQUEST", signedCommitsBaseMessage("main"));
+        const ui = pairUi();
+        await ui.settle();
+        ui.baseRow();
+        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+        const recheck = Promise.withResolvers<object>();
+        fakes.checkBranch.mockImplementationOnce(() => recheck.promise);
+        await heldRead("listRepoFiles", treeInput).resolve(listed);
+        await ui.settle();
+        expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+        // Refused again while the automatic read is out: the rule it reports
+        // was read before that refusal.
+        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+        recheck.reject(policy());
+        await ui.settle();
+        expect(ui.goDisabled()).toBe(true);
+        await heldRead("listRepoFiles", treeInput).resolve(listed);
+        for (let pass = 0; pass < 3; pass += 1) await ui.settle();
+        expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+        expect(ui.message()).toBe("Branch not checked");
+        expect(ui.retry("check")).not.toBeNull();
+        expect(ui.goDisabled()).toBe(false);
+        // A keyboard Retry: its line goes either way, so focus moves on.
+        if (current) fakes.checkBranch.mockRejectedValueOnce(policy());
+        ui.focus.activeElement = retryButton;
+        await ui.pressRetry("check");
+        await ui.settle();
+        expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+        expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(1);
+        expect(ui.retry("check")).toBeNull();
+        expect(ui.message()).toBe(current ? signedCommitsBaseMessage("main") : null);
+        expect(ui.goDisabled()).toBe(current);
+      },
+    );
 
     it.each([
       ["still on Retry", true],
