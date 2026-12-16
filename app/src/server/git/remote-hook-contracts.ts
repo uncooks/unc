@@ -59,6 +59,7 @@ export const remoteHookRegistrationFenceSchema = z.strictObject({
   target: remoteHookTargetSchema,
   callback: remoteHookCallbackSchema,
   attemptId: z.uuid(),
+  settings: z.strictObject({ userId: id, memberId: id, version: id }).optional(),
   expectedHookId: id.nullable(),
   expectedEventsVersion: revision.optional(),
   expectedInstalledGeneration: z.uuid().nullable(),
@@ -74,6 +75,7 @@ export const remoteHookCleanupFenceSchema = z.strictObject({
   cleanupId: id,
   claimToken: z.uuid(),
   deletionRequestId: id.nullable(),
+  deletionClaim: z.uuid().optional(),
   credentialWitness: remoteHookCredentialWitnessSchema,
 });
 export type RemoteHookCleanupFence = z.infer<typeof remoteHookCleanupFenceSchema>;
@@ -126,6 +128,7 @@ export interface PreparedRemoteHookAdmin {
 }
 
 export interface RemoteHookDispatchInput {
+  onReserved?: (witness: RemoteHookCredentialWitness) => void;
   fence: RemoteHookDispatchFence;
   operation: RemoteHookOperation;
 }

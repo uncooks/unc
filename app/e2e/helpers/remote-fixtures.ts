@@ -37,6 +37,10 @@ type Outputs = RouterOutputs["projectRemotes"];
 export type RemoteProcedure = Exclude<
   keyof Inputs,
   | "forgeAutomation"
+  | "hookStatus"
+  | "registerHook"
+  | "retryHook"
+  | "acknowledgeHook"
   | "connectForgeAutomation"
   | "disconnectForgeAutomation"
   | "setForgeRoutingDefault"
@@ -385,7 +389,14 @@ export class RemoteFixtures {
   readonly signals: UserSignal[] = [];
   /** Failures inside the fixture itself; a test that sees any is broken, not red. */
   readonly failures: string[] = [];
-  surfaces: Surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+  surfaces: Surfaces = {
+    remotes: true,
+    removal: true,
+    recovery: true,
+    branchEditing: true,
+    hooks: false,
+    forge: false,
+  };
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
   private seq = 0;

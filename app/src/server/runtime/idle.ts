@@ -127,14 +127,18 @@ function activePushSql(runtimeId: string | SQL) {
  * Non-durable request/response commands (dev server, wireframes, auth flows)
  * are not tracked here.
  */
-export function runtimeInFlightOperationSql(runtimeId: string | SQL, now?: Date | SQL): SQL {
+export function runtimeInFlightOperationSql(
+  runtimeId: string | SQL,
+  now?: Date | SQL,
+  hooks: "scalar" | "external" = "scalar",
+): SQL {
   return sql`(
     ${activePushSql(runtimeId)}
     OR EXISTS (
       SELECT 1 FROM task_effects WHERE state = 'leased'
         AND ${effectRoutingSql()} = ${runtimeId}
     )
-    OR ${runtimeRepositoryInFlightSql(runtimeId, now)}
+    OR ${runtimeRepositoryInFlightSql(runtimeId, now, hooks)}
   )`;
 }
 
@@ -188,10 +192,11 @@ export async function markRuntimeIdleIfQuiet(
   tx: Tx,
   runtimeId: string,
   now?: Date,
+  quiet = isRuntimeQuiet,
 ): Promise<boolean> {
   const runtime = await lockRuntimeCapacity(tx, runtimeId);
   if (runtime === null || runtime.status === "queued") return false;
-  if (!(await isRuntimeQuiet(tx, runtimeId, now ?? (await taskStateDbNow(tx))))) return false;
+  if (!(await quiet(tx, runtimeId, now ?? (await taskStateDbNow(tx))))) return false;
   await tx.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
   return true;
 }
@@ -231,4 +236,37 @@ export async function clearRuntimeQueued(
   if ((await lockRuntimeCapacity(tx, runtimeId))?.status !== "queued") return false;
   await tx.update(runtimes).set({ status: to }).where(eq(runtimes.id, runtimeId));
   return true;
+}
+
+/** Isolated hosted poll: replace only the hook arms of repository reach. */
+export function repositoryIdlePoll(
+  hookDemand: (tx: Tx, id: string, now: Date, quiet: boolean) => Promise<boolean>,
+) {
+  function needed(db: AppDbOrTx, id: string, now: Date, quiet: boolean) {
+    return withoutJit(db, async (tx) => {
+      const base = quiet
+        ? sql`${liveRuntimeAgentSql(id)} OR ${runtimeReservationCountSql({ runtimeId: id, dbNow: now })}>0 OR ${runtimeInFlightOperationSql(id, now, "external")}`
+        : sql`false`;
+      const screen = await tx.execute<{ busy: boolean; candidate: boolean }>(sql`select
+        (${base} OR ${runtimeDueWorkArmsSql(id, now)}) busy,
+        ${runtimeRepositoryDemandSql(id, now, "candidate", "external")} candidate
+        from runtimes where id=${id}`);
+      const row = screen.rows[0];
+      if (!row) return quiet;
+      if (row.busy || (await hookDemand(tx, id, now, quiet))) return true;
+      if (!row.candidate) return false;
+      const check = await tx.execute(
+        sql`select 1 where ${runtimeRepositoryDemandSql(id, now, "exact", "external")}`,
+      );
+      return check.rows.length > 0;
+    });
+  }
+  const quiet = async (db: AppDbOrTx, id: string, now = new Date()) =>
+    !(await needed(db, id, now, true));
+  return {
+    hasRuntimeDueWork: (db: AppDbOrTx, id: string, now = new Date()) => needed(db, id, now, false),
+    isRuntimeQuiet: quiet,
+    markRuntimeIdleIfQuiet: (tx: Tx, id: string, now?: Date) =>
+      markRuntimeIdleIfQuiet(tx, id, now, quiet),
+  };
 }
