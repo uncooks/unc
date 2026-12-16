@@ -5105,7 +5105,7 @@ describePostgres("account Git PAT authority races", () => {
       const ref = await attachRemote();
       const api = remoteApi();
       const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
-      expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+      expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
       const operation = await holder.db.transaction(async (tx) => {
         if (fence === "member") await tx.delete(members).where(eq(members.userId, actorUserId));
         if (fence === "project")
@@ -5133,7 +5133,7 @@ describePostgres("account Git PAT authority races", () => {
     const ref = await attachRemote();
     const api = remoteApi();
     const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
-    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
     await holder.query("BEGIN");
     await holder.query("select id from projects where id=$1 for share", [PROJECT]);
     const operation = api.remove(edit);
@@ -5173,7 +5173,7 @@ describePostgres("account Git PAT authority races", () => {
        where task_id in (select id from tasks where remote_id=$1)`,
       [remoteId],
     );
-    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
     await writer.query(
       `with channel as (
         insert into task_channels(task_id, provider, kind, logical_key, coordinates)
