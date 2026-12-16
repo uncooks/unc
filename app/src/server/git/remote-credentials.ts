@@ -34,6 +34,7 @@ import {
 } from "./github-app/config";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
+import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
 import {
   currentRemoteSelection,
@@ -175,19 +176,23 @@ function provider(
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
-  historicalRead?: true,
+  historicalRead?: HistoricalRead,
 ) {
-  const beforeAppMint = setupActor?.recovery
-    ? async () => {
-        await db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, anchor.accountId, {
-            sessionGate: () => lockRemoteSetupDispatch(tx, anchor, setupActor),
-            nonWaiting: true,
-          });
-          await finishRemoteFence(tx, anchor, undefined, "read", setupActor.recovery?.version);
-        });
-      }
-    : undefined;
+  const mintFence: GitCredentialIssueInput["mintFence"] =
+    historicalRead || setupActor?.recovery
+      ? (send) =>
+          db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, anchor.accountId, {
+              sessionGate: setupActor
+                ? () => lockRemoteSetupDispatch(tx, anchor, setupActor)
+                : undefined,
+              nonWaiting: true,
+            });
+            if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
+            await finishRemoteFence(tx, anchor, undefined, "read", setupActor?.recovery?.version);
+            send();
+          })
+      : undefined;
   return new RuntimeGitProvider(
     db,
     {
@@ -205,7 +210,7 @@ function provider(
               operation: "push",
               actor: null,
               fresh: true,
-              beforeAppMint,
+              mintFence,
             })
           : issue(db, anchor, { op, operation, fresh, actor: null }),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
@@ -508,7 +513,7 @@ async function prepareRemoteProbe(
   db: AppDb,
   request: SetupRequest,
   options: {
-    historicalRepoId?: string;
+    history?: Omit<HistoricalRead, "appGeneration">;
     recovery?: RemoteRef & { forgeRepoId: string };
     admit?: AdmitRemoteSetup;
     setupActor?: SetupActor;
@@ -532,7 +537,8 @@ async function prepareRemoteProbe(
   const observationDeadline = nowMs + SETUP_PROOF_TTL_MS;
   let deadline = observationDeadline;
   let credentialUsed: ResolvedGitCredential | undefined;
-  const historicalRead = options.historicalRepoId === undefined ? undefined : true;
+  const historicalRead = options.history && { ...options.history, appGeneration };
+  const historicalRepoId = historicalRead?.frozen.repoId;
   const runtime = provider(
     db,
     anchor,
@@ -563,7 +569,6 @@ async function prepareRemoteProbe(
         nonWaiting,
       );
 
-    const { historicalRepoId } = options;
     if (
       historicalRepoId === undefined ||
       observation.repoId !== historicalRepoId ||
@@ -590,7 +595,7 @@ async function prepareRemoteProbe(
   // A group grant can authorize the exact verification without naming a
   // repository ID. Existing-remote callers can supply their immutable pin
   // without trusting branch metadata or changing the selected credential.
-  const expectedRepoId = anchor.forgeRepoId ?? options.historicalRepoId;
+  const expectedRepoId = anchor.forgeRepoId ?? historicalRepoId;
   let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
   let metadataError: Error | undefined;
   try {
@@ -849,7 +854,13 @@ async function reverify(
 /** Caller has already authorized reading the historical owner's task/artifact. */
 export async function currentHistoricalRepositorySource(
   db: AppDb,
-  target: { accountId: string; projectId: string; taskId: string },
+  target: {
+    accountId: string;
+    projectId: string;
+    taskId: string;
+    userId: string;
+    membershipId: string;
+  },
   frozen: RepositoryObservation,
 ): Promise<RepositoryObservation | null> {
   try {
@@ -865,7 +876,15 @@ export async function currentHistoricalRepositorySource(
       projectId: target.projectId,
       repoUrl: remote.repoUrl,
     };
-    const handle = await prepareRemoteProbe(db, request, { historicalRepoId: remote.forgeRepoId });
+    const handle = await prepareRemoteProbe(db, request, {
+      history: {
+        taskId: target.taskId,
+        userId: target.userId,
+        membershipId: target.membershipId,
+        remoteId: remote.id,
+        frozen,
+      },
+    });
     const proof = proofs.get(handle);
     if (!proof) return null;
     return await db.transaction(async (tx) => {

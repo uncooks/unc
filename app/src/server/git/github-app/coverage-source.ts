@@ -14,7 +14,7 @@ import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
 import { brokerFor } from "@/server/kbs/key-broker";
-import { GithubAppApiError, type InstallationToken } from "./client";
+import { GithubAppApiError, type InstallationToken, type InstallationTokenOptions } from "./client";
 import { githubAppCoverageContainsSql, githubAppCoverageEligibleSql } from "./coverage";
 import {
   GITHUB_APP_OPERATION_PERMISSIONS,
@@ -34,9 +34,9 @@ export async function mintCoverageInstallationToken(
     repoId: number;
     permissions: GithubAppPermissions;
     operation: GitCredentialOperation | null;
+    mintFence?: InstallationTokenOptions["mintFence"];
     fresh?: boolean;
     requirePush?: boolean;
-    beforeAppMint?: () => Promise<void>;
   },
 ): Promise<InstallationToken> {
   const { installationId, operation } = input;
@@ -46,7 +46,7 @@ export async function mintCoverageInstallationToken(
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,
-      ...(input.beforeAppMint && { beforePost: input.beforeAppMint }),
+      ...(input.mintFence && { mintFence: input.mintFence }),
     });
   } catch (error) {
     const status = error instanceof GithubAppApiError ? error.status : null;
@@ -171,7 +171,7 @@ export const githubAppCoverageSource: CoverageSource = {
       operation,
       fresh: input.fresh,
       requirePush: input.requirePush,
-      beforeAppMint: input.beforeAppMint,
+      mintFence: input.mintFence,
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {

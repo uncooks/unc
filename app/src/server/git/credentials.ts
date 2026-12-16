@@ -54,7 +54,7 @@ export type GitCredentialOperation =
   | "fetch"
   | "push";
 export interface GitCredentialIssueInput {
-  beforeAppMint?: () => Promise<void>;
+  mintFence?: import("@/server/network/public-fetch").SendFence;
   targetKind?: "issue" | "pr";
   op: GitCredentialOp;
   actor: GitActor;

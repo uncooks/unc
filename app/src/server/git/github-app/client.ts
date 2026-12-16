@@ -3,7 +3,7 @@ import { SignJWT } from "jose";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { forgeOAuthFetchOptions } from "@/server/auth/forge-oauth-endpoints";
-import type { PublicFetchOptions } from "@/server/network/public-fetch";
+import { fencedSend, type SendFence, type PublicFetchOptions } from "@/server/network/public-fetch";
 import type { GithubAppCredentials } from "./config";
 import { GITHUB_API_ORIGIN } from "./urls";
 
@@ -62,6 +62,7 @@ export async function createGithubAppJwt(input: {
 
 export interface GithubAppClientDeps {
   fetch?: FetchImpl;
+  fencedFetch?: (input: string, init: RequestInit, fence: SendFence) => Promise<Response>;
   /** Milliseconds since the epoch. */
   now?: () => number;
   apiOrigin?: string;
@@ -156,7 +157,7 @@ export interface GithubAppHookDeliveryPage {
 }
 
 export interface InstallationTokenOptions {
-  beforePost?: () => Promise<void>;
+  mintFence?: SendFence;
   fresh?: boolean;
   repositoryIds?: readonly number[];
   permissions?: Readonly<Record<string, "read" | "write">>;
@@ -176,6 +177,7 @@ export interface InstallationToken {
  */
 export class GithubAppClient {
   private readonly fetchImpl: FetchImpl;
+  private readonly fencedFetch: GithubAppClientDeps["fencedFetch"];
   private readonly now: () => number;
   private readonly apiOrigin: string;
   private clockOffsetSeconds = 0;
@@ -184,6 +186,7 @@ export class GithubAppClient {
     private readonly credentials: Pick<GithubAppCredentials, "appId" | "privateKey">,
     deps: GithubAppClientDeps = {},
   ) {
+    this.fencedFetch = deps.fencedFetch;
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
     this.now = deps.now ?? Date.now;
     this.apiOrigin = deps.apiOrigin ?? GITHUB_API_ORIGIN;
@@ -202,24 +205,25 @@ export class GithubAppClient {
     path: string,
     body: object | undefined,
     signal: AbortSignal | undefined,
-    beforeSend?: () => Promise<void>,
+    fence?: SendFence,
   ) {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    const jwt = await this.appJwt();
-    // Admission belongs to each HTTP attempt, including a re-signed clock-skew retry.
-    if (beforeSend) await beforeSend();
-    return this.fetchImpl(`${this.apiOrigin}${path}`, {
+    const url = `${this.apiOrigin}${path}`;
+    const init: RequestInit = {
       method,
       headers: {
         accept: "application/vnd.github+json",
-        authorization: `Bearer ${jwt}`,
+        authorization: `Bearer ${await this.appJwt()}`,
         "x-github-api-version": "2022-11-28",
         ...(body ? { "content-type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       redirect: "error",
-    });
+    };
+    if (!fence) return this.fetchImpl(url, init);
+    if (this.fencedFetch) return this.fencedFetch(url, init, fence);
+    return fencedSend(fence, () => this.fetchImpl(url, init));
   }
 
   /** A 401 under clock skew is retried once with a JWT re-signed on GitHub's clock. */
@@ -233,9 +237,9 @@ export class GithubAppClient {
     path: string,
     body?: object,
     signal?: AbortSignal,
-    beforeSend?: () => Promise<void>,
+    fence?: SendFence,
   ) {
-    let response = await this.send(method, path, body, signal, beforeSend);
+    let response = await this.send(method, path, body, signal, fence);
     if (response.status === 401) {
       const serverMs = Date.parse(response.headers.get("date") ?? "");
       if (Number.isFinite(serverMs)) {
@@ -243,7 +247,7 @@ export class GithubAppClient {
         if (Math.abs(offset) > GITHUB_APP_CLOCK_SKEW_RETRY_SECONDS) {
           this.clockOffsetSeconds = offset;
           await response.body?.cancel();
-          response = await this.send(method, path, body, signal, beforeSend);
+          response = await this.send(method, path, body, signal, fence);
         }
       }
     }
@@ -340,7 +344,7 @@ export class GithubAppClient {
           `/app/installations/${String(installationId)}/access_tokens`,
           body,
           undefined,
-          options.beforePost,
+          options.mintFence,
         )
       ).json,
     );
