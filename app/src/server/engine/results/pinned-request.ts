@@ -25,7 +25,7 @@ import {
   settlePinnedRequest,
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
-import { prMarker, pinnedPrCredentialKey } from "./pinned-pr-key";
+import { prMarker, pinnedPrCauseCoordinates } from "./pinned-pr-key";
 
 // Inspect-only Result may use proven evidence, never turn an inconclusive
 // observation into a failure of the reached owner's publication.
@@ -50,10 +50,7 @@ export async function pinnedAction<T>(
   const admission = await externalCauseGate(
     db,
     {
-      accountId: a.accountId,
-      system: a.provider,
-      scopeKey: JSON.stringify(["pinned-pr", a.projectId, a.remoteId, a.repoUrl, a.forgeRepoId]),
-      credentialKey: pinnedPrCredentialKey(a),
+      ...pinnedPrCauseCoordinates(a),
       workKind:
         name === "request_reviewers"
           ? "forge_review_request:request_reviewers"

@@ -5476,6 +5476,10 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "result-first"],
     ["github", "pat-takeover"],
     ["gitlab", "pat-takeover"],
+    ["gitlab", "retry-443"],
+    ["gitlab", "retry-80"],
+    ["github", "linked-create-block"],
+    ["gitlab", "linked-create-block"],
     ["github", "recover"],
     ["gitlab", "recover"],
     ["github", "terminal"],
@@ -5523,16 +5527,21 @@ describePostgres("account Git PAT authority races", () => {
       const ancestry = scenario === "lineage" || scenario === "negative";
       const older = ancestry || scenario === "older-archive";
       const inspections: string[] = [];
+      const linkedBlock = scenario === "linked-create-block";
+      const portRetry = scenario === "retry-443" || scenario === "retry-80";
       const port =
+        scenario === "retry-80" ||
         scenario === "http-ack" ||
         (!gh && (scenario === "terminal" || scenario === "journal-adopt"));
       const repoUrl = gh
         ? REPO
         : port
           ? "http://gitlab.example:80/team/subgroup/app"
-          : scenario === "recover"
-            ? "http://gitlab.example/team/subgroup/app"
-            : GITLAB_REPO;
+          : scenario === "retry-443"
+            ? "http://gitlab.example:443/team/subgroup/app"
+            : scenario === "recover"
+              ? "http://gitlab.example/team/subgroup/app"
+              : GITLAB_REPO;
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
       const journey = scenario.startsWith("journey-");
@@ -5551,8 +5560,9 @@ describePostgres("account Git PAT authority races", () => {
       const { projectId, taskId } = s;
       const coord = s.coordinator.id;
       const takeover = scenario === "pat-takeover";
-      let refusePat = takeover;
-      if (gh && !takeover) await app("99");
+      const retryAccess = takeover || portRetry;
+      let refusePublisher = retryAccess;
+      if (gh && !takeover && !linkedBlock) await app("99");
       else if (port) await seedRecoveryGroupBot(new URL(transport).host);
       else {
         const pat = await create(provider);
@@ -6196,7 +6206,7 @@ describePostgres("account Git PAT authority races", () => {
                 scenario === "member" ||
                 scenario === "reached-release" ||
                 scenario === "reached-blocked" ||
-                takeover ||
+                retryAccess ||
                 scenario === "result-first" ||
                 scenario === "no-commits" ||
                 scenario === "moved" ||
@@ -6258,7 +6268,7 @@ describePostgres("account Git PAT authority races", () => {
               merged();
               return { ...ack, result: { ok: true, value: status } };
             case "getPullRequest":
-              if (refusePat)
+              if (refusePublisher)
                 return {
                   ...ack,
                   result: {
@@ -6652,7 +6662,7 @@ describePostgres("account Git PAT authority races", () => {
         if (
           journey ||
           scenario === "result-first" ||
-          takeover ||
+          retryAccess ||
           scenario === "member" ||
           scenario === "journal-archive" ||
           older ||
@@ -6665,6 +6675,24 @@ describePostgres("account Git PAT authority races", () => {
               taskId,
             ]);
             await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          }
+          // Deny an ordinary publisher's CREATE on the same B credential.
+          // Recheck the denial after link-only publication, without a second send.
+          const deniedCreate = vi.fn(() => Promise.reject(new Error("Unexpected CREATE")));
+          const ordinary = linkedBlock ? await preparePinnedFence(db, input) : null;
+          const createOnB = async () => {
+            if (!ordinary) throw new Error("Missing ordinary publisher");
+            const { pinnedAction } = await import("@/server/engine/results/pinned-request");
+            return pinnedAction(db, ordinary, {}, "createPullRequest", deniedCreate);
+          };
+          if (ordinary) {
+            const { GitProviderError } = await import("@/server/git/errors");
+            expect(ordinary.anchor.kind).toBe("pat");
+            deniedCreate.mockRejectedValueOnce(
+              new GitProviderError("CREATE denied", 403, "forbidden"),
+            );
+            await expect(createOnB()).rejects.toThrow("CREATE denied");
+            await expect(createOnB()).rejects.toThrow("External failure cause is blocked");
           }
           if (scenario.startsWith("linked-")) {
             const inboxId = randomUUID(),
@@ -6752,7 +6780,10 @@ describePostgres("account Git PAT authority races", () => {
           const { handleResultPublishEffect } = await import("@/server/engine/results/publication");
           const { loadCurrentPushId } = await import("@/server/task-state/effects/current-push");
           await db.delete(taskEffects).where(eq(taskEffects.id, resultRef.id));
-          await db.delete(gitPushRequests).where(eq(gitPushRequests.id, source.pushRequestId));
+          const [landing] = await db
+            .delete(gitPushRequests)
+            .where(eq(gitPushRequests.id, source.pushRequestId))
+            .returning();
           const { taskOrchestrationRouter } =
             await import("@/server/trpc/routers/task-orchestration");
           const { abandonActionCredentials, taskActionsContext } =
@@ -6856,6 +6887,12 @@ describePostgres("account Git PAT authority races", () => {
             expect(await arm()).toBe(true);
           }
           const claim = async () => {
+            if (linkedBlock || retryAccess) {
+              const { claimEffects } = await import("@/server/task-state/effects/claim");
+              const [leased] = await claimEffects(db, { kinds: ["result_publish"], limit: 1 });
+              if (!leased?.leaseToken) throw new Error("Result publication did not claim");
+              return leased;
+            }
             const [owner] = await db
               .update(taskEffects)
               .set({ ...lease, leaseToken: randomUUID() })
@@ -6960,6 +6997,28 @@ describePostgres("account Git PAT authority races", () => {
             const stale = owner;
             owner = await claim();
             expect(await run(stale)).toMatchObject({ outcome: "lost_lease" });
+          } else if (portRetry) {
+            // Retained HTTP pins can resume publication from a landed checkout,
+            // not reserve a fresh HTTP transport.
+            if (!landing || !agent.worktreePath || !agent.turnIncarnationId)
+              throw new Error("Missing retained checkout");
+            await db.insert(gitPushRequests).values({
+              ...landing,
+              id: pushId,
+              origin: "publication",
+              ownerEffectId: owner.id,
+              completedAt: new Date(),
+              credentialFence: {
+                actorId: actorUserId,
+                sourceSha: source.headSha,
+                checkout: {
+                  expectedExecutionGeneration: agent.executionGeneration,
+                  expectedSpawnIncarnationId: agent.turnIncarnationId,
+                  worktreePath: agent.worktreePath,
+                  verifiedOwner,
+                },
+              },
+            });
           } else {
             expect(
               await db.transaction((tx) =>
@@ -7218,7 +7277,7 @@ describePostgres("account Git PAT authority races", () => {
             expect(posts).toBe(1);
             return;
           }
-          if (takeover) {
+          if (retryAccess) {
             const { retryResultPublication, loadResultPublicationView } =
               await import("@/server/engine/results/publication");
             const request = { taskId, projectId, attemptId, resultId };
@@ -7230,41 +7289,65 @@ describePostgres("account Git PAT authority races", () => {
                   "publication",
                 )
               ).anchor;
-            const pat = await publisher();
-            expect(pat.kind).toBe("pat");
+            const initial = await publisher();
+            expect(initial.kind).toBe(port ? "gitlab_bot" : "pat");
+            expect(initial.repoUrl).toBe(transport);
+            if (portRetry)
+              expect(transport).toBe(
+                port ? "https://gitlab.example:80/team/subgroup/app" : GITLAB_REPO,
+              );
             await run(owner);
             expect(posts).toBe(1);
             expect(await designations()).toHaveLength(0);
             const cause = () =>
               writer.query(
-                "select c.integration_id,c.blocked_at is not null as blocked, w.work_id from external_failure_causes c left join external_failure_blocked_work w on c.id=w.cause_id where c.work_kind='forge_publish:getPullRequest'",
+                "select c.integration_id,c.scope_key,c.blocked_at is not null as blocked, w.work_id from external_failure_causes c left join external_failure_blocked_work w on c.id=w.cause_id where c.work_kind='forge_publish:getPullRequest'",
               );
             expect(await cause()).toMatchObject([
-              { integration_id: pat.integrationId, blocked: true, work_id: owner.id },
+              {
+                integration_id: initial.integrationId,
+                scope_key: JSON.stringify(["pinned-pr", projectId, b.id, transport, "41"]),
+                blocked: true,
+                work_id: owner.id,
+              },
             ]);
             expect(await retryResultPublication(db, request)).toMatchObject({
               status: "blocked",
               publication: { state: "failed", retryable: false },
             });
-            if (gh) await app("99");
-            else await seedRecoveryGroupBot("gitlab.example");
-            expect((await publisher()).kind).toBe(gh ? "github_app" : "gitlab_bot");
-            expect(
-              await writer.query(
-                "select lifecycle_revision,access_revision from account_integrations where id=$1 and disabled_at is null",
-                [pat.integrationId],
-              ),
-            ).toEqual([
-              { lifecycle_revision: pat.lifecycleRevision, access_revision: pat.accessRevision },
-            ]);
+            if (portRetry) {
+              await coverage(false);
+              await coverage(true);
+              expect((await publisher()).accessRevision).not.toBe(initial.accessRevision);
+            } else {
+              if (gh) await app("99");
+              else await seedRecoveryGroupBot("gitlab.example");
+              expect((await publisher()).kind).toBe(gh ? "github_app" : "gitlab_bot");
+              expect(
+                await writer.query(
+                  "select lifecycle_revision,access_revision from account_integrations where id=$1 and disabled_at is null",
+                  [initial.integrationId],
+                ),
+              ).toEqual([
+                {
+                  lifecycle_revision: initial.lifecycleRevision,
+                  access_revision: initial.accessRevision,
+                },
+              ]);
+            }
             expect(await cause()).toMatchObject([
-              { integration_id: pat.integrationId, blocked: true, work_id: owner.id },
+              {
+                integration_id: initial.integrationId,
+                scope_key: JSON.stringify(["pinned-pr", projectId, b.id, transport, "41"]),
+                blocked: true,
+                work_id: owner.id,
+              },
             ]);
             expect(await loadResultPublicationView(db, request)).toMatchObject({
               state: "failed",
               retryable: true,
             });
-            refusePat = false;
+            refusePublisher = false;
             expect(await retryResultPublication(db, request)).toMatchObject({
               status: "queued",
               replayed: false,
@@ -7361,11 +7444,44 @@ describePostgres("account Git PAT authority races", () => {
             await run(owner);
             expect(await designations()).toHaveLength(0);
             status.number = 3;
+            if (linkedBlock) {
+              // Even a retained owner-wide link must not veto an unrelated GET.
+              expect(
+                await writer.query(
+                  `insert into external_failure_blocked_work(cause_id,work_kind,work_id,task_id,project_id,blocked_at)
+                 select id,'task_effects',$1,$2,$3,blocked_at from external_failure_causes
+                 where work_kind='forge_publish:createPullRequest' and blocked_at is not null returning cause_id`,
+                  [owner.id, taskId, projectId],
+                ),
+              ).toHaveLength(1);
+              const { retryResultPublication, loadResultPublicationView } =
+                await import("@/server/engine/results/publication");
+              const request = { taskId, projectId, attemptId, resultId };
+              expect(await loadResultPublicationView(db, request)).toMatchObject({
+                state: "failed",
+                retryable: true,
+              });
+              expect(await retryResultPublication(db, request)).toMatchObject({
+                status: "queued",
+                replayed: false,
+              });
+            }
             expect(await run(await claim())).toMatchObject({ outcome: "settled" });
             expect(await designations()).toMatchObject([
               { attemptId, providerPullRequestNumber: 3 },
             ]);
             expect(await exactDesignationCurrent(db, { taskId, attemptId })).toBe(true);
+            if (linkedBlock) {
+              await expect(createOnB()).rejects.toThrow("External failure cause is blocked");
+              expect(deniedCreate).toHaveBeenCalledOnce();
+              expect(await arm()).toBe(false);
+              expect(await journal()).toHaveLength(0);
+              expect(posts).toBe(0);
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.type, "pr")),
+              ).toHaveLength(0);
+              return;
+            }
             await restartProducer(source.headSha, true);
             await archive();
             expect(await journal()).toHaveLength(0);
