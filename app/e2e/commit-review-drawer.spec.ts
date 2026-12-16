@@ -87,7 +87,7 @@ async function openCommitDrawer(page: Page): Promise<void> {
     })
     .toBe(1);
   await commit.click();
-  // The drawer's own expand control, labelled "Review" while collapsed.
+  // The drawer's own expand control.
   await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
     timeout: 20_000,
   });

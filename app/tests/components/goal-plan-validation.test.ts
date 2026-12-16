@@ -604,7 +604,21 @@ describe("plan body modes", () => {
     expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
   });
 
-  it("puts Validate before the grouped Reject and Approve controls, with no Discuss", () => {
+  it("puts Validate and Discuss before the grouped Reject and Approve controls", () => {
+    const tree = body({ hasValidator: true, onDiscuss: vi.fn() });
+    const bar = must(named(tree, "CommentBar")[0], "comment bar");
+    const order = elements(bar.props.decisions).flatMap((node) => {
+      if (node.props["data-testid"] === "plan-validate") return ["Validate"];
+      if (node.props["data-testid"] === "plan-approve-full-primary") return ["Approve"];
+      if (node.props["data-testid"] === "plan-approve-full-reject") return ["Reject"];
+      if (node.props.children === "Discuss") return ["Discuss"];
+      return [];
+    });
+    expect(order).toEqual(["Validate", "Discuss", "Reject", "Approve"]);
+    expect(bar.props.verb).toBe("send");
+  });
+
+  it("omits Discuss in the Plan drawer, which has no chat to collapse into", () => {
     const tree = body({ hasValidator: true });
     const bar = must(named(tree, "CommentBar")[0], "comment bar");
     const order = elements(bar.props.decisions).flatMap((node) => {

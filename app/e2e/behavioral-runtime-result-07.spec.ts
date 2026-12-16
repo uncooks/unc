@@ -290,10 +290,10 @@ test("RES-07 A staged memory conflict sends the Result back", async ({ page }, i
           const rendered = drawer.getByTestId("memory-diff-field-content").locator("[data-diff]");
           await expect(rendered.first()).toBeVisible();
           const expand = drawer.locator('[data-slot="drawer-expand"]');
-          await expect(expand).toHaveText("Expand");
+          await expect(expand).toHaveText("");
           await drawer.getByRole("button", { name: "Expand drawer", exact: true }).click();
           await expect(drawer.locator(".diff-split")).toBeVisible();
-          await expect(expand).toHaveText("Collapse");
+          await expect(expand).toHaveAccessibleName("Collapse drawer");
           await drawer.getByRole("button", { name: "Collapse drawer", exact: true }).click();
           await expect(rendered.first()).toBeVisible();
           await expect(drawer.locator(".diff-split")).toHaveCount(0);

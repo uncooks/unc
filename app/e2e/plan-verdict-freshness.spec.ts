@@ -1,4 +1,4 @@
-import { addPlanRegionComment, collapseChatPlan } from "./helpers/plan-region-comment";
+import { addPlanRegionComment } from "./helpers/plan-region-comment";
 /**
  * Plan verdicts bind the last-known action owner and validation round, and the
  * server refuses a stale one. So a frame that only revalidates `task.actions`
@@ -182,7 +182,7 @@ test.describe("plan verdict freshness", () => {
     expect(approve.frames).toBeGreaterThan(0);
     expect(approve, JSON.stringify(approve)).toMatchObject({ disabled: 0, missing: 0 });
 
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     const composer = page.locator(".ProseMirror[contenteditable='true']").last();
     await composer.click();
     await composer.pressSequentially("Hold on", { delay: 5 });

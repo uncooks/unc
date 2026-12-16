@@ -279,9 +279,6 @@ function CommitDrawerEntryRenderer({
           if (expanded && peekedPath) onScopeChange("commit");
           onExpandedChange(expanded);
         }}
-        // The one expand control, labelled so it reads as the way into the
-        // review rather than as a corner glyph.
-        expandLabel={entry.expanded ? "Collapse" : "Review"}
         // Full-screen on a phone: a split diff wants ~160 columns, and there is
         // no width left to give a tree beside it.
         style={entry.expanded ? { maxWidth: isNarrow ? "100vw" : REVIEW_MAX_WIDTH } : undefined}

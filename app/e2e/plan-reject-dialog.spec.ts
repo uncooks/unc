@@ -17,7 +17,6 @@ import { gotoResolved } from "./helpers/nav";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { openCommandDialog } from "./helpers/command-destinations";
-import { collapseChatPlan } from "./helpers/plan-region-comment";
 
 const UI_TIMEOUT = 20_000;
 
@@ -267,7 +266,7 @@ test.describe("plan Reject dialog", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${baseURL()}/api/go/task/${drawerSubmitTaskId}`);
     await suppressToastPointerEvents(page);
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await page.getByTestId("sidebar-plan-open-latest").click();
     const drawer = page.locator('[data-slot="drawer-content"]');
     await drawer
@@ -297,7 +296,7 @@ test.describe("plan Reject dialog", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${baseURL()}/api/go/task/${drawerTaskId}`);
     await suppressToastPointerEvents(page);
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await page.getByTestId("sidebar-plan-open-latest").click();
     const drawer = page.locator('[data-slot="drawer-content"]');
     await drawer
@@ -317,7 +316,7 @@ test.describe("plan Reject dialog", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${baseURL()}/api/go/task/${sharedTaskId}`);
     await suppressToastPointerEvents(page);
-    // The chat's plan stays open: no Collapse before the drawer.
+    // The chat's plan stays open: no Discuss before the drawer.
     await expect(page.getByTestId("plan-approve-full-primary")).toBeVisible({
       timeout: UI_TIMEOUT,
     });
@@ -372,7 +371,7 @@ test.describe("plan Reject dialog", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${baseURL()}/api/go/task/${drawerTaskId}`);
     await suppressToastPointerEvents(page);
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await page.getByTestId("sidebar-plan-open-latest").click();
     const drawer = page.locator('[data-slot="drawer-content"]').last();
     await drawer.getByTestId("plan-approve-drawer-reject").click();

@@ -1028,16 +1028,13 @@ describe("ref header", () => {
     expect(html).toMatch(
       /<button[^>]*aria-label="Close"[^>]*class="[^"]*ref-header-close-touch[^"]*"[^>]*data-slot="drawer-close"/,
     );
-    const labelled = renderToStaticMarkup(
-      inDrawer(
-        header({
-          expand: { expanded: true, onToggle: vi.fn(), label: "Collapse", mode: "drawer" },
-        }),
-      ),
+    const explicit = renderToStaticMarkup(
+      inDrawer(header({ expand: { expanded: true, onToggle: vi.fn(), mode: "drawer" } })),
     );
-    expect(labelled).toMatch(
-      /aria-label="Collapse drawer"[^>]*>.*?<span class="ref-header-label">Collapse<\/span>/,
+    expect(explicit).toMatch(
+      /<button[^>]*aria-label="Collapse drawer"[^>]*data-slot="drawer-expand"/,
     );
+    expect(explicit).not.toContain("ref-header-label");
     const maximize = renderToStaticMarkup(
       header({
         surface: "dialog",

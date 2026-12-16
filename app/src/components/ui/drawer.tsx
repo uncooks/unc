@@ -121,7 +121,6 @@ function DrawerContent({
   style,
   expanded: expandedProp,
   onExpandedChange,
-  expandLabel,
   expandControls,
   expandable = true,
   ...props
@@ -137,15 +136,6 @@ function DrawerContent({
    */
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
-  /**
-   * Text beside the expand icon, turning the bare icon into a labelled button.
-   *
-   * For a drawer where expanding does more than widen the panel — the commit
-   * drawer swaps a manifest for a full review surface — a 14px glyph in the
-   * corner does not read as the way in. Given a label, this IS that control;
-   * hosts must not render a second one.
-   */
-  expandLabel?: React.ReactNode;
   /**
    * Controls placed to the LEFT of the expand button, sharing its row.
    *
@@ -265,21 +255,13 @@ function DrawerContent({
                     setExpanded(!expanded);
                   }}
                   data-slot="drawer-expand"
-                  className={cn(
-                    "inline-flex items-center justify-center transition-colors focus-visible:[outline:var(--focus-ring)] focus-visible:outline-offset-1",
-                    expandLabel == null
-                      ? "size-6 rounded-md text-muted-foreground/50 hover:bg-accent hover:text-accent-foreground"
-                      : // Labelled: the app-wide ghost button, so it reads as the
-                        // control it is rather than as decoration in a corner.
-                        "btn btn-ghost",
-                  )}
+                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground/50 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:[outline:var(--focus-ring)] focus-visible:outline-offset-1"
                 >
                   {expanded ? (
                     <Minimize2 className="size-3.5" />
                   ) : (
                     <Maximize2 className="size-3.5" />
                   )}
-                  {expandLabel}
                 </button>
               ) : null}
             </div>

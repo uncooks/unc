@@ -1820,15 +1820,15 @@ test.describe("unc:// task refs resolve to the real task", () => {
       drawer.getByTestId("memory-diff-field-content").locator("[data-diff]").first(),
     ).toBeVisible();
     const escaped = await observeEscapes(page);
-    // The review's expand is labelled: the line diff is a different view, not a wider one.
+    // The review's expand is the plain icon button every drawer has.
     const expand = drawer.locator('[data-slot="drawer-expand"]');
-    await expect(expand).toHaveText("Expand");
+    await expect(expand).toHaveText("");
     await drawer.getByRole("button", { name: "Expand drawer", exact: true }).click();
     await expect(drawer.locator("table.diff-split").first()).toBeVisible();
     await expect(
       drawer.getByRole("button", { name: "Collapse drawer", exact: true }),
     ).toBeVisible();
-    await expect(expand).toHaveText("Collapse");
+    await expect(expand).toHaveText("");
     await page.keyboard.press("Escape");
     await expect(drawer).not.toBeVisible();
     expect(await escaped.evaluate((state) => state.count)).toBe(0);

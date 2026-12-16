@@ -1,7 +1,6 @@
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { createWireframeDocument } from "@/lib/wireframe/model";
 import {
-  collapseChatPlan,
   diagramLabelHighlight,
   openDiagramDialog,
   openPlanRegionComment,
@@ -398,7 +397,7 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(page.locator("[data-comment-rail-pin]")).toHaveCount(2);
   });
 
-  test("navigator-only comments keep independent editors after Collapse and reopen", async ({
+  test("navigator-only comments keep independent editors after Discuss and reopen", async ({
     page,
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -421,7 +420,7 @@ test.describe("Plan region comments — select to comment", () => {
       await input.fill(body);
       await input.press("Escape");
     }
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
     await page.getByTestId("plan-review-open-primary").click();
     await expect(page.getByTestId("plan-comment-content")).toBeVisible();
@@ -1047,7 +1046,7 @@ test.describe("Plan region comments — select to comment", () => {
     expect(decisions).toHaveLength(0);
 
     // Collapsed into the chat and reopened, the plan takes the shortcut without a click.
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
     await page.getByTestId("plan-review-open-primary").click();
     await expect(page.getByTestId("plan-comment-content")).toBeVisible();
@@ -1080,7 +1079,7 @@ test.describe("Plan region comments — select to comment", () => {
     const footerButtons = page.locator("[data-plan-owner-id] button").filter({
       hasText: /^(Approve|Reject|Discuss|Send)/,
     });
-    await expect(footerButtons).toHaveText([/^Send/, /^Reject/, /^Approve$/]);
+    await expect(footerButtons).toHaveText([/^Send/, /^Discuss$/, /^Reject/, /^Approve$/]);
     const requests: string[] = [];
     page.on("request", (request) => {
       if (request.method() === "POST" && request.url().includes("task.rejectPlan"))
@@ -1101,7 +1100,7 @@ test.describe("Plan region comments — select to comment", () => {
     }
   });
 
-  test("the general comment survives Collapse and can Send immediately from Changes", async ({
+  test("the general comment survives Discuss and can Send immediately from Changes", async ({
     page,
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -1114,7 +1113,7 @@ test.describe("Plan region comments — select to comment", () => {
     try {
       await note.fill("A");
       await expect(approve).toBeDisabled();
-      await collapseChatPlan(page);
+      await page.getByRole("button", { name: "Discuss", exact: true }).click();
       await page.getByTestId("plan-review-open-primary").click();
       await expect(note).toHaveText("A");
       await page.getByTestId("content-mode-changes").click();
@@ -1158,7 +1157,7 @@ test.describe("Plan region comments — select to comment", () => {
     }
   });
 
-  for (const dismiss of ["Collapse", "Escape", "backdrop", "touch X"] as const) {
+  for (const dismiss of ["Discuss", "Escape", "backdrop", "touch X"] as const) {
     test.describe(dismiss, () => {
       if (dismiss === "touch X") test.use({ hasTouch: true });
       test(`an anchored upload survives ${dismiss}, but holds the mode switch`, async ({
@@ -1169,7 +1168,7 @@ test.describe("Plan region comments — select to comment", () => {
         await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
         await suppressToastPointerEvents(page);
         const drawer = page.locator('[data-slot="drawer-content"]').last();
-        const scope = dismiss === "Collapse" ? page : drawer;
+        const scope = dismiss === "Discuss" ? page : drawer;
         const send = scope.getByRole("button", { name: "Send", exact: true });
         const openDrawer = async () => {
           await page.evaluate((id) => {
@@ -1212,8 +1211,8 @@ test.describe("Plan region comments — select to comment", () => {
             );
           }
           switch (dismiss) {
-            case "Collapse":
-              await collapseChatPlan(page);
+            case "Discuss":
+              await page.getByRole("button", { name: "Discuss", exact: true }).click();
               await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
               await page.getByTestId("plan-review-open-primary").click();
               break;
@@ -1346,7 +1345,7 @@ test.describe("Plan region comments — select to comment", () => {
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${projectBaseURL()}/api/go/task/${drawerTaskId}`);
-    await collapseChatPlan(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
     await page.getByTestId("sidebar-plan-open-latest").click();
     const drawer = page.locator('[data-slot="drawer-content"]').last();
     const reject = drawer.getByRole("button", { name: "Reject", exact: true });

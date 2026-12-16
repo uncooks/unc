@@ -69,15 +69,21 @@ export function MemoryPreviewDrawer({
   const { data: project } = trpc.project.get.useQuery({ id: projectId });
   const sharedInput = { projectId, seq };
   const stageInput = { projectId, stageId: stageId ?? "" };
-  const shared = trpc.memory.getBySeq.useQuery(sharedInput, {
-    enabled: open && stageId === undefined,
-  });
   const staged = trpc.memory.getStage.useQuery(stageInput, {
     enabled: open && stageId !== undefined,
   });
+  const stage = stageId === undefined ? null : (staged.data ?? null);
+  // A memory ref carries no project, so it only names a memory in the shared
+  // memory of the project the reader is in. An applied stage may have landed
+  // only in a goal's staging, and anyone may delete a shared memory, so the
+  // shared read, not the stage's status, says whether the ref resolves.
+  const sharedCandidate =
+    projectId === routeProjectId && (stageId === undefined || stage?.status === "applied");
+  const shared = trpc.memory.getBySeq.useQuery(sharedInput, {
+    enabled: open && (stageId === undefined || sharedCandidate),
+  });
   const read = stageId === undefined ? shared : staged;
   const memory = read.data;
-  const stage = stageId === undefined ? null : (staged.data ?? null);
   const { data: kinds } = trpc.memory.kinds.useQuery({ projectId }, { enabled: open });
   const { state, retry } = useRefQueryState(
     { isPending: read.isPending, isError: read.isError, data: memory },
@@ -99,11 +105,7 @@ export function MemoryPreviewDrawer({
     openProjectSettings(projectId, "memories", { memoryId: String(seq) });
   };
 
-  // A memory ref carries no project, so it only names an applied memory in the
-  // project the reader is in.
-  const applied = stage === null || stage.status === "applied";
-  const memoryRef =
-    memory && applied && projectId === routeProjectId ? `memory://${String(seq)}` : null;
+  const memoryRef = sharedCandidate && shared.data ? `memory://${String(seq)}` : null;
 
   const header = (
     <RefHeader

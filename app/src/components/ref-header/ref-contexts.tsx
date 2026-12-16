@@ -16,8 +16,6 @@ export interface RefDrawerContextValue {
   setExpanded: (next: boolean) => void;
   /** False for a drawer whose wider layout has nothing to show. */
   expandable: boolean;
-  /** Visible text beside the expand icon; its accessible name stays "Expand drawer". */
-  expandLabel?: ReactNode;
 }
 
 export const RefDrawerContext = createContext<RefDrawerContextValue | null>(null);

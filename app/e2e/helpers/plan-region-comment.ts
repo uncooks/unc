@@ -117,11 +117,3 @@ export async function openDiagramDialog(page: Page, host: Locator): Promise<Loca
   await expect(dialog.getByTestId("diagram-dialog-canvas").locator(":scope > svg")).toBeVisible();
   return dialog;
 }
-
-/** Collapses the chat panel's pending Plan back into the transcript. */
-export async function collapseChatPlan(page: Page): Promise<void> {
-  await page
-    .locator("[data-plan-owner-id]")
-    .getByRole("button", { name: "Collapse", exact: true })
-    .click();
-}

@@ -149,6 +149,7 @@ export function PlanApprovalView({
   repoUrl,
   defaultBranch,
   header,
+  onDiscuss,
   onDecide,
   onOpenValidation,
   onCommentsSent,
@@ -180,6 +181,9 @@ export function PlanApprovalView({
   defaultBranch?: string | null;
   /** Rendered above the plan body (the chat panel's title + collapse button). */
   header?: ReactNode;
+  /** The chat panel's collapse back into the transcript. Omitted → no
+   *  "Discuss" button: the drawer closes through its own dismissals. */
+  onDiscuss?: () => void;
   /** Takes the user to the chat, where finding decisions are made. Omitted →
    *  the gate message renders without its `Decide` control. */
   onDecide?: () => void;
@@ -680,9 +684,9 @@ export function PlanApprovalView({
               >
                 <span>{decisionGate.message}</span>
                 {/* The decision itself lives in the chat's composer slot, so
-                  the way to it is back to the chat. A host with nothing to
-                  collapse into (no callback) states the gate and offers
-                  nothing. */}
+                  the way to it is back to the chat — the same collapse
+                  Discuss performs. A host with nothing to collapse into
+                  (no callback) states the gate and offers nothing. */}
                 {onDecide && decisionGate.refusalCode === "pending_decisions" ? (
                   <Button
                     variant="outline"
@@ -892,6 +896,11 @@ export function PlanApprovalView({
                     ) : validationErrored ? (
                       <span className="text-sm text-destructive">Validation failed</span>
                     ) : null}
+                    {onDiscuss && (
+                      <Button variant="ghost" className="text-t2" onClick={onDiscuss}>
+                        Discuss
+                      </Button>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     <Button

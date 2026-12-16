@@ -23,7 +23,6 @@ export function RefDrawerContent({
   expandable = true,
   expanded: expandedProp,
   onExpandedChange,
-  expandLabel,
   children,
   ...props
 }: Omit<DrawerContentProps, "expandControls" | "expandable"> & {
@@ -42,8 +41,8 @@ export function RefDrawerContent({
     [onExpandedChange],
   );
   const context = useMemo<RefDrawerContextValue>(
-    () => ({ expanded, setExpanded, expandable, expandLabel }),
-    [expanded, setExpanded, expandable, expandLabel],
+    () => ({ expanded, setExpanded, expandable }),
+    [expanded, setExpanded, expandable],
   );
   return (
     <DrawerContent {...props} expanded={expanded} onExpandedChange={setExpanded} expandable={false}>

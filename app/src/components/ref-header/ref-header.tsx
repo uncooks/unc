@@ -21,8 +21,6 @@ export type RefHeaderSurface = "drawer" | "dialog";
 export interface RefHeaderExpand {
   expanded: boolean;
   onToggle: () => void;
-  /** Visible text beside the icon ("Review"). The accessible name never changes. */
-  label?: ReactNode;
   /** `drawer` widens a drawer; `maximize` fills the viewport with a dialog. */
   mode?: "drawer" | "maximize";
   className?: string;
@@ -171,7 +169,6 @@ export function RefHeader({
               onToggle: () => {
                 drawer.setExpanded(!drawer.expanded);
               },
-              label: drawer.expandLabel,
               mode: "drawer",
             }
           : null));
@@ -290,7 +287,6 @@ function ExpandButton({ expand }: { expand: RefHeaderExpand }) {
   ) : (
     <Maximize2 className="size-3.5" aria-hidden="true" />
   );
-  const labelled = expand.label != null;
   return (
     <Tooltip disabled={coarse}>
       <TooltipTrigger
@@ -299,18 +295,14 @@ function ExpandButton({ expand }: { expand: RefHeaderExpand }) {
             type="button"
             aria-label={name}
             data-slot={maximize ? "dialog-maximize" : "drawer-expand"}
-            className={cn(
-              labelled ? "btn btn-ghost ref-header-labelled" : "iconbtn size-7 shrink-0",
-              expand.className,
-            )}
+            className={cn("iconbtn size-7 shrink-0", expand.className)}
             onClick={expand.onToggle}
           />
         }
       >
         {icon}
-        {labelled ? <span className="ref-header-label">{expand.label}</span> : null}
       </TooltipTrigger>
-      <TooltipContent side="bottom">{labelled ? expand.label : name}</TooltipContent>
+      <TooltipContent side="bottom">{name}</TooltipContent>
     </Tooltip>
   );
 }

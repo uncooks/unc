@@ -63,7 +63,6 @@ interface DrawerPropsCapture {
 interface DrawerContentPropsCapture {
   expanded?: boolean;
   expandable?: boolean;
-  expandLabel?: string;
   style?: { maxWidth: string };
   onExpandedChange?: (expanded: boolean) => void;
 }
@@ -85,6 +84,7 @@ const mocks = vi.hoisted(() => ({
   reset: vi.fn(),
   liveMemoryInputs: [] as { projectId: string; seq: number }[],
   liveMemory: { seq: 7 } as object | null | undefined,
+  stagedMemory: null as object | null,
   reviewProps: [] as {
     mode: string;
     switchGuardRef: { current: (() => boolean) | null };
@@ -108,10 +108,18 @@ vi.mock("@/components/providers", () => ({
         useQuery: (input: { projectId: string; seq: number }, opts: { enabled: boolean }) => {
           if (!opts.enabled) return { data: undefined };
           mocks.liveMemoryInputs.push(input);
-          return { data: mocks.liveMemory };
+          return { data: mocks.liveMemory, isPending: false, isError: false };
         },
       },
+      getStage: {
+        useQuery: (_input: { projectId: string; stageId: string }, opts: { enabled: boolean }) =>
+          opts.enabled
+            ? { data: mocks.stagedMemory, isPending: false, isError: false }
+            : { data: undefined, isPending: true, isError: false },
+      },
+      kinds: { useQuery: () => ({ data: [] }) },
     },
+    project: { get: { useQuery: () => ({ data: undefined }) } },
     document: {
       diff: {
         useQuery: (input: QueryInput) => {
@@ -123,6 +131,11 @@ vi.mock("@/components/providers", () => ({
   },
 }));
 vi.mock("@/components/task-link", () => ({ TaskLink: () => null }));
+vi.mock("@/contexts/settings-modal", () => ({
+  useSettingsModal: () => ({ openProjectSettings: vi.fn() }),
+}));
+vi.mock("@/components/memory-changelog", () => ({ MemoryChangelog: () => null }));
+vi.mock("@/components/markdown-view", () => ({ MarkdownView: () => null }));
 vi.mock("@/components/memory-change-review", async (original) => {
   const { createElement: h } = await import("react");
   return {
@@ -198,7 +211,6 @@ vi.mock("@/components/ui/drawer", async () => {
     DrawerContent: ({
       children,
       expanded,
-      expandLabel,
       expandControls,
       expandable,
       style,
@@ -207,12 +219,11 @@ vi.mock("@/components/ui/drawer", async () => {
       children?: ReactNode;
       expanded?: boolean;
       expandable?: boolean;
-      expandLabel?: string;
       expandControls?: ReactNode;
       style?: { maxWidth: string };
       onExpandedChange?: (expanded: boolean) => void;
     }) => {
-      mocks.drawerContentProps.push({ expanded, expandable, expandLabel, style, onExpandedChange });
+      mocks.drawerContentProps.push({ expanded, expandable, style, onExpandedChange });
       return h(
         "article",
         { "data-testid": "mock-drawer-content", style },
@@ -235,6 +246,7 @@ import {
 } from "@/components/document-diff-drawer-stack";
 import { UNC_REF_DRAWER_COPY } from "@/components/unc-ref-state";
 import { MemoryChangeFieldDiffs } from "@/components/memory-change-review";
+import { MemoryPreviewDrawer } from "@/components/memory-preview-drawer";
 import type { DirectMemoryChange, StageMemoryChange } from "@/lib/task-memory-changes";
 
 const { MemoryChangeReview } = await vi.importActual<
@@ -532,9 +544,9 @@ describe("DocumentDiffDrawerStack", () => {
       expanded: true,
       style: { maxWidth: "min(96vw, 1500px)" },
     });
-    expect(html).toMatch(
-      /<button[^>]*aria-label="Collapse drawer"[^>]*data-slot="drawer-expand"[^>]*>.*?<span class="ref-header-label">Collapse<\/span>/,
-    );
+    // A plain icon button, like every other drawer's expand.
+    expect(html).toMatch(/<button[^>]*aria-label="Collapse drawer"[^>]*data-slot="drawer-expand"/);
+    expect(html).not.toContain("ref-header-label");
 
     mocks.drawerContentProps.length = 0;
     mocks.queryInputs.length = 0;
@@ -579,9 +591,8 @@ describe("DocumentDiffDrawerStack", () => {
     expect(html).toMatch(
       /data-testid="content-mode-new"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-testid="content-mode-new"/,
     );
-    expect(html).toMatch(
-      /aria-label="Expand drawer"[^>]*data-slot="drawer-expand"[^>]*>.*?<span class="ref-header-label">Expand<\/span>/,
-    );
+    expect(html).toMatch(/aria-label="Expand drawer"[^>]*data-slot="drawer-expand"/);
+    expect(html).not.toContain("ref-header-label");
     expect(mocks.drawerContentProps[0]).toMatchObject({ expanded: false });
 
     // A new document has nothing to diff against: no switcher, no Expand, and
@@ -850,5 +861,55 @@ describe("MemoryChangeReview header", () => {
     expect(header).toContain("This exact memory change cannot be read.");
     expect(header).not.toContain(">Retry<");
     expect(failed.slice(header.length)).toContain(">Retry<");
+  });
+});
+
+describe("MemoryPreviewDrawer ref", () => {
+  const stage = {
+    stageId: "stage-1",
+    seq: 9,
+    op: "create",
+    status: "applied",
+    description: "Validate tRPC inputs with Zod",
+    content: "Every procedure declares a Zod schema.",
+    kindId: "k",
+    visibility: 0,
+    updatedAt: new Date(0),
+  };
+  const preview = (stageId?: string) =>
+    renderToStaticMarkup(
+      createElement(MemoryPreviewDrawer, {
+        projectId: "p",
+        seq: 9,
+        stageId,
+        open: true,
+        onClose: vi.fn(),
+      }),
+    );
+
+  beforeEach(() => {
+    mocks.routeProjectId = "p";
+    mocks.liveMemoryInputs.length = 0;
+  });
+
+  it("names an applied stage by its ref only while the shared memory resolves", () => {
+    mocks.stagedMemory = stage;
+    // Applied only to a goal's staging, or deleted since: the shared read is empty.
+    mocks.liveMemory = null;
+    const goalOnly = preview("stage-1");
+    expect(mocks.liveMemoryInputs).toEqual([{ projectId: "p", seq: 9 }]);
+    expect(goalOnly).toContain("Validate tRPC inputs with Zod");
+    expect(goalOnly).not.toContain("data-copy-ref");
+
+    mocks.liveMemory = { ...stage, id: "m9" };
+    expect(preview("stage-1")).toContain('data-copy-ref="memory://9"');
+  });
+
+  it("does not read shared memory for a pending stage, which has no ref", () => {
+    mocks.stagedMemory = { ...stage, status: "pending" };
+    mocks.liveMemory = { ...stage, id: "m9" };
+    const html = preview("stage-1");
+    expect(mocks.liveMemoryInputs).toEqual([]);
+    expect(html).not.toContain("data-copy-ref");
   });
 });

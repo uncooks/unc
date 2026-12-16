@@ -130,7 +130,6 @@ function ReviewDrawerContent({
       data-testid={testId}
       expanded={expanded}
       onExpandedChange={onExpandedChange}
-      expandLabel={expanded ? "Collapse" : "Expand"}
       expandable={expandable}
       style={expanded ? { maxWidth: isNarrow ? "100vw" : REVIEW_MAX_WIDTH } : undefined}
       header={header}
