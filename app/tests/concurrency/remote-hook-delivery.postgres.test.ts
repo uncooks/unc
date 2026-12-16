@@ -3020,8 +3020,8 @@ describePostgres("remote webhook transport", () => {
       return must(added[0], id);
     }
 
-    it.each(["late", "existing", "control"])(
-      "stages retraction at an eligible conversation owner (%s)",
+    it.each(["late", "existing", "control", "deleted", "edited"])(
+      "projects signed changes at an eligible conversation owner (%s)",
       async (mode) => {
         const ra = await remote("a", "ra", "shared");
         const rb = await remote("b", "rb", "shared");
@@ -3041,39 +3041,55 @@ describePostgres("remote webhook transport", () => {
           .where(eq(integrationInbox.id, original.inboxId));
         const evidence = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
         expect(evidence.routing.destinations.map((d) => d.anchor.projectId)).toContain("b");
+        const beforeOwner = mode === "deleted" || mode === "edited";
         if (mode !== "existing") {
           expect(original.createProjectId).toBe("a");
-          await create();
+          if (!beforeOwner) await create();
         }
+        const edited = mode === "edited";
+        const change = {
+          ...raw,
+          action: edited ? "edited" : "deleted",
+          ...(edited ? { changes: { body: { from: "@unc a implement followup" } } } : {}),
+          comment: {
+            id: 501,
+            body: edited ? "@unc a implement revised" : "@unc a implement followup",
+            updated_at: "2026-10-20T10:01:00.000Z",
+            user: actor,
+          },
+        };
         if (mode !== "control") {
-          const deletion = await directAttempt(a, "deleted", {
-            ...raw,
-            action: "deleted",
-            comment: {
-              id: 501,
-              body: "@unc a implement followup",
-              updated_at: "2026-10-20T10:01:00.000Z",
-              user: actor,
-            },
-          });
-          expect(deletion.createProjectId).toBe("b");
+          const mutation = await directAttempt(a, "mutation", change);
+          const projectId = beforeOwner ? "a" : "b";
+          expect(mutation.createProjectId).toBe(projectId);
           await settleDestinationCopy(
-            deletion.id,
+            mutation.id,
             first.db,
             "followup",
             "staged_awaiting_original",
           );
           expect(
-            (await first.db.select().from(integrationSubjects)).find((s) => s.tombstone),
-          ).toMatchObject({ winningContent: { stagingAuthority: { projectId: "b" } } });
-          await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
-          expect(await first.db.$count(taskInputMailbox)).toBe(0);
-        } else {
-          await processStagedForgeDelivery(first.db, original.id);
-          expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
-            { deliveryId: original.id },
-          ]);
+            (await first.db.select().from(integrationSubjects)).find((s) => !s.taskId),
+          ).toMatchObject({
+            tombstone: !edited,
+            winningContent: { stagingAuthority: { projectId } },
+          });
         }
+        if (beforeOwner) await create();
+        if (mode !== "control" && !edited)
+          await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
+        else await processStagedForgeDelivery(first.db, original.id);
+        if (beforeOwner) {
+          expect((await signedDirect(a, "mutation", change)).status).toBe(200);
+          expect((await signedDirect(a, "second", raw)).status).toBe(200);
+          await processPending();
+          expect(await deliveries()).toHaveLength(3);
+        }
+        const mail = await first.db.select().from(taskInputMailbox);
+        if (mode === "control" || edited) {
+          expect(mail).toMatchObject([{ deliveryId: original.id }]);
+          expect(mail[0]?.payload).toContain(edited ? "implement revised" : "implement followup");
+        } else expect(mail).toEqual([]);
         expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
       },
     );

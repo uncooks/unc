@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import { forgeConnectionKey } from "../forge/contracts";
 import {
+  checkFrozenForgeDestination,
   frozenForgeDestination,
   lockRemoteRouting,
   prepareForgeRoutingWinner,
@@ -349,7 +351,7 @@ export async function checkStagedMutationAuthority(
   );
 }
 
-/** A taskless Forge edit or retraction can affect only its exact frozen destination. */
+/** Resolve the actual owner before falling back to the frozen creation project. */
 async function readOriginalForgeDestination(tx: Tx, original: InboxOccurrence, projectId?: string) {
   const remote = remoteRoutingEvidence(original);
   if (!remote) return undefined;
@@ -368,18 +370,45 @@ async function checkStagedOriginalDestination(
   authority: JsonValue | null,
   projectId?: string,
 ): Promise<boolean> {
-  if (remoteRoutingEvidence(original)) {
+  const remote = remoteRoutingEvidence(original);
+  if (remote) {
     const destination = await readOriginalForgeDestination(tx, original, projectId);
     if (!destination) return false;
     projectId = destination.anchor.projectId;
     const stagedRemote = remoteRoutingEvidence(staged);
     const stagedDestination = stagedRemote && frozenForgeDestination(stagedRemote, projectId);
+    const marker = forgeMutationDestinationSchema.safeParse(authority).data;
     if (
+      !marker ||
+      !stagedRemote ||
       !stagedDestination ||
+      stagedRemote.authority.anchor.integrationId !== remote.authority.anchor.integrationId ||
+      forgeConnectionKey(stagedRemote.authority.provider, stagedRemote.authority.config) !==
+        forgeConnectionKey(remote.authority.provider, remote.authority.config) ||
       stagedDestination.anchor.remoteId !== destination.anchor.remoteId ||
       stagedDestination.activationEpoch !== destination.activationEpoch
     )
       return false;
+    if (marker.projectId !== projectId) {
+      // A late owner changes the route, not the grant or the accepted mutation's epoch.
+      // Both attempts must cover both attachments. Never rebind the marker to the owner.
+      const selected = frozenForgeDestination(remote, marker.projectId);
+      if (
+        !selected ||
+        selected.anchor.remoteId !== marker.remoteId ||
+        selected.activationEpoch !== marker.activationEpoch
+      )
+        return false;
+      const owner = await readFrozenForgeOwner(tx, original);
+      if (
+        !owner ||
+        "refused" in owner ||
+        owner.task.projectId !== projectId ||
+        "refused" in (await checkFrozenForgeDestination(tx, stagedRemote, { projectId }))
+      )
+        return false;
+      projectId = marker.projectId;
+    }
   }
   return checkStagedMutationAuthority(tx, staged, authority, projectId);
 }
@@ -423,24 +452,48 @@ export async function readOriginalSubjectProjection(
         ? { subjectRevision: stored.subjectRevision, reopenAuthority: stored.reopenAuthority }
         : {}),
     };
+  const comparator = getIntegrationProvider(original.provider).eventTypes[original.eventType];
   const provisional = provisionalForgeSubject(original, subject);
+  let discardedStaged = false;
   let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
   if (provisional) {
-    // A provisional original cannot lend its recipient-specific parse or revoke
-    // another attempt's authority. Project only this destination's accepted mutation.
     const candidates = provisionalMutations(subject);
     const destination = candidates.length
       ? await readOriginalForgeDestination(tx, original, projectId)
       : undefined;
-    if (destination) projectId = destination.anchor.projectId;
-    const selected =
-      destination &&
-      candidates.find((candidate) =>
-        sameMutationDestination(candidate, {
-          ...destination.anchor,
-          activationEpoch: destination.activationEpoch,
-        }),
+    let selected: ProvisionalMutation | undefined;
+    if (destination) {
+      projectId = destination.anchor.projectId;
+      // Check newest first across the owner's grant. In particular, never
+      // let another grant's newer revision hide an eligible mutation.
+      candidates.sort(
+        (a, b) => comparator?.compareSubjectRevision?.(b.winningRevision, a.winningRevision) ?? 0,
       );
+      for (const candidate of candidates) {
+        const staged = stagedInbox(original, { ...subject, ...candidate });
+        if (
+          staged &&
+          (await checkStagedOriginalDestination(
+            tx,
+            original,
+            staged,
+            candidate.winningContent.stagingAuthority ?? null,
+            projectId,
+          ))
+        ) {
+          selected = candidate;
+          discardedStaged = false;
+          break;
+        }
+        if (
+          sameMutationDestination(candidate, {
+            ...destination.anchor,
+            activationEpoch: destination.activationEpoch,
+          })
+        )
+          discardedStaged = true;
+      }
+    }
     const retainedIdentityRetraction =
       subject.tombstone &&
       subject.handoff === "awaiting_identity" &&
@@ -496,7 +549,6 @@ export async function readOriginalSubjectProjection(
       winningRevision: original.subjectRevision,
       winningContent: content(original),
     };
-  const comparator = getIntegrationProvider(original.provider).eventTypes[original.eventType];
   if (
     slot.canonicalDeliveryId === null &&
     original.subjectRevision !== null &&
@@ -511,7 +563,6 @@ export async function readOriginalSubjectProjection(
       tombstone: false,
     };
   let staged = stagedInbox(original, slot);
-  let discardedStaged = false;
   const stagingAuthority = slot.taskId
     ? undefined
     : (slot.winningContent?.stagingAuthority ?? null);
@@ -535,6 +586,7 @@ export async function readOriginalSubjectProjection(
   if (staged) {
     try {
       if (
+        !provisional &&
         stagingAuthority !== undefined &&
         !(await checkStagedOriginalDestination(tx, original, staged, stagingAuthority, projectId))
       )
