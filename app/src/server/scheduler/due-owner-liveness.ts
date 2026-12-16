@@ -112,6 +112,7 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
           AND pr.ref_data#>>'{repository,forgeRepoId}'=rm.forge_repo_id
           AND pr.ref_data#>>'{repository,provider}'=rm.git_provider
           AND pr.ref_data#>>'{repository,host}'=split_part(rm.origin,'://',2)
+          AND coalesce(pr.ref_data->>'providerTargetBranch',rt.base_branch)=rt.base_branch
           AND (publication.id IS NOT NULL OR rt.base_branch=coalesce(pr.ref_data->>'providerTargetBranch',(
             SELECT CASE WHEN count(DISTINCT op.pr_evidence->>'baseBranch')=1 THEN min(op.pr_evidence->>'baseBranch') END
             FROM forge_self_operations op

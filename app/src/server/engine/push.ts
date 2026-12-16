@@ -956,7 +956,8 @@ export async function upsertRequestArtifact(
     )
     .limit(1);
   if (existing) {
-    if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr)) {
+    const exactRepository = authorizesPrArtifactRepository(existing, input.prepared.repository, pr);
+    if (!exactRepository) {
       // A logical-host artifact requires the same completed legacy journal
       // and verified adoption under the final task and branch locks.
       const evidence = "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
@@ -970,6 +971,7 @@ export async function upsertRequestArtifact(
         throw new Error("PR artifact repository changed");
     }
     if (
+      exactRepository &&
       providerTargetBranch &&
       existing.refData.headSha === pr.headSha &&
       existing.refData.providerTargetBranch !== providerTargetBranch
@@ -1000,6 +1002,9 @@ export async function upsertRequestArtifact(
           mergeabilityCheckAttempts: 0,
           refData: withPrArtifactRepository(
             {
+              ...(existing.refData.excludedTagCi && {
+                excludedTagCi: existing.refData.excludedTagCi,
+              }),
               providerId: pr.id,
               headBranch: input.branch,
               headSha: pr.headSha,

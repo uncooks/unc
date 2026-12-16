@@ -3386,6 +3386,8 @@ describePostgres("account Git PAT authority races", () => {
           ciReconcileHead: sha,
           refData: {
             ...f.data,
+            ci_obsolete: "failure",
+            ci_obsolete_err: "superseded",
             ci_build: "running",
             ciRun: {
               pipelineId: 11,
@@ -3411,6 +3413,11 @@ describePostgres("account Git PAT authority races", () => {
         dueAt: null,
       });
       expect(await f.pr()).toMatchObject({ ci_build: "success", ciRun: { pipelineId: current } });
+      const { derivePrStatus } = await import("@/lib/pr-status");
+      expect(derivePrStatus((await f.pr()) ?? {}, undefined)).toMatchObject({
+        mark: "green",
+        errorLines: [],
+      });
       expect(await a.ready()).toBe(true);
     },
   );
@@ -3605,6 +3612,15 @@ describePostgres("account Git PAT authority races", () => {
       expect(await a.ready()).toBe(true);
       expect(data).toMatchObject({ ciRun: { pipelineId: id } });
     }
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    f.hooks.advance = later;
+    await machine().committed(f.taskId);
+    await machine().drain();
+    expect(await f.pr()).toMatchObject({
+      headSha: later,
+      excludedTagCi: { [sha + ":20"]: evidence },
+    });
+    expect(await f.pr()).not.toHaveProperty("ciRun");
   });
 
   it.each(["tag", "legacy", "additional"])(
@@ -4250,6 +4266,28 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each(["github", "gitlab"] as const)(
+    "pinned CI %s retires a verified provider retarget until readoption",
+    async (provider) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture(provider);
+      const polls = () =>
+        f.db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.taskId, f.taskId));
+      await machine().committed(f.taskId);
+      f.hooks.target = "release";
+      await machine().drain();
+      expect(await f.pr()).toMatchObject({ headSha: sha, providerTargetBranch: "release" });
+      await machine().restart();
+      expect(await polls()).toMatchObject([{ status: "settled", dueAt: null }]);
+      expect(f.sends.filter((x) => x === "getPullRequest")).toHaveLength(1);
+      await f.db.update(artifacts).set({ refData: f.data }).where(eq(artifacts.id, f.artifactId));
+      await machine().committed(f.taskId);
+      expect(await polls()).toMatchObject([{ status: "pending" }]);
+    },
+  );
   it("pinned CI machine wakes an idle compatible peer for request work while CI is blocked", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture("gitlab");
@@ -5192,6 +5230,7 @@ describePostgres("account Git PAT authority races", () => {
       after?: () => Promise<void>;
       merged?: boolean;
       closed?: boolean;
+      target?: string;
       advance?: string;
       readSha?: string;
       movedMr?: number;
@@ -5233,7 +5272,7 @@ describePostgres("account Git PAT authority races", () => {
           webUrl: prUrl,
           mergeable: hooks.mergeable ?? null,
           mergeabilityState: hooks.mergeable === true ? "settled" : "checking",
-          targetBranch: "main",
+          targetBranch: hooks.target ?? "main",
           headBranch: "b1",
           headSha: hooks.advance ?? sha,
           sourceRepositoryId: "41",
@@ -10093,6 +10132,15 @@ describePostgres("account Git PAT authority races", () => {
                 ]);
                 tagOnly = false;
               }
+              status.targetBranch = "retargeted";
+              await pollAgain();
+              expect(await ready()).toBe(false);
+              await machine().restart();
+              expect(await requestWork()).toMatchObject([
+                { id: original.id, status: "settled", due_at: null, claim_token: null },
+              ]);
+              expect(await wake()).toBe(false);
+              status.targetBranch = baseBranch;
               machineRead = false;
             }
             await archive();
@@ -10989,7 +11037,14 @@ describePostgres("account Git PAT authority races", () => {
         if (!initialPr) throw new Error("Missing first head");
         await db
           .update(artifacts)
-          .set({ refData: { ...initialPr.refData, ci_test: "success", merge_conflict: true } })
+          .set({
+            refData: {
+              ...initialPr.refData,
+              excludedTagCi: { [source.headSha + ":20"]: { ci_release: "failure" } },
+              ci_test: "success",
+              merge_conflict: true,
+            },
+          })
           .where(eq(artifacts.id, initialPr.id));
         const [prior] = await db
           .select()
@@ -11018,6 +11073,9 @@ describePostgres("account Git PAT authority races", () => {
         await expect(publish()).rejects.toThrow();
         const [updated] = await db.select().from(artifacts).where(eq(artifacts.id, initialPr.id));
         expect(updated?.refData.headSha).toBe(advanced.headSha);
+        expect(updated?.refData.excludedTagCi).toEqual({
+          [source.headSha + ":20"]: { ci_release: "failure" },
+        });
         expect(updated?.refData.ci_test).toBeUndefined();
         expect(updated?.refData.merge_conflict).toBeUndefined();
         status.state = "merged";

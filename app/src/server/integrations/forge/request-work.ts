@@ -98,6 +98,20 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     payload: r,
     evidence: { status: "checking" },
   });
+  // A linked provider retarget invalidates the immutable designation. Only
+  // a new designation can attest its target again.
+  if (!created && !r.artifactId && delivery.status === "settled") {
+    const [retargeted] = await tx
+      .select({ id: inbox.id })
+      .from(inbox)
+      .where(
+        and(
+          eq(inbox.id, delivery.inboxId),
+          sql`${inbox.accessTarget}#>>'{frozen,status}'='retargeted'`,
+        ),
+      );
+    if (retargeted) return false;
+  }
   // Exact live ownership above permits the same request to return after
   // either a head change or a task reopen.
   if (!created && ((urgent && delivery.status === "pending") || delivery.status === "settled")) {
@@ -183,28 +197,31 @@ export async function pollRequest(db: AppDb, id: string) {
       status.number !== r.number ||
       status.id !== r.requestId ||
       status.webUrl !== r.url ||
-      status.targetBranch !== r.base ||
+      !status.targetBranch ||
       status.headBranch !== r.branch ||
       status.sourceRepositoryId !== r.repoId ||
       status.targetRepositoryId !== r.repoId ||
       !/^[a-f0-9]{40}$/i.test(status.headSha)
     )
       throw new CoverageChangedError();
-    const advanced = status.headSha.toLowerCase() !== r.sha;
+    const retargeted = status.targetBranch !== r.base;
+    const advanced = !retargeted && status.headSha.toLowerCase() !== r.sha;
     const result = await db.transaction(async (tx) => {
       const current = await assertRequest(tx, owner.pin, claim);
       const artifact = current.owner.prs.find((a) => a.id === r.artifactId);
       const now = await dueWorkTime(tx);
       const source = pinnedSource(owner.pin);
-      const state = advanced
-        ? "advanced"
-        : status.state !== "open"
-          ? status.state
-          : status.mergeabilityState === "checking" || status.mergeable === null
-            ? "checking"
-            : status.mergeable
-              ? "mergeable"
-              : "conflict";
+      const state = retargeted
+        ? "retargeted"
+        : advanced
+          ? "advanced"
+          : status.state !== "open"
+            ? status.state
+            : status.mergeabilityState === "checking" || status.mergeable === null
+              ? "checking"
+              : status.mergeable
+                ? "mergeable"
+                : "conflict";
       if (advanced && artifact && !owner.linked) {
         await updateWebhookArtifactInTransaction(
           tx,
@@ -227,7 +244,17 @@ export async function pollRequest(db: AppDb, id: string) {
         if (!next || !(await armRequest(tx, next, true))) throw new CoverageChangedError();
       }
       let core, terminal;
-      if (!advanced && status.state !== "open") {
+      if (retargeted) {
+        if (artifact)
+          await updateWebhookArtifactInTransaction(
+            tx,
+            artifact,
+            "poll-base:" + id,
+            (data) => ({ ...data, providerTargetBranch: status.targetBranch }),
+            undefined,
+            source,
+          );
+      } else if (!advanced && status.state !== "open") {
         const at = status.state === "merged" ? status.mergedAt : status.closedAt;
         const repo = await readTaskExecutionRepository(tx, current.task);
         if (!at || repo.kind !== "pinned") throw new CoverageChangedError();
@@ -325,7 +352,8 @@ export async function pollRequest(db: AppDb, id: string) {
             .from(taskStates)
             .where(eq(taskStates.taskId, r.taskId))
         : [];
-      const done = (advanced && !!artifact && !owner.linked) || after?.phase === "closed";
+      const done =
+        retargeted || (advanced && !!artifact && !owner.linked) || after?.phase === "closed";
       const [released] = await tx
         .update(work)
         .set({

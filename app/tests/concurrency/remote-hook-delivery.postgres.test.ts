@@ -51,6 +51,7 @@ import { startRoutedTaskBatch } from "@/server/engine/routed-task-start";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
+  PINNED_GITLAB_CI,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
@@ -839,45 +840,58 @@ describePostgres("remote webhook transport", () => {
         if (command.type !== "ProviderOp") return;
         operations.push({ repoUrl: command.repoUrl, op: command.op });
         const op = command.op;
-        const readRepoId = command.repoUrl === repoUrl ? repoId : "101";
+        const gitlabCi = command.repoUrl === "https://gitlab.com/org/shared";
+        const readRepoId = command.repoUrl === repoUrl || gitlabCi ? repoId : "101";
         const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
         const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
         const value =
-          op.type === "checkBranch"
-            ? { exists: true }
-            : op.type === "verifyGitPatRepository"
-              ? {
-                  gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                    ? "gitlab"
-                    : "github",
-                  repoId,
-                  repoUrl: command.repoUrl,
-                  owner: { userId: String(actor.id), login: actor.login, email: null },
-                  expiresAt: null,
-                  membershipExpiresAt: null,
-                }
-              : op.type === "getMemberAccessLevel"
-                ? { accessLevel: 40 }
-                : op.type === "getCollaboratorPermission"
-                  ? {
-                      permission: "write",
-                      userId: String(actor.id),
-                    }
-                  : op.type === "getPullRequestTarget"
+          op.type === "readCommitChecks" && gitlabCi
+            ? {
+                status: "ok",
+                items: [],
+                settlements: [],
+                failedJobs: [],
+                mrPipelineId: null,
+                commonPipelineIds: [],
+                excludedTagPipelineIds: [],
+              }
+            : op.type === "checkBranch"
+              ? { exists: true }
+              : op.type === "verifyGitPatRepository"
+                ? {
+                    gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                      ? "gitlab"
+                      : "github",
+                    repoId,
+                    repoUrl: command.repoUrl,
+                    owner: { userId: String(actor.id), login: actor.login, email: null },
+                    expiresAt: null,
+                    membershipExpiresAt: null,
+                  }
+                : op.type === "getMemberAccessLevel"
+                  ? { accessLevel: 40 }
+                  : op.type === "getCollaboratorPermission"
                     ? {
-                        id: "987",
-                        number: op.number,
-                        state: "open",
-                        webUrl: `${command.repoUrl}/pull/${op.number}`,
-                        mergeable: true,
-                        targetBranch: baseBranch,
-                        headBranch,
-                        headSha: readHeadSha,
-                        headRepository: { id: readRepoId, fullPath },
-                        mergeCommitSha: null,
-                        mergedAt: null,
+                        permission: "write",
+                        userId: String(actor.id),
                       }
-                    : null;
+                    : op.type === "getPullRequestTarget"
+                      ? {
+                          id: gitlabCi ? String(op.number + 100) : "987",
+                          number: op.number,
+                          state: "open",
+                          webUrl: gitlabCi
+                            ? command.repoUrl + "/-/merge_requests/" + op.number
+                            : `${command.repoUrl}/pull/${op.number}`,
+                          mergeable: true,
+                          targetBranch: baseBranch,
+                          headBranch,
+                          headSha: readHeadSha,
+                          headRepository: { id: readRepoId, fullPath },
+                          mergeCommitSha: null,
+                          mergedAt: null,
+                        }
+                      : null;
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
@@ -908,6 +922,7 @@ describePostgres("remote webhook transport", () => {
               "repository-bound-reads-v1",
               "repository-bound-branches-v1",
               "settings-branch-proof-v1",
+              ...PINNED_GITLAB_CI,
             ],
           }),
         ),
@@ -1201,9 +1216,13 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
-    it.each(["Pipeline Hook", "Job Hook"])(
-      "machine signed GitLab %s refreshes only the original associated MR",
-      async (event) => {
+    it.each([
+      ["Pipeline Hook", true],
+      ["Pipeline Hook", false],
+      ["Job Hook", false],
+    ] as const)(
+      "machine signed GitLab %s exact=%s refreshes only the original associated MR",
+      async (event, exact) => {
         const row = await remote("a", "ra", "shared", "gitlab");
         await installPat(row);
         const binding = await activate(row);
@@ -1255,7 +1274,7 @@ describePostgres("remote webhook transport", () => {
         consumer = createForgeRemoteIngress({
           stageVerified: (_, d) => Promise.resolve(d.binding),
         });
-        const synthetic = "d".repeat(40);
+        const synthetic = exact ? headSha : "d".repeat(40);
         if (event === "Job Hook") {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
@@ -1283,8 +1302,22 @@ describePostgres("remote webhook transport", () => {
               }),
         };
         const send = () => signedDirect(row, "synthetic", raw, event);
-        expect((await send()).status).toBe(200);
+        if (exact) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const current = consumer;
+          consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+            firstBind: current.firstBind,
+          });
+          expect((await send()).status).not.toBe(200);
+          expect(
+            await first.query(
+              "select payload#>>'{ci,terminalPipelineId}' id from integration_inbox where connection_key='forge_staged_fact:v1'",
+            ),
+          ).toEqual([{ id: null }]);
+          consumer = current;
+        } else expect((await send()).status).toBe(200);
         await add(3, 12);
+        if (exact) await recover("synthetic");
         expect((await send()).status).toBe(200);
         await recoverMachineFacts(first.db);
         await recoverMachineFacts(first.db);
@@ -1293,9 +1326,44 @@ describePostgres("remote webhook transport", () => {
             "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
           ),
         ).toEqual([{ task_id: original }]);
+        if (exact)
+          expect(
+            await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
+          ).toMatchObject([
+            {
+              terminal_demand: true,
+              pr_witnesses: [{ prNumber: 12 }, { terminalHints: [{ id: "99", mr: 12 }] }],
+            },
+          ]);
         expect(
           await first.query("select head_sha,inventory_status from forge_ci_head_states"),
         ).toEqual([{ head_sha: headSha, inventory_status: null }]);
+        if (exact) {
+          const { pinnedCiJob } = await import("@/server/integrations/forge/ci-pinned-job");
+          const { writeMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+          const ci = pinnedCiJob(first.db, writeMachineCi);
+          const [head] = await first.query<{ id: string }>("select id from forge_ci_head_states");
+          const claim = must(await ci.claim(must(head, "head").id), "claim");
+          await ci.complete(claim, await ci.run(claim));
+          expect(operations.map((r) => r.op)).toContainEqual(
+            expect.objectContaining({
+              type: "readCommitChecks",
+              pullRequestNumber: 12,
+              retainedPipelineIds: ["99"],
+            }),
+          );
+          const [result] = await first.query(
+            "select terminal_demand,pr_witnesses,due_at from forge_ci_head_states",
+          );
+          expect(result?.terminal_demand).toBe(true);
+          expect(result?.due_at).toBeInstanceOf(Date);
+          expect(result?.pr_witnesses).toContainEqual(
+            expect.objectContaining({ prNumber: 13, status: "empty" }),
+          );
+          expect(result?.pr_witnesses).not.toContainEqual(
+            expect.objectContaining({ prNumber: 12, status: "empty" }),
+          );
+        }
       },
     );
     it("machine signed GitLab holds a timestamp-free tag after its direct proof disappears", async () => {

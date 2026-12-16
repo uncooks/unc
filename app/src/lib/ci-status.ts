@@ -25,8 +25,13 @@ export function deriveCiState(refData: ArtifactRefData): CiState {
   let hasRunning = false;
   const errorLines: string[] = [];
 
+  const scoped =
+    isRecord(refData.repository) &&
+    refData.repository.provider === "gitlab" &&
+    typeof refData.ci_gitlab_scope === "string";
   for (const [key, value] of Object.entries(refData)) {
     if (key.startsWith("ci_") && !key.endsWith("_err")) {
+      if (scoped && key !== "ci_gitlab_scope") continue;
       hasCiData = true;
       if (value === "failure") {
         hasFailure = true;

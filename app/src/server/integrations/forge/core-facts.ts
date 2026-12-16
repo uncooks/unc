@@ -21,6 +21,7 @@ function normalizeForgeCoreObservation(
   event: string,
   raw: JsonObject,
   context: ForgeObservationContext,
+  terminalPipelineId?: string,
 ) {
   const { provider, repository } = context.authority;
   const repositoryId =
@@ -135,9 +136,7 @@ function normalizeForgeCoreObservation(
             ...(headSha ? { headSha } : {}),
             ...(provider === "gitlab"
               ? {
-                  ...(event === "Pipeline Hook" && id(attrs.id)
-                    ? { terminalPipelineId: id(attrs.id) }
-                    : {}),
+                  ...(terminalPipelineId ? { terminalPipelineId } : {}),
                   ...(pipelineSha ? { pipelineSha } : {}),
                   ...(sourceSha ? { sourceSha } : {}),
                   ...(typeof object(raw.merge_request).iid === "number"
@@ -180,7 +179,9 @@ export function normalizeForgeCoreFact(
   raw: JsonObject,
   context: ForgeNormalizationContext,
 ) {
-  return normalizeForgeCoreObservation(event, raw, context).map((fact) =>
+  // Credentialless reservations keep the signed pipeline ID outside the hashed payload.
+  const pipelineId = event === "Pipeline Hook" ? id(object(raw.object_attributes).id) : undefined;
+  return normalizeForgeCoreObservation(event, raw, context, pipelineId).map((fact) =>
     withForgeOccurrenceAuthority(fact, context.authority),
   );
 }

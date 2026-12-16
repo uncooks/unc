@@ -64,6 +64,7 @@ const frozenSchema = z.strictObject({
     .strictObject({
       state: z.enum(["reserved", "admitted", "discarded"]),
       copies: z.array(z.uuid()),
+      terminalPipelineId: z.string().optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -223,8 +224,11 @@ export async function stageForgeRepositoryFact(
       )
         throw Error("Unproved machine occurrence");
       if (m.state === "admitted" || first.completion) return "duplicate";
-      if (phase === "consume") m.state = "admitted";
-      else {
+      if (phase === "consume") {
+        m.state = "admitted";
+        if (payload.ci?.terminal && reservation.pipelineId)
+          m.terminalPipelineId = reservation.pipelineId;
+      } else {
         m.state = "reserved";
         if (!m.copies.includes(binding)) m.copies.push(binding);
       }
@@ -597,10 +601,17 @@ export async function recoverMachineFacts(db: AppDb) {
         }
         if (owner?.pin.remoteId === ref.remoteId) ready.push({ r, owner });
       }
-      await handoffStagedForgeRepositoryFact(tx, ref, row.id, async () => {
+      await handoffStagedForgeRepositoryFact(tx, ref, row.id, async ({ payload }) => {
+        const ci = payload.kind === "state" && ref.provider === "gitlab" ? payload.ci : undefined;
         for (const { r, owner } of ready) {
           let live = !!r.pushId && r.pushId === owner.pushId;
-          for (const request of r.requests) if (await armRequest(tx, request, true)) live = true;
+          let exactMr = false;
+          for (const request of r.requests)
+            if (await armRequest(tx, request, true)) {
+              live = true;
+              if (ci?.mergeRequestIid === request.number) exactMr = true;
+            }
+          const terminal = ci?.terminal && ci.headSha === r.sha && (!ci.mergeRequestIid || exactMr);
           if (live)
             await mergeCiHeadDemand(
               tx,
@@ -608,6 +619,11 @@ export async function recoverMachineFacts(db: AppDb) {
                 authority: ciReaderAuthority(owner.pin),
                 projectIds: [ref.projectId],
                 sha: r.sha,
+                ...(terminal && {
+                  terminal: true,
+                  terminalPipelineId: m.terminalPipelineId,
+                  prNumber: ci.mergeRequestIid,
+                }),
                 observation: true,
                 settled: true,
               },

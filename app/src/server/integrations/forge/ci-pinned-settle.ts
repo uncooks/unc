@@ -235,9 +235,9 @@ async function apply(
           "gitlab-scope",
           (data) => {
             if (!sample.items.length) {
-              const next = { ...data };
-              delete next.ci_gitlab_scope;
-              return next;
+              return Object.fromEntries(
+                Object.entries(data).filter(([key]) => !isCiRefDataKey(key)),
+              );
             }
             return {
               ...data,
