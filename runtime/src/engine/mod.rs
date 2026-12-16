@@ -1980,6 +1980,8 @@ struct ExitedSessionMetadata {
 #[derive(Clone)]
 struct CleanupRoots {
     #[cfg(test)]
+    fail_after_checkpoint: Arc<AtomicBool>,
+    #[cfg(test)]
     fail_after_unlink: Arc<AtomicBool>,
     signals: Option<SignalSender>,
     repo_locks: Arc<RepoLockMap>,
@@ -2092,6 +2094,8 @@ impl CleanupRoots {
         )?);
         Ok(Self {
             repo_locks: Arc::new(RepoLockMap::new()),
+            #[cfg(test)]
+            fail_after_checkpoint: Arc::default(),
             #[cfg(test)]
             fail_after_unlink: Arc::default(),
             signals: None,
@@ -10939,9 +10943,9 @@ impl RuntimeEngine {
                     Ok((canonical, existed, current_workspace_identity, durable_path))
                 }).await?;
                 if let Some(record) = cleanup_record.as_ref() {
-                    // A git cleanup that removed its worktree but not the agent
-                    // dir has only `agents/<id>` and `runtime/<id>` left to
-                    // delete. The scratch tree lies inside that agent dir, so
+                    // A Git cleanup can still owe witness retirement as well
+                    // as agent and runtime cleanup after the physical checkpoint.
+                    // The scratch tree lies inside that agent dir, so
                     // the sweep's scratch command for the same exact key is
                     // the remaining work of this record, not another
                     // workspace: it runs the rest of the cleanup and completes
@@ -11138,18 +11142,8 @@ impl RuntimeEngine {
                     let key = exact_key.clone();
                     let relative = relative.clone();
                     move || {
-                        if workspace_phase_done {
-                            if !agent_scratch {
-                                let path = roots.worktrees.path().join(&relative);
-                                if let Some(proof) = roots.repo_store.partial_unlink_proof(&path)? {
-                                    let key = key.as_ref().ok_or_else(review::mismatch)?;
-                                    workspace_removal::retained_cleanup_repo(&roots,&path,key,expected_workspace)?;
-                                    roots.repo_store.finish_partial_unlink(&proof)?;
-                                } else {
-                                    roots.repo_store.sync_partial_directory()?;
-                                }
-                            }
-                            return Ok(());
+                        if let Some(record) = receipt.as_ref().filter(|_| workspace_phase_done) {
+                            return workspace_removal::finish_recorded_unlink(&roots, record);
                         }
                         if pinned_worktrees.directory_identity(&relative)? != current_workspace_identity {
                             return Err(RuntimeError::Other("RemoveWorktree workspace identity changed".into()));
@@ -11168,7 +11162,14 @@ impl RuntimeEngine {
                 };
                 self.with_foreign_reclaim(&reclaim_owner, &worktree_targets, || {
                     let remove_worktree = remove_worktree.clone();
-                    let lock_bucket = (!agent_scratch).then(|| workspace_removal::bucket(&relative));
+                    // A scratch retry must settle the original Git witness under
+                    // the bucket lock selected by the durable receipt.
+                    let git_relative = match cleanup_record.as_ref() {
+                        Some(record) => (!record.agent_scratch)
+                            .then(|| std::path::Path::new(&record.worktree_relative)),
+                        None => (!agent_scratch).then_some(relative.as_path()),
+                    };
+                    let lock_bucket = git_relative.map(workspace_removal::bucket);
                     async move {
                         let repo_guard = match lock_bucket.transpose()? {
                             Some(bucket) => Some(self.repo_locks.acquire_normalized(bucket).await),
@@ -19143,7 +19144,7 @@ esac
         store.pending_worktree_cleanups().await.unwrap()
     }
 
-    fn exact_remove_worktree(
+    pub(super) fn exact_remove_worktree(
         wt: &std::path::Path,
         agent_id: &AgentId,
         generation: u64,

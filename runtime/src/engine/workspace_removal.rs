@@ -68,6 +68,48 @@ pub(super) fn retained_cleanup_repo(
     )))
 }
 
+/// Replay the gap between the physical checkpoint and durable witness retirement.
+/// The caller holds the recorded Git bucket lock, even on a scratch-path retry.
+pub(super) fn finish_recorded_unlink(
+    roots: &CleanupRoots,
+    record: &crate::ws_client::WorktreeCleanupRecord,
+) -> Result<()> {
+    if record.agent_scratch {
+        return Ok(());
+    }
+    let relative = Path::new(&record.worktree_relative);
+    let store = &roots.repo_store;
+    let root = (record.root_device, record.root_inode);
+    if roots.worktrees.identity()? != root
+        || store.root().directory_identity(Path::new("worktrees"))? != Some(root)
+        || roots.worktrees.directory_identity(relative)?.is_some()
+    {
+        return Err(RuntimeError::Other(
+            "RemoveWorktree workspace identity changed".into(),
+        ));
+    }
+    let path = roots.worktrees.path().join(relative);
+    if let Some(proof) = store.partial_unlink_proof(&path)? {
+        let key = RuntimeEngine::worktree_cleanup_key(record);
+        // A qualified receipt opened after unlink pins absence (0/0), not
+        // the inode in the earlier proof. It still binds the store and key.
+        let workspace = (record.workspace_device, record.workspace_inode);
+        if !proof_matches(&proof, &key, (workspace != (0, 0)).then_some(workspace))
+            || record.repo_fingerprint.is_some_and(|expected| {
+                expected != repo_fingerprint(&proof.store.endpoint_key, &proof.store.owner)
+            })
+        {
+            return Err(RuntimeError::Other(
+                "RemoveWorktree pre-unlink owner mismatch".into(),
+            ));
+        }
+        store.finish_partial_unlink(&proof)?;
+    } else {
+        store.sync_partial_directory()?;
+    }
+    Ok(())
+}
+
 /// Prove the physical checkout before admitting qualified cleanup. Under its
 /// bucket lock and workspace claim, preserve reciprocal registration evidence
 /// across the interval between fsyncing the cleanup journal and unlinking.
@@ -712,6 +754,12 @@ pub(super) fn unlink_with_checkpoint(
         if let Some((engine, mut record)) = checkpoint {
             record.phase = crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved;
             rt.block_on(engine.persist_worktree_cleanup(record))?;
+            #[cfg(test)]
+            if roots.fail_after_checkpoint.swap(false, Ordering::SeqCst) {
+                return Err(RuntimeError::Other(
+                    "injected post-checkpoint interruption".into(),
+                ));
+            }
         }
         store.finish_partial_unlink(&proof)?;
         #[cfg(test)]

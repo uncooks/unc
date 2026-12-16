@@ -57,6 +57,7 @@ enum Attempt {
     InterruptStop,
     InterruptRetention,
     InterruptQualified,
+    InterruptScratch,
     ReconcileLegacy,
     AdoptedRetention,
     AdoptedRemoval,
@@ -899,6 +900,7 @@ async fn review_legacy_exact_cleanup_and_replay() {
         Attempt::InterruptStop,
         Attempt::InterruptRetention,
         Attempt::InterruptQualified,
+        Attempt::InterruptScratch,
         Attempt::ReconcileLegacy,
         Attempt::AdoptedRetention,
         Attempt::AdoptedRemoval,
@@ -1049,6 +1051,7 @@ async fn legacy_review_transition(transition: Attempt) {
                 | Attempt::InterruptStop
                 | Attempt::InterruptRetention
                 | Attempt::InterruptQualified
+                | Attempt::InterruptScratch
                 | Attempt::RecoverLegacy
                 | Attempt::ReconcileLegacy
                 | Attempt::BranchStop
@@ -1153,7 +1156,7 @@ async fn legacy_cleanup(
     let remove = r.remove(1);
     let next = if matches!(
         transition,
-        Attempt::RemoveLegacy | Attempt::InterruptQualified
+        Attempt::RemoveLegacy | Attempt::InterruptQualified | Attempt::InterruptScratch
     ) {
         r.attempt(2, &r.second, Attempt::LegacyRefusal).await;
         Box::pin(r.assert_export(&r.engine)).await;
@@ -1191,14 +1194,19 @@ async fn legacy_cleanup(
     fs::remove_dir_all(&r.path).unwrap();
     fs::rename(&saved, &r.path).unwrap();
     match transition {
-        Attempt::InterruptStop | Attempt::InterruptRetention | Attempt::InterruptQualified => {
+        Attempt::InterruptStop
+        | Attempt::InterruptRetention
+        | Attempt::InterruptQualified
+        | Attempt::InterruptScratch => {
             let entry = tests::retained_inventory(&r.engine).await.pop().unwrap();
             let cleanup = |engine: RuntimeEngine| {
                 let entry = entry.clone();
                 async move {
                     match transition {
                         Attempt::InterruptStop => engine.review_command(r.stop(1, false)).await,
-                        Attempt::InterruptQualified => engine.review_command(r.remove(1)).await,
+                        Attempt::InterruptQualified | Attempt::InterruptScratch => {
+                            engine.review_command(r.remove(1)).await
+                        }
                         _ => {
                             engine
                                 .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
@@ -1207,25 +1215,41 @@ async fn legacy_cleanup(
                     }
                 }
             };
-            r.engine
-                .cleanup_roots
-                .as_ref()
-                .unwrap()
-                .fail_after_unlink
-                .store(true, Ordering::SeqCst);
+            let scratch_retry = transition == Attempt::InterruptScratch;
+            let roots = r.engine.cleanup_roots.as_ref().unwrap();
+            let (fail, cut) = if scratch_retry {
+                (&roots.fail_after_checkpoint, "post-checkpoint")
+            } else {
+                (&roots.fail_after_unlink, "post-unlink")
+            };
+            fail.store(true, Ordering::SeqCst);
             let error = Box::pin(cleanup(r.engine.as_ref().clone()))
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("post-unlink"), "{error}");
+            assert!(error.to_string().contains(cut), "{error}");
             assert!(!r.path.exists());
-            assert!(r
-                .engine
-                .repo_store()
-                .unwrap()
-                .partial_unlink_proof(&r.path)
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                roots
+                    .repo_store
+                    .partial_unlink_proof(&r.path)
+                    .unwrap()
+                    .is_some(),
+                scratch_retry
+            );
             let restarted = Box::pin(r.reopen()).await;
+            if scratch_retry {
+                let scratch = roots.agents.path().join(&r.id.0).join("scratch");
+                restarted
+                    .review_command(tests::exact_remove_worktree(&scratch, &r.id, 1, token))
+                    .await
+                    .unwrap();
+                assert!(restarted
+                    .repo_store()
+                    .unwrap()
+                    .partial_unlink_proof(&r.path)
+                    .unwrap()
+                    .is_none());
+            }
             Box::pin(cleanup(restarted.clone())).await.unwrap();
             restarted.assert_spawn_settled_for_test(&r.id).await;
             assert!(restarted
@@ -1261,8 +1285,24 @@ async fn legacy_cleanup(
                     .record_pre_unlink(&resolved, &r.path, &r.id.0, 1, token)
                     .unwrap();
                 fs::remove_dir_all(&r.path).unwrap();
+                // This receipt pins absence: the interrupted unlink predates
+                // the first qualified command. Replay through the Git path.
+                let interrupted = Box::pin(r.reopen()).await;
+                interrupted
+                    .cleanup_roots
+                    .as_ref()
+                    .unwrap()
+                    .fail_after_checkpoint
+                    .store(true, Ordering::SeqCst);
+                let error = interrupted
+                    .review_command(remove.clone())
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("post-checkpoint"), "{error}");
+                drop(interrupted);
                 let restarted = Box::pin(r.reopen()).await;
                 restarted.review_command(remove.clone()).await.unwrap();
+                assert!(store.partial_unlink_proof(&r.path).unwrap().is_none());
                 restarted.review_command(remove.clone()).await.unwrap();
                 let recovered = restarted.signal_tx.durable_store().unwrap();
                 assert!(recovered
