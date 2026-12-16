@@ -1,3 +1,8 @@
+import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
+import {
+  TaskRepositoryUnavailable,
+  TaskRepositoryExecutionHeld,
+} from "@/server/git/task-repository";
 import { agentBranchName } from "@/server/engine/branch-names";
 import { rearmCatalogRefusedFirstStart } from "@/server/task-state/effects/first-start-finalization";
 import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
@@ -109,6 +114,7 @@ import { mutateTaskPresentationInTransaction } from "@/server/task-state/present
 
 import {
   EXECUTION_REPO_INVALIDATED,
+  ExecutionRepoUnavailableError,
   invalidatedStartCleanup,
   resolveNewAgentExecutionTarget,
   insertSpawnFailureMarkerEvent,
@@ -1705,8 +1711,9 @@ async function settleSpawnRequestWithoutChild(
     : { outcome: "retryable", reason: "spawn request lease changed" };
 }
 
-const manualCleanup =
-  "Execution cleanup could not be verified. Create a new task to continue and ask your runtime administrator to check the old process, worktree and session.";
+export const INVALIDATION_CLEANUP_GUIDANCE =
+  "Create a new task to continue and ask your runtime administrator to manually check the old process, worktree and session.";
+const manualCleanup = "Execution cleanup could not be verified. " + INVALIDATION_CLEANUP_GUIDANCE;
 
 async function invalidationBlock(tx: Tx, agent: typeof agents.$inferSelect) {
   const stop = await invalidatedStartCleanup(tx, agent);
@@ -1983,7 +1990,20 @@ async function convertLeasedSpawnRequest(
           const block = await invalidationBlock(tx, currentAgent);
           if (block)
             return block.outcome === "retryable" ? block : settleWithoutChild(block.reason);
-          const target = await invalidatedStartTarget(tx, task, currentAgent);
+          const resolved = await bestEffortInSavepoint(
+            tx,
+            "resolve invalidated Start checkout",
+            (sp) => invalidatedStartTarget(sp, task, currentAgent),
+            {
+              isExpected: (error) =>
+                error instanceof ExecutionRepoUnavailableError ||
+                error instanceof TaskRepositoryUnavailable ||
+                error instanceof TaskRepositoryExecutionHeld,
+            },
+          );
+          if (!resolved.ok)
+            return settleWithoutChild("The admitted checkout is no longer available");
+          const target = resolved.value;
           if (target.binding !== binding)
             return settleWithoutChild("Invalidated execution checkout or owner changed");
           replacement = target.snapshot;

@@ -53,6 +53,7 @@ import { publishInsertedTaskEvent, insertTaskEventRowIfAbsent } from "@/server/e
 import {
   armAgentSpawnRepairInTransaction,
   invalidatedStartTarget,
+  INVALIDATION_CLEANUP_GUIDANCE,
   clearErrorOccurrenceForManualStart,
   dispatchManualAgentSpawnEffect,
   publishArmedAgentSpawnRepair,
@@ -516,7 +517,7 @@ export async function requestBrowserAgentRespawn(
     }
     if (agent.errorType === EXECUTION_REPO_INVALIDATED && agent.turnIncarnationId === null) {
       throw new BrowserAgentActionStateError(
-        "Execution cleanup lacks exact incarnation authority; stop the agent manually before retrying Start",
+        "Execution cleanup lacks exact incarnation authority. " + INVALIDATION_CLEANUP_GUIDANCE,
       );
     }
     if (state.phase === "assess" && state.assessMode === "dormant" && task.workflowId !== null) {
