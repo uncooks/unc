@@ -143,7 +143,8 @@ type RepoRuntimeCommand = Extract<
       | "GitPushSsh"
       | "RenewGitPushCredential"
       | "RefuseGitPushCredentialRenewal"
-      | "GetGitPushStatus";
+      | "GetGitPushStatus"
+      | "SetGitPushSshPermission";
   }
 >;
 
@@ -310,6 +311,9 @@ export async function sendRepoRuntimeCommand(
           : {}),
       }
     : undefined;
+  const sshPolicyFence =
+    command.type === "GitPushSsh" || command.type === "SetGitPushSshPermission" ? true : undefined;
+  const nonWaiting = sshPolicyFence ?? options.nonWaiting;
   try {
     return await sendRuntimeCommand(
       target.runtimeId,
@@ -330,7 +334,8 @@ export async function sendRepoRuntimeCommand(
             repositoryAccess,
             pinnedAccess,
             dispatch,
-            options.nonWaiting,
+            nonWaiting,
+            sshPolicyFence,
           ),
         {
           policy:
@@ -342,7 +347,8 @@ export async function sendRepoRuntimeCommand(
                   owners: options.lockOwners?.policy,
                   repositoryAccess,
                   pinnedAccess,
-                  nonWaiting: options.nonWaiting,
+                  nonWaiting,
+                  sshPolicyFence,
                 })
               : undefined,
         },
@@ -403,10 +409,20 @@ const repoDispatchPolicy = defineDispatchPolicy(
     repositoryAccess: repoAccessSchema.optional(),
     pinnedAccess: pinnedAccessSchema.optional(),
     nonWaiting: z.literal(true).optional(),
+    sshPolicyFence: z.literal(true).optional(),
   }),
   async (
     { db, authority },
-    { target, coverageFence, userCredential, owners, repositoryAccess, pinnedAccess, nonWaiting },
+    {
+      target,
+      coverageFence,
+      userCredential,
+      owners,
+      repositoryAccess,
+      pinnedAccess,
+      nonWaiting,
+      sshPolicyFence,
+    },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -424,6 +440,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       pinnedAccess,
       dispatch,
       nonWaiting,
+      sshPolicyFence,
     );
   },
 );
@@ -439,6 +456,7 @@ async function runRepoRuntimeDispatchFence(
   pinnedAccess: PinnedAccess | undefined,
   dispatch: () => void,
   nonWaiting?: true,
+  sshPolicyFence?: true,
 ): Promise<void> {
   const lockAndSend = async (send: (() => void) | undefined) => {
     const lockOwnersAndSend = async (tx: AppDbOrTx) => {
@@ -460,7 +478,11 @@ async function runRepoRuntimeDispatchFence(
         );
       }
       // Owner checks in `lockOwners` read the project; take it before the task.
-      await lockProjectRow(tx, target.projectId, "share", { nonWaiting: true });
+      // An affirmative signed rule may be inserted even when there is no rule row to lock.
+      // Its writer takes project SHARE. Take the stronger lock first; never upgrade it.
+      await lockProjectRow(tx, target.projectId, sshPolicyFence ? "no key update" : "share", {
+        nonWaiting: true,
+      });
       const taskPredicate = and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId));
       const [task] = await acquireRowLocks(tx, {
         site: "repository runtime task",
@@ -519,12 +541,18 @@ async function runRepoRuntimeDispatchFence(
     const witness = pinnedAccess?.credential?.witness;
     const sent = witness
       ? await db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, witness.anchor.accountId, async () => {
-            await authority.assertHeld(tx);
+          await lockRemoteCoverage(tx, witness.anchor.accountId, {
+            sessionGate: async () => {
+              await authority.assertHeld(tx);
+            },
           });
           return lockOwnersAndSend(tx);
         })
-      : await authority.runFenced(db, lockOwnersAndSend);
+      : await authority.runFenced(
+          db,
+          lockOwnersAndSend,
+          sshPolicyFence ? { nonWaiting: true } : undefined,
+        );
     if (sent !== true) {
       throw new RepoRuntimeTargetError("unavailable", "Repository runtime session changed");
     }

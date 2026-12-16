@@ -1,3 +1,4 @@
+import { insertProjectRemote } from "@/server/git/project-remotes";
 import { sealTestSecret } from "../helpers/secrets";
 import { sshKeyBinding } from "@/lib/sealed-secret";
 /**
@@ -36,7 +37,7 @@ import { McpToolError } from "@/server/engine/delivery";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
-import { roles, secrets } from "@/server/db/schema";
+import { projects, roles, secrets, tasks } from "@/server/db/schema";
 
 vi.mock("@/server/engine/validation", () => ({
   requestValidation: vi.fn(),
@@ -336,6 +337,7 @@ describe("gitPushWithSshKey", () => {
           envelope,
           s.userId,
           requestId,
+          { remoteId: null, repoUrl: "https://github.com/o/r" },
         );
         expect(await db.select().from(secrets)).toEqual(storedBefore);
       } finally {
@@ -343,6 +345,61 @@ describe("gitPushWithSshKey", () => {
       }
     },
   );
+
+  it("binds the key to the authorized task pin, not the scalar project host", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const repoUrl = "https://gitlab.example.test/group/repository.git";
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          state: "attached",
+          accountId: s.accountId,
+          projectId: s.projectId,
+          gitProvider: "gitlab",
+          repoUrl,
+          origin: "https://gitlab.example.test",
+          forgeRepoId: "7",
+          defaultBranch: "main",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({ remoteId: remote.id, baseBranch: "main" })
+        .where(eq(tasks.id, s.taskId));
+      const caller = taskOrchestrationRouter.createCaller(ctxFor(db, s.userId, s.accountId));
+      const input = { projectId: s.projectId, taskId: s.taskId };
+      const wrong = await sealTestSecret(
+        db,
+        s.accountId,
+        "key",
+        sshKeyBinding("https://github.com/o/r"),
+      );
+      await expect(
+        caller.gitPushWithSshKey({ ...input, sshPrivateKey: wrong.envelope }),
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(pushCoordinatorWithSshKey).not.toHaveBeenCalled();
+
+      await db
+        .update(projects)
+        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
+        .where(eq(projects.id, s.projectId));
+      const correct = await sealTestSecret(db, s.accountId, "key", sshKeyBinding(repoUrl));
+      await expect(
+        caller.gitPushWithSshKey({ ...input, sshPrivateKey: correct.envelope }),
+      ).resolves.toEqual({ started: true });
+      expect(pushCoordinatorWithSshKey).toHaveBeenCalledExactlyOnceWith(
+        db,
+        s.taskId,
+        correct.envelope,
+        s.userId,
+        undefined,
+        { remoteId: remote.id, repoUrl },
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   // SECURITY: the sharper version of the gitPush cross-project case — the
   // caller's own SSH private key must never reach a push for a task outside

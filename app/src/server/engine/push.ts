@@ -173,10 +173,9 @@ async function recordPushStartRefusal(
 
 async function startReportingPush(
   db: AppDb,
-  input: {
-    taskId: string;
+  input: Parameters<typeof startCoordinatorPush>[1] & {
     origin: "auto" | "manual" | "ssh";
-    actorUserId?: string;
+    ownerEffectId?: never;
   },
   requestId: string | null,
 ): Promise<StartCoordinatorPushResult> {
@@ -262,8 +261,18 @@ export async function pushCoordinatorWithSshKey(
   sshPrivateKey: SealedEnvelope,
   actorUserId?: string,
   requestId: string = randomUUID(),
+  expectedRoute?: { remoteId: string | null; repoUrl: string },
 ): Promise<void> {
-  const started = await startReportingPush(db, { taskId, origin: "ssh", actorUserId }, requestId);
+  const started = await startReportingPush(
+    db,
+    {
+      taskId,
+      origin: "ssh",
+      actorUserId,
+      sshAdmission: { binding: sshPrivateKey.bind, expectedRoute },
+    },
+    requestId,
+  );
   if (!started.started) {
     throw new Error(started.reason === "read-only" ? ADVISORY_WRITE_REFUSAL : started.reason);
   }

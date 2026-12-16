@@ -41,6 +41,7 @@ import {
   recordPrePushHookStarted,
   prepareGitPushCredentialRenewal,
   sendGitPushCredentialRenewal,
+  sendGitPushSshPermission,
   runOwnerEffects,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
@@ -524,6 +525,7 @@ export const RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION = {
   PrePushHookStarted: "fenced",
   GitPushFinished: "fenced",
   GitPushCredentialRenewalRequested: "fenced",
+  GitPushSshPermissionRequested: "fenced",
   RepoFetchDue: "fenced",
 } as const satisfies Record<RuntimeSignal["type"], RuntimeSignalAuthorityClassification>;
 
@@ -5605,6 +5607,29 @@ async function handleRuntimeSignalCore(
               await publishInsertedTaskEvent(getDb(), inserted, authority);
             });
           }
+          break;
+        }
+        case "GitPushSshPermissionRequested": {
+          const authority = ctx.sessionAuthority;
+          if (
+            !receiptTx ||
+            !deferRuntimeEffect ||
+            authority?.runtimeId !== runtimeId ||
+            authority.connectionId !== ctx.connectionId
+          )
+            break;
+          const input = {
+            runtimeId,
+            connectionId: authority.connectionId,
+            activeConnectionSeq: authority.activeConnectionSeq,
+            pushId: signal.pushId,
+            permissionId: signal.permissionId,
+          };
+          // Do not reply before the authenticated receipt commits, including on replay.
+          await runRuntimeEffect(
+            () => sendGitPushSshPermission(getDb(), input),
+            () => undefined,
+          );
           break;
         }
         case "GitPushCredentialRenewalRequested": {

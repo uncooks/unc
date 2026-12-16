@@ -84,7 +84,23 @@ pub async fn execute(
     ca_bundle: Option<&std::path::Path>,
 ) -> Value {
     let merge = matches!(op, ProviderOperation::MergePullRequest { .. });
-    let verifies_pat = matches!(op, ProviderOperation::VerifyGitPatRepository { .. });
+    let (verifies_pat, pinned_probe, observes_bot) = (
+        matches!(op, ProviderOperation::VerifyGitPatRepository { .. }),
+        provider == GitProviderKind::Github
+            && matches!(
+                op,
+                ProviderOperation::Probe {
+                    expected_repository_id: Some(_)
+                }
+            ),
+        matches!(
+            op,
+            ProviderOperation::GitlabBotCoverage {
+                include_evidence: Some(true),
+                ..
+            }
+        ),
+    );
     let pr_mutation = matches!(
         op,
         ProviderOperation::CreatePullRequest { .. }
@@ -108,17 +124,18 @@ pub async fn execute(
     );
     let mut mutation_started = false;
     let result = async {
-        if let ProviderOperation::VerifyGitPatRepository {
-            expected_repository_id,
-            ..
-        } = &op
-        {
-            if let Err(denial) = pat::validate_target(
-                repo_url,
-                provider,
-                auth_scheme,
-                expected_repository_id.as_deref(),
-            ) {
+        let proof_target = match &op {
+            ProviderOperation::VerifyGitPatRepository {
+                expected_repository_id,
+                ..
+            } => Some(expected_repository_id.as_deref()),
+            ProviderOperation::Probe {
+                expected_repository_id: Some(expected),
+            } if pinned_probe => Some(Some(expected.as_str())),
+            _ => None,
+        };
+        if let Some(expected) = proof_target {
+            if let Err(denial) = pat::validate_target(repo_url, provider, auth_scheme, expected) {
                 return Ok(denial.value());
             }
         }
@@ -141,10 +158,13 @@ pub async fn execute(
             GitProviderKind::Gitlab => gitlab::execute(&transport, op).await,
         };
         mutation_started = transport.mutation_started();
-        if result.is_ok() {
+        if let Ok(value) = result.as_ref() {
             if let Err(error) = transport.remaining() {
-                if verifies_pat {
-                    return Ok(pat::Denial::transport(error).value());
+                if verifies_pat
+                    || pinned_probe
+                    || (observes_bot && value.get("repositoryObservations").is_some())
+                {
+                    return Ok(observation_deadline(value, observes_bot));
                 }
                 return Err(error);
             }
@@ -179,6 +199,26 @@ pub async fn execute(
     };
     crate::redaction_policy::redact_provider_result(crate::redaction::global(), &mut value);
     value
+}
+
+/// A completed observation can fence the route, but an overdue operation cannot
+/// publish eligibility or renew coverage.
+fn observation_deadline(value: &Value, bot_inventory: bool) -> Value {
+    let mut denied = pat::Denial::Transient.value();
+    if bot_inventory {
+        denied["repositoryObservations"] = value["repositoryObservations"]
+            .as_array()
+            .map_or_else(|| json!([]), |observations| json!(observations));
+    } else if let Some(observation) = value.get("repositoryObservation") {
+        denied["repositoryObservation"] = observation.clone();
+    } else if let (Some(provider), Some(url), Some(id)) = (
+        value.get("gitProvider"),
+        value.get("repoUrl"),
+        value.get("repoId"),
+    ) {
+        denied["repositoryObservation"] = json!({"gitProvider":provider,"repoUrl":url,"repoId":id});
+    }
+    denied
 }
 
 fn error_result(error: ProviderError) -> Value {
