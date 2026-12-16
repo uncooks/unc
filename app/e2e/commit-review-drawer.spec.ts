@@ -1669,6 +1669,26 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const editor = await openLineComment(page);
     await editor.fill("Sent only from the commit.");
     await editor.press("ControlOrMeta+Enter");
+    // Make the task scope show a file as well; the shared task fixture is empty.
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (!url.pathname.includes("diff.getScopeDiff")) return route.fallback();
+      const inputs = JSON.parse(url.searchParams.get("input") ?? "{}") as Record<
+        string,
+        { json?: { scope?: string; sha?: string } }
+      >;
+      let changed = false;
+      for (const { json } of Object.values(inputs)) {
+        if (json?.scope !== "task") continue;
+        json.scope = "commit";
+        json.sha = SHA;
+        changed = true;
+      }
+      if (!changed) return route.fallback();
+      url.searchParams.set("input", JSON.stringify(inputs));
+      const response = await route.fetch({ url: url.href });
+      await route.fulfill({ response });
+    });
     await page.getByTestId("diff-scope-task").click();
     await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
     const line = page.locator('.diff-review-pane [data-diff-side="new"][data-diff-line]').first();
