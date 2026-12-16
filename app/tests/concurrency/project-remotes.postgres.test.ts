@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
@@ -124,6 +125,7 @@ import {
 } from "@/server/git/remote-webhook-receiver";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import { runtimeLeaseFreshSql } from "@/server/runtime/connection-lease";
 import * as runtimeConnections from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
@@ -209,7 +211,7 @@ import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
-import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 
 const owner = { accountId: "account", projectId: "one" };
@@ -1958,8 +1960,9 @@ describePostgres("project remote storage", () => {
     try {
       const file = join(directory, "manifest.json");
       writeFileSync(file, JSON.stringify(fixture.manifest), { mode: 0o600 });
-      const cli = (hash: string) => {
-        const result = spawnSync(
+      const runCli = promisify(execFile);
+      const cli = (hash: string) =>
+        runCli(
           process.execPath,
           [
             "--import",
@@ -1976,9 +1979,6 @@ describePostgres("project remote storage", () => {
             timeout: 90_000,
           },
         );
-        if (result.error) throw result.error;
-        return result;
-      };
       const adopt = (hash = baseline) =>
         offlineBackfill(db, fixture.manifest, {
           mode: "adopt-forge",
@@ -1990,8 +1990,8 @@ describePostgres("project remote storage", () => {
 
       writeFileSync(file, JSON.stringify({ ...fixture.manifest, snapshotId: "different-backup" }));
       const wrongManifest = cli(baseline);
-      expect(wrongManifest.status).toBe(1);
-      expect(wrongManifest.stderr).toMatch(/baseline mismatch/);
+      await expect(wrongManifest).rejects.toHaveProperty("code", 1);
+      await expect(wrongManifest).rejects.toThrow(/baseline mismatch/);
       expect(await readState()).toEqual(scalar);
       writeFileSync(file, JSON.stringify(fixture.manifest));
 
@@ -2019,8 +2019,7 @@ describePostgres("project remote storage", () => {
       await db.delete(defaults).where(eq(defaults.connectionKey, scopedDefault.connectionKey));
 
       const demandsBeforeAdoption = await scopedDemandCount();
-      const applied = cli(baseline);
-      expect(applied.status, applied.stderr).toBe(0);
+      const applied = await cli(baseline);
       const adopted = await readState();
       expect(adopted.defaults).toHaveLength(scalar.defaults.length + expected.length);
       expect(adopted.states).toHaveLength(scalar.states.length + expected.length);
@@ -2061,8 +2060,7 @@ describePostgres("project remote storage", () => {
         .update(integrationReceipts)
         .set({ reason: legacyReceipt.reason })
         .where(eq(integrationReceipts.id, legacyReceipt.id));
-      const repeated = cli(baseline);
-      expect(repeated.status, repeated.stderr).toBe(0);
+      const repeated = await cli(baseline);
       expect(repeated.stdout).toEqual(applied.stdout);
       expect(await readState()).toEqual(adopted);
       expect(await offlineSignedPolicy(db, transfer, "apply")).toEqual({ verified: 1 });
@@ -2475,6 +2473,7 @@ describePostgres("project remote storage", () => {
     setTestDb(runtime.db);
     const server = await startRuntimeWsTestServer();
     const operations: { repoUrl: string; op: ProviderOperation }[] = [];
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
       await new Promise<void>((resolve, reject) => {
@@ -2579,6 +2578,27 @@ describePostgres("project remote storage", () => {
       await ws.waitForAdmission();
       const authority = must(authorityForRuntime(runtimeId), "legacy runtime session");
       markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      // Keep the real socket alive during the migration and its child CLI processes.
+      heartbeat = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.ping();
+      }, 15_000);
+      const renewLease = async () => {
+        await socketCheckpoint(ws);
+        await server.idle();
+        const [holder] = await db
+          .select({ leaseAt: runtimes.connectionLeaseAt })
+          .from(runtimes)
+          .where(
+            and(
+              eq(runtimes.id, runtimeId),
+              eq(runtimes.activeConnectionId, authority.connectionId),
+              eq(runtimes.activeConnectionSeq, authority.activeConnectionSeq),
+              runtimeLeaseFreshSql(),
+            ),
+          );
+        return must(holder?.leaseAt, "fresh lease for the owning runtime socket").getTime();
+      };
+      const initialLease = await renewLease();
       const fixture = await publishLegacyForgeBindings(runtimeId);
       // The offline inventory starts only after the scalar fixture's first starts settle.
       await flushBackgroundWork();
@@ -2596,6 +2616,7 @@ describePostgres("project remote storage", () => {
         );
       expect(await originalPatAuthority(db, fixture.witness)).toBeNull();
       await verifyAndAdoptForge(fixture);
+      expect(await renewLease()).toBeGreaterThan(initialLease);
       for (const { projectId, epoch, ...binding } of fixture.bindings)
         expect(await originalWebhookRemote(db, { ...owner, projectId })).toMatchObject({
           forgeAutomation: binding,
@@ -2711,8 +2732,16 @@ describePostgres("project remote storage", () => {
           html_url: `${secondRoot.repoUrl}/issues/18`,
         },
       });
-      expect((await native("issues", freshNative, "new-native-issue")).status).toBe(200);
-      expect(await processFreshForge("github.issue.updated")).toBe(1);
+      const freshNativeResponse = await native("issues", freshNative, "new-native-issue");
+      expect(freshNativeResponse.status).toBe(200);
+      expect(await freshNativeResponse.json()).toEqual({ status: "admitted" });
+      expect(
+        await processFreshForge("github.issue.updated", {
+          status: "settled",
+          decision: "created",
+          reason: null,
+        }),
+      ).toBe(1);
       const newNativeTasks = await db
         .select()
         .from(tasks)
@@ -3172,6 +3201,7 @@ describePostgres("project remote storage", () => {
       });
       await proveSignedCrossProjectDrain(sibling, nativeBinding, fixture.prior.payload.issue);
     } finally {
+      clearInterval(heartbeat);
       mint.mockRestore();
       await server.close();
       setTestDb(null);
