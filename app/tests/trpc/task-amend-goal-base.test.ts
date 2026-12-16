@@ -7,7 +7,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import { FIXTURE_GIT_ROUTE, seedPinnedGithubCredential } from "../helpers/verified-git-execution";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
 import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -450,6 +450,7 @@ describe("task.amendGoalBase", () => {
         await setDefaultProjectRemote(tx, { ...scope, id: other.id });
         return pinned;
       });
+      await seedPinnedGithubCredential(db, accountId, [remote]);
       await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, taskId));
       const ctx = await createTRPCContext(headers);
       const caller = appRouter.createCaller(ctx);

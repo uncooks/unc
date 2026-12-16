@@ -1,6 +1,5 @@
-import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import type { ExecutionFetchCredential } from "@/server/git/remote-credentials";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
-import type { GitActor } from "@/server/git/credentials";
 import { eq } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { projects } from "@/server/db/schema";
@@ -76,18 +75,13 @@ export async function sendPinnedTaskFetchRepo(
     agentId: string;
     selected: PinnedExecutionRepository;
     repository: VerifiedGitRepository;
-    actor: GitActor;
+    credential: ExecutionFetchCredential;
     branch?: string;
     deferReconcile?: boolean;
   },
   options: Pick<RepoRuntimeDispatchOptions, "lockOwners">,
 ) {
-  const credential = await prepareExecutionFetchCredential(
-    db,
-    input.selected,
-    input.actor,
-    input.repository.repoUrl,
-  );
+  const { credential } = input;
   const ack = await sendRepoRuntimeCommand(
     db,
     target,

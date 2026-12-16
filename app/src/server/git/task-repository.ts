@@ -199,6 +199,12 @@ function ownerForRemote(row: Remote) {
   return { accountId: row.accountId, projectId: row.projectId };
 }
 
+/** Pinned execution identity excludes the configured default branch. */
+export function taskRepositoryIdentity(selected: TaskExecutionRepository) {
+  if (selected.kind !== "pinned") return selected;
+  return { ...selected, remoteDefaultBranch: undefined };
+}
+
 /** @public Caller already owns project SHARE and the current task row. */
 export async function assertLockedTaskExecutionRepository(
   tx: Tx,

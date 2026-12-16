@@ -1,3 +1,12 @@
+import {
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
+import { saveStableBranch } from "../helpers/remote-branch-edit";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import * as commands from "@/server/runtime/commands";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
@@ -26,7 +35,6 @@ import {
   runtimes,
   integrationOutbox,
   projects,
-  projectGitRemotes,
   remoteBranchRules,
   pendingAgentInputs,
   taskAgentResumeOwners,
@@ -58,7 +66,10 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
-import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import {
+  seedPinnedGithubCredential,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 
 const baseBranch = vi.hoisted(() => ({
   actualCheck: undefined as
@@ -235,7 +246,7 @@ describe("first-start durable admission", () => {
         await setDefaultProjectRemote(tx, { ...owned, id: b.id });
         return [a, b] as const;
       });
-      await seedPinnedInstallation(db, s.accountId, "19", "o/b");
+      await seedPinnedGithubCredential(db, s.accountId, [b]);
       async function create(kind: "goal" | "regular", number: number) {
         const id = ulid();
         await createTaskWithLifecycle(db, {
@@ -292,10 +303,6 @@ describe("first-start durable admission", () => {
       );
       await db.transaction(async (tx) => {
         await setDefaultProjectRemote(tx, { ...owned, id: a.id });
-        await tx
-          .update(projectGitRemotes)
-          .set({ defaultBranch: "renamed" })
-          .where(eq(projectGitRemotes.id, b.id));
       });
       await updateTaskPolicy(db, goalId, {
         runtimeId: input.runtimeId,
@@ -348,6 +355,75 @@ describe("first-start durable admission", () => {
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, regularId))).toEqual(
         [],
       );
+      const pinnedId = await create("regular", 4);
+      const pinnedStart = { ...start, action: { commandId: ulid() }, task: await read(pinnedId) };
+      const capabilities = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES, "settings-branch-proof-v1"];
+      await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, input.runtimeId));
+      await connectTestRuntime(db, input.runtimeId, {
+        session: registerStubRuntimeSocket(input.runtimeId, capabilities),
+      });
+      const send = checkedSpyOn(commands, "sendRuntimeCommand");
+      try {
+        const admitted = await deferredPostCommitWork.run([], () =>
+          executeCanonicalFirstStart(db, {
+            ...pinnedStart,
+            hooks: { afterPromptPreparation: () => saveStableBranch(db, s.userId, b) },
+          }),
+        );
+        expect(admitted).toMatchObject({ spawned: true, replayed: false });
+        expect(send).toHaveBeenCalledOnce();
+        const spawns = () =>
+          db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, pinnedId), eq(taskEffects.effectKind, "runtime_spawn")),
+            );
+        const [spawn] = await spawns();
+        if (!spawn) throw new Error("Missing first start");
+        const lifecycle = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
+          "@/server/engine/lifecycle",
+        );
+        vi.mocked(respawnAgent).mockImplementation(lifecycle.respawnAgent);
+        const sentSpawns: RuntimeCommandBody[] = [];
+        send.mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          if (args[1].type === "SpawnAgent") sentSpawns.push(args[1]);
+          return ack;
+        });
+        await runEffectSweep(db, { effectIds: [spawn.id] });
+        expect(sentSpawns).toMatchObject([
+          {
+            agentId: String(admitted.agentId),
+            gitConfig: {
+              repoUrl: b.repoUrl,
+              verifiedOwner: { repositoryId: "19" },
+              worktree: { parentBranch: "main" },
+            },
+          },
+        ]);
+        await expect(executeCanonicalFirstStart(db, pinnedStart)).resolves.toMatchObject({
+          agentId: admitted.agentId,
+          replayed: true,
+        });
+        await flushBackgroundWork();
+        await runEffectSweep(db, { effectIds: [spawn.id] });
+        expect(sentSpawns).toHaveLength(1);
+        expect(await db.select().from(agents).where(eq(agents.id, admitted.agentId))).toMatchObject(
+          [
+            {
+              executionRepo: {
+                repoUrl: b.repoUrl,
+                defaultBranch: "main",
+                verifiedOwner: { repositoryId: "19" },
+              },
+            },
+          ],
+        );
+        expect(await spawns()).toHaveLength(1);
+      } finally {
+        send.mockRestore();
+      }
       vi.mocked(checkSelectedBaseBranch).mockClear();
       const first = await deferredPostCommitWork.run([], () =>
         executeCanonicalFirstStart(db, goalStart),
@@ -382,6 +458,53 @@ describe("first-start durable admission", () => {
       ).toHaveLength(1);
       expect(checkSelectedBaseBranch).not.toHaveBeenCalled();
       expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+
+      if (!provision) throw new Error("Missing bound provision");
+      const rules = vi
+        .spyOn(RuntimeGitProvider.prototype, "branchRules")
+        .mockResolvedValue({ requiresSignedCommits: false });
+      const lookup = vi
+        .spyOn(RuntimeGitProvider.prototype, "checkBranch")
+        .mockResolvedValue({ exists: false });
+      const push = vi
+        .spyOn(RuntimeGitProvider.prototype, "pushBranch")
+        .mockRejectedValue(new GitProviderError("Unauthorized", 401, "unauthorized"));
+      try {
+        await runEffectSweep(db, { effectIds: [provision.id] });
+        const [failed] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, provision.id));
+        expect(failed).toMatchObject({ state: "dead" });
+        expect(push.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "19" } });
+        expect(push).toHaveBeenCalledExactlyOnceWith({
+          branchName: "topic",
+          baseShaOrRef: "refs/heads/main",
+        });
+        const notices = await db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, goalId), eq(events.eventType, "SystemExternalFailed")));
+        expect(notices).toMatchObject([
+          {
+            agentId: first.agentId,
+            payload: { operation: "base_branch" },
+          },
+        ]);
+        expect(notices[0]?.dedupeKey).toContain(provision.id);
+        await db.update(tasks).set({ remoteId: a.id }).where(eq(tasks.id, goalId));
+        await expect(
+          forgeChatFailureOwner(db, provision, {
+            stage: "base_branch",
+            cause: "access_missing",
+            pushId: null,
+          }),
+        ).resolves.toBeNull();
+      } finally {
+        rules.mockRestore();
+        lookup.mockRestore();
+        push.mockRestore();
+      }
     } finally {
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
