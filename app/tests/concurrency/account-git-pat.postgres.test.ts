@@ -1335,7 +1335,8 @@ describePostgres("account Git PAT authority races", () => {
 
   it("pinned CI cannot use an MR number without its immutable identity", async () => {
     const f = await pinnedFixture("gitlab");
-    const { providerId: _id, ...data } = f.data;
+    const data: Partial<typeof f.data> = { ...f.data };
+    delete data.providerId;
     await f.db.update(artifacts).set({ refData: data }).where(eq(artifacts.id, f.artifactId));
     expect(await f.run()).toMatchObject({
       generation: 0,
