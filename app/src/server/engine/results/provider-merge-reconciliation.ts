@@ -1,13 +1,10 @@
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
-import { dbNowPlus } from "@/server/db/sql-clock";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import type { PinnedArchiveProvenance } from "@/server/git/pinned-archive-provenance";
 import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
-import { rearmEffect } from "@/server/task-state/effects/rearm";
-import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlement";
 import {
   providerMergeReceiptSelection,
   readProviderMergeIngress,
@@ -427,24 +424,6 @@ async function lockPinnedArchiveSettlementProject(
   const project = await lockProjectRow(tx, projectId, "share");
   if (project?.accountId !== archive.pin.accountId)
     throw new PinnedArchivePendingError("Pinned Archive project owner changed");
-}
-
-async function deferPinnedArchiveSettlement(db: AppDb, effect: TaskEffectRow, reason: string) {
-  const deferred = await settleEffectOwnerMutation(db, effect, async (tx) => {
-    const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
-    if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome !== "applied")
-      return { outcome: "lost_lease" as const };
-    const [rearmed] = await rearmEffect(tx, effect.id, {
-      availableAt: dbNowPlus(sql`interval '5 minutes'`),
-      changes: { lastError: reason },
-    });
-    return rearmed
-      ? { outcome: "applied" as const, effect: rearmed }
-      : { outcome: "lost_lease" as const };
-  });
-  return {
-    outcome: deferred.outcome === "applied" ? ("wait_deferred" as const) : ("lost_lease" as const),
-  };
 }
 
 export async function loadCurrentPublicationIntent(
@@ -1878,7 +1857,7 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
       return { outcome: "contention_waiting" as const, site: error.site };
     if (error instanceof ExternalEffectLeaseLostError) return { outcome: "lost_lease" as const };
     if (error instanceof PinnedArchivePendingError)
-      return deferPinnedArchiveSettlement(db, effect, error.message);
+      return { outcome: "retryable" as const, error: error.message };
     if (error instanceof RepositoryEvidenceError || error instanceof Error) {
       if (pinnedArchive || exactArchivePublicationId)
         return {

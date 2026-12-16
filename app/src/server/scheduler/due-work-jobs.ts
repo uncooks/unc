@@ -171,6 +171,7 @@ import {
 } from "./due-work-columns";
 import { recoverMemoryGraphWork, recoverMemoryGraphWorkSql } from "./due-work-producers";
 import { dueWorkTime } from "./due-work-time";
+import { pinnedArchiveReceiptSql } from "@/server/git/pinned-archive-provenance";
 import { memoryWorkBudget } from "./memory-work-budget";
 import { requestDispatch } from "./wakeups";
 import {
@@ -324,8 +325,11 @@ export function createProviderMergeBindingRepairJob(db: AppDb) {
     columns: providerMergeRepairColumns,
     id: (r) => r.id,
     token: (r) => r.repairClaimToken,
-    predicate: (now) =>
-      repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now),
+    // Pinned Archive only revives its local reconcile; no serving runtime is required.
+    predicate: (now) => sql`(
+      ${pinnedArchiveReceiptSql(sql`${providerEventReceipts.id}`, sql`${providerEventReceipts.taskId}`)}
+      OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now)}
+    )`,
     run: async (r, now) =>
       providerMergeBindingRepairModule.runProviderMergeBindingRepair(db, r, {
         now,

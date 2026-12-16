@@ -367,7 +367,12 @@ export function forgeDueClaimStateSql(
   now?: Date | SQL,
 ): SQL<DueExternalClaimState> {
   const { source, key } = forgeOwnerCauseSource(table, id, true);
-  return sql<DueExternalClaimState>`CASE WHEN ${externalBlockedWorkSql(table, id)} THEN 2
+  // Local receipt revival does not inherit a retained scalar failure link.
+  const localArchive =
+    table === "provider_event_receipts"
+      ? sql`WHEN ${pinnedArchiveReceiptSql(id, sql`provider_event_receipts.task_id`)} THEN 0`
+      : sql``;
+  return sql<DueExternalClaimState>`CASE ${localArchive} WHEN ${externalBlockedWorkSql(table, id)} THEN 2
     ELSE coalesce((SELECT max(${externalCauseClaimStateSql(key, now)}) ${source}), 0) END`;
 }
 
