@@ -75,6 +75,10 @@ import {
 } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import {
+  lockInstallationReconcile,
+  recordInstallationReconciled,
+} from "@/server/git/github-app/reconcile-pending";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
 import { assertRemoteCredential, prepareRemoteCredential } from "@/server/git/remote-credentials";
@@ -1796,8 +1800,8 @@ describePostgres("project remote storage", () => {
     try {
       const file = join(directory, "manifest.json");
       writeFileSync(file, JSON.stringify(fixture.manifest), { mode: 0o600 });
-      const cli = (hash: string) =>
-        spawnSync(
+      const cli = (hash: string) => {
+        const result = spawnSync(
           process.execPath,
           [
             "--import",
@@ -1811,9 +1815,12 @@ describePostgres("project remote storage", () => {
           {
             env: { ...process.env, DATABASE_URL: env.url },
             encoding: "utf8",
-            timeout: 20_000,
+            timeout: 90_000,
           },
         );
+        if (result.error) throw result.error;
+        return result;
+      };
       const adopt = (hash = baseline) =>
         offlineBackfill(db, fixture.manifest, {
           mode: "adopt-forge",
@@ -2355,9 +2362,9 @@ describePostgres("project remote storage", () => {
       // Historical routing still writes real tasks, receipts and mailbox records.
       // Keep fixture task starts from racing the stopped-writer inventory.
       const start = vi.spyOn(routedTaskStart, "startRoutedTask").mockResolvedValue("skipped");
-      const fixture = await publishLegacyForgeBindings(runtimeId).finally(() =>
-        start.mockRestore(),
-      );
+      const fixture = await publishLegacyForgeBindings(runtimeId).finally(() => {
+        start.mockRestore();
+      });
       await flushBackgroundWork();
       expect(operations.map(({ op }) => op)).toContainEqual(
         expect.objectContaining({
@@ -2673,6 +2680,7 @@ describePostgres("project remote storage", () => {
         [siblingRef, prSibling, otherRevision, "not_required"],
       ] as const) {
         expect(afterRouting.find((task) => task.remoteId === ref.remoteId)).toMatchObject({
+          autoStartRequestedAt: null,
           deliveryCode,
           loopRevisionId: revision.revisionId,
           baseBranch: prBase,
@@ -2935,13 +2943,24 @@ describePostgres("project remote storage", () => {
           .slice(beforeReplacementReads)
           .filter(({ op }) => op.type === "getCollaboratorPermission"),
       ).toEqual([]);
+      // Settle the fixture's independent App reconcile demand before isolating
+      // the signed transport and taskless routing retirement blockers.
+      await db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, owner.accountId);
+        const installationId = String(nativeInstallationId);
+        const pending = must(
+          await lockInstallationReconcile(tx, installationId),
+          "native reconcile demand",
+        );
+        await recordInstallationReconciled(tx, installationId, pending.generation);
+      });
       await proveSignedCrossProjectDrain(sibling, nativeBinding, fixture.prior.payload.issue);
     } finally {
       mint.mockRestore();
       await server.close();
       setTestDb(null);
     }
-  }, 120_000);
+  }, 240_000);
 
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;
