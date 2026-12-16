@@ -702,6 +702,141 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
 }
 
 describe("updateStatus on a merged pull request", () => {
+  async function retainOnlyPublication(
+    db: TestDb,
+    s: Awaited<ReturnType<typeof scaffoldTask>>,
+    status: PullRequestStatus,
+  ) {
+    await db.insert(forgeSelfOperations).values({
+      accountId: s.accountId,
+      provider: "github",
+      host: "github.com",
+      repoId: "7",
+      taskId: s.taskId,
+      kind: "pr_open",
+      ownerKey: "archive-published-request",
+      target: status.headBranch,
+      sha: status.headSha,
+      prEvidence: {
+        projectId: s.projectId,
+        cycle: 1,
+        repoUrl: "https://github.com/o/r",
+        headBranch: status.headBranch,
+        baseBranch: status.targetBranch,
+        deadlineAt: new Date().toISOString(),
+        request: {
+          id: status.id,
+          number: status.number,
+          url: status.webUrl,
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
+        },
+      },
+    });
+    await db.delete(artifacts).where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "pr")));
+  }
+
+  it.each(["artifact repoint", "publication repoint", "publication replacement"] as const)(
+    "verifies only the PR's original repository: %s",
+    async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      const factory = vi.mocked(createGitProviderForProject);
+      factory.mockClear();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const { status } = await seedPublishedReview(db, s);
+        if (scenario !== "artifact repoint") await retainOnlyPublication(db, s, status);
+        const otherUrl =
+          scenario === "publication replacement"
+            ? "https://github.com/o/r"
+            : "https://github.com/o/b";
+        const originalStatus = vi.fn().mockResolvedValue({
+          ...status,
+          state: "merged",
+          mergeCommitSha: "d".repeat(40),
+          mergedAt: new Date(Date.now() + 60_000).toISOString(),
+        });
+        const replacementStatus = vi.fn().mockResolvedValue({
+          ...status,
+          id: "191",
+          webUrl: `${otherUrl}/pull/${String(status.number)}`,
+          sourceRepositoryId: "8",
+          targetRepositoryId: "8",
+        });
+        await db
+          .update(projects)
+          .set({ repoUrl: otherUrl, forgeRepoId: "8" })
+          .where(eq(projects.id, s.projectId));
+        factory.mockReturnValue({ getPullRequestStatus: replacementStatus } as never);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        const input = {
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "verify-archive-repository")),
+        };
+        await expect(caller.updateStatus(input)).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+        });
+        expect(factory).not.toHaveBeenCalled();
+        expect(replacementStatus).not.toHaveBeenCalled();
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
+        expect(await projectReceipts(db, s.projectId)).toEqual([]);
+
+        await db
+          .update(projects)
+          .set({ repoUrl: "https://github.com/o/r", forgeRepoId: "7" })
+          .where(eq(projects.id, s.projectId));
+        factory.mockReturnValue({ getPullRequestStatus: originalStatus } as never);
+        await expect(caller.updateStatus(input)).resolves.toMatchObject({ outcome: "success" });
+        expect(factory.mock.calls[0]?.[1].expectedRepository).toMatchObject({
+          provider: "github",
+          forgeRepoId: "7",
+          repoUrl: "https://github.com/o/r",
+        });
+        expect(originalStatus).toHaveBeenCalledExactlyOnceWith({ number: status.number });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["open", "merged"] as const)(
+    "does not archive using %s status after its PR evidence changes",
+    async (state) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const { status } = await seedPublishedReview(db, s);
+        const getPullRequestStatus = vi.fn(async () => {
+          await db
+            .update(artifacts)
+            .set({ prNumber: 92, prUrl: "https://github.com/o/r/pull/92" })
+            .where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "pr")));
+          return {
+            ...status,
+            state,
+            mergeCommitSha: "d".repeat(40),
+            mergedAt: new Date(Date.now() + 60_000).toISOString(),
+          };
+        });
+        vi.mocked(createGitProviderForProject).mockReturnValue({ getPullRequestStatus } as never);
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        await expect(
+          caller.updateStatus({
+            projectId: s.projectId,
+            id: s.taskId,
+            ...(await abandonActionCredentials(db, s.taskId, "archive-changing-pr")),
+          }),
+        ).rejects.toMatchObject({ code: state === "merged" ? "PRECONDITION_FAILED" : "CONFLICT" });
+        expect(getPullRequestStatus).toHaveBeenCalledExactlyOnceWith({ number: status.number });
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
+        expect(await projectReceipts(db, s.projectId)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each(["no reference", "PR artifact", "publication only"] as const)(
     "archives a held checkout only without PR evidence: %s",
     async (evidence) => {
@@ -1606,7 +1741,12 @@ describe("updateStatus on a reopened task", () => {
         agentId: s.coordinator.id,
         type: "pr",
         title: "PR 92",
-        refData: { providerId: "92", headBranch: branch, headSha },
+        refData: {
+          providerId: "92",
+          headBranch: branch,
+          headSha,
+          repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+        },
         prNumber: 92,
         prUrl: "https://github.com/o/r/pull/92",
       });
