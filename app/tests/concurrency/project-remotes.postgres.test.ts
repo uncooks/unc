@@ -9,9 +9,16 @@ import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
+import * as routedTaskStart from "@/server/engine/routed-task-start";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
-import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
+import {
+  digest,
+  legacyOriginId,
+  originalPatAuthority,
+  originalWebhookRemote,
+} from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import {
@@ -58,10 +65,13 @@ import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-
 import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { publishLoopRevision } from "@/server/integrations/routing/loop-publication";
+import { forgeSeedStorageKey } from "@/server/integrations/routing/seed-state";
+import { forgeRepositoryDefaultKey } from "@/server/integrations/routing/forge-defaults";
 import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
 import {
   createIntegrationDeliveryJob,
   processIntegrationDelivery,
+  processStagedForgeDelivery,
 } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -88,6 +98,7 @@ import {
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
 } from "@/server/git/remote-hook-jobs";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
 import {
   receiveRemoteWebhook,
@@ -119,6 +130,9 @@ import {
   accountIntegrationProjects,
   credentialAccounts,
   integrationChangeEvents,
+  integrationConnectionDefaults,
+  integrationLoopSeedDemands,
+  integrationLoopSeedStates,
   integrationInbox,
   integrationInboxDeliveries,
   integrationOutbox,
@@ -271,6 +285,33 @@ describePostgres("project remote storage", () => {
     return id;
   }
 
+  function remoteSettingsCaller(session: PostgresSession, userId: string) {
+    const now = new Date();
+    return projectRemotesRouter.createCaller({
+      db: session.db,
+      session: {
+        session: {
+          id: "remote-settings-test",
+          userId,
+          expiresAt: new Date(now.getTime() + 86_400_000),
+          token: "test",
+          createdAt: now,
+          updatedAt: now,
+          activeOrganizationId: owner.accountId,
+        },
+        user: {
+          id: userId,
+          name: "Remote admin",
+          email: "remote-admin@example.test",
+          emailVerified: true,
+          image: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    });
+  }
+
   it("releases abandoned history after actual worktree cleanup without a user cleanup command", async () => {
     const fixture = await seedProjectFixture(first);
     const { db } = first;
@@ -393,32 +434,7 @@ describePostgres("project remote storage", () => {
       owner: null,
     };
     const userId = await seedRemoteAdmin();
-    const now = new Date();
-    const caller = (session: PostgresSession) =>
-      projectRemotesRouter.createCaller({
-        db: session.db,
-        session: {
-          session: {
-            id: "remote-settings-test",
-            userId,
-            expiresAt: new Date(now.getTime() + 86_400_000),
-            token: "test",
-            createdAt: now,
-            updatedAt: now,
-            activeOrganizationId: owner.accountId,
-          },
-          user: {
-            id: userId,
-            name: "Remote admin",
-            email: "remote-admin@example.test",
-            emailVerified: true,
-            image: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-      });
-    const admin = caller(first);
+    const admin = remoteSettingsCaller(first, userId);
     const input = async (r: typeof a) => {
       const ref = { accountId: r.accountId, projectId: r.projectId };
       return { ...ref, remoteId: r.id, version: (await admin.get(ref)).version };
@@ -473,7 +489,7 @@ describePostgres("project remote storage", () => {
     await expect(admin.remove(removeB)).rejects.toThrow(/installation target admission/);
     const removeC = await input(c);
     const remover = await env.session("removal across handoff");
-    const removeAcrossHandoff = caller(remover);
+    const removeAcrossHandoff = remoteSettingsCaller(remover, userId);
     const denied = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, a.accountId);
       await tx.execute(sql`update webhook_installation_targets set outcome='admitted', completed_at=date_trunc('milliseconds', now())
@@ -1706,6 +1722,188 @@ describePostgres("project remote storage", () => {
     };
   }
 
+  async function verifyAndAdoptForge(
+    fixture: Awaited<ReturnType<typeof publishLegacyForgeBindings>>,
+  ) {
+    const { db } = first;
+    const defaults = integrationConnectionDefaults;
+    const states = integrationLoopSeedStates;
+    for (const { projectId, provider, connectionKey } of fixture.bindings) {
+      await db
+        .insert(defaults)
+        .values({
+          accountId: owner.accountId,
+          provider,
+          connectionKey,
+          defaultProjectId: projectId,
+        })
+        .onConflictDoNothing();
+      await db
+        .insert(states)
+        .values({
+          projectId,
+          provider,
+          connectionKey,
+          schemaVersion: 1,
+          catalogVersion: 8,
+        })
+        .onConflictDoNothing();
+    }
+    const readState = async () => ({
+      defaults: await db.select().from(defaults).orderBy(defaults.connectionKey),
+      states: await db.select().from(states).orderBy(states.projectId, states.connectionKey),
+    });
+    const scalar = await readState();
+    const scopedDemandCount = () =>
+      db.$count(
+        integrationLoopSeedDemands,
+        sql`${integrationLoopSeedDemands.connectionKey} like '[%"forge-remote-seed-v1"%'`,
+      );
+    const { baseline } = await offlineBackfill(db, fixture.manifest, dry);
+    await offlineBackfill(db, fixture.manifest, { mode: "apply", baseline, cutoverReady: true });
+    expect(await readState()).toEqual(scalar);
+    expect(await scopedDemandCount()).toBe(0);
+    await offlineBackfill(db, fixture.manifest, { mode: "verify", baseline });
+    expect(await readState()).toEqual(scalar);
+    expect(await scopedDemandCount()).toBe(0);
+    const expected = fixture.bindings.map(
+      ({ projectId, provider, connectionKey, repositoryId }) => ({
+        scopedDefault: {
+          ...forgeRepositoryDefaultKey(
+            { accountId: owner.accountId, provider, connectionKey },
+            {
+              origin: root.origin,
+              id: repositoryId,
+            },
+          ),
+          defaultProjectId: projectId,
+        },
+        scopedState: {
+          ...must(
+            scalar.states.find(
+              (row) => row.projectId === projectId && row.connectionKey === connectionKey,
+            ),
+            "scalar seed source",
+          ),
+          connectionKey: forgeSeedStorageKey(
+            connectionKey,
+            legacyOriginId({ ...owner, projectId }),
+          ),
+        },
+      }),
+    );
+    const directory = mkdtempSync(join(tmpdir(), "forge-adoption-"));
+    try {
+      const file = join(directory, "manifest.json");
+      writeFileSync(file, JSON.stringify(fixture.manifest), { mode: 0o600 });
+      const cli = (hash: string) =>
+        spawnSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx",
+            "scripts/git-backfill.ts",
+            "adopt-forge",
+            file,
+            hash,
+            "--fenced-and-cutover-ready",
+          ],
+          {
+            env: { ...process.env, DATABASE_URL: env.url },
+            encoding: "utf8",
+            timeout: 20_000,
+          },
+        );
+      const adopt = (hash = baseline) =>
+        offlineBackfill(db, fixture.manifest, {
+          mode: "adopt-forge",
+          baseline: hash,
+          cutoverReady: true,
+        });
+      await expect(adopt("0".repeat(64))).rejects.toThrow(/baseline mismatch/);
+      expect(await readState()).toEqual(scalar);
+
+      writeFileSync(file, JSON.stringify({ ...fixture.manifest, snapshotId: "different-backup" }));
+      const wrongManifest = cli(baseline);
+      expect(wrongManifest.status).toBe(1);
+      expect(wrongManifest.stderr).toMatch(/baseline mismatch/);
+      expect(await readState()).toEqual(scalar);
+      writeFileSync(file, JSON.stringify(fixture.manifest));
+
+      await first.query(`CREATE FUNCTION refuse_second_adoption() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.project_id = 'two' AND NEW.connection_key LIKE '[%"forge-remote-seed-v1"%' THEN
+            RAISE SQLSTATE 'P0071' USING MESSAGE = 'fixture second project failed';
+          END IF;
+          RETURN NEW;
+        END $$`);
+      await first.query(`CREATE TRIGGER refuse_second_adoption BEFORE INSERT ON integration_loop_seed_states
+        FOR EACH ROW EXECUTE FUNCTION refuse_second_adoption()`);
+      try {
+        await expect(adopt()).rejects.toMatchObject({ cause: { code: "P0071" } });
+        expect(await readState()).toEqual(scalar);
+      } finally {
+        await first.query("DROP TRIGGER refuse_second_adoption ON integration_loop_seed_states");
+        await first.query("DROP FUNCTION refuse_second_adoption()");
+      }
+
+      const [copyA] = expected;
+      const { scopedDefault, scopedState } = must(copyA, "first project's adoption");
+      await db.insert(defaults).values(scopedDefault);
+      await expect(adopt()).rejects.toThrow(/partial Forge adoption/);
+      await db.delete(defaults).where(eq(defaults.connectionKey, scopedDefault.connectionKey));
+
+      const applied = cli(baseline);
+      expect(applied.status, applied.stderr).toBe(0);
+      const adopted = await readState();
+      expect(adopted.defaults).toHaveLength(scalar.defaults.length + expected.length);
+      expect(adopted.states).toHaveLength(scalar.states.length + expected.length);
+      for (const copy of expected) {
+        expect(adopted.defaults).toContainEqual(copy.scopedDefault);
+        expect(adopted.states).toContainEqual(copy.scopedState);
+      }
+      for (const row of scalar.defaults) expect(adopted.defaults).toContainEqual(row);
+      for (const row of scalar.states) expect(adopted.states).toContainEqual(row);
+      expect(await scopedDemandCount()).toBe(0);
+
+      await db
+        .update(states)
+        .set({ catalogVersion: scopedState.catalogVersion + 1 })
+        .where(eq(states.connectionKey, scopedState.connectionKey));
+      await expect(adopt()).rejects.toThrow(/conflicting Forge seed state/);
+      await db
+        .update(states)
+        .set({ catalogVersion: scopedState.catalogVersion })
+        .where(eq(states.connectionKey, scopedState.connectionKey));
+
+      await db
+        .update(defaults)
+        .set({ defaultProjectId: empty.projectId })
+        .where(eq(defaults.connectionKey, scopedDefault.connectionKey));
+      await expect(adopt()).rejects.toThrow(/conflicting Forge routing default/);
+      await db
+        .update(defaults)
+        .set({ defaultProjectId: scopedDefault.defaultProjectId })
+        .where(eq(defaults.connectionKey, scopedDefault.connectionKey));
+      const legacyReceipt = fixture.prior.receipt;
+      await db
+        .update(integrationReceipts)
+        .set({ reason: "unrelated inventory change" })
+        .where(eq(integrationReceipts.id, legacyReceipt.id));
+      await expect(adopt()).rejects.toThrow(/baseline mismatch/);
+      await db
+        .update(integrationReceipts)
+        .set({ reason: legacyReceipt.reason })
+        .where(eq(integrationReceipts.id, legacyReceipt.id));
+      const repeated = cli(baseline);
+      expect(repeated.status, repeated.stderr).toBe(0);
+      expect(repeated.stdout).toEqual(applied.stdout);
+      expect(await readState()).toEqual(adopted);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
   function pullRequestBody(
     repository: typeof root,
     intent: "implement" | "discuss",
@@ -1832,7 +2030,7 @@ describePostgres("project remote storage", () => {
       )
       .orderBy(integrationInboxDeliveries.id);
     for (const { id } of pending) {
-      await processIntegrationDelivery(db, id);
+      await processStagedForgeDelivery(db, id);
       if (settlement) {
         const [settled] = await db
           .select()
@@ -1842,6 +2040,205 @@ describePostgres("project remote storage", () => {
       }
     }
     return pending.length;
+  }
+
+  async function proveSignedCrossProjectDrain(
+    intake: typeof projectGitRemotes.$inferSelect,
+    nativeChoices: {
+      runAsUserId: string;
+      runtimeId: string;
+      implementWorkflowId: string;
+      converseWorkflowId: string;
+    },
+    issue: JsonObject,
+  ) {
+    const { db } = first;
+    const receiver = await env.session("signed cross-project handoff");
+    const remover = await env.session("settings across signed handoff");
+    const destinationOwner = { ...owner, projectId: empty.projectId };
+    const [destination, sibling] = await db.transaction(async (tx) => [
+      await insertProjectRemote(tx, {
+        ...destinationOwner,
+        ...prSibling,
+        name: "cross-project",
+        defaultBranch: "main",
+        state: "attached",
+      }),
+      await insertProjectRemote(tx, {
+        ...destinationOwner,
+        ...root,
+        repoUrl: "https://github.com/team/unrelated",
+        forgeRepoId: "46",
+        name: "unrelated",
+        defaultBranch: "main",
+        state: "attached",
+      }),
+    ]);
+    const destinationRef = { ...destinationOwner, remoteId: destination.id };
+    const { status } = await getRemoteForgeAutomationStatus(
+      db,
+      destinationRef,
+      nativeChoices.runAsUserId,
+    );
+    const { epoch } = await connectRemoteForgeAutomation(
+      db,
+      {
+        ...destinationRef,
+        runtimeId: nativeChoices.runtimeId,
+        implementWorkflowId: nativeChoices.implementWorkflowId,
+        converseWorkflowId: nativeChoices.converseWorkflowId,
+        runAsUserId: nativeChoices.runAsUserId,
+        expectedEpoch: status.epoch,
+        expectedAuthorityVersion: must(status.authorityVersion, "destination authority version"),
+      },
+      nativeChoices.runAsUserId,
+    );
+
+    const callback = `https://hooks.example/api/webhooks/${intake.projectId}/${intake.id}`;
+    const key = "test-intake-signing-key";
+    await db
+      .update(projectGitRemotes)
+      .set({
+        webhookId: "71",
+        webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+        webhookInstalledGeneration: crypto.randomUUID(),
+        webhookCallbackUrl: callback,
+        webhookSecret: encryptAppSecret(
+          {
+            table: "project_git_remotes",
+            column: "webhook_secret_ciphertext",
+            rowId: intake.id,
+          },
+          key,
+        ),
+      })
+      .where(eq(projectGitRemotes.id, intake.id));
+
+    const consumer = createForgeRemoteIngress();
+    const entered = barrier();
+    const release = barrier();
+    let interrupt = true;
+    const composed: RemoteHookConsumer = Object.assign(
+      async (...args: Parameters<RemoteHookConsumer>) => {
+        const outcome = await consumer(...args);
+        if (interrupt) throw new Error("fixture admission interruption");
+        entered.release();
+        await release.wait;
+        return outcome;
+      },
+      { firstBind: consumer.firstBind },
+    );
+    const deliveryId = "cross-project-signed-drain";
+    const body = JSON.stringify({
+      action: "opened",
+      repository: { id: Number(prSibling.forgeRepoId), html_url: prSibling.repoUrl },
+      sender: forgeActor,
+      issue: {
+        ...issue,
+        number: 78,
+        html_url: `${prSibling.repoUrl}/issues/78`,
+        body: "@unc two discuss routing across projects",
+      },
+    });
+    const receipt = async () =>
+      must(
+        (
+          await db
+            .select()
+            .from(webhookDeliveries)
+            .where(eq(webhookDeliveries.deliveryId, deliveryId))
+        )[0],
+        "signed intake receipt",
+      );
+    const readPending = () =>
+      db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.status, "pending"));
+    const tasksBefore = await db.$count(tasks);
+    const failed = await receiveRemoteWebhook(
+      signedRepositoryEvent("github", callback, body, key, deliveryId, "issues"),
+      { kind: "remote", projectId: intake.projectId, remoteId: intake.id },
+      {
+        db: receiver.db,
+        delivery: remoteHookDelivery,
+        consumer: composed,
+        upgrade: () => {
+          throw new Error("current event version should not upgrade");
+        },
+      },
+    );
+    expect(failed.status).toBe(500);
+    const bound = await receipt();
+    expect(bound).toMatchObject({
+      status: "failed",
+      remoteId: intake.id,
+      remoteRetry: {
+        forgeRouting: { occurrences: [{ routing: { createProjectId: destination.projectId } }] },
+      },
+    });
+    expect(await readPending()).toEqual([]);
+    const admin = remoteSettingsCaller(first, nativeChoices.runAsUserId);
+    const racingAdmin = remoteSettingsCaller(remover, nativeChoices.runAsUserId);
+    const settingsInput = async (remoteId: string) => ({
+      ...destinationOwner,
+      remoteId,
+      version: (await admin.get(destinationOwner)).version,
+    });
+    await admin.disconnectForgeAutomation({ ...destinationRef, expectedEpoch: epoch });
+    const removeB = await settingsInput(destination.id);
+    await expect(admin.remove(removeB)).rejects.toThrow(/delivery recovery/);
+    const removeC = await settingsInput(sibling.id);
+    expect((await admin.remove(removeC)).retirement).toMatchObject({ kind: "settled" });
+    expect(await receipt()).toEqual(bound);
+
+    interrupt = false;
+    const removeAfterC = await settingsInput(destination.id);
+    const recovery = recoverRemoteHookDeliveries(receiver.db, composed, {
+      now: must(bound.nextAttemptAt, "persisted recovery time"),
+    });
+    const recoveryDone = Promise.allSettled([recovery]);
+    try {
+      await Promise.race([
+        entered.wait,
+        recovery.then(() => {
+          throw new Error("Recovery finished without preparing the inbox handoff");
+        }),
+      ]);
+      const removal = racingAdmin.remove(removeAfterC);
+      const removalDone = Promise.allSettled([removal]);
+      try {
+        expect(await env.waitUntilBlocked(remover, { operation: removal })).toContain(receiver.pid);
+      } finally {
+        release.release();
+        const [result] = await removalDone;
+        expect(result.status).toBe("rejected");
+        if (result.status !== "rejected" || !(result.reason instanceof Error))
+          throw new Error("Missing fenced retirement refusal");
+        expect(result.reason.message).toMatch(/forge delivery/);
+      }
+    } finally {
+      release.release();
+      await recoveryDone;
+    }
+    expect(await recovery).toEqual({ retried: 1, failed: 0 });
+    expect(await receipt()).toMatchObject({ status: "done", remoteId: intake.id });
+    const pending = await readPending();
+    expect(pending).toHaveLength(1);
+    const attempt = must(pending[0], "recovered staged delivery");
+    expect(attempt.createProjectId).toBe(destination.projectId);
+    await processStagedForgeDelivery(db, attempt.id);
+    expect(
+      await db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, attempt.id)),
+    ).toMatchObject([{ status: "settled", taskId: null }]);
+    expect(await db.$count(tasks)).toBe(tasksBefore);
+    expect((await admin.remove(await settingsInput(destination.id))).retirement).toMatchObject({
+      kind: "settled",
+    });
+    expect(await readProjectRemote(db, destination)).toMatchObject({ state: "retired" });
   }
 
   it("migrates Forge authority and routes signed PRs to exact remotes through a default switch", async () => {
@@ -1955,7 +2352,13 @@ describePostgres("project remote storage", () => {
       await ws.waitForAdmission();
       const authority = must(authorityForRuntime(runtimeId), "legacy runtime session");
       markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-      const fixture = await publishLegacyForgeBindings(runtimeId);
+      // Historical routing still writes real tasks, receipts and mailbox records.
+      // Keep fixture task starts from racing the stopped-writer inventory.
+      const start = vi.spyOn(routedTaskStart, "startRoutedTask").mockResolvedValue("skipped");
+      const fixture = await publishLegacyForgeBindings(runtimeId).finally(() =>
+        start.mockRestore(),
+      );
+      await flushBackgroundWork();
       expect(operations.map(({ op }) => op)).toContainEqual(
         expect.objectContaining({
           type: "getCollaboratorPermission",
@@ -1969,9 +2372,7 @@ describePostgres("project remote storage", () => {
           0,
         );
       expect(await originalPatAuthority(db, fixture.witness)).toBeNull();
-      const { baseline } = await offlineBackfill(db, fixture.manifest, dry);
-      await offlineBackfill(db, fixture.manifest, { mode: "apply", baseline, cutoverReady: true });
-      await offlineBackfill(db, fixture.manifest, { mode: "verify", baseline });
+      await verifyAndAdoptForge(fixture);
       for (const { projectId, epoch, ...binding } of fixture.bindings)
         expect(await originalWebhookRemote(db, { ...owner, projectId })).toMatchObject({
           forgeAutomation: binding,
@@ -2152,6 +2553,76 @@ describePostgres("project remote storage", () => {
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(1);
+      expect(await readInputsAndReplies()).toEqual(beforeDisabled);
+
+      const unactivatedRepository = {
+        id: Number(prSibling.forgeRepoId),
+        html_url: prSibling.repoUrl,
+      };
+      const unactivatedHead = "e".repeat(40);
+      const unactivatedPush = JSON.stringify({
+        installation: { id: nativeInstallationId },
+        repository: unactivatedRepository,
+        before: "a".repeat(40),
+        after: unactivatedHead,
+        ref: "refs/heads/work",
+        sender: forgeActor,
+      });
+      const unactivatedCi = JSON.stringify({
+        installation: { id: nativeInstallationId },
+        repository: unactivatedRepository,
+        action: "completed",
+        check_run: {
+          id: 501,
+          status: "completed",
+          conclusion: "success",
+          head_sha: unactivatedHead,
+        },
+      });
+      expect((await native("push", unactivatedPush, "disabled-push")).status).toBe(200);
+      expect((await native("check_run", unactivatedCi, "disabled-ci")).status).toBe(200);
+      const [pushAttempt] = await db
+        .select({ delivery: integrationInboxDeliveries })
+        .from(integrationInboxDeliveries)
+        .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+        .where(eq(integrationInbox.eventType, "github.push"));
+      const pendingPush = must(pushAttempt, "unactivated staged push attempt").delivery;
+      const pushId = pendingPush.id;
+      const claim = { limit: 10, now: new Date() };
+      expect(await createIntegrationDeliveryJob(db).claim(db, claim)).toEqual([]);
+      await processIntegrationDelivery(db, pushId);
+      expect(
+        await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, pushId)),
+      ).toEqual([pendingPush]);
+      const factTypes = await db
+        .select({ type: integrationInbox.eventType })
+        .from(integrationInbox)
+        .where(
+          and(
+            eq(integrationInbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
+            sql`${integrationInbox.accessTarget}#>>'{frozen,target,remoteId}' = ${sibling.id}`,
+          ),
+        )
+        .orderBy(integrationInbox.eventType);
+      expect(factTypes.map(({ type }) => type)).toEqual([
+        "github.ci.state",
+        "github.pr.state",
+        "github.push.state",
+      ]);
+      expect(await createPrReconcileJob(db).claim(db, claim)).toEqual([]);
+      const ciJob = createForgeCiHeadJob(db);
+      expect(await ciJob.claim(db, claim)).toEqual([]);
+      await ciJob.wakeSweep();
+      expect(await processFreshForge("github.push")).toBe(1);
+      expect(
+        await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, pushId)),
+      ).toMatchObject([{ status: "settled", taskId: null }]);
       expect(await readInputsAndReplies()).toEqual(beforeDisabled);
 
       const patBinding = must(
@@ -2361,7 +2832,7 @@ describePostgres("project remote storage", () => {
           .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
           .where(eq(integrationInbox.eventType, `github.comment.${action}`));
         const mutationId = must(mutation, "signed mutation attempt").id;
-        await processIntegrationDelivery(db, mutationId);
+        await processStagedForgeDelivery(db, mutationId);
         const [settled] = await db
           .select()
           .from(integrationInboxDeliveries)
@@ -2450,12 +2921,13 @@ describePostgres("project remote storage", () => {
           .slice(beforeReplacementReads)
           .filter(({ op }) => op.type === "getCollaboratorPermission"),
       ).toEqual([]);
+      await proveSignedCrossProjectDrain(sibling, nativeBinding, fixture.prior.payload.issue);
     } finally {
       mint.mockRestore();
       await server.close();
       setTestDb(null);
     }
-  });
+  }, 120_000);
 
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;
