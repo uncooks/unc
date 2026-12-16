@@ -33,6 +33,7 @@ import { clearExternalFailureCause } from "@/server/external-failure";
 import { GitProviderError } from "@/server/git/errors";
 import type { ExternalFailureReport } from "@/server/external-failure";
 import {
+  currentPinnedPublisher,
   withExternalEffect,
   effectExternalFailure,
   prepareRecordedEffectExternalOperation,
@@ -2070,7 +2071,12 @@ export const PUBLICATION_ACCESS_BLOCKED =
 
 async function publicationRecoveryBlocked(db: AppDbOrTx, effect: TaskEffectRow): Promise<boolean> {
   const [row] = await db
-    .select({ blocked: externalEffectRecoveryBlockedSql(sql`${effect.id}`) })
+    .select({
+      blocked: externalEffectRecoveryBlockedSql(
+        sql`${effect.id}`,
+        await currentPinnedPublisher(db, effect),
+      ),
+    })
     .from(taskEffects)
     .where(eq(taskEffects.id, effect.id));
   return row?.blocked ?? true;
@@ -2416,10 +2422,12 @@ export async function retryResultPublication(
       if (!(await isPublicationRecoverable(tx, lockedEffect))) {
         throw new McpToolError("Result publication retry owner is stale");
       }
+      const publisher = await currentPinnedPublisher(tx, lockedEffect);
       const admission = await prepareExpiredExternalEffectAdmission(
         tx,
         lockedEffect,
         await taskStateDbNow(tx),
+        publisher,
       );
       if (admission?.blocked) return { changed: false as const, blocked: true };
       // The gate locks each retained/current cause before this explicit recovery.
@@ -2430,7 +2438,11 @@ export async function retryResultPublication(
           and(
             eq(externalFailureBlockedWork.workKind, "task_effects"),
             eq(externalFailureBlockedWork.workId, lockedEffect.id),
-            recoveryLinkSql(sql`${lockedEffect.id}`, sql`${externalFailureBlockedWork.causeId}`),
+            recoveryLinkSql(
+              sql`${lockedEffect.id}`,
+              sql`${externalFailureBlockedWork.causeId}`,
+              publisher,
+            ),
           ),
         );
       await tx.update(taskEffects).set(effectRetryReset).where(eq(taskEffects.id, lockedEffect.id));

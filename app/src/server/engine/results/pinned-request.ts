@@ -1,4 +1,3 @@
-import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
   externalCauseGate,
   withExternalCause,
@@ -26,7 +25,7 @@ import {
   settlePinnedRequest,
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
-import { prMarker } from "./pinned-pr-key";
+import { prMarker, pinnedPrCredentialKey } from "./pinned-pr-key";
 
 // Inspect-only Result may use proven evidence, never turn an inconclusive
 // observation into a failure of the reached owner's publication.
@@ -54,15 +53,7 @@ export async function pinnedAction<T>(
       accountId: a.accountId,
       system: a.provider,
       scopeKey: JSON.stringify(["pinned-pr", a.projectId, a.remoteId, a.repoUrl, a.forgeRepoId]),
-      credentialKey:
-        "pinned-pr:" +
-        hashTaskStatePayload([
-          a.kind,
-          a.integrationId,
-          a.lifecycleRevision,
-          a.accessRevision,
-          a.slot,
-        ]),
+      credentialKey: pinnedPrCredentialKey(a),
       workKind:
         name === "request_reviewers"
           ? "forge_review_request:request_reviewers"

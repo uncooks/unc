@@ -21,8 +21,9 @@ an available runtime enables it. Do not mount individual producers separately.
   must recheck the exact frozen attempt, source item, validation release,
   generation, lease, repository, saved base, latest head and shared ledger in
   the designation transaction. Use the existing goal-owner wait/rearm mechanism
-  on defer_goal_owner. Even a settled reached owner never delegates creation to
-  Result. A terminal request is not permission for another CREATE. Repair,
+  only while the reached owner is pending or leased. After settlement, missing
+  request proof fails inspect-only publication; Result cannot inherit CREATE.
+  A terminal request is not permission for another CREATE. Repair,
   Accept, review, merge and repository-lineage-probe must use the exact designation
   and shared request ID, including push-originated operations without the
   original coordinator generation. Do not look up only a Result effect key.
@@ -38,6 +39,10 @@ an available runtime enables it. Do not mount individual producers separately.
   wakes and deliveries first: the aggregate table is shared. Rehearse replay
   after publication commits but before demand. That replay does not activate
   signed ingress, polling, delivery or acceptance readiness.
+  Before enabling GitLab polling, consume and preserve the linked MR witness
+  through inventory and settlement, not just numbers from owned artifacts.
+  Replay a link-only Result without a PR artifact: a passing branch pipeline
+  and failing MR pipeline on the same SHA must **not** release readiness.
 - Block rollout until joint CI cutover and a repository-bound mergeability
   recheck handle each current request/head (including checking to conflict or
   ready); never schedule scalar jobs as a substitute.

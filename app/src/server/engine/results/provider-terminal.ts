@@ -22,7 +22,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
 import {
@@ -350,15 +350,16 @@ async function repeatedMergeReceipt(
   payload: ProviderEventPayload,
   taskId: string,
   receiptId: string,
+  explicitArchive: boolean,
 ) {
   if (input.eventKind !== "pull_request_merged") return null;
   const [earlier] = await tx
     .select({
       ingressLifecycleEventId: providerEventReceipts.ingressLifecycleEventId,
-      ingressEventType: sql<string | null>`(SELECT payload->>'type' FROM events
-        WHERE id = "provider_event_receipts"."ingress_lifecycle_event_id")`,
+      ingressEventType: events.eventType,
     })
     .from(providerEventReceipts)
+    .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
     .where(
       and(
         eq(providerEventReceipts.projectId, input.projectId),
@@ -367,7 +368,8 @@ async function repeatedMergeReceipt(
         eq(providerEventReceipts.eventKind, "pull_request_merged"),
         eq(providerEventReceipts.taskId, taskId),
         ne(providerEventReceipts.id, receiptId),
-        isNotNull(providerEventReceipts.ingressLifecycleEventId),
+        // A conversation checkpoint deduplicates observations, not an explicit close.
+        explicitArchive ? eq(events.eventType, "TaskCompleted") : undefined,
         sql`${providerEventReceipts.eventPayload}->>'headBranch' = ${payload.headBranch}`,
         sql`${providerEventReceipts.eventPayload}->>'terminalHeadSha' = ${payload.terminalHeadSha}`,
         sql`${providerEventReceipts.eventPayload}->>'mergeCommitSha' IS NOT DISTINCT FROM ${payload.mergeCommitSha ?? null}`,
@@ -690,7 +692,14 @@ export async function ingestInTransaction(
     await archive.assertRequestEvidence(tx, archiveTask);
   }
 
-  const duplicate = await repeatedMergeReceipt(tx, input, payload, resolved.taskId, id);
+  const duplicate = await repeatedMergeReceipt(
+    tx,
+    input,
+    payload,
+    resolved.taskId,
+    id,
+    !!archive && !archive.memberCommandId,
+  );
   if (duplicate) {
     const ingressLifecycleEventId =
       duplicate.ingressEventType === "TaskRepositoryMergeObserved"

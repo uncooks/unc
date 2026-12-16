@@ -3107,6 +3107,7 @@ export async function applyGitPushOutcome(
           baseBranch: row.defaultBranch,
           producer: { kind: "push", effect: { id: effect.id, leaseToken: effect.leaseToken } },
         });
+        if (pr.kind === "blocked") throw new Error("Pull request publication blocked");
         if (pr.kind === "unresolved") throw new Error("Pull request outcome is unconfirmed");
       } catch (error) {
         if (

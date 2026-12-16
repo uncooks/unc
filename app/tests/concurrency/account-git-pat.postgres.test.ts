@@ -5448,6 +5448,8 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "journal-archive"],
     ["github", "linked-archive"],
     ["gitlab", "linked-archive"],
+    ["github", "linked-other"],
+    ["gitlab", "linked-other"],
     ["github", "member"],
     ["gitlab", "member"],
     ["github", "journey-ssh"],
@@ -5458,6 +5460,8 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "journey-manual"],
     ["github", "reached-release"],
     ["gitlab", "reached-release"],
+    ["github", "reached-blocked"],
+    ["gitlab", "reached-blocked"],
     ["github", "reached-possible"],
     ["gitlab", "reached-possible"],
     ["github", "reached-reserved"],
@@ -5470,6 +5474,8 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "linked-result"],
     ["github", "result-first"],
     ["gitlab", "result-first"],
+    ["github", "pat-takeover"],
+    ["gitlab", "pat-takeover"],
     ["github", "recover"],
     ["gitlab", "recover"],
     ["github", "terminal"],
@@ -5544,10 +5550,12 @@ describePostgres("account Git PAT authority races", () => {
       });
       const { projectId, taskId } = s;
       const coord = s.coordinator.id;
-      if (gh) await app("99");
+      const takeover = scenario === "pat-takeover";
+      let refusePat = takeover;
+      if (gh && !takeover) await app("99");
       else if (port) await seedRecoveryGroupBot(new URL(transport).host);
       else {
-        const pat = await create("gitlab");
+        const pat = await create(provider);
         await setGitPatAccess(writer.db, {
           ...pat,
           access: { mode: "selected_projects", projectIds: [projectId] },
@@ -6187,6 +6195,8 @@ describePostgres("account Git PAT authority races", () => {
                 scenario === "cleanup-late" ||
                 scenario === "member" ||
                 scenario === "reached-release" ||
+                scenario === "reached-blocked" ||
+                takeover ||
                 scenario === "result-first" ||
                 scenario === "no-commits" ||
                 scenario === "moved" ||
@@ -6248,6 +6258,14 @@ describePostgres("account Git PAT authority races", () => {
               merged();
               return { ...ack, result: { ok: true, value: status } };
             case "getPullRequest":
+              if (refusePat)
+                return {
+                  ...ack,
+                  result: {
+                    ok: false,
+                    error: { class: "forbidden", httpStatus: 403, message: "Access denied" },
+                  },
+                };
               return { ...ack, result: { ok: true, value: status } };
             default:
               throw new Error("unexpected " + op.type);
@@ -6634,6 +6652,7 @@ describePostgres("account Git PAT authority races", () => {
         if (
           journey ||
           scenario === "result-first" ||
+          takeover ||
           scenario === "member" ||
           scenario === "journal-archive" ||
           older ||
@@ -6734,6 +6753,27 @@ describePostgres("account Git PAT authority races", () => {
           const { loadCurrentPushId } = await import("@/server/task-state/effects/current-push");
           await db.delete(taskEffects).where(eq(taskEffects.id, resultRef.id));
           await db.delete(gitPushRequests).where(eq(gitPushRequests.id, source.pushRequestId));
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          const { abandonActionCredentials, taskActionsContext } =
+            await import("../helpers/action-envelope");
+          const caller = taskOrchestrationRouter.createCaller(
+            taskActionsContext(db, actorUserId, accountId),
+          );
+          if (scenario === "linked-other") {
+            await db
+              .update(tasks)
+              .set({ deliveryCode: "not_required" })
+              .where(eq(tasks.id, taskId));
+            const cmd = { projectId, id: taskId, ...(await abandonActionCredentials(db, taskId)) };
+            const before = frames;
+            const closed = await caller.updateStatus(cmd);
+            expect(closed).toMatchObject({ outcome: "abandoned" });
+            expect(await caller.updateStatus(cmd)).toEqual(closed);
+            expect(await journal()).toHaveLength(0);
+            expect(frames).toBe(before);
+            return;
+          }
           await db.insert(artifacts).values({
             id: ulid(),
             taskId,
@@ -6959,7 +6999,8 @@ describePostgres("account Git PAT authority races", () => {
               .returning();
             if (!reachedEffect) throw Error("No reached owner");
             const ambiguous = scenario === "reached-possible";
-            const published = scenario === "reached-release" || ambiguous;
+            const published =
+              scenario === "reached-release" || scenario === "reached-blocked" || ambiguous;
             if (scenario === "reached-reserved") {
               const fence = await preparePinnedFence(db, {
                 ...source,
@@ -6978,11 +7019,32 @@ describePostgres("account Git PAT authority races", () => {
             }
             if (published) {
               const { runGoalPush } = await import("@/server/engine/git-push-requests");
-              expect(
-                await withProviderEffectDispatch(db, reachedRef, () =>
+              const resume = () =>
+                withProviderEffectDispatch(db, reachedRef, () =>
                   runGoalPush(db, reachedEffect, taskId),
-                ),
-              ).toMatchObject({ outcome: ambiguous ? "retryable" : "succeeded" });
+                );
+              if (scenario === "reached-blocked") {
+                status.targetBranch = "retargeted";
+                expect(await resume()).toMatchObject({
+                  outcome: "retryable",
+                  chatFailure: { stage: "push_pr", pushId },
+                });
+                expect(posts).toBe(1);
+                expect(
+                  await writer.query(
+                    "select state,send_attempts from git_push_requests where id=$1",
+                    [pushId],
+                  ),
+                ).toEqual([{ state: "succeeded", send_attempts: 1 }]);
+                status.targetBranch = baseBranch;
+              }
+              expect(await resume()).toMatchObject({
+                outcome: ambiguous ? "retryable" : "succeeded",
+              });
+              if (scenario === "reached-blocked") {
+                expect(await resume()).toMatchObject({ outcome: "succeeded" });
+                expect(starts).toEqual([]);
+              }
             }
             await db
               .update(taskEffects)
@@ -7002,13 +7064,6 @@ describePostgres("account Git PAT authority races", () => {
             } else await expectOneArtifact();
             return;
           }
-          const { taskOrchestrationRouter } =
-            await import("@/server/trpc/routers/task-orchestration");
-          const { abandonActionCredentials, taskActionsContext } =
-            await import("../helpers/action-envelope");
-          const caller = taskOrchestrationRouter.createCaller(
-            taskActionsContext(db, actorUserId, accountId),
-          );
           const archive = async () => {
             const cmd = { projectId, id: taskId, ...(await abandonActionCredentials(db, taskId)) };
             merged();
@@ -7163,6 +7218,69 @@ describePostgres("account Git PAT authority races", () => {
             expect(posts).toBe(1);
             return;
           }
+          if (takeover) {
+            const { retryResultPublication, loadResultPublicationView } =
+              await import("@/server/engine/results/publication");
+            const request = { taskId, projectId, attemptId, resultId };
+            const publisher = async () =>
+              (
+                await requireRemoteSelection(
+                  db,
+                  { projectId, accountId, remoteId: b.id },
+                  "publication",
+                )
+              ).anchor;
+            const pat = await publisher();
+            expect(pat.kind).toBe("pat");
+            await run(owner);
+            expect(posts).toBe(1);
+            expect(await designations()).toHaveLength(0);
+            const cause = () =>
+              writer.query(
+                "select c.integration_id,c.blocked_at is not null as blocked, w.work_id from external_failure_causes c left join external_failure_blocked_work w on c.id=w.cause_id where c.work_kind='forge_publish:getPullRequest'",
+              );
+            expect(await cause()).toMatchObject([
+              { integration_id: pat.integrationId, blocked: true, work_id: owner.id },
+            ]);
+            expect(await retryResultPublication(db, request)).toMatchObject({
+              status: "blocked",
+              publication: { state: "failed", retryable: false },
+            });
+            if (gh) await app("99");
+            else await seedRecoveryGroupBot("gitlab.example");
+            expect((await publisher()).kind).toBe(gh ? "github_app" : "gitlab_bot");
+            expect(
+              await writer.query(
+                "select lifecycle_revision,access_revision from account_integrations where id=$1 and disabled_at is null",
+                [pat.integrationId],
+              ),
+            ).toEqual([
+              { lifecycle_revision: pat.lifecycleRevision, access_revision: pat.accessRevision },
+            ]);
+            expect(await cause()).toMatchObject([
+              { integration_id: pat.integrationId, blocked: true, work_id: owner.id },
+            ]);
+            expect(await loadResultPublicationView(db, request)).toMatchObject({
+              state: "failed",
+              retryable: true,
+            });
+            refusePat = false;
+            expect(await retryResultPublication(db, request)).toMatchObject({
+              status: "queued",
+              replayed: false,
+            });
+            expect(await retryResultPublication(db, request)).toMatchObject({
+              status: "queued",
+              replayed: true,
+            });
+            expect(await run(await claim())).toMatchObject({ outcome: "settled" });
+            expect(await designations()).toHaveLength(1);
+            expect(await arm()).toBe(false);
+            expect(posts).toBe(1);
+            expect(starts).toEqual([]);
+            await expectOneArtifact();
+            return;
+          }
           if (scenario === "member") {
             expect(await run(owner)).toMatchObject({ outcome: "settled" });
             await writer.query(
@@ -7201,6 +7319,29 @@ describePostgres("account Git PAT authority races", () => {
                 [taskId],
               ),
             ).toEqual([{ resolution: "matched" }]);
+            const archiveCmd = {
+              projectId,
+              id: taskId,
+              ...(await abandonActionCredentials(db, taskId)),
+            };
+            const closed = await caller.updateStatus(archiveCmd);
+            expect(closed).toMatchObject({ outcome: "success" });
+            expect(await caller.updateStatus(archiveCmd)).toEqual(closed);
+            expect(merges).toBe(1);
+            expect(
+              await writer.query(
+                "select e.event_type,r.resolution from provider_event_receipts r join events e on r.ingress_lifecycle_event_id=e.id where r.task_id=$1 order by e.event_type",
+                [taskId],
+              ),
+            ).toEqual([
+              { event_type: "TaskCompleted", resolution: "matched" },
+              { event_type: "TaskRepositoryMergeObserved", resolution: "matched" },
+            ]);
+            expect(
+              await writer.query("select attempt_id from result_reviews where attempt_id=$1", [
+                attemptId,
+              ]),
+            ).toHaveLength(1);
             return;
           }
           if (scenario.startsWith("linked-")) {
@@ -7984,6 +8125,7 @@ describePostgres("account Git PAT authority races", () => {
           id: "500",
         });
         await expect(publish()).resolves.toMatchObject({ kind: "ready" });
+        const { currentPinnedPublisher } = await import("@/server/task-state/effects/external");
         const { externalEffectRecoveryBlockedSql } =
           await import("@/server/task-state/effects/external-selection");
         const { hashTaskStatePayload } = await import("@/server/task-state/payload-hash");
@@ -7991,7 +8133,7 @@ describePostgres("account Git PAT authority races", () => {
         const blocked = async () =>
           (
             await db.execute<{ blocked: boolean }>(
-              sql`select (${externalEffectRecoveryBlockedSql(sql`${resultRef.id}`)}) as blocked`,
+              sql`select (${externalEffectRecoveryBlockedSql(sql`${resultRef.id}`, await currentPinnedPublisher(db, { taskId, effectKind: "result_publish" }))}) as blocked`,
             )
           ).rows[0]?.blocked;
         const key = {

@@ -115,7 +115,7 @@ import { formatTaskRef } from "@/lib/unc-ref";
 import { lockGoalChildParentRows } from "@/server/engine/goal-child-locks";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { TRPCError } from "@trpc/server";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, max, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
 import {
@@ -587,7 +587,7 @@ async function readArchivePullRequestReference(
     )
     .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id))
     .limit(1);
-  if (task.remoteId && task.codeTarget) {
+  if (task.remoteId && task.codeTarget && task.deliveryCode === "required") {
     const t = task.codeTarget;
     const number = await linkedRequestNumber(db, task, { accountId, ...t.repository });
     if (
@@ -798,6 +798,7 @@ async function readArchivePullRequestMerge(
       cycle,
       status.id,
       mergedAt,
+      selected.kind === "pinned",
     )
   )
     return { verification, merge: null };
@@ -890,11 +891,13 @@ async function isArchiveMergeConsumed(
   cycle: number,
   providerPullRequestId: string,
   mergedAt: Date,
+  pinned: boolean,
 ): Promise<boolean> {
   if (project.gitProvider !== null) {
     const [applied] = await db
       .select({ id: providerEventReceipts.id })
       .from(providerEventReceipts)
+      .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
       .where(
         and(
           eq(providerEventReceipts.projectId, project.id),
@@ -902,7 +905,7 @@ async function isArchiveMergeConsumed(
           eq(providerEventReceipts.providerSubjectId, providerPullRequestId),
           eq(providerEventReceipts.eventKind, "pull_request_merged"),
           eq(providerEventReceipts.taskId, taskId),
-          isNotNull(providerEventReceipts.ingressLifecycleEventId),
+          pinned ? eq(events.eventType, "TaskCompleted") : undefined,
           ne(providerEventReceipts.resolution, "ignored"),
         ),
       )

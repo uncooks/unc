@@ -1830,17 +1830,53 @@ async function finalizeMatched(
       ) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
-      if (existingReview) {
+      // Archive closes the conversation, but the checkpoint already reviewed
+      // this exact publication and merge. Keep its acceptance evidence intact.
+      const [checkpoint] =
+        archive &&
+        !archive.pin.memberCommandId &&
+        lockedReceipt.resolution === "pending" &&
+        attempt.state === "accepted" &&
+        payload.mergeCommitSha
+          ? await tx
+              .select({ id: resultReviews.id })
+              .from(resultReviews)
+              .innerJoin(
+                providerEventReceipts,
+                eq(providerEventReceipts.id, resultReviews.providerEventReceiptId),
+              )
+              .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
+              .where(
+                and(
+                  eq(resultReviews.resultPublicationId, boundPublication.id),
+                  eq(resultReviews.attemptId, attempt.id),
+                  eq(resultReviews.decision, "provider_merge"),
+                  eq(resultReviews.state, "committed"),
+                  eq(resultReviews.acceptedHeadSha, payload.terminalHeadSha),
+                  eq(resultReviews.goalMergeSha, payload.mergeCommitSha),
+                  eq(events.eventType, "TaskRepositoryMergeObserved"),
+                ),
+              )
+              .limit(1)
+          : [];
+      if (existingReview || checkpoint) {
+        if (checkpoint) {
+          await tx
+            .update(providerEventReceipts)
+            .set({
+              resultPublicationId: boundPublication.id,
+              resolution: "matched",
+              resolvedAt: new Date(),
+            })
+            .where(eq(providerEventReceipts.id, lockedReceipt.id));
+        }
         await assertMergedGoalDocumentsRecoverable(tx, effect.taskId);
         const completed = await completeEffect(tx, {
           id: effect.id,
           leaseToken: effect.leaseToken ?? "",
         });
-        // A re-dispatch of an already-reviewed receipt settles the effect row and
-        // nothing else. The effect state is not an entity input, so it declares
-        // nothing and publishes no frame.
         return {
-          changed: false,
+          changed: !!checkpoint,
           value: { outcome: completed.outcome === "applied" ? "settled" : "lost_lease" } as const,
         };
       }

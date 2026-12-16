@@ -1,4 +1,14 @@
 import { sql } from "drizzle-orm";
+import type { RemoteAnchor } from "@/server/git/remote-credential-contract";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+
+export function pinnedPrCredentialKey(a: RemoteAnchor) {
+  return (
+    "pinned-pr:" +
+    hashTaskStatePayload([a.kind, a.integrationId, a.lifecycleRevision, a.accessRevision, a.slot])
+  );
+}
+
 export const PINNED_PR_PREFIX = "pinned-pr-v1:";
 export function pinnedKey(phase: "reserved" | "possible" | "adopt", id: string) {
   return PINNED_PR_PREFIX + phase + ":" + id;
