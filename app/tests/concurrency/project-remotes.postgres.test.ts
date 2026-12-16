@@ -22,6 +22,7 @@ import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { ulid } from "ulid";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
@@ -42,7 +43,7 @@ import { RuntimeReplicaRouter } from "@/server/replica/runtime";
 import { ReplicaTransport } from "@/server/replica/transport";
 import { replicaTestNetwork } from "../helpers/replica";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
-import { fullGitShaSchema } from "@/server/db/json-types";
+import { fullGitShaSchema, taskCodeTargetSchema } from "@/server/db/json-types";
 import {
   appendAndProjectTaskLifecycle,
   loadTaskLifecycleReplay,
@@ -52,6 +53,7 @@ import {
   insertTaskWithBaselineState,
   insertPendingEffect,
   loadBaselineLifecycleEvent,
+  repositoryPreflight,
   seedProjectFixture,
 } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
@@ -157,6 +159,11 @@ import {
   projectBranchRules,
   projectWebhookRegistrations,
   agents,
+  events,
+  pendingAgentInputs,
+  spawnCredentialWitnesses,
+  taskAgentResumeOwners,
+  taskEffects,
   gitPushRequests,
   accountIntegrations,
   accountIntegrationProjects,
@@ -303,6 +310,224 @@ describePostgres("project remote storage", () => {
       .insert(projects)
       .values(["one", "two"].map((id) => ({ id, slug: id, accountId: owner.accountId })));
   }, 120000);
+
+  it("execution preflight reports paused launch lineage and unanchored reissue before and after pinning", async () => {
+    const { db } = first;
+    const fixture = await seedProjectFixture(first);
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    const base = "main";
+    await db
+      .update(tasks)
+      .set({
+        deliveryCode: "not_required",
+        baseBranch: base,
+        codeTarget: taskCodeTargetSchema.parse({
+          kind: "trigger_pr_head",
+          repository: { repoUrl: repo.repoUrl, provider: "github", forgeRepoId: repo.forgeRepoId },
+          branch: "pr-head",
+          baseBranch: base,
+          initialHeadSha: "1".repeat(40),
+        }),
+      })
+      .where(eq(tasks.id, taskId));
+    const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+    const incarnation = crypto.randomUUID();
+    const parkedIncarnation = crypto.randomUUID();
+    const agentFields = {
+      taskId,
+      runtimeId,
+      roleId: fixture.roleId,
+      source: "runtime",
+      state: "unknown",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "",
+      branchName: "work",
+      executionGeneration: 1,
+    } as const;
+    const [agent, parked] = await db
+      .insert(agents)
+      .values([
+        { ...agentFields, wireName: "coordinator", turnIncarnationId: incarnation },
+        {
+          ...agentFields,
+          wireName: "worker",
+          turnIncarnationId: parkedIncarnation,
+          lastSpawnAt: new Date(),
+        },
+      ])
+      .returning();
+    if (!agent || !parked) throw new Error("Missing execution owners");
+
+    const eventId = ulid();
+    const commandId = ulid();
+    await db.insert(events).values({
+      id: eventId,
+      taskId,
+      eventType: "TaskPlanningStarted",
+      source: "user",
+      lifecycleSubjectKind: "task",
+      lifecycleTaskId: taskId,
+      previousLifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),
+      dedupeKey: `task-first-start:${commandId}`,
+      payload: { type: "TaskPlanningStarted", cycle: 1 },
+    });
+    const provision = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "base_branch_provision",
+      target: base,
+    });
+    const original = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "runtime_spawn",
+      target: String(agent.id),
+      agentId: String(agent.id),
+      runtimeId,
+      executionGeneration: 1,
+    });
+    const oldRequest = ulid();
+    const recipe = {
+      requestId: oldRequest,
+      firstStart: true,
+      firstStartProvisionEffectId: provision,
+    };
+    await db
+      .update(taskEffects)
+      .set({
+        state: "dead",
+        payload: recipe,
+        spawnIncarnationId: incarnation,
+      })
+      .where(eq(taskEffects.id, original));
+    await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, provision));
+    const assignment = ulid();
+    await db.insert(pendingAgentInputs).values({
+      id: assignment,
+      taskId,
+      targetAgentId: agent.id,
+      kind: "task_assignment",
+      notificationId: `first-start-assignment:${taskId}:${commandId}`,
+      payload: "Reserved assignment",
+    });
+    const pausedOwner = ulid();
+    const parkedOwner = ulid();
+    const resumeFields = {
+      taskId,
+      runtimeId,
+      state: "remembered",
+      predecessorExecutionGeneration: 1,
+      stopProvenAt: new Date(),
+      stopProofId: "test-stop-proof",
+    } as const;
+    await db.insert(taskAgentResumeOwners).values([
+      {
+        ...resumeFields,
+        id: pausedOwner,
+        agentId: agent.id,
+        mode: "rearm",
+        predecessorSpawnIncarnationId: incarnation,
+        acceptedLaunch: recipe,
+        demandOrderId: ulid(),
+        continueNotificationId: ulid(),
+      },
+      {
+        ...resumeFields,
+        id: parkedOwner,
+        agentId: parked.id,
+        mode: "continue",
+        predecessorSpawnIncarnationId: parkedIncarnation,
+        demandOrderId: ulid(),
+        continueNotificationId: ulid(),
+      },
+    ]);
+
+    const wake = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "runtime_wake",
+      target: String(parked.id),
+      agentId: String(parked.id),
+      runtimeId,
+      executionGeneration: 1,
+    });
+    const root = ulid();
+    const wakeCommand = ulid();
+    await db
+      .update(taskEffects)
+      .set({
+        state: "succeeded",
+        spawnIncarnationId: parkedIncarnation,
+        payload: { requestId: wakeCommand, credentialReissueRoot: root },
+      })
+      .where(eq(taskEffects.id, wake));
+    await db.insert(spawnCredentialWitnesses).values({
+      commandId: wakeCommand,
+      rootCommandId: root,
+      effectId: wake,
+      taskId,
+      agentId: parked.id,
+      runtimeId,
+      generation: 1,
+      incarnation: parkedIncarnation,
+      repoExpiries: [],
+      reissued: true,
+      kind: "wake",
+    });
+
+    const blockedPause = {
+      reason: "resume_launch",
+      owner_id: pausedOwner,
+      original_launch_effect_id: original,
+      provision_effect_id: provision,
+      provision_state: "succeeded",
+      assignment_input_id: assignment,
+    };
+    const checkpoint = async () => {
+      const { execution_continuations, execution_blockers } = await repositoryPreflight(first);
+      expect(execution_continuations).toBe(1);
+      expect(execution_blockers).toEqual([expect.objectContaining(blockedPause)]);
+    };
+    await checkpoint();
+    const attached = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...repo,
+        accountId: fixture.accountId,
+        projectId: fixture.projectId,
+      }),
+    );
+    await db.update(tasks).set({ remoteId: attached.id }).where(eq(tasks.id, taskId));
+    await checkpoint();
+
+    // A rearmed attempt has no current command witness yet; historical evidence
+    // from a different incarnation cannot stand in for its missing original.
+    const nextRoot = ulid();
+    await db
+      .update(taskEffects)
+      .set({
+        state: "pending",
+        spawnIncarnationId: crypto.randomUUID(),
+        payload: { requestId: ulid(), credentialReissueRoot: nextRoot },
+      })
+      .where(eq(taskEffects.id, wake));
+    const preflight = await repositoryPreflight(first);
+    expect(preflight.execution_continuations).toBe(2);
+    expect(preflight.execution_blockers).toContainEqual(
+      expect.objectContaining({
+        reason: "credential_reissue",
+        owner_id: wake,
+        credential_root_id: nextRoot,
+        witness_command_id: null,
+      }),
+    );
+    expect(preflight.execution_blockers).toContainEqual(expect.objectContaining(blockedPause));
+    expect(
+      await db
+        .select({ id: pendingAgentInputs.id })
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, taskId)),
+    ).toEqual([{ id: assignment }]);
+  });
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.destroy();

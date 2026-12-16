@@ -8,7 +8,7 @@ import type {
   readForgeItemResultSchema,
 } from "@/server/git/forge-schemas";
 import { fullGitShaSchema } from "@/server/db/json-types";
-import { remoteAnchorSchema } from "@/server/git/remote-anchor";
+import { remoteAnchorSchema } from "@/server/git/remote-credential-contract";
 import { canonicalizeGitlabHost } from "../gitlab-instance/host";
 export const forgeProviderSchema = z.enum(["github", "gitlab"]);
 export type ForgeProvider = z.infer<typeof forgeProviderSchema>;

@@ -1,4 +1,45 @@
 import { z } from "zod";
+import { normalizeBranchName } from "@/lib/git-ref";
+
+const branch = z.string().refine((value) => {
+  const parsed = normalizeBranchName(value);
+  return parsed.ok && parsed.value === value;
+});
+
+const repositoryOwner = z.strictObject({
+  provider: z.enum(["github", "gitlab"]),
+  forgeOrigin: z.url(),
+  repositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+});
+
+export const goalBaseProvisionIntentSchema = z
+  .strictObject({
+    type: z.literal("GoalBaseProvisionIntent"),
+    actorId: z.string().min(1).nullable(),
+    intent: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("revoke") }),
+      z.strictObject({
+        kind: z.literal("grant"),
+        remoteId: z.string().min(1),
+        repoUrl: z.url(),
+        repositoryOwner,
+        branch,
+        sourceRef: branch,
+      }),
+    ]),
+  })
+  .refine(({ actorId, intent }) => intent.kind === "revoke" || actorId !== null);
+export type GoalBaseProvisionIntent = z.infer<typeof goalBaseProvisionIntentSchema>;
+
+const boundProvisionWitnessSchema = z.strictObject({
+  remoteId: z.string().min(1),
+  repositoryOwner,
+  intentEventId: z.string().min(1),
+  sourceSha: z
+    .string()
+    .regex(/^[a-f0-9]{40}$/i)
+    .optional(),
+});
 
 export const baseBranchProvisionPayloadSchema = z
   .object({
@@ -6,8 +47,15 @@ export const baseBranchProvisionPayloadSchema = z
     branch: z.string().min(1),
     defaultBranch: z.string().min(1),
     repoUrl: z.string().min(1),
+    bound: boundProvisionWitnessSchema.optional(),
   })
   .strict();
+export type BaseBranchProvisionPayload = z.infer<typeof baseBranchProvisionPayloadSchema>;
+
+/** A raw SHA and a literal branch must never share a provider interpretation. */
+export function boundBaseProvisionSource(recipe: BaseBranchProvisionPayload): string {
+  return recipe.bound?.sourceSha ?? `refs/heads/${recipe.defaultBranch}`;
+}
 
 export const firstStartProvisionEffectIdSchema = z.ulid().nullable();
 

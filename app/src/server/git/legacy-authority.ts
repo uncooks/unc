@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { RemoteAnchor } from "./remote-anchor";
+import type { RemoteAnchor } from "./remote-credential-contract";
 import type { GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { verifiedPatCoverage } from "./pat-storage";

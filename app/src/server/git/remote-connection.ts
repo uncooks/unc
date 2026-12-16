@@ -1,9 +1,9 @@
+import type { RemoteAnchor } from "./remote-credential-contract";
+export type { RemoteAnchor } from "./remote-credential-contract";
 import { recoveryVersion } from "./repository-conflict";
 import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
-import { remoteAnchorSchema, type RemoteAnchor } from "./remote-anchor";
-export { remoteAnchorSchema, type RemoteAnchor } from "./remote-anchor";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -42,6 +42,7 @@ import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { forgeWireIdSchema } from "./schemas";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
 import type { RemoteHookRegistrar, RemoteHookTarget } from "./remote-hook-contracts";
@@ -57,7 +58,7 @@ export interface SetupRequest {
   repoUrl: string;
 }
 type Request = RemoteRef | (SetupRequest & { forgeRepoId?: string });
-const id = remoteAnchorSchema.shape.forgeRepoId.unwrap();
+
 type Target = Pick<
   RemoteAnchor,
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
@@ -216,10 +217,10 @@ function eligible(
     if (
       !config.success ||
       !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs)) ||
-      !id.safeParse(row.externalId).success ||
+      !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
-      !id.safeParse(row.matchedId).success ||
+      !forgeWireIdSchema.safeParse(row.matchedId).success ||
       !Number.isSafeInteger(Number(row.matchedId)) ||
       !row.coverage?.some(
         (entry) =>
@@ -293,7 +294,7 @@ function eligible(
       if (entry.kind === "project") {
         if (
           !entry.projectId ||
-          !id.safeParse(entry.projectId).success ||
+          !forgeWireIdSchema.safeParse(entry.projectId).success ||
           (target.forgeRepoId && entry.projectId !== target.forgeRepoId)
         )
           return null;
@@ -352,7 +353,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     repo.gitProvider !== provider ||
     repo.origin !== first.origin ||
     repo.repoUrlKey !== first.repoUrlKey ||
-    (forgeRepoId !== null && !id.safeParse(forgeRepoId).success)
+    (forgeRepoId !== null && !forgeWireIdSchema.safeParse(forgeRepoId).success)
   )
     return null;
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
@@ -442,7 +443,16 @@ async function resolve(
   return groups.map((rows) => decide(rows, purpose));
 }
 
-/** @public Credential readiness plus a separate, exact-remote default branch observation. */
+/** Credential diagnostics for the exact attached remote, independent of branch policy. */
+export async function readRemoteCredentialConnection(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<ProjectConnectionView | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.view ?? null;
+}
+
+/** @public Repository status includes the signing observation for its default branch. */
 export async function remoteConnections(
   db: AppDbOrTx,
   refs: readonly Request[],
@@ -475,16 +485,17 @@ export async function remoteConnections(
           },
         ]
       : r.view.problems;
+    const missingAdministrationRead =
+      r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED;
     const warnings =
-      rules?.requiresSignedCommits === null
+      rules?.requiresSignedCommits === null || missingAdministrationRead
         ? [
             ...r.view.warnings,
             {
               code: BRANCH_RULES_UNCHECKED,
-              message:
-                r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED
-                  ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
-                  : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
+              message: missingAdministrationRead
+                ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
+                : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
             },
           ]
         : r.view.warnings;
@@ -498,6 +509,15 @@ export async function remoteConnections(
         !!t.remoteId && !!t.forgeRepoId && problems.every((p) => p.code === NO_CREDENTIAL_PROBLEM),
     };
   });
+}
+
+/** Local repository operations can observe credential identity without issuing a token. */
+export async function observeRemoteAutomationAnchor(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<RemoteAnchor | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.selection?.anchor ?? null;
 }
 
 export async function requireRemoteSelection(
@@ -612,9 +632,16 @@ export function requestFor(anchor: RemoteAnchor): Request {
   return { accountId, projectId, remoteId };
 }
 
-export async function currentRemoteSelection(db: AppDbOrTx, anchor: RemoteAnchor) {
+export async function currentRemoteSelection(
+  db: AppDbOrTx,
+  anchor: RemoteAnchor,
+  options?: { branchIndependent?: true },
+) {
   const current = await requireRemoteSelection(db, requestFor(anchor), anchor.purpose);
-  if (!isDeepStrictEqual(current.anchor, anchor)) throw new CoverageChangedError();
+  const expected = options?.branchIndependent
+    ? { ...anchor, defaultBranch: current.anchor.defaultBranch }
+    : anchor;
+  if (!isDeepStrictEqual(current.anchor, expected)) throw new CoverageChangedError();
   return current;
 }
 
@@ -683,9 +710,10 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
-  expectedRecoveryVersion?: string,
+  options?: { branchIndependent?: true; expectedRecoveryVersion?: string },
 ) {
   await lockRemoteFenceTarget(tx, anchor, mode);
+  const expectedRecoveryVersion = options?.expectedRecoveryVersion;
   if (expectedRecoveryVersion !== undefined) {
     if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
     const remote = await readProjectRemote(tx, {
@@ -696,7 +724,7 @@ export async function finishRemoteFence(
     if (!remote || recoveryVersion(remote) !== expectedRecoveryVersion)
       throw new CoverageChangedError();
   }
-  const current = await currentRemoteSelection(tx, anchor);
+  const current = await currentRemoteSelection(tx, anchor, options);
   if (pinnedId === undefined) return current.nowMs;
   const { accountId, projectId, repoUrl } = anchor;
   const pinned = await requireRemoteSelection(tx, {

@@ -4,7 +4,7 @@ import {
   forgeRoutingSnapshotSchema,
   type ForgeRoutingSnapshot,
 } from "@/server/integrations/forge/remote-ingress-contracts";
-import { remoteAnchorSchema } from "./remote-anchor";
+import { remoteAnchorSchema } from "./remote-credential-contract";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { ResolvedGitCredential } from "./credentials";

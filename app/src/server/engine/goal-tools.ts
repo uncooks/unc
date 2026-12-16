@@ -1,4 +1,8 @@
 import {
+  assertPinnedRepositoryReady,
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
   taskRepositoryMode,
   selectTaskRepository,
   TaskRepositoryUnavailable,
@@ -920,6 +924,7 @@ export async function mcpCreateGoalChild(
           executionGeneration: agents.executionGeneration,
           branchName: agents.branchName,
           runtimeId: agents.runtimeId,
+          executionRepo: agents.executionRepo,
         })
         .from(agents)
         .where(eq(agents.id, session.agentId))
@@ -945,6 +950,18 @@ export async function mcpCreateGoalChild(
         !LIVE_AGENT_STATES.includes(lockedGoalie.state as never)
       ) {
         throw new McpToolError("goalie session is no longer authoritative");
+      }
+      if (taskRepositoryExecutionEnabled()) {
+        const selected = await readTaskExecutionRepository(tx, lockedGoal);
+        if (selected.kind === "pinned") {
+          if (
+            !lockedGoalie.executionRepo ||
+            lockedGoalie.executionRepo.readOnly ||
+            !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
+          )
+            throw new TaskRepositoryUnavailable();
+          await assertPinnedRepositoryReady(tx, selected);
+        }
       }
       if (replacementSource !== null && normalizedFromResult !== undefined) {
         const [lockedSource] = await tx
@@ -1661,6 +1678,7 @@ export async function mcpCancelGoalChild(
       for (const agent of childAgents) {
         const mustStop = agent.state !== "unknown" || agent.pid !== null;
         if (agent.worktreePath === "" && !mustStop) continue;
+        const repository = executionGitRepository(agent.executionRepo);
         const armed = await armOriginKeyEffects(
           tx,
           {
@@ -1680,6 +1698,7 @@ export async function mcpCancelGoalChild(
                 runtimeId: agent.runtimeId,
                 executionGeneration: agent.executionGeneration,
                 spawnIncarnationId: agent.turnIncarnationId,
+                ...(repository === null ? {} : { repository }),
                 archiveRetirement: {
                   goalTaskId,
                   commandId,

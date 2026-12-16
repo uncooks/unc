@@ -89,6 +89,10 @@ import {
 } from "@/server/runtime/connection";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { readTaskStatus } from "../helpers/task-lifecycle";
+import {
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 /**
  * Coverage for the task-orchestration chat-input trio: `sendCoordinatorInput`,
  * `answerUserQuestion`, `dismissUserQuestion`. All three share the same
@@ -1444,6 +1448,14 @@ describe("sendCoordinatorInput", () => {
       await installClosedLifecycleHead(db, s.taskId);
       const forge = await seedForgeItemReads(db, s);
       restoreForgeRead = forge.restore;
+      await seedVerifiedGitCoordinator(db, s, {
+        repoUrl: forge.repoUrl,
+        verifiedOwner: {
+          provider: "github",
+          forgeOrigin: new URL(forge.repoUrl).origin,
+          repositoryId: forge.intent(13).repoId,
+        },
+      });
       await db
         .update(agents)
         .set({ systemInputCount: 9, restartAttempts: 3 })
@@ -1952,7 +1964,7 @@ describe("sendCoordinatorInput", () => {
   it("reopens a composite closed-success task", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, {
+      const s = await scaffoldVerifiedGitTask(db, {
         taskStatus: "completed",
         coordinatorState: "unknown",
         withWorker: false,

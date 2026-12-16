@@ -109,11 +109,17 @@ describe("ExportAgentSession — serialized wire shape", () => {
   it("preserves v36 execution hints and refuses an owner for the wrong endpoint", () => {
     const command = exportAgentSessionCommand(ARGS);
     const hints = {
-      verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+      verifiedOwner: {
+        provider: "github" as const,
+        forgeOrigin: "https://github.com",
+        repositoryId: "7",
+      },
       worktreePath: "/repos/worktrees/github.com-acme-app/42",
     };
-    const wire = { ...command, ...hints };
-    expect(runtimeCommandBodySchema.parse(wire)).toEqual(wire);
+    const wire = runtimeCommandBodySchema.parse(
+      JSON.parse(JSON.stringify(exportAgentSessionCommand({ ...ARGS, ...hints }))),
+    );
+    expect(wire).toEqual({ ...command, ...hints });
     expect(
       runtimeCommandBodySchema.safeParse({ ...wire, repoUrl: "https://gitlab.example/acme/app" })
         .success,

@@ -106,6 +106,16 @@ export const MCP_STDIO_CAPABILITY = "mcp-stdio-v1" as const;
  */
 export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as const;
 
+/** Provider branch lookup and create-only provisioning can bind an immutable repository ID. */
+export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
+export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
+const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
+/** Provision checks signing rules before checking or creating the branch. */
+export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_BOUND_READS_CAPABILITY,
+] as const;
+
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
 export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
@@ -848,14 +858,27 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
       .optional(),
     expectedRepositoryId: forgeWireIdSchema.optional(),
   }),
-  z
-    .object({
-      type: z.literal("checkBranch"),
+  z.strictObject({
+    type: z.literal("checkBranch"),
+    branch: z.string().min(1).max(256),
+    expectedRepositoryId: forgeWireIdSchema.optional(),
+  }),
+  pushBranchInputSchema
+    .extend({
+      type: z.literal("pushBranch"),
       expectedRepositoryId: forgeWireIdSchema.optional(),
-      branch: z.string().min(1).max(256),
+      baseShaOrRef: z.string().min(1).max(267),
     })
-    .strict(),
-  pushBranchInputSchema.extend({ type: z.literal("pushBranch") }).strict(),
+    .strict()
+    .refine(
+      ({ baseShaOrRef, expectedRepositoryId }) =>
+        baseShaOrRef.length <= 256 ||
+        (expectedRepositoryId !== undefined && baseShaOrRef.startsWith("refs/heads/")),
+      {
+        path: ["baseShaOrRef"],
+        message: "Expected a branch name, commit SHA, or bound branch ref",
+      },
+    ),
   z
     .object({
       type: z.literal("registerWebhook"),
@@ -1042,12 +1065,15 @@ export function repositoryHookCapability(op: ProviderOperation) {
 }
 
 /** Shared by runtime preference and the last physical-socket check. */
-export function repositoryReadCapability(op: ProviderOperation) {
-  if (
-    (op.type === "checkBranch" || op.type === "listRepoFiles") &&
-    op.expectedRepositoryId !== undefined
-  )
-    return "repository-editor-reads-v1";
+export function providerOperationCapability(op: ProviderOperation) {
+  const hook = repositoryHookCapability(op);
+  if (hook) return hook;
+  if (op.type === "checkBranch" || op.type === "pushBranch") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+  }
+  if (op.type === "listRepoFiles") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_EDITOR_READS_CAPABILITY;
+  }
   const required =
     op.type === "gitlabBotCoverage"
       ? op.includeEvidence
@@ -1057,7 +1083,7 @@ export function repositoryReadCapability(op: ProviderOperation) {
             op.type === "branch_rules" ||
             op.type === "checkUserPushAccess") &&
           op.expectedRepositoryId !== undefined;
-  return required ? "repository-bound-reads-v1" : undefined;
+  return required ? REPOSITORY_BOUND_READS_CAPABILITY : undefined;
 }
 /** Provider operations that run against a bare GitLab origin. */
 export const GITLAB_HOST_OPERATION_TYPES = [

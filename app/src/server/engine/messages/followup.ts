@@ -28,6 +28,8 @@ export function formatFollowupHeader(opts: {
    * exist.
    */
   defaultBranch?: string | null;
+  projectRemoteName?: string;
+  localBase?: boolean;
   userText: string;
 }): string {
   // Render prRef as a link when a URL is available
@@ -38,10 +40,20 @@ export function formatFollowupHeader(opts: {
     : null;
   if (opts.codeTargetBranch !== undefined) {
     const title = prRefDisplay ? `## Follow-up on PR ${prRefDisplay}` : "## Follow-up";
-    return `${title}\nContinue on the retained PR branch \`${opts.codeTargetBranch}\` at its current remote head.\n\n---\n\n${opts.userText}`;
+    const remote = opts.projectRemoteName
+      ? ` on project remote \`${opts.projectRemoteName}\` (checkout \`origin\`)`
+      : "";
+    return `${title}\nContinue on the retained PR branch \`${opts.codeTargetBranch}\` at its current remote head${remote}.\n\n---\n\n${opts.userText}`;
   }
-  const branchLine = opts.defaultBranch
-    ? ` You're on a fresh follow-up branch \`${opts.newBranch}\` cut from the latest \`${opts.defaultBranch}\`.`
+  const base = !opts.defaultBranch
+    ? ""
+    : opts.localBase
+      ? `local base \`${opts.defaultBranch}\``
+      : opts.projectRemoteName
+        ? `latest \`origin/${opts.defaultBranch}\` (project remote \`${opts.projectRemoteName}\`)`
+        : `latest \`${opts.defaultBranch}\``;
+  const branchLine = base
+    ? ` You're on a fresh follow-up branch \`${opts.newBranch}\` cut from the ${base}.`
     : "";
   const prLine = prRefDisplay
     ? `## Follow-up on merged PR ${prRefDisplay}\n` +
