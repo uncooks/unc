@@ -1,6 +1,11 @@
 import { remoteAnchorSchema } from "./remote-credential-contract";
 import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
-import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
+import {
+  setupActorSchema,
+  lockSetupDispatch,
+  lockRemoteSetupDispatch,
+  type SetupActor,
+} from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
   baseBranchProvisionPayloadSchema,
@@ -370,7 +375,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         throw new CoverageChangedError();
       if (this.snapshot.baseProvision)
         checkBaseProvisionOperation(remote, this.snapshot.baseProvision.recipe, op);
-      else checkRemoteOperation(remote, op);
+      else checkRemoteOperation(remote, op, this.snapshot.setupActor);
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -1786,9 +1791,12 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
   if (!current) throw new RuntimeRequiredError();
 }
 
-function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
-  if (anchor.purpose !== "automation") throw new CoverageChangedError();
-  if (anchor.remoteId === null) {
+function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor?: SetupActor) {
+  if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))
+    throw new CoverageChangedError();
+  if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
+    throw new CoverageChangedError();
+  if (anchor.remoteId === null || actor?.recovery) {
     if (
       op.type === "probe" &&
       (anchor.kind === "github_app"
@@ -1846,7 +1854,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op);
+    checkRemoteOperation(anchor, op, setupActor);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     return withUnsentDispatchContentionRetry(
@@ -1857,7 +1865,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             await lockRemoteCoverage(tx, anchor.accountId, {
               sessionGate: async () => {
                 if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
-                if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
+                if (setupActor) await lockRemoteSetupDispatch(tx, anchor, setupActor);
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
@@ -1876,11 +1884,18 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             const now = await finishRemoteFence(
               tx,
               anchor,
-              op.type === "verifyGitPatRepository" ? op.expectedRepositoryId : undefined,
-              "read",
-              op.type === "checkBranch" || (anchor.remoteId !== null && op.type === "branch_rules")
-                ? { branchIndependent: true }
+              !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                ? op.expectedRepositoryId
                 : undefined,
+              "read",
+              {
+                branchIndependent:
+                  op.type === "checkBranch" ||
+                  (anchor.remoteId !== null && op.type === "branch_rules")
+                    ? true
+                    : undefined,
+                expectedRecoveryVersion: setupActor?.recovery?.version,
+              },
             );
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)

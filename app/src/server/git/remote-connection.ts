@@ -1,5 +1,7 @@
 import type { RemoteAnchor } from "./remote-credential-contract";
 export type { RemoteAnchor } from "./remote-credential-contract";
+import { recoveryVersion } from "./repository-conflict";
+import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
 import {
@@ -39,7 +41,7 @@ import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
-import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { forgeWireIdSchema } from "./schemas";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
@@ -104,6 +106,7 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
+  recovery = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -159,7 +162,7 @@ async function readRows(
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${recovery ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
@@ -264,7 +267,7 @@ function eligible(
           sameRepositoryUrl(e.repoUrl, row.repoUrl, row.provider) &&
           (!row.forgeRepoId || row.forgeRepoId === e.forgeRepoId),
       );
-      if (!config || !entry) return null;
+      if (!config || config.origin !== row.origin || !entry) return null;
       anchor.forgeRepoId = entry.forgeRepoId;
       anchor.patMembershipExpiresAt = entry.membershipExpiresAt ?? null;
       anchor.expiresAt = earliest(config.expiresAt, anchor.patMembershipExpiresAt);
@@ -337,28 +340,34 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     accountId,
     projectId,
     remoteId,
-    repoUrl,
+    repoUrl: savedUrl,
     provider,
     forgeRepoId,
     defaultBranch,
     nowMs,
     denied,
   } = first;
-  const repo = repositoryCoordinates(repoUrl);
+  const repo = repositoryCoordinates(savedUrl);
   if (
-    !repoUrl.startsWith("https://") ||
-    repo.repoUrl !== repoUrl ||
+    repo.repoUrl !== savedUrl ||
     repo.gitProvider !== provider ||
     repo.origin !== first.origin ||
     repo.repoUrlKey !== first.repoUrlKey ||
     (forgeRepoId !== null && !forgeWireIdSchema.safeParse(forgeRepoId).success)
   )
     return null;
+  // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
+  // only for the actual HTTPS endpoint, preserving even an explicit :80.
+  const legacy =
+    purpose === "recovery" && remoteId && provider === "gitlab" && savedUrl.startsWith("http://");
+  const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
+  if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
+  const repoOrigin = legacy ? repositoryCoordinates(repoUrl).origin : first.origin;
   const native = new Map<string, RemoteSelection>();
   const pats: RemoteSelection[] = [];
   for (const row of rows) {
-    const match = eligible(row, target, purpose);
+    const match = eligible(legacy ? { ...row, repoUrl, origin: repoOrigin } : row, target, purpose);
     if (!match) continue;
     if (!match.candidate) {
       pats.push(match);
@@ -423,7 +432,14 @@ async function resolve(
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
-  for (const row of await readRows(db, requests, withDefaultRules)) groups[row.idx]?.push(row);
+  for (const row of await readRows(
+    db,
+    requests,
+    withDefaultRules,
+    undefined,
+    purpose === "recovery",
+  ))
+    groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
 }
 
@@ -664,9 +680,20 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
-  options?: { branchIndependent?: true },
+  options?: { branchIndependent?: true; expectedRecoveryVersion?: string },
 ) {
   await lockRemoteFenceTarget(tx, anchor, mode);
+  const expectedRecoveryVersion = options?.expectedRecoveryVersion;
+  if (expectedRecoveryVersion !== undefined) {
+    if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
+    const remote = await readProjectRemote(tx, {
+      accountId: anchor.accountId,
+      projectId: anchor.projectId,
+      id: anchor.remoteId,
+    });
+    if (!remote || recoveryVersion(remote) !== expectedRecoveryVersion)
+      throw new CoverageChangedError();
+  }
   const current = await currentRemoteSelection(tx, anchor, options);
   if (pinnedId === undefined) return current.nowMs;
   const { accountId, projectId, repoUrl } = anchor;
