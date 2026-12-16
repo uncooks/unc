@@ -1,3 +1,4 @@
+import { lockBranchTarget } from "./remote-settings-lock";
 import {
   executionFetchCredentialWitnessSchema,
   type ExecutionFetchCredentialWitness,
@@ -199,7 +200,7 @@ function provider(
   const historicalRead = setup?.historicalRead;
   const setupActor = setup?.actor;
   const mintFence: GitCredentialIssueInput["mintFence"] =
-    historicalRead || setupActor?.recovery
+    historicalRead || setupActor?.recovery || setupActor?.branchEdit
       ? (send) =>
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, {
@@ -209,9 +210,13 @@ function provider(
               nonWaiting: true,
             });
             if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
-            await finishRemoteFence(tx, anchor, undefined, "read", {
+            if (setupActor?.branchEdit)
+              await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
+            const now = await finishRemoteFence(tx, anchor, undefined, "read", {
               expectedRecoveryVersion: setupActor?.recovery?.version,
             });
+            if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
+              throw new CoverageChangedError();
             send();
           })
       : undefined;
@@ -241,7 +246,7 @@ function provider(
           : issue(
               db,
               anchor,
-              { op, operation, fresh, actor: null },
+              { op, operation, fresh, actor: null, mintFence },
               selected ? { branchIndependent: true } : undefined,
             ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
@@ -252,6 +257,25 @@ function provider(
       historicalRead,
     },
   );
+}
+
+export async function observeDefaultBranch(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  actor: SetupActor & { branchEdit: NonNullable<SetupActor["branchEdit"]> },
+  branch: string,
+) {
+  let used: ResolvedGitCredential | undefined;
+  const { exists } = await provider(
+    db,
+    anchor,
+    (credential) => {
+      used = credential;
+    },
+    { kind: "setup", actor },
+  ).checkBranch(branch);
+  if (!used) throw new CoverageChangedError();
+  return { exists, credential: used };
 }
 
 /** @public Only repository-bound reads are admitted, including on relay. An expected anchor prevents reselection. */
@@ -558,7 +582,7 @@ interface VerifiedSetup {
   appGeneration: string | null;
 }
 const proofs = new WeakMap<object, VerifiedSetup>();
-const SETUP_PROOF_TTL_MS = 120_000;
+export const SETUP_PROOF_TTL_MS = 120_000;
 
 // Only account PAT refresh publishes membership changes for readiness and later issuance.
 function checkPatMembership(anchor: RemoteAnchor, observed: string | null) {

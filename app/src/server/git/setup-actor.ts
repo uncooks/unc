@@ -12,6 +12,14 @@ import type { Tx } from "@/server/task-state/tx";
 // Relay only the principal and admission versions. Never serialize the caller's staged token.
 export const setupActorSchema = z.strictObject({
   userId: z.string().min(1),
+  branchEdit: z
+    .strictObject({
+      memberId: z.string().min(1),
+      appGeneration: z.string().nullable(),
+      version: z.string().regex(/^[a-f0-9]{64}$/),
+      deadline: z.number(),
+    })
+    .optional(),
   recovery: z
     .strictObject({
       memberId: z.string().min(1),
@@ -35,15 +43,17 @@ export async function lockRemoteActor(
   userId: string,
   owner = false,
   recovery?: SetupActor["recovery"],
+  branchEdit?: SetupActor["branchEdit"],
 ) {
   await lockAccountNotDeleting(tx, accountId);
   const [actor] = await tx
     .select({ id: members.id, role: members.role })
     .from(members)
     .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)))
-    .for("share", recovery ? { noWait: true } : undefined);
+    .for("share", recovery || branchEdit ? { noWait: true } : undefined);
   if (
     !actor ||
+    (branchEdit && actor.id !== branchEdit.memberId) ||
     (owner && actor.role !== "owner") ||
     (recovery && (actor.id !== recovery.memberId || !canRecover(actor.role)))
   )
@@ -53,7 +63,14 @@ export async function lockRemoteActor(
 
 /** The revision fences the source and URL checked before credential preparation. */
 export async function lockSetupDispatch(tx: Tx, accountId: string, actor: SetupActor) {
-  await lockRemoteActor(tx, accountId, actor.userId, !!actor.onboarding, actor.recovery);
+  await lockRemoteActor(
+    tx,
+    accountId,
+    actor.userId,
+    !!actor.onboarding,
+    actor.recovery,
+    actor.branchEdit,
+  );
   if (actor.onboarding)
     await lockOnboarding(
       tx,
@@ -67,8 +84,9 @@ export async function lockSetupDispatch(tx: Tx, accountId: string, actor: SetupA
 /** Use the issuer captured before minting, even on a different socket owner. */
 export async function lockRemoteSetupDispatch(tx: Tx, anchor: RemoteAnchor, actor: SetupActor) {
   await lockSetupDispatch(tx, anchor.accountId, actor);
-  if (actor.recovery && anchor.kind === "github_app") {
-    const { appGeneration } = actor.recovery;
+  const generation = actor.recovery ?? actor.branchEdit;
+  if (generation && anchor.kind === "github_app") {
+    const { appGeneration } = generation;
     if (
       !appGeneration ||
       (await lockGithubAppCredentialGeneration(tx, { noWait: true })) !== appGeneration

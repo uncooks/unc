@@ -1009,6 +1009,9 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
+            if bound.is_some() {
+                super::verify_branch(res, &branch, "id")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
