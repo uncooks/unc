@@ -16,6 +16,9 @@ export async function seedArchivedRetentionTask(
   scaffold: Omit<ScaffoldOpts, "taskStatus" | "withWorker"> = {},
 ) {
   const s = await scaffoldTask(db, { ...scaffold, withWorker: false, taskStatus: status });
+  // An archived fixture has no runtime workspace to purge. A nonempty
+  // placeholder path would independently block the provider-retention gate.
+  await db.update(agents).set({ worktreePath: "" }).where(eq(agents.taskId, s.taskId));
   await db
     .update(taskStates)
     .set({ finishedAt: shifted(-30 * DAY_MS) })

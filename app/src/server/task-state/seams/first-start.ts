@@ -1,3 +1,9 @@
+import {
+  ForgeStartDenied,
+  lockForgeStart,
+  prepareForgeStart,
+  retireForgeStart,
+} from "@/server/integrations/forge/start-authority";
 import { hasFirstStartRecoverySuccessor } from "@/server/task-state/effects/first-start-provision-recovery";
 import { firstStartProvisionEffectIdSchema } from "@/lib/task-state/first-start-provision";
 import { TRPCError } from "@trpc/server";
@@ -507,6 +513,16 @@ async function resolveReplacementFirstStartSource(
   };
 }
 
+type AssignmentOwner = typeof tasks.$inferSelect;
+class MissingForgeAssignment extends Error {
+  constructor(
+    readonly owner: AssignmentOwner,
+    readonly incarnation: string,
+  ) {
+    super("Forge assignment requires reauthorization");
+  }
+}
+
 async function ensureInitialAssignmentPendingRow(
   tx: Tx,
   input: {
@@ -517,7 +533,9 @@ async function ensureInitialAssignmentPendingRow(
     notificationId: string;
     payload: string;
     documentManifest?: readonly FrozenDocumentManifestEntry[];
+    provenance?: (typeof tasks.$inferSelect)["integrationProvenance"];
     adoptStored?: boolean;
+    authorizeRebuild?: (owner: AssignmentOwner) => boolean;
   },
 ): Promise<{
   payload: string;
@@ -525,6 +543,53 @@ async function ensureInitialAssignmentPendingRow(
   systemInput: EventRow | undefined;
   pending: boolean;
 }> {
+  const key = input.provenance?.forgeStart;
+  let assignment = input.provenance?.forgeAssignment;
+  let rebuildOwner: AssignmentOwner | undefined;
+  if (key) {
+    if (input.adoptStored) {
+      const [owner] = await tx
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, input.taskId))
+        .for(TASK_ROW_LOCK);
+      rebuildOwner = owner;
+      assignment = owner?.integrationProvenance?.forgeAssignment;
+      if (
+        !owner ||
+        !assignment ||
+        assignment.refused ||
+        owner.integrationProvenance?.forgeStart?.deliveryId !== key.deliveryId ||
+        assignment.notificationId !== input.notificationId ||
+        assignment.agentId !== input.agentId ||
+        assignment.executionGeneration !== input.executionGeneration
+      )
+        throw new ForgeStartDenied();
+      input = {
+        ...input,
+        payload: assignment.payload,
+        documentManifest: assignment.documentManifest,
+        adoptStored: false,
+      };
+    } else {
+      if (!input.documentManifest || assignment) throw new ForgeStartDenied();
+      assignment = {
+        pendingId: crypto.randomUUID(),
+        notificationId: input.notificationId,
+        agentId: input.agentId,
+        executionGeneration: input.executionGeneration,
+        payload: input.payload,
+        documentManifest: input.documentManifest,
+      };
+      await tx
+        .update(tasks)
+        .set({
+          autoStartRequestedAt: null,
+          integrationProvenance: { ...input.provenance, forgeAssignment: assignment },
+        })
+        .where(eq(tasks.id, input.taskId));
+    }
+  }
   assertPendingAgentInputPayload(input.payload);
   const [existing] = await tx
     .select()
@@ -533,6 +598,12 @@ async function ensureInitialAssignmentPendingRow(
     .limit(1);
   if (existing) {
     if (
+      (key &&
+        (existing.id !== assignment?.pendingId ||
+          existing.kind !== "task_assignment" ||
+          existing.dispatchGuard?.kind !== "forge_assignment" ||
+          existing.dispatchGuard.deliveryId !== key.deliveryId ||
+          existing.dispatchGuard.executionGeneration !== input.executionGeneration)) ||
       existing.taskId !== input.taskId ||
       existing.targetAgentId !== input.agentId ||
       existing.notificationId !== input.notificationId ||
@@ -572,13 +643,24 @@ async function ensureInitialAssignmentPendingRow(
       pending: false,
     };
   }
+  if (rebuildOwner && !input.authorizeRebuild?.(rebuildOwner))
+    throw new MissingForgeAssignment(rebuildOwner, input.spawnIncarnationId);
   if (input.documentManifest === undefined) {
     throw new Error("New first-start assignment requires a frozen document manifest");
   }
   const queued = await insertPendingAgentInput(
     tx,
     {
-      id: crypto.randomUUID(),
+      id: assignment?.pendingId ?? crypto.randomUUID(),
+      ...(key
+        ? {
+            dispatchGuard: {
+              kind: "forge_assignment" as const,
+              deliveryId: key.deliveryId,
+              executionGeneration: input.executionGeneration,
+            },
+          }
+        : {}),
       taskId: input.taskId,
       targetAgentId: input.agentId,
       payload: input.payload,
@@ -588,8 +670,9 @@ async function ensureInitialAssignmentPendingRow(
       documentManifest: input.documentManifest,
     },
     { emit: { kind: "task_assignment" } },
-    { ignoreConflict: true, owners: OwnerContext.bound(tx) },
+    { ignoreConflict: !key, owners: OwnerContext.bound(tx) },
   );
+  if (key && !queued.row) throw new ForgeStartDenied();
   return {
     payload: queued.row?.payload ?? input.payload,
     notificationId: queued.row?.notificationId ?? input.notificationId,
@@ -602,7 +685,7 @@ function firstStartDedupeKey(commandId: string): string {
   return `task-first-start:${commandId}`;
 }
 
-async function readCommittedFirstStart(
+async function replayFirstStart(
   db: AppDb,
   input: {
     task: typeof tasks.$inferSelect;
@@ -626,10 +709,11 @@ async function readCommittedFirstStart(
     effectiveLaunch: EffectiveFirstStartLaunchSpec;
     goalStartWitness: GoalStartWitness;
   },
+  prepared?: Awaited<ReturnType<typeof prepareForgeStart>>,
 ): Promise<CommittedFirstStart | null> {
   if (!input.candidateExists) return null;
-
   return db.transaction(async (tx) => {
+    const verify = prepared && (await lockForgeStart(tx, input.task.id, prepared.key, prepared));
     const [recorded] = await tx
       .select()
       .from(events)
@@ -739,6 +823,8 @@ async function readCommittedFirstStart(
           pending: false,
         }
       : await ensureInitialAssignmentPendingRow(tx, {
+          provenance: currentTask?.integrationProvenance,
+          authorizeRebuild: verify ?? undefined,
           taskId: input.task.id,
           agentId,
           executionGeneration: effect.executionGeneration,
@@ -770,6 +856,63 @@ async function readCommittedFirstStart(
       },
     };
   });
+}
+
+/** Probe replay without provider I/O. Only a missing, unconsumed assignment
+ * needs another pass with the authority prefix locked before the task. */
+async function readCommittedFirstStart(db: AppDb, input: Parameters<typeof replayFirstStart>[1]) {
+  try {
+    return await replayFirstStart(db, input);
+  } catch (missing) {
+    if (!(missing instanceof MissingForgeAssignment)) throw missing;
+    const owner = missing.owner;
+    const key = owner.integrationProvenance?.forgeStart;
+    const assignment = owner.integrationProvenance?.forgeAssignment;
+    if (!key || !assignment) throw missing;
+    try {
+      const prepared = await prepareForgeStart(db, owner);
+      return await replayFirstStart(db, input, prepared);
+    } catch (error) {
+      if (!(error instanceof ForgeStartDenied || error instanceof MissingForgeAssignment))
+        throw error;
+      const { failForgeAssignment } = await import("@/server/engine/pending-input-outbox");
+      await failForgeAssignment(db, owner.id, assignment.pendingId, async (tx, { task, state }) => {
+        if (
+          task.initialAssignmentHandedOffAt ||
+          state.phase === "closed" ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeStart, key) ||
+          !isDeepStrictEqual(task.integrationProvenance?.forgeAssignment, assignment)
+        )
+          return false;
+        const [agent] = await tx.select().from(agents).where(eq(agents.id, assignment.agentId));
+        if (
+          agent?.taskId !== task.id ||
+          agent.turnIncarnationId !== missing.incarnation ||
+          agent.executionGeneration !== assignment.executionGeneration
+        )
+          return false;
+        const [pending] = await tx
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(
+            sql`${pendingAgentInputs.id}=${assignment.pendingId} or ${pendingAgentInputs.notificationId}=${assignment.notificationId}`,
+          )
+          .limit(1);
+        if (pending) return false;
+        await tx
+          .update(tasks)
+          .set({
+            integrationProvenance: {
+              ...task.integrationProvenance,
+              forgeAssignment: { ...assignment, refused: true },
+            },
+          })
+          .where(eq(tasks.id, task.id));
+        return true;
+      });
+      throw new ForgeStartDenied();
+    }
+  }
 }
 
 /**
@@ -852,7 +995,12 @@ async function runFirstStartPostlude(
 export function executeCanonicalFirstStart(
   ...args: Parameters<typeof executeCanonicalFirstStartInOutboxBoundary>
 ): ReturnType<typeof executeCanonicalFirstStartInOutboxBoundary> {
-  return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args));
+  return withOutboxRetryBoundary(() => executeCanonicalFirstStartInOutboxBoundary(...args)).catch(
+    async (error: Error) => {
+      if (error instanceof ForgeStartDenied) await retireForgeStart(args[0], args[1].task);
+      throw error;
+    },
+  );
 }
 
 class FirstStartLegacySnapshotRequired extends Error {}
@@ -1215,11 +1363,17 @@ async function prepareFirstStart(
       .where(eq(pendingAgentInputs.notificationId, assignmentNotificationId))
       .limit(1);
     const [recordedTask] = await db
-      .select({ handedOffAt: tasks.initialAssignmentHandedOffAt })
+      .select({
+        handedOffAt: tasks.initialAssignmentHandedOffAt,
+        provenance: tasks.integrationProvenance,
+      })
       .from(tasks)
       .where(eq(tasks.id, input.task.id))
       .limit(1);
+    if (recordedTask?.provenance?.forgeAssignment?.refused) throw new ForgeStartDenied();
     if (recordedAssignment) assignmentPayload = recordedAssignment.payload;
+    else if (recordedTask?.provenance?.forgeAssignment)
+      assignmentPayload = recordedTask.provenance.forgeAssignment.payload;
     assignmentMissingAfterConsumption =
       recordedAssignment === undefined &&
       recordedTask !== undefined &&
@@ -1406,6 +1560,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     return runFirstStartPostlude(db, { task: input.task, committed: replay });
   }
   // Prepared inputs are stable; transaction-derived packet/config changes belong to one attempt.
+  const forge = await prepareForgeStart(db, prepared.promptTask);
   const admissionState = {
     assignmentPayload,
     firstStartParentBranch,
@@ -1422,6 +1577,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         effectiveLaunch,
         startConfigurationHash,
       } = admissionState);
+      const verifyForge = forge ? await lockForgeStart(tx, input.task.id, forge.key, forge) : null;
       // Lock the host before the member, and both before any task owner. A
       // concurrent replay still completes its already-authorized receipt.
       const actorUserId = input.actorUserId ?? input.participantUserId;
@@ -1467,6 +1623,11 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         await assertLockedRoutedParentExecuting(tx, input.task.parentTaskId);
       const task = await lockTaskOwnerRow(tx, owners, input.task.id, "no_key_update");
       if (!task) throw new Error("Task first-start owner is missing");
+      if (
+        (task.integrationProvenance?.forgeStart || forge) &&
+        (!verifyForge?.(task) || task.runtimeId !== input.runtimeId)
+      )
+        throw new ForgeStartDenied();
 
       if (
         JSON.stringify(canonicalJson(task.codeTarget)) !==
@@ -1644,6 +1805,8 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               pending: false,
             }
           : await ensureInitialAssignmentPendingRow(tx, {
+              provenance: task.integrationProvenance,
+              authorizeRebuild: verifyForge ?? undefined,
               taskId: task.id,
               agentId,
               executionGeneration: effect.executionGeneration,
@@ -2099,6 +2262,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       });
       assignmentPayload = frozenAssignment.payload;
       const assignment = await ensureInitialAssignmentPendingRow(tx, {
+        provenance: task.integrationProvenance,
         taskId: task.id,
         agentId,
         executionGeneration: input.existingAgent?.executionGeneration ?? 0,

@@ -1,3 +1,4 @@
+import { unresolvedRemoteSendSql } from "./forge-lane";
 import { retainOutboundNoticeForCleanup } from "./notice-kinds";
 import { listIntegrationProviders } from "../routing/registry";
 import { and, asc, eq, lt, sql } from "drizzle-orm";
@@ -14,6 +15,7 @@ function compactionPredicate(cutoff: Date) {
   return and(
     sql`${integrationOutbox.taskId} IS NOT NULL AND
       (${integrationOutbox.status} IN ('sent', 'superseded') OR ${integrationOutbox.resolvedAt} IS NOT NULL)`,
+    sql`not ${unresolvedRemoteSendSql}`,
     lt(integrationOutbox.updatedAt, cutoff),
   );
 }

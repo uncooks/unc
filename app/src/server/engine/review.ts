@@ -1,3 +1,4 @@
+import { carryMail, recordMailAdoption } from "@/server/integrations/routing/owed-input";
 import type { FollowupBase } from "@/server/engine/followup-base";
 import { isDeepStrictEqual } from "node:util";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
@@ -2256,6 +2257,25 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
                 executionGeneration: followupExecutionGeneration,
               },
             );
+            // The input and the launch share one transaction. Validate the
+            // winning delivery against its own push before advancing the epoch.
+            await opts.integrationSettlement?.(ownerTx, {
+              agent: lockedAgent,
+              executionGeneration: followupExecutionGeneration,
+              branchName: newBranch,
+              emitted,
+              reopening: true,
+              reopenedEventId: event.id,
+            });
+            if (codeTargetLaunch && adoptFromSha)
+              await recordMailAdoption(
+                ownerTx,
+                taskId,
+                state.cycle,
+                codeTargetLaunch.epoch,
+                adoptFromSha,
+                event.id,
+              );
             await ownerTx
               .update(tasks)
               .set({
@@ -2277,14 +2297,6 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
               .update(validations)
               .set({ reservedRuntimeId: null })
               .where(and(eq(validations.taskId, taskId), eq(validations.status, "running")));
-            await opts.integrationSettlement?.(ownerTx, {
-              agent: lockedAgent,
-              executionGeneration: followupExecutionGeneration,
-              branchName: newBranch,
-              emitted,
-              reopening: true,
-              reopenedEventId: event.id,
-            });
             if (opts.atomicInput) {
               await opts.atomicInput.commit(ownerTx, {
                 agent: lockedAgent,
@@ -2346,6 +2358,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
               reopenedEventId: event.id,
             });
             await reactivateRoutingClaimsOnReopen(ownerTx, taskId);
+            await carryMail(ownerTx, taskId, state.cycle);
 
             await armLifecycleEffects(
               ownerTx,

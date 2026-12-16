@@ -258,12 +258,49 @@ export async function isRoutingRootEcho(db: AppDb | Tx, inbox: InboxOccurrence):
   );
 }
 
+/** A staged hold has one deadline. Only an authenticated root confirmation can shorten it. */
+export async function holdForgeInput(
+  tx: Tx,
+  delivery: InboxDelivery,
+  reason: "parent_unresolved" | "decision_unavailable",
+) {
+  const until =
+    delivery.holdUntil ?? new Date(delivery.admittedAt.getTime() + PENDING_ROOT_HOLD_MS);
+  if (until <= (await dueWorkTime(tx))) {
+    await settleRoutingDelivery(tx, delivery, "ignored", reason);
+    return;
+  }
+  await tx
+    .update(integrationInboxDeliveries)
+    .set({ status: "held", reason, holdUntil: until, dueAt: until, retryNotBefore: until })
+    .where(
+      and(
+        eq(integrationInboxDeliveries.id, delivery.id),
+        eq(integrationInboxDeliveries.claimToken, delivery.claimToken ?? ""),
+      ),
+    );
+}
+
 /** Parent-bearing occurrences cannot fall through to loops while their root is unknown. */
 export async function routePendingRoot(db: AppDb, context: RoutingStageContext): Promise<boolean> {
   const { inbox } = context;
   if (isStagedForgeDelivery(inbox)) {
-    if (inbox.parentSubjectKey || context.delivery.status === "held")
-      throw new RoutingRefusal("remote_forge_pending_root_unsupported");
+    if (inbox.parentSubjectKey || context.delivery.status === "held") {
+      const confirmed = readConfirmedRootInbox(inbox, context.delivery);
+      if (
+        !confirmed.parentSubjectKey &&
+        context.delivery.routingTrace.some((t) => t.step === "pending_root_confirmed")
+      ) {
+        inbox.routingKeys = confirmed.routingKeys;
+        inbox.parentSubjectKey = null;
+        if (await routeExistingClaims(db, context)) return true;
+        throw new RoutingRefusal("owner_unauthorized");
+      }
+      await db.transaction(async (tx) =>
+        holdForgeInput(tx, await lockRoutingDelivery(tx, context.delivery), "parent_unresolved"),
+      );
+      return true;
+    }
     return routeExistingClaims(db, context);
   }
   const confirmed = readConfirmedRootInbox(inbox, context.delivery);
@@ -557,7 +594,14 @@ export async function confirmPendingRoot(
         eq(integrationInbox.provider, connection.provider),
         eq(integrationInbox.connectionKey, connection.connectionKey),
         eq(integrationInboxDeliveries.status, "held"),
-        routingDeliveryLaneSql("scalar"),
+        or(
+          routingDeliveryLaneSql("scalar"),
+          and(
+            eq(integrationInboxDeliveries.reason, "parent_unresolved"),
+            eq(integrationInbox.conversationKey, conversationKey.key),
+            sql`${integrationInbox.accessTarget}#>>'{frozen,routing,owner,taskId}'=${claim.taskId}`,
+          ),
+        ),
         or(
           eq(integrationInbox.parentSubjectKey, claim.key),
           sql`${integrationInboxDeliveries.preparedOccurrence}->>'parentRootMarker' = ${claim.key}`,
@@ -585,7 +629,7 @@ export async function confirmPendingRoot(
           ),
         ),
       );
-    wakeDueWorkJobs(["integration-inbox-delivery"]);
+    wakeDueWorkJobs(["integration-inbox-delivery", "staged-forge-inbox-delivery"]);
   }
 }
 let registered = false;

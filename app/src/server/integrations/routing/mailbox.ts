@@ -1,5 +1,13 @@
-import { routingSubjectNamespace } from "../forge/remote-routing";
-import { isStagedForgeDelivery, scalarMailboxSql } from "./delivery-lane";
+import {
+  deferUnresolvedScalarPrefix,
+  retireParkedInput,
+  checkMailPosition,
+  prepareMailAuthority,
+  checkMailOwner,
+  wakeMailHead,
+} from "./owed-input";
+import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
+import { isStagedForgeDelivery, scalarMailboxSql, type RoutingDeliveryLane } from "./delivery-lane";
 import { forgeRuntimeWaitCode, mailboxHeadSql } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -29,6 +37,8 @@ import {
   StagedSenderIneligible,
   type RoutingSourceAuthorization,
 } from "./source-channel";
+import { isDeepStrictEqual } from "node:util";
+import { inheritPrivateAccessPreparation } from "./private-access";
 import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -82,7 +92,12 @@ import { subjectRoutingBasis } from "./subject-basis";
 import { logRoutingDiagnostic } from "./diagnostics";
 import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { lockIntegrationSubject } from "./subject-lock";
-import { getIntegrationProvider, scopedKey, type InboxOccurrence } from "./registry";
+import {
+  getIntegrationProvider,
+  scopedKey,
+  type InboxDelivery,
+  type InboxOccurrence,
+} from "./registry";
 import { decorateDeliveryAttachmentInput, linkDeliveryAttachments } from "./attachments";
 
 import { formatUserWire } from "@/server/ids/wire";
@@ -109,6 +124,7 @@ function boundedPresentationBody(text: string): string {
 }
 
 interface IntegrationInput {
+  scalarRequeue?: boolean;
   sourceAuthorization: RoutingSourceAuthorization;
   taskId: string;
   deliveryId: string;
@@ -121,6 +137,7 @@ interface IntegrationInput {
 }
 
 export type IntegrationAdmission = IntegrationInput & {
+  replacementSlot?: typeof taskInputMailbox.$inferSelect;
   displayBody: string;
   origin: {
     inbox: InboxOccurrence;
@@ -238,7 +255,7 @@ export interface IntegrationAttachmentNotices {
 /** Caller holds the task and delivery locks. FIFO timestamps follow the coordinator's tail. */
 async function insertIntegrationPendingInput(
   tx: Tx,
-  input: IntegrationInput & { coordinatorId: number },
+  input: IntegrationInput & { coordinatorId: number; slotId?: string },
 ) {
   assertRoutingSourceAuthorization(tx, input.taskId, input.deliveryId, input.sourceAuthorization);
   const recipientId = await resolveChannelInputRecipient(tx, input);
@@ -296,10 +313,25 @@ async function insertIntegrationPendingInput(
       ...frozen,
       notificationId: `integration:${input.deliveryId}`,
       integrationDeliveryId: input.deliveryId,
+      dispatchGuard: {
+        kind: "integration_input",
+        slotId: input.slotId ?? null,
+        deliveryId: input.deliveryId,
+        staged: !!input.presentation?.obligation,
+        ...(input.scalarRequeue ? { scalarRequeue: true } : {}),
+      },
       createdAt,
       coveredAttachmentNotices,
     },
-    { emit: { kind: "integration_delivery", sender: input.sender, ...input.presentation } },
+    {
+      emit: {
+        kind: "integration_delivery",
+        sender: input.sender,
+        ...(input.presentation
+          ? { body: input.presentation.body, integration: input.presentation.integration }
+          : {}),
+      },
+    },
     { ignoreConflict: true },
   );
   if (inserted.row)
@@ -313,6 +345,22 @@ async function insertIntegrationPendingInput(
   return inserted;
 }
 
+/** Match the Slack predecessor probe. Only direct insertion copies the marker;
+ * a parked delivery keeps its mailbox position instead. */
+export function integrationInputIdentity(
+  inbox: InboxOccurrence,
+  delivery: InboxDelivery,
+  replacesScalarRequeue = false,
+) {
+  return {
+    deliveryId: delivery.id,
+    scalarRequeue:
+      inbox.provider === "slack" &&
+      delivery.decisionSequence === null &&
+      (delivery.inputRearmedAt !== null || replacesScalarRequeue),
+  };
+}
+
 /** Backlog admission is serialized by the caller's task lock. */
 export async function insertIntegrationInput(
   tx: Tx,
@@ -320,6 +368,9 @@ export async function insertIntegrationInput(
 ): Promise<{ pendingInputId: string | null; mailboxId: string | null; event?: EventRow }> {
   assertRoutingSourceAuthorization(tx, input.taskId, input.deliveryId, input.sourceAuthorization);
   const staged = isStagedForgeDelivery(input.origin.inbox);
+  // A locked replacement slot preserves its position. Every new staged input
+  // must wait for scalar recovery, including corrections on an open task.
+  if (staged && !input.replacementSlot) await deferUnresolvedScalarPrefix(tx, input.taskId);
   if (!staged)
     await recordChannelInputStatus(
       tx,
@@ -333,6 +384,31 @@ export async function insertIntegrationInput(
     presentation: composed.presentation,
     payload: await decorateDeliveryAttachmentInput(tx, input.deliveryId, composed.payload),
   };
+  if (!staged) {
+    const [placeholder] = await tx
+      .select()
+      .from(taskInputMailbox)
+      .where(and(undrained(input.taskId), eq(taskInputMailbox.deliveryId, input.deliveryId)));
+    if (placeholder) {
+      await checkMailPosition(tx, input.taskId, input.deliveryId);
+      await tx
+        .update(taskInputMailbox)
+        .set({
+          payload: input.payload,
+          sender: input.sender,
+          presentation: input.presentation,
+          sourceChannelIds: routingSourceChannelIds(
+            tx,
+            input.taskId,
+            input.deliveryId,
+            input.sourceAuthorization,
+          ),
+          dueAt: input.started ? dbNow() : null,
+        })
+        .where(eq(taskInputMailbox.id, placeholder.id));
+      return { mailboxId: placeholder.id, pendingInputId: null };
+    }
+  }
   const [backlog] = staged
     ? []
     : await tx
@@ -355,13 +431,14 @@ export async function insertIntegrationInput(
           input.deliveryId,
           input.sourceAuthorization,
         ),
-        dueAt: !staged && input.coordinatorId !== null && input.started ? dbNow() : null,
+        dueAt: input.coordinatorId !== null && input.started ? dbNow() : null,
       })
       .onConflictDoNothing()
       .returning();
     if (entry) await linkDeliveryAttachments(tx, input.deliveryId, { mailboxEntryId: entry.id });
-    if (entry?.dueAt) wakeDueWorkJobs(["integration-mailbox-drain"]);
-    if (!staged && input.attachmentNotices)
+    if (entry?.dueAt)
+      wakeDueWorkJobs([staged ? "staged-forge-mailbox" : "integration-mailbox-drain"]);
+    if (input.attachmentNotices)
       await reserveDocumentAttachmentNoticesInTransaction(
         tx,
         input.attachmentNotices.triggers,
@@ -383,12 +460,21 @@ interface MailboxClaim {
   claimToken: string;
 }
 const undrained = (taskId: string) =>
-  and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt), scalarMailboxSql());
+  and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt));
+const mailboxLane = (lane: RoutingDeliveryLane) =>
+  lane === "scalar" ? scalarMailboxSql() : sql`NOT (${scalarMailboxSql()})`;
+
+const drainable = sql`not exists(select from pending_agent_inputs p where p.task_id=task_input_mailbox.task_id and p.integration_delivery_id=task_input_mailbox.delivery_id) and not exists(select from integration_inbox_deliveries parked where parked.id=task_input_mailbox.delivery_id and parked.status<>'settled')`;
 
 /** Arm only after the initial assignment is durable, under the task lock. */
 export async function armTaskInputMailbox(tx: Tx, taskId: string): Promise<void> {
-  await tx.update(taskInputMailbox).set({ dueAt: dbNow() }).where(undrained(taskId));
+  await tx
+    .update(taskInputMailbox)
+    .set({ dueAt: dbNow() })
+    .where(and(undrained(taskId), isNull(taskInputMailbox.dueAt), drainable));
   wakeDueWorkJobs(["integration-mailbox-drain"]);
+  if (registeredDueWorkJobs().includes("staged-forge-mailbox"))
+    wakeDueWorkJobs(["staged-forge-mailbox"]);
 }
 
 const snapshotKey = (entries: MailboxEntry[]) =>
@@ -468,14 +554,65 @@ async function moveMailboxSubject(
 }
 
 /** The lease owns the earliest entry; the task lock serializes the entire FIFO batch. */
-async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promise<void> {
+// A single mixed-lane head owns its lease. Pure scalar queues retain batch drain.
+const batchPredicate = (taskId: string, lane: RoutingDeliveryLane) =>
+  and(
+    undrained(taskId),
+    mailboxLane(lane),
+    drainable,
+    lane === "staged-forge"
+      ? mailboxHeadSql()
+      : sql`(${mailboxHeadSql()} or not exists(select from task_input_mailbox m where m.task_id=${taskId} and m.drained_at is null and not (${scalarMailboxSql(sql`m.delivery_id`)})))`,
+  );
+/** Share provider reads within one staged snapshot, never the locked verdicts. */
+function stagedMailWitnesses(): typeof prepareRoutingWitness {
+  const reads: { inbox: InboxOccurrence; result: ReturnType<typeof prepareRoutingWitness> }[] = [];
+  return async (db, inbox) => {
+    const hit = reads.find(
+      ({ inbox: other }) =>
+        other.id === inbox.id &&
+        // Projected actors can also carry a linked uncUserId. The provider
+        // proves the numeric actor; locked revalidation checks the user link.
+        other.actor.providerUserId === inbox.actor.providerUserId &&
+        other.actor.isBot === inbox.actor.isBot &&
+        other.actor.machine === inbox.actor.machine &&
+        isDeepStrictEqual(other.accessTarget, inbox.accessTarget) &&
+        isDeepStrictEqual(other.payload, inbox.payload) &&
+        isDeepStrictEqual(other.envelope.subject, inbox.envelope.subject),
+    );
+    if (hit) {
+      const witness = await hit.result;
+      inheritPrivateAccessPreparation(hit.inbox, inbox);
+      return witness;
+    }
+    const result = prepareRoutingWitness(db, inbox);
+    reads.push({ inbox, result });
+    return result;
+  };
+}
+
+async function drainClaim(
+  db: AppDb,
+  taskId: string,
+  claim: MailboxClaim,
+  lane: RoutingDeliveryLane,
+): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const snapshot = await db
       .select()
       .from(taskInputMailbox)
-      .where(undrained(taskId))
+      .where(batchPredicate(taskId, lane))
       .orderBy(asc(taskInputMailbox.sequence));
     if (!snapshot.length) return;
+    const firstEntry = snapshot[0];
+    const prepare = lane === "staged-forge" ? stagedMailWitnesses() : prepareRoutingWitness;
+    const authority: Awaited<ReturnType<typeof prepareMailAuthority>> | null =
+      lane === "staged-forge" && firstEntry
+        ? await prepareMailAuthority(db, firstEntry, prepare).catch((error: Error) => {
+            if (error instanceof RoutingRefusal) return () => Promise.reject(error);
+            throw error;
+          })
+        : null;
     const origins = await db
       .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
       .from(integrationInboxDeliveries)
@@ -503,11 +640,11 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
             slot?.mailboxEntryId && snapshot.some((e) => e.id === slot.mailboxEntryId)
               ? stagedInbox(inbox, slot)
               : null;
-          const witness = await prepareRoutingWitness(db, inbox);
+          const witness = await prepare(db, inbox);
           if (staged)
             rememberStagedRoutingSource(inbox, {
               inbox: staged,
-              witness: await prepareRoutingWitness(db, staged),
+              witness: await prepare(db, staged),
             });
           const selector = delivery.decisionActivation
             ? withEffectiveActor(inbox, delivery.decisionActivation.actor)
@@ -543,11 +680,20 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
       );
     try {
       const publications = await db.transaction(async (tx) => {
+        let ownerProof;
+        const refused = new Map<string, string>();
+        try {
+          ownerProof = await authority?.(tx);
+        } catch (error) {
+          if (!(error instanceof RoutingRefusal) || !firstEntry) throw error;
+          refused.set(firstEntry.deliveryId, error.reason);
+        }
+        for (const { inbox } of origins) await lockRemoteRouting(tx, inbox);
         await lockRoutingAccountPrefix(
           tx,
           origins.map((origin) => origin.inbox.accountId),
         );
-        const refused = new Map<string, string>();
+
         // Same-identity locks are re-entrant; every occurrence still validates its own frozen authority.
         for (const { input, deliveryId } of fences) {
           if ("refused" in (await lockDestinationAccess(tx, input)))
@@ -570,10 +716,18 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
         }
         const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
         if (!task) return [];
+        if (ownerProof && firstEntry) {
+          try {
+            await checkMailOwner(tx, taskId, ownerProof);
+          } catch (error) {
+            if (!(error instanceof RoutingRefusal)) throw error;
+            refused.set(firstEntry.deliveryId, error.reason);
+          }
+        }
         const current = await tx
           .select()
           .from(taskInputMailbox)
-          .where(undrained(taskId))
+          .where(batchPredicate(taskId, lane))
           .orderBy(asc(taskInputMailbox.sequence));
         if (snapshotKey(current) !== snapshotKey(snapshot))
           throw new RoutingRetry("mailbox_changed");
@@ -692,6 +846,7 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
               sender: entry.sender,
               ...(entry.presentation ? { presentation: entry.presentation } : {}),
               coordinatorId: coordinator.id,
+              slotId: entry.id,
             });
             const pendingInputId =
               inserted.row?.id ??
@@ -724,6 +879,7 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
             .set({ drainedAt: dbNow(), dueAt: null })
             .where(eq(taskInputMailbox.id, entry.id));
         }
+        if (lane === "staged-forge") await wakeMailHead(tx, taskId);
         return events;
       });
       for (const event of publications) await publishInsertedTaskEvent(db, event);
@@ -737,7 +893,7 @@ async function drainClaim(db: AppDb, taskId: string, claim: MailboxClaim): Promi
 }
 
 /** Exhausted head entries must not strand later FIFO entries. No input is emitted on this path. */
-function exhaustedMailboxCandidates(db: AppDb) {
+function exhaustedMailboxCandidates(db: AppDb, lane: RoutingDeliveryLane) {
   return db
     .select()
     .from(taskInputMailbox)
@@ -745,15 +901,15 @@ function exhaustedMailboxCandidates(db: AppDb) {
       and(
         isNull(taskInputMailbox.drainedAt),
         isNotNull(taskInputMailbox.retryGaveUpAt),
-        scalarMailboxSql(),
+        mailboxLane(lane),
       ),
     )
     .orderBy(asc(taskInputMailbox.sequence))
     .limit(32);
 }
 
-async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
-  const entries = await exhaustedMailboxCandidates(db);
+async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): Promise<void> {
+  const entries = await exhaustedMailboxCandidates(db, lane);
   for (const entry of entries) {
     const deliveryId = entry.deliveryId;
     await db.transaction(async (tx) => {
@@ -765,7 +921,8 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
           eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
         )
         .where(eq(integrationInboxDeliveries.id, deliveryId));
-      if (origin && isStagedForgeDelivery(origin.inbox)) return;
+      if (origin && isStagedForgeDelivery(origin.inbox) !== (lane === "staged-forge")) return;
+      if (origin) await lockRemoteRouting(tx, origin.inbox);
       if (!origin) {
         await tx
           .update(taskInputMailbox)
@@ -804,7 +961,7 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
             eq(taskInputMailbox.id, entry.id),
             isNull(taskInputMailbox.drainedAt),
             isNotNull(taskInputMailbox.retryGaveUpAt),
-            scalarMailboxSql(),
+            mailboxLane(lane),
           ),
         )
         .for("update");
@@ -822,17 +979,21 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
         .update(integrationInboxDeliveries)
         .set({ retryGaveUpAt: entry.retryGaveUpAt })
         .where(eq(integrationInboxDeliveries.id, deliveryId));
-      await tx
-        .update(taskInputMailbox)
-        .set({ drainedAt: dbNow(), dueAt: null })
-        .where(eq(taskInputMailbox.id, entry.id));
+      await retireParkedInput(tx, entry.deliveryId);
     });
   }
 }
 
-function mailboxClaimPredicate(taskId?: string, now?: Date | SQL) {
+function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?: Date | SQL) {
   // Seek from due/lease ranges, then verify the candidate's live FIFO head.
-  return sql`${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
+  // Admission commits the staged obligation with the slot. Parked slots
+  // have neither a due clock nor a lease; arming and locked drain check both
+  // delivery and pending state before making a slot runnable.
+  const eligible =
+    lane === "scalar"
+      ? sql`task_input_mailbox.presentation->'obligation' is null`
+      : sql`${mailboxLane(lane)} AND ${drainable}`;
+  return sql`${eligible} AND ${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
     ${taskId ? sql`AND ${taskInputMailbox.taskId} = ${taskId}` : sql``}`;
 }
 
@@ -841,13 +1002,21 @@ async function claimMailbox(
   db: AppDb,
   options: { limit: number; now?: Date },
   source: DueClaim<typeof taskInputMailbox> | { taskId: string },
+  lane: RoutingDeliveryLane = "scalar",
 ) {
-  await reconcileExhaustedMailbox(db);
+  await reconcileExhaustedMailbox(db, lane);
+  if (lane === "staged-forge") {
+    await db.execute(sql`update task_input_mailbox set due_at=${dbNow()} where id in (
+      select m.id from task_input_mailbox m join task_states s on s.task_id=m.task_id
+      where s.phase not in ('setup','closed') and m.drained_at is null and m.due_at is null
+      and exists(select from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=m.delivery_id and d.status='settled' and i.access_target#>>'{frozen,mode}'='remote_ingress')
+      order by m.sequence limit 32) and drained_at is null and due_at is null and ${drainable}`);
+  }
   if ("taskId" in source)
     return claimDueRows(db, {
       ...integrationMailboxColumns,
       ...options,
-      extraPredicate: mailboxClaimPredicate(source.taskId, options.now),
+      extraPredicate: mailboxClaimPredicate(lane, source.taskId, options.now),
     });
   return claimDueRows(db, source, options);
 }
@@ -887,12 +1056,20 @@ async function mailboxWorkerBoundary<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-export function createIntegrationMailboxJob(db: AppDb): DueWorkJob<MailboxEntry> {
+/** @public Explicit converted worker; no registration on the scalar boot path. */
+export function createStagedForgeMailboxJob(db: AppDb) {
+  return mailboxJob(db, "staged-forge");
+}
+export function createIntegrationMailboxJob(db: AppDb) {
+  return mailboxJob(db, "scalar");
+}
+function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEntry> {
+  const name = lane === "scalar" ? "integration-mailbox-drain" : "staged-forge-mailbox";
   const claim = defineDueClaim({
     ...integrationMailboxColumns,
     directRangeClaim: true,
-    name: "integration-mailbox-drain",
-    extraPredicate: (now) => mailboxClaimPredicate(undefined, now),
+    name,
+    extraPredicate: (now) => mailboxClaimPredicate(lane, undefined, now),
   });
   return {
     planCases: () => [
@@ -901,19 +1078,24 @@ export function createIntegrationMailboxJob(db: AppDb): DueWorkJob<MailboxEntry>
         selectiveOn: [...(item.selectiveOn ?? []), "task_input_mailbox.sequence"],
       })),
       {
-        key: "integration-mailbox-drain:exhausted",
-        build: (owner) => exhaustedMailboxCandidates(owner).getSQL(),
+        key: `${name}:exhausted`,
+        build: (owner) => exhaustedMailboxCandidates(owner, lane).getSQL(),
         exactEligibilityIndex: "task_input_mailbox_exhausted_idx",
       },
     ],
-    name: "integration-mailbox-drain",
+    name,
     pollMs: 1000,
     concurrency: 4,
-    claim: (_db, options) => mailboxWorkerBoundary(() => claimMailbox(db, options, claim)),
+    claim: (_db, options) => mailboxWorkerBoundary(() => claimMailbox(db, options, claim, lane)),
     run: (entry) =>
       mailboxWorkerBoundary(async () => {
         try {
-          await drainClaim(db, entry.taskId, { id: entry.id, claimToken: entry.claimToken ?? "" });
+          await drainClaim(
+            db,
+            entry.taskId,
+            { id: entry.id, claimToken: entry.claimToken ?? "" },
+            lane,
+          );
         } catch (error) {
           const report =
             error instanceof RoutingDeferred ? routingExternalReport(error.external) : undefined;

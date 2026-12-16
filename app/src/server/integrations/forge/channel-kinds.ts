@@ -10,7 +10,7 @@ import { assertSendAuthorityProof } from "../routing/registry";
 import {
   forgeAuthorityKind,
   forgeConversationKey,
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeLogicalCoordinates,
   type ForgeProvider,
 } from "./contracts";
@@ -27,7 +27,7 @@ export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinati
   const key =
     input.subject === "connection_user"
       ? input.connection.connectionKey
-      : forgeCoordinatesSchema.parse(
+      : forgeSendCoordinatesSchema.parse(
           input.subject === "task_channel"
             ? input.channelRow.coordinates
             : input.destination.coordinates,
