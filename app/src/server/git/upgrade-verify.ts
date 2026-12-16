@@ -237,8 +237,11 @@ async function finish(tx: Tx, scope: UpgradeScope, result: Outcome, start: numbe
   delete state.until;
   delete state.verifiedAt;
   state.status = result.status;
-  if (result.status === "retry" && result.retryAfterMs !== undefined)
-    state.until = (await observerClock(tx)) + result.retryAfterMs;
+  if (
+    result.status === "retry" &&
+    (result.retryAfterMs !== undefined || scope.source === "github_app")
+  )
+    state.until = (await observerClock(tx)) + (result.retryAfterMs ?? 60_000);
   if (result.status === "verified") {
     if (result.pat) {
       await settlePat(tx, input, project, result.pat, at);
@@ -394,12 +397,14 @@ async function verifyOne(
         return { status: "retry", retryAfterMs: 60_000 };
       if (error instanceof GithubAppApiError && error.retryAfterMs !== null)
         return { status: "retry", retryAfterMs: error.retryAfterMs };
-      return {
-        status:
-          error instanceof GitProviderError && [401, 403, 404, 422].includes(error.statusCode ?? 0)
-            ? "denied"
-            : "retry",
-      };
+      const status =
+        error instanceof GithubAppApiError
+          ? error.status
+          : error instanceof GitProviderError
+            ? error.statusCode
+            : null;
+      if ([401, 403, 404, 422].includes(status ?? 0)) return { status: "denied" };
+      return { status: "retry" };
     },
   );
   const settled = await db.transaction((tx) => finish(tx, scope, result, start, at));

@@ -379,6 +379,26 @@ describe("InAppForgeTokenMinter", () => {
     });
   });
 
+  it("distinguishes incomplete installation replies from confirmed denials", async () => {
+    const { minter } = minterWith([
+      ...[401, 403, 404, 422].map(
+        (status) => () => new Response("short", { status, headers: { "content-length": "80" } }),
+      ),
+      () => Response.json({ message: "Forbidden" }, { status: 403 }),
+      () => new Response(null, { status: 404 }),
+    ]);
+    for (const status of [401, 403, 404, 422])
+      await expect(minter.getInstallation(7)).rejects.toMatchObject({
+        status,
+        retryAfterMs: 60000,
+      });
+    await expect(minter.getInstallation(7)).rejects.toMatchObject({
+      status: 403,
+      retryAfterMs: null,
+    });
+    await expect(minter.getInstallation(7)).resolves.toBeNull();
+  });
+
   it("keeps interrupted 403 mint responses retryable without exposing stream failures", async () => {
     const headers = { "x-ratelimit-remaining": "15" };
     const { minter } = minterWith([

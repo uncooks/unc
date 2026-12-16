@@ -2,9 +2,8 @@ import { sealTestSecret } from "../helpers/secrets";
 import { gitTokenBinding, gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import * as minters from "@/server/git/forge-token-minter";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
-import { GithubAppApiError } from "@/server/git/github-app/client";
 import { observerClock } from "@/server/git/observer-inventory";
 import { checkUpgrade } from "@/server/git/upgrade-state";
 import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
@@ -37,7 +36,7 @@ import { resolveGitCredential } from "@/server/git/credentials";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -576,9 +575,17 @@ describePostgres("migration runner", () => {
     const { id: accountId } = await seedAccount(db, { slug: "native" });
     const old = "2025-01-01T00:00:00Z";
     const permissions = { contents: "write", workflows: "write", metadata: "read" };
-    for (const id of ["bot", "denied", "app", "revoked", "refused"]) {
+    for (const id of ["bot", "denied", "app", "revoked", "refused", "blocked"]) {
       const bot = id === "bot" || id === "denied";
-      const repoId = bot ? "40" : id === "app" ? "42" : id === "revoked" ? "43" : "44";
+      const repoId = bot
+        ? "40"
+        : id === "app"
+          ? "42"
+          : id === "revoked"
+            ? "43"
+            : id === "refused"
+              ? "44"
+              : "45";
       await db.insert(projects).values({
         id,
         slug: id,
@@ -645,18 +652,49 @@ describePostgres("migration runner", () => {
       vi.spyOn(connection, "readyRuntimeSessions").mockReturnValue([
         { runtimeId: "runtime", connectionId: "session", activeConnectionSeq: 1 },
       ]);
-      const minter = getForgeTokenMinter();
-      vi.spyOn(minter, "getInstallation").mockImplementation(async (id, _signal, fence) => {
-        await fence?.(() => undefined);
-        return {
-          id,
-          targetLogin: "team",
-          targetType: "Organization",
-          repositorySelection: "selected",
-          suspendedAt: null,
-          permissions: id === 43 ? {} : permissions,
-        };
+      const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+        format: "pem",
+        type: "pkcs1",
       });
+      const sends: string[] = [];
+      let step = "GET";
+      let reply: (() => Response) | undefined;
+      const makeMinter = () =>
+        new minters.InAppForgeTokenMinter({
+          loadCredentials: async () => ({
+            source: "db",
+            appId: 1,
+            slug: "app",
+            clientId: "test",
+            clientSecret: "test",
+            privateKey,
+            webhookSecret: null,
+          }),
+          fetch: async (url, init) => {
+            const id = Number(url.split("/")[5]);
+            const method = init.method;
+            sends.push(String(method) + ":" + String(id));
+            if (id === 45 || (id === 44 && method === "POST"))
+              return Response.json({ message: "Forbidden" }, { status: 403 });
+            if (id === 42 && step === method && reply) return reply();
+            return method === "GET"
+              ? Response.json({
+                  id,
+                  account: { login: "team", type: "Organization" },
+                  repository_selection: "selected",
+                  suspended_at: null,
+                  permissions: id === 43 ? {} : permissions,
+                })
+              : Response.json({
+                  token: "synthetic",
+                  expires_at: new Date(Date.now() + 300000).toISOString(),
+                  permissions,
+                  repositories: [{ id }],
+                  repository_selection: "selected",
+                });
+          },
+        });
+      const minter = vi.spyOn(minters, "getForgeTokenMinter").mockReturnValue(makeMinter());
       const readApp = async () => {
         const [row] = await db
           .select()
@@ -666,22 +704,6 @@ describePostgres("migration runner", () => {
       };
       const source = (await readApp())?.source;
       expect(source).toMatchObject({ kind: "github_app", id: "app" });
-      const appMints: (typeof source)[] = [];
-      vi.spyOn(minter, "mintInstallationToken").mockImplementation(async (id, options) => {
-        await options?.mintFence?.(() => undefined);
-        if (id === 42) {
-          appMints.push((await readApp())?.source);
-          if (appMints.length === 1) throw new GithubAppApiError("mint", 403, 120_000);
-        }
-        if (id === 44) throw new GithubAppApiError("mint", 403);
-        return {
-          token: "synthetic",
-          expiresAt: new Date(Date.now() + 300000),
-          permissions,
-          repositoryIds: [id],
-          repositorySelection: "selected",
-        };
-      });
       const appRead = vi
         .spyOn(RuntimeGitProvider.prototype, "verifySavedApp")
         .mockRejectedValueOnce(new GitProviderRateLimitedError("throttled", 403))
@@ -701,19 +723,62 @@ describePostgres("migration runner", () => {
           expiresAt: null,
           membershipExpiresAt: null,
         });
-      const beforeProbe = await db.transaction(observerClock);
-      await verifyUpgradeConnections(db);
-      const throttled = await readApp();
-      expect(throttled).toMatchObject({ status: "retry", source });
-      expect(throttled?.until).toBeGreaterThanOrEqual(beforeProbe + 120_000);
-      await verifyUpgradeConnections(db);
-      expect(appMints).toEqual([source]);
-      expect(appRead).not.toHaveBeenCalled();
       const expireWait = () =>
         client.query(
           "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id='app'",
         );
-      await expireWait();
+      const failures = [
+        {
+          ms: 60000,
+          send: () => {
+            throw new Error("transport dropped");
+          },
+        },
+        {
+          ms: 60000,
+          send: () => new Response("short", { status: 404, headers: { "content-length": "60" } }),
+        },
+        {
+          ms: 60000,
+          send: () =>
+            new Response(
+              new ReadableStream({
+                start(c) {
+                  c.error(new Error("broken"));
+                },
+              }),
+            ),
+        },
+        {
+          ms: 120000,
+          send: () => new Response(null, { status: 403, headers: { "retry-after": "120" } }),
+        },
+      ];
+      for (step of ["GET", "POST"]) {
+        for (const failure of failures) {
+          reply = failure.send;
+          const at = await db.transaction(observerClock);
+          await verifyUpgradeConnections(db);
+          const held = await readApp();
+          expect(held).toMatchObject({ status: "retry", source });
+          expect(held?.until).toBeGreaterThanOrEqual(at + failure.ms);
+          expect(held?.attempt).toBeUndefined();
+          expect(held?.mint).toBeUndefined();
+          expect(sends.filter((s) => s.endsWith(":42")).at(-1)).toBe(step + ":42");
+          const count = sends.length;
+          minter.mockReturnValue(makeMinter());
+          const pool = new Pool({ connectionString: databaseUrl });
+          try {
+            await verifyUpgradeConnections(drizzle({ client: pool, relations: appRelations }));
+          } finally {
+            await pool.end();
+          }
+          expect(sends).toHaveLength(count);
+          expect(appRead).not.toHaveBeenCalled();
+          await expireWait();
+        }
+      }
+      reply = undefined;
       const beforeRead = await db.transaction(observerClock);
       await verifyUpgradeConnections(db);
       const limitedRead = await readApp();
@@ -722,15 +787,19 @@ describePostgres("migration runner", () => {
       expect(limitedRead?.mint).toBeUndefined();
       expect(limitedRead?.attempt).toBeUndefined();
       await verifyUpgradeConnections(db);
-      expect(appMints).toEqual([source, source]);
       expect(appRead.mock.calls).toEqual([["42"]]);
       await expireWait();
       await verifyUpgradeConnections(db);
       const states = await db.select().from(projects).orderBy(projects.id);
-      expect(appMints).toEqual([source, source, source]);
+      expect(sends.filter((s) => s.endsWith(":44") || s.endsWith(":45")).sort()).toEqual([
+        "GET:44",
+        "GET:45",
+        "POST:44",
+      ]);
       expect(states[0]?.gitUpgrade?.source?.id).toBe(source?.id);
       expect(states.map((r) => [r.id, r.gitUpgrade?.status])).toEqual([
         ["app", "verified"],
+        ["blocked", "denied"],
         ["bot", "verified"],
         ["denied", "unavailable"],
         ["refused", "denied"],
@@ -738,8 +807,8 @@ describePostgres("migration runner", () => {
       ]);
       expect(states[0]?.gitUpgrade?.source?.kind).toBe("github_app");
       expect(await slots()).toEqual(fallback);
-      expect(states[1]?.gitUpgrade).toMatchObject({ hook: true, source: { kind: "gitlab_bot" } });
-      expect(states[1]?.webhookBotDenied).toMatchObject({
+      expect(states[2]?.gitUpgrade).toMatchObject({ hook: true, source: { kind: "gitlab_bot" } });
+      expect(states[2]?.webhookBotDenied).toMatchObject({
         integrationId: "bot-901-gitlab.example",
       });
       expect(appRead.mock.calls).toEqual([["42"], ["42"]]);

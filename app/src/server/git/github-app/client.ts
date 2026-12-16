@@ -2,7 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
-import { BoundedBodyError, readBoundedRequestBody } from "@/server/api/bounded-body";
+import { readBoundedRequestBody } from "@/server/api/bounded-body";
 import { forgeOAuthFetchOptions } from "@/server/auth/forge-oauth-endpoints";
 import { fencedSend, type SendFence, type PublicFetchOptions } from "@/server/network/public-fetch";
 import type { GithubAppCredentials } from "./config";
@@ -35,24 +35,28 @@ export class GithubAppNotConfiguredError extends Error {
   }
 }
 
-// An interrupted read cannot rule out a message-only secondary limit.
-async function retryForbidden(response: Response): Promise<boolean> {
-  let body: string;
+// A status alone cannot distinguish a refusal from an interrupted reply.
+async function readReply(response: Response, operation: string) {
   try {
-    body = await readBoundedRequestBody(response, {
-      maxBytes: 16 * 1024,
+    const body = await readBoundedRequestBody(response, {
+      maxBytes: GITHUB_APP_MAX_BODY_BYTES,
       timeoutMs: REQUEST_TIMEOUT_MS,
     });
-  } catch (error) {
-    return !(error instanceof BoundedBodyError && error.reason === "too_large");
+    const length = response.headers.get("content-length");
+    if (
+      length === null ||
+      response.headers.has("content-encoding") ||
+      Buffer.byteLength(body) === Number(length)
+    )
+      return body;
+  } catch {
+    // Do not retain response or stream details.
   }
-  const length = response.headers.get("content-length");
-  if (
-    length !== null &&
-    !response.headers.has("content-encoding") &&
-    Buffer.byteLength(body) < Number(length)
-  )
-    return true;
+  throw new GithubAppApiError(operation, response.status, 60_000);
+}
+
+function secondaryLimit(body: string): boolean {
+  if (Buffer.byteLength(body) > 16 * 1024) return false;
   try {
     const result = z.object({ message: z.string() }).safeParse(JSON.parse(body));
     return result.success && /secondary rate limit/i.test(result.data.message);
@@ -62,12 +66,12 @@ async function retryForbidden(response: Response): Promise<boolean> {
 }
 
 // Only retain the wait duration, never the response headers or body.
-async function throttleDelay(response: Response, now: number): Promise<number | null> {
+function throttleDelay(response: Response, now: number): number | null {
   const { status, headers } = response;
   if (status !== 403 && status !== 429) return null;
   const exhausted = headers.get("x-ratelimit-remaining") === "0";
   const retry = headers.get("retry-after");
-  if (status === 403 && !exhausted && !retry && !(await retryForbidden(response))) return null;
+  if (status === 403 && !exhausted && !retry) return null;
   const date = Date.parse(headers.get("date") ?? "");
   const base = Number.isFinite(date) ? date : now;
   const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1000 - base : 0;
@@ -287,26 +291,29 @@ export class GithubAppClient {
     signal?: AbortSignal,
     fence?: SendFence,
   ) {
-    let response = await this.send(method, path, body, signal, fence);
+    const request = async () => {
+      const response = await this.send(method, path, body, signal, fence);
+      const delay = throttleDelay(response, this.now());
+      if (delay !== null) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new GithubAppApiError(operation, response.status, delay);
+      }
+      return { response, text: await readReply(response, operation) };
+    };
+    let { response, text } = await request();
     if (response.status === 401) {
       const serverMs = Date.parse(response.headers.get("date") ?? "");
       if (Number.isFinite(serverMs)) {
         const offset = Math.round((serverMs - this.now()) / 1000);
         if (Math.abs(offset) > GITHUB_APP_CLOCK_SKEW_RETRY_SECONDS) {
           this.clockOffsetSeconds = offset;
-          await response.body?.cancel();
-          response = await this.send(method, path, body, signal, fence);
+          ({ response, text } = await request());
         }
       }
     }
     if (!response.ok) {
-      const retryAfterMs = await throttleDelay(response, this.now());
-      if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
+      const retryAfterMs = response.status === 403 && secondaryLimit(text) ? 60_000 : null;
       throw new GithubAppApiError(operation, response.status, retryAfterMs);
-    }
-    const text = await response.text();
-    if (Buffer.byteLength(text) > GITHUB_APP_MAX_BODY_BYTES) {
-      throw new GithubAppApiError(operation, response.status);
     }
     return {
       json: text.length === 0 ? null : jsonValueSchema.parse(JSON.parse(text)),
@@ -332,7 +339,8 @@ export class GithubAppClient {
       );
       return parseGithubAppInstallation(json);
     } catch (error) {
-      if (error instanceof GithubAppApiError && error.status === 404) return null;
+      if (error instanceof GithubAppApiError && error.status === 404 && error.retryAfterMs === null)
+        return null;
       throw error;
     }
   }

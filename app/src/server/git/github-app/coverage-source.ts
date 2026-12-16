@@ -71,8 +71,7 @@ export async function mintCoverageInstallationToken(
       scope.runId === upgradeRun() &&
       !!mintFence &&
       scope.forgeRepoId === String(input.repoId);
-    if (heldUpgrade && error instanceof GithubAppApiError && error.retryAfterMs !== null)
-      throw error;
+    if (heldUpgrade && error instanceof GithubAppApiError) throw error;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
       const heldSigning =
