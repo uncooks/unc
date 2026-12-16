@@ -1,3 +1,6 @@
+import { saveStableBranch } from "../helpers/remote-branch-edit";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { commitGitSync } from "@/server/engine/git-sync-action";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
@@ -244,6 +247,88 @@ describe("git actions for a parked coordinator", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each([
+    ["before send", false],
+    ["after fetch", false],
+    ["before send", true],
+    ["after fetch", true],
+  ] as const)(
+    "checks default freshness %s only for blank amendments (blank: %s)",
+    async (timing, blank) => {
+      const { db, pglite } = await createTestDatabase();
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      try {
+        const { s, project, runtimeId } = await parked(db, blank ? "goal" : "regular");
+        await connectTestRuntime(db, runtimeId);
+        const { remote } = await pinRepository(db, s);
+        const [task] = await db
+          .update(tasks)
+          .set({ baseBranch: "main" })
+          .where(eq(tasks.id, s.taskId))
+          .returning();
+        if (!task) throw new Error("Missing task");
+        const opts = {
+          project,
+          task,
+          userId: s.userId,
+          requestId: ulid(),
+          ...(blank ? { proposedBaseBranch: null } : {}),
+        };
+        const save = () => saveStableBranch(db, s.userId, remote);
+        const sent: string[] = [];
+        const expectFetch = (edit: boolean) =>
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+            if (edit && timing === "before send") await save();
+            const ack = await acceptRuntimeCommand(...args);
+            const command = args[1];
+            if (command.type !== "FetchRepo" || !command.branch)
+              throw new Error("Expected pinned fetch");
+            expect(command).toMatchObject(FIXTURE_GIT_ROUTE);
+            sent.push(command.branch);
+            if (edit && timing === "after fetch") await save();
+            return ack;
+          });
+        expectFetch(true);
+        const inputs = () =>
+          db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id));
+        const receipts = () =>
+          db
+            .select()
+            .from(events)
+            .where(and(eq(events.taskId, task.id), eq(events.eventType, "UserChat")));
+        const current = async () =>
+          (await db.select().from(tasks).where(eq(tasks.id, task.id)))[0]?.baseBranch;
+        if (blank) {
+          await expect(commitGitSync(db, opts)).rejects.toMatchObject({ code: "CONFLICT" });
+          expect(sent).toEqual(timing === "before send" ? [] : ["main"]);
+          expect(await current()).toBe("main");
+          expect(await receipts()).toHaveLength(0);
+          expect(await inputs()).toHaveLength(0);
+          expectFetch(false);
+        }
+        const baseBranch = blank ? "stable/v2" : "main";
+        for (let i = 0; i < 2; i++)
+          await expect(commitGitSync(db, opts)).resolves.toMatchObject({ baseBranch });
+        expect(sent).toEqual(
+          blank && timing === "after fetch" ? ["main", baseBranch] : [baseBranch],
+        );
+        expect(
+          vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.filter(([, command]) => command.type === "FetchRepo"),
+        ).toHaveLength(blank ? 2 : 1);
+        expect(await current()).toBe(baseBranch);
+        expect(await receipts()).toMatchObject([{ payload: { gitSync: { baseBranch } } }]);
+        const queued = await inputs();
+        expect(queued).toHaveLength(1);
+        expect(queued[0]?.payload).toContain("origin/" + baseBranch);
+      } finally {
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("persists an amended goal base after the parked coordinator input is queued", async () => {
     const { db, pglite } = await createTestDatabase();

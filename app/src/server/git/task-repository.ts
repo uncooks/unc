@@ -199,6 +199,12 @@ function ownerForRemote(row: Remote) {
   return { accountId: row.accountId, projectId: row.projectId };
 }
 
+/** Existing work owns its saved base, not the default offered for new selections. */
+export function taskRepositoryIdentity(selected: TaskExecutionRepository) {
+  if (selected.kind !== "pinned") return selected;
+  return { ...selected, remoteDefaultBranch: undefined };
+}
+
 /** @public Caller already owns project SHARE and the current task row. */
 export async function assertLockedTaskExecutionRepository(
   tx: Tx,

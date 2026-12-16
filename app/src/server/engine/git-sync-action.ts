@@ -22,6 +22,7 @@ import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publica
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
   readTaskExecutionRepository,
+  taskRepositoryIdentity,
   pinnedRepositoryMatchesSnapshot,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
@@ -110,6 +111,7 @@ const ownerWitnessSchema = z.strictObject({
   agentId: z.number().int(),
   coordinatorIdentity: z.string(),
   repositoryIdentity: z.string(),
+  consumedDefault: z.string().optional(),
   legacyProjectIdentity: z.string().nullable(),
   userId: z.string().nullable(),
 });
@@ -139,7 +141,11 @@ async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent
       throw new ProjectRepositoryMismatchError();
     throw error;
   });
-  if (hashTaskStatePayload(selected) !== witness.repositoryIdentity)
+  if (
+    hashTaskStatePayload(taskRepositoryIdentity(selected)) !== witness.repositoryIdentity ||
+    (witness.consumedDefault !== undefined &&
+      (selected.kind !== "pinned" || selected.remoteDefaultBranch !== witness.consumedDefault))
+  )
     throw new ProjectRepositoryMismatchError();
   const [coord] = await tx
     .select()
@@ -213,7 +219,7 @@ async function prepare(
     agentId: coord.id,
     taskIdentity: taskIdentity(task),
     coordinatorIdentity: coordinatorIdentity(coord),
-    repositoryIdentity: hashTaskStatePayload(selected),
+    repositoryIdentity: hashTaskStatePayload(taskRepositoryIdentity(selected)),
     userId,
     legacyProjectIdentity: selected.kind === "legacy" ? legacyProjectIdentity(project) : null,
   };
@@ -397,6 +403,9 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
   if (replay !== null) return { task, baseBranch: replay };
 
   const target = await prepare(db, project, task, userId, requestId);
+  // Only a blank amendment selects a new base from the live remote default.
+  if (opts.proposedBaseBranch === null && target.selected.kind === "pinned")
+    target.witness.consumedDefault = target.selected.remoteDefaultBranch;
   const localGoal = task.codeTarget === null && task.goalTaskId !== null ? task.goalTaskId : null;
   const defaultBranch =
     target.selected.kind === "pinned" ? target.selected.remoteDefaultBranch : target.legacyDefault;
