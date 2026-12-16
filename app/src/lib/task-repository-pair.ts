@@ -1,4 +1,5 @@
 import type { inferRouterOutputs } from "@trpc/server";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { getRepoBlobUrl } from "@/lib/repo-blob-url";
 import type { AppRouter } from "@/server/trpc/router";
 
@@ -38,6 +39,26 @@ export function repositoryErrorCode(error: object | null | undefined): string | 
     typeof data.code === "string"
     ? data.code
     : undefined;
+}
+
+/**
+ * Answers a scoped read would only get again: a refusal, a push policy, a
+ * pair or revision the server no longer has. Retrying them delays what the
+ * row shows and asks the provider for nothing new.
+ */
+const SETTLED_READ_CODES = new Set([
+  "BAD_REQUEST",
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "PRECONDITION_FAILED",
+  "CONFLICT",
+]);
+
+/** The retry policy of scoped repository reads: transient failures only, three times. */
+export function retryRepositoryRead(failures: number, error: object): boolean {
+  const code = repositoryErrorCode(error);
+  return failures < 3 && (code === undefined || !SETTLED_READ_CODES.has(code));
 }
 
 export function samePair(a: RepositoryPair | null, b: RepositoryPair | null): boolean {
@@ -170,6 +191,37 @@ export function repositoryResponseMatches(
     response.remoteId === pair.remoteId &&
     response.baseBranch === pair.baseBranch
   );
+}
+
+/** One scoped read's latest state, as a TanStack query reports it. */
+export interface RepositoryReadState {
+  data: object | undefined;
+  error: { message: string } | null;
+  dataUpdatedAt: number;
+  errorUpdatedAt: number;
+}
+
+/**
+ * What a scoped read's latest answer says about access to `pair`: granted,
+ * refused, or nothing. A timeout or a stale card revision says nothing. A
+ * branch that requires signed commits is a push policy the provider could
+ * only report on a readable repository: it holds Go back through the branch
+ * check, and grants access.
+ */
+export function repositoryAccessAnswer(
+  read: RepositoryReadState,
+  pair: RepositoryPair,
+): { at: number; granted: boolean; message: string | null } | null {
+  if (read.error) {
+    const code = repositoryErrorCode(read.error);
+    if (code === "TIMEOUT" || code === "CONFLICT") return null;
+    if (read.error.message === signedCommitsBaseMessage(pair.baseBranch))
+      return { at: read.errorUpdatedAt, granted: true, message: null };
+    return { at: read.errorUpdatedAt, granted: false, message: read.error.message };
+  }
+  return repositoryResponseMatches(read.data, pair)
+    ? { at: read.dataUpdatedAt, granted: true, message: null }
+    : null;
 }
 
 /**

@@ -28,6 +28,7 @@ const fakes = vi.hoisted(() => ({
   branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => object>(),
   treeQuery: vi.fn<(input: object, options: { enabled: boolean }) => object>(),
   resetTree: vi.fn<(input: object) => Promise<void>>(),
+  cancelCheck: vi.fn<(input: object) => Promise<void>>(),
 }));
 
 vi.mock("react", async (original) => {
@@ -151,7 +152,7 @@ vi.mock("@/components/providers", () => {
         project: {
           checkBranchExists: {
             fetch: (input: BranchCheckInput) => fakes.checkBranch(input),
-            cancel: () => Promise.resolve(),
+            cancel: (input?: object) => (input ? fakes.cancelCheck(input) : Promise.resolve()),
           },
           listRepoFiles: { reset: (input: object) => fakes.resetTree(input) },
         },
@@ -172,7 +173,7 @@ vi.mock("@/components/providers", () => {
             isPlaceholderData: false,
             isError: repo.failed,
             dataUpdatedAt: repo.updatedAt,
-            fetchStatus: "idle",
+            fetchStatus: repo.fetching ? "fetching" : "idle",
             refetch: () => readSetupAgain(),
           }),
         },
@@ -260,6 +261,8 @@ import {
   REPOSITORY_NOT_READY,
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
+  repositoryAccessAnswer,
+  retryRepositoryRead,
   type RepositoryPairDraft,
   type RepositorySetup,
 } from "@/lib/task-repository-pair";
@@ -379,6 +382,8 @@ const repo = {
   cached: legacySetup as RepositorySetup | undefined,
   /** The last refetch failed; the cache keeps its previous answer. */
   failed: false,
+  /** A read is in flight. */
+  fetching: false,
   updatedAt: 1,
   branches: new Set<string>(),
 };
@@ -421,6 +426,7 @@ beforeEach(() => {
   repo.server = legacySetup;
   repo.cached = legacySetup;
   repo.failed = false;
+  repo.fetching = false;
   repo.updatedAt = 1;
   repo.branches = new Set([
     "r-origin:main",
@@ -436,8 +442,13 @@ beforeEach(() => {
       : Promise.resolve(checkAnswer(input)),
   );
   fakes.branchQuery.mockImplementation((input: BranchCheckInput, { enabled }) =>
-    enabled && input.scope ? { data: checkAnswer(input) } : {},
+    enabled && input.scope
+      ? { data: checkAnswer(input), dataUpdatedAt: 1, errorUpdatedAt: 0 }
+      : { dataUpdatedAt: 0, errorUpdatedAt: 0 },
   );
+  fakes.treeQuery.mockImplementation(() => ({ dataUpdatedAt: 0, errorUpdatedAt: 0 }));
+  fakes.cancelCheck.mockResolvedValue(undefined);
+  fakes.resetTree.mockResolvedValue(undefined);
   fakes.update.mockImplementation(
     (input: TaskSetupFieldUpdate & { deliverable?: "code" | "answer"; baseBranch?: string }) => {
       if (input.deliverable === "code") task = { ...task, deliveryCode: "required" };
@@ -1584,6 +1595,7 @@ describe("repository pair in a project with remotes", () => {
     remotes: { id: string }[];
     value: RepositoryPairDraft;
     disabled: boolean;
+    held: boolean;
     invalid: boolean;
     onOpen: () => void;
     onChange: (next: RepositoryPairDraft, typed: boolean) => void;
@@ -2291,15 +2303,16 @@ describe("repository pair in a project with remotes", () => {
     await ui.advance();
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-origin", branch: "main" },
-      disabled: true,
+      disabled: false,
+      held: true,
     });
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
     serveRepository({ ...convertedSetup, remotes: [originRemote] });
     await ui.advance();
-    expect(ui.branch().disabled).toBe(true);
+    expect(ui.branch()).toMatchObject({ disabled: false, held: true });
     repo.failed = false;
     await ui.advance();
-    expect(ui.branch().disabled).toBe(false);
+    expect(ui.branch()).toMatchObject({ disabled: false, held: false });
   });
 
   it("asks the provider again at Go over a cached positive check", async () => {
@@ -2415,7 +2428,8 @@ describe("repository pair in a project with remotes", () => {
     await ui.advance();
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-another", branch: "release/next" },
-      disabled: true,
+      disabled: false,
+      held: true,
     });
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
     const unverified = ui.pick("task-setup-base-branch-unverified");
@@ -2432,6 +2446,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-another", branch: "release/next" },
       disabled: false,
+      held: false,
     });
   });
 
@@ -2450,7 +2465,7 @@ describe("repository pair in a project with remotes", () => {
     expect(repo.cached).toMatchObject({ remoteId: "r-origin", cardChangeSeq: 5 });
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-another", branch: "main" },
-      disabled: true,
+      held: true,
     });
     expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
     repo.failed = false;
@@ -2459,6 +2474,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-another", branch: "main" },
       disabled: false,
+      held: false,
     });
   });
 
@@ -2485,60 +2501,188 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.update.mock.calls).toEqual([pairWrite("develop", 5, "r-origin")]);
   });
 
-  it("withdraws file links on a refused read of the saved pair until a later read succeeds", async () => {
-    serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "main" });
+  describe("access to the saved pair", () => {
     const live = { webUrl: "https://github.com/org/another", ref: "main" };
     const answer = { exists: true, remoteId: "r-another", baseBranch: "main" };
-    const recheck = vi.fn(() => Promise.resolve());
-    let check: object = { data: answer, dataUpdatedAt: 1 };
-    fakes.branchQuery.mockImplementation((_input, { enabled }) =>
-      enabled ? { ...check, refetch: recheck } : {},
-    );
     const listed = { files: [{ path: "README.md" }], remoteId: "r-another", baseBranch: "main" };
-    fakes.treeQuery.mockImplementation(() => ({ data: listed, dataUpdatedAt: 1 }));
+    const treeInput = {
+      projectId: scope.projectId,
+      scope: { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" },
+      ref: "main",
+    };
+    const checkInput = { projectId: scope.projectId, branch: "main", scope: treeInput.scope };
+    /** The branch check and the # tree as the page observes them; each read is a step. */
+    function reads() {
+      const recheck = vi.fn(() => Promise.resolve());
+      const state = {
+        check: { data: answer, dataUpdatedAt: 1, errorUpdatedAt: 0 } as object,
+        tree: { dataUpdatedAt: 0, errorUpdatedAt: 0 } as object,
+      };
+      fakes.branchQuery.mockImplementation((_input, { enabled }) =>
+        enabled ? { ...state.check, refetch: recheck } : {},
+      );
+      fakes.treeQuery.mockImplementation(() => state.tree);
+      return { state, recheck };
+    }
+    const refused = (code: string, at: number, message = "The provider refused access") => ({
+      data: answer,
+      dataUpdatedAt: 1,
+      error: rpcError(code, message),
+      errorUpdatedAt: at,
+    });
+
+    beforeEach(() => {
+      serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "main" });
+    });
+
+    it("withdraws links on a refusal until a later read succeeds", async () => {
+      const { state, recheck } = reads();
+      state.tree = { data: listed, dataUpdatedAt: 1, errorUpdatedAt: 0 };
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      // A timeout is advice: access still stands.
+      state.check = refused("TIMEOUT", 2);
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(fakes.resetTree).not.toHaveBeenCalled();
+      // The provider refuses the pair the setup still reports as ready: links
+      // go inert, Go is held back, and the tree listed before is dropped.
+      state.check = refused("BAD_REQUEST", 3);
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.message()).toBe("The provider refused access");
+      expect(fakes.resetTree.mock.calls).toEqual([[treeInput]]);
+      expect(recheck).not.toHaveBeenCalled();
+      // A tree listed after the refusal restores links, and checks the branch again.
+      state.tree = { data: listed, dataUpdatedAt: 4, errorUpdatedAt: 0 };
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(recheck).toHaveBeenCalledTimes(1);
+      state.check = { data: answer, dataUpdatedAt: 5, errorUpdatedAt: 3 };
+      await ui.advance();
+      expect(ui.goDisabled()).toBe(false);
+      // A refused tree refresh withdraws access again and cancels a check in flight.
+      state.tree = { ...refused("FORBIDDEN", 6), data: listed, dataUpdatedAt: 4 };
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      expect(ui.goDisabled()).toBe(true);
+      expect(fakes.cancelCheck.mock.calls).toEqual([[checkInput]]);
+      expect(fakes.resetTree).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops a tree still in flight at a refusal, even one never answered", async () => {
+      const { state } = reads();
+      state.tree = { dataUpdatedAt: 0, errorUpdatedAt: 0, fetchStatus: "fetching" };
+      const ui = pairUi();
+      await ui.settle();
+      state.check = refused("BAD_REQUEST", 3);
+      await ui.advance();
+      expect(fakes.resetTree.mock.calls).toEqual([[treeInput]]);
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    });
+
+    it("lets no answer from before a refusal grant access again", async () => {
+      const { state } = reads();
+      state.check = { dataUpdatedAt: 0, errorUpdatedAt: 0, fetchStatus: "fetching" };
+      const ui = pairUi();
+      await ui.settle();
+      // The tree is refused while the branch check is still in flight.
+      state.tree = refused("BAD_REQUEST", 3, "Tree refused");
+      await ui.advance();
+      expect(fakes.cancelCheck.mock.calls).toEqual([[checkInput]]);
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.message()).toBe("Tree refused");
+      // An answer stamped no later than the refusal grants nothing.
+      state.check = { data: answer, dataUpdatedAt: 3, errorUpdatedAt: 0 };
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      expect(ui.goDisabled()).toBe(true);
+      state.check = { data: answer, dataUpdatedAt: 4, errorUpdatedAt: 0 };
+      await ui.advance();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(ui.goDisabled()).toBe(false);
+    });
+
+    it("holds Go on a signed-commit rule while links and the listed tree stay", async () => {
+      const { state, recheck } = reads();
+      const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
+      state.check = refused("BAD_REQUEST", 2, signed);
+      state.tree = { data: listed, dataUpdatedAt: 3, errorUpdatedAt: 0 };
+      const ui = pairUi();
+      for (let pass = 0; pass < 5; pass += 1) await ui.settle();
+      expect(ui.message()).toBe(signed);
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(recheck).not.toHaveBeenCalled();
+      expect(fakes.resetTree).not.toHaveBeenCalled();
+      expect(fakes.cancelCheck).not.toHaveBeenCalled();
+    });
+
+    it("checks again once when a check and a tree disagree", async () => {
+      const { state, recheck } = reads();
+      state.check = refused("BAD_REQUEST", 2);
+      const ui = pairUi();
+      await ui.settle();
+      state.tree = { data: listed, dataUpdatedAt: 3, errorUpdatedAt: 0 };
+      await ui.advance();
+      expect(recheck).toHaveBeenCalledTimes(1);
+      // The check refuses again and the tree is listed again: no further check.
+      state.check = refused("BAD_REQUEST", 4);
+      await ui.advance();
+      expect(fakes.resetTree).toHaveBeenCalledTimes(2);
+      state.tree = { data: listed, dataUpdatedAt: 5, errorUpdatedAt: 0 };
+      for (let pass = 0; pass < 5; pass += 1) await ui.settle();
+      expect(recheck).toHaveBeenCalledTimes(1);
+      expect(fakes.resetTree).toHaveBeenCalledTimes(2);
+      expect(ui.goDisabled()).toBe(true);
+    });
+  });
+
+  it("keeps the pair, its open draft and its editor while a reset setup is read again", async () => {
+    serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
-    expect(ui.editor()).toMatchObject({ fileLinks: live });
-    // A timeout is advice: access still stands.
-    check = { data: answer, dataUpdatedAt: 1, error: rpcError("TIMEOUT"), errorUpdatedAt: 2 };
+    ui.pair().onOpen();
+    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" }, true);
     await ui.advance();
-    expect(ui.editor()).toMatchObject({ fileLinks: live });
-    expect(fakes.resetTree).not.toHaveBeenCalled();
-    // The provider refuses the pair the setup still reports as ready: links go
-    // inert, and the tree listed before the refusal is dropped from the picker.
-    check = { data: answer, dataUpdatedAt: 1, error: rpcError("BAD_REQUEST"), errorUpdatedAt: 3 };
+    // A reconnect resets the setup; the replacement read is in flight.
+    repo.cached = undefined;
+    repo.fetching = true;
     await ui.advance();
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-another", branch: "release/next" },
+      disabled: false,
+      held: false,
+    });
     expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-    expect(fakes.resetTree.mock.calls).toEqual([
-      [
-        {
-          projectId: scope.projectId,
-          scope: { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" },
-          ref: "main",
-        },
-      ],
-    ]);
-    expect(recheck).not.toHaveBeenCalled();
-    // A later tree answer for the pair restores it, and checks the branch again.
-    fakes.treeQuery.mockImplementation(() => ({
-      data: { files: [], remoteId: "r-another", baseBranch: "main" },
-      dataUpdatedAt: 4,
-    }));
-    await ui.advance();
-    expect(ui.editor()).toMatchObject({ fileLinks: live });
-    expect(recheck).toHaveBeenCalledTimes(1);
-    // Then a refused tree refresh withdraws it again; the picker hides that
-    // tree itself, so it is not dropped.
-    fakes.treeQuery.mockImplementation(() => ({
-      data: { files: [], remoteId: "r-another", baseBranch: "main" },
-      dataUpdatedAt: 4,
-      error: rpcError("FORBIDDEN"),
-      errorUpdatedAt: 5,
-    }));
-    await ui.advance();
-    expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-    expect(fakes.resetTree).toHaveBeenCalledTimes(1);
+    repo.fetching = false;
+    await serveSetup();
+    await ui.settle();
+    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "release/next" });
+    await ui.commit();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
   });
+
+  it.each(["no-url", "missing"] as const)(
+    "shows the row disabled with a retry when the first setup read fails and the project summary is %s",
+    async (summary) => {
+      projectSummary = summary;
+      serveRepository(convertedSetup);
+      repo.cached = undefined;
+      repo.failed = true;
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ disabled: true });
+      expect(ui.pick("task-setup-base-branch-unverified")).toBeDefined();
+      repo.failed = false;
+      await serveSetup();
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
+    },
+  );
 
   it("opens file references on the saved, confirmed pair only", async () => {
     serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "release/next" });
@@ -2871,5 +3015,47 @@ describe("project home Getting started", () => {
       tasks: false,
     });
     expect(allManagerSetupStepsDone({ ...none, tasks: true }, false)).toBe(true);
+  });
+});
+
+describe("scoped repository reads", () => {
+  const pair = { remoteId: "r-origin", baseBranch: "main" };
+  const read = (error: Error | null, data?: object) => ({
+    data,
+    error,
+    dataUpdatedAt: 1,
+    errorUpdatedAt: 2,
+  });
+
+  it("reads access from an answer: a policy grants, a refusal denies, a timeout says nothing", () => {
+    expect(repositoryAccessAnswer(read(null, { exists: true, ...pair }), pair)).toEqual({
+      at: 1,
+      granted: true,
+      message: null,
+    });
+    expect(repositoryAccessAnswer(read(null, { exists: true, ...pair, remoteId: "x" }), pair)).toBe(
+      null,
+    );
+    const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
+    expect(repositoryAccessAnswer(read(rpcError("BAD_REQUEST", signed)), pair)).toEqual({
+      at: 2,
+      granted: true,
+      message: null,
+    });
+    expect(repositoryAccessAnswer(read(rpcError("FORBIDDEN", "No access")), pair)).toEqual({
+      at: 2,
+      granted: false,
+      message: "No access",
+    });
+    expect(repositoryAccessAnswer(read(rpcError("TIMEOUT")), pair)).toBe(null);
+    expect(repositoryAccessAnswer(read(rpcError("CONFLICT")), pair)).toBe(null);
+  });
+
+  it("retries transient failures only", () => {
+    expect(retryRepositoryRead(0, rpcError("TIMEOUT"))).toBe(true);
+    expect(retryRepositoryRead(0, new Error("Failed to fetch"))).toBe(true);
+    expect(retryRepositoryRead(3, rpcError("TIMEOUT"))).toBe(false);
+    for (const code of ["BAD_REQUEST", "FORBIDDEN", "NOT_FOUND", "PRECONDITION_FAILED", "CONFLICT"])
+      expect(retryRepositoryRead(0, rpcError(code))).toBe(false);
   });
 });

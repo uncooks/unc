@@ -6,7 +6,11 @@ import { editorViewCtx } from "@milkdown/kit/core";
 import { SlashProvider } from "@milkdown/kit/plugin/slash";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { trpc } from "@/components/providers";
-import { repositoryResponseMatches, type RepositoryFileSource } from "@/lib/task-repository-pair";
+import {
+  repositoryResponseMatches,
+  retryRepositoryRead,
+  type RepositoryFileSource,
+} from "@/lib/task-repository-pair";
 import {
   isNoopViewUpdate,
   MenuDismissal,
@@ -161,7 +165,7 @@ export function MentionPopover({
     repoFiles
       ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
       : { projectId },
-    { enabled: referenceOpen && hasRepo },
+    { enabled: referenceOpen && hasRepo, ...(repoFiles ? { retry: retryRepositoryRead } : {}) },
   );
   // A scoped answer names the pair it listed; one for another pair is dropped,
   // and a refused refresh hides the paths an earlier answer listed.

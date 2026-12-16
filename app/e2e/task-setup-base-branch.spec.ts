@@ -20,6 +20,7 @@ import { sealForAccount } from "./helpers/sealed-secrets";
  */
 import { test, expect, type Locator, type Page, type Route, type TestInfo } from "@playwright/test";
 import superjson from "superjson";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { cssColorAlpha } from "@/lib/popup-cover";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { loginViaApi } from "./helpers/login";
@@ -31,6 +32,7 @@ import { gateCommandProcedure } from "./helpers/command-outbox";
 import { connectFakeRuntime } from "./helpers/fake-runtime";
 import { expectAttachedSave, expectCutSaveLifecycle, recordFeedback } from "./helpers/popup-save";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { installUserSocketController } from "./helpers/ws-reconnect";
 
 function coverPaint(popup: Locator) {
   return popup.locator("..").locator('[data-slot="popup-cover-paint"]');
@@ -624,6 +626,14 @@ interface StubInput {
   ref?: string;
   expectedCardChangeSeq?: number;
 }
+/** A provider behind one remote: its branches, its tree, and the branches that require signed commits. */
+interface StubRemote {
+  name: string;
+  branches: Set<string>;
+  files: string[];
+  signed?: Set<string>;
+}
+
 /**
  * A scoped provider read: the pair it selects (the draft's, else the asserted
  * one) and, separately, what its outer remote and branch/ref assert.
@@ -671,7 +681,7 @@ function rpcResult(data: object): BatchEntry {
 async function stubRemoteProviders(
   page: Page,
   options: {
-    remotes: Map<string, { name: string; branches: Set<string>; files: string[] }>;
+    remotes: Map<string, StubRemote>;
     ready: () => boolean;
   },
 ) {
@@ -683,6 +693,8 @@ async function stubRemoteProviders(
   const settled: string[] = [];
   const held = new Map<string, Promise<void>>();
   const refusals: { code: string; message: string }[] = [];
+  /** Setup reads: how many reached the stub, a barrier they wait on, and whether they fail. */
+  const setup = { reads: 0, gate: Promise.resolve(), refused: false };
   const scoped = (
     procedure: string,
     input: { scope?: PairScope; branch?: string; ref?: string },
@@ -719,6 +731,9 @@ async function stubRemoteProviders(
     const remote = options.remotes.get(read.remoteId);
     if (!remote) return rpcFailure(read.procedure, "PRECONDITION_FAILED", "Remote unavailable");
     const identity = { remoteId: read.remoteId, baseBranch: read.baseBranch };
+    // Like the server: a signing rule refuses the check, never the tree.
+    if (read.procedure === "project.checkBranchExists" && remote.signed?.has(read.baseBranch))
+      return rpcFailure(read.procedure, "BAD_REQUEST", signedCommitsBaseMessage(read.baseBranch));
     if (read.procedure === "project.checkBranchExists")
       return rpcResult({
         exists: remote.branches.has(read.baseBranch),
@@ -737,12 +752,22 @@ async function stubRemoteProviders(
     if (!url.searchParams.has("batch")) return route.fallback();
     const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
     const post = request.method() === "POST";
+    const setupIndex = post ? -1 : procedures.indexOf("task.repositorySetup");
+    if (setupIndex >= 0) {
+      setup.reads += 1;
+      await setup.gate;
+    }
     const raw = post ? request.postData() : url.searchParams.get("input");
     const inputs = JSON.parse(raw ?? "{}") as Partial<
       Record<string, Parameters<typeof superjson.deserialize>[0]>
     >;
     const stubbed = new Map<number, Promise<BatchEntry>>();
     const answered: ScopedRead[] = [];
+    if (setupIndex >= 0 && setup.refused)
+      stubbed.set(
+        setupIndex,
+        Promise.resolve(rpcFailure("task.repositorySetup", "INTERNAL_SERVER_ERROR", "Read failed")),
+      );
     procedures.forEach((procedure, index) => {
       const encoded = inputs[String(index)];
       const input: StubInput = encoded ? superjson.deserialize<StubInput>(encoded) : {};
@@ -831,6 +856,20 @@ async function stubRemoteProviders(
     refuseNextSave(code: string, message: string) {
       refusals.push({ code, message });
     },
+    setupReads: () => setup.reads,
+    /** Hold every setup read until the returned release is called. */
+    holdSetup() {
+      const gate = Promise.withResolvers<undefined>();
+      setup.gate = gate.promise.then(() => undefined);
+      return () => {
+        setup.gate = Promise.resolve();
+        gate.resolve(undefined);
+      };
+    },
+    /** Fail every setup read, or let them through again. */
+    refuseSetup(refused = true) {
+      setup.refused = refused;
+    },
     /** Make the provider behind a remote refuse every read, or allow them again. */
     deny(remoteId: string, refused = true) {
       if (refused) denied.add(remoteId);
@@ -862,7 +901,7 @@ test.describe("task setup: base branch with several remotes", () => {
   const EAST = "release-engineering-platform-mirror-eastern-region";
   const WEST = "release-engineering-platform-mirror-western-region";
   let ready = true;
-  const remotes = new Map<string, { name: string; branches: Set<string>; files: string[] }>();
+  const remotes = new Map<string, StubRemote>();
 
   async function apiClient(page: Page) {
     const origin = projectBaseURL();
@@ -912,6 +951,33 @@ test.describe("task setup: base branch with several remotes", () => {
       ),
     ).toBe(true);
   }
+
+  /** Type ` #only` at the end of the task's content, opening the # picker. */
+  async function searchOnly(page: Page) {
+    const content = page.getByRole("textbox", { name: "Content", exact: true });
+    await content.click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" #only");
+  }
+  async function clearOnly(page: Page) {
+    await page.keyboard.press("Escape");
+    for (let left = " #only".length; left > 0; left -= 1) await page.keyboard.press("Backspace");
+    await expect(page.getByRole("textbox", { name: "Content", exact: true })).toHaveText(
+      "See README for the layout.",
+    );
+  }
+  /** Two frames: effects of the last answer have run, and any read they ask for is sent. */
+  const nextFrames = (page: Page) =>
+    page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve();
+            });
+          });
+        }),
+    );
 
   async function startableRuntime(client: ReturnType<typeof createTrpcClient>, target: string) {
     const runtime = await connectFakeRuntime(client, projectBaseURL(), {
@@ -999,8 +1065,9 @@ test.describe("task setup: base branch with several remotes", () => {
     // Same branch names on both remotes, different trees.
     remotes.set(originId, {
       name: "origin",
-      branches: new Set(["main", "develop"]),
+      branches: new Set(["main", "develop", "signed"]),
       files: ["README.md", "src/origin-only.ts"],
+      signed: new Set(["signed"]),
     });
     remotes.set(anotherId, {
       name: "another",
@@ -1074,22 +1141,11 @@ test.describe("task setup: base branch with several remotes", () => {
         });
 
       // The file tree follows the saved pair.
-      const content = page.getByRole("textbox", { name: "Content", exact: true });
-      const searchFiles = async (typed: string) => {
-        await content.click();
-        await page.keyboard.press("End");
-        await page.keyboard.type(typed);
-      };
-      const clearSearch = async (typed: string) => {
-        await page.keyboard.press("Escape");
-        for (let left = typed.length; left > 0; left -= 1) await page.keyboard.press("Backspace");
-        await expect(content).toHaveText("See README for the layout.");
-      };
-      await searchFiles(" #only");
+      await searchOnly(page);
       await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
       await expect(page.getByTestId("mention-file-src/another-only.ts")).toHaveCount(0);
       expect(stub.files().at(-1)).toMatchObject({ remoteId: originId, baseBranch: "main" });
-      await clearSearch(" #only");
+      await clearOnly(page);
 
       await rest.click();
       const pair = page.getByTestId("task-setup-base-pair");
@@ -1141,7 +1197,7 @@ test.describe("task setup: base branch with several remotes", () => {
         )
         .toBe(true);
 
-      await searchFiles(" #only");
+      await searchOnly(page);
       await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
       await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
       expect(stub.files().at(-1)).toMatchObject({
@@ -1150,7 +1206,7 @@ test.describe("task setup: base branch with several remotes", () => {
         outer: { remoteId: anotherId, branch: "main" },
       });
       expect(stub.files().at(-1)?.scope.draft).toBeUndefined();
-      await clearSearch(" #only");
+      await clearOnly(page);
 
       // Blank and whitespace are the remote's default: nothing to save.
       const saves = () => stub.order.filter((entry) => entry.startsWith("task.update:")).length;
@@ -1497,6 +1553,39 @@ test.describe("task setup: base branch with several remotes", () => {
     }
   });
 
+  test("no project URL: a first setup read that fails shows Base branch disabled with a retry", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, {
+      projectId: bareProjectId,
+      workflowId: workflowFor.get(bareProjectId) ?? "",
+      title: "No project URL, no setup",
+    });
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    stub.refuseSetup();
+    try {
+      await openSetup(page, taskId);
+      // Nothing proves the project has no Git: the row stays, disabled, with a retry.
+      const unverified = page.getByTestId("task-setup-base-branch-unverified");
+      await expect(unverified).toBeVisible({ timeout: 30_000 });
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toBeDisabled();
+      await expectReadable(unverified);
+      await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
+
+      stub.refuseSetup(false);
+      await unverified.getByRole("button", { name: "Retry" }).click();
+      await expect(unverified).toHaveCount(0);
+      await expect(rest).toHaveText("origin/main");
+      await expect(rest).toBeEnabled();
+    } finally {
+      await stub.dispose();
+    }
+  });
+
   test("a tree read for the old remote never shows after a same-branch switch", async ({
     page,
   }) => {
@@ -1510,14 +1599,9 @@ test.describe("task setup: base branch with several remotes", () => {
       await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
       // origin's tree is asked for and held while the pair moves to another/main.
       const releaseOrigin = stub.hold("project.listRepoFiles", originId, "main");
-      const content = page.getByRole("textbox", { name: "Content", exact: true });
-      await content.click();
-      await page.keyboard.press("End");
-      await page.keyboard.type(" #only");
+      await searchOnly(page);
       await expect.poll(() => stub.files().some((read) => read.remoteId === originId)).toBe(true);
-      await page.keyboard.press("Escape");
-      for (let left = " #only".length; left > 0; left -= 1) await page.keyboard.press("Backspace");
-      await expect(content).toHaveText("See README for the layout.");
+      await clearOnly(page);
 
       await rest.click();
       await page.getByTestId("task-setup-base-remote").click();
@@ -1527,9 +1611,7 @@ test.describe("task setup: base branch with several remotes", () => {
         .getByTestId("task-setup-base-branch")
         .press("Enter");
       await expect(rest).toHaveText("another/main");
-      await content.click();
-      await page.keyboard.press("End");
-      await page.keyboard.type(" #only");
+      await searchOnly(page);
       await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
 
       // The old answer lands while the new pair's paths are listed.
@@ -1567,20 +1649,9 @@ test.describe("task setup: base branch with several remotes", () => {
       const live = content.locator('a.md-ref[href="file://README.md"]');
       const inert = content.locator("span.md-ref[data-ref-inert]");
       await expect(live).toBeVisible();
-      const search = async () => {
-        await content.click();
-        await page.keyboard.press("End");
-        await page.keyboard.type(" #only");
-      };
-      const clear = async () => {
-        await page.keyboard.press("Escape");
-        for (let left = " #only".length; left > 0; left -= 1)
-          await page.keyboard.press("Backspace");
-        await expect(content).toHaveText("See README for the layout.");
-      };
-      await search();
+      await searchOnly(page);
       await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
-      await clear();
+      await clearOnly(page);
 
       // The provider starts refusing; Go's fresh check finds out.
       stub.deny(originId);
@@ -1592,17 +1663,17 @@ test.describe("task setup: base branch with several remotes", () => {
       await expect(live).toHaveCount(0);
       // The paths listed before the refusal are gone; the picker asks again.
       const treesBefore = stub.files().length;
-      await search();
+      await searchOnly(page);
       await expect.poll(() => stub.files().length).toBeGreaterThan(treesBefore);
       await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
-      await clear();
+      await clearOnly(page);
       expect(gate.calls).toEqual([]);
 
       // Access is back: the next tree read restores links, paths and Go.
       stub.deny(originId, false);
-      await search();
+      await searchOnly(page);
       await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
-      await clear();
+      await clearOnly(page);
       await expect(live).toBeVisible();
       await expect(page.getByTestId("task-setup-base-branch-error")).toHaveCount(0);
       await expect(primary).toBeEnabled();
@@ -1618,6 +1689,264 @@ test.describe("task setup: base branch with several remotes", () => {
       await runtime.close();
     }
   });
+
+  test("a signed-commit rule holds Go back; links and the open picker stay, read once", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Signed" });
+    const runtime = await startableRuntime(client, projectId);
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      const primary = page.getByTestId("task-setup-primary");
+      await expect(primary).toBeEnabled();
+      await rest.click();
+      const branch = page.getByTestId("task-setup-base-pair").getByTestId("task-setup-base-branch");
+      await branch.fill("signed");
+      await branch.press("Enter");
+      await expect(rest).toHaveText("origin/signed");
+      await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
+        signedCommitsBaseMessage("signed"),
+      );
+      await expect(primary).toBeDisabled();
+      const content = page.getByRole("textbox", { name: "Content", exact: true });
+      const live = content.locator('a.md-ref[href="file://README.md"]');
+      await expect(live).toBeVisible();
+
+      // The picker stays open on the listed tree; nothing asks again.
+      await searchOnly(page);
+      const listed = page.getByTestId("mention-file-src/origin-only.ts");
+      await expect(listed).toBeVisible();
+      const signedReads = () => ({
+        trees: stub.files().filter((read) => read.baseBranch === "signed").length,
+        checks: stub
+          .checks()
+          .filter((read) => read.baseBranch === "signed" && read.scope.draft === undefined).length,
+      });
+      await nextFrames(page);
+      const settled = signedReads();
+      // A policy is an answer, not a failure: the saved pair is checked once
+      // and its tree listed once.
+      expect(settled).toEqual({ trees: 1, checks: 1 });
+      await nextFrames(page);
+      await expect(listed).toBeVisible();
+      expect(signedReads()).toEqual(settled);
+      await clearOnly(page);
+      await expect(live).toBeVisible();
+      await expect(primary).toBeDisabled();
+    } finally {
+      await stub.dispose();
+      await runtime.close();
+    }
+  });
+
+  for (const viewport of [
+    { name: "desktop", width: 1280, height: 800 },
+    { name: "mobile", width: 390, height: 844 },
+  ] as const) {
+    test(`a refusal drops a tree asked for before it (${viewport.name})`, async ({ page }) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const taskId = await createCodeTask(client, {
+        projectId,
+        workflowId,
+        title: `Old tree ${viewport.name}`,
+      });
+      const runtime = await startableRuntime(client, projectId);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        const content = page.getByRole("textbox", { name: "Content", exact: true });
+        const live = content.locator('a.md-ref[href="file://README.md"]');
+        const inert = content.locator("span.md-ref[data-ref-inert]");
+        const listed = page.getByTestId("mention-file-src/origin-only.ts");
+        const primary = page.getByTestId("task-setup-primary");
+        await expect(live).toBeVisible();
+        await expect(primary).toBeEnabled();
+
+        // The first # asks for origin's tree; its answer is held.
+        const releaseTree = stub.hold("project.listRepoFiles", originId, "main");
+        const trees = stub.files().length;
+        await searchOnly(page);
+        await expect.poll(() => stub.files().length).toBe(trees + 1);
+        await clearOnly(page);
+        // The provider starts refusing, and Go's fresh check finds out.
+        stub.deny(originId);
+        await primary.click();
+        await expect(page.getByTestId("task-setup-base-branch-error")).toBeVisible();
+        await expect(primary).toBeDisabled();
+        await expect(inert).toHaveCount(1);
+        // The tree asked for before the refusal lands late and grants nothing.
+        releaseTree();
+        await expect
+          .poll(() => stub.settled.includes(`project.listRepoFiles:${originId}:main`))
+          .toBe(true);
+        await nextFrames(page);
+        await expect(inert).toHaveCount(1);
+        await expect(live).toHaveCount(0);
+        await expect(primary).toBeDisabled();
+        // The picker asks again, and is refused.
+        await searchOnly(page);
+        await expect.poll(() => stub.files().length).toBe(trees + 2);
+        await expect(listed).toHaveCount(0);
+        await clearOnly(page);
+        expect(gate.calls).toEqual([]);
+
+        // Access is back: a fresh tree restores the paths, the links and Go.
+        stub.deny(originId, false);
+        await searchOnly(page);
+        await expect(listed).toBeVisible();
+        await clearOnly(page);
+        await expect(live).toBeVisible();
+        await expect(primary).toBeEnabled();
+      } finally {
+        await gate.dispose();
+        await stub.dispose();
+        await runtime.close();
+      }
+    });
+
+    test(`a refusal drops a branch check asked for before it (${viewport.name})`, async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const taskId = await createCodeTask(client, {
+        projectId,
+        workflowId,
+        title: `Old check ${viewport.name}`,
+      });
+      const runtime = await startableRuntime(client, projectId);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      // The page's first branch check is held.
+      const releaseCheck = stub.hold("project.checkBranchExists", originId, "main");
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        await expect.poll(() => stub.checks().length).toBeGreaterThan(0);
+        const content = page.getByRole("textbox", { name: "Content", exact: true });
+        const live = content.locator('a.md-ref[href="file://README.md"]');
+        const inert = content.locator("span.md-ref[data-ref-inert]");
+        const listed = page.getByTestId("mention-file-src/origin-only.ts");
+        const primary = page.getByTestId("task-setup-primary");
+
+        // The provider refuses the tree while the check is still held.
+        stub.deny(originId);
+        const trees = stub.files().length;
+        await searchOnly(page);
+        await expect.poll(() => stub.files().length).toBe(trees + 1);
+        await expect(listed).toHaveCount(0);
+        await clearOnly(page);
+        await expect(page.getByTestId("task-setup-base-branch-error")).toBeVisible();
+        await expect(primary).toBeDisabled();
+        await expect(inert).toHaveCount(1);
+        // The check asked for before the refusal lands late and grants nothing.
+        releaseCheck();
+        await expect
+          .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
+          .toBe(true);
+        await nextFrames(page);
+        await expect(inert).toHaveCount(1);
+        await expect(live).toHaveCount(0);
+        await expect(primary).toBeDisabled();
+
+        // Access is back: a fresh tree restores everything, and the branch is
+        // checked once more.
+        const checks = stub.checks().length;
+        stub.deny(originId, false);
+        await searchOnly(page);
+        await expect(listed).toBeVisible();
+        await clearOnly(page);
+        await expect(live).toBeVisible();
+        await expect(primary).toBeEnabled();
+        await nextFrames(page);
+        expect(stub.checks()).toHaveLength(checks + 1);
+      } finally {
+        await stub.dispose();
+        await runtime.close();
+      }
+    });
+
+    test(`a reconnect and a failed setup read keep the open pair, its draft and focus (${viewport.name})`, async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const taskId = await createCodeTask(client, {
+        projectId,
+        workflowId,
+        title: `Reconnect ${viewport.name}`,
+      });
+      const socket = await installUserSocketController(page);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        await rest.click();
+        const pair = page.getByTestId("task-setup-base-pair");
+        const remote = page.getByTestId("task-setup-base-remote");
+        const branch = pair.getByTestId("task-setup-base-branch");
+        await remote.click();
+        await page.getByRole("option", { name: "another", exact: true }).click();
+        await branch.fill("release/next");
+        await expect(branch).toBeFocused();
+        const unchanged = async () => {
+          await expect(pair).toBeVisible();
+          await expect(remote).toContainText("another");
+          await expect(branch).toHaveValue("release/next");
+          await expect(branch).toBeFocused();
+        };
+
+        // A reconnect resets the setup; the read that replaces it is held.
+        const release = stub.holdSetup();
+        const before = stub.setupReads();
+        await socket.disconnect();
+        await expect.poll(() => stub.setupReads()).toBeGreaterThan(before);
+        await unchanged();
+        release();
+        await socket.waitForAutoReconnect();
+        await unchanged();
+
+        // The next replacement read fails: the editor is held, not closed.
+        stub.refuseSetup();
+        await socket.disconnect();
+        const unverified = page.getByTestId("task-setup-base-branch-unverified");
+        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await unchanged();
+        await expect(branch).toHaveAttribute("aria-disabled", "true");
+        await page.keyboard.type("x");
+        await expect(branch).toHaveValue("release/next");
+        // Retry reads it again; the editor keeps focus and takes edits again.
+        stub.refuseSetup(false);
+        await unverified.getByRole("button", { name: "Retry" }).click();
+        await expect(unverified).toHaveCount(0);
+        await unchanged();
+        await expect(branch).not.toHaveAttribute("aria-disabled");
+        await branch.press("Enter");
+        await expect(rest).toHaveText("another/release/next");
+        await expect
+          .poll(async () => {
+            const setup = await client.task.repositorySetup.query({ projectId, taskId });
+            return [setup.remoteId, setup.baseBranch];
+          })
+          .toEqual([anotherId, "release/next"]);
+      } finally {
+        await stub.dispose();
+      }
+    });
+  }
 
   for (const viewport of [
     { name: "desktop", width: 1280, height: 800 },

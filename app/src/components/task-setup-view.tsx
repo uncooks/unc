@@ -92,6 +92,7 @@ import {
   REPOSITORY_CHANGED,
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
+  repositoryAccessAnswer,
   repositoryAccessMessage,
   repositoryAccessProblem,
   repositoryCheckInput,
@@ -102,6 +103,7 @@ import {
   repositoryResponseMatches,
   repositoryRowLayout,
   resolveRepositoryPair,
+  retryRepositoryRead,
   samePair,
   savedRepositoryPair,
   type RepositoryFileLinks,
@@ -456,6 +458,11 @@ function SetupRow({
 const BRANCH_INPUT =
   "h-7 w-45 max-w-full min-w-0 rounded-[var(--radius-8)] async-border border border-[var(--line-strong)] bg-content px-2 font-mono text-16 text-t1 outline-none md:text-13 placeholder:text-t3 focus-visible:[outline:var(--focus-ring)] focus-visible:[outline-offset:-1px] disabled:cursor-not-allowed disabled:opacity-50";
 const BRANCH_INPUT_INVALID = "border-[var(--tone-error)] text-[var(--tone-error)]";
+/**
+ * Held: an unverified setup keeps the value and an open editor on screen, with
+ * focus where it was, but takes no edits until it is read again.
+ */
+const HELD_CONTROL = "cursor-not-allowed opacity-50 hover:bg-transparent";
 /** A value at rest that wraps instead of clipping: a long name stays readable. */
 const WRAPPED_VALUE = "h-auto min-h-7 whitespace-normal py-1 text-right";
 
@@ -475,6 +482,7 @@ function BaseBranchField({
   onChange,
   asyncState,
   wrap = false,
+  held = false,
 }: {
   asyncState: AsyncState;
   /** The override being edited; `""` is "use the project default". */
@@ -485,6 +493,8 @@ function BaseBranchField({
   onChange: (next: string) => void;
   /** Wrap a long value at rest instead of truncating it. */
   wrap?: boolean;
+  /** Shown and focusable, but takes no edits (see `HELD_CONTROL`). */
+  held?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   // 16px below `md`: iOS Safari zooms into any smaller field on focus.
@@ -496,11 +506,18 @@ function BaseBranchField({
     return (
       <PickerButton
         disabled={disabled}
+        aria-disabled={held || undefined}
         aria-label={`Base branch: ${effective}`}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
-        className={cn(PICKER_EDGE_END, "font-mono text-13", wrap && WRAPPED_VALUE)}
+        className={cn(
+          PICKER_EDGE_END,
+          "font-mono text-13",
+          wrap && WRAPPED_VALUE,
+          held && HELD_CONTROL,
+        )}
         onClick={() => {
+          if (held) return;
           openedWith.current = value;
           setEditing(true);
         }}
@@ -522,6 +539,8 @@ function BaseBranchField({
       aria-invalid={invalid}
       data-testid="task-setup-base-branch"
       disabled={disabled}
+      readOnly={held}
+      aria-disabled={held || undefined}
       data-async={asyncState}
       value={value}
       placeholder={defaultBranch ?? "default"}
@@ -529,7 +548,7 @@ function BaseBranchField({
         onChange(event.target.value);
       }}
       onFocus={() => {
-        if (!editing) {
+        if (!editing && !held) {
           openedWith.current = value;
           setEditing(true);
         }
@@ -547,7 +566,7 @@ function BaseBranchField({
           event.currentTarget.blur();
         }
       }}
-      className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID)}
+      className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID, held && HELD_CONTROL)}
     />
   );
 }
@@ -565,6 +584,7 @@ function RepositoryPairField({
   remotes,
   value,
   disabled,
+  held,
   invalid,
   asyncState,
   onOpen,
@@ -576,6 +596,8 @@ function RepositoryPairField({
   /** The pair shown: the draft, a pending Type change's preview, or the saved pair. */
   value: RepositoryPairDraft;
   disabled: boolean;
+  /** Shown, open or closed, and focusable, but takes no edits (see `HELD_CONTROL`). */
+  held: boolean;
   invalid: boolean;
   asyncState: AsyncState;
   onOpen: () => void;
@@ -623,7 +645,7 @@ function RepositoryPairField({
     restRef.current?.focus();
   }, [editing]);
   const open = () => {
-    if (editing) return;
+    if (editing || held) return;
     onOpen();
     setEditing(true);
   };
@@ -660,11 +682,12 @@ function RepositoryPairField({
       <PickerButton
         ref={restRef}
         disabled={disabled}
+        aria-disabled={held || undefined}
         aria-invalid={invalid || undefined}
         aria-label={`Base branch: ${remoteName}/${branch}`}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
-        className={cn(PICKER_EDGE_END, "font-mono text-13", WRAPPED_VALUE)}
+        className={cn(PICKER_EDGE_END, "font-mono text-13", WRAPPED_VALUE, held && HELD_CONTROL)}
         onClick={open}
       >
         <span className="min-w-0 wrap-anywhere">
@@ -706,6 +729,7 @@ function RepositoryPairField({
         <Select
           value={value.remoteId}
           disabled={disabled}
+          readOnly={held}
           onOpenChange={(next) => {
             selectOpen.current = next;
           }}
@@ -720,7 +744,8 @@ function RepositoryPairField({
             aria-label="Remote"
             data-testid="task-setup-base-remote"
             data-async={asyncState}
-            className="font-mono text-13"
+            aria-disabled={held || undefined}
+            className={cn("font-mono text-13", held && HELD_CONTROL)}
           >
             <SelectValue className="min-w-0">
               {() =>
@@ -752,13 +777,15 @@ function RepositoryPairField({
           aria-invalid={invalid}
           data-testid="task-setup-base-branch"
           disabled={disabled}
+          readOnly={held}
+          aria-disabled={held || undefined}
           data-async={asyncState}
           value={value.branch}
           placeholder={remote?.defaultBranch ?? "default"}
           onChange={(event) => {
             onChange({ remoteId: value.remoteId, branch: event.target.value }, true);
           }}
-          className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID)}
+          className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID, held && HELD_CONTROL)}
         />
       </div>
       <span
@@ -1005,6 +1032,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // With remotes, the task's own setup says whether Code has Git to work on;
   // the project summary decides only without remotes, and for the Type choices.
   const codeGitAvailable = repositoryMode === "converted" || codeDeliverableAvailable;
+  // Until the setup proves a project without remotes, the Base branch row
+  // shows: disabled, and with a failed read's Retry.
+  const baseRowGitAvailable = repositoryMode !== "legacy" || codeDeliverableAvailable;
   const repositoryLayout = converted ? repositoryRowLayout(converted) : null;
   // A branch the user typed for this pair, kept for the goal provisioning
   // consent; see `goalBaseProvisionCandidate`.
@@ -1365,6 +1395,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     },
   });
   const showCodeSetup = identityCtl.value.deliveryCode === "required" && codeGitAvailable;
+  const showBaseBranchRow = identityCtl.value.deliveryCode === "required" && baseRowGitAvailable;
   const connectionBlocksStart =
     identityCtl.value.deliveryCode === "required" && codeBlockedReason !== null;
 
@@ -1431,6 +1462,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       enabled:
         readablePair !== null ||
         (legacyCheck && debouncedBaseBranch.length > 0 && showCodeSetup && !goalChild),
+      ...(readablePair ? { retry: retryRepositoryRead } : {}),
     },
   );
   const { data: baseBranchCheck, error: baseBranchCheckError } = pairCheckQuery;
@@ -1455,77 +1487,98 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const pairTreeQuery = trpc.project.listRepoFiles.useQuery(pairTreeInput ?? { projectId }, {
     enabled: false,
   });
-  // Whether the pair's latest scoped answer granted access. A refusal (not a
-  // timeout, not a stale revision) withdraws it until a later read of that
-  // pair succeeds; a setup that is no longer confirmed forgets it.
+  // Access to the pair, from its scoped answers. A refusal fences the pair:
+  // the reads asked before it are cancelled, and only an answer that arrives
+  // after it grants access again. Until then file links stay inert, the #
+  // picker lists nothing it listed before, and Go is held back.
   const readPairKey = readablePair ? pairKey(readablePair) : null;
-  const pairAnswers = [
-    {
-      data: baseBranchCheck,
-      error: baseBranchCheckError,
-      dataAt: pairCheckQuery.dataUpdatedAt,
-      errorAt: pairCheckQuery.errorUpdatedAt,
-    },
-    {
-      data: pairTreeQuery.data,
-      error: pairTreeQuery.error,
-      dataAt: pairTreeQuery.dataUpdatedAt,
-      errorAt: pairTreeQuery.errorUpdatedAt,
-    },
-  ];
-  let latestAnswer: { at: number; granted: boolean; byTree: boolean } | null = null;
-  for (const [index, answer] of (readablePair ? pairAnswers : []).entries()) {
-    const code = answer.error ? repositoryErrorCode(answer.error) : undefined;
-    const event = answer.error
-      ? code === "TIMEOUT" || code === "CONFLICT"
-        ? null
-        : { at: answer.errorAt, granted: false, byTree: index === 1 }
-      : readablePair && repositoryResponseMatches(answer.data, readablePair)
-        ? { at: answer.dataAt, granted: true, byTree: index === 1 }
-        : null;
-    if (event && (!latestAnswer || event.at >= latestAnswer.at)) latestAnswer = event;
-  }
-  const pairGranted = latestAnswer?.granted ?? null;
-  // A refused branch check outdates the tree listed before it: the # picker
-  // drops those paths and lists the pair again when it next opens.
-  const outdatedTree =
-    pairTreeInput &&
-    latestAnswer &&
-    !latestAnswer.granted &&
-    !latestAnswer.byTree &&
-    pairTreeQuery.data !== undefined
-      ? `${JSON.stringify(pairTreeInput)}@${latestAnswer.at}`
+  const checkInput =
+    converted && readablePair
+      ? repositoryCheckInput(projectId, taskId, converted, readablePair)
       : null;
-  const droppedTree = useRef<string | null>(null);
-  const listRepoFilesUtils = utils.project.listRepoFiles;
-  useEffect(() => {
-    if (!outdatedTree || droppedTree.current === outdatedTree) return;
-    droppedTree.current = outdatedTree;
-    const input = outdatedTree.slice(0, outdatedTree.lastIndexOf("@"));
-    void listRepoFilesUtils.reset(JSON.parse(input) as NonNullable<typeof pairTreeInput>);
-  }, [outdatedTree, listRepoFilesUtils]);
-  // A tree read after a refused branch check shows access is back: the check
-  // runs again so the row and Go follow.
-  const refusedCheckAt =
-    baseBranchCheckError &&
-    !["TIMEOUT", "CONFLICT"].includes(repositoryErrorCode(baseBranchCheckError) ?? "")
-      ? pairCheckQuery.errorUpdatedAt
-      : null;
-  const recheck =
+  const accessAnswers = readablePair
+    ? [
+        { read: pairCheckQuery, byTree: false },
+        { read: pairTreeQuery, byTree: true },
+      ].flatMap(({ read, byTree }) => {
+        const answer = repositoryAccessAnswer(read, readablePair);
+        return answer ? [{ ...answer, byTree }] : [];
+      })
+    : [];
+  const latestAccess = (granted: boolean) =>
+    accessAnswers
+      .filter((answer) => answer.granted === granted)
+      .reduce<(typeof accessAnswers)[number] | null>(
+        (latest, answer) => (latest && latest.at >= answer.at ? latest : answer),
+        null,
+      );
+  const latestRefusal = latestAccess(false);
+  const latestGrant = latestAccess(true);
+  const [keptFence, setKeptFence] = useState<{
+    key: string;
+    at: number;
+    byTree: boolean;
+    message: string | null;
+  } | null>(null);
+  const fence =
     readPairKey !== null &&
-    latestAnswer?.granted &&
-    latestAnswer.byTree &&
-    refusedCheckAt !== null &&
-    refusedCheckAt < latestAnswer.at
-      ? `${readPairKey}@${latestAnswer.at}`
-      : null;
-  const recheckedFor = useRef<string | null>(null);
+    latestRefusal &&
+    (keptFence?.key !== readPairKey || latestRefusal.at > keptFence.at)
+      ? {
+          key: readPairKey,
+          at: latestRefusal.at,
+          byTree: latestRefusal.byTree,
+          message: latestRefusal.message,
+        }
+      : keptFence;
+  if (fence !== keptFence) setKeptFence(fence);
+  const pairFence = fence?.key === readPairKey ? fence : null;
+  const freshGrant =
+    latestGrant && (pairFence === null || latestGrant.at > pairFence.at) ? latestGrant : null;
+  const accessDenied = pairFence !== null && freshGrant === null;
+  const accessDeniedMessage = pairFence && !freshGrant ? pairFence.message : null;
+  const pairGranted = freshGrant ? true : pairFence ? false : null;
+  // A new fence cancels what was asked before it. A refused check drops the
+  // tree, cached or still in flight, and an open picker lists it again; a
+  // refused tree cancels a branch check still in flight.
+  const fenceId = pairFence ? `${pairFence.key}@${pairFence.at}` : null;
+  const fencedReads = JSON.stringify({ tree: pairTreeInput, check: checkInput });
+  const fencedFor = useRef<string | null>(null);
+  const listRepoFilesUtils = utils.project.listRepoFiles;
+  const checkBranchUtils = utils.project.checkBranchExists;
+  const fenceByTree = pairFence?.byTree ?? false;
+  useEffect(() => {
+    if (!fenceId || fencedFor.current === fenceId) return;
+    fencedFor.current = fenceId;
+    const reads = JSON.parse(fencedReads) as {
+      tree: NonNullable<typeof pairTreeInput> | null;
+      check: NonNullable<typeof checkInput> | null;
+    };
+    if (fenceByTree) {
+      if (reads.check) void checkBranchUtils.cancel(reads.check);
+    } else if (reads.tree) void listRepoFilesUtils.reset(reads.tree);
+  }, [fenceId, fenceByTree, fencedReads, listRepoFilesUtils, checkBranchUtils]);
+  // A tree answer that lifts the fence shows access is back: the branch check,
+  // which has said nothing since, runs once more so the row and Go follow.
+  // Once per pair until the check grants access, so a check and a tree that
+  // disagree cannot keep asking each other again.
+  const checkAnsweredAt = Math.max(pairCheckQuery.dataUpdatedAt, pairCheckQuery.errorUpdatedAt);
+  const recheck =
+    pairFence !== null && freshGrant?.byTree === true && checkAnsweredAt <= pairFence.at;
+  const checkGranted = accessAnswers.some(
+    (answer) =>
+      !answer.byTree && answer.granted && (pairFence === null || answer.at > pairFence.at),
+  );
+  const autoRechecked = useRef<string | null>(null);
   const refetchPairCheck = pairCheckQuery.refetch;
   useEffect(() => {
-    if (!recheck || recheckedFor.current === recheck) return;
-    recheckedFor.current = recheck;
+    if (checkGranted) autoRechecked.current = null;
+  }, [checkGranted, readPairKey]);
+  useEffect(() => {
+    if (!recheck || readPairKey === null || autoRechecked.current === readPairKey) return;
+    autoRechecked.current = readPairKey;
     void refetchPairCheck();
-  }, [recheck, refetchPairCheck]);
+  }, [recheck, readPairKey, refetchPairCheck]);
   // The verdict outlives a read that has no answer yet (a new card revision);
   // a setup that is no longer confirmed forgets it.
   const [keptAccess, setKeptAccess] = useState<{ key: string; granted: boolean } | null>(null);
@@ -2049,21 +2102,21 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     converted && showRepositoryRow
       ? repositoryProblem
         ? repositoryAccessMessage(repositoryProblem)
-        : (pairValidation.message ?? repositoryNotice)
+        : (pairValidation.message ?? accessDeniedMessage ?? repositoryNotice)
       : null;
   const repositoryBlocksStart =
     converted !== null &&
     showRepositoryRow &&
     !converted.local &&
-    (repositoryProblem !== null || pairValidation.blocking);
+    (repositoryProblem !== null || pairValidation.blocking || accessDenied);
   const branchBlocksStart = converted ? repositoryBlocksStart : baseBranchBlocksStart;
   // Locked targets, a goal child's inherited base, a pin with no remote left,
-  // a Type change being written, and a setup that failed to refresh keep the
-  // pair as it is.
+  // and a Type change being written keep the pair as it is. A setup that
+  // failed to refresh holds it: shown, open or closed, with focus kept.
+  const pairHeld = repository.failed;
   const pairDisabled =
     !readiness.canEditSettings ||
     !converted ||
-    repository.failed ||
     converted.fixed ||
     converted.local ||
     identityPending ||
@@ -2998,7 +3051,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 actually make, and the branch is the one you usually leave at
                 its default. It also grows a second line when the branch is
                 missing, so a row that can change height sits at the end. */}
-            {showCodeSetup && repositoryLayout !== "none" && (
+            {showBaseBranchRow && repositoryLayout !== "none" && (
               <SetupRow label="Base branch" stack="never" compact>
                 <div
                   className="flex min-w-0 max-w-full flex-col items-end gap-1"
@@ -3015,6 +3068,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       remotes={converted.remotes}
                       value={shownPairDraft}
                       disabled={pairDisabled}
+                      held={!pairDisabled && pairHeld}
                       invalid={pairValidation.blocking}
                       asyncState={baseWrite.state}
                       onOpen={openRepositoryEdit}
@@ -3045,6 +3099,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       }
                       invalid={converted ? pairValidation.blocking : baseBranchBlocksStart}
                       wrap={converted !== null}
+                      held={converted !== null && !pairDisabled && pairHeld}
                       asyncState={baseWrite.state}
                       onChange={(value) => {
                         if (converted) {
@@ -3078,7 +3133,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         : "From the goal"}
                     </span>
                   )}
-                  {/* The pair stays on screen, locked, until the setup is read again. */}
+                  {/* The pair stays on screen, read-only, until the setup is read
+                      again. A pointer Retry leaves focus where it is, so an open
+                      pair editor keeps its draft and stays open. */}
                   {repository.failed && (
                     <span
                       className="flex max-w-full flex-wrap items-center justify-end gap-x-2 text-right text-12 text-[var(--tone-error)] wrap-anywhere"
@@ -3089,6 +3146,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         size="xs"
                         variant="ghost"
                         disabled={repository.fetching}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                        }}
                         onClick={() => void repository.retry()}
                       >
                         <PendingIcon
