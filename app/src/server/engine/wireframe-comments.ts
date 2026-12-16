@@ -25,7 +25,10 @@ import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
-import { formatWireframeCommentsMessage } from "@/server/engine/messages";
+import {
+  formatWireframeCommentsMessage,
+  WIREFRAME_COMMENT_LIMITS,
+} from "@/lib/wireframe/comments-message";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import {
   attachHumanTextReferencesInTransaction,
@@ -36,12 +39,6 @@ import {
 } from "@/server/engine/human-text-attachments";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
-
-export const WIREFRAME_COMMENT_LIMITS = Object.freeze({
-  comments: 32,
-  bodyBytes: 4096,
-  payloadBytes: 192 * 1024,
-});
 
 export interface WireframeCommentInput {
   elementId: string;
