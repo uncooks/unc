@@ -1,6 +1,13 @@
 import { settlePendingAcceptanceOnAttemptExit } from "@/server/engine/result-accept-outcome-notice";
 import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { dbNowPlus } from "@/server/db/sql-clock";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import type { PinnedArchiveProvenance } from "@/server/git/pinned-archive-provenance";
+import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
+import { sameRepositoryUrl } from "@/server/git/repo-url";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlement";
 import {
   providerMergeReceiptSelection,
   readProviderMergeIngress,
@@ -241,7 +248,7 @@ export async function exactHeadPublicationForReceipt(
   return exactHeadCandidate(candidates, payload.terminalHeadSha) ?? null;
 }
 
-export async function exactArchivePublicationForReceipt(db: AppDb | Tx, receipt: Receipt) {
+async function exactArchivePublicationForReceipt(db: AppDb | Tx, receipt: Receipt) {
   if (
     !receipt.taskId ||
     !receipt.deliveryId.startsWith(`provider-status:archive:${receipt.taskId}:`)
@@ -252,6 +259,192 @@ export async function exactArchivePublicationForReceipt(db: AppDb | Tx, receipt:
     publication.providerPullRequestNumber === receipt.providerSubjectNumber
     ? publication
     : null;
+}
+
+interface PinnedArchiveSettlement {
+  pin: PinnedArchiveProvenance;
+  cycle: number;
+}
+
+class PinnedArchivePendingError extends Error {}
+
+function matchesPinnedArchivePublication(
+  publication: Publication,
+  pinned: PinnedArchiveProvenance,
+) {
+  const { provider } = pinned.repository.verifiedOwner;
+  const url = URL.parse(publication.providerPullRequestUrl);
+  const suffix = provider === "github" ? /\/pull\/(\d+)\/?$/ : /\/-\/merge_requests\/(\d+)\/?$/;
+  const coordinates = url?.pathname.match(suffix);
+  if (
+    url?.protocol !== "https:" ||
+    !coordinates ||
+    coordinates[1] !== String(publication.providerPullRequestNumber) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    return false;
+  url.pathname = url.pathname.slice(0, coordinates.index);
+  return sameRepositoryUrl(url.href, pinned.repository.repoUrl, provider);
+}
+
+/** Unfinished publication work is distinct from a receipt with no publication. */
+async function hasUnresolvedArchivePublication(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+  matching: readonly Publication[],
+) {
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const [row] = await db
+    .select({ effect: taskEffects })
+    .from(taskResults)
+    .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
+    .innerJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.taskId, taskResults.taskId),
+        eq(taskEffects.effectKind, "result_publish"),
+        eq(taskEffects.target, resultAttempts.id),
+      ),
+    )
+    .where(
+      and(
+        eq(taskResults.taskId, receipt.taskId ?? ""),
+        eq(taskResults.cycle, archive.cycle),
+        eq(taskResults.state, "open"),
+        eq(resultAttempts.state, "submitted"),
+        lte(taskEffects.createdAt, new Date(terminal.occurredAt)),
+      ),
+    )
+    .limit(1);
+  if (!row) return false;
+  const { effect } = row;
+  const parsed = EFFECT_INTENT_SPECS.result_publish.payloadSchema.safeParse(effect.payload);
+  if (
+    matching.some((publication) => publication.attemptId === effect.target) ||
+    !parsed.success ||
+    parsed.data.provider !== receipt.provider ||
+    parsed.data.headBranch !== terminal.headBranch ||
+    !sameRepositoryUrl(
+      parsed.data.repoUrl,
+      archive.pin.repository.repoUrl,
+      archive.pin.repository.verifiedOwner.provider,
+    )
+  )
+    return false;
+  return (
+    ["pending", "leased", "ambiguous"].includes(effect.state) ||
+    (effect.state === "dead" &&
+      ((effect.resultPublishCallAttempts ?? 0) > 0 ||
+        (effect.resultPublishStage !== null &&
+          RECOVERABLE_PUBLICATION_STAGES.has(effect.resultPublishStage))))
+  );
+}
+
+/** Only local facts can select a publication for pinned Archive. */
+async function selectPinnedArchivePublication(
+  db: AppDb | Tx,
+  receipt: Receipt,
+  archive: PinnedArchiveSettlement,
+): Promise<Publication | null> {
+  const { pin } = archive;
+  const taskId = receipt.taskId;
+  const owner = pin.repository.verifiedOwner;
+  const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  if (
+    !taskId ||
+    receipt.eventKind !== "pull_request_merged" ||
+    !receipt.deliveryId.startsWith(`provider-status:archive:${taskId}:`) ||
+    receipt.provider !== owner.provider ||
+    receipt.providerSubjectId !== terminal.providerPullRequestId ||
+    receipt.providerSubjectNumber !== terminal.number
+  )
+    throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
+  const remote = await readTaskPinnedRepository(
+    db,
+    { accountId: pin.accountId, projectId: receipt.projectId, taskId },
+    "$client" in db ? {} : { lock: "share" },
+  );
+  if (
+    remote?.id !== pin.remoteId ||
+    remote.origin !== owner.forgeOrigin ||
+    remote.forgeRepoId !== owner.repositoryId ||
+    remote.repositoryConflictRevision !== null ||
+    !matchesRepositoryRoute(remote, {
+      gitProvider: owner.provider,
+      repoUrl: pin.repository.repoUrl,
+    })
+  )
+    throw new PinnedArchivePendingError("Pinned Archive repository evidence changed");
+  const candidates = (await candidatePublications(db, receipt)).filter(
+    (row) => row.taskId === taskId,
+  );
+  const matching = candidates.filter(
+    (row) =>
+      row.providerPullRequestNumber === terminal.number &&
+      matchesPinnedArchivePublication(row, pin),
+  );
+  if (!matching.length) {
+    if (candidates.length)
+      throw new PinnedArchivePendingError("Pinned Archive publication owner could not be verified");
+  }
+  if (await hasUnresolvedArchivePublication(db, receipt, archive, matching))
+    throw new PinnedArchivePendingError("Pinned Archive is waiting for Result publication");
+  if (!matching.length) return null;
+  const exact = exactHeadCandidate(matching, terminal.terminalHeadSha);
+  if (exact) return exact;
+  if (matching.length === 1 && matching[0]) return matching[0];
+  throw new PinnedArchivePendingError("Pinned Archive requires repository lineage evidence");
+}
+
+async function assertPinnedArchiveSelection(
+  tx: Tx,
+  locked: Receipt,
+  expected: Receipt,
+  archive: PinnedArchiveSettlement,
+  publicationId: string | null,
+) {
+  if (
+    locked.projectId !== expected.projectId ||
+    locked.taskId !== expected.taskId ||
+    locked.ingressLifecycleEventId !== expected.ingressLifecycleEventId ||
+    locked.payloadHash !== expected.payloadHash
+  )
+    throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
+  const selected = await selectPinnedArchivePublication(tx, locked, archive);
+  if ((selected?.id ?? null) !== publicationId)
+    throw new PinnedArchivePendingError("Pinned Archive publication evidence changed");
+}
+
+async function lockPinnedArchiveSettlementProject(
+  tx: Tx,
+  projectId: string,
+  archive: PinnedArchiveSettlement,
+) {
+  const project = await lockProjectRow(tx, projectId, "share");
+  if (project?.accountId !== archive.pin.accountId)
+    throw new PinnedArchivePendingError("Pinned Archive project owner changed");
+}
+
+async function deferPinnedArchiveSettlement(db: AppDb, effect: TaskEffectRow, reason: string) {
+  const deferred = await settleEffectOwnerMutation(db, effect, async (tx) => {
+    const ref = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
+    if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome !== "applied")
+      return { outcome: "lost_lease" as const };
+    const [rearmed] = await rearmEffect(tx, effect.id, {
+      availableAt: dbNowPlus(sql`interval '5 minutes'`),
+      changes: { lastError: reason },
+    });
+    return rearmed
+      ? { outcome: "applied" as const, effect: rearmed }
+      : { outcome: "lost_lease" as const };
+  });
+  return {
+    outcome: deferred.outcome === "applied" ? ("wait_deferred" as const) : ("lost_lease" as const),
+  };
 }
 
 export async function loadCurrentPublicationIntent(
@@ -532,6 +725,7 @@ async function settleWithoutReview(
   effect: TaskEffectRow,
   receipt: Receipt,
   resolution: "unmatched" | null,
+  archive?: PinnedArchiveSettlement,
 ): Promise<{ outcome: "settled" | "lost_lease" }> {
   if (!effect.leaseToken) return { outcome: "lost_lease" };
   const leaseToken = effect.leaseToken;
@@ -541,6 +735,9 @@ async function settleWithoutReview(
       taskId: effect.taskId,
       projectId: receipt.projectId,
       writerKind: "provider",
+      beforeTaskLock: archive
+        ? (tx) => lockPinnedArchiveSettlementProject(tx, receipt.projectId, archive)
+        : undefined,
       // An unmatched merge cancels the Result of the cycle it closed.
       entitySources: ["result_attempts", "task_results", "task_effects", "provider_event_receipts"],
       signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
@@ -559,6 +756,7 @@ async function settleWithoutReview(
       }
       let changed = false;
       if (resolution && locked.resolution === "pending") {
+        if (archive) await assertPinnedArchiveSelection(tx, locked, receipt, archive, null);
         await tx
           .update(providerEventReceipts)
           .set({ resolution, resolvedAt: new Date() })
@@ -1182,6 +1380,7 @@ async function finalizeMatched(
   effect: TaskEffectRow,
   receipt: Receipt,
   selection: PublicationSelection,
+  archive?: PinnedArchiveSettlement,
 ): Promise<{
   outcome: "settled" | "lost_lease";
   changed?: boolean;
@@ -1203,6 +1402,9 @@ async function finalizeMatched(
       taskId: receipt.taskId,
       projectId: receipt.projectId,
       writerKind: "provider",
+      beforeTaskLock: archive
+        ? (tx) => lockPinnedArchiveSettlementProject(tx, receipt.projectId, archive)
+        : undefined,
       // The matched branch stamps the review row, the attempt state and, when the
       // attempt is still current, the result's acceptance columns. `completeEffect`
       // settles the effect row in the same write.
@@ -1259,6 +1461,14 @@ async function finalizeMatched(
       if (!lockedReceipt || !lockedPublication) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
+      if (archive && lockedReceipt.resolution === "pending")
+        await assertPinnedArchiveSelection(
+          tx,
+          lockedReceipt,
+          receipt,
+          archive,
+          lockedPublication.id,
+        );
       let boundPublication = lockedPublication;
       if (selection.kind === "recover") {
         const intent = await loadCurrentPublicationIntent(
@@ -1613,10 +1823,21 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     return { outcome: "compensated" as const, error: "provider merge ingress is not applied" };
   const exactArchivePublicationId =
     payload.mode === "receipt" ? payload.exactArchivePublicationId : undefined;
+  const pinnedArchive = payload.mode === "receipt" ? payload.pinnedArchive : undefined;
   try {
     if (receipt.resolution !== "pending") {
       if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
       return await settleWithoutReview(db, effect, receipt, null);
+    }
+    if (pinnedArchive) {
+      if (ingress?.kind !== "terminal")
+        throw new PinnedArchivePendingError("Pinned Archive terminal ingress is unavailable");
+      const archive = { pin: pinnedArchive, cycle: ingress.cycle };
+      const publication = await selectPinnedArchivePublication(db, receipt, archive);
+      if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
+      return publication
+        ? await finalizeMatched(db, effect, receipt, { kind: "existing", publication }, archive)
+        : await settleWithoutReview(db, effect, receipt, "unmatched", archive);
     }
     if (exactArchivePublicationId) {
       // Exact pinned Archive settlement is local and cannot fall back to a provider probe.
@@ -1656,8 +1877,10 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     if (error instanceof UnsentDispatchContentionError)
       return { outcome: "contention_waiting" as const, site: error.site };
     if (error instanceof ExternalEffectLeaseLostError) return { outcome: "lost_lease" as const };
+    if (error instanceof PinnedArchivePendingError)
+      return deferPinnedArchiveSettlement(db, effect, error.message);
     if (error instanceof RepositoryEvidenceError || error instanceof Error) {
-      if (exactArchivePublicationId)
+      if (pinnedArchive || exactArchivePublicationId)
         return {
           outcome: "retryable" as const,
           error: reportPublicFailure(error, "provider-merge-reconciliation"),

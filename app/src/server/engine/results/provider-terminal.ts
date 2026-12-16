@@ -7,10 +7,7 @@ import {
   LOCKED_TASK_LIFECYCLE_HEAD,
 } from "@/server/lifecycle/projector";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
-import {
-  exactArchivePublicationForReceipt,
-  exactHeadPublicationForReceipt,
-} from "./provider-merge-reconciliation";
+import { exactHeadPublicationForReceipt } from "./provider-merge-reconciliation";
 
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
@@ -51,7 +48,7 @@ import {
   type GitProvider,
 } from "@/server/db/schema";
 import { fullGitShaSchema } from "@/server/db/json-types";
-import { canonicalRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
+import { canonicalRepoUrl } from "@/server/git/repo-url";
 import { McpToolError } from "@/server/engine/delivery";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import {
@@ -588,7 +585,8 @@ export async function ingestInTransaction(
     };
   }
 
-  await armProviderMergeRepair(tx, { receiptId: id });
+  // Pinned Archive arms repair after the receipt and its pinned effect are bound.
+  if (!archive) await armProviderMergeRepair(tx, { receiptId: id });
   let resolved = await resolveTaskForReceipt(tx, input, payload);
   if (archive && resolved.taskId !== input.exactTaskId)
     throw new McpToolError("provider terminal archive task changed; retry");
@@ -856,20 +854,14 @@ export async function ingestInTransaction(
           payload,
         })
       : null;
-  const exactArchivePublication =
-    archive && receiptRow
-      ? await exactArchivePublicationForReceipt(tx, { ...receiptRow, taskId: resolved.taskId })
-      : null;
-  const exactArchivePublicationId =
-    archive &&
-    exactArchivePublication &&
-    pullRequestBelongsToRepository(
-      exactArchivePublication.providerPullRequestUrl,
-      archive.repository.repoUrl,
-      input.provider,
-    )
-      ? exactArchivePublication.id
-      : undefined;
+  const pinnedArchive = archive && {
+    remoteId: archive.repository.ref.remoteId,
+    accountId: archive.repository.ref.accountId,
+    repository: {
+      repoUrl: archive.repository.repoUrl,
+      verifiedOwner: archive.repository.verifiedOwner,
+    },
+  };
 
   const terminalIdentity = {
     heldTask: task,
@@ -884,7 +876,7 @@ export async function ingestInTransaction(
         payload: {
           mode: "receipt" as const,
           receiptId: id,
-          ...(exactArchivePublicationId ? { exactArchivePublicationId } : {}),
+          ...(pinnedArchive ? { pinnedArchive } : {}),
         },
       },
     ],
