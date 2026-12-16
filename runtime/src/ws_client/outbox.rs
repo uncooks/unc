@@ -229,7 +229,7 @@ pub(crate) struct ExitedAgentRecord {
     /// answered from this record's paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededExecution>,
-    /// A reservation samples paths for diagnostics, not checkout authority.
+    /// A reservation samples paths for diagnostics only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_reservation: bool,
     /// Both sampled inodes match the installed Git handle at retirement.

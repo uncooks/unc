@@ -91,8 +91,8 @@ pub(super) fn finish_recorded_unlink(
     let path = roots.worktrees.path().join(relative);
     if let Some(proof) = store.partial_unlink_proof(&path)? {
         let key = RuntimeEngine::worktree_cleanup_key(record);
-        // A qualified receipt opened after unlink pins absence (0/0), not
-        // the inode in the earlier proof. It still binds the store and key.
+        // A qualified receipt opened after unlink pins absence (0/0)
+        // together with the original store and execution key.
         let workspace = (record.workspace_device, record.workspace_inode);
         if !proof_matches(&proof, &key, (workspace != (0, 0)).then_some(workspace))
             || record.repo_fingerprint.is_some_and(|expected| {
@@ -377,6 +377,7 @@ impl RuntimeEngine {
 enum CheckoutEvidence {
     Review(crate::ws_client::ReviewProof),
     Legacy(crate::ws_client::ExitedAgentRecord),
+    Installed,
 }
 
 fn checkout_evidence(
@@ -386,8 +387,7 @@ fn checkout_evidence(
     resolved: &repo::ResolvedRepo,
     target: Option<(u64, u64)>,
 ) -> Result<Option<CheckoutEvidence>> {
-    // A terminal receipt identifies a cleanup attempt, not necessarily
-    // the checkout it is allowed to remove. Fence both before unlink.
+    // Exact checkout evidence authorizes unlink for the matching execution.
     let abs = roots.worktrees.path().join(relative);
     if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
         let id = relative
@@ -396,21 +396,21 @@ fn checkout_evidence(
             .ok_or_else(review::mismatch)?;
         let runtime = tokio::runtime::Handle::current();
         let key = owner.filter(|key| key.agent_id.0 == id);
-        if let Some(saved) = runtime.block_on(journal.review_for_cleanup(
-            id.to_owned(),
-            key.and_then(|k| k.execution_generation),
-            key.and_then(|k| k.spawn_incarnation_id),
-        ))? {
-            let address = &saved.execution;
-
-            if address.cwd.as_deref() != abs.to_str()
+        let matches_checkout = |address: &crate::ws_client::SessionExecution,
+                                workspace: &crate::ws_client::DurableRelativePath,
+                                bare: &crate::ws_client::DurableRelativePath|
+         -> Result<()> {
+            if !key.is_some_and(|k| {
+                k.execution_generation == Some(address.key.generation)
+                    && k.spawn_incarnation_id == Some(address.key.incarnation)
+            }) || address.cwd.as_deref() != abs.to_str()
                 || !address.repo.as_ref().is_some_and(|r| {
                     r.endpoint_key == resolved.marker().endpoint_key
                         && r.owner == resolved.marker().owner
                 })
-                || saved.workspace
+                || *workspace
                     != RuntimeEngine::durable_relative_path(&roots.worktrees, relative, target)?
-                || saved.bare
+                || *bare
                     != RuntimeEngine::durable_relative_path(
                         &roots.repos,
                         &resolved.layout().bare_relative(),
@@ -419,6 +419,14 @@ fn checkout_evidence(
             {
                 return Err(review::mismatch());
             }
+            Ok(())
+        };
+        if let Some(saved) = runtime.block_on(journal.review_for_cleanup(
+            id.to_owned(),
+            key.and_then(|k| k.execution_generation),
+            key.and_then(|k| k.spawn_incarnation_id),
+        ))? {
+            matches_checkout(&saved.execution, &saved.workspace, &saved.bare)?;
             return Ok(Some(CheckoutEvidence::Review(saved)));
         } else if let Some(park) = runtime.block_on(journal.legacy_review(id.to_owned()))? {
             if !key.is_some_and(|k| {
@@ -440,6 +448,26 @@ fn checkout_evidence(
                 return Err(review::mismatch());
             }
             return Ok(Some(CheckoutEvidence::Legacy(park)));
+        }
+        // A cancelled first assignment advances the attempt while the
+        // installed branch retains its original checkout and execution.
+        if let Some(address) = runtime.block_on(journal.session_execution(id.to_owned()))? {
+            if runtime
+                .block_on(journal.session_attempt(id.to_owned()))?
+                .as_ref()
+                != Some(&address.key)
+            {
+                if let Some(park) =
+                    runtime.block_on(review::installed_park(&journal, &address.key))?
+                {
+                    matches_checkout(
+                        &address,
+                        park.worktree.as_ref().ok_or_else(review::mismatch)?,
+                        park.bare_repo.as_ref().ok_or_else(review::mismatch)?,
+                    )?;
+                    return Ok(Some(CheckoutEvidence::Installed));
+                }
+            }
         }
     }
     Ok(None)
@@ -514,9 +542,8 @@ pub(super) fn check_removal_owner(
     Ok(())
 }
 
-/// Call with the path claim and its physical store lock held. Path-only
-/// authority can establish confinement, but cannot select a bare clone to
-/// prune without an independent binding or a persisted bare inode.
+/// Call with the path claim and physical store lock held. Registration
+/// pruning requires a binding, a retained bare witness or exact unlink proof.
 pub(super) fn unlink_git_workspace(
     roots: &CleanupRoots,
     relative: &Path,
@@ -704,8 +731,8 @@ pub(super) fn unlink_with_checkpoint(
     parent.sync_directory()?;
     // Revalidate the store after unlink and use its pinned descriptor. Never
     // invoke Git on a same-name repository installed during the removal.
-    if (binding.is_some() || expected_bare.is_some())
-        && (current_workspace.is_some() || proof.is_some())
+    if proof.is_some()
+        || (current_workspace.is_some() && (binding.is_some() || expected_bare.is_some()))
     {
         let current = store
             .lookup_bucket(bucket)?

@@ -575,6 +575,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("http-failure", HttpFailure),
         ("http-rejection", HttpRejected),
         ("discard-missing", Conflict),
+        ("cancel-first-assignment", ParkBeforeAssignment),
+        ("remove-without-repo", Review),
         // Reopen against the same volume only after all other cases.
         ("4713", LaunchFailure),
     ] {
@@ -593,6 +595,28 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 let inode = fs::metadata(&r.path).unwrap().ino();
                 fs::write(r.path.join("notes"), b"keep").unwrap();
+                if name == "cancel-first-assignment" {
+                    r.attempt(2, &r.second, KeepDuringToolchains).await;
+                    assert_eq!(
+                        store
+                            .session_attempt(name.into())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .generation,
+                        2
+                    );
+                    assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                    assert!(engine.review_command(r.remove(2)).await.is_err());
+                    assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
+                    assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                    engine.review_command(r.remove(1)).await.unwrap();
+                    assert!(!r.path.exists());
+                    r.attempt(3, &r.second, Review).await;
+                    assert_eq!(r.proof().await.execution.key.generation, 3);
+                    assert!(!r.path.join("notes").exists());
+                    return;
+                }
                 r.attempt(2, &r.first, Review).await;
                 assert_eq!(r.proof().await.execution.key.generation, 2);
                 assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
@@ -665,6 +689,16 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             let proof = r.proof().await;
             assert!(proof.installed);
             fs::write(r.path.join("notes"), "keep").unwrap();
+            if name == "remove-without-repo" {
+                let remove = tests::exact_remove_worktree(&r.path, &r.id, 1, Uuid::from_u128(1));
+                engine.review_command(remove).await.unwrap();
+                assert!(!r.path.exists());
+                assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                r.attempt(2, &r.second, Review).await;
+                assert_eq!(r.proof().await.execution.key.generation, 2);
+                assert!(!r.path.join("notes").exists());
+                return;
+            }
             if kind == Conflict {
                 fs::write(r.path.join("seed"), "dirty").unwrap();
             }

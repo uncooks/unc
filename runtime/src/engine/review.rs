@@ -205,8 +205,7 @@ impl RuntimeEngine {
     ) -> Result<()> {
         let old = store.review_proof(key.agent_id.0.clone()).await?;
         // A registered legacy checkout can also resume as an ordinary
-        // branch. Its installed handle, not a reservation or candidate cwd,
-        // corroborates the same handoff before the terminal ACK.
+        // branch. Its installed handle corroborates the handoff before ACK.
         let legacy = if old.is_none() {
             let Some(park) = store.legacy_review(key.agent_id.0.clone()).await? else {
                 return Ok(());
@@ -351,6 +350,29 @@ impl RuntimeEngine {
     }
 }
 
+/// An installed branch can park before its first review assignment.
+/// Resolve the exact exit of the journaled execution across later reservations.
+pub(super) async fn installed_park(
+    store: &DurableSignalStore,
+    key: &SessionExecutionKey,
+) -> Result<Option<crate::ws_client::ExitedAgentRecord>> {
+    Ok(store
+        .exited_agent((
+            key.agent_id.clone(),
+            Some(key.generation),
+            Some(key.incarnation),
+        ))
+        .await?
+        .filter(|r| {
+            r.installed_checkout
+                && !r.review_reservation
+                && r.keep_worktree
+                && !r.physical_cleanup_complete
+                && r.worktree_disposition == crate::ws_client::ExitedAgentDisposition::Retained
+                && r.terminal_kind == crate::ws_client::ExitedAgentTerminalKind::AgentExited
+        }))
+}
+
 pub(super) struct Resume {
     execution: SessionExecution,
     prior: Option<ReviewProof>,
@@ -384,18 +406,7 @@ impl Resume {
         }
         let park = match (&prior, recorded) {
             (None, None) => store.legacy_review(id.clone()).await?,
-            (None, Some(e)) => store
-                .exited_agent((id.clone(), Some(e.key.generation), Some(e.key.incarnation)))
-                .await?
-                .filter(|r| {
-                    r.installed_checkout
-                        && !r.review_reservation
-                        && r.keep_worktree
-                        && !r.physical_cleanup_complete
-                        && r.worktree_disposition
-                            == crate::ws_client::ExitedAgentDisposition::Retained
-                        && r.terminal_kind == crate::ws_client::ExitedAgentTerminalKind::AgentExited
-                }),
+            (None, Some(e)) => installed_park(&store, &e.key).await?,
             _ => None,
         };
         Ok(Self {

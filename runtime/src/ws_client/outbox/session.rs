@@ -393,8 +393,7 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("review journal unavailable"))?
     }
 
-    /// Adoption proves the parked inode, not installation of the adopter.
-    /// Keep the park's execution as owner until the launch commits.
+    /// Adoption preserves the incumbent owner until installation commits.
     pub(crate) async fn adopt_review(
         &self,
         mut proof: ReviewProof,

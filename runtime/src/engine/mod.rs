@@ -8053,7 +8053,7 @@ impl RuntimeEngine {
                         return;
                     }
                     // A discard-stop can arrive during toolchain preparation.
-                    // Journal the exact cleanup key, not a cwd or checkout witness.
+                    // Journal the exact cleanup key before waiting for toolchains.
                     let admission = match review_attempt {
                         Some((owner, task)) => owner.begin_session_attempt(
                             &id_for_task, &task, execution_generation, spawn_incarnation_id_for_task,
