@@ -135,7 +135,7 @@ fn prepare_rewrap(
 pub const RUNTIME_ALREADY_CONNECTED_CLOSE_CODE: u16 = 4409;
 pub(crate) const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<uuid::Uuid, D::Error> {
     let raw = String::deserialize(deserializer)?;
@@ -1982,6 +1982,7 @@ impl WireMcpServerEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGitConfig {
+    pub legacy_park: Option<crate::types::LegacyPark>,
     pub repo_url: String,
     pub verified_owner: VerifiedRepoOwner,
     pub git_token: Option<WireSecret>,
@@ -5000,7 +5001,21 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             continue_input,
         } => {
             config.guardrail_policy.validate()?;
+            let legacy_park = git_config.as_ref().and_then(|gc| gc.legacy_park.clone());
+            if legacy_park.as_ref().is_some_and(|park| {
+                park.execution_generation != execution_generation
+                    || park.spawn_incarnation_id.is_nil()
+                    || !park.worktree_path.is_absolute()
+                    || park.published_heads.len() > 4096
+                    || park
+                        .published_heads
+                        .iter()
+                        .any(|sha| sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()))
+            }) {
+                return Err("invalid legacy checkout witness".into());
+            }
             let spawn = SpawnConfig {
+                legacy_park,
                 model: config.model,
                 execution_generation: Some(execution_generation),
                 effort: config.effort,
@@ -6901,6 +6916,14 @@ mod tests {
                 },
                 "gitConfig": {
                     "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
+                    "legacyPark": {
+                        "frozenRepoUrl":"https://github.com/owner/repo",
+                        "runtimeId":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                        "executionGeneration":7,
+                        "spawnIncarnationId":"00000000-0000-4000-8000-000000000006",
+                        "worktreePath":"/repos/worktrees/github.com-owner-repo/42",
+                        "publishedHeads":[]
+                    },
                     "authScheme": "github_token", "gitToken": "ghp_test123",
                     "worktree": {
                         "type": "Branch",
@@ -6940,6 +6963,7 @@ mod tests {
                 assert_eq!(agent_id.0, "42");
                 assert_eq!(adapter, "claude");
                 assert_eq!(spawn.model, "sonnet");
+                assert_eq!(spawn.legacy_park.as_ref().unwrap().execution_generation, 7);
                 assert_eq!(spawn.execution_generation, Some(7));
                 assert_eq!(
                     spawn.spawn_incarnation_id,

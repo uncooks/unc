@@ -1,3 +1,4 @@
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { wireFeedbackRequestSchema } from "@/lib/feedback";
 import { toolchainsErrorTailSchema } from "@/lib/toolchains-error-tail";
@@ -675,6 +676,7 @@ export const gitConfigSchema = z
     ...verifiedGitRepositoryFields,
     ...gitCredentialFields,
     worktree: worktreeKindSchema,
+    legacyPark: legacyParkSchema.optional(),
     userName: z.string().max(256).optional(),
     userEmail: z.string().max(320).optional(),
   })

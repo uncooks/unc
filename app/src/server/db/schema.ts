@@ -3847,6 +3847,7 @@ export type AgentExecutionRepo =
       kind: "git";
       projectId: string;
       repoUrl: string;
+      legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
       /** Absent on historical snapshots that still require independent ownership proof. */
       effectiveRepoUrl?: string;
       verifiedOwner?: VerifiedRepositoryOwner;

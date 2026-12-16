@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { RuntimeSpawnAttempt } from "@/server/task-state/effects/runtime-spawn-contract";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { SLUG_REGEX } from "@/lib/slug-regex";
@@ -43,6 +44,7 @@ export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRe
   if (!repo.remoteCredential) return expiry;
   return spawnRepoExpirySchema.parse({
     ...expiry,
+    ...("legacyPark" in repo && repo.legacyPark ? { legacyPark: repo.legacyPark } : {}),
     remote: {
       witness: repo.remoteCredential,
       envelope: repo.gitToken,
@@ -52,6 +54,33 @@ export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRe
         : {}),
     },
   });
+}
+
+export function assertParkedSpawn(
+  agent: {
+    runtimeId: string | null;
+    executionGeneration: number;
+    executionRepo: AgentExecutionRepo | null;
+    worktreePath: string | null;
+  },
+  expiries: readonly SpawnRepoExpiry[],
+) {
+  const park = agent.executionRepo?.kind === "git" ? agent.executionRepo.legacyPark : undefined;
+  const witnesses = expiries.filter((e) => e.legacyPark !== undefined);
+  const witness = witnesses[0];
+  if (
+    !isDeepStrictEqual(park, witness?.legacyPark) ||
+    (park &&
+      (witnesses.length !== 1 ||
+        !witness?.remote ||
+        witness.remote.linkedBranch !== undefined ||
+        agent.executionRepo?.kind !== "git" ||
+        agent.executionRepo.repoUrl !== park.frozenRepoUrl ||
+        agent.runtimeId !== park.runtimeId ||
+        agent.executionGeneration !== park.executionGeneration ||
+        agent.worktreePath !== park.worktreePath))
+  )
+    throw new SessionSupersededError("Parked spawn predecessor changed");
 }
 
 export function spawnCredentialAccounts(expiries: readonly SpawnRepoExpiry[]) {

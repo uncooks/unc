@@ -124,3 +124,13 @@ export function sameCleanupRepository(
     ? actual === null
     : actual != null && sameVerifiedGitRepository(expected, actual);
 }
+
+export const legacyParkSchema = z.strictObject({
+  frozenRepoUrl: savedGitRepoUrlSchema,
+  runtimeId: z.string().min(1).max(256),
+  executionGeneration: z.number().int().nonnegative(),
+  spawnIncarnationId: z.uuid(),
+  worktreePath: z.string().startsWith("/").max(4096),
+  publishedHeads: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(4096),
+});
+export type LegacyPark = z.infer<typeof legacyParkSchema>;
