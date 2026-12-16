@@ -1400,6 +1400,36 @@ async function armExecutionInvalidationStop(
 
 export type ExecutionInvalidationTeardownStatus = "succeeded" | "retryable" | "manual";
 
+/** Browser Start may drive only the cleanup of its admitted execution. */
+export async function invalidatedStartCleanup(db: AppDbOrTx, agent: typeof agents.$inferSelect) {
+  const stop = await latestInvalidationStopEffect(db, agent);
+  const cleanup = stop && invalidationCleanupPayload(stop.payload);
+  const repo = purgeRepository(agent.executionRepo);
+  if (
+    !stop ||
+    !cleanup?.purgeSession ||
+    !agent.runtimeId ||
+    !agent.turnIncarnationId ||
+    stop.runtimeId !== agent.runtimeId ||
+    stop.spawnIncarnationId !== agent.turnIncarnationId ||
+    stop.target !== String(agent.id) ||
+    (stop.executionGeneration !== agent.executionGeneration - 1 &&
+      !(
+        cleanup.reconciliationWitnessId && stop.executionGeneration === agent.executionGeneration
+      )) ||
+    cleanup.repoUrl !== repo.repoUrl ||
+    (repo.repoUrl !== null && !gitOwnersMatch(cleanup.verifiedOwner, repo.verifiedOwner)) ||
+    (agent.worktreePath !== "" && cleanup.worktreePath !== agent.worktreePath)
+  )
+    return null;
+  return stop;
+}
+
+export async function driveInvalidatedStartCleanup(db: AppDb, agent: typeof agents.$inferSelect) {
+  const stop = await invalidatedStartCleanup(db, agent);
+  if (stop?.state === "pending") await retryInvalidationStop(db, agent.taskId, stop.id);
+}
+
 /** Run one bounded pass of the exact durable teardown captured by invalidation. */
 export async function ensureExecutionInvalidationTeardown(
   db: AppDb,
@@ -1443,29 +1473,7 @@ export async function ensureExecutionInvalidationTeardown(
   if (effect.state === "succeeded") return "succeeded";
   if (effect.state === "ambiguous" || effect.state === "dead") return "manual";
   if (effect.state === "leased") return "retryable";
-  // An explicit Start or ActiveAgents reconnect is fresh evidence that the
-  // runtime may now accept the exact persisted effect. Do not leave that
-  // recovery behind the backoff written by an earlier disconnected attempt.
-  // The pending-state predicate keeps concurrent callers from disturbing an
-  // active lease; the outbox lease remains the sole dispatch owner.
-  // Narrowing is lost inside the boundary callback; pin the id here.
-  const rearmEffectId = effect.id;
-  const rearmBoundary = productionTaskEntityMutationBoundary(db);
-  await rearmBoundary.settle(
-    db.transaction((tx) =>
-      rearmBoundary.mutateInTransaction(tx, agent.taskId, async (ownerTx) => {
-        await rearmEffect(ownerTx, rearmEffectId, { predicate: eq(taskEffects.state, "pending") });
-        // Only the backoff clock moves; no entity field or slice reads it.
-        return { value: undefined, sources: [] };
-      }),
-    ),
-    [agent.taskId],
-  );
-  await runEffectSweep(db, {
-    kinds: NORMAL_RUNTIME_EFFECT_KINDS,
-    effectIds: [effect.id],
-    limit: 1,
-  });
+  await retryInvalidationStop(db, agent.taskId, effect.id);
   const [settled] = await db
     .select({ state: taskEffects.state })
     .from(taskEffects)
@@ -1487,6 +1495,30 @@ export async function ensureExecutionInvalidationTeardown(
   }
   if (settled?.state === "pending" || settled?.state === "leased") return "retryable";
   return "manual";
+}
+
+async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string) {
+  // An explicit Start or ActiveAgents reconnect is fresh evidence that the
+  // runtime may now accept the exact persisted effect. Do not leave that
+  // recovery behind the backoff written by an earlier disconnected attempt.
+  // The pending-state predicate keeps concurrent callers from disturbing an
+  // active lease; the outbox lease remains the sole dispatch owner.
+  const rearmBoundary = productionTaskEntityMutationBoundary(db);
+  await rearmBoundary.settle(
+    db.transaction((tx) =>
+      rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
+        await rearmEffect(ownerTx, effectId, { predicate: eq(taskEffects.state, "pending") });
+        // Only the backoff clock moves; no entity field or slice reads it.
+        return { value: undefined, sources: [] };
+      }),
+    ),
+    [taskId],
+  );
+  await runEffectSweep(db, {
+    kinds: NORMAL_RUNTIME_EFFECT_KINDS,
+    effectIds: [effectId],
+    limit: 1,
+  });
 }
 
 /**

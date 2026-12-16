@@ -52,6 +52,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { publishInsertedTaskEvent, insertTaskEventRowIfAbsent } from "@/server/engine/events";
 import {
   armAgentSpawnRepairInTransaction,
+  invalidatedStartTarget,
   clearErrorOccurrenceForManualStart,
   dispatchManualAgentSpawnEffect,
   publishArmedAgentSpawnRepair,
@@ -68,7 +69,10 @@ import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  driveInvalidatedStartCleanup,
+} from "@/server/engine/agent-execution-repo";
 import {
   lockReplacementStartFailureParentRows,
   type ReplacementStartFailureParentLocks,
@@ -515,6 +519,24 @@ export async function requestBrowserAgentRespawn(
         "Execution cleanup lacks exact incarnation authority; stop the agent manually before retrying Start",
       );
     }
+    if (state.phase === "assess" && state.assessMode === "dormant" && task.workflowId !== null) {
+      // Starting a worker wakes the coordinator too.
+      const [coordinator] = await tx
+        .select({ errorType: agents.errorType })
+        .from(agents)
+        .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")))
+        .for("update");
+      if (coordinator?.errorType === EXECUTION_REPO_INVALIDATED)
+        throw new BrowserAgentActionStateError(
+          "Cannot wake a dormant task with an invalidated coordinator checkout",
+        );
+    }
+    const invalidated = agent.errorType === EXECUTION_REPO_INVALIDATED;
+    if (invalidated && task.codeTarget && agent.wireName === "coordinator")
+      throw new BrowserAgentActionStateError("The code target checkout is unavailable");
+    if (invalidated && (!agent.runtimeId || agent.pid !== null))
+      throw new BrowserAgentActionStateError("Execution cleanup requires the exact stopped owner");
+    const replacement = invalidated ? await invalidatedStartTarget(tx, task, agent) : null;
     const exactFirstStart =
       agent.runtimeId !== null && agent.turnIncarnationId !== null
         ? and(
@@ -639,7 +661,7 @@ export async function requestBrowserAgentRespawn(
           reason: "the validator was restarted by a user's Start",
         })
       : null;
-    if (refused) {
+    if (refused && !invalidated) {
       const effectId = await armFirstStartPrerequisiteRetry(
         tx,
         { ...agent, lastLifecycleEventId: resetEvent?.id ?? agent.lastLifecycleEventId },
@@ -654,6 +676,7 @@ export async function requestBrowserAgentRespawn(
         agentId: agent.id,
         executionGeneration: agent.executionGeneration,
         restartBudget: "manual_reset",
+        ...(replacement ? { invalidationBinding: replacement.binding } : {}),
         ...(continueTurn ? { continueTurn: true as const } : {}),
       });
       if (!armed) throw new BrowserAgentActionConflictError("Agent process owner changed");
@@ -765,6 +788,7 @@ export async function requestBrowserAgentRespawn(
     return {
       replayed: false as const,
       armed,
+      invalidatedOwner: invalidated ? agent : null,
       replacementStopId,
       restartLossId,
       resetEvent,
@@ -803,6 +827,8 @@ export async function requestBrowserAgentRespawn(
       if (admitted.armed) {
         await publishArmedAgentSpawnRepair(db, admitted.armed);
         try {
+          if (admitted.invalidatedOwner)
+            await driveInvalidatedStartCleanup(db, admitted.invalidatedOwner);
           await dispatchManualAgentSpawnEffect(
             db,
             {
