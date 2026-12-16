@@ -363,4 +363,34 @@ test.describe("plan Reject dialog", () => {
       await gate.dispose();
     }
   });
+
+  test("a refused drawer dialog reopens in the drawer after both surfaces close", async ({
+    page,
+  }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await gotoResolved(page, `${baseURL()}/api/go/task/${drawerTaskId}`);
+    await suppressToastPointerEvents(page);
+    await page.getByRole("button", { name: "Discuss", exact: true }).click();
+    await page.getByTestId("sidebar-plan-open-latest").click();
+    const drawer = page.locator('[data-slot="drawer-content"]').last();
+    await drawer.getByTestId("plan-approve-drawer-reject").click();
+    const feedback = openCommandDialog(page).getByRole("textbox", { name: "Feedback" });
+    const gate = await gateCommandProcedure(page, "task.rejectPlan");
+    try {
+      await feedback.fill("Return this to the drawer");
+      await feedback.press("ControlOrMeta+Enter");
+      await expect.poll(() => gate.calls.length).toBe(1);
+      await page.keyboard.press("Escape");
+      await expect(openCommandDialog(page)).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+      gate.release("refuse");
+      await expect(drawer).toBeVisible();
+      await expect(feedback).toHaveText("Return this to the drawer");
+      await expect(openCommandDialog(page)).toHaveCount(1);
+      await expect(page.getByTestId("plan-approve-full-primary")).toHaveCount(0);
+    } finally {
+      await gate.dispose();
+    }
+  });
 });

@@ -39,6 +39,7 @@ export type CommentBarProps = SharedProps &
         decisions?: ReactNode;
         hint?: string;
         disabledReason?: string | null;
+        disabledReasonId?: string;
       }
   );
 
@@ -54,8 +55,9 @@ export function CommentBar(props: CommentBarProps) {
     onReveal,
     ...navigator
   } = props;
-  const reasonId = useId();
+  const generatedReasonId = useId();
   const tray = props.verb === undefined ? null : props;
+  const reasonId = tray?.disabledReasonId ?? generatedReasonId;
   const verb = tray ? trayVerbs[tray.verb] : null;
   const Icon = verb?.icon;
   const action: CommentAction | undefined =

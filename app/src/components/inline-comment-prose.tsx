@@ -47,6 +47,7 @@ export function ProseCommentEditor({
   saveBlocked = false,
   editorRef,
   onDraftChange,
+  onAppendUpload,
   onUploadPendingChange,
   className,
 }: CommentEditorProps & { prose: CommentProse }) {
@@ -76,19 +77,36 @@ export function ProseCommentEditor({
     handle.current?.focus();
   }, []);
   // No editor to insert into: it unmounted mid-upload and saved on the way out.
-  const append = useCallback((markdown: string) => {
-    const next = appendCommittedUpload(committedRef.current, markdown);
-    if (next === null) return;
-    committedRef.current = next;
-    onSaveRef.current(next);
-  }, []);
+  const append = useCallback(
+    (markdown: string) => {
+      const next = appendCommittedUpload(committedRef.current, markdown);
+      if (next === null) return;
+      if (onAppendUpload) {
+        onAppendUpload(markdown);
+        return;
+      }
+      committedRef.current = next;
+      onSaveRef.current(next);
+    },
+    [onAppendUpload],
+  );
   const uploads = useProseUploads({
     projectId: prose.projectId,
     uploadScope,
     insertRef,
     onFallback: append,
     captureDestination: beginBatch
-      ? () => ({ insertRef, onFallback: append, batch: beginBatch(hold) })
+      ? () => ({
+          insertRef,
+          onFallback: append,
+          batch: beginBatch(hold),
+          beforeFinish: onAppendUpload
+            ? () => {
+                const markdown = handle.current?.getMarkdown();
+                if (insertRef.current && markdown !== undefined) onSaveRef.current(markdown);
+              }
+            : undefined,
+        })
       : undefined,
     onUploaded: prose.onUploaded,
   });
@@ -303,7 +321,16 @@ export function ProseCommentFeedbackField({
         value={value}
         onChange={onChange}
         captureChange={noteBinding?.captureChange}
-        onSubmit={onSubmit}
+        // Tray submit commits the leased reader once, even when a sibling
+        // host owns that lease. The field need not serialize its own editor.
+        onSubmit={noteBinding ? undefined : onSubmit}
+        onSubmitLive={
+          noteBinding && onSubmit
+            ? () => {
+                onSubmit("");
+              }
+            : undefined
+        }
         onEscape={onEscape}
         onBlur={onBlur}
         onFocusChange={(focused) => {

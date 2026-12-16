@@ -87,6 +87,7 @@ export function useTrayNote<Payload>({
   );
 
   const flush = useEventCallback(() => runtime.flush(owner, field));
+  const commit = useEventCallback(() => runtime.commit(owner, field, reader.current));
   const readLive = useEventCallback(() => runtime.readLive(owner, field));
   const beginBatch: BeginTrayUpload = useEventCallback((hold) =>
     runtime.beginUpload(owner, discardUploads, hold),
@@ -103,8 +104,7 @@ export function useTrayNote<Payload>({
     blocked: blocked || uploading,
     run: () => {
       if (runtime.isUploading(owner)) return;
-      binding.takeLease();
-      const markdown = flush();
+      const markdown = commit();
       const intent = prepare(markdown);
       if (intent.kind === "intent") intent.run();
       if (intent.kind !== "submit") return;
@@ -138,6 +138,7 @@ export function useTrayNote<Payload>({
     beginBatch,
     holdSwitch,
     flush,
+    commit,
     readLive,
     discard,
     disabledReason,

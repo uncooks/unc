@@ -59,6 +59,7 @@ import {
   scaffoldTask,
   hostExecutionTarget,
   promoteToManagerTask,
+  scopedExecutionTarget,
   type ScaffoldResult,
 } from "../helpers/fixtures";
 import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
@@ -341,10 +342,12 @@ describe("manager-authority coordinator prompt composition", () => {
         "`stop_agent`",
         "Working alone or with colleagues",
         "Workers commit to their own branches",
+        "### Communication",
+        "### Context optimization",
       ];
       for (const term of delegationTerms) expect(coordinator).not.toContain(term);
       expect(coordinator).toContain("Perform the steps yourself.");
-      expect(coordinator).not.toMatch(/\[\/?(?:NO_)?TEAM\]/);
+      expect(coordinator).not.toMatch(/\[\/?(?:NOT_)?MANAGER\]/);
 
       expect(coordinator).toContain("gitStatus: Current branch:");
       expect(coordinator).not.toContain("Branch: main");
@@ -890,9 +893,14 @@ describe("unified-coordinator-context", () => {
       }
     });
 
-    it("the workflow's delegation style gates the fan-out goal", async () => {
+    it("the workflow's delegation style and start mode shape delegation guidance", async () => {
       const FAN_OUT_LINE =
         "- having the task be executed in reasonable time - parallelizing work across multiple workers;";
+      const FOCUSED_STEP =
+        "When delegating, bundle work by owner worker and include the handoffs between workers.";
+      const FAN_OUT_STEP =
+        "When delegating, split execution into parallel steps to optimize implementation speed.";
+      const CITE_STEP = "when a plan step alone is enough to reach its Criteria, cite it";
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, { taskSlug: "delegation", taskNumber: 6 });
@@ -907,19 +915,95 @@ describe("unified-coordinator-context", () => {
           });
 
         const focused = await build();
+        expect(focused).toContain(FOCUSED_STEP);
+        expect(focused).not.toContain(FAN_OUT_STEP);
         expect(focused).toContain("Optimize on these colliding same priority goals:");
-        expect(focused).toContain("The fallback cap is 3");
         expect(focused).not.toContain("parallelizing work across multiple workers");
         expect(focused).toContain("The fallback cap is 3;\n\nYou have 3 tools:");
-        expect(focused).not.toMatch(/\[\/?FAN_OUT\]/);
+        expect(focused).toContain(CITE_STEP);
+        expect(focused).toContain("nor the plan unless you cite it");
+        expect(focused.indexOf("## Execution")).toBeLessThan(
+          focused.indexOf("### Context optimization"),
+        );
+        for (const removed of ["include their Execution section", "user read-only memories"])
+          expect(focused).not.toContain(removed);
+        expect(focused).not.toMatch(/\[\/?(FAN_OUT|FOCUSED)\]/);
 
         await db
           .update(workflows)
           .set({ delegationStyle: "fan_out" })
           .where(eq(workflows.id, s.workflowId));
         const fanOut = await build();
+        expect(fanOut).toContain(FAN_OUT_STEP);
+        expect(fanOut).not.toContain(FOCUSED_STEP);
         expect(fanOut).toContain(`The fallback cap is 3;\n${FAN_OUT_LINE}\n\nYou have 3 tools:`);
-        expect(fanOut).not.toMatch(/\[\/?FAN_OUT\]/);
+        expect(fanOut).not.toMatch(/\[\/?(FAN_OUT|FOCUSED)\]/);
+
+        const [row] = await db
+          .select({ executionPolicy: tasks.executionPolicy })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId));
+        if (!row) throw new Error("task row missing");
+        await updateTaskPolicy(db, s.taskId, {
+          executionPolicy: { ...row.executionPolicy, startMode: "direct" },
+        });
+        const direct = await build();
+        expect(direct).not.toContain("## Planning");
+        expect(direct).not.toContain(FAN_OUT_STEP);
+        expect(direct).not.toContain(CITE_STEP);
+        expect(direct).not.toContain("nor the plan");
+        expect(direct).toContain("### Communication");
+        expect(direct).toContain("### Context optimization");
+        expect(direct).toContain(FAN_OUT_LINE);
+        expect(direct).toContain("forks are named `<role slug>_<n>`");
+        expect(direct).not.toMatch(/\[\/?(PLAN|DIRECT|FAN_OUT|FOCUSED)\]/);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("keeps git instructions to a writable git worktree", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { taskSlug: "workspace", taskNumber: 7 });
+        const build = async (target = hostExecutionTarget) =>
+          buildCoordinatorInitialPrompt(db, {
+            taskId: s.taskId,
+            projectId: s.projectId,
+            executionTarget: await target(db, s.projectId),
+            roleId: s.coordinatorRoleId,
+            adapterType: "claude",
+          });
+        const GIT_TEXT = [
+          "## Git",
+          "verify the acceptance criteria, commit your work and finish",
+          "how to pull commits of other workers",
+          "Workers commit to their own branches",
+          "and commit it.",
+        ];
+
+        const writable = await build();
+        for (const text of GIT_TEXT) expect(writable).toContain(text);
+        expect(writable).not.toMatch(/\[\/?GIT\]/);
+
+        const readOnly = await build(scopedExecutionTarget);
+        for (const text of GIT_TEXT) expect(readOnly).not.toContain(text);
+        expect(readOnly).toContain("implement and test the work yourself. You can ask the user");
+        expect(readOnly).toContain("gitStatus: Detached advisory read-only checkout.");
+
+        await db
+          .update(projects)
+          .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
+          .where(eq(projects.id, s.projectId));
+        await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+        const scratch = await build();
+        for (const text of GIT_TEXT) expect(scratch).not.toContain(text);
+        expect(scratch).toContain("implement and test the work yourself. You can ask the user");
+        expect(scratch).toContain(
+          "verify the acceptance criteria, and finish as the Result contract",
+        );
+        expect(scratch).not.toMatch(/\[\/?GIT\]/);
+        expect(scratch.endsWith(SCRATCH_WORKSPACE_AUTHORITY)).toBe(true);
       } finally {
         await destroyTestDatabase(pglite);
       }

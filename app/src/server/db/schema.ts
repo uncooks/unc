@@ -1997,9 +1997,10 @@ function workflowRoleRoleIdColumn(): AnyPgColumn<{ tableName: "workflow_roles" }
 }
 
 /**
- * How a standard workflow's coordinator is told to delegate. `focused` adds no
- * parallelization goal to its prompt; `fan_out` asks it to parallelize work
- * across multiple workers.
+ * How a standard workflow's coordinator is told to delegate. `focused` asks it
+ * to bundle planned work by owner worker with handoffs between workers;
+ * `fan_out` asks it to split execution into parallel steps across multiple
+ * workers.
  */
 export const workflowDelegationStyleEnum = ["focused", "fan_out"] as const;
 export type WorkflowDelegationStyle = (typeof workflowDelegationStyleEnum)[number];
