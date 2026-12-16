@@ -287,6 +287,25 @@ void (async () => {
       }) as (typeof server)[typeof m];
     }
 
+    const signedPolicyDirectory = process.env.UNC_SIGNED_POLICY_ACTIVATION_DIR;
+    if (signedPolicyDirectory !== undefined) {
+      if (replicaTransport().enabled) {
+        throw new Error(
+          "Local signed-policy activation requires a single app without replica transport",
+        );
+      }
+      const { installSignedPolicyActivationSignal } =
+        await import("@/server/git/signed-policy-activation-signal");
+      const removeActivationSignal = await installSignedPolicyActivationSignal(
+        getDb(),
+        signedPolicyDirectory,
+      );
+      server.once("close", removeActivationSignal);
+      console.log(
+        `[signed-policy] activation enabled: send SIGUSR2 to app PID ${String(process.pid)} only under the ingress hold`,
+      );
+    }
+
     server.listen(port, hostname, () => {
       console.log(
         `> Ready on http://${hostname}:${String(port)} (Next + /ws/ui + /ws/user + /ws/runtime + /ws/preview-tunnel)`,

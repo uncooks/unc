@@ -544,6 +544,89 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
   });
 
+  it("preserves exact repository observations on PAT denials without granting write access", () => {
+    const schema = providerOpResultSchemas.verifyGitPatRepository;
+    const repositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example:8443/Team/Nested/Repo",
+    };
+    for (const denial of [
+      { denied: "write_denied" },
+      { denied: "repository_identity_mismatch" },
+      { denied: "transient" },
+      { denied: "membership_expired", repoId: "18", membershipExpiresAt: "2020-12-01T00:00:00Z" },
+    ]) {
+      const value = { ...denial, repositoryObservation };
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    }
+    for (const malformed of [
+      { ...repositoryObservation, token: "unexpected" },
+      { ...repositoryObservation, gitProvider: "other" },
+      { ...repositoryObservation, repoId: "0" },
+      { ...repositoryObservation, repoUrl: "é".repeat(2049) },
+      { ...repositoryObservation, repoUrl: undefined },
+    ]) {
+      expect(
+        schema.safeParse({
+          ok: true,
+          value: { denied: "repository_identity_mismatch", repositoryObservation: malformed },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("distinguishes an attested probe, a denied probe and a bare provider error", () => {
+    const schema = providerOpResultSchemas.probe;
+    const route = { gitProvider: "github", repoUrl: "https://github.com/Owner/Repo", repoId: "18" };
+    const allowed = { ...route, repoId: "17", defaultBranch: "main" };
+    const denied = { denied: "repository_identity_mismatch", repositoryObservation: route };
+    for (const value of [allowed, denied, { denied: "transient" }, { denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    expect(schema.safeParse({ ok: true, value: { ...allowed, repoId: null } }).success).toBe(false);
+    expect(schema.safeParse({ ok: true, value: { ...allowed, ...denied } }).success).toBe(false);
+    expect(
+      schema.safeParse({
+        ok: false,
+        error: {
+          class: "repository_identity_mismatch",
+          message: "Repository identity mismatch",
+          repositoryObservation: route,
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps denied bot inventories separate from complete coverage", () => {
+    const schema = providerOpResultSchemas.gitlabBotCoverage;
+    const observation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/Team/Repo",
+    };
+    const repositoryObservations = [observation];
+    const allowed = { ...samples.gitlabBotCoverage[1], repositoryObservations };
+    const denied = { denied: "transient", repositoryObservations };
+    for (const value of [allowed, denied, { ...denied, denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const value of [
+      { ...denied, memberships: [] },
+      { ...denied, writeEvidence: { canPush: true, tokenExpiresAt: null } },
+      { ...denied, repositoryObservations: [] },
+      { ...denied, repositoryObservations: undefined },
+      { ...denied, repositoryObservations: [{ ...observation, gitProvider: "github" }] },
+      { ...denied, repositoryObservations: Array.from({ length: 10_001 }, () => observation) },
+      {
+        ...denied,
+        repositoryObservations: Array.from({ length: 1050 }, () => ({
+          ...observation,
+          repoUrl: observation.repoUrl.padEnd(4096, "a"),
+        })),
+      },
+    ])
+      expect(schema.safeParse({ ok: true, value }).success).toBe(false);
+  });
+
   it("requires an immutable repository id for publication operations", () => {
     for (const type of ["findPullRequests", "createPullRequest", "updatePullRequest"] as const) {
       const [op] = samples[type];

@@ -1,10 +1,10 @@
 {
-  "id": "d67572f4-be77-4f9e-9fc4-611f6fecf9bc",
+  "version": "8",
+  "dialect": "postgres",
+  "id": "a72f3831-eb2c-4fbe-b572-c7d398e4fa8a",
   "prevIds": [
     "0abb7569-2481-4a2a-9763-1a48b205baeb"
   ],
-  "version": "8",
-  "dialect": "postgres",
   "ddl": [
     {
       "values": [
@@ -22107,6 +22107,19 @@
       "generated": null,
       "identity": null,
       "name": "forge_repo_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "project_git_remotes"
+    },
+    {
+      "type": "uuid",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "repository_conflict_revision",
       "entityType": "columns",
       "schema": "public",
       "table": "project_git_remotes"

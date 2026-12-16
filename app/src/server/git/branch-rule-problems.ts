@@ -1,4 +1,6 @@
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { projectBranchRules, remoteBranchRules, type GitProvider } from "@/server/db/schema";
+import { sameRepositoryUrl } from "./repo-url";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
   GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
@@ -26,22 +28,60 @@ function signedCommitProblemsSql(
         AND rules.requires_signed_commits = true`;
 }
 
-/** Read affirmative repository policy independently of automation credentials. */
-export async function readSignedCommitProblem(
+/** Reads only a matching affirmative rule. The caller owns the project policy barrier. */
+export async function readSshSignedCommitProblem(
   db: AppDbOrTx,
-  projectId: string,
+  target: { projectId: string; defaultBranch: string } & (
+    | { remoteId: string; forgeRepoId: string }
+    | { remoteId: null; repoUrl: string; gitProvider: GitProvider }
+  ),
 ): Promise<ConnectionProblem | undefined> {
-  const { rows } = await db.execute<{ code: string; message: string }>(sql`
-    SELECT problem.code, problem.message
-    FROM projects AS current_project
-    CROSS JOIN LATERAL (${signedCommitProblemsSql({
-      projectId: sql`current_project.id`,
-      repoUrl: sql`current_project.repo_url`,
-      provider: sql`current_project.git_provider`,
-    })}) AS problem
-    WHERE current_project.id = ${projectId}
-  `);
-  return rows[0];
+  const required =
+    target.remoteId === null
+      ? await hasScalarSignedCommitRule(db, target)
+      : await hasRemoteSignedCommitRule(db, target);
+  if (!required) return undefined;
+  return {
+    code: SIGNED_COMMITS_REQUIRED,
+    message: `Branch ${target.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+  };
+}
+
+async function hasRemoteSignedCommitRule(
+  db: AppDbOrTx,
+  target: { projectId: string; remoteId: string; forgeRepoId: string; defaultBranch: string },
+) {
+  const [rule] = await db
+    .select({ remoteId: remoteBranchRules.remoteId })
+    .from(remoteBranchRules)
+    .where(
+      and(
+        eq(remoteBranchRules.projectId, target.projectId),
+        eq(remoteBranchRules.remoteId, target.remoteId),
+        eq(remoteBranchRules.forgeRepoId, target.forgeRepoId),
+        eq(remoteBranchRules.branch, target.defaultBranch),
+        eq(remoteBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  return rule !== undefined;
+}
+
+async function hasScalarSignedCommitRule(
+  db: AppDbOrTx,
+  target: { projectId: string; repoUrl: string; gitProvider: GitProvider; defaultBranch: string },
+) {
+  const [rule] = await db
+    .select({ repoUrl: projectBranchRules.repoUrl })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, target.projectId),
+        eq(projectBranchRules.gitProvider, target.gitProvider),
+        eq(projectBranchRules.branch, target.defaultBranch),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  return !!rule && sameRepositoryUrl(rule.repoUrl, target.repoUrl, target.gitProvider);
 }
 
 export const signedCommitProblemSource: ProjectProblemSource = {

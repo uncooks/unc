@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { GithubAppTokenRefusedError } from "@/server/git/errors";
 import { setGitCredentialResolverForTests } from "@/server/git/credentials";
@@ -39,7 +40,12 @@ import * as gitProvider from "@/server/git/provider";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
-import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  scaffoldVerifiedGitTask,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
+import { insertProjectRemote } from "@/server/git/project-remotes";
 
 let deliveryModule: typeof import("@/server/engine/delivery");
 
@@ -270,6 +276,26 @@ describe("pushCoordinator — unconditional push", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+        const binding = {
+          ...FIXTURE_GIT_ROUTE,
+          verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+        };
+        const pinnedRemote =
+          mode === "ssh"
+            ? await db.transaction((tx) =>
+                insertProjectRemote(tx, {
+                  accountId: s.accountId,
+                  projectId: s.projectId,
+                  state: "attached",
+                  gitProvider: binding.verifiedOwner.provider,
+                  origin: binding.verifiedOwner.forgeOrigin,
+                  repoUrl: binding.repoUrl,
+                  forgeRepoId: binding.verifiedOwner.repositoryId,
+                  defaultBranch: "main",
+                }),
+              )
+            : null;
+        if (pinnedRemote) await seedVerifiedGitCoordinator(db, s, binding);
         const pinned = await createTestRuntime(db, { accountId: s.accountId });
         await connectTestRuntime(db, pinned.runtimeId);
         await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
@@ -279,12 +305,22 @@ describe("pushCoordinator — unconditional push", () => {
         await connectTestRuntime(db, foreign.runtimeId);
         await db
           .update(tasks)
-          .set({ runtimeId: pinned.runtimeId, dirty: true })
+          .set({
+            runtimeId: pinned.runtimeId,
+            dirty: true,
+            ...(pinnedRemote ? { remoteId: pinnedRemote.id, baseBranch: "main" } : {}),
+          })
           .where(eq(tasks.id, s.taskId));
         await db
           .update(agents)
           .set({
-            runtimeId: foreign.runtimeId,
+            runtimeId: mode === "ssh" ? pinned.runtimeId : foreign.runtimeId,
+            ...(mode === "ssh"
+              ? {
+                  executionGeneration: 8,
+                  turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+                }
+              : {}),
             state: "unknown",
             pid: null,
             intentionalStopAt: new Date(),
@@ -298,7 +334,14 @@ describe("pushCoordinator — unconditional push", () => {
           await pushCoordinatorWithSshKey(
             db,
             s.taskId,
-            (await sealTestSecret(db, s.accountId, "TEST-SSH-KEY")).envelope,
+            (
+              await sealTestSecret(
+                db,
+                s.accountId,
+                "TEST-SSH-KEY",
+                sshKeyBinding("https://github.com/o/r"),
+              )
+            ).envelope,
           );
         else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
         expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[0]).toBe(
@@ -307,7 +350,16 @@ describe("pushCoordinator — unconditional push", () => {
         expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[1]).toMatchObject({
           type: mode === "ssh" ? "GitPushSsh" : "GitPush",
           branch: "b1",
-          repoUrl: "https://github.com/o/r",
+          repoUrl: binding.repoUrl,
+          ...(mode === "ssh"
+            ? {
+                expectedExecutionGeneration: 8,
+                expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+                taskId: s.taskId,
+                verifiedOwner: binding.verifiedOwner,
+                worktreePath: "/w1",
+              }
+            : {}),
         });
       } finally {
         await destroyTestDatabase(pglite);

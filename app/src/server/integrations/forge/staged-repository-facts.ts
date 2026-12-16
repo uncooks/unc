@@ -293,7 +293,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
   tx: Tx,
   ref: RemoteRef & { requestId: string },
 ): Promise<void> {
-  await lockRemoteCoverage(tx, ref.accountId, undefined, true);
+  await lockRemoteCoverage(tx, ref.accountId, { deletionOwned: true });
   const account = await assertAccountDeletionAuthorityHeld(tx, ref.accountId);
   const [project] = await tx
     .select({ deleting: projects.canvasDeletionStartedAt })
