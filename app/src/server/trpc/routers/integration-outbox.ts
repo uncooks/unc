@@ -1,3 +1,4 @@
+import { unresolvedRemoteSend } from "@/server/integrations/outbound/forge-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { randomUUID } from "node:crypto";
 import { lockNormalWorkProjects } from "@/server/db/normal-work-authority";
@@ -165,6 +166,7 @@ function summary(op: OutboxRow) {
     resendCount: op.resendCount,
     actions: {
       retry:
+        !unresolvedRemoteSend(op) &&
         (op.status === "failed" ||
           (op.status === "unconfirmed" &&
             ((Boolean(op.disclosureGrantId) && op.op === "delete") || op.op === "unfurl"))) &&
@@ -175,11 +177,13 @@ function summary(op: OutboxRow) {
       checkIfSent:
         op.status === "unconfirmed" && op.resolution !== "dismissed" && Boolean(spec?.reconcile),
       resend:
+        !unresolvedRemoteSend(op) &&
         !op.disclosureGrantId &&
         op.op !== "unfurl" &&
         op.status === "unconfirmed" &&
         op.resolution !== "dismissed",
       dismiss:
+        !unresolvedRemoteSend(op) &&
         !op.disclosureGrantId &&
         op.op !== "unfurl" &&
         ["unconfirmed", "failed"].includes(op.status) &&
@@ -429,7 +433,8 @@ async function lockRepair(
     action === "reconcile" ? { ...destination, purpose: "reconcile" as const } : destination;
   let proof: Awaited<ReturnType<typeof acquireOutboxSendAuthority>> | undefined;
   if (action !== "dismiss") {
-    if (action === "reconcile") await lockAccountDeletionAuthority(tx, op.accountId);
+    if (action === "reconcile" && !unresolvedRemoteSend(op))
+      await lockAccountDeletionAuthority(tx, op.accountId);
     else await prepareOutboxAccountAuthority(tx, op);
     proof = await acquireOutboxSendAuthority(tx, input, evidence);
   }
@@ -457,6 +462,8 @@ async function lockRepair(
     .where(eq(integrationOutbox.id, op.id))
     .for("update");
   if (!live || live.resolution === "dismissed") throw new OutboxError("stale_resolution");
+  if (action !== "reconcile" && unresolvedRemoteSend(live))
+    throw new OutboxError("operation_not_retryable");
   if (evidence) {
     const token = op.status === "unconfirmed" ? op.reconcileClaimToken : op.claimToken;
     const liveToken = op.status === "unconfirmed" ? live.reconcileClaimToken : live.claimToken;
@@ -570,6 +577,7 @@ export const integrationOutboxRouter = router({
   retry: protectedProcedure.input(opInput).mutation(async ({ ctx, input }) => {
     const op = await find(ctx.db, ctx.session.user.id, input.opId, true);
     return checked(ctx.db, op, "retry", async () => {
+      if (unresolvedRemoteSend(op)) throw new OutboxError("operation_not_retryable");
       const retired = await retireOutboxOperation(ctx.db, op);
       if (retired) return summary(retired);
       const viewerAccess = await prepareOutboxViewerAccess(ctx.db, op, ctx.session.user.id);
@@ -578,6 +586,7 @@ export const integrationOutboxRouter = router({
           if (!(await verifyViewerAccess(tx, viewerAccess)))
             throw new OutboxError("destination_unauthorized");
           const live = await lockRepair(tx, op, "reconcile");
+          if (unresolvedRemoteSend(live)) throw new OutboxError("operation_not_retryable");
           if (!(await verifyViewerAccess(tx, viewerAccess)))
             throw new OutboxError("destination_unauthorized");
           if (live.status !== "unconfirmed") throw new OutboxError("operation_not_retryable");
@@ -666,6 +675,7 @@ export const integrationOutboxRouter = router({
     const op = await find(ctx.db, ctx.session.user.id, input.opId, true);
     assertResendableKind(op, "resend");
     return checked(ctx.db, op, "resend", async () => {
+      if (unresolvedRemoteSend(op)) throw new OutboxError("operation_not_retryable");
       const retired = await retireOutboxOperation(ctx.db, op);
       if (retired) return summary(retired);
       const viewerAccess = await prepareOutboxViewerAccess(ctx.db, op, ctx.session.user.id);
@@ -707,6 +717,7 @@ export const integrationOutboxRouter = router({
     const op = await find(ctx.db, ctx.session.user.id, input.opId, true);
     assertResendableKind(op, "dismiss");
     return checked(ctx.db, op, "dismiss", async () => {
+      if (unresolvedRemoteSend(op)) throw new OutboxError("operation_not_retryable");
       const viewerAccess = await prepareOutboxViewerAccess(ctx.db, op, ctx.session.user.id);
       return ctx.db.transaction(async (tx) => {
         if (!(await verifyViewerAccess(tx, viewerAccess)))

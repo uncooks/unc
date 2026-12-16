@@ -1,3 +1,4 @@
+import { bindRetainedReply } from "../forge/reply-authority";
 import { checkMailPosition, deferUnresolvedScalarPrefix } from "./owed-input";
 import {
   checkFrozenForgeCandidateRoute,
@@ -436,6 +437,12 @@ export async function commitRoutingOwnerInput(
       if (attached.reason) trace.push({ step: "channel", reason: attached.reason });
     }
   }
+  await bindRetainedReply(
+    tx,
+    context.inbox,
+    profile.task,
+    profile.claim?.channelId ?? profile.channelId,
+  );
   const channels = await listTaskChannelDescriptions(tx, profile.task.id);
   const sourceChannelIds = routingSourceChannelIds(
     tx,

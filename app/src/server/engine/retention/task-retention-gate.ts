@@ -1,3 +1,4 @@
+import { unresolvedRemoteSendSql } from "@/server/integrations/outbound/forge-lane";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { inArray, sql, type SQL } from "drizzle-orm";
@@ -48,12 +49,12 @@ export type RetentionBlocker = "provider_receipt_work_pending" | "integration_ou
 /**
  * Outbox work that is still live: a send in flight, a live dispatch lease, or
  * an unconfirmed row whose reconcile is scheduled or claimed. An unconfirmed
- * row without either (reconcile spent or unsupported, dismissed, or parked on
+ * scalar row without either (reconcile spent or unsupported, dismissed, or parked on
  * an external cause) has no owner that would settle it, so it expires with its
  * task instead of pinning the group forever.
  */
 export const outboxBlocksSql = (): SQL => sql`(
-  ${integrationOutbox.status} = 'sending'
+  ${unresolvedRemoteSendSql} OR ${integrationOutbox.status} = 'sending'
   OR ${integrationOutbox.providerDispatchLeaseUntil} > clock_timestamp()
   OR (
     ${integrationOutbox.status} = 'unconfirmed'

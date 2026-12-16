@@ -1,3 +1,4 @@
+import { prelockChannelReply } from "@/server/integrations/forge/reply-authority";
 import { forgeItemsQuerySchema } from "@/server/git/forge-schemas";
 import { hasManagerAuthority } from "@/lib/manager-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -432,6 +433,7 @@ export function registerChannelTools(
               );
             });
           }),
+        { beforeTaskLock: (tx) => prelockChannelReply(tx, session, input.channel) },
       ),
   );
 }

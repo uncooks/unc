@@ -216,7 +216,8 @@ export function pendingScope(row: Remote) {
     integration_outbox as (
       select o.* from integration_outbox o where account_id=${accountId} and (
         o.destination#>'{coordinates,authority,anchor}' @> ${ref}::jsonb
-        or ${pin(sql`o.task_id`)}
+        or o.destination#>'{coordinates,sourceAuthority,anchor}' @> ${ref}::jsonb
+        or (o.destination#>'{coordinates,authority,anchor}' is null and ${pin(sql`o.task_id`)})
         or (o.destination#>'{coordinates,authority,anchor}' is null
           and ${noPin(sql`o.task_id`)}
           and o.destination->>'provider'=${gitProvider} and (o.project_id is null or o.project_id=${projectId})

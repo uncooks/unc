@@ -201,8 +201,18 @@ export const forgeCoordinatesSchema = z.strictObject({
 });
 export type ForgeCoordinates = z.infer<typeof forgeCoordinatesSchema>;
 export const forgeRemoteCoordinatesSchema = forgeCoordinatesSchema.extend({
+  sourceAuthority: forgeRemoteAuthoritySchema.optional(),
   authority: forgeRemoteAuthoritySchema,
 });
+export const forgeReplyCoordinatesSchema = forgeRemoteCoordinatesSchema.required({
+  sourceAuthority: true,
+});
+export type ForgeReplyCoordinates = z.infer<typeof forgeReplyCoordinatesSchema>;
+export const forgeSendCoordinatesSchema = z.union([
+  forgeCoordinatesSchema,
+  forgeReplyCoordinatesSchema,
+]);
+export type ForgeSendCoordinates = z.infer<typeof forgeSendCoordinatesSchema>;
 /** Public identity accepts public destination DTOs as well as full frozen channel coordinates. */
 export const forgeLogicalCoordinatesSchema = z.object({
   host: forgeHostSchema,

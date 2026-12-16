@@ -1,3 +1,20 @@
+import { armForTest, claimRetention, RETENTION_NOW } from "../helpers/retention-due-work";
+import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
+import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
+import { integrationOutboxRouter } from "@/server/trpc/routers/integration-outbox";
+import { pruneIntegrationOutbox } from "@/server/integrations/outbound/retention";
+import { outboxBlocksSql } from "@/server/engine/retention/task-retention-gate";
+import { buildMcpSession } from "../helpers/fixtures";
+import { registerChannelTools } from "@/server/mcp/channel-tools";
+import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
+import { okJson, type ToolRegistrar } from "@/server/mcp/register-tools";
+import {
+  createIntegrationOutboxDispatchJob,
+  createIntegrationOutboxReconcileJob,
+  createStagedForgeOutboxDispatchJob,
+  createStagedForgeOutboxReconcileJob,
+} from "@/server/integrations/outbound/processor";
+import { integrationOutbox, forgeChannelComments } from "@/server/db/schema";
 import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
@@ -795,6 +812,11 @@ describePostgres("remote webhook transport", () => {
     let closeRuntime: (() => Promise<void>) | undefined;
     let runtimeCommands: string[];
     let inputFrames: string[];
+    let pauseIdentity: ((ack: () => void) => void) | undefined;
+    let acknowledgePost = false;
+    let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
+    let socketClosed: Promise<void>;
+    let reconnect: () => Promise<void>;
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
     beforeEach(async () => {
@@ -802,6 +824,9 @@ describePostgres("remote webhook transport", () => {
       stubFakeGithubAppEnv(vi.stubEnv);
       consumer = createForgeRemoteIngress();
       operations = [];
+      pauseIdentity = undefined;
+      acknowledgePost = false;
+      markerResult = "found";
       runtimeCommands = [];
       inputFrames = [];
       await first.db.insert(users).values({
@@ -841,117 +866,160 @@ describePostgres("remote webhook transport", () => {
             repositoryIds: [...(options?.repositoryIds ?? [Number(repoId)])],
           }),
       );
-      const server = await startRuntimeWsTestServer();
+      const closed = Promise.withResolvers<undefined>();
+      socketClosed = closed.promise;
+      const server = await startRuntimeWsTestServer({
+        afterSocketClosed: () => {
+          closed.resolve(undefined);
+        },
+      });
       closeRuntime = server.close;
-      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", resolve);
-        ws.once("error", reject);
-      });
-      ws.on("message", (data) => {
-        const bytes = Buffer.isBuffer(data)
-          ? data
-          : Array.isArray(data)
-            ? Buffer.concat(data)
-            : Buffer.from(data);
-        const frame = controlPlaneToRuntimeMessageSchema.safeParse(
-          JSON.parse(bytes.toString("utf8")),
-        );
-        if (!frame.success) return;
-        const { command, commandId } = frame.data;
-        runtimeCommands.push(command.type);
-        if (command.type === "SendInput" || command.type === "StopAgent") {
-          if (command.type === "SendInput") inputFrames.push(command.text);
-          ws.send(
-            JSON.stringify({
-              v: RUNTIME_PROTOCOL_VERSION,
-              kind: "commandAck",
-              commandId,
-              accepted: true,
-            }),
+      reconnect = async () => {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        ws.on("message", (data) => {
+          const bytes = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+              ? Buffer.concat(data)
+              : Buffer.from(data);
+          const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+            JSON.parse(bytes.toString("utf8")),
           );
-        }
-        if (command.type !== "ProviderOp") return;
-        operations.push({ repoUrl: command.repoUrl, op: command.op });
-        const op = command.op;
-        const readRepoId = command.repoUrl === repoUrl ? repoId : "101";
-        const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
-        const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
-        const value =
-          op.type === "branch_rules"
-            ? { requiresSignedCommits: false }
-            : op.type === "checkBranch"
-              ? { exists: true }
-              : op.type === "verifyGitPatRepository"
-                ? {
-                    gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                      ? "gitlab"
-                      : "github",
-                    repoId,
-                    repoUrl: command.repoUrl,
-                    owner: { userId: String(actor.id), login: actor.login, email: null },
-                    expiresAt: null,
-                    membershipExpiresAt: null,
-                  }
-                : op.type === "getMemberAccessLevel"
-                  ? { accessLevel: 40 }
-                  : op.type === "getCollaboratorPermission"
-                    ? {
-                        permission: "write",
-                        userId: String(actor.id),
-                      }
-                    : op.type === "getPullRequestTarget"
-                      ? {
-                          id: "987",
-                          number: op.number,
-                          state: "open",
-                          webUrl: `${command.repoUrl}/pull/${op.number}`,
-                          mergeable: true,
-                          targetBranch: baseBranch,
-                          headBranch,
-                          headSha: readHeadSha,
-                          headRepository: { id: readRepoId, fullPath },
-                          mergeCommitSha: null,
-                          mergedAt: null,
+          if (!frame.success) return;
+          const { command, commandId } = frame.data;
+          runtimeCommands.push(command.type);
+          if (
+            command.type === "SendInput" ||
+            command.type === "StopAgent" ||
+            command.type === "RemoveWorktree" ||
+            command.type === "PurgeAgentSession"
+          ) {
+            if (command.type === "SendInput") inputFrames.push(command.text);
+            ws.send(
+              JSON.stringify({
+                v: RUNTIME_PROTOCOL_VERSION,
+                kind: "commandAck",
+                commandId,
+                accepted: true,
+              }),
+            );
+          }
+          if (command.type !== "ProviderOp") return;
+          operations.push({ repoUrl: command.repoUrl, op: command.op });
+          const op = command.op;
+          const readRepoId = command.repoUrl === repoUrl ? repoId : "101";
+          const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
+          const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
+          if (op.type === "postComment" && !acknowledgePost) {
+            ws.close();
+            return;
+          }
+          const value =
+            op.type === "postComment"
+              ? {
+                  commentId: "851",
+                  url: command.repoUrl + "/issues/65#issuecomment-851",
+                  authorId: "81",
+                }
+              : op.type === "getCommentTarget"
+                ? { exists: true, confidential: false, state: "open" }
+                : op.type === "getPostingIdentity"
+                  ? { authorId: "81", login: "writer" }
+                  : op.type === "findCommentByMarker"
+                    ? markerResult === "incomplete" || markerResult === "ambiguous"
+                      ? { status: markerResult }
+                      : {
+                          status: "found",
+                          comment: {
+                            commentId: "851",
+                            url: command.repoUrl + "/issues/65#issuecomment-851",
+                            authorId: markerResult === "wrong" ? "19" : "81",
+                          },
                         }
-                      : null;
+                    : op.type === "branch_rules"
+                      ? { requiresSignedCommits: false }
+                      : op.type === "checkBranch"
+                        ? { exists: true }
+                        : op.type === "verifyGitPatRepository"
+                          ? {
+                              gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                                ? "gitlab"
+                                : "github",
+                              repoId,
+                              repoUrl: command.repoUrl,
+                              owner: { userId: String(actor.id), login: actor.login, email: null },
+                              expiresAt: null,
+                              membershipExpiresAt: null,
+                            }
+                          : op.type === "getMemberAccessLevel"
+                            ? { accessLevel: 40 }
+                            : op.type === "getCollaboratorPermission"
+                              ? {
+                                  permission: "write",
+                                  userId: String(actor.id),
+                                }
+                              : op.type === "getPullRequestTarget"
+                                ? {
+                                    id: "987",
+                                    number: op.number,
+                                    state: "open",
+                                    webUrl: `${command.repoUrl}/pull/${op.number}`,
+                                    mergeable: true,
+                                    targetBranch: baseBranch,
+                                    headBranch,
+                                    headSha: readHeadSha,
+                                    headRepository: { id: readRepoId, fullPath },
+                                    mergeCommitSha: null,
+                                    mergedAt: null,
+                                  }
+                                : null;
+          const ack = () => {
+            ws.send(
+              JSON.stringify({
+                v: RUNTIME_PROTOCOL_VERSION,
+                kind: "commandAck",
+                commandId,
+                accepted: true,
+                result: value
+                  ? { ok: true, value }
+                  : {
+                      ok: false,
+                      error: { class: "invalid", message: "unexpected fixture operation" },
+                    },
+              }),
+            );
+          };
+          if (op.type === "getPostingIdentity" && pauseIdentity) pauseIdentity(ack);
+          else ack();
+        });
         ws.send(
-          JSON.stringify({
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId,
-            accepted: true,
-            result: value
-              ? { ok: true, value }
-              : {
-                  ok: false,
-                  error: { class: "invalid", message: "unexpected fixture operation" },
-                },
-          }),
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: false, tokenKid: null },
+              connectionId: randomUUID(),
+              ...runtime,
+              version: "test",
+              availableAdapters: [
+                { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+              ],
+              capabilities: [
+                "repository-bound-reads-v1",
+                "repository-bound-branches-v1",
+                "settings-branch-proof-v1",
+              ],
+            }),
+          ),
         );
-      });
-      ws.send(
-        JSON.stringify(
-          signalEnvelope({
-            type: "Handshake",
-            store: { encrypted: false, tokenKid: null },
-            connectionId: randomUUID(),
-            ...runtime,
-            version: "test",
-            availableAdapters: [
-              { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
-            ],
-            capabilities: [
-              "repository-bound-reads-v1",
-              "repository-bound-branches-v1",
-              "settings-branch-proof-v1",
-            ],
-          }),
-        ),
-      );
-      await ws.waitForAdmission();
-      const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
-      markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+        await ws.waitForAdmission();
+        const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
+        markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+      };
+      await reconnect();
     });
 
     afterEach(async () => {
@@ -984,7 +1052,7 @@ describePostgres("remote webhook transport", () => {
         );
     }
 
-    async function installPat(row: Remote) {
+    async function installPat(row: Remote, projectIds = [row.target.projectId]) {
       const { projectId, remoteId } = row.target;
       const { integrationId } = await createGitPat(first.db, {
         accountId,
@@ -997,7 +1065,7 @@ describePostgres("remote webhook transport", () => {
           "direct-test-pat",
           gitTokenBinding(row.target.origin),
         ),
-        access: { mode: "selected_projects", projectIds: [projectId] },
+        access: { mode: "selected_projects", projectIds },
       });
       const { anchor } = await requireRemoteSelection(first.db, { accountId, projectId, remoteId });
       expect(anchor.integrationId).toBe(integrationId);
@@ -2387,9 +2455,37 @@ describePostgres("remote webhook transport", () => {
         },
       );
     }
+    it.each(["github", "gitlab"] as const)(
+      "reconciles an interrupted agent reply on %s",
+      async (provider) => {
+        await exerciseDrain(provider, "reply");
+      },
+    );
+    it.each(["github", "gitlab"] as const)(
+      "retains an interrupted agent reply after disconnect on %s",
+      async (provider) => {
+        await exerciseDrain(provider, "uncertain");
+      },
+    );
+    it.each(["github", "gitlab"] as const)(
+      "serializes the interrupted agent reply with removal and continuation on %s",
+      async (provider) => {
+        await exerciseDrain(provider, "overlap");
+      },
+    );
+    it.each(["github", "gitlab"] as const)(
+      "reclaims an interrupted agent reply before the marker checkpoint on %s",
+      async (provider) => {
+        await exerciseDrain(provider, "lease");
+      },
+    );
     async function exerciseDrain(
       provider: "github" | "gitlab",
       mode:
+        | "reply"
+        | "uncertain"
+        | "overlap"
+        | "lease"
         | "ready"
         | "revoked"
         | "restart"
@@ -2405,7 +2501,12 @@ describePostgres("remote webhook transport", () => {
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
-      if (provider === "github") await installApp(["a"]);
+      const replying =
+        mode === "reply" || mode === "uncertain" || mode === "overlap" || mode === "lease";
+      const sibling = replying ? await remote("c", "rc", "shared", provider) : null;
+      const dest = replying ? await remote("b", "rb", "shared", provider) : null;
+      const ids = replying ? ["a", "b"] : ["a"];
+      if (provider === "github") await installApp(ids);
       else {
         vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
         vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
@@ -2416,13 +2517,17 @@ describePostgres("remote webhook transport", () => {
           providerId: "gitlab",
           forgeLogin: actor.login,
         });
-        await installPat(row);
+        await installPat(row, ids);
       }
       const a = await activate(row, "comment.created", { reopen: true });
-      const post = async (id: number, text: string) => {
+      const binding = dest ? await activate(dest, "comment.created", { reopen: true }) : a;
+      const prefix = dest ? "@unc b implement " : "@unc implement ";
+      const post = async (id: number, text: string, process = true) => {
         const result =
           provider === "github"
-            ? await signedNative("drain-" + id, comment(65, id, "@unc implement " + text))
+            ? dest
+              ? await signedDirect(row, "reply-" + id, comment(65, id, prefix + text))
+              : await signedNative("drain-" + id, comment(65, id, prefix + text))
             : await signedDirect(
                 row,
                 String(id),
@@ -2436,17 +2541,17 @@ describePostgres("remote webhook transport", () => {
                     noteable_type: "Issue",
                     author_id: actor.id,
                     id,
-                    note: "@unc implement " + text,
+                    note: prefix + text,
                     created_at: revisionTime,
                   },
                 },
                 "Note Hook",
               );
         expect(result.status).toBe(200);
-        await deferredPostCommitWork.run([], () => processPending());
+        if (process) await deferredPostCommitWork.run([], () => processPending());
       };
       await post(356, "owner");
-      const task = await assertCreated(a);
+      const task = await assertCreated(binding);
       const assignment = must((await first.db.select().from(pendingAgentInputs))[0], "assignment");
       const close = async () => {
         const [state] = await first.db.select().from(taskStates);
@@ -2465,6 +2570,306 @@ describePostgres("remote webhook transport", () => {
         );
       };
       const agentId = assignment.targetAgentId;
+      if (replying && sibling && dest) {
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+          .where(eq(agents.id, agentId));
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        await deferredPostCommitWork.run([], () =>
+          dispatchPendingInputsForAgent(second.db, agentId, { throwOnDirectFailure: true }),
+        );
+        const guard = (await first.db.select().from(pendingAgentInputs))[0]?.dispatchGuard;
+        if (guard?.kind !== "forge_assignment" || !guard.attempt)
+          throw new Error("Missing assignment before reply");
+        const attempt = guard.attempt;
+        await first.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+        const agent = must(
+          (await first.db.select().from(agents).where(eq(agents.id, agentId)))[0],
+          "agent",
+        );
+        const session = buildMcpSession(
+          {
+            accountId,
+            userId,
+            projectId: task.projectId,
+            membershipId: "forge-writer-member",
+            taskId: task.id,
+            taskNumber: task.number,
+            taskTitle: task.title,
+            workflowId: binding.workflowId,
+            projectSlug: task.projectId,
+            coordinatorRoleId: agent.roleId,
+            workerRoleId: "",
+            coordinator: agent,
+          },
+          "coordinator",
+          { agent, runtimeId },
+        );
+        let handler:
+          | ((
+              input: { channel: string; text: string },
+              extra: never,
+            ) => Promise<ReturnType<typeof okJson>>)
+          | undefined;
+        const registrar: ToolRegistrar = {
+          registerTool(name, _opts, fn) {
+            if (name === "post_to_channel") handler = fn as never;
+          },
+        };
+        registerChannelTools(
+          registrar,
+          first.db,
+          session,
+          () => Promise.resolve(okJson(null)),
+          async (name, _input, fn, opts) =>
+            okJson(
+              (await withRuntimeMcpMutationFence(
+                first.db,
+                session,
+                name,
+                fn,
+                opts,
+              )) as import("@/lib/json-value").JsonValue,
+            ),
+        );
+        const channel = must((await first.db.select().from(taskChannels))[0], "channel");
+        const call = must(handler, "post");
+        const args = { channel: channel.id, text: "Verified on release." };
+        const extra = { requestId: randomUUID() } as never;
+        const invoke = () => deferredPostCommitWork.run([], () => call(args, extra));
+        const preflight = (db: AppDb, target: Remote["target"]) =>
+          db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, accountId);
+            const settings = await lockRemoteSettings(tx, {
+              accountId,
+              projectId: target.projectId,
+            });
+            return removalBlockers(
+              tx,
+              settings,
+              must(
+                settings.rows.find((r) => r.id === target.remoteId),
+                "attachment",
+              ),
+            );
+          });
+        if (mode === "overlap") {
+          // A destination-only retained channel cannot post until a verified continuation binds it.
+          await first.query("update task_channels set coordinates=coordinates-'sourceAuthority'");
+          await expect(invoke()).rejects.toThrow();
+          expect(await first.db.$count(integrationOutbox)).toBe(0);
+          await post(357, "adopt");
+          await post(358, "overlapping", false);
+          const frozen = must(
+            (await deliveries()).find((d) => !d.decision),
+            "follow-up",
+          );
+          const keeper = await env.session("reply gate");
+          const gate = await installTriggerGate(
+            keeper,
+            "integration_outbox",
+            "INSERT",
+            "new.op='post'",
+          );
+          await gate.close();
+          const writing = invoke();
+          const runs = [Promise.allSettled([writing.then((): void => undefined)])];
+          try {
+            expect(await env.waitUntilBlocked(first, { operation: writing })).toContain(keeper.pid);
+            const writers = [first.pid];
+            for (const target of [row.target, dest.target]) {
+              const other = await env.session("remove " + target.projectId);
+              const removing = preflight(other.db, target).then((): void => undefined);
+              runs.push(Promise.allSettled([removing]));
+              const blockers = await env.waitUntilBlocked(other, { operation: removing });
+              expect(blockers.some((pid) => writers.includes(pid))).toBe(true);
+              writers.push(other.pid);
+            }
+            const following = deferredPostCommitWork.run([], () =>
+              processStagedForgeDelivery(second.db, frozen.id),
+            );
+            runs.push(Promise.allSettled([following]));
+            expect(
+              (await env.waitUntilBlocked(second, { operation: following })).length,
+            ).toBeGreaterThan(0);
+          } finally {
+            await gate.open();
+            const settled = (await Promise.all(runs)).flat();
+            await gate.drop();
+            expect(settled).toEqual(runs.map(() => ({ status: "fulfilled", value: undefined })));
+          }
+          await deferredPostCommitWork.run([], () => processPending());
+          expect(await first.db.$count(taskInputMailbox)).toBe(2);
+          expect(await first.db.$count(integrationOutbox)).toBe(1);
+          return;
+        }
+        await invoke();
+        const journal = async () =>
+          must((await first.db.select().from(integrationOutbox))[0], "reply");
+        const op = await journal();
+        expect(
+          await createIntegrationOutboxDispatchJob(first.db).claim(first.db, { limit: 2 }),
+        ).toEqual([]);
+        const job = createStagedForgeOutboxDispatchJob(first.db);
+        const claimed = must((await job.claim(first.db, { limit: 1 }))[0], "claimed dispatch");
+        if (mode === "lease") {
+          const pause = Promise.withResolvers<() => void>();
+          pauseIdentity = pause.resolve;
+          const running = job.run(claimed);
+          const ack = await Promise.race([
+            pause.promise,
+            running.then(() => {
+              throw new Error("identity did not dispatch");
+            }),
+          ]);
+          pauseIdentity = undefined;
+          expect(await journal()).toMatchObject({
+            status: "sending",
+            providerCheckpoint: { stage: "reply_preflight" },
+          });
+          await second.query(
+            "update integration_outbox set claim_expires_at=now()-interval '1 minute',provider_dispatch_lease_until=null",
+          );
+          expect(
+            await createIntegrationOutboxDispatchJob(second.db).claim(second.db, { limit: 1 }),
+          ).toEqual([]);
+          const retry = must((await job.claim(second.db, { limit: 1 }))[0], "reclaimed");
+          ack();
+          await job.complete(claimed, await running);
+          expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+          acknowledgePost = true;
+          await job.complete(retry, await job.run(retry));
+          expect(await journal()).toMatchObject({
+            id: op.id,
+            status: "sent",
+            resendCount: 0,
+            providerMessageId: "851",
+          });
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          return;
+        }
+        await job.complete(claimed, await job.run(claimed));
+        const lost = await journal();
+        expect(lost, JSON.stringify(operations)).toMatchObject({
+          status: "unconfirmed",
+          resendCount: 0,
+          providerCheckpoint: { opId: op.id, authorId: "81" },
+        });
+        await socketClosed;
+        await reconnect();
+        await deferredPostCommitWork.run([], () => call(args, extra));
+        expect(await second.db.$count(integrationOutbox)).toBe(1);
+        await first.query(
+          "update integration_outbox set provider_checkpoint=jsonb_set(provider_checkpoint,'{reconcileAfter}','1'),reconcile_due_at=now(),reconcile_retry_after=null",
+        );
+        expect(
+          await createIntegrationOutboxReconcileJob(second.db, op.id).claim(second.db, {
+            limit: 2,
+          }),
+        ).toEqual([]);
+        const recovery = createStagedForgeOutboxReconcileJob(second.db, op.id);
+        const check = async () => {
+          const entry = must((await recovery.claim(second.db, { limit: 1 }))[0], "claimed marker");
+          await recovery.complete(entry, await recovery.run(entry));
+        };
+        const admin = integrationOutboxRouter.createCaller(browserContext());
+        const ref = { opId: op.id };
+        const protectedActions = async () => {
+          const rows = await admin.listForLoop({ loopId: binding.loopId });
+          expect(rows).toMatchObject([
+            { id: op.id, actions: { retry: false, resend: false, dismiss: false } },
+          ]);
+          for (const method of ["retry", "resend", "dismiss"] as const)
+            await expect(admin[method](ref)).rejects.toThrow(/cannot be/);
+        };
+        const holds = async (held: boolean) => {
+          await first.query("update integration_outbox set provider_dispatch_lease_until=null");
+          expect(await first.db.$count(integrationOutbox, outboxBlocksSql())).toBe(held ? 1 : 0);
+          for (const target of [row.target, dest.target, sibling.target]) {
+            const reasons = await preflight(second.db, target);
+            expect(
+              reasons.some((reason) => reason.includes("forge send")),
+              JSON.stringify(reasons),
+            ).toBe(held && target !== sibling.target);
+          }
+        };
+        for (const result of ["incomplete", "ambiguous", "wrong"] as const) {
+          markerResult = result;
+          await check();
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            reconcileDueAt: null,
+            resendCount: 0,
+          });
+          await protectedActions();
+          await holds(true);
+          await admin.checkIfSent(ref);
+        }
+        markerResult = "found";
+        await close();
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        await first.db
+          .update(projects)
+          .set({ taskDataRetentionDays: 7 })
+          .where(eq(projects.id, task.projectId));
+        await first.query(
+          "update integration_outbox set reconcile_due_at=null,reconcile_retry_after=null",
+        );
+        await armForTest(second.db, taskDataRetentionColumns, task.id);
+        const retention = await claimRetention(second.db, taskDataRetentionColumns, task.id);
+        const collect = () => runTaskDataRetention(second.db, retention, RETENTION_NOW);
+        expect(
+          await collect(),
+          JSON.stringify(await first.db.select().from(pendingAgentInputs)),
+        ).toEqual({ retryable: "integration_outbox_work_pending" });
+        expect(await first.db.$count(tasks)).toBe(1);
+        await admin.checkIfSent(ref);
+        if (mode === "uncertain") {
+          await disconnect(binding.ref);
+          const count = operations.length;
+          await check();
+          await protectedActions();
+          await pruneIntegrationOutbox(first.db, { now: new Date(Date.now() + 90 * 86400000) });
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            resendCount: 0,
+            providerCheckpoint: { opId: op.id, authorId: "81" },
+          });
+          await holds(true);
+          expect(await collect()).toEqual({ retryable: "integration_outbox_work_pending" });
+          expect(operations).toHaveLength(count);
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          return;
+        }
+        await check();
+        await holds(false);
+        expect(await journal(), JSON.stringify(operations)).toMatchObject({
+          status: "sent",
+          providerMessageId: "851",
+          resendCount: 0,
+        });
+        expect(await second.db.$count(forgeChannelComments)).toBe(1);
+        expect(operations.filter((x) => x.op.type === "postComment")).toMatchObject([
+          {
+            op: {
+              expectedRepositoryId: repoId,
+              body: args.text + "\n\n<!-- unc:outbox:" + op.id + " -->",
+            },
+          },
+        ]);
+        expect(await collect()).toBeNull();
+        expect(await first.db.$count(tasks)).toBe(0);
+        return;
+      }
       const incarnation = randomUUID();
       const dispatch = () =>
         deferredPostCommitWork.run([], () =>
