@@ -998,11 +998,11 @@ export async function appendMachineInput(
   const [first] = await tx
     .select()
     .from(taskInputMailbox)
-    .where(undrained(input.taskId))
+    .where(and(eq(taskInputMailbox.taskId, input.taskId), isNull(taskInputMailbox.drainedAt)))
     .orderBy(taskInputMailbox.sequence)
     .limit(1)
     .for("update");
-  if (first?.id !== mailboxId) return null;
+  if (first?.id !== mailboxId || (first && first.deliveryId !== input.deliveryId)) return null;
   const coordinator = await getCoordinatorAgentForTask(tx, input.taskId);
   if (!coordinator) return null;
   const inserted = await appendIntegrationInput(

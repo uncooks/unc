@@ -99,9 +99,20 @@ export function createForgeMachine(
       await ci.refresh(id);
   }
   async function drain() {
+    // One bad provider read must not starve other owners or durable receipts.
+    const failures: Error[] = [];
+    const attempt = async (run: () => Promise<void>) => {
+      try {
+        await run();
+      } catch (error) {
+        failures.push(error instanceof Error ? error : Error("Machine job failed"));
+      }
+    };
     for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id)) {
-      const claim = await ci.claim(id);
-      if (claim) await ci.complete(claim, await ci.run(claim));
+      await attempt(async () => {
+        const claim = await ci.claim(id);
+        if (claim) await ci.complete(claim, await ci.run(claim));
+      });
     }
     const due = await db
       .select({ id: work.id, key: inbox.connectionKey })
@@ -115,9 +126,12 @@ export function createForgeMachine(
       )
       .orderBy(inbox.createdAt, inbox.id);
     for (const { id, key } of due) {
-      if (key === REQUEST_KEY) await pollRequest(db, id);
-      else await deliverMachineCi(db, id);
+      await attempt(async () => {
+        if (key === REQUEST_KEY) await pollRequest(db, id);
+        else await deliverMachineCi(db, id);
+      });
     }
+    if (failures.length) throw new AggregateError(failures, "Machine jobs failed");
   }
   async function replay() {
     await recoverRemoteHookDeliveries(db, consumer);

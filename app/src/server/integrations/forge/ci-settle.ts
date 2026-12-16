@@ -410,6 +410,7 @@ export async function collectCiInventory(
       ]);
       if (
         !common ||
+        new Set(common).size !== common.length ||
         (mr ? read.mrPipelineId === undefined : read.mrPipelineId !== undefined) ||
         [...allowed].some((id) => !parents.has(id)) ||
         read.items.some(
@@ -456,8 +457,18 @@ export async function collectCiInventory(
     settlements = new Map<string, InventoryRead["settlements"][number]>(),
     failedJobs = new Map<string, InventoryRead["failedJobs"][number]>();
   for (const read of reads) {
-    for (const item of read.items)
-      items.set(JSON.stringify([item.kind, item.id, item.attempt]), item);
+    for (const item of read.items) {
+      const key = JSON.stringify([item.kind, item.id, item.attempt]);
+      const prior = items.get(key);
+      if (
+        pinned &&
+        row.provider === "gitlab" &&
+        prior &&
+        hashTaskStatePayload(item) !== hashTaskStatePayload(prior)
+      )
+        return { inventory: { status: "unknown" }, byMr: new Map() };
+      items.set(key, item);
+    }
     for (const settlement of read.settlements)
       settlements.set(hashTaskStatePayload(settlement), settlement);
     for (const job of read.failedJobs)

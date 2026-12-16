@@ -3,12 +3,14 @@ import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import {
   forgeCiHeadStates as heads,
+  integrationReceipts,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
   projectLoops,
   projectLoopRevisions,
   projectSubscriptions,
   projectMembers,
+  resultAttempts,
   taskResults,
   taskStates,
   tasks,
@@ -283,30 +285,29 @@ async function serve(db: AppDb, id: string, taskId: string) {
       mark.generation > head.generation ||
       input.occurrenceId !==
         ciOutcomeOccurrenceId(head, mark.generation) +
-          (evidence.mr === undefined ? "" : ":mr:" + evidence.mr)
-    )
-      return null;
-    if (
-      evidence.transfer &&
-      !(await resolveRetainedForgeRemoteAuthority(
-        tx,
-        { accountId: input.accountId, remoteId: r.remoteId, projectId: r.projectId },
-        evidence.transfer,
-      ))
+          (evidence.transfer || evidence.mr === undefined ? "" : ":mr:" + evidence.mr)
     )
       return null;
     const witness = head.prWitnesses.find((w) => w.prNumber === evidence.mr);
     const start =
       evidence.mr === undefined ? await pinnedEpisodeStart(tx, head) : witness?.episodeStart;
     const status = evidence.mr === undefined ? head.inventoryStatus : witness?.status;
+    const [attempt] = attemptId
+      ? await tx
+          .select({ state: resultAttempts.state })
+          .from(resultAttempts)
+          .where(and(eq(resultAttempts.id, attemptId), eq(resultAttempts.taskId, taskId)))
+          .for("share", { noWait: true })
+      : [];
     const stale =
       state?.phase === "closed" ||
       state?.remote !== r.remoteId ||
-      (!!attemptId && !result) ||
+      (!!attemptId && (!result || attempt?.state !== "submitted")) ||
       (!!start && mark.generation < start);
     let post, event;
     if (stale) r.disposition = "stale";
     else {
+      if (state.phase === "setup") return null;
       if (
         !owner ||
         !start ||
@@ -329,6 +330,15 @@ async function serve(db: AppDb, id: string, taskId: string) {
         (payload.uploadRefs && evidence.logOwnerTaskId !== taskId)
       )
         return null;
+      if (
+        evidence.transfer &&
+        !(await resolveRetainedForgeRemoteAuthority(
+          tx,
+          { accountId: input.accountId, remoteId: r.remoteId, projectId: r.projectId },
+          evidence.transfer,
+        ))
+      )
+        return null;
       const live = await route(tx, owner, payload);
       if (
         !live ||
@@ -345,7 +355,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
           sql`${inbox.accountId}=${input.accountId} AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
         )
         .limit(1);
-      if (earlier) return null;
+      if (earlier && !r.mailboxId) return null;
       const key = [
         "forge-ci",
         head.id,
@@ -398,6 +408,21 @@ async function serve(db: AppDb, id: string, taskId: string) {
       .update(inbox)
       .set({ accessTarget: { ...input.accessTarget, frozen: evidence } })
       .where(eq(inbox.id, input.id));
+    if (
+      evidence.transfer &&
+      current.delivery.receiptId &&
+      !r.mailboxId &&
+      evidence.recipients.every((t) => t.disposition !== "pending")
+    ) {
+      const served = evidence.recipients.filter((t) => t.disposition === "served");
+      await tx
+        .update(integrationReceipts)
+        .set({
+          decision: served.length ? "followup" : "ignored",
+          taskId: served.length === 1 ? served[0]?.taskId : null,
+        })
+        .where(eq(integrationReceipts.id, current.delivery.receiptId));
+    }
     if (evidence.recipients.every((t) => t.disposition !== "pending"))
       await tx
         .update(work)

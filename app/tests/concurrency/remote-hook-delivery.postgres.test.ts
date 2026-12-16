@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { and, eq, like, ne } from "drizzle-orm";
+import { and, eq, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
 import { ulid } from "ulid";
@@ -26,6 +26,7 @@ import {
   forgeSeedSystemKey,
 } from "@/server/integrations/forge/contracts";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { recoverMachineFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
@@ -1200,6 +1201,132 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
+    it.each(["Pipeline Hook", "Job Hook"])(
+      "machine signed GitLab %s refreshes only the original associated MR",
+      async (event) => {
+        const row = await remote("a", "ra", "shared", "gitlab");
+        await installPat(row);
+        const binding = await activate(row);
+        const add = async (number: number, mr: number) => {
+          const id = ulid();
+          await first.db.transaction((tx) =>
+            createTaskWithLifecycle(tx, {
+              task: withTaskExecutionPolicy({
+                id,
+                projectId: "a",
+                number,
+                slug: "owner-" + number,
+                title: "MR owner",
+                content: "CI recovery",
+                kind: "regular",
+                workflowId: binding.workflowId,
+                runtimeId,
+                remoteId: "ra",
+                baseBranch,
+                createdBy: userId,
+                ...taskCreationPolicy({ product: "code" }),
+              }),
+              commandId: "create:" + id,
+              ingress: "browser",
+              receipt: { scope: "project", scopeId: "a" },
+              beforeLifecycleEvent: async (ownerTx) => {
+                await ownerTx.insert(artifacts).values({
+                  id: randomUUID(),
+                  taskId: id,
+                  type: "pr",
+                  projectId: "a",
+                  prNumber: mr,
+                  prUrl: row.target.repoUrl + "/-/merge_requests/" + mr,
+                  refData: {
+                    headSha,
+                    headBranch,
+                    providerId: String(mr + 100),
+                    repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: repoId },
+                  },
+                });
+              },
+            }),
+          );
+          return id;
+        };
+        const original = await add(1, 12);
+        await add(2, 13);
+        consumer = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        const synthetic = "d".repeat(40);
+        const raw = {
+          project_id: 100,
+          project: { id: 100, web_url: row.target.repoUrl },
+          merge_request: { iid: 12 },
+          ...(event === "Pipeline Hook"
+            ? {
+                object_kind: "pipeline",
+                object_attributes: { id: 99, sha: synthetic, status: "failed", ref: headBranch },
+              }
+            : {
+                object_kind: "build",
+                build_id: 31,
+                build_status: "failed",
+                ref: headBranch,
+                sha: synthetic,
+              }),
+        };
+        const send = () => signedDirect(row, "synthetic", raw, event);
+        expect((await send()).status).toBe(200);
+        await add(3, 12);
+        expect((await send()).status).toBe(200);
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(first.db);
+        expect(
+          await first.query(
+            "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
+          ),
+        ).toEqual([{ task_id: original }]);
+        expect(
+          await first.query("select head_sha,inventory_status from forge_ci_head_states"),
+        ).toEqual([{ head_sha: headSha, inventory_status: null }]);
+      },
+    );
+    it("machine signed GitLab holds a timestamp-free tag after its direct proof disappears", async () => {
+      const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
+      const { transferStoppedMachine } =
+        await import("@/server/integrations/forge/machine-transfer");
+      await first.db.transaction((tx) => migrateStoppedGit(tx));
+      const row = await remote("a", "ra", "shared", "gitlab");
+      await installPat(row);
+      await activate(row);
+      consumer = createForgeRemoteIngress({ stageVerified: (_, d) => Promise.resolve(d.binding) });
+      const raw = {
+        project: { id: 100, web_url: row.target.repoUrl },
+        ref: "refs/tags/v1",
+        after: headSha,
+        checkout_sha: headSha,
+        before: "0".repeat(40),
+      };
+      expect((await signedDirect(row, "tag", raw, "Tag Push Hook")).status).toBe(200);
+      // Restore the timestamp-free legacy identity that predates signed message keys.
+      const legacy = forgeOccurrenceKey(
+        { host: "gitlab.com", id: "100" },
+        raw.ref + ":state",
+        "pushed",
+        headSha,
+      );
+      expect(
+        await first.query(
+          "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,occurrence}',to_jsonb($1::text)) where event_type='gitlab.tag.state' returning id",
+          [legacy],
+        ),
+      ).toHaveLength(1);
+      const migrate = () =>
+        first.db.transaction(async (tx) => {
+          await migrateStoppedGit(tx);
+          await transferStoppedMachine(tx);
+        });
+      await migrate();
+      await first.query("delete from webhook_deliveries where delivery_id='tag'");
+      await expect(migrate()).rejects.toThrow("Missing GitLab tag receipt");
+    });
     it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
@@ -1882,6 +2009,195 @@ describePostgres("remote webhook transport", () => {
         ]);
         expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
         expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["direct", "installation"] as const)(
+      "machine signed %s refuses unwired input before acknowledgement and stages release",
+      async (kind) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        const id = "machine-" + kind;
+        const send = (raw: JsonObject, event: string) =>
+          kind === "direct" ? signedDirect(row, id, raw, event) : signedNative(id, raw, 42, event);
+        consumer = createForgeRemoteIngress({});
+        expect((await send(comment(63, 354, "@unc implement"), "issue_comment")).status).not.toBe(
+          200,
+        );
+        expect(
+          await first.query("select id from webhook_deliveries where delivery_id=$1", [id]),
+        ).toEqual([]);
+        const raw = {
+          action: "published",
+          sender: actor,
+          repository: itemRepo,
+          release: { id: 5, tag_name: "v1", published_at: revisionTime },
+        };
+        expect((await send(raw, "release")).status).not.toBe(200);
+        await first.query(
+          "create table staged_inputs (binding text primary key, source text, event text)",
+        );
+        try {
+          consumer = createForgeRemoteIngress({
+            stageVerified: async (tx, { input, binding }) => {
+              await tx.execute(
+                sql`insert into staged_inputs values (${binding},${input.source.kind},${input.event})`,
+              );
+              return binding;
+            },
+          });
+          expect((await send(raw, "release")).status).toBe(200);
+          expect((await send(raw, "release")).status).toBe(200);
+          expect(await first.query("select source,event from staged_inputs")).toEqual([
+            { source: kind, event: "release" },
+          ]);
+        } finally {
+          await first.query("drop table staged_inputs");
+        }
+      },
+    );
+
+    it.each(["direct", "installation"] as const)(
+      "machine signed %s freezes two B owners and rolls back interrupted fanout",
+      async (firstCopy) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await first.query(
+          `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='installation'`,
+        );
+        const binding = await activate(row);
+        const add = async (number: number) => {
+          const id = ulid();
+          const artifact = randomUUID();
+          await first.db.transaction((tx) =>
+            createTaskWithLifecycle(tx, {
+              task: withTaskExecutionPolicy({
+                id,
+                projectId: "a",
+                number,
+                slug: "owner-" + number,
+                title: "PR owner",
+                content: "CI recovery",
+                kind: "regular",
+                workflowId: binding.workflowId,
+                runtimeId,
+                remoteId: "ra",
+                baseBranch,
+                createdBy: userId,
+                ...taskCreationPolicy({ product: "code" }),
+              }),
+              commandId: "create:" + id,
+              ingress: "browser",
+              receipt: { scope: "project", scopeId: "a" },
+              beforeLifecycleEvent: async (ownerTx) => {
+                await insertPrProof(ownerTx, id, "a", artifact, headSha);
+                await ownerTx
+                  .update(artifacts)
+                  .set({
+                    projectId: "a",
+                    refData: {
+                      headSha,
+                      headBranch,
+                      providerId: "987",
+                      repository: { provider: "github", host: "github.com", forgeRepoId: repoId },
+                    },
+                  })
+                  .where(eq(artifacts.id, artifact));
+              },
+            }),
+          );
+          return id;
+        };
+        const owners = [await add(1), await add(2)];
+        const original = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+          firstBind: original.firstBind,
+        });
+        const raw = {
+          repository: itemRepo,
+          sender: actor,
+          ref: "refs/heads/" + headBranch,
+          after: headSha,
+          before: "1".repeat(40),
+        };
+        const direct = () => signedDirect(row, "direct", raw, "push");
+        const native = () => signedNative("installation", raw, 42, "push");
+        const appFirst = firstCopy === "installation";
+        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        await add(3);
+        consumer = original;
+        expect((await (appFirst ? direct() : native())).status).toBe(200);
+        await recover(firstCopy);
+        const work = async () =>
+          first.query(
+            "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
+          );
+        await first.query(
+          "alter table integration_inbox add constraint no_second check (connection_key<>'forge_machine:request:v1' or task_id<>'" +
+            owners[1] +
+            "')",
+        );
+        await expect(recoverMachineFacts(first.db)).rejects.toThrow();
+        expect(await work()).toEqual([]);
+        await first.query("alter table integration_inbox drop constraint no_second");
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(first.db);
+        expect(await work()).toEqual(owners.sort().map((task_id) => ({ task_id })));
+      },
+    );
+
+    it.each(["direct", "installation", "rotated", "expired"] as const)(
+      "machine signed %s reserves before consume and never rematches",
+      async (kind) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        const original = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+          firstBind: original.firstBind,
+        });
+        const raw = pullRequest();
+        const direct = () => signedDirect(row, "machine-direct", raw, "pull_request");
+        const native = () => signedNative("machine-native", raw, 42, "pull_request");
+        const appFirst = kind === "installation";
+        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        const fact = async () =>
+          first.query(
+            "select access_target#>'{frozen,machine}' machine,access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+          );
+        await recoverMachineFacts(first.db);
+        expect(await fact()).toMatchObject([
+          { machine: { state: "reserved", recipients: [] }, completion: null },
+        ]);
+        consumer = original;
+        if (kind === "rotated" || kind === "expired") {
+          if (kind === "expired")
+            await first.query("delete from webhook_deliveries where delivery_id='machine-direct'");
+          else {
+            await first.db
+              .update(projectGitRemotes)
+              .set({ webhookInstalledGeneration: randomUUID() })
+              .where(eq(projectGitRemotes.id, "ra"));
+            await recover("machine-direct");
+          }
+          await recoverMachineFacts(first.db);
+          expect(await fact()).toMatchObject([
+            { machine: { state: "discarded" }, completion: null },
+          ]);
+        }
+        expect((await (appFirst ? direct() : native())).status).toBe(200);
+        await recoverMachineFacts(first.db);
+        if (kind === "direct" || appFirst)
+          await recover(appFirst ? "machine-native" : "machine-direct");
+        await recoverMachineFacts(first.db);
+        expect(await fact()).toMatchObject([
+          { machine: { state: "admitted", recipients: [] }, completion: "handed_off" },
+        ]);
       },
     );
 

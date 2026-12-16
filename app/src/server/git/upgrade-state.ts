@@ -134,7 +134,16 @@ export async function checkUpgrade(db: AppDbOrTx) {
       machine.database !== receipt.database ||
       machine.run !== receipt.run ||
       machine.baseline !== archive.baseline ||
-      machine.blocked.length
+      machine.blocked.length ||
+      archive.clearance !==
+        hashTaskStatePayload({
+          baseline: receipt,
+          machine,
+          holds: archive.holds,
+          outstanding: machine.work.filter(
+            (w) => w.kind !== "forge delivery" || !machine.transfers.some((t) => t.id === w.id),
+          ),
+        })
     )
       throw Error("Inconsistent Git release");
     rows = archive.holds;

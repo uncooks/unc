@@ -12,6 +12,7 @@ import {
   projectLoopRevisions,
   projects,
   resultAttempts,
+  resultAttemptPublications,
   resultItems,
   tasks,
   uploads,
@@ -24,6 +25,7 @@ import {
   machineReceipt,
   releaseReceipt,
   type MachineReceipt,
+  type ReleaseReceipt,
   type UpgradeReceipt,
   type UpgradeState,
 } from "@/server/git/upgrade-state";
@@ -49,6 +51,7 @@ function evidence(i: Input, d: Delivery) {
   const { recipients, ...frozen } = machineReceiptSchema.parse(i.accessTarget.frozen);
   return hash({
     id: d.id,
+    receipt: d.receiptId,
     account: i.accountId,
     inbox: i.id,
     key: i.connectionKey,
@@ -109,7 +112,7 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
         d.decision !== "followup" ||
         d.taskId !== box.taskId ||
         box.sourceChannelIds.length > 0
-      : d.status !== "pending" || d.receiptId || d.decision)
+      : d.status !== "pending" || !d.receiptId || d.decision)
   )
     return "missing original authority or disposition";
   const [head] = await tx.select().from(heads).where(eq(heads.id, mark.headStateId));
@@ -150,9 +153,14 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
         receipt.id !== d.receiptId ||
         receipt.decision !== "followup" ||
         receipt.payloadHash !== i.payloadHash
-      : !!receipt)
+      : !receipt ||
+        receipt.id !== d.receiptId ||
+        receipt.payloadHash !== i.payloadHash ||
+        receipt.decision ||
+        receipt.tombstone)
   )
     return "ambiguous input progress";
+  let mr: number | undefined;
   const recipients = [];
   const targets = box ? mark.attempts.filter((a) => a.taskId === box.taskId) : mark.attempts;
   if (!targets.length || targets.length !== new Set(targets.map((a) => a.taskId)).size)
@@ -195,6 +203,25 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
       (d.taskId && d.taskId !== taskId)
     )
       return "attempt missing or decided";
+    if (head.provider === "gitlab") {
+      const [d] = await tx
+        .select()
+        .from(resultAttemptPublications)
+        .where(
+          and(
+            eq(resultAttemptPublications.taskId, taskId),
+            eq(resultAttemptPublications.attemptId, attemptId),
+          ),
+        );
+      if (
+        !d ||
+        d.submittedHeadSha !== head.headSha ||
+        d.provider !== "gitlab" ||
+        (mr !== undefined && mr !== d.providerPullRequestNumber)
+      )
+        return "ambiguous MR inventory";
+      mr = d.providerPullRequestNumber;
+    }
     const { remote, hold } = owner;
     const { projectId } = remote;
     const config = authority.config;
@@ -272,6 +299,7 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
     mode: MACHINE_MODE,
     head: head.id,
     transfer: authority,
+    mr,
     recipients,
     logOwnerTaskId: payload.uploadRefs ? targets[0]?.taskId : null,
   });
@@ -368,7 +396,13 @@ export async function transferStoppedMachine(tx: Tx) {
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "git_machine"));
   if (prior) {
-    await verify(tx, b);
+    const saved = await verify(tx, b);
+    const [released] = await tx
+      .select()
+      .from(instanceSettings)
+      .where(eq(instanceSettings.key, "git_release"));
+    if (!released && hash(saved.work) !== hash(await inventory(tx)))
+      throw Error("Stopped inventory changed");
     return;
   }
   const machine: MachineReceipt = { ...binding(b), transfers: [], blocked: [], work: [] };
@@ -421,6 +455,12 @@ export async function releaseMachine(
       throw Error("Unverified connection");
     return { id, git_upgrade: state };
   });
+  const missing = await tx
+    .select({ id: projectGitRemotes.id })
+    .from(projectGitRemotes)
+    .where(eq(projectGitRemotes.state, "quarantined"))
+    .limit(1);
+  if (missing.length) throw Error("Unverified connection");
   const pending = await inventory(tx);
   if (hash(pending) !== hash(machine.work)) throw Error("Stopped inventory changed");
   const outstanding = pending.filter(
@@ -430,7 +470,7 @@ export async function releaseMachine(
   const clearance = hash(input);
   if (!clear || (await clear(tx, structuredClone(input))) !== clearance)
     throw Error("Independent release holds");
-  const value = releaseReceipt.parse({
+  const value: ReleaseReceipt = releaseReceipt.parse({
     ...binding(baseline),
     machine: hash(machine),
     holds,

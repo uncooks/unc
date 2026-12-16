@@ -7,6 +7,7 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
+  forgeCiHeadStates as heads,
   hardDeletionRequests as requests,
   integrationInbox as inbox,
   projectGitRemotes as remotes,
@@ -153,6 +154,7 @@ export async function stageForgeRepositoryFact(
   const contentHash = (key: string) => digest([key, canonicalJson(payload)]);
   let key = occurrence.occurrenceId;
   if (payload.kind === "tag") {
+    if (reservation?.phase === "reserve") return "duplicate";
     if (payload.providerTime) {
       // A retained SHA-only key proves replay only when its body also proves the revision.
       const [legacy] = await tx
@@ -436,6 +438,27 @@ async function freezeRecipients(
 ) {
   const recipients: NonNullable<FrozenFact["machine"]>["recipients"] = [];
   const ci = payload.ci;
+  const known =
+    ci?.pipelineSha && target.provider === "gitlab"
+      ? (
+          await tx
+            .select({ sha: heads.headSha, witnesses: heads.prWitnesses })
+            .from(heads)
+            .where(
+              and(
+                eq(heads.accountId, target.accountId),
+                eq(heads.provider, target.provider),
+                eq(heads.forgeRepoId, target.forgeRepoId),
+                eq(heads.host, new URL(target.origin).host),
+                sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`,
+              ),
+            )
+        ).flatMap((row) =>
+          row.witnesses
+            .filter((w) => w.pipelineSha === ci.pipelineSha)
+            .map((w) => ({ sha: row.sha, number: w.prNumber, id: w.coveredMrId })),
+        )
+      : [];
   const numbers = new Set(
     payload.cores.flatMap((c) => (c.kind === "pr" ? [c.payload.prNumber] : [])),
   );
@@ -448,7 +471,7 @@ async function freezeRecipients(
       base: tasks.baseBranch,
       branch: sql<
         string | null
-      >`(select branch_name from agents where task_id=${tasks.id} and wire_name='coordinator')`,
+      >`(select branch_name from agents where task_id=tasks.id and wire_name='coordinator')`,
     })
     .from(tasks)
     .where(and(eq(tasks.remoteId, target.remoteId), eq(tasks.projectId, target.projectId)))
@@ -463,6 +486,10 @@ async function freezeRecipients(
         if (!ci) return numbers.has(r.number) || branches.has(r.branch);
         if (ci.mergeRequestIid)
           return ci.mergeRequestIid === r.number && (!ci.sourceSha || ci.sourceSha === sha);
+        if (known.length)
+          return known.some(
+            (k) => k.sha === sha && k.number === r.number && (!k.id || k.id === r.requestId),
+          );
         // A synthetic pipeline SHA need not equal any source commit. Request
         // reads verify each candidate independently; no hook state is applied.
         return ci.headSha === sha || (target.provider === "gitlab" && !ci.sourceSha);

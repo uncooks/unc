@@ -441,7 +441,12 @@ export async function settlePinnedCi(
             ? {
                 prWitnesses:
                   scopes && !lag
-                    ? scopes.map((s) => s.witness)
+                    ? [
+                        ...scopes.map((s) => s.witness),
+                        ...row.prWitnesses
+                          .filter((w) => w.episodeStart && !scopes.some((s) => s.mr === w.prNumber))
+                          .map((w) => ({ ...w, status: "unknown" as const })),
+                      ].slice(0, 128)
                     : row.prWitnesses.filter((w) => !!w.episodeStart),
               }
             : {}),
