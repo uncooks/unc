@@ -134,22 +134,20 @@ async function goalMode(
 
 // A superseded landing has no credential requirement. This early check cannot
 // authorize I/O: claim, dispatch and settlement repeat it under the owner locks.
-export async function pinnedGoalMode(db: AppDb, o: PublicationSource) {
-  return db.transaction(async (tx) => {
-    const [goal] = await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(and(eq(tasks.id, o.taskId), eq(tasks.projectId, o.projectId), eq(tasks.kind, "goal")))
-      .for(TASK_ROW_LOCK);
-    if (!goal) return "publish" as const;
-    const [state] = await tx
-      .select()
-      .from(taskStates)
-      .where(eq(taskStates.taskId, o.taskId))
-      .for("update");
-    if (state?.phase !== "assess" || state.cycle !== o.cycle) return refuse();
-    return goalMode(tx, o);
-  });
+export async function pinnedGoalMode(tx: Tx, o: PublicationSource) {
+  const [goal] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(and(eq(tasks.id, o.taskId), eq(tasks.projectId, o.projectId), eq(tasks.kind, "goal")))
+    .for(TASK_ROW_LOCK);
+  if (!goal) return "publish" as const;
+  const [state] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, o.taskId))
+    .for("update");
+  if (state?.phase !== "assess" || state.cycle !== o.cycle) return refuse();
+  return goalMode(tx, o);
 }
 
 async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {

@@ -301,6 +301,7 @@ export function providerError(
     );
   }
   const defaults = {
+    create_refused: 422,
     repository_identity_mismatch: null,
     not_found: 404,
     unauthorized: 401,
@@ -672,6 +673,9 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             publication?.operationId &&
             op.type === "createPullRequest" &&
             (error.unsent ||
+              (this.snapshot.provider === "github" &&
+                error.class === "create_refused" &&
+                error.httpStatus === 422) ||
               error.class === "rate_limited" ||
               error.class === "unauthorized" ||
               error.httpStatus === 403 ||

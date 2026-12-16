@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { or, inArray } from "drizzle-orm";
 import { artifacts } from "@/server/db/schema";
 import { authorizesPrArtifactRepository } from "../pr-artifact-repository";
-import { PINNED_PR_PREFIX, pinnedKey } from "./pinned-pr-key";
+import { PINNED_PR_PREFIX, pinnedKey, legacyGitlabHost } from "./pinned-pr-key";
 import {
   lockPinnedPublication,
+  PinnedGoalOwnerRefusal,
   operationForCall,
   type PinnedFence,
 } from "./pinned-publication-fence";
@@ -358,6 +359,8 @@ export async function pinnedEvidence(
       ? { kind: "recover", operation: row }
       : blocked;
   }
+  const logicalHost = legacyGitlabHost(r.provider, r.repoUrl, r.host);
+  let legacyJournal = false;
   const rows = await tx
     .select()
     .from(forgeSelfOperations)
@@ -369,7 +372,15 @@ export async function pinnedEvidence(
           eq(forgeSelfOperations.taskId, o.taskId),
           and(
             eq(forgeSelfOperations.provider, r.provider),
-            eq(forgeSelfOperations.host, r.host),
+            or(
+              eq(forgeSelfOperations.host, r.host),
+              logicalHost
+                ? and(
+                    eq(forgeSelfOperations.host, logicalHost),
+                    sql`${forgeSelfOperations.prEvidence}->>'repoUrl' = ${r.repoUrl}`,
+                  )
+                : undefined,
+            ),
             eq(forgeSelfOperations.repoId, r.forgeRepoId),
             eq(forgeSelfOperations.target, o.headBranch),
           ),
@@ -381,12 +392,13 @@ export async function pinnedEvidence(
   for (const row of rows) {
     const ev = row.prEvidence;
     if (ev?.knownUnsent) continue;
+    const staged = row.ownerKey?.startsWith(PINNED_PR_PREFIX);
     if (
       !ev ||
       row.taskId !== o.taskId ||
       row.accountId !== f.anchor.accountId ||
       row.provider !== r.provider ||
-      row.host !== r.host ||
+      (row.host !== r.host && (staged || row.host !== logicalHost)) ||
       row.repoId !== r.forgeRepoId ||
       ev.repoUrl !== r.repoUrl ||
       ev.projectId !== o.projectId ||
@@ -409,7 +421,8 @@ export async function pinnedEvidence(
       // Legacy evidence authorizes inspection, not staged ownership. Prefer
       // the staged UUID regardless of the order of the matching rows.
       known ??= { kind: "known", ...req };
-      if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) {
+      if (!staged && row.host === logicalHost) legacyJournal = true;
+      if (staged) {
         if (known.operationId && known.operationId !== row.id) return blocked;
         known.operationId = row.id;
       }
@@ -434,7 +447,13 @@ export async function pinnedEvidence(
     const id = item.refData.providerId;
     if (
       item.taskId !== o.taskId ||
-      !authorizesPrArtifactRepository(item, r) ||
+      item.projectId !== o.projectId ||
+      (!authorizesPrArtifactRepository(item, r) &&
+        !(
+          legacyJournal &&
+          logicalHost &&
+          authorizesPrArtifactRepository(item, { ...r, host: logicalHost })
+        )) ||
       item.refData.headBranch !== o.headBranch ||
       typeof id !== "string" ||
       !id ||
@@ -515,7 +534,9 @@ export async function settlePinnedRequest(
   await db.transaction(async (tx) => {
     if (recovery) {
       const live = await lockPinnedPublication(tx, f);
-      if (live.mode !== "publish" && live.mode !== "inspect") return;
+      if (live.mode === "skip_goal_owner" || live.mode === "defer_goal_owner")
+        throw new PinnedGoalOwnerRefusal(live.mode);
+      if (live.mode === "cleanup") return;
     } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
     const row = await operationForCall(tx, f.anchor, f.owner, operation.id);
     const ev = row.prEvidence;

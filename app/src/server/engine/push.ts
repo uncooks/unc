@@ -34,6 +34,7 @@ import {
 } from "@/server/git/errors";
 import {
   admitPrCreate,
+  pinnedEvidence,
   isPrMutationKnownUnsent,
   markPrCreateUnsent,
   recordAdoptedPr,
@@ -951,8 +952,20 @@ async function recordPullRequestArtifact(
       )
       .limit(1);
     if (existing) {
-      if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr))
-        throw new Error("PR artifact repository changed");
+      if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr)) {
+        // A logical-host artifact requires the same completed legacy journal
+        // and verified adoption under the final task and branch locks.
+        const evidence =
+          "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
+        if (
+          evidence?.kind !== "known" ||
+          !evidence.operationId ||
+          evidence.id !== pr.id ||
+          evidence.number !== pr.number ||
+          evidence.url !== pr.webUrl
+        )
+          throw new Error("PR artifact repository changed");
+      }
       await cancelTaskCardMutation(tx, reservation.card);
       return null;
     }
@@ -1017,14 +1030,17 @@ export async function continuePinnedPublication(
   db: AppDb,
   source: PublicationSource,
 ): Promise<PinnedOutcome> {
-  const mode = await pinnedGoalMode(db, source);
+  const mode = await db.transaction((tx) => pinnedGoalMode(tx, source));
   if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
   let f: PinnedFence;
   try {
     f = await preparePinnedFence(db, source);
   } catch (error) {
-    if (mode === "inspect" && error instanceof CoverageChangedError)
-      return { kind: "defer_goal_owner" };
+    if (error instanceof CoverageChangedError) {
+      const current = await db.transaction((tx) => pinnedGoalMode(tx, source));
+      if (current !== "publish")
+        return { kind: current === "inspect" ? "defer_goal_owner" : current };
+    }
     throw error;
   }
   const live = await db.transaction((tx) => lockPinnedPublication(tx, f));
@@ -1035,8 +1051,6 @@ export async function continuePinnedPublication(
     const outcome = await ensurePinnedRequest(db, f, title, () =>
       composeTaskPullRequestBody(db, live.task),
     );
-    if (outcome.kind === "unresolved" && live.mode === "inspect")
-      return { kind: "defer_goal_owner" };
     if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
     const recorded = await recordPullRequestArtifact(db, {
       taskId: source.taskId,

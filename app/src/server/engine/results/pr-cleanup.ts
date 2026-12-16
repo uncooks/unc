@@ -1,4 +1,4 @@
-import { PINNED_PR_PREFIX } from "./pinned-pr-key";
+import { PINNED_PR_PREFIX, legacyGitlabHost } from "./pinned-pr-key";
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -565,7 +565,9 @@ function stagedCleanupTarget(
   if (request.kind === "operation") return row.id === request.id;
   return (
     row.provider === repo.provider &&
-    row.host === repo.host &&
+    (row.host === repo.host ||
+      (row.prEvidence?.repoUrl === repo.repoUrl &&
+        legacyGitlabHost(repo.provider, repo.repoUrl, row.host) === repo.host)) &&
     row.repoId === repo.forgeRepoId &&
     row.prEvidence?.request?.id === request.id &&
     row.prEvidence.request.number === request.number

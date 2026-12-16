@@ -10124,3 +10124,58 @@ async fn pinned_publication_search_and_stale_create() {
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn pinned_publication_certifies_only_github_create_no_commits() {
+    let custom = json!({"resource":"PullRequest","code":"custom","message":"No commits between main and topic"});
+    let duplicate = json!({"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:topic."});
+    let validation = |errors: Value| json!({"message":"Validation Failed","errors":errors});
+    for (status, body, certified) in [
+        (422, validation(json!([custom])), true),
+        (
+            422,
+            validation(json!([{"resource":"PullRequest","code":"no_commits"}])),
+            true,
+        ),
+        (422, validation(json!([custom, duplicate])), false),
+        (422, validation(json!([duplicate])), false),
+        (
+            422,
+            validation(
+                json!([{"resource":"PullRequest","code":"custom","message":"No commits between "}]),
+            ),
+            false,
+        ),
+        (
+            422,
+            validation(json!([{"resource":"PullRequest","code":"no_commits","field":42}])),
+            false,
+        ),
+        (422, validation(json!(custom)), false),
+        (422, json!({"message":"Validation Failed"}), false),
+        (201, validation(json!([custom])), false),
+        (503, validation(json!([custom])), false),
+    ] {
+        let (t, task) = fake(
+            GitProviderKind::Github,
+            move |event| match split_provider_uri(&event.uri).0 {
+                "/repos/o/r" => response(200, json!({"id":17})),
+                "/repositories/17/branches/topic" => {
+                    response(200, json!({"name":"topic","commit":{"sha":"a".repeat(40)}}))
+                }
+                "/repositories/17/pulls" => {
+                    assert_eq!(event.method, "POST");
+                    response(status, body.clone())
+                }
+                path => panic!("unexpected {path}"),
+            },
+        )
+        .await;
+        let error = forge_items_op(&t,json!({"type":"createPullRequest","expectedRepositoryId":"17","headBranch":"topic","baseBranch":"main","title":"work","expectedHeadSha":"a".repeat(40)})).await.unwrap_err();
+        assert_eq!(error.class == "create_refused", certified, "{error:?}");
+        if certified {
+            assert_eq!(error_result(error)["error"]["httpStatus"], 422);
+        }
+        task.abort();
+    }
+}

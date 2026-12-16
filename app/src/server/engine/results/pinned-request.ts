@@ -12,6 +12,8 @@ import type { AppDb } from "@/server/db/client";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
   preparePinnedFence,
+  pinnedGoalMode,
+  type PublicationSource,
   PinnedGoalOwnerRefusal,
   type PinnedFence,
   type PinnedOwner,
@@ -24,6 +26,18 @@ import {
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
 import { prMarker } from "./pinned-pr-key";
+
+// Inspect-only Result may use proven evidence, never turn an inconclusive
+// observation into a failure of the reached owner's publication.
+async function arbitrateRead(
+  tx: import("@/server/task-state/tx").Tx,
+  owner: PublicationSource,
+  proven = false,
+) {
+  const mode = await pinnedGoalMode(tx, owner);
+  if (mode === "publish" || (mode === "inspect" && proven)) return;
+  throw new PinnedGoalOwnerRefusal(mode === "inspect" ? "defer_goal_owner" : mode);
+}
 
 export async function pinnedAction<T>(
   db: AppDb,
@@ -72,7 +86,13 @@ export async function pinnedAction<T>(
       throw error;
     }
     const report = error instanceof Error ? externalFailureFromError(error) : undefined;
-    if (report) await recordExternalFailure(db, report);
+    const owner = f.owner;
+    if ("headSha" in owner && (name === "findPullRequests" || name === "getPullRequest")) {
+      await db.transaction(async (tx) => {
+        await arbitrateRead(tx, owner);
+        if (report) await recordExternalFailure(tx, report);
+      });
+    } else if (report) await recordExternalFailure(db, report);
     throw error;
   }
 }
@@ -179,13 +199,17 @@ export async function ensurePinnedRequest(
 ): Promise<PinnedOutcome> {
   const o = f.owner;
   if (!("headSha" in o)) return { kind: "blocked" };
+  const finish = async (kind: "blocked" | "terminal" | "unresolved", proven = false) => {
+    await db.transaction((tx) => arbitrateRead(tx, o, proven));
+    return { kind };
+  };
   let e = await db.transaction((tx) => pinnedEvidence(tx, f));
   let text = "";
   if (e.kind === "empty") {
     const list = await pinnedAction(db, f, {}, "findPullRequests", (p) =>
       p.findPullRequests({ headBranch: o.headBranch, baseBranch: o.baseBranch }),
     );
-    if (list.some((pr) => pr.state === "open")) return { kind: "blocked" };
+    if (list.some((pr) => pr.state === "open")) return finish("blocked");
     text = await body();
     e = await db.transaction((tx) => pinnedEvidence(tx, f, "reserve"));
   }
@@ -207,7 +231,7 @@ export async function ensurePinnedRequest(
           { deadlineAt: Date.parse(row.prEvidence?.deadlineAt ?? "") },
         ),
       );
-      if (!valid(f, created)) return { kind: "unresolved" };
+      if (!valid(f, created)) return finish("unresolved");
       await settlePinnedRequest(db, f, row, created, false);
       status = await inspect(db, f, {
         operationId,
@@ -215,7 +239,7 @@ export async function ensurePinnedRequest(
         number: created.number,
         url: created.webUrl,
       });
-      if (created.headSha.toLowerCase() !== o.headSha) return { kind: "blocked" };
+      if (created.headSha.toLowerCase() !== o.headSha) return finish("blocked", true);
     } else {
       status = await recover(db, f, operationId);
       if (status) await settlePinnedRequest(db, f, row, status, true);
@@ -224,10 +248,10 @@ export async function ensurePinnedRequest(
     return {
       kind: e.kind === "defer_goal_owner" || e.kind === "skip_goal_owner" ? e.kind : "blocked",
     };
-  if (!status) return { kind: "unresolved" };
-  if (status.state !== "open") return { kind: "terminal" };
+  if (!status) return finish("unresolved");
+  if (status.state !== "open") return finish("terminal", true);
   if (status.targetBranch !== o.baseBranch || status.headSha.toLowerCase() !== o.headSha)
-    return { kind: "blocked" };
+    return finish("blocked", true);
   const known = await db.transaction((tx) => pinnedEvidence(tx, f, { verified: status }));
   if (known.kind === "skip_goal_owner" || known.kind === "defer_goal_owner")
     return { kind: known.kind };

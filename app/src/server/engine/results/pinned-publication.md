@@ -12,7 +12,10 @@ an available runtime enables it. Do not mount individual producers separately.
   lease inside withProviderEffectDispatch. SSH requires the original git_push
   effect and its frozen execution witness. A superseded push returns
   skip_goal_owner without retry. A coverage failure must not undo landing or resend Git.
-  Recheck exact push and branch artifact production in the integrated flow.
+  Rehearse branch replacement and artifact-write failures: if the coordinator
+  switches branches or the branch artifact cannot be committed, stop before
+  publication. Preserve the landed push, repair its exact evidence and never
+  retarget an outstanding operation to the replacement branch.
 - Only a ready outcome supplies an observed open request. Result publication
   must recheck the exact frozen attempt, source item, validation release,
   generation, lease, repository, saved base, latest head and shared ledger in
@@ -30,6 +33,9 @@ an available runtime enables it. Do not mount individual producers separately.
 - CREATE checks the provider branch immediately before POST. The provider
   does not accept a conditional SHA; a concurrent ref move can still create
   a request. Preserve the identity but refuse a mismatched publication.
+  Verify the deployed runtime reports create_refused for a staged GitHub
+  no-commits validation response. A diagnostic or HTTP 422 alone does not
+  release the UUID. Rehearse a later landing with new commits on that branch.
   Ambiguous writes require complete bounded source history, a unique operation
   marker and matching provider identity. Missing, edited or nonunique markers,
   inaccessible history and incomplete scans require reconciliation, never

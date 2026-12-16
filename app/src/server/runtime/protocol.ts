@@ -1125,6 +1125,7 @@ export const providerOpErrorSchema = z
       "not_found",
       "unauthorized",
       "forbidden",
+      "create_refused",
       "merge_refused",
       "merge_raced",
       "merge_target_changed",
