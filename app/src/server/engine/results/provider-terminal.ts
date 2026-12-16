@@ -7,7 +7,10 @@ import {
   LOCKED_TASK_LIFECYCLE_HEAD,
 } from "@/server/lifecycle/projector";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
-import { exactHeadPublicationForReceipt } from "./provider-merge-reconciliation";
+import {
+  exactArchivePublicationForReceipt,
+  exactHeadPublicationForReceipt,
+} from "./provider-merge-reconciliation";
 
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
@@ -48,7 +51,7 @@ import {
   type GitProvider,
 } from "@/server/db/schema";
 import { fullGitShaSchema } from "@/server/db/json-types";
-import { canonicalRepoUrl } from "@/server/git/repo-url";
+import { canonicalRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { McpToolError } from "@/server/engine/delivery";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import {
@@ -853,6 +856,20 @@ export async function ingestInTransaction(
           payload,
         })
       : null;
+  const exactArchivePublication =
+    archive && receiptRow
+      ? await exactArchivePublicationForReceipt(tx, { ...receiptRow, taskId: resolved.taskId })
+      : null;
+  const exactArchivePublicationId =
+    archive &&
+    exactArchivePublication &&
+    pullRequestBelongsToRepository(
+      exactArchivePublication.providerPullRequestUrl,
+      archive.repository.repoUrl,
+      input.provider,
+    )
+      ? exactArchivePublication.id
+      : undefined;
 
   const terminalIdentity = {
     heldTask: task,
@@ -864,7 +881,11 @@ export async function ingestInTransaction(
       {
         kind: "provider_merge_reconcile" as const,
         target: id,
-        payload: { mode: "receipt" as const, receiptId: id },
+        payload: {
+          mode: "receipt" as const,
+          receiptId: id,
+          ...(exactArchivePublicationId ? { exactArchivePublicationId } : {}),
+        },
       },
     ],
   };

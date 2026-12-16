@@ -57,6 +57,13 @@ const userVersion = sql`encode(sha256(convert_to('[' || ${sql.join(
   sql` || ',' || `,
 )} || ']', 'UTF8')), 'hex')`;
 
+/** A pinned Archive's exact local settlement has no external operation key. */
+function exactArchiveSettlementSql(kind: SQL, payload: SQL): SQL<boolean> {
+  return sql<boolean>`(${kind} = 'provider_merge_reconcile'
+    AND (${payload}->>'mode') IS NOT DISTINCT FROM 'receipt'
+    AND coalesce(${payload}->>'exactArchivePublicationId', '') <> '')`;
+}
+
 /**
  * One DB-only selection, also usable as a correlated owner predicate. No credential issuance.
  * A `pat:` key forces PAT selection unless `forcePat` is false (verify against live selection).
@@ -121,6 +128,7 @@ function externalEffectKeysFromOwnerSql(
           FROM projects WHERE id = et.project_id LIMIT 1
         ) project
         WHERE et.id = ee.task_id
+          AND NOT ${exactArchiveSettlementSql(sql`ee.effect_kind`, sql`ee.payload`)}
           AND NOT (ee.effect_kind = 'base_branch_provision' AND et.remote_id IS NOT NULL)
           AND (ee.effect_kind <> 'commit_artifact_reconcile'
             OR ${legacyTaskRepositoryLaunchAllowedSql(sql`et.id`)})
@@ -203,7 +211,7 @@ const selectedKey = {
 const externalKind = sql`task_effects.effect_kind IN (${sql.join(
   Object.keys(externalEffectKinds).map((kind) => sql`${kind}`),
   sql`, `,
-)})`;
+)}) AND NOT ${exactArchiveSettlementSql(sql`task_effects.effect_kind`, sql`task_effects.payload`)}`;
 /** Claims and demand exclude retained links; fresh causes are authoritative only at pre-I/O admission. */
 export function externalEffectSuppressedSql(): SQL<boolean> {
   return sql<boolean>`CASE WHEN ${externalKind} THEN (
@@ -327,7 +335,9 @@ export function externalEffectRecordedKeySql(
         AND r.git_provider::text = ee.payload->'bound'->'repositoryOwner'->>'provider'
         AND r.origin = ee.payload->'bound'->'repositoryOwner'->>'forgeOrigin'
         AND r.forge_repo_id = ee.payload->'bound'->'repositoryOwner'->>'repositoryId'
-      WHERE ee.id = ${effectId} LIMIT 1) ep
+      WHERE ee.id = ${effectId}
+        AND NOT ${exactArchiveSettlementSql(sql`ee.effect_kind`, sql`ee.payload`)}
+      LIMIT 1) ep
     JOIN (VALUES ${sql.join(
       [
         ...operations,
