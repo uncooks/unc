@@ -550,7 +550,7 @@ async function settlePublicationFailure(
   reason: string,
   ambiguousCreate: boolean,
   terminal = false,
-  rejectedPushSequence: number | null = null,
+  rejectedPushSequence: number | "retire_recovery" | null = null,
   external?: ExternalFailureReport,
   publicReason?: string,
 ): Promise<"retry_scheduled" | "settled" | "lost_lease"> {
@@ -569,16 +569,24 @@ async function settlePublicationFailure(
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" as const, changed: false };
     const owner = await loadCurrentPublishOwners(tx, lease.effect, payload);
-    if (rejectedPushSequence !== null) {
+    // Only the current Result can retire its recovery reservation. Explicit Retry
+    // then gets a fresh sequence without treating displaced evidence as success.
+    const rejectedSequence =
+      rejectedPushSequence === "retire_recovery"
+        ? (await loadExactPublishOwners(tx, lease.effect, payload))
+          ? effect.resultPublishPushSequence
+          : null
+        : rejectedPushSequence;
+    if (rejectedSequence !== null) {
       const advanced = await tx
         .update(taskEffects)
-        .set({ resultPublishPushSequence: rejectedPushSequence + 1 })
+        .set({ resultPublishPushSequence: rejectedSequence + 1 })
         .where(
           and(
             eq(taskEffects.id, effect.id),
             eq(taskEffects.state, "leased"),
             eq(taskEffects.leaseToken, effect.leaseToken ?? ""),
-            eq(taskEffects.resultPublishPushSequence, rejectedPushSequence),
+            eq(taskEffects.resultPublishPushSequence, rejectedSequence),
           ),
         )
         .returning();
@@ -1232,6 +1240,18 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
     pinnedPushId = pin ? row.id : undefined;
     const recovery = await reconcileMissingReport(db, effect, row);
     if (recovery && recovery.outcome !== "recovered") return recovery;
+    const retireRecovery = async () =>
+      ({
+        outcome: await settlePublicationFailure(
+          db,
+          effect,
+          payload,
+          "Manual recovery did not prove the submitted head",
+          false,
+          true,
+          "retire_recovery",
+        ),
+      }) as const;
     if (recovery) {
       const manual = recovery.manual;
       if (
@@ -1243,17 +1263,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         manual.expectedRemoteHeadSha !== row.expectedRemoteHeadSha ||
         !recovery.sameCheckout
       )
-        return {
-          outcome: await settlePublicationFailure(
-            db,
-            effect,
-            payload,
-            "Manual recovery did not prove the submitted head",
-            false,
-            true,
-            pushSequence,
-          ),
-        } as const;
+        return await retireRecovery();
       row = manual;
     }
     const outcomeIdentity = recovery ? null : pushOutcomeCredentialIdentity(row);
@@ -1388,7 +1398,10 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
           );
         },
       });
-      if (artifact === "not-owned") throw new PublicationOwnerStaleError("Landing displaced");
+      if (artifact === "not-owned") {
+        if (recovery) return await retireRecovery();
+        throw new PublicationOwnerStaleError("Landing displaced");
+      }
       const admission = await prepareRecordedEffectExternalOperation(
         "push",
         outcomeIdentity,

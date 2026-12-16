@@ -2306,6 +2306,8 @@ describe("exact Result publication outbox", () => {
     "different",
     "displaced",
     "before",
+    "original-first",
+    "newer",
     "ssh",
     "refund",
     "resume",
@@ -2499,7 +2501,11 @@ describe("exact Result publication outbox", () => {
           expect(row.command).toMatchObject({
             pinned: { expectedSpawnIncarnationId: incarnation },
           });
-        if (["match", "different", "displaced", "before", "ssh"].includes(mode)) {
+        if (
+          ["match", "different", "displaced", "before", "original-first", "newer", "ssh"].includes(
+            mode,
+          )
+        ) {
           const { driveGitPush, startCoordinatorPush } =
             await import("@/server/engine/git-push-requests");
           await db
@@ -2548,6 +2554,15 @@ describe("exact Result publication outbox", () => {
                   }
                 : { kind: "token" },
           });
+          if (mode === "original-first") {
+            expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+            expect(await runPublication(db, taskId)).toMatchObject({ outcome: "retry_scheduled" });
+            expect(await effect(db, taskId)).toMatchObject({
+              state: "pending",
+              resultPublishPushSequence: 0,
+            });
+            expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+          }
           const manualSha = mode === "different" ? "e".repeat(40) : headSha;
           expect(
             (
@@ -2559,15 +2574,29 @@ describe("exact Result publication outbox", () => {
             ).settled,
           ).toBe(true);
           if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+          if (mode === "newer") {
+            await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, taskId));
+            const next = await startCoordinatorPush(db, { taskId, origin: "auto" });
+            if (!next.started) throw new Error(next.reason);
+            await driveGitPush(db, next.pushId, { credential: { kind: "token" } });
+            expect(
+              (
+                await settleGitPush(db, {
+                  ...oldReport,
+                  pushId: next.pushId,
+                  outcome: { state: "succeeded", headSha: "c".repeat(40) },
+                })
+              ).settled,
+            ).toBe(true);
+          }
           await runPublication(db, taskId);
-          expect((await effect(db, taskId)).resultPublishPushSequence).toBe(
-            mode === "different" ? 1 : 0,
-          );
+          const retired = mode === "different" || mode === "newer";
+          expect((await effect(db, taskId)).resultPublishPushSequence).toBe(retired ? 1 : 0);
           const landings = await db
             .select()
             .from(artifacts)
             .where(eq(artifacts.type, "branch-pushed"));
-          if (mode === "different") expect(landings).toHaveLength(0);
+          if (retired) expect(landings).toHaveLength(0);
           else
             expect(landings).toMatchObject([
               { refData: { sha: headSha, repository: { forgeRepoId: "7" } } },
@@ -2582,13 +2611,41 @@ describe("exact Result publication outbox", () => {
             state: "failed",
             retryable: true,
           });
+          expect(sendRuntimeCommand).toHaveBeenCalledTimes(mode === "newer" ? 3 : 2);
           expect(await retryResultPublication(db, input)).toMatchObject({ status: "queued" });
+          if (mode === "newer") {
+            await runPublication(db, taskId);
+            const reservations = await db
+              .select()
+              .from(gitPushRequests)
+              .where(eq(gitPushRequests.ownerEffectId, pending.id));
+            expect(reservations).toHaveLength(2);
+            expect(reservations.find((r) => r.id === row.id)).toMatchObject({
+              credentialFence: { recoveredByPushId: recovery.pushId },
+            });
+            const retried = reservations.find((r) => r.id !== row.id);
+            expect(retried).toMatchObject({
+              state: "running",
+              sendAttempts: 1,
+              expectedRemoteHeadSha: "c".repeat(40),
+            });
+            expect(sendRuntimeCommand).toHaveBeenCalledTimes(4);
+            expect(vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[1]).toMatchObject({
+              type: "GitPush",
+              pushId: retried?.id,
+              pinned: { sourceSha: headSha },
+            });
+            expect(await db.select().from(externalFailureBlockedWork)).toEqual(links);
+            return;
+          }
           await db
             .update(agents)
             .set({ executionGeneration: sql`execution_generation+1` })
             .where(eq(agents.id, seeded.coordinator.id));
           await runPublication(db, taskId);
-          expect((await settleGitPush(db, oldReport)).settled).toBe(mode !== "before");
+          expect((await settleGitPush(db, oldReport)).settled).toBe(
+            mode !== "before" && mode !== "original-first",
+          );
           expect((await settleGitPush(db, oldReport)).settled).toBe(false);
           expect(
             (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.codeTargetRemoteHeadSha,

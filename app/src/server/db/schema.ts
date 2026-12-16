@@ -8090,7 +8090,8 @@ export interface PinnedPushFence {
   sourceSha?: string;
   actorId: string | null;
   generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
-  recoveredByPushId?: string;
+  /** Absent: no wait. Null: waiting for current proof. An id names the superseding landing. */
+  recoveredByPushId?: string | null;
   episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
 }
 type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;

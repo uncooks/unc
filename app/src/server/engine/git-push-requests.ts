@@ -712,8 +712,10 @@ function unresolvedPinnedWait(
     eq(gitPushRequests.branch, owner.branch),
     eq(gitPushRequests.repoUrl, owner.repoUrl),
     sql`${gitPushRequests.forgeRepoId} = ${owner.forgeRepoId}`,
-    eq(gitPushRequests.failureCause, "runtime_no_report"),
-    sql`${gitPushRequests.credentialFence} ? 'checkout' AND NOT (${gitPushRequests.credentialFence} ? 'recoveredByPushId')`,
+    sql`${gitPushRequests.credentialFence} ? 'checkout'
+        AND ${gitPushRequests.credentialFence}->>'recoveredByPushId' IS NULL
+        AND (${gitPushRequests.credentialFence} ? 'recoveredByPushId'
+          OR ${gitPushRequests.failureCause} = 'runtime_no_report')`,
   );
 }
 
@@ -2090,7 +2092,7 @@ export async function settleGitPush(
         }
         // A start ACK and a deadline are not outcomes. Only an authenticated
         // GitPushFinished for this exact reservation can replace "no report".
-        const lateSshReport =
+        const lateReport =
           report !== undefined &&
           candidate &&
           (candidate.origin === "ssh" ||
@@ -2099,7 +2101,7 @@ export async function settleGitPush(
               fullGitShaSchema.safeParse(input.outcome.headSha).success)) &&
           candidate.state === "failed" &&
           candidate.failureCause === "runtime_no_report";
-        if (report?.receiptReplay && !lateSshReport) {
+        if (report?.receiptReplay && !lateReport) {
           return { value: { settled: false, ownerEffectId: null }, sources: [] };
         }
         const linkRefused =
@@ -2197,9 +2199,10 @@ export async function settleGitPush(
             effectiveCredentialPrincipal(candidate)?.startsWith("user:")) &&
           (await replacementOwnerMatches(ownerTx, candidate));
         // The goal sequence counts failures. Check the owning sequence before changing state.
+        const candidatePin = candidate && pinnedFence(candidate);
         const pinnedOwner =
           candidate &&
-          pinnedFence(candidate) &&
+          candidatePin &&
           currentLease &&
           (await isCurrentOwner(ownerTx, candidate, { sshCheckoutOnly: true })) &&
           (await replacementOwnerMatches(ownerTx, candidate, true, true));
@@ -2207,6 +2210,17 @@ export async function settleGitPush(
           .update(gitPushRequests)
           .set({
             state: outcome.state,
+            // A displaced success changes history, not the owner's need for recovery.
+            ...(candidatePin && (failureCause === "runtime_no_report" || lateReport)
+              ? {
+                  credentialFence: {
+                    ...candidatePin,
+                    recoveredByPushId:
+                      candidatePin.recoveredByPushId ??
+                      (lateReport && pinnedOwner ? undefined : null),
+                  },
+                }
+              : {}),
             headSha: outcome.state === "succeeded" ? outcome.headSha.toLowerCase() : null,
             attemptedHeadSha:
               outcome.state === "failed" &&
@@ -2267,7 +2281,7 @@ export async function settleGitPush(
                       eq(gitPushRequests.state, "dispatching"),
                       eq(gitPushRequests.sendAttempts, 1),
                     )
-                  : lateSshReport
+                  : lateReport
                     ? and(
                         eq(gitPushRequests.state, "failed"),
                         eq(gitPushRequests.origin, candidate.origin),
@@ -2485,11 +2499,11 @@ export async function settleGitPush(
             .onConflictDoNothing();
         }
         const ownerEffectId = settled[0]?.ownerEffectId ?? null;
-        if (terminal && ownerEffectId !== null && (!lateSshReport || !pin || currentPinned)) {
+        if (terminal && ownerEffectId !== null && (!lateReport || !pin || currentPinned)) {
           await rearmEffect(ownerTx, ownerEffectId, {
             now: input.now,
             predicate:
-              lateSshReport && !pin
+              lateReport && !pin
                 ? and(
                     eq(taskEffects.effectKind, "git_push"),
                     eq(taskEffects.taskId, terminal.taskId),
@@ -2660,7 +2674,8 @@ export async function reconcileMissingReport(
   row: GitPushRequestRow,
 ) {
   const pin = pinnedFence(row);
-  if (!pin || (row.failureCause !== "runtime_no_report" && !pin.recoveredByPushId)) return null;
+  if (!pin || (row.failureCause !== "runtime_no_report" && pin.recoveredByPushId === undefined))
+    return null;
   return db.transaction(async (tx) => {
     await lockProjectRow(tx, row.projectId, "share");
     await tx
@@ -2674,7 +2689,7 @@ export async function reconcileMissingReport(
       leaseToken: effect.leaseToken ?? "",
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" } as const;
-    const recoveryId = current && pinnedFence(current)?.recoveredByPushId;
+    const recoveryId = current ? pinnedFence(current)?.recoveredByPushId : undefined;
     if (recoveryId) {
       const manual = await loadGitPushRequest(tx, recoveryId);
       if (manual?.state !== "succeeded") throw new Error("Missing manual recovery proof");
@@ -2688,7 +2703,7 @@ export async function reconcileMissingReport(
         sameCheckout: !!checkout && sameSshExecution(pin.checkout, checkout),
       } as const;
     }
-    const wait = current?.failureCause === "runtime_no_report";
+    const wait = recoveryId === null || current?.failureCause === "runtime_no_report";
     await rearmEffect(tx, effect.id, {
       predicate: heldLease(effect),
       availableAt: wait ? sql`statement_timestamp()+interval '1 day'` : undefined,
