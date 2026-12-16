@@ -19,7 +19,8 @@ import { pendingWork } from "./backfill-fence";
 import { matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
 import { effectiveGitRepoUrl } from "./repo-url";
-import { remoteConnections } from "./remote-connection";
+import { assertRemoteCoverageHeld, remoteConnections } from "./remote-connection";
+import { hasPendingForgeRepositoryFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
 
 export { lockRemoteSettings, stale } from "./remote-settings-lock";
@@ -109,44 +110,148 @@ export async function remoteViews(
   });
 }
 
-function hookOwned(r: Remote | typeof projects.$inferSelect) {
-  return (
-    r.webhookId !== null ||
-    r.webhookSecret !== null ||
-    r.webhookIntegrationId !== null ||
-    r.webhookReplacementPendingAt !== null ||
-    r.webhookCutoverIntegrationId !== null ||
-    r.webhookSetupFailure !== null ||
-    r.webhookBotDenied !== null ||
-    r.webhookEventsVersion !== 0
-  );
-}
-
-// Reuse the offline unresolved-work predicates. A project-scoped journal with
-// no repository key blocks the project. Account-wide work without an owner
-// blocks that account until repository-scoped reconciliation is available.
-function pendingScope({ projectId, accountId, origin, repoUrl, forgeRepoId, gitProvider }: Remote) {
+// The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
+function pendingScope(row: Remote) {
+  const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
   const host = new URL(origin).host;
-  const publicationHost = new URL(effectiveGitRepoUrl(repoUrl)).host;
-  return sql`with installations as (select external_id from account_integrations where account_id=${accountId} and provider='github_app'),
-    project_hook_cleanups as (select * from project_hook_cleanups where project_id=${projectId}),
-    github_app_installation_reconciles as (select * from github_app_installation_reconciles where installation_id in (select * from installations)),
-    integration_change_events as (select * from integration_change_events where account_id=${accountId}),
-    project_hook_reconciles as (select * from project_hook_reconciles where project_id=${projectId}),
-    project_webhook_reconciles as (select * from project_webhook_reconciles where project_id=${projectId}),
-    project_webhook_registrations as (select * from project_webhook_registrations where project_id=${projectId}),
-    webhook_deliveries as (select * from webhook_deliveries where project_id=${projectId} or installation_id in (select * from installations)),
-    integration_inbox_deliveries as (select * from integration_inbox_deliveries where account_id=${accountId}),
-    integration_outbox as (select * from integration_outbox where account_id=${accountId}),
-    forge_identity_prompts as (select * from forge_identity_prompts where account_id=${accountId} and host=${host} and repo_id=${forgeRepoId}),
-    forge_tag_confirmations as (select * from forge_tag_confirmations where account_id=${accountId}),
-    forge_ci_head_states as (select * from forge_ci_head_states where account_id=${accountId} and host=${host} and forge_repo_id=${forgeRepoId}),
-    pr_reconciles as (select * from pr_reconciles where project_id=${projectId}),
-    provider_event_receipts as (select * from provider_event_receipts where project_id=${projectId}),
-    result_member_merge_commands as (select * from result_member_merge_commands where project_id=${projectId}),
-    forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.repo_id=${forgeRepoId}
+  const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;
+  const ref = JSON.stringify({ projectId, remoteId: id });
+  const array = (value: ReturnType<typeof sql>) => sql`
+    jsonb_array_elements(case when jsonb_typeof(${value})='array' then ${value} else '[]'::jsonb end)
+  `;
+  const ownedRoute = (route: ReturnType<typeof sql>) => sql`(
+    ${route}->'owner' @> ${ref}::jsonb
+    or (coalesce(jsonb_typeof(${route}->'owner'), 'null')='null'
+      and ${route}->>'createProjectId'=${projectId}
+      and exists (select from ${array(sql`${route}->'destinations'`)} as destination
+        where destination->'anchor' @> ${ref}::jsonb))
+  )`;
+  const transportRoute = (snapshot: ReturnType<typeof sql>) => sql`exists (
+    select from ${array(sql`${snapshot}->'occurrences'`)} as occurrence
+    where ${ownedRoute(sql`(occurrence->'routing')`)}
+  )`;
+  const pin = (taskId: ReturnType<typeof sql>) => sql`exists (
+    select from tasks t where t.id=${taskId} and t.project_id=${projectId} and t.remote_id=${id}
+  )`;
+  const noPin = (taskId: ReturnType<typeof sql>) => sql`not exists (
+    select from tasks t where t.id=${taskId} and t.remote_id is not null
+  )`;
+  // Legacy evidence may have no attachment at all. Narrow it by immutable
+  // repository fields when available; otherwise keep its actual historical scope.
+  const legacyRepo = (repository: ReturnType<typeof sql>) => sql`
+    (${repository}->>'id' is null or ${repository}->>'id'=${forgeRepoId})
+    and (${repository}->>'host' is null or ${repository}->>'host'=${host})
+  `;
+  // Refresh can change repository coverage. Only provider, host and grant scope
+  // rule out an installation; historical events can outlive the grant itself.
+  const githubApp = gitProvider === "github" && host === "github.com";
+  return sql`with
+    installations as (
+      select external_id, id, access_mode from account_integrations
+      where ${githubApp} and account_id=${accountId} and provider='github_app'
+    ),
+    project_hook_cleanups as (
+      select * from project_hook_cleanups where project_id=${projectId} and remote_id is null
+        and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
+    ),
+    github_app_installation_reconciles as (
+      select * from github_app_installation_reconciles where installation_id in (
+        select external_id from installations i where i.access_mode='all_projects'
+          or exists(select from account_integration_projects p
+            where p.account_integration_id=i.id and p.project_id=${projectId})
+      )
+    ),
+    integration_change_events as (
+      select * from integration_change_events where account_id=${accountId}
+        and (provider<>'github_app' or ${githubApp})
+    ),
+    project_hook_reconciles as (
+      select * from project_hook_reconciles where project_id=${projectId}
+    ),
+    project_webhook_reconciles as (
+      select * from project_webhook_reconciles where project_id=${projectId}
+    ),
+    remote_hook_reconciles as (
+      select * from remote_hook_reconciles where false
+    ),
+    project_webhook_registrations as (
+      select * from project_webhook_registrations where project_id=${projectId} and remote_id is null
+        and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
+    ),
+    webhook_deliveries as (
+      select * from webhook_deliveries
+      where (scope='remote' and (
+        (project_id=${projectId} and remote_id=${id})
+        or (remote_retry#>>'{target,accountId}'=${accountId}
+          and ${transportRoute(sql`(remote_retry->'forgeRouting')`)})
+      )) or (scope='project' and project_id=${projectId}
+        and (retry_repo_snapshot->>'forgeRepoId' is null or retry_repo_snapshot->>'forgeRepoId'=${forgeRepoId}))
+        or (scope='installation' and installation_id in (select external_id from installations)
+          and installation_fanout is null)
+    ),
+    webhook_installation_targets as (
+      select * from webhook_installation_targets
+      where account_id=${accountId} and (
+        (project_id=${projectId} and remote_id=${id})
+        or ${transportRoute(sql`(source->'forgeRouting')`)}
+      )
+    ),
+    integration_inbox_deliveries as (
+      select d.* from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
+      where d.account_id=${accountId} and (
+        ${ownedRoute(sql`(i.access_target#>'{frozen,routing}')`)}
+        or i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb
+        or i.access_target#>'{frozen,anchor}' @> ${ref}::jsonb
+        or ${pin(sql`d.task_id`)}
+        or (i.access_target#>'{frozen,routing}' is null
+          and i.access_target#>'{frozen,authority,anchor}' is null
+          and i.access_target#>'{frozen,anchor}' is null
+          and ${noPin(sql`d.task_id`)}
+          and i.provider=${gitProvider}
+          and ${legacyRepo(sql`i.access_target#>'{frozen,repository}'`)}
+          and (coalesce(d.destination_project_id,d.create_project_id) is null
+            or ${projectId}=coalesce(d.destination_project_id,d.create_project_id)))
+      )
+    ),
+    integration_outbox as (
+      select o.* from integration_outbox o where account_id=${accountId} and (
+        o.destination#>'{coordinates,authority,anchor}' @> ${ref}::jsonb
+        or ${pin(sql`o.task_id`)}
+        or (o.destination#>'{coordinates,authority,anchor}' is null
+          and ${noPin(sql`o.task_id`)}
+          and o.destination->>'provider'=${gitProvider} and (o.project_id is null or o.project_id=${projectId})
+          and (o.destination#>>'{coordinates,repoId}' is null or o.destination#>>'{coordinates,repoId}'=${forgeRepoId})
+          and (o.destination#>>'{coordinates,host}' is null or o.destination#>>'{coordinates,host}'=${host}))
+      )
+    ),
+    forge_identity_prompts as (
+      select * from forge_identity_prompts where account_id=${accountId}
+        and host=${host} and repo_id=${forgeRepoId}
+    ),
+    forge_tag_confirmations as (
+      select * from forge_tag_confirmations where account_id=${accountId} and provider=${gitProvider}
+        and (${pin(sql`task_id`)} or (${noPin(sql`task_id`)} and ${legacyRepo(sql`authority->'repository'`)}))
+    ),
+    forge_ci_head_states as (
+      select * from forge_ci_head_states where account_id=${accountId} and provider=${gitProvider}
+        and host=${host} and forge_repo_id=${forgeRepoId}
+        and (${projectId}=any(project_ids) or cardinality(project_ids)=0)
+    ),
+    pr_reconciles as (
+      select * from pr_reconciles where project_id=${projectId}
+        and (${pin(sql`task_id`)} or (${noPin(sql`task_id`)} and (repo_id=${forgeRepoId} or repo_id=${row.repoUrl})))
+    ),
+    provider_event_receipts as (
+      select * from provider_event_receipts r where project_id=${projectId} and r.provider=${gitProvider}
+        and (${pin(sql`r.task_id`)} or ${noPin(sql`r.task_id`)})
+    ),
+    result_member_merge_commands as (
+      select * from result_member_merge_commands where project_id=${projectId}
+        and (${pin(sql`task_id`)} or ${noPin(sql`task_id`)})
+    ),
+    forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.provider=${gitProvider} and op.repo_id=${forgeRepoId}
       and ((op.host=${host} and coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"}) or
-        (op.host=${publicationHost} and op.owner_key like ${PINNED_PR_PREFIX + "%"} and op.provider=${gitProvider} and not exists (
+        (op.host=${publicationHost} and op.owner_key like ${PINNED_PR_PREFIX + "%"} and not exists (
           select 1 from tasks t where t.id=op.task_id and t.project_id=op.pr_evidence->>'projectId'
           and t.project_id<>${projectId}))))`;
 }
@@ -250,16 +355,56 @@ async function taskBlocker(tx: Tx, remote: Remote) {
   return null;
 }
 
+// Mailbox handoff settles the delivery. Keep the sources that drain reauthorizes:
+// the current input, its canonical original and the winning staged edit.
+async function hasQueuedForgeMail(tx: Tx, row: Remote) {
+  const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
+  const result = await tx.execute(sql`
+    select 1 from task_input_mailbox m
+    join integration_inbox_deliveries d on d.id=m.delivery_id
+    join integration_inbox i on i.id=d.inbox_id
+    join tasks t on t.id=m.task_id
+    left join integration_subjects s on s.task_id=m.task_id and s.mailbox_entry_id=m.id
+    left join integration_inbox_deliveries original on original.id=s.canonical_delivery_id
+    left join integration_inbox oi on oi.id=original.inbox_id
+    where m.drained_at is null and d.account_id=${row.accountId}
+      and i.provider in ('github','gitlab')
+      and ((t.project_id=${row.projectId} and t.remote_id=${row.id})
+        or exists (
+          select from (values (i.access_target), (oi.access_target),
+            (s.winning_content->'stagedAccessTarget')) as source(evidence)
+          where evidence#>'{frozen,authority,anchor}' @> ${ref}::jsonb
+            or (d.destination_project_id=${row.projectId} and
+              evidence#>'{frozen,routing,destinations}' @> jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))
+        ))
+    limit 1`);
+  return result.rows.length > 0;
+}
+
 export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   const blockers: string[] = [];
   if (row.isDefault && settings.rows.some((r) => r.state === "attached" && r.id !== row.id))
     blockers.push("Choose another default remote first.");
-  if (row.forgeAutomation || settings.project.forgeAutomation)
-    blockers.push("Disconnect Forge automation before removal.");
-  if (hookOwned(row) || hookOwned(settings.project))
-    blockers.push("Resolve webhook registration and teardown before removal.");
+  assertRemoteCoverageHeld(tx, row.accountId);
+  if (row.forgeAutomation)
+    blockers.push("Disconnect Forge automation before removal, even if it is suspended.");
+  if (
+    row.webhookId &&
+    (!row.webhookCallbackUrl || !row.webhookInstalledGeneration || !row.webhookCredentialWitness)
+  )
+    blockers.push("Resolve the installed webhook ownership before removal.");
+  if (
+    await hasPendingForgeRepositoryFacts(tx, {
+      accountId: row.accountId,
+      projectId: row.projectId,
+      remoteId: row.id,
+    })
+  )
+    blockers.push("Finish pending repository observations before removal.");
   const task = await taskBlocker(tx, row);
   if (task) blockers.push(task);
+  if (await hasQueuedForgeMail(tx, row))
+    blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
   if (pending) blockers.push("Finish or reconcile pending " + pending.kind + " before removal.");
   return blockers;

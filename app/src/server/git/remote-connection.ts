@@ -533,6 +533,22 @@ export async function requireRemoteSelection(
   return { ...result.selection, nowMs: result.nowMs };
 }
 
+/** Offline inventory derivation only; this read does not authorize live work. */
+export async function readBackfillAutomationAnchor(
+  tx: Tx,
+  ref: RemoteRef,
+  verifiedAt: string,
+): Promise<RemoteAnchor | null> {
+  const nowMs = Date.parse(verifiedAt);
+  const rows = await readRows(tx, [ref], false);
+  return (
+    decide(
+      rows.map((row) => ({ ...row, nowMs })),
+      "automation",
+    )?.selection?.anchor ?? null
+  );
+}
+
 /** Native delivery forbids creating or modifying a direct GitHub hook. */
 export async function remoteHasAppDelivery(db: AppDbOrTx, ref: RemoteRef) {
   const [result] = await resolve(db, [ref], "automation");
@@ -634,6 +650,17 @@ export async function currentRemoteSelection(
 
 // Account UPDATE excludes FK inserts. A refresh can own any integration and need
 // the account FK for its event; never wait on those rows while holding the account.
+const coverageLocks = new WeakMap<Tx, Set<string>>();
+
+export function hasRemoteCoverageHeld(tx: Tx, accountId: string): boolean {
+  return coverageLocks.get(tx)?.has(accountId) === true;
+}
+
+/** A composed caller can reuse the complete coverage prefix on this exact transaction. */
+export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
+  if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
+}
+
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
@@ -655,6 +682,9 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
  AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  const held = coverageLocks.get(tx) ?? new Set<string>();
+  held.add(accountId);
+  coverageLocks.set(tx, held);
   return account;
 }
 

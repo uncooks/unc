@@ -1,3 +1,4 @@
+import { isStagedForgeDelivery } from "./delivery-lane";
 import { readWakeBotPrincipal } from "./wake-bots";
 import {
   authorizePreparedPrivateAccess,
@@ -192,6 +193,9 @@ export async function prepareRoutingWitness(
     provider: inbox.provider,
     connectionKey: inbox.connectionKey,
     occurrenceId: inbox.occurrenceId,
+    // A projected edit keeps the original occurrence ID but must prove write
+    // permission through the edit's own frozen intake.
+    ...(isStagedForgeDelivery(inbox) ? { authorityEvidence: inbox.accessTarget.frozen } : {}),
     payloadHash: inbox.payloadHash,
     eventClass: inbox.eventClass,
     envelope: inbox.envelope,

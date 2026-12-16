@@ -1,3 +1,8 @@
+import {
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+  readFrozenForgeOwner,
+} from "../forge/remote-routing";
 import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import {
   assessRuntimeDispatchability,
@@ -115,11 +120,29 @@ export async function probeMaterializationHolder(
   tx: Tx,
   input: { inbox: InboxOccurrence; revision: RoutingRevision; intent: RenderedIntent },
 ): Promise<IntegrationScopedKey[]> {
+  await checkForgeCreateOwner(tx, input.inbox);
   const keys = materializationKeys(input.inbox, input.revision, input.intent);
   await lockRoutingKeys(tx, keys);
   const holder = await findRoutingHolder(tx, keys, input.inbox.accountId, input.inbox);
   if (holder.length) throw new RoutingHolderHandoff(holder.map((claim) => claim.id));
   return keys;
+}
+
+export class LateForgeOwnerHandoff extends Error {
+  constructor(readonly taskId: string) {
+    super("late_forge_owner");
+  }
+}
+
+/** Caller holds the repository arbitration locks, including on the final create path. */
+export async function checkForgeCreateOwner(tx: Tx, inbox: InboxOccurrence) {
+  const evidence = remoteRoutingEvidence(inbox);
+  if (!evidence) return;
+  const owner = await readFrozenForgeOwner(tx, inbox);
+  if (!owner) return;
+  if ("refused" in owner) throw new RoutingRefusal(owner.refused);
+  if (evidence.routing.owner) throw new RoutingRefusal("owner_unauthorized");
+  throw new LateForgeOwnerHandoff(owner.taskId);
 }
 
 /** Authority and delivery are locked by the caller; all creation is rolled back on refusal. */
@@ -275,7 +298,7 @@ export async function materializeIntegrationTask(
     { projectId: revision.projectId, createdBy: revision.runAsUserId },
     channelDestinations,
   );
-  if (!(await lockOriginalSubject(tx, inbox, delivery))) {
+  if (!(await lockOriginalSubject(tx, inbox, delivery, revision.projectId))) {
     await settleRoutingDelivery(tx, delivery, "ignored", "tombstoned");
     return null;
   }
@@ -313,6 +336,12 @@ export async function materializeIntegrationTask(
     product: config.product,
     planApproval: config.requirePlanApproval,
   });
+  const remote = remoteRoutingEvidence(inbox);
+  const destination = remote && frozenForgeDestination(remote, revision.projectId);
+  if (remote && (!destination || remote.routing.createProjectId !== revision.projectId))
+    throw new RoutingRefusal("destination_access_revoked");
+  const requiresRepository = policy.deliveryCode === "required" || codeTarget !== null;
+  const remoteId = destination && requiresRepository ? destination.anchor.remoteId : undefined;
   const number = await allocateProjectOwnedSerial(tx, revision.projectId, "task");
   const { channel: originChannel } = deriveDeclaredTriggerChannel(inbox);
   const initialContext = getIntegrationProvider(inbox.provider).initialTaskContext?.(inbox);
@@ -334,7 +363,7 @@ export async function materializeIntegrationTask(
       source: getIntegrationProvider(inbox.provider).source,
       workflowId: workflow.id,
       runtimeId: runtime.runtime.id,
-      autoStartRequestedAt: new Date(),
+      autoStartRequestedAt: remote ? null : new Date(),
       labelId: revision.labelId,
       title: intent.title?.text ?? "",
       brief: intent.brief?.text ?? "",
@@ -355,7 +384,12 @@ export async function materializeIntegrationTask(
       deliveryCode: policy.deliveryCode,
       resultRequirement: policy.resultRequirement,
       executionPolicy: policy,
-      baseBranch: codeTarget?.baseBranch ?? (config.product === "code" ? baseBranch : null),
+      ...(remoteId ? { remoteId } : {}),
+      baseBranch:
+        codeTarget?.baseBranch ??
+        (config.product === "code"
+          ? (baseBranch ?? destination?.anchor.defaultBranch ?? null)
+          : null),
       codeTarget,
       validationEffort: config.validationEffort,
       runDevServer: config.runDevServer,

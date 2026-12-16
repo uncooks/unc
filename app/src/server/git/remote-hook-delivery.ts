@@ -1,4 +1,6 @@
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { isJsonObject, type JsonValue } from "@/lib/json-value";
@@ -191,8 +193,13 @@ function checkEnvelope(row: Receipt, event: string, hash: string) {
   if (row.event !== event || row.bodySha256 !== hash) throw new WebhookDeliveryConflictError();
 }
 
+const missingInstallationSnapshot = "native_snapshot_missing";
+
 function doneOutcome(row: Receipt): RemoteHookAdmissionOutcome {
-  return row.remoteOutcome === "rejected" ||
+  return (row.scope === "installation" &&
+    !row.installationFanout &&
+    row.lastError === missingInstallationSnapshot) ||
+    row.remoteOutcome === "rejected" ||
     row.remoteOutcome === "deletion_cancelled" ||
     row.remoteOutcome === "exhausted"
     ? "rejected"
@@ -236,12 +243,19 @@ async function lockClaim(tx: Tx, claim: Claim, at?: Date) {
   return row?.leaseUntil && row.leaseUntil > (await receiptClock(tx, at)) ? row : null;
 }
 
-async function finish(tx: Tx, id: string, outcome: RemoteHookTerminalOutcome, now: Date) {
+async function finish(
+  tx: Tx,
+  id: string,
+  outcome: RemoteHookTerminalOutcome | null,
+  now: Date,
+  lastError?: string,
+) {
   await tx
     .update(receipts)
     .set({
       status: "done",
       remoteOutcome: outcome,
+      ...(lastError ? { lastError } : {}),
       completedAt: now,
       updatedAt: now,
       claimToken: null,
@@ -284,6 +298,7 @@ async function claimDirect(
   scheduled: boolean,
   at?: Date,
   expectedReceiptId?: string,
+  firstBind?: RemoteHookConsumer["firstBind"],
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { target } = input;
@@ -309,6 +324,10 @@ async function claimDirect(
     }
     if (!accepted) return { outcome: "rejected" };
     const winner = accepted.automation;
+    const forgeRouting = await firstBind?.(tx, {
+      input: { ...input, forgeRouting: undefined, automationWitness: undefined },
+      automation: winner,
+    });
     // A project-scoped historical receipt is not evidence that this remote admitted it.
     const [row] = await tx
       .insert(receipts)
@@ -324,12 +343,14 @@ async function claimDirect(
         status: "failed",
         remoteRetry: {
           ...input,
+          forgeRouting,
           automationWitness: winner && {
             kind: winner.kind,
             integrationId: winner.integrationId,
             installationId: winner.installationId,
             lifecycleRevision: winner.lifecycleRevision,
             accessRevision: winner.accessRevision,
+            ...(forgeRouting === undefined ? {} : { slot: winner.slot }),
           },
         },
         createdAt: now,
@@ -370,10 +391,14 @@ async function runDirect(
         (witness !== undefined &&
           current?.kind === witness.kind &&
           current.integrationId === witness.integrationId &&
-          current.installationId === witness.installationId);
+          current.installationId === witness.installationId &&
+          (input.forgeRouting === undefined || isDeepStrictEqual(current.slot, witness.slot)));
       const outcome =
-        accepted && matching
-          ? await consumer(tx, { input, automation: witness === null ? null : accepted.automation })
+        accepted && (matching || input.forgeRouting !== undefined)
+          ? await consumer(tx, {
+              input,
+              automation: matching && witness !== null ? accepted.automation : null,
+            })
           : "rejected";
       await finish(tx, row.id, outcome, await receiptClock(tx, at));
       return outcome;
@@ -396,7 +421,7 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires a fanout receipt");
-  const admission = await claimDirect(db, input, false);
+  const admission = await claimDirect(db, input, false, undefined, undefined, consumer.firstBind);
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
 
@@ -412,6 +437,7 @@ async function claimFanout(
   db: AppDb,
   input: InstallationInput,
   candidates: InitialTargets,
+  firstBind?: RemoteHookConsumer["firstBind"],
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { deliveryId, ...envelope } = input;
@@ -424,12 +450,9 @@ async function claimFanout(
     // Installation receipts already identify this exact provider delivery, even
     // without an attached fanout envelope or original remote designation.
     if (seen?.status === "done") return { outcome: doneOutcome(seen) };
-    if (seen?.installationFanout) {
+    if (seen) {
       const [row] = await tx.select().from(receipts).where(eq(receipts.id, seen.id)).for("update");
       if (row) return claimBoundFanout(tx, row, input, false);
-      // A retained terminal receipt can expire between the read and row lock.
-    } else if (seen && !claimAvailable(seen, await receiptClock(tx), false)) {
-      return { outcome: "in_progress" };
     }
 
     const initial = typeof candidates === "function" ? await candidates(tx) : candidates;
@@ -462,13 +485,15 @@ async function claimFanout(
           a.target.remoteId.localeCompare(b.target.remoteId),
       );
       for (const entry of ordered) {
+        if (entry.source.kind !== "installation") continue;
+        const source = { ...entry.source, forgeRouting: undefined };
         const accepted = await validateSource(
           tx,
-          { ...deliveryEnvelope, deliveryId, target: entry.target, source: entry.source },
+          { ...deliveryEnvelope, deliveryId, target: entry.target, source },
           await lockRemoteOwner(tx, entry.target),
         );
-        if (accepted?.input.source.kind !== "installation" || entry.source.kind !== "installation")
-          continue;
+        if (accepted?.input.source.kind !== "installation") continue;
+        const forgeRouting = await firstBind?.(tx, accepted);
         rows.push({
           receiptId: "",
           installationId,
@@ -476,7 +501,7 @@ async function claimFanout(
           projectId: entry.target.projectId,
           remoteId: entry.target.remoteId,
           target: entry.target,
-          source: entry.source,
+          source: { ...source, forgeRouting },
           sourceWitness: accepted.input.source,
         });
       }
@@ -486,38 +511,24 @@ async function claimFanout(
     const now = await receiptClock(tx);
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
-      if (row.installationFanout) return claimBoundFanout(tx, row, input, false);
-      if (row.status === "done") return { outcome: doneOutcome(row) };
-      if (!claimAvailable(row, now, false)) return { outcome: "in_progress" };
-      [row] = await tx
-        .update(receipts)
-        .set({
-          installationFanout: envelope,
-          retryAttempts: 0,
-          retryFirstFailedAt: now,
-          retryGaveUpAt: null,
-          remoteOutcome: null,
-        })
-        .where(eq(receipts.id, row.id))
-        .returning();
-    } else {
-      [row] = await tx
-        .insert(receipts)
-        .values({
-          id: ulid(),
-          scope: "installation",
-          installationId,
-          deliveryId,
-          event: envelope.event,
-          action: envelope.action,
-          bodySha256: envelope.bodySha256,
-          installationFanout: envelope,
-          status: "failed",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
+      return claimBoundFanout(tx, row, input, false);
     }
+    [row] = await tx
+      .insert(receipts)
+      .values({
+        id: ulid(),
+        scope: "installation",
+        installationId,
+        deliveryId,
+        event: envelope.event,
+        action: envelope.action,
+        bodySha256: envelope.bodySha256,
+        installationFanout: envelope,
+        status: "failed",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
     if (!row) throw new Error("Installation receipt was not recorded");
     if (rows.length)
       await tx.insert(targets).values(rows.map((item) => ({ ...item, receiptId: row.id })));
@@ -536,6 +547,11 @@ async function claimBoundFanout(
   if (row.status === "done") return { outcome: doneOutcome(row) };
   const now = await receiptClock(tx, at);
   if (!claimAvailable(row, now, scheduled)) return { outcome: "in_progress" };
+  if (!row.installationFanout) {
+    // An unfinished legacy parent has no durable target set. Never rediscover one on resend.
+    await finish(tx, row.id, null, now, missingInstallationSnapshot);
+    return { outcome: "rejected" };
+  }
   return { claimed: await claimReceipt(tx, row, now) };
 }
 
@@ -586,8 +602,6 @@ async function runFanout(
   let failure: Error | null = null;
   for (const item of pending) {
     const target = remoteHookTargetSchema.parse(item.target);
-    const source = remoteHookInstallationSourceSchema.parse(item.source);
-    const input = { ...envelope, deliveryId: claim.receipt.deliveryId, target, source };
     try {
       await db.transaction(async (tx) => {
         if (!(await lockCoverage(tx, target.accountId))) return;
@@ -598,7 +612,18 @@ async function runFanout(
         const key = and(eq(targets.receiptId, item.receiptId), pendingTarget(target));
         const [live] = await tx.select().from(targets).where(key).for("update");
         if (!live || (live.claimUntil && live.claimUntil > now)) return;
-        const accepted = await validateSource(tx, input, owner);
+        const source = remoteHookInstallationSourceSchema.parse(live.source);
+        const input = {
+          ...envelope,
+          deliveryId: claim.receipt.deliveryId,
+          target,
+          source,
+          forgeRouting: source.forgeRouting,
+        };
+        const accepted =
+          consumer.firstBind && !source.forgeRouting
+            ? null
+            : await validateSource(tx, input, owner);
         const outcome = accepted ? await consumer(tx, accepted) : "rejected";
         await tx
           .update(targets)
@@ -609,7 +634,7 @@ async function runFanout(
             claimToken: null,
             claimUntil: null,
             ...(accepted?.input.source.kind === "installation"
-              ? { sourceWitness: accepted.input.source }
+              ? { sourceWitness: { ...accepted.input.source, forgeRouting: undefined } }
               : {}),
           })
           .where(key);
@@ -672,7 +697,7 @@ async function fanout(
   const { deliveryId, ...fields } = value;
   if (!deliveryId || deliveryId.length > 1024) throw new WebhookDeliveryConflictError();
   const input = { ...remoteHookInstallationEnvelopeSchema.parse(fields), deliveryId };
-  const admission = await claimFanout(db, input, candidates);
+  const admission = await claimFanout(db, input, candidates, consumer.firstBind);
   return "claimed" in admission ? runFanout(db, admission.claimed, consumer) : admission.outcome;
 }
 
@@ -757,6 +782,19 @@ export async function expireRemoteHookDeliveries(
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),
           sql`${receipts.completedAt} <= ${cutoff}`,
+          // A timestamp-free legacy tag has no message identity outside its receipt.
+          sql`not exists (
+            select from integration_inbox i
+            where webhook_deliveries.scope='remote'
+              and remote_retry#>>'{target,provider}'='gitlab'
+              and remote_retry->>'signedGitlabMessage' is null
+              and i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
+              and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
+              and i.access_target#>'{frozen,target}'=remote_retry->'target'
+              and i.access_target#>>'{frozen,source,installedGeneration}'=remote_retry#>>'{source,installedGeneration}'
+              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}'
+              and i.payload->>'headSha'=lower(remote_retry#>>'{payload,checkout_sha}')
+          )`,
           sql`NOT EXISTS (SELECT 1 FROM webhook_installation_targets t WHERE t.receipt_id = webhook_deliveries.id AND t.outcome IS NULL)`,
         ),
       )

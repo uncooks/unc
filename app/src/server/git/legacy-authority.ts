@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { RemoteAnchor } from "./remote-credential-contract";
 import type { GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { verifiedPatCoverage } from "./pat-storage";
@@ -60,6 +61,7 @@ export function matchesClone(
 export async function originalPatAuthority(
   db: AppDbOrTx,
   witness: Owner & Generation & { provider: GitProvider; repoUrl: string; forgeRepoId: string },
+  slot?: NonNullable<RemoteAnchor["slot"]>,
 ) {
   const remote = await originalWebhookRemote(db, witness);
   if (
@@ -69,7 +71,7 @@ export async function originalPatAuthority(
   )
     return null;
   const integrationId = legacyPatId(witness, witness);
-  const coverage = await verifiedPatCoverage(db, witness.accountId, integrationId, witness);
+  const coverage = await verifiedPatCoverage(db, witness.accountId, integrationId, witness, slot);
   if (
     !coverage.some(
       (entry) =>

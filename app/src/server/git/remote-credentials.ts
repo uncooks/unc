@@ -46,6 +46,7 @@ import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
+import type { ForgeOperationOptions } from "./provider-types";
 import {
   currentRemoteSelection,
   finishRemoteFence,
@@ -198,6 +199,11 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   options?:
     | { kind: "publication"; call: PinnedCall }
+    | {
+        kind: "forge";
+        branchIndependent?: true;
+        readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
+      }
     | { kind: "ci"; fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
@@ -257,11 +263,14 @@ function provider(
               db,
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
-              selected ? { branchIndependent: true } : undefined,
+              selected || (options?.kind === "forge" && options.branchIndependent)
+                ? branchIndependent
+                : undefined,
             ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
     {
+      ...(options?.kind === "forge" ? options.readOptions : {}),
       readOnly: publication ? publication.owner.producer.kind === "cleanup" : !selected?.recipe,
       historicalRead,
     },
@@ -308,6 +317,7 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { branchIndependent?: true },
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -318,6 +328,10 @@ export async function createRemoteProvider(
     | "listFiles"
     | "branchRules"
     | "repository"
+    | "getPullRequestTarget"
+    | "listOpenPullRequestsByHead"
+    | "getCollaboratorPermission"
+    | "getMemberAccessLevel"
   >
 > {
   if (expectedAnchor) {
@@ -328,11 +342,16 @@ export async function createRemoteProvider(
       expectedAnchor.purpose !== "automation"
     )
       throw new CoverageChangedError();
-    await currentRemoteSelection(db, expectedAnchor);
-    return provider(db, expectedAnchor);
+    const { branchIndependent, ...readOptions } = options ?? {};
+    await currentRemoteSelection(db, expectedAnchor, { branchIndependent });
+    return provider(db, expectedAnchor, undefined, {
+      kind: "forge",
+      branchIndependent,
+      readOptions,
+    });
   }
   const { anchor } = await requireRemoteSelection(db, ref);
-  return provider(db, anchor);
+  return provider(db, anchor, undefined, { kind: "forge", readOptions: options });
 }
 
 export interface SelectedBranchProvider {
