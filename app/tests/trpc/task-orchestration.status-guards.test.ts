@@ -129,6 +129,11 @@ import {
   providerStatusTerminalInput,
 } from "@/server/engine/results/provider-terminal";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { createProviderMergeBindingRepairJob } from "@/server/scheduler/due-work-jobs";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import { drainDueJob } from "../helpers/drain-due-job";
+import { DAY_MS } from "../helpers/retention-due-work";
 import { closeOccurrenceMatches } from "@/server/engine/results/pr-cleanup";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { commitResultSubmission } from "@/server/engine/results/submission";
@@ -735,6 +740,7 @@ describe("ordinary Archive on a non-default pinned repository", () => {
   ] as const)("%s", async (_label, scalarDefault, evidence) => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { db, pglite } = await createTestDatabase();
+    const retentionDays = 3;
     const getStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
     vi.mocked(createGitProviderForProject).mockClear();
     try {
@@ -770,6 +776,10 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       // Publication evidence is historical and keeps B's identity across scalar changes.
       let { attempt, status } = await seedPublishedReview(db, s, repoB);
       if (evidence === "ambiguous") {
+        await db
+          .update(projects)
+          .set({ taskDataRetentionDays: retentionDays })
+          .where(eq(projects.id, s.projectId));
         await requestResultChanges(db, {
           taskId: s.taskId,
           resultId: attempt.resultId,
@@ -974,6 +984,98 @@ describe("ordinary Archive on a non-default pinned repository", () => {
           evidenceRef: receipt.id,
         },
       ]);
+      if (evidence === "ambiguous") {
+        const [effect] = await db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, s.taskId),
+              eq(taskEffects.effectKind, "provider_merge_reconcile"),
+              eq(taskEffects.target, receipt.id),
+            ),
+          );
+        if (!effect) throw new Error("Missing Archive reconcile");
+        const readReceipt = async () =>
+          (
+            await db
+              .select()
+              .from(providerEventReceipts)
+              .where(eq(providerEventReceipts.id, receipt.id))
+          )[0];
+        const readTask = async () =>
+          (
+            await db
+              .select({
+                taskDataRetentionDueAt: tasks.taskDataRetentionDueAt,
+                taskDataRetentionRetryLastError: tasks.taskDataRetentionRetryLastError,
+              })
+              .from(tasks)
+              .where(eq(tasks.id, s.taskId))
+          )[0];
+        const sweep = (now: Date) => runEffectSweep(db, { effectIds: [effect.id], limit: 1, now });
+        const withinBudget = new Date(
+          Math.max(
+            (await dueWorkTime(db)).getTime(),
+            effect.availableAt.getTime(),
+            effect.retryNotBefore?.getTime() ?? 0,
+          ) + 1,
+        );
+        await expect(sweep(withinBudget)).resolves.toMatchObject({ claimed: 1, lostLease: 0 });
+        expect(await readReceipt()).toMatchObject({
+          resolution: "pending",
+          resultPublicationId: null,
+        });
+        expect(await acceptance()).toBe("submitted");
+
+        const [closed] = await db
+          .select({ finishedAt: taskStates.finishedAt })
+          .from(taskStates)
+          .where(eq(taskStates.taskId, s.taskId));
+        if (!closed?.finishedAt) throw new Error("Missing Archive finish time");
+        const expiresAt = new Date(closed.finishedAt.getTime() + retentionDays * DAY_MS);
+        const retain = (now: Date) =>
+          drainDueJob(db, "task-data-retention", now, { maxBatches: 1 });
+        await expect(retain(withinBudget)).resolves.toMatchObject({ claimed: 1, failed: 0 });
+        expect(await readTask()).toMatchObject({ taskDataRetentionDueAt: expiresAt });
+
+        // Drive the original retry episode and at most one closed-receipt revival.
+        const firstDeadline = new Date(withinBudget.getTime() + RETRY_GIVE_UP_MS + 1);
+        const secondDeadline = new Date(firstDeadline.getTime() + RETRY_GIVE_UP_MS + 1);
+        expect(secondDeadline.getTime()).toBeLessThan(expiresAt.getTime());
+        const repairJob = createProviderMergeBindingRepairJob(db);
+        const repair = async (now: Date) => {
+          const [claimed] = await repairJob.claim(db, { limit: 1, now });
+          if (claimed) await repairJob.complete(claimed, await repairJob.run(claimed));
+        };
+        await sweep(firstDeadline);
+        await repair(firstDeadline);
+        await sweep(firstDeadline);
+        await sweep(secondDeadline);
+        await repair(secondDeadline);
+        expect(await readReceipt()).toMatchObject({ resultPublicationId: null });
+        expect(await acceptance()).toBe("submitted");
+        expect(
+          await db
+            .select({ id: taskEffects.id })
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, s.taskId),
+                eq(taskEffects.effectKind, "repository_lineage_probe"),
+              ),
+            ),
+        ).toEqual([]);
+        assertRead();
+
+        await retain(expiresAt);
+        // Retention can first settle an exhausted receipt, then delete at its persisted retry gate.
+        const remaining = await readTask();
+        if (remaining?.taskDataRetentionDueAt) await retain(remaining.taskDataRetentionDueAt);
+        expect(await readTask()).toBeUndefined();
+        expect(await readReceipt()).toBeUndefined();
+        expect(await mergeEffects()).toEqual([]);
+      }
     } finally {
       getStatus.mockRestore();
       vi.unstubAllEnvs();
