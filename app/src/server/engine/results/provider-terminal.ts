@@ -738,7 +738,7 @@ export async function ingestInTransaction(
       resolution: "unmatched",
     };
   }
-  // An exact pinned Archive is an explicit close, not a conversation checkpoint.
+  // Pinned Archive explicitly closes the task.
   if (
     !archive &&
     input.eventKind === "pull_request_merged" &&
