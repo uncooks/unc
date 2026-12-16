@@ -2564,6 +2564,7 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "goal-at-push"],
     ["github", "goal-at-result"],
     ["gitlab", "goal-at-result"],
+    ["github", "goal-at-settlement"],
     ["github", "ssh-stale"],
     ["github", "adopt"],
     ["github", "journal-adopt"],
@@ -2881,6 +2882,28 @@ describePostgres("account Git PAT authority races", () => {
             kind: "goal_reached_publish",
             target: "goal",
           });
+        async function queueReachedOwner<T>(
+          gate: ReturnType<typeof gateBeforeCommit>,
+          attempt: Promise<T>,
+          blockerPid: number,
+        ) {
+          void attempt.catch(() => undefined);
+          try {
+            await Promise.race([gate.entered, attempt]);
+            await holder.query("begin");
+            const lock = holder.query("select id from tasks where id=$1 for no key update", [
+              taskId,
+            ]);
+            expect(await env.waitUntilBlocked(holder)).toContain(blockerPid);
+            gate.release();
+            await lock;
+            const goal = await installReachedOwner();
+            await holder.query("commit");
+            return goal;
+          } finally {
+            gate.release();
+          }
+        }
         const goalAtSocket = scenario === "goal-at-push" || scenario === "goal-at-result";
         const afterPromotion = gh === (scenario === "goal-at-push");
         let reservationId: string | undefined;
@@ -2978,20 +3001,9 @@ describePostgres("account Git PAT authority races", () => {
               const gate = gateBeforeCommit(socket);
               setTestDb(gate.db);
               const attempt = send(request);
-              void attempt.catch(() => undefined);
               try {
-                await Promise.race([gate.entered, attempt]);
-                await holder.query("begin");
-                const lock = holder.query("select id from tasks where id=$1 for no key update", [
-                  taskId,
-                ]);
-                expect(await env.waitUntilBlocked(holder)).toContain(socket.pid);
-                gate.release();
-                await lock;
-                await installReachedOwner();
-                await holder.query("commit");
+                await queueReachedOwner(gate, attempt, socket.pid);
               } finally {
-                gate.release();
                 setTestDb(socket.db);
               }
               return attempt;
@@ -3070,7 +3082,11 @@ describePostgres("account Git PAT authority races", () => {
                     error: { class: "unauthorized", message: "unauthorized", httpStatus: 401 },
                   },
                 };
-              if (scenario === "moved" || scenario === "http-ack") {
+              if (
+                scenario === "moved" ||
+                scenario === "http-ack" ||
+                scenario === "goal-at-settlement"
+              ) {
                 if (scenario === "moved") status.headSha = "b".repeat(40);
                 const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } =
                   status;
@@ -3374,6 +3390,40 @@ describePostgres("account Git PAT authority races", () => {
           ).rejects.toThrow("Repository connection changed");
           expect(await journal()).toHaveLength(0);
           expect(frames).toBe(0);
+          return;
+        }
+        if (scenario === "goal-at-settlement") {
+          await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
+          await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          // The verified evidence transaction returns the shared operation ID.
+          // Queue the reached owner behind it and ahead of artifact settlement.
+          const gate = gateBeforeCommit(reader, [], "operationId");
+          const attempt = withProviderEffectDispatch(gate.db, effect, () =>
+            continuePinnedPublication(gate.db, input),
+          );
+          const goal = await queueReachedOwner(gate, attempt, reader.pid);
+          await expect(attempt).resolves.toEqual({ kind: "skip_goal_owner" });
+          expect(frames).toBe(3); // lookup, CREATE, verification; no reviewer request
+          const rows = await journal();
+          expect(rows).toMatchObject([{ prEvidence: { request: { id: status.id } } }]);
+          expect(
+            await db
+              .select()
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr"))),
+          ).toHaveLength(0);
+          expect(
+            await db
+              .select()
+              .from(events)
+              .where(and(eq(events.taskId, taskId), eq(events.eventType, "ArtifactCreated"))),
+          ).toHaveLength(0);
+          await expect(publish()).resolves.toEqual({ kind: "skip_goal_owner" });
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          await writer.query("update task_effects set state='succeeded' where id=$1", [goal]);
+          expect(await result()).toMatchObject({ kind: "ready", operationId: rows[0]?.id });
+          expect(await journal()).toEqual(rows);
+          expect(posts).toBe(1);
           return;
         }
         if (goalAtSocket) {

@@ -920,6 +920,7 @@ async function recordPullRequestArtifact(
     const staged = "owner" in input.prepared;
     if ("owner" in input.prepared) {
       const live = await lockPinnedPublication(tx, input.prepared);
+      if (live.mode === "skip_goal_owner") throw new PinnedGoalOwnerRefusal(live.mode);
       if (live.mode !== "publish") return "not-owned" as const;
     } else await fencePublicationFence(tx, input.prepared);
     // `stillOwned` locks the project; it goes before the task card lock.
@@ -1030,28 +1031,28 @@ export async function continuePinnedPublication(
   if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
     return { kind: live.mode };
   const title = automaticPullRequestTitle(live.task);
-  let outcome: PinnedOutcome;
   try {
-    outcome = await ensurePinnedRequest(db, f, title, () =>
+    const outcome = await ensurePinnedRequest(db, f, title, () =>
       composeTaskPullRequestBody(db, live.task),
     );
+    if (outcome.kind === "unresolved" && live.mode === "inspect")
+      return { kind: "defer_goal_owner" };
+    if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
+    const recorded = await recordPullRequestArtifact(db, {
+      taskId: source.taskId,
+      projectId: source.projectId,
+      task: live.task,
+      agentId: source.coordinatorAgentId,
+      branch: source.headBranch,
+      title,
+      prepared: f,
+      pr: outcome.status,
+    });
+    if (recorded === "not-owned") return { kind: "blocked" };
+    await onPinnedRequestReady(db, f, outcome.operationId, outcome.status.number);
+    return outcome;
   } catch (error) {
     if (error instanceof PinnedGoalOwnerRefusal) return { kind: error.outcome };
     throw error;
   }
-  if (outcome.kind === "unresolved" && live.mode === "inspect") return { kind: "defer_goal_owner" };
-  if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
-  const recorded = await recordPullRequestArtifact(db, {
-    taskId: source.taskId,
-    projectId: source.projectId,
-    task: live.task,
-    agentId: source.coordinatorAgentId,
-    branch: source.headBranch,
-    title,
-    prepared: f,
-    pr: outcome.status,
-  });
-  if (recorded === "not-owned") return { kind: "blocked" };
-  await onPinnedRequestReady(db, f, outcome.operationId, outcome.status.number);
-  return outcome;
 }
