@@ -1,6 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type SyntheticEvent,
+} from "react";
 import { GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -29,6 +36,7 @@ import {
   RepoUrlRow,
   RepositoryCoverageStatus,
   coverageProblemText,
+  FIRST_REMOTE_NAME,
   normalizeRemoteName,
   remoteNameError,
   remoteRepositoryError,
@@ -36,12 +44,17 @@ import {
   strictRepositoryUrl,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
-import { RemoteFormFailureNotice, StaleRepositoryForm } from "@/components/repository-cutover";
+import {
+  RemoteFormFailureNotice,
+  RemoteSurfacesRetry,
+  StaleRepositoryForm,
+} from "@/components/repository-cutover";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
   StaleRepositoryFormError,
-  isMissingProcedure,
+  RemoteSurfacesCheckError,
   useCutoverFence,
+  useMissingProcedureRecheck,
   useRemoteSurfaces,
 } from "@/hooks/use-remote-surfaces";
 import {
@@ -97,7 +110,6 @@ function remoteSummary(remote: ProjectRemote): string {
  * view or version captured when it opened.
  */
 export function useProjectRemotes(owner: RemoteOwner) {
-  const utils = trpc.useUtils();
   const query = trpc.projectRemotes.get.useQuery(owner, {
     staleTime: 0,
     refetchOnMount: true,
@@ -105,9 +117,7 @@ export function useProjectRemotes(owner: RemoteOwner) {
     retry: false,
   });
   const { error, refetch } = query;
-  useEffect(() => {
-    if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
-  }, [error, utils]);
+  useMissingProcedureRecheck(error);
   const view = query.data;
   return {
     view,
@@ -359,9 +369,12 @@ function RemoteListRow({
   const fence = useCutoverFence("remotes", true);
   const [settingDefault, setSettingDefault] = useState(false);
   const [removing, setRemoving] = useState(false);
+  /** The served contract could not be read, so Set default sent nothing. */
+  const [checkFailed, setCheckFailed] = useState(false);
 
   async function makeDefault(): Promise<void> {
     setSettingDefault(true);
+    setCheckFailed(false);
     try {
       await fence.ensure();
       const target = { ...owner, version: view.version, remoteId: remote.id };
@@ -373,76 +386,88 @@ function RemoteListRow({
       )
         toast.error(UNCONFIRMED_REMOTE_CHANGE);
     } catch (error) {
-      if (!(error instanceof StaleRepositoryFormError)) throw error;
+      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
+      else if (!(error instanceof StaleRepositoryFormError)) throw error;
     } finally {
       setSettingDefault(false);
     }
   }
 
   return (
-    <SettingsRow
-      label={
-        <span>
-          {remote.name}
-          {remote.isDefault ? <span className="font-normal text-t3"> · Default</span> : null}
+    <>
+      <SettingsRow
+        label={
+          <span>
+            {remote.name}
+            {remote.isDefault ? <span className="font-normal text-t3"> · Default</span> : null}
+          </span>
+        }
+        description={<span className="break-all">{remoteSummary(remote)}</span>}
+        className={STACK_NARROW}
+        data-testid={`project-remote-row-${remote.name}`}
+      >
+        {/* The summary wraps, never the actions. */}
+        <span className="flex shrink-0 flex-wrap items-center gap-2">
+          {onManage && !remote.isDefault ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid={`project-remote-set-default-${remote.name}`}
+              disabled={settingDefault}
+              onClick={() => {
+                void makeDefault();
+              }}
+            >
+              {settingDefault ? <Spinner className="size-4" /> : null}
+              Set default
+            </button>
+          ) : null}
+          {onManage ? (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid={`project-remote-manage-${remote.name}`}
+              onClick={onManage}
+            >
+              Manage
+            </button>
+          ) : null}
+          {removable ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              data-testid={`project-remote-remove-${remote.name}`}
+              onClick={() => {
+                setRemoving(true);
+              }}
+            >
+              Remove
+            </button>
+          ) : null}
         </span>
-      }
-      description={<span className="break-all">{remoteSummary(remote)}</span>}
-      className={STACK_NARROW}
-      data-testid={`project-remote-row-${remote.name}`}
-    >
-      {/* The summary wraps, never the actions. */}
-      <span className="flex shrink-0 flex-wrap items-center gap-2">
-        {onManage && !remote.isDefault ? (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            data-testid={`project-remote-set-default-${remote.name}`}
-            disabled={settingDefault}
-            onClick={() => {
+        {removable ? (
+          <RemoveRemoteDialog
+            owner={owner}
+            remote={remote}
+            view={view}
+            last={last}
+            open={removing}
+            onClose={() => {
+              setRemoving(false);
+            }}
+          />
+        ) : null}
+      </SettingsRow>
+      {checkFailed ? (
+        <div className="pb-3">
+          <RemoteSurfacesRetry
+            onRetry={() => {
               void makeDefault();
             }}
-          >
-            {settingDefault ? <Spinner className="size-4" /> : null}
-            Set default
-          </button>
-        ) : null}
-        {onManage ? (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            data-testid={`project-remote-manage-${remote.name}`}
-            onClick={onManage}
-          >
-            Manage
-          </button>
-        ) : null}
-        {removable ? (
-          <button
-            type="button"
-            className="btn btn-danger"
-            data-testid={`project-remote-remove-${remote.name}`}
-            onClick={() => {
-              setRemoving(true);
-            }}
-          >
-            Remove
-          </button>
-        ) : null}
-      </span>
-      {removable ? (
-        <RemoveRemoteDialog
-          owner={owner}
-          remote={remote}
-          view={view}
-          last={last}
-          open={removing}
-          onClose={() => {
-            setRemoving(false);
-          }}
-        />
+          />
+        </div>
       ) : null}
-    </SettingsRow>
+    </>
   );
 }
 
@@ -555,8 +580,8 @@ function RemoteBranchRow(props: {
 }
 
 /**
- * The default branch, saved against the settings version seen when editing
- * started. If the settings changed before the save, nothing is sent and the
+ * The default branch, saved against the settings version its draft was first
+ * typed under, however focus moved since. If the settings changed before the save, nothing is sent and the
  * field returns to the current value.
  */
 function RemoteBranchEditor({
@@ -572,10 +597,18 @@ function RemoteBranchEditor({
 }) {
   const utils = trpc.useUtils();
   const fence = useCutoverFence("branchEditing", true);
-  const started = useRef<string | null>(null);
+  /** The settings version the current draft was typed against, for its whole life. */
+  const drafted = useRef<string | null>(null);
   const submitted = useRef<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const id = `project-remote-branch-${remote.id}`;
+  const onDraftChange = useCallback(
+    (drafting: boolean) => {
+      if (!drafting) drafted.current = null;
+      else drafted.current ??= version;
+    },
+    [version],
+  );
 
   async function save(value: string): Promise<void> {
     const target = {
@@ -600,9 +633,6 @@ function RemoteBranchEditor({
     <SettingsRow label="Default branch" htmlFor={id} description={description}>
       <div
         className="min-w-0"
-        onFocusCapture={() => {
-          started.current ??= version;
-        }}
         onInputCapture={() => {
           setNotice(null);
         }}
@@ -615,12 +645,10 @@ function RemoteBranchEditor({
           data-testid="project-remote-branch-input"
           error={notice}
           validate={(raw) => (raw.trim() ? null : "Enter a default branch.")}
-          onBlur={() => {
-            started.current = null;
-          }}
+          onDraftChange={onDraftChange}
           requestSave={(_value, decide) => {
-            if (started.current !== version) {
-              started.current = version;
+            // A draft typed against an older version never saves over a newer one.
+            if (drafted.current !== version) {
               setNotice(SETTINGS_CHANGED_MESSAGE);
               decide(false);
               return;
@@ -670,11 +698,14 @@ function RemoveRemoteDialog({
     // Each answer must be a new object, so a refusal can tell it from the one before.
     structuralSharing: false,
   });
+  useMissingProcedureRecheck(preflight.error);
   const [refusal, setRefusal] = useState<{
     message: string;
     against: typeof preflight.data;
   } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /** The served contract could not be read, so Remove sent nothing. */
+  const [checkFailed, setCheckFailed] = useState(false);
   const [pending, setPending] = useState(false);
   const fresh = preflight.isSuccess && !preflight.isFetching && preflight.data !== refusal?.against;
   const clean = fresh && preflight.data.blockers.length === 0;
@@ -684,6 +715,7 @@ function RemoveRemoteDialog({
   function close(): void {
     setRefusal(null);
     setNotice(null);
+    setCheckFailed(false);
     onClose();
   }
 
@@ -691,6 +723,7 @@ function RemoveRemoteDialog({
     if (!clean || pending) return;
     setPending(true);
     setNotice(null);
+    setCheckFailed(false);
     try {
       await fence.ensure();
       const result = await removeRemote(utils, target);
@@ -712,7 +745,8 @@ function RemoveRemoteDialog({
       }
       setNotice(UNCONFIRMED_REMOTE_CHANGE);
     } catch (error) {
-      if (!(error instanceof StaleRepositoryFormError)) throw error;
+      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
+      else if (!(error instanceof StaleRepositoryFormError)) throw error;
     } finally {
       setPending(false);
     }
@@ -770,6 +804,13 @@ function RemoveRemoteDialog({
               >
                 {notice}
               </p>
+            ) : null}
+            {checkFailed ? (
+              <RemoteSurfacesRetry
+                onRetry={() => {
+                  void confirmRemove();
+                }}
+              />
             ) : null}
             <DialogFooter className="sm:justify-between">
               {blockers.length > 0 || preflight.isError ? (
@@ -834,6 +875,8 @@ function RemoteAddForm({
   const [fieldErrors, setFieldErrors] = useState<{ name?: string; repoUrl?: string }>({});
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  /** The served contract could not be read, so nothing was sent. */
+  const [checkFailed, setCheckFailed] = useState(false);
   /** An add whose outcome is unknown, matched against the refetched remotes. */
   const [pinned, setPinned] = useState<{ name: string; key: string } | null>(null);
   const runtime = trpc.runtime.repositoryStatus.useQuery(
@@ -860,12 +903,12 @@ function RemoteAddForm({
   const nameNeeded = mode === "add" || rows.length > 0;
   const nameError = name.trim() ? remoteNameError(name, rows) : null;
   const duplicateRepository = strict?.key ? remoteRepositoryError(strict.key, rows) : null;
+  // Both keys must match: a remote of that name for another repository, or
+  // this repository under another name, is someone else's change.
   const settled =
     pinned !== null &&
     remotes.attached.some(
-      (row) =>
-        (pinned.name !== "" && row.name === pinned.name) ||
-        repositoryKey(row.repoUrl) === pinned.key,
+      (row) => row.name === pinned.name && repositoryKey(row.repoUrl) === pinned.key,
     );
   useEffect(() => {
     if (settled) onDone();
@@ -874,6 +917,7 @@ function RemoteAddForm({
   async function submit(): Promise<void> {
     if (pending || !remotes.view) return;
     setNotice(null);
+    setCheckFailed(false);
     verification.clear();
     const url = strict?.url;
     const key = strict?.key;
@@ -929,10 +973,11 @@ function RemoteAddForm({
         verification.refuse(result.error, { repoUrl: url, projectId: owner.projectId });
         return;
       }
-      setPinned({ name: live.remotes.length > 0 ? normalized : "", key });
+      setPinned({ name: live.remotes.length > 0 ? normalized : FIRST_REMOTE_NAME, key });
       setNotice(UNCONFIRMED_REMOTE_CHANGE);
     } catch (error) {
-      if (!(error instanceof StaleRepositoryFormError)) throw error;
+      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
+      else if (!(error instanceof StaleRepositoryFormError)) throw error;
     } finally {
       setPending(false);
     }
@@ -1016,6 +1061,15 @@ function RemoteAddForm({
         >
           {notice}
         </p>
+      ) : null}
+      {checkFailed ? (
+        <div className="mt-4">
+          <RemoteSurfacesRetry
+            onRetry={() => {
+              void submit();
+            }}
+          />
+        </div>
       ) : null}
       <SettingsFormActions
         submitLabel={mode === "attach" ? "Attach" : "Add"}

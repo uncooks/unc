@@ -22,7 +22,7 @@ import {
   type SettingsModalTab,
 } from "@/components/settings/settings-modal-shell";
 import { ProjectCreateForm } from "@/components/project-create-form";
-import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
+import { useMissingProcedureRecheck, useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { UncCloudAction, UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
 import { CloudRuntimeStub } from "@/components/unc-cloud/cloud-runtime-stub";
 import { RuntimesSettingsTable } from "@/components/runtimes-settings-table";
@@ -253,8 +253,11 @@ function useProjectRepositories(accountId: string) {
       staleTime: 0,
       refetchOnMount: true,
       refetchOnWindowFocus: true,
+      // A missing procedure stays missing: the served contract is re-read at once instead.
+      retry: false,
     },
   );
+  useMissingProcedureRecheck(remotes.error);
   const byProject = useMemo(
     () => new Map((remotes.data ?? []).map((view) => [view.projectId, view])),
     [remotes.data],

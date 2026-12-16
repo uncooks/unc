@@ -5,6 +5,7 @@ import { keepPreviousData } from "@tanstack/react-query";
 
 import { trpc } from "@/components/providers";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { useMissingProcedureRecheck } from "@/hooks/use-remote-surfaces";
 import {
   AMBIGUOUS_COVERAGE_PROBLEM,
   AMBIGUOUS_COVERAGE_MESSAGE,
@@ -299,6 +300,9 @@ export function repositoryKey(url: string): string | null {
 
 const REMOTE_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 
+/** The name the server gives a project's first remote, which is sent unnamed. */
+export const FIRST_REMOTE_NAME = "origin";
+
 /** A remote name as the server stores it. */
 export function normalizeRemoteName(name: string): string {
   return name.trim().toLowerCase();
@@ -397,6 +401,7 @@ export function useRepositoryCoverage(input: {
       refetchOnWindowFocus: true,
     },
   );
+  useMissingProcedureRecheck(scoped.error);
   const query = remotes ? scoped : legacy;
   const { refetch } = query;
   const retry = () => {

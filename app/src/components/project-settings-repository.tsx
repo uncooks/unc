@@ -405,6 +405,9 @@ function RepositoryRows({
   const utils = trpc.useUtils();
   const subview = useSettingsSubview();
   const modal = useSettingsModalOptional();
+  // Every scalar write first proves the served contract is still this one; a
+  // switch re-renders the section on the project remotes contract.
+  const fence = useCutoverFence("remotes", false);
 
   const repoSource = useProjectSettingSource(project.id, (row) => row.repoUrl ?? "");
   const updateRepo = trpc.project.update.useMutation();
@@ -477,6 +480,7 @@ function RepositoryRows({
   }
 
   async function saveRepo(value: string): Promise<void> {
+    await fence.ensure();
     await updateRepo.mutateAsync({ id: project.id, repoUrl: value });
     void utils.project.forgeAutomation.invalidate({ projectId: project.id });
     void utils.loop.list.invalidate({ projectId: project.id });
@@ -542,9 +546,10 @@ function RepositoryRows({
         <InlineEdit
           id="project-default-branch"
           value={project.defaultBranch ?? ""}
-          save={(value: string) => {
+          save={async (value: string) => {
             if (!value) throw new Error("Enter a default branch.");
-            return updateBranch.mutateAsync({ id: project.id, defaultBranch: value });
+            await fence.ensure();
+            await updateBranch.mutateAsync({ id: project.id, defaultBranch: value });
           }}
           {...branchSource}
           placeholder="main"

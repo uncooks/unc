@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { trpc } from "@/components/providers";
 import type { RemoteSurfaces } from "@/server/trpc/routers/remote-cutover";
 
@@ -11,6 +11,17 @@ export class StaleRepositoryFormError extends Error {
   constructor() {
     super("Repository setup changed. Reopen this form to continue.");
     this.name = "StaleRepositoryFormError";
+  }
+}
+
+export const REMOTE_SURFACES_FAILED = "Couldn't check repository setup.";
+
+/** Thrown before a request when the served contract could not be read: nothing was sent. */
+export class RemoteSurfacesCheckError extends Error {
+  // eslint-disable-next-line @typescript-eslint/no-restricted-types -- keeps the caught failure as the cause.
+  constructor(cause: unknown) {
+    super(REMOTE_SURFACES_FAILED, { cause });
+    this.name = "RemoteSurfacesCheckError";
   }
 }
 
@@ -41,7 +52,8 @@ export function useRemoteSurfaces({ enabled = true }: { enabled?: boolean } = {}
 /**
  * Pins a form to the path it was opened under. `ensure()` force-fetches the
  * served contract before each request of a dispatch chain and throws
- * `StaleRepositoryFormError` on a mismatch, without relying on the user socket
+ * `StaleRepositoryFormError` on a mismatch or `RemoteSurfacesCheckError` when
+ * the read fails, without relying on the user socket
  * (first-run onboarding does not mount it). `stale` also follows the live read,
  * so a subview kept open across the switch stops offering its form.
  */
@@ -55,7 +67,12 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
     // A read already in flight may have been answered before this action, and
     // the cache would hand it over: only a request sent now decides. It then
     // replaces whatever that older read returns.
-    const fresh = await utils.client.remoteCutover.surfaces.query();
+    let fresh: RemoteSurfaces;
+    try {
+      fresh = await utils.client.remoteCutover.surfaces.query();
+    } catch (error) {
+      throw new RemoteSurfacesCheckError(error);
+    }
     await utils.remoteCutover.surfaces.cancel();
     utils.remoteCutover.surfaces.setData(undefined, fresh);
     if (fresh[group] !== opened) {
@@ -67,6 +84,15 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
   const stale =
     opened !== undefined && (refused === opened || (live !== undefined && live !== opened));
   return { ensure, stale, live };
+}
+
+/** A `projectRemotes` read the server no longer serves re-resolves the served contract. */
+// eslint-disable-next-line @typescript-eslint/no-restricted-types -- a query's error.
+export function useMissingProcedureRecheck(error: unknown): void {
+  const utils = trpc.useUtils();
+  useEffect(() => {
+    if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+  }, [error, utils]);
 }
 
 /** A missing procedure means the served contract changed: re-resolve it. */

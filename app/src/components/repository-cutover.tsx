@@ -1,10 +1,8 @@
 "use client";
 
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
-import { StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
+import { REMOTE_SURFACES_FAILED, StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
 import type { RemoteFormFailure } from "@/hooks/use-remote-verification";
-
-export const REMOTE_SURFACES_FAILED = "Couldn't check repository setup.";
 
 /** The capability read failed: nothing routes until it resolves. */
 export function RemoteSurfacesRetry({ onRetry }: { onRetry: () => void }) {

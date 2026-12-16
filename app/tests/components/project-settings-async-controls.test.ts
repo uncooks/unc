@@ -246,6 +246,18 @@ vi.mock("@/components/providers", () => {
         role: { list: query },
         task: { projectSetupSlice: query },
         directory: { listAccountIntegrations: query },
+        // Every scalar save first reads the served contract, which keeps the legacy rows.
+        remoteCutover: {
+          surfaces: { cancel: () => Promise.resolve(), setData: vi.fn() },
+        },
+        client: {
+          remoteCutover: {
+            surfaces: {
+              query: () =>
+                Promise.resolve({ remotes: false, removal: false, branchEditing: false }),
+            },
+          },
+        },
       }),
       project: {
         get: {
@@ -741,6 +753,7 @@ it("keeps a refused same-origin repository URL as a dirty draft while the baseli
 
   repo.fill(next);
   repo.submit();
+  await tick();
   expect(fake.updateRepo).toHaveBeenCalledExactlyOnceWith({ id: projectId, repoUrl: next });
   repo.assertState(next, "saving", false);
   expect(fake.subview).toBeNull();

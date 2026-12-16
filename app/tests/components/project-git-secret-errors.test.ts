@@ -26,8 +26,7 @@ interface ElementProps {
   submitTestId?: string;
   label?: string;
   className?: string;
-  onFocusCapture?: () => void;
-  onBlur?: () => void;
+  onDraftChange?: (drafting: boolean) => void;
   error?: string | null;
 }
 interface RemotesViewFixture {
@@ -305,6 +304,7 @@ import {
   repositoryUrlError,
 } from "@/components/repository-fields";
 import { RemoteSurfacesRetry, StaleRepositoryForm } from "@/components/repository-cutover";
+import { RemoteSurfacesCheckError, StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
 import { ProjectRemotesSection } from "@/components/project-settings-remotes";
 import { addRemote, removeRemote } from "@/lib/project-remote-writes";
 import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
@@ -862,6 +862,39 @@ describe("git secret form failures", () => {
       repoUrl: value,
     });
     expect(mocks.content).toBeNull();
+  });
+  it.each([
+    ["repository URL", "project-repo-url", "https://git.example.test/o/new"],
+    ["default branch", "project-default-branch", "release"],
+  ])(
+    "sends no scalar %s save once the served contract moved to remotes",
+    async (_label, id, value) => {
+      mocks.surfacesFetch.mockResolvedValue({ remotes: true, removal: true, branchEditing: true });
+      const root = ProjectSettingsRepository({ projectId: mocks.project.id });
+      if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
+      const field = find(renderFunction(root.props.children), (props) => props.id === id);
+      await expect(field.save?.(value)).rejects.toBeInstanceOf(StaleRepositoryFormError);
+      expect(mocks.surfacesFetch).toHaveBeenCalledOnce();
+      expect(mocks.surfacesSetData).toHaveBeenCalledWith(undefined, {
+        remotes: true,
+        removal: true,
+        branchEditing: true,
+      });
+      expect(mocks.probe).not.toHaveBeenCalled();
+    },
+  );
+  it("keeps a scalar save unsent and says why when the served contract cannot be read", async () => {
+    mocks.surfacesFetch.mockRejectedValue(new Error("offline"));
+    const root = ProjectSettingsRepository({ projectId: mocks.project.id });
+    if (!isValidElement<ElementProps>(root)) throw new Error("Settings missing");
+    const field = find(
+      renderFunction(root.props.children),
+      (props) => props.id === "project-default-branch",
+    );
+    const failure = field.save?.("release");
+    await expect(failure).rejects.toBeInstanceOf(RemoteSurfacesCheckError);
+    await expect(failure).rejects.toThrow("Couldn't check repository setup.");
+    expect(mocks.probe).not.toHaveBeenCalled();
   });
   it("toasts once on the first failed create", async () => {
     submit(create());
@@ -1805,7 +1838,7 @@ describe("project remotes contract", () => {
       mocks.surfaces = { remotes: true, removal: true, branchEditing: true };
     });
 
-    it("sends nothing and resets a branch draft when the settings version moved", async () => {
+    it("sends nothing for a branch draft typed before the settings version moved", async () => {
       mocks.remotesView = viewOf("v1", [remote("origin", true, COVERED_URL)]);
       const view = section();
       const editorMount = harness.mount();
@@ -1814,21 +1847,23 @@ describe("project remotes contract", () => {
         const element = renderFunction(row);
         return editorMount(() => renderFunction(element));
       };
-      find(editor(), (props) => "onFocusCapture" in props).onFocusCapture?.();
+      const inline = () => find(editor(), (props) => props.requestSave !== undefined);
+      // The draft begins under v1. Focus moving to the Save check, or out and
+      // back, does not end it: only saving or discarding it does.
+      inline().onDraftChange?.(true);
       mocks.remotesView = viewOf("v2", [remote("origin", true, COVERED_URL)]);
+      inline().onDraftChange?.(true);
       const decide = vi.fn();
-      find(editor(), (props) => props.requestSave !== undefined).requestSave?.("develop", decide);
+      inline().requestSave?.("develop", decide);
       expect(decide).toHaveBeenCalledExactlyOnceWith(false);
-      expect(find(editor(), (props) => props.requestSave !== undefined).error).toBe(
+      expect(inline().error).toBe(
         "Settings changed while you were editing. Review and save again.",
       );
       expect(mocks.remotes.updateBranch).not.toHaveBeenCalled();
 
-      // A new edit starts from the current version and saves against it.
-      find(editor(), (props) => "onFocusCapture" in props).onBlur?.();
-      const inline = () => find(editor(), (props) => props.requestSave !== undefined);
-      inline().onBlur?.();
-      find(editor(), (props) => "onFocusCapture" in props).onFocusCapture?.();
+      // The refused draft is dropped; a new one is typed under v2 and saves against it.
+      inline().onDraftChange?.(false);
+      inline().onDraftChange?.(true);
       const approve = vi.fn();
       inline().requestSave?.("develop", approve);
       expect(approve).toHaveBeenCalledExactlyOnceWith(true);
@@ -1840,6 +1875,44 @@ describe("project remotes contract", () => {
         remoteId: "remote-origin",
         defaultBranch: "develop",
       });
+    });
+
+    it("sends no default switch when the served contract cannot be read, and Retry sends it", async () => {
+      mocks.remotesView = viewOf("v1", [
+        remote("origin", true, COVERED_URL),
+        remote("api", false, "https://github.com/acme/api"),
+      ]);
+      const view = section();
+      const rowMount = harness.mount();
+      const row = () => {
+        const element = child<{ remote?: { name: string }; onManage?: () => void }>(
+          view(),
+          (props) => props.remote?.name === "api" && props.onManage !== undefined,
+        );
+        return rowMount(() => renderFunction(element));
+      };
+      const retry = () =>
+        jsxNodes<{ onRetry: () => void; children?: ReactNode }>(row()).find(
+          (node) => node.type === RemoteSurfacesRetry,
+        )?.props;
+      expect(retry()).toBeUndefined();
+      mocks.surfacesFetch.mockRejectedValueOnce(new Error("offline"));
+      find(row(), (props) => props["data-testid"] === "project-remote-set-default-api").onClick?.();
+      await vi.waitFor(() => {
+        expect(retry()).toBeDefined();
+      });
+      expect(mocks.remotes.setDefault).not.toHaveBeenCalled();
+
+      mocks.remotes.setDefault.mockResolvedValue({});
+      retry()?.onRetry();
+      await vi.waitFor(() => {
+        expect(mocks.remotes.setDefault).toHaveBeenCalledExactlyOnceWith({
+          ...owner,
+          version: "v1",
+          remoteId: "remote-api",
+        });
+      });
+      expect(retry()).toBeUndefined();
     });
 
     it("re-runs the removal preflight for a new version and confirms only that version", async () => {
