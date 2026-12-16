@@ -134,7 +134,10 @@ async function settleSigningObservation(
   // The stopped transfer release checks an unreadable probe against its protected baseline.
   // An unreadable online probe retains the last definitive observation.
   const effective = options?.stoppedTransfer
-    ? required
+    ? readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED &&
+      reservation.requiresSignedCommits === true
+      ? true
+      : required
     : (required ?? reservation.requiresSignedCommits);
 
   return db.transaction(async (tx) => {
@@ -273,10 +276,21 @@ export async function refreshTransferredBranchRule(
   expected: { forgeRepoId: string; branch: string },
 ) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
-  const scope = await branchTarget(db, ref);
   const branch = branchName(expected.branch);
-  if (scope.forgeRepoId !== expected.forgeRepoId || branch !== expected.branch) {
-    throw new CoverageChangedError();
-  }
-  return refresh(db, ref, scope, branch, { stoppedTransfer: true });
+  const target = await db.transaction(async (tx) => {
+    await lockRemoteCoverage(tx, ref.accountId);
+    await lockRemoteFenceTarget(tx, ref);
+    const scope = await remoteBranchRuleSelection(tx, ref, "held_signing");
+    if (scope.forgeRepoId !== expected.forgeRepoId || branch !== expected.branch)
+      throw new CoverageChangedError();
+    if (scope.anchor) return { ...scope, anchor: scope.anchor };
+    if (
+      !scope.missingCredential ||
+      (await readObservedSigningRule(tx, ref, scope.forgeRepoId, branch)) !== true
+    )
+      throw new CoverageChangedError();
+    return null;
+  });
+  if (!target) return { requiresSignedCommits: true as const };
+  return refresh(db, ref, target, branch, { stoppedTransfer: true });
 }

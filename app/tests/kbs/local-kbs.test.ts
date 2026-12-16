@@ -1,3 +1,4 @@
+import { maintenanceHttp } from "@/server/runtime/maintenance";
 import * as dbClient from "@/server/db/client";
 import { waitFor } from "../helpers/assert";
 import { z } from "zod";
@@ -656,6 +657,31 @@ describe("KBS HTTP endpoints", () => {
       accountId,
       "current",
     );
+
+  it("admits private cold custody and readmission without opening ordinary routes", async () => {
+    const source = "172.18.0.4";
+    for (const phase of ["activation", "fenced"]) {
+      vi.stubEnv("UNC_GIT_MAINTENANCE", phase);
+      for (const peer of ["127.0.0.1", "::ffff:127.0.0.1", "::1"])
+        expect(maintenanceHttp("GET", "/api/health", peer)).toBe(true);
+      expect(maintenanceHttp("GET", "/api/health", source)).toBe(false);
+      expect(maintenanceHttp("POST", "/api/kbs/v0/launch-statement", source)).toBe(true);
+      expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", source)).toBe(
+        phase === "activation",
+      );
+      expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver?batch=1", source)).toBe(false);
+      expect(maintenanceHttp("POST", "/api/trpc/project.update", source)).toBe(false);
+      expect(maintenanceHttp("GET", "/api/auth/session", source)).toBe(false);
+      for (const path of ["auth", "attest"])
+        expect(maintenanceHttp("POST", "/api/kbs/v0/" + path, source)).toBe(true);
+      const { token, accountId } = await attest();
+      expect(
+        maintenanceHttp("GET", `/api/kbs/v0/resource/${accountId}/account-key/current`, source),
+      ).toBe(true);
+      expect((await resource(token)).status).toBe(200);
+      expect((await resource("invalid")).ok).toBe(false);
+    }
+  });
 
   it("refuses software attest for a remote-custody account", async () => {
     const { cookie, body } = await session();

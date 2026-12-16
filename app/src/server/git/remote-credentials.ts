@@ -350,7 +350,7 @@ export async function createRemoteProvider(
       expectedAnchor.accountId !== ref.accountId ||
       expectedAnchor.projectId !== ref.projectId ||
       expectedAnchor.remoteId !== ref.remoteId ||
-      expectedAnchor.purpose !== "automation"
+      (expectedAnchor.purpose !== "automation" && expectedAnchor.purpose !== "held_signing")
     )
       throw new CoverageChangedError();
     const { branchIndependent, ...readOptions } = options ?? {};
