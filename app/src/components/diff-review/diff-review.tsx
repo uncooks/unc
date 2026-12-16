@@ -1,6 +1,6 @@
 "use client";
 
-import { useTaskCommand } from "@/hooks/use-task-command";
+import type { useTaskCommand } from "@/hooks/use-task-command";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import type { ComposerUploadOwnership } from "@/lib/composer-upload-ownership";
 
@@ -308,6 +308,7 @@ export function DiffReview({
   initialPath,
   diff,
   draft,
+  command,
   className,
 }: {
   projectId: string;
@@ -329,6 +330,7 @@ export function DiffReview({
    */
   diff: ScopeDiffQuery;
   draft: DiffReviewDraft;
+  command: ReturnType<typeof useTaskCommand>;
   className?: string;
 }) {
   const isNarrow = useIsNarrow();
@@ -656,7 +658,6 @@ export function DiffReview({
     snapshot: taskSnapshotBase,
     slices: DIFF_REVIEW_SLICES,
   });
-  const command = useTaskCommand(projectId, taskId, "result", `diff:${taskId}:${scopeKey}`);
   const commandPending = command.pending;
   const submit = { isPending: commandPending };
   // One flag for both panes, so the tree and the diff never resolve a frame

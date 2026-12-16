@@ -33,6 +33,7 @@ import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { useCommandOutbox } from "@/components/command-outbox-provider";
 import { commandOverlay } from "@/lib/command-overlay";
 import { useEventCallback } from "@/hooks/use-event-callback";
+import { useTaskCommand } from "@/hooks/use-task-command";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
 
 function useDiffReviewSettlement(
@@ -228,11 +229,15 @@ function CommitDrawerEntryRenderer({
   const draft = useDiffReviewDraft(entry.taskId);
 
   const commit = identity ? { ...identity, changedFiles: commitSnapshot.data?.files ?? [] } : null;
-  useDiffReviewSettlement(
-    draft,
-    entry.expanded && commit ? `${entry.scope}:${commit.sha}` : null,
-    onClose,
+  const scopeKey = `${entry.scope}:${commit?.sha ?? ""}`;
+  // Keep the command evidence reader mounted when the expanded review closes.
+  const command = useTaskCommand(
+    entry.projectId,
+    entry.taskId,
+    "result",
+    `diff:${entry.taskId}:${scopeKey}`,
   );
+  useDiffReviewSettlement(draft, entry.expanded && commit ? scopeKey : null, onClose);
 
   // Hoisted out of `DiffReview` so the header can name what is on screen —
   // the range, the branch, any quality warning — on the same line as the
@@ -350,6 +355,7 @@ function CommitDrawerEntryRenderer({
                 sha={commit.sha}
                 diff={diff}
                 draft={draft}
+                command={command}
               />
             ) : commitSnapshot.isPending ? (
               <DiffSkeleton />
@@ -411,7 +417,14 @@ function ScopeDrawerEntryRenderer({
   const isNarrow = useIsNarrow();
   // Outlives a scope change. See `CommitDrawerEntryRenderer`.
   const draft = useDiffReviewDraft(entry.taskId);
-  useDiffReviewSettlement(draft, `${entry.scope}:`, onClose);
+  const scopeKey = `${entry.scope}:`;
+  const command = useTaskCommand(
+    entry.projectId,
+    entry.taskId,
+    "result",
+    `diff:${entry.taskId}:${scopeKey}`,
+  );
+  useDiffReviewSettlement(draft, scopeKey, onClose);
 
   // The agent identity belongs to `uncommitted` and to nothing else: scope
   // `task` diffs the COORDINATOR's branch, so carrying a worker id into it
@@ -482,6 +495,7 @@ function ScopeDrawerEntryRenderer({
           {...(entry.path ? { initialPath: entry.path } : {})}
           diff={diff}
           draft={draft}
+          command={command}
         />
       </RefDrawerContent>
     </Drawer>
