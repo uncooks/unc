@@ -10672,15 +10672,15 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
         let failed = branch.load(Ordering::SeqCst);
         if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
         let pipeline = |id: u64| json!({"id":id,"sha":"b".repeat(40),"ref":"feature",
-            "source": if id == 10 || id == 15 {"push"} else {"merge_request_event"},
+            "source": if id <= 10 || id == 15 {"push"} else {"merge_request_event"},
             "status": if id < 13 && !(id == 10 && failed) {"success"} else {"failed"}});
         if e.uri.contains("/pipelines?") {
-            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10)]));
+            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10),pipeline(9),pipeline(8)]));
         }
-        for id in [10, 15] {
+        for id in [8, 9, 10, 15] {
             if e.uri.ends_with(&format!("/pipelines/{id}")) {
                 let mut detail = pipeline(id);
-                detail["tag"] = json!(id == 15);
+                detail["tag"] = json!(id == 15 || id == 9);
                 return response(200, detail);
             }
         }
@@ -10706,6 +10706,9 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
         let mut op = commit_checks_op(number);
         op["verifyEmptyCommit"] = json!(true);
         op["separatePipelines"] = json!(true);
+        if number == Some(5) {
+            op["retainedPipelineIds"] = json!(["8", "9", "12"]);
+        }
         if let Some(n) = number {
             op["expectedPullRequestId"] = json!((n - 1).to_string());
         }
@@ -10715,6 +10718,12 @@ async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
         }
         let result = gl(&t, op).await.unwrap();
         assert_eq!(result["commonPipelineIds"], json!(["10"]));
+        if number == Some(5) {
+            assert_eq!(
+                result["commonReplacements"],
+                json!([{"previous":"8","current":"10"}])
+            );
+        }
         let items = result["items"].as_array().unwrap();
         assert_eq!(
             items.len(),

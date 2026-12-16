@@ -393,9 +393,17 @@ export async function collectCiInventory(
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
     )
       throw new StaleCiRead();
+    const retainedPipelineIds = [
+      ...new Set(
+        pinned?.flatMap((a) =>
+          mr && a.prNumber === mr.number && a.retainedPipeline ? [String(a.retainedPipeline)] : [],
+        ),
+      ),
+    ];
     const read = await inventoryCall(
       () =>
         provider.readCommitChecks({
+          ...(retainedPipelineIds.length ? { retainedPipelineIds } : {}),
           sha: row.headSha,
           ...(mr
             ? { pullRequestNumber: mr.number, ...(pinned ? { expectedPullRequestId: mr.id } : {}) }
@@ -431,6 +439,14 @@ export async function collectCiInventory(
       if (
         !common ||
         new Set(common).size !== common.length ||
+        read.commonReplacements?.some(
+          ({ previous, current }) =>
+            !retainedPipelineIds.includes(previous) ||
+            common.includes(previous) ||
+            !common.includes(current) ||
+            !Number.isSafeInteger(Number(current)) ||
+            Number(current) <= Number(previous),
+        ) ||
         (mr ? read.mrPipelineId === undefined : read.mrPipelineId !== undefined) ||
         [...allowed].some((id) => !parents.has(id)) ||
         read.items.some(

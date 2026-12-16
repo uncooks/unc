@@ -125,6 +125,7 @@ struct Inventory<'a> {
     // Only bound MR reads emit evidence. JSON null proves an explicit absence.
     mr_pipeline_id: Option<Value>,
     common_pipeline_ids: Option<Vec<String>>,
+    common_replacements: Vec<Value>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -138,6 +139,7 @@ impl<'a> Inventory<'a> {
             failed_jobs: vec![],
             mr_pipeline_id: None,
             common_pipeline_ids: None,
+            common_replacements: vec![],
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -216,6 +218,9 @@ impl<'a> Inventory<'a> {
         let mut result = json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs});
         if let Some(ids) = self.common_pipeline_ids {
             result["commonPipelineIds"] = json!(ids);
+            if !self.common_replacements.is_empty() {
+                result["commonReplacements"] = json!(self.common_replacements);
+            }
         }
         if let Some(id) = self.mr_pipeline_id {
             result["mrPipelineId"] = id;
@@ -231,6 +236,7 @@ pub(super) async fn read(
     verify_empty: bool,
     expected_mr_id: Option<&str>,
     separate: bool,
+    retained: &[String],
 ) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
@@ -241,7 +247,15 @@ pub(super) async fn read(
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
         GitProviderKind::Gitlab => {
-            read_gitlab(&mut inventory, &sha, pr, verify_empty, expected_mr_id).await
+            read_gitlab(
+                &mut inventory,
+                &sha,
+                pr,
+                verify_empty,
+                expected_mr_id,
+                retained,
+            )
+            .await
         }
     };
     match result {
@@ -512,6 +526,7 @@ async fn read_gitlab(
     pr: Option<u64>,
     verify_empty: bool,
     expected_mr_id: Option<&str>,
+    retained: &[String],
 ) -> Result<()> {
     let pipelines = i
         .pages(
@@ -522,6 +537,7 @@ async fn read_gitlab(
         .await?;
     let mut latest = BTreeMap::new();
     let mut pipeline_sources = BTreeMap::new();
+    let mut retained_branches = vec![];
     let scoped = i.common_pipeline_ids.is_some();
     let mut bound = None;
     for pipeline in pipelines {
@@ -540,9 +556,13 @@ async fn read_gitlab(
             // scope=branches alone collapses different sources on that ref.
             let id = numeric_id(&pipeline)?;
             let key = (string(&pipeline, "ref")?, string(&pipeline, "source")?);
-            if latest
-                .get(&key)
-                .is_some_and(|p| numeric_id(p).is_ok_and(|newer| newer > id))
+            // Verify retained clocks even when they lose the reduction. A
+            // higher id alone cannot distinguish a different lane or a tag.
+            let requested = retained.contains(&id.to_string());
+            if !requested
+                && latest
+                    .get(&key)
+                    .is_some_and(|p| numeric_id(p).is_ok_and(|newer| newer > id))
             {
                 continue;
             }
@@ -557,8 +577,18 @@ async fn read_gitlab(
             if detail["tag"].as_bool().ok_or_else(incomplete)? {
                 continue;
             }
+            if requested {
+                retained_branches.push((key, id));
+            }
         }
         select_pipeline(&mut latest, pipeline)?;
+    }
+    for (key, previous) in retained_branches {
+        let current = numeric_id(latest.get(&key).ok_or_else(incomplete)?)?;
+        if current > previous {
+            i.common_replacements
+                .push(json!({"previous":previous.to_string(),"current":current.to_string()}));
+        }
     }
     if let Some(number) = pr {
         let mr = i.get(&format!("/merge_requests/{number}"), &[]).await?;

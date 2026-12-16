@@ -1232,6 +1232,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     sha: string;
     pullRequestNumber?: number;
     expectedPullRequestId?: string;
+    retainedPipelineIds?: string[];
   }) {
     return this.run(
       {

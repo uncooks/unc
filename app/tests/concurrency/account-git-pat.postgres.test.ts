@@ -3374,25 +3374,67 @@ describePostgres("account Git PAT authority races", () => {
     expect(await held.ready()).toBe(false);
     expect(await b.pr()).toEqual(original);
   });
-  it("pinned CI reconciles retained common progress with no MR pipeline", async () => {
-    const f = await pinnedFixture("gitlab");
-    const a = await f.attempt();
-    await f.db
-      .update(artifacts)
-      .set({
-        ciReconcileHead: sha,
-        refData: {
-          ...f.data,
-          ci_build: "running",
-          ciRun: { pipelineId: 11, jobs: { build: { id: 99, name: "build", status: "running" } } },
-        },
-      })
-      .where(eq(artifacts.id, f.artifactId));
-    f.replies.push({ ...pipeline(11, 99), mrPipelineId: null });
-    expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
-    expect(await f.pr()).toMatchObject({ ci_build: "success", ciRun: { pipelineId: 11 } });
-    expect(await a.ready()).toBe(true);
-  });
+  it.each([11, 13])(
+    "pinned CI reconciles retained common progress with no MR pipeline at branch pipeline %i",
+    async (current) => {
+      const f = await pinnedFixture("gitlab");
+      const a = await f.attempt();
+      await f.db
+        .update(artifacts)
+        .set({
+          ciReconcileHead: sha,
+          refData: {
+            ...f.data,
+            ci_build: "running",
+            ciRun: {
+              pipelineId: 11,
+              jobs: { build: { id: 99, name: "build", status: "running" } },
+            },
+          },
+        })
+        .where(eq(artifacts.id, f.artifactId));
+      f.replies.push({
+        ...pipeline(current, 99),
+        mrPipelineId: null,
+        ...(current === 11
+          ? {}
+          : { commonReplacements: [{ previous: "11", current: String(current) }] }),
+      });
+      expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
+      expect(await f.pr()).toMatchObject({ ci_build: "success", ciRun: { pipelineId: current } });
+      expect(await a.ready()).toBe(true);
+    },
+  );
+  it.each(["false", "true"])(
+    "pinned CI clears scoped failure only on verified empty, preserving conflict %s",
+    async (merge_conflict) => {
+      const f = await pinnedFixture("gitlab");
+      const a = await f.attempt();
+      const { deriveCiState } = await import("@/lib/ci-status");
+      await f.db
+        .update(artifacts)
+        .set({ refData: { ...f.data, merge_conflict } })
+        .where(eq(artifacts.id, f.artifactId));
+      f.replies.push(
+        { ...pipeline(11, 11, "failure"), mrPipelineId: null },
+        { status: "unknown" },
+        { ...empty, mrPipelineId: null },
+      );
+      expect(await f.run()).toMatchObject({ inventoryStatus: "failed" });
+      expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
+      await a.request();
+      expect(await f.run()).toMatchObject({ inventoryStatus: "unknown" });
+      expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
+      expect(await f.run()).toMatchObject({ inventoryStatus: "empty" });
+      const pr = await f.pr();
+      expect(pr).toMatchObject({ merge_conflict });
+      expect(deriveCiState(pr ?? {})).toMatchObject({
+        hasCiData: false,
+        hasFailure: merge_conflict === "true",
+      });
+      if (merge_conflict === "false") expect(await a.ready()).toBe(true);
+    },
+  );
   it("pinned CI machine presents a failed branch alongside a green exact MR", async () => {
     const f = await pinnedFixture("gitlab");
     await f.activate();

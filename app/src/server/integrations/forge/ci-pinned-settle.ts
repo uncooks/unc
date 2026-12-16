@@ -180,7 +180,9 @@ type Pr = Claim["owners"][number]["prs"][number];
 
 function commonProgress(artifact: Pr, sample: Inventory) {
   const id = readCiRun(artifact.refData)?.pipelineId;
-  return id !== undefined && sample.commonPipelineIds?.includes(String(id)) ? id : undefined;
+  if (id === undefined || sample.commonPipelineIds?.includes(String(id))) return id;
+  const replacement = sample.commonReplacements?.find((r) => r.previous === String(id));
+  return replacement ? Number(replacement.current) : undefined;
 }
 
 function progressLane(artifact: Pr, sample: Inventory) {
@@ -227,15 +229,22 @@ async function apply(
           tx,
           artifact,
           "gitlab-scope",
-          (data) => ({
-            ...data,
-            ci_gitlab_scope:
-              status === "passed"
-                ? "success"
-                : status === "failed" || status === "cancelled"
-                  ? "failure"
-                  : "running",
-          }),
+          (data) => {
+            if (!sample.items.length) {
+              const next = { ...data };
+              delete next.ci_gitlab_scope;
+              return next;
+            }
+            return {
+              ...data,
+              ci_gitlab_scope:
+                status === "passed"
+                  ? "success"
+                  : status === "failed" || status === "cancelled"
+                    ? "failure"
+                    : "running",
+            };
+          },
           undefined,
           pinnedSource(owner.pin),
         );
@@ -468,7 +477,9 @@ export async function settlePinnedCi(
             ? "empty"
             : outcome;
       const publications =
-        read.status === "ok" && !lag && !empty
+        read.status === "ok" &&
+        !lag &&
+        (!empty || (row.provider === "gitlab" && status === "empty"))
           ? await apply(tx, { ...claim, owners: current.owners }, read, byMr, !!terminal)
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";

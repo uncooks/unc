@@ -1513,6 +1513,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         ReadCommitChecks {
             separate_pipelines,
+            retained_pipeline_ids,
             verify_empty_commit,
             expected_pull_request_id,
             sha,
@@ -1526,6 +1527,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 verify_empty_commit == Some(true),
                 expected_pull_request_id.as_deref(),
                 separate_pipelines == Some(true),
+                &retained_pipeline_ids,
             )
             .await
         }

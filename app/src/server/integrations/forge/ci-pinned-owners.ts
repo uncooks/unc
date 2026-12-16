@@ -1,3 +1,4 @@
+import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -239,12 +240,14 @@ export function pinnedRequests(owner: PinnedOwner) {
   const requests = owner.prs.map((a) => ({
     prNumber: a.prNumber,
     refData: { providerId: a.refData.providerId },
+    retainedPipeline: readCiRun(a.refData)?.pipelineId,
   }));
   const d = owner.attempt?.designation;
   if (owner.linked && d)
     requests.push({
       prNumber: d.providerPullRequestNumber,
       refData: { providerId: d.providerPullRequestId },
+      retainedPipeline: undefined,
     });
   return requests;
 }

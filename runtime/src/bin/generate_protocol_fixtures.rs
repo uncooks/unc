@@ -582,7 +582,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             target_branch: "main".into(),
         },
         ReadCommitChecks {
-            separate_pipelines: None, verify_empty_commit: None,
+            separate_pipelines: None, retained_pipeline_ids: vec![], verify_empty_commit: None,
             expected_pull_request_id: None,
             expected_repository_id: "8".into(),
             sha: "a".repeat(40),
