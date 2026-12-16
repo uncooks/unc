@@ -3,7 +3,9 @@ import {
   invalidationProgress,
   readInvalidatedSessionOwner,
 } from "@/server/engine/agent-execution-repo";
-import { cleanupTaskWorktrees, purgeAgentSessionsEffect } from "@/server/engine/worktree-cleanup";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
+import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
@@ -43,7 +45,14 @@ import { eq } from "drizzle-orm";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
-import { agents, runtimes, taskEffects, tasks, type AgentExecutionRepo } from "@/server/db/schema";
+import {
+  agents,
+  runtimes,
+  taskEffects,
+  tasks,
+  taskStates,
+  type AgentExecutionRepo,
+} from "@/server/db/schema";
 import type { RuntimeCommandBody, RuntimeSignal } from "@/server/runtime/protocol";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 
@@ -970,32 +979,47 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
         });
         const parentEffectId = ulid();
         const cycle = chain.effect.originCycle;
-        const { runtimeId: host, ...session } = chain.owner;
+        const [state] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, agent.taskId));
+        if (!state) throw new Error("Missing task state");
+        const closed = await db.transaction((tx) =>
+          appendAndProjectTaskLifecycle(tx, {
+            taskId: agent.taskId,
+            dedupeKey: `test:purge-close:${agent.taskId}`,
+            previousLifecycleEventId: state.lastLifecycleEventId,
+            source: "system",
+            payload: { type: "TaskCompleted", cycle, cause: "user" },
+          }),
+        );
+        expect(closed.applied).toBe(true);
         await db.insert(taskEffects).values({
           id: parentEffectId,
           taskId: agent.taskId,
           target: agent.taskId,
           effectKind: "task_data_purge",
           originCycle: cycle,
-          state: "succeeded",
+          originKey: `lifecycle:${closed.event.id}`,
+          state: "pending",
           payload: { sessionOwners: [chain.owner] },
         });
+        expect(await runEffectSweep(db, { lane: "db", effectIds: [parentEffectId] })).toMatchObject(
+          { completed: 1 },
+        );
         const [child] = await db
-          .insert(taskEffects)
-          .values({
-            id: ulid(),
-            taskId: agent.taskId,
-            target: host,
-            effectKind: "agent_session_purge",
-            originCycle: cycle,
-            state: "leased",
-            leaseToken: ulid(),
-            leaseExpiresAt: new Date(Date.now() + 60000),
-            payload: { parentEffectId, cycle, runtimeId: host, sessions: [session] },
-          })
-          .returning();
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.effectKind, "agent_session_purge"));
         if (!child) throw new Error("missing purge");
-        expect(await purgeAgentSessionsEffect(db, child)).toMatchObject({ outcome: "retryable" });
+        const now = new Date();
+        await connectTestRuntime(db, runtimeId, { now });
+        expect(
+          await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now }),
+        ).toMatchObject({ claimed: 1, completed: 0 });
+        const [waiting] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
+        expect(waiting?.state).toBe("pending");
+        expect(sentCommands()).toHaveLength(0);
         // A supervisor that already observed the fenced generation (a spawn that
         // raced invalidation and was compensated) still reports the process as
         // alive. The reconcile must tear it down instead of reviving the row.
@@ -1033,7 +1057,13 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           });
         // The durable effect keeps the path captured by the invalidation winner.
         expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
-        expect(await purgeAgentSessionsEffect(db, child)).toMatchObject({ outcome: "succeeded" });
+        if (!waiting) throw new Error("Missing waiting child");
+        const later = new Date(waiting.availableAt.getTime() + RETRY_GIVE_UP_MS + 1);
+        await connectTestRuntime(db, runtimeId, { now: later });
+        await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now: later });
+        const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
+        expect(settled?.state).toBe("succeeded");
+        expect(waiting).toMatchObject({ retryAttempts: 0, retryFirstFailedAt: null });
         expect(sentCommands()).toHaveLength(4);
         await db
           .update(agents)

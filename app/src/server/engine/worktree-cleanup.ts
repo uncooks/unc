@@ -283,11 +283,13 @@ async function invalidatedPurgeStatus(
     );
   if (!agent) return "ordinary";
   const chain = await readInvalidatedSessionOwner(db, agent);
-  return chain?.settled &&
-    chain.owner.runtimeId === runtimeId &&
-    chain.addresses.some((a) => samePurgeAddress(a, session))
-    ? "settled"
-    : "blocked";
+  if (
+    !chain ||
+    chain.owner.runtimeId !== runtimeId ||
+    !chain.addresses.some((a) => samePurgeAddress(a, session))
+  )
+    return "blocked";
+  return chain.settled ? "settled" : "waiting";
 }
 
 const sessionPurgePolicy = defineDispatchPolicy(
@@ -398,10 +400,8 @@ export async function purgeAgentSessionsEffect(
     .limit(1);
   if (!runtime) return { outcome: "compensated", error: "source_runtime_deleted" };
   const authority = authorityForRuntime(payload.runtimeId);
-  if (!authority || !isRuntimeConnected(payload.runtimeId)) {
-    return { outcome: "retryable", error: "Owning runtime unavailable for session purge" };
-  }
   const refused: number[] = [];
+  let awaitingTeardown = false;
   for (const session of payload.sessions) {
     const renewed = await renewLease(
       db,
@@ -411,10 +411,16 @@ export async function purgeAgentSessionsEffect(
     if (renewed.outcome === "lost_lease") return { outcome: "lost_lease" };
     const status = await invalidatedPurgeStatus(db, effect.taskId, payload.runtimeId, session);
     if (status === "settled") continue;
+    if (status === "waiting") {
+      awaitingTeardown = true;
+      continue;
+    }
     if (status === "blocked") {
       refused.push(session.agentId);
       continue;
     }
+    if (!authority || !isRuntimeConnected(payload.runtimeId))
+      return { outcome: "retryable", error: "Owning runtime unavailable for session purge" };
     try {
       await sendRuntimeCommand(
         payload.runtimeId,
@@ -434,9 +440,15 @@ export async function purgeAgentSessionsEffect(
       refused.push(session.agentId);
     }
   }
-  return refused.length === 0
-    ? { outcome: "succeeded" }
-    : { outcome: "retryable", error: `Session purge unresolved for agents: ${refused.join(", ")}` };
+  if (refused.length > 0)
+    return {
+      outcome: "retryable",
+      error: `Session purge unresolved for agents: ${refused.join(", ")}`,
+    };
+  // The stop owns this purge. Waiting for its receipt is not a failed purge attempt.
+  return awaitingTeardown
+    ? { outcome: "waiting", reason: "Awaiting execution invalidation teardown" }
+    : { outcome: "succeeded" };
 }
 
 /**
