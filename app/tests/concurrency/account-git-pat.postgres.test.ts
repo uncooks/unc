@@ -1,3 +1,4 @@
+import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
@@ -93,6 +94,7 @@ import {
   insertProjectRemote,
   readProjectRemote,
   setDefaultProjectRemote,
+  retireProjectRemote,
 } from "@/server/git/project-remotes";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -2265,6 +2267,7 @@ describePostgres("account Git PAT authority races", () => {
   let reader: PostgresSession;
   let writer: PostgresSession;
   let holder: PostgresSession;
+  let expectedBranch: { repoUrl: string; branch: string };
   let probesSent: number;
   let probeReply: ReturnType<typeof makeGate> | undefined;
   let nextProof:
@@ -2330,6 +2333,19 @@ describePostgres("account Git PAT authority races", () => {
             },
           },
         };
+      }
+      if (command.type === "ProviderOp" && command.op.type === "checkBranch") {
+        expect(command.repoUrl).toBe(expectedBranch.repoUrl);
+        expect(command.op).toMatchObject({
+          expectedRepositoryId: "41",
+          branch: expectedBranch.branch,
+        });
+        const ack = await acceptRuntimeCommand(...args);
+        if (probeReply) {
+          probeReply.arrive();
+          await probeReply.released;
+        }
+        return { ...ack, result: { ok: true, value: { exists: true } } };
       }
       if (command.type === "ProviderOp" && command.op.type === "branch_rules") {
         const ack = await acceptRuntimeCommand(...args);
@@ -4327,6 +4343,11 @@ describePostgres("account Git PAT authority races", () => {
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
     });
+    await storeIssuer();
+    return { ref, input };
+  }
+
+  async function storeIssuer() {
     for (const key of GITHUB_APP_ENV_KEYS) vi.stubEnv(key, undefined);
     const issuer = FAKE_GITHUB_APP_CREDENTIALS;
     await storeGithubAppConversion(
@@ -4346,7 +4367,6 @@ describePostgres("account Git PAT authority races", () => {
       },
       actorUserId,
     );
-    return { ref, input };
   }
 
   it.each([
@@ -4867,7 +4887,7 @@ describePostgres("account Git PAT authority races", () => {
     await writer.db.delete(members).where(eq(members.userId, actorUserId));
   }
 
-  function interceptHistorySend(channel: "direct" | "relay", before?: () => Promise<void>) {
+  function interceptRemoteSend(channel: "direct" | "relay", before?: () => Promise<void>) {
     const command = vi.mocked(sendRuntimeCommand);
     const original = command.getMockImplementation();
     if (!original) throw new Error("Missing provider fixture");
@@ -4886,7 +4906,12 @@ describePostgres("account Git PAT authority races", () => {
         if (channel === "direct") await fence(dispatch);
         else {
           validateDispatchPolicy(descriptor);
-          await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+          try {
+            await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+          } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            throw restoreRuntimeRelayError(error);
+          }
         }
       };
       return original(...args);
@@ -4900,7 +4925,7 @@ describePostgres("account Git PAT authority races", () => {
       const { open, ref } = await historicalBranch();
       await create();
       const before = vi.fn(revokeReader);
-      const sent = interceptHistorySend(channel, before);
+      const sent = interceptRemoteSend(channel, before);
       expect(await open()).toBeNull();
       expect(before).toHaveBeenCalledOnce();
       expect(sent).not.toHaveBeenCalled();
@@ -5014,6 +5039,280 @@ describePostgres("account Git PAT authority races", () => {
       server.close();
     }
   }
+
+  const reload = {
+    code: "CONFLICT",
+    message: "Repository setup changed. Reload and verify again.",
+  };
+  async function branchEdit(source: "pat" | "app" | "gitlab", branch = "stable/v2") {
+    await attachRemote(GITLAB_SIBLING, "42");
+    const repoUrl = source === "gitlab" ? GITLAB_REPO : REPO;
+    expectedBranch = { repoUrl, branch };
+    const ref = await attachRemote(repoUrl);
+    if (source !== "app") await create(source === "gitlab" ? "gitlab" : "github");
+    else {
+      await app("90");
+      await writer.db
+        .update(accountIntegrations)
+        .set({ accessMode: "selected_projects" })
+        .where(eq(accountIntegrations.id, "90"));
+      await writer.db
+        .insert(accountIntegrationProjects)
+        .values({ accountId, accountIntegrationId: "90", projectId: PROJECT });
+      await storeIssuer();
+    }
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, [
+        "repository-bound-branches-v1",
+        "settings-branch-proof-v1",
+      ]),
+    });
+    const target = { accountId, projectId: PROJECT, id: ref.remoteId };
+    const api = remoteApi();
+    const { version } = await api.get({ accountId, projectId: PROJECT });
+    const save = () => api.updateBranch({ ...ref, version, defaultBranch: branch });
+    const switchDefault = () => writer.db.transaction((tx) => setDefaultProjectRemote(tx, target));
+    const read = () => readProjectRemote(writer.db, target);
+    vi.mocked(sendRuntimeCommand).mockClear();
+    return { ref, target, read, save, switchDefault };
+  }
+
+  it.each(["default", "retry", "issuer", "member", "conflict"] as const)(
+    "prevents a stale settings token POST after admission: %s",
+    async (race) => {
+      const signal = vi.spyOn(userSignals, "publishProjectChanged");
+      try {
+        const f = await branchEdit("app");
+        const gate = makeGate();
+        const retry = race === "retry";
+        await withMintServer(
+          (n) => (retry && n === 1 ? 401 : 200),
+          async (posts) => {
+            const operation = f.save();
+            try {
+              await awaitGateBeforeSettle(gate, operation, "settings token DNS");
+              if (race === "default" || retry) await f.switchDefault();
+              if (race === "issuer")
+                await writer.db
+                  .delete(instanceSettings)
+                  .where(eq(instanceSettings.key, "github_app"));
+              if (race === "member") await revokeReader();
+              if (race === "conflict") await setConflict(f.ref.remoteId);
+            } finally {
+              gate.release();
+            }
+            if (race === "default" || retry) await expect(operation).rejects.toMatchObject(reload);
+            else await expect(operation).rejects.toThrow();
+            expect(posts()).toBe(retry ? 1 : 0);
+            expect(sendRuntimeCommand).not.toHaveBeenCalled();
+            expect(await f.read()).toMatchObject({ defaultBranch: "main" });
+            expect(signal).not.toHaveBeenCalled();
+          },
+          async (attempt) => {
+            if (attempt !== (retry ? 2 : 1)) return;
+            gate.arrive();
+            await gate.released;
+          },
+        );
+      } finally {
+        signal.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each(["direct", "relay"] as const)(
+    "fences the settings version at the %s socket after App mint",
+    async (channel) => {
+      const signal = vi.spyOn(userSignals, "publishProjectChanged");
+      try {
+        const f = await branchEdit("app");
+        await withMintServer(
+          () => 200,
+          async (posts) => {
+            const before = vi.fn(f.switchDefault);
+            const sent = interceptRemoteSend(channel, before);
+            await expect(f.save()).rejects.toMatchObject(reload);
+            expect(posts()).toBe(1);
+            expect(before).toHaveBeenCalledOnce();
+            expect(sent).not.toHaveBeenCalled();
+            expect(await f.read()).toMatchObject({ isDefault: true, defaultBranch: "main" });
+            expect(signal).not.toHaveBeenCalled();
+            const current = interceptRemoteSend(channel);
+            const { version } = await remoteApi().get({ accountId, projectId: PROJECT });
+            await remoteApi().updateBranch({ ...f.ref, version, defaultBranch: "stable/v2" });
+            expect(current).toHaveBeenCalledOnce();
+            expect(signal).toHaveBeenCalledExactlyOnceWith(reader.db, PROJECT);
+            expect(await f.read()).toMatchObject({ defaultBranch: "stable/v2" });
+          },
+        );
+      } finally {
+        signal.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ["app", "grant", "send"],
+    ["app", "issuer", "send"],
+    ["gitlab", "grant", "send"],
+    ["app", "grant", "reply"],
+    ["app", "issuer", "reply"],
+    ["gitlab", "grant", "reply"],
+  ] as const)("fences %s settings proof on %s loss at %s", async (source, loss, boundary) => {
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    try {
+      const f = await branchEdit(source);
+      const revoke = vi.fn(async () => {
+        if (loss === "issuer")
+          await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        else {
+          const removed = await writer.db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.projectId, PROJECT))
+            .returning();
+          expect(removed).toHaveLength(1);
+        }
+      });
+      const run = async () => {
+        const gate = makeGate();
+        if (boundary === "reply") probeReply = gate;
+        const sent = interceptRemoteSend("relay", boundary === "send" ? revoke : undefined);
+        const operation = f.save();
+        if (boundary === "reply") {
+          try {
+            await awaitGateBeforeSettle(gate, operation, "positive branch reply");
+            await revoke();
+          } finally {
+            gate.release();
+          }
+        }
+        await expect(operation).rejects.toMatchObject(reload);
+        expect(revoke).toHaveBeenCalledOnce();
+        expect(sent).toHaveBeenCalledTimes(boundary === "send" ? 0 : 1);
+        expect(await f.read()).toMatchObject({ defaultBranch: "main" });
+        expect(signal).not.toHaveBeenCalled();
+      };
+      if (source === "app")
+        await withMintServer(
+          () => 200,
+          async (posts) => {
+            await run();
+            expect(posts()).toBe(1);
+          },
+        );
+      else await run();
+    } finally {
+      signal.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("checks readiness without writing or publishing an unchanged settings branch", async () => {
+    const f = await branchEdit("gitlab", "main");
+    const before = await f.read();
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    try {
+      await expect(f.save()).resolves.toEqual({ blockers: [] });
+      expect(await f.read()).toEqual(before);
+      await writer.db.insert(remoteBranchRules).values({
+        projectId: PROJECT,
+        remoteId: f.ref.remoteId,
+        forgeRepoId: "41",
+        branch: "main",
+        requiresSignedCommits: true,
+        checkedAt: new Date(),
+      });
+      await expect(f.save()).rejects.toMatchObject(reload);
+      expect(await f.read()).toEqual(before);
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+    }
+  });
+
+  it.each([
+    "default",
+    "retirement",
+    "winner",
+    "conflict",
+    "member",
+    "deletion",
+    "deadline",
+    "signed",
+  ] as const)("rejects settings proof on %s after physical dispatch", async (race) => {
+    const f = await branchEdit("pat");
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    const now = Date.now();
+    const advance = race === "deadline" ? await installReadClock(now) : null;
+    const gate = makeGate();
+    probeReply = gate;
+    const sent = interceptRemoteSend("relay");
+    const operation = f.save();
+    try {
+      try {
+        await awaitGateBeforeSettle(gate, operation, "branch response");
+        expect(sent).toHaveBeenCalledOnce();
+        switch (race) {
+          case "default":
+            await f.switchDefault();
+            break;
+          case "retirement":
+            await writer.db.transaction((tx) => retireProjectRemote(tx, f.target, "retiring"));
+            break;
+          case "winner":
+            await app("90");
+            expect((await remoteConnections(reader.db, [f.ref]))[0]).toMatchObject({
+              ready: true,
+              kind: "github_app",
+              integrationId: "90",
+            });
+            break;
+          case "conflict":
+            await setConflict(f.ref.remoteId);
+            break;
+          case "member":
+            await revokeReader();
+            break;
+          case "deletion":
+            await writer.db
+              .update(projects)
+              .set({ canvasDeletionStartedAt: new Date() })
+              .where(eq(projects.id, PROJECT));
+            break;
+          case "deadline":
+            if (!advance) throw new Error("Missing test clock");
+            await advance(now + 120001);
+            expect((await remoteConnections(reader.db, [f.ref]))[0]).toMatchObject({
+              ready: true,
+              kind: "pat",
+            });
+            break;
+          case "signed":
+            await writer.db.insert(remoteBranchRules).values({
+              projectId: PROJECT,
+              remoteId: f.ref.remoteId,
+              forgeRepoId: "41",
+              branch: "stable/v2",
+              requiresSignedCommits: true,
+              checkedAt: new Date(),
+            });
+            break;
+        }
+      } finally {
+        gate.release();
+      }
+      await expect(operation).rejects.toMatchObject({
+        code: race === "member" ? "FORBIDDEN" : race === "deletion" ? "NOT_FOUND" : "CONFLICT",
+      });
+      expect(await f.read()).toMatchObject({ defaultBranch: "main" });
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+    }
+  });
 
   it.each(["demotion", "marker", "issuer", "coverage", "skew retry"] as const)(
     "rechecks recovery after held token DNS (%s)",
@@ -5178,7 +5477,7 @@ describePostgres("account Git PAT authority races", () => {
       const remove = vi.fn(async () => {
         await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
       });
-      const sent = interceptHistorySend(channel, remove);
+      const sent = interceptRemoteSend(channel, remove);
       await withMintServer(
         () => 200,
         async (posts) => {
@@ -5194,7 +5493,7 @@ describePostgres("account Git PAT authority races", () => {
   it("stops historical work on a new marker before runtime send", async () => {
     const { open, ref } = await historicalBranch();
     await create();
-    const sent = interceptHistorySend("relay", async () => {
+    const sent = interceptRemoteSend("relay", async () => {
       await setConflict(ref.remoteId);
     });
     expect(await open()).toBeNull();
@@ -5425,7 +5724,7 @@ describePostgres("account Git PAT authority races", () => {
 
     const sendCommand = vi.mocked(sendRuntimeCommand);
     for (const channel of ["direct", "relay"] as const) {
-      const sent = interceptHistorySend(channel);
+      const sent = interceptRemoteSend(channel);
       await expect(read(), channel).resolves.toEqual(frozen);
       expect(sent, channel).toHaveBeenCalledOnce();
       for (const query of [
@@ -5436,7 +5735,7 @@ describePostgres("account Git PAT authority races", () => {
       ]) {
         await holder.query("BEGIN");
         await holder.query(query, [accountId]);
-        const blockedSend = interceptHistorySend(channel);
+        const blockedSend = interceptRemoteSend(channel);
         const commandCount = sendCommand.mock.calls.length;
         const operation = read();
         try {
