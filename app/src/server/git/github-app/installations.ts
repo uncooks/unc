@@ -4,7 +4,11 @@ import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { forgeOAuthEndpoints } from "@/server/auth/forge-oauth-endpoints";
 import type { GithubAppCoverageEntry } from "@/server/db/json-types";
 import { publicFetch, fencedSend, type SendFence } from "@/server/network/public-fetch";
-import { getForgeTokenMinter, type ForgeTokenMinter } from "../forge-token-minter";
+import {
+  fencedGithubAppFetch,
+  getForgeTokenMinter,
+  type ForgeTokenMinter,
+} from "../forge-token-minter";
 import type { ObserverHooks } from "../observer-scan";
 import { repositoryCoordinates } from "../repo-url";
 import type { RepositoryObservation } from "@/server/runtime/protocol";
@@ -98,18 +102,21 @@ async function paginate<T>(input: {
     let text: string;
     try {
       const endpoint: string = url;
-      const send = () =>
-        fetchImpl(endpoint, {
-          method: "GET",
-          headers: {
-            accept: "application/vnd.github+json",
-            authorization: `Bearer ${input.token}`,
-            "x-github-api-version": "2022-11-28",
-          },
-          signal: input.signal,
-          redirect: "error",
-        });
-      response = input.deps.fence ? await fencedSend(input.deps.fence, send) : await send();
+      const init: RequestInit = {
+        method: "GET",
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${input.token}`,
+          "x-github-api-version": "2022-11-28",
+        },
+        signal: input.signal,
+        redirect: "error",
+      };
+      const { fence } = input.deps;
+      if (!fence) response = await fetchImpl(endpoint, init);
+      else if (input.deps.fetch)
+        response = await fencedSend(fence, () => fetchImpl(endpoint, init));
+      else response = await fencedGithubAppFetch(endpoint, init, fence);
       if (input.single && !response.ok) {
         void response.body?.cancel().catch(() => undefined);
         text = "";
@@ -258,7 +265,10 @@ async function listInstallationRepositoryObjects(
   }
   const progress = { harvested: false, accounted: false };
   const single = !!observer;
-  observer?.beginEnumeration();
+  // Fenced inventories become attributable only at transport dispatch,
+  // after DNS and request preparation and the final authority check.
+  const { fence } = deps;
+  if (!fence) observer?.beginEnumeration();
   try {
     return await paginate({
       operation: "installation repositories",
@@ -295,7 +305,17 @@ async function listInstallationRepositoryObjects(
           if (observation) observations.push(observation);
         }
       },
-      deps,
+      deps:
+        fence && observer
+          ? {
+              ...deps,
+              fence: (send) =>
+                fence(() => {
+                  observer.beginEnumeration();
+                  send();
+                }),
+            }
+          : deps,
       signal,
     });
   } catch (error) {

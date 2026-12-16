@@ -1,4 +1,6 @@
 import { checkpoint } from "@/server/git/upgrade-checkpoint";
+import * as capacity from "@/server/git/upgrade-checkpoint";
+import { Agent, MockAgent, type MockPool } from "undici";
 import * as observers from "@/server/git/upgrade-observe";
 import * as installations from "@/server/git/github-app/installations";
 import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
@@ -70,6 +72,11 @@ import {
 } from "../helpers/postgres";
 
 const MASTER = "12".repeat(32);
+const appDns = vi.hoisted(() => vi.fn<() => Promise<{ address: string; family: number }[]>>());
+vi.mock("node:dns/promises", async (original) => ({
+  ...(await original<typeof import("node:dns/promises")>()),
+  lookup: appDns,
+}));
 const MIGRATIONS = resolve("drizzle/migrations");
 
 type SubprocessEnv = Record<string, string | undefined>;
@@ -662,7 +669,7 @@ describePostgres("migration runner", () => {
       const pool = new Pool({ connectionString: databaseUrl });
       const replica = drizzle({ client: pool, relations: appRelations });
       if (drivers === 2) {
-        // Force split ownership, not two drivers racing for identical work.
+        // Each replica owns alternating observer reservations.
         const scan = observers.scanObserver;
         vi.spyOn(observers, "scanObserver").mockImplementation((owner, id, renew) => {
           const index = baseline.observers.findIndex((o) => o.id === id);
@@ -1079,6 +1086,181 @@ describePostgres("migration runner", () => {
         }
       } finally {
         resetBoot();
+      }
+    },
+    120000,
+  );
+
+  it.each(["queued", "interrupted", "expired", "superseded", "lost"])(
+    "accounts for an ungranted App route at transport dispatch: %s",
+    async (mode) => {
+      await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+      const db = drizzle({ client: appPool, relations: appRelations });
+      stubFakeGithubAppEnv(vi.stubEnv);
+      const { id: accountId } = await seedAccount(db, { slug: "dispatch" });
+      const projectId = "sibling";
+      await db.insert(projects).values({ id: projectId, slug: projectId, accountId });
+      const route = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId,
+          projectId,
+          gitProvider: "github",
+          repoUrl: "https://github.com/team/repo",
+          origin: "https://github.com",
+          state: "attached",
+          forgeRepoId: "42",
+          defaultBranch: "main",
+        }),
+      );
+      await db.insert(accountIntegrations).values({
+        id: "zz-app",
+        provider: "github_app",
+        displayName: "App",
+        accountId,
+        externalId: "73",
+        accessMode: "selected_projects",
+        coverage: [],
+        config: {
+          targetLogin: "acme",
+          targetType: "Organization",
+          repositorySelection: "selected",
+          suspendedAt: null,
+          boundByUserId: null,
+          coverageSyncedAt: new Date(1).toISOString(),
+        },
+      });
+      if (mode === "queued") {
+        for (let i = 1; i <= 4; i++)
+          await seedGitlabBot(db, { accountId, botUserId: String(i), grants: [], memberships: [] });
+      }
+      await runMigrations({ databaseUrl });
+      const baseline = await checkUpgrade(db);
+      boot(baseline.run);
+      let at = await db.transaction(observerClock);
+      vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
+      const fake = createFakeGithubApp();
+      fake.install(73, { selection: "selected" });
+      fake.setIntercept(({ path }) =>
+        path === "/app/installations/73"
+          ? Response.json({
+              id: 73,
+              account: { login: "acme", type: "Organization" },
+              repository_selection: "selected",
+              suspended_at: null,
+              permissions: { metadata: "read" },
+            })
+          : undefined,
+      );
+      vi.spyOn(minters, "getForgeTokenMinter").mockReturnValue(fake.minter);
+      const journal = () => db.transaction((tx) => checkpoint(tx, baseline));
+      const mock = new MockAgent();
+      mock.disableNetConnect();
+      const api = mock.get<MockPool>("https://api.github.com");
+      const request = { path: "/installation/repositories?per_page=100", method: "GET" };
+      if (mode === "lost") api.intercept(request).replyWithError(new Error("lost reply"));
+      api.intercept(request).reply(200, { repositories: [], total_count: 0 });
+      api
+        .intercept(request)
+        .reply(200, { repositories: [{ id: 42, full_name: "team/repo" }], total_count: 1 });
+      const dispatch = vi
+        .spyOn(Agent.prototype, "dispatch")
+        .mockImplementation((options, handler) => api.dispatch(options, handler));
+      const answers = [{ address: "8.8.8.8", family: 4 }];
+      appDns.mockReset().mockResolvedValue(answers);
+      const release = Promise.withResolvers<boolean>();
+      try {
+        if (mode === "queued") {
+          const replica = drizzle({ client: appPool, relations: appRelations });
+          const scan = observers.scanObserver;
+          const split = vi
+            .spyOn(observers, "scanObserver")
+            .mockImplementation((owner, id, renew) =>
+              (id === "zz-app") === (owner === replica)
+                ? scan(owner, id, renew)
+                : Promise.resolve(),
+            );
+          const full = Promise.withResolvers<boolean>();
+          let bots = 0;
+          const identity = vi.spyOn(RuntimeGitProvider.prototype, "gitlabBotIdentity");
+          // Each bot host identifies the principal for its own reservation.
+          identity.mockImplementation(() => {
+            const scope = maintenance.maintenanceRead();
+            if (scope?.kind !== "observer") throw new Error("Missing observer");
+            return Promise.resolve({
+              bot: true,
+              userId: scope.integrationId.split("-")[1] ?? "",
+              username: "bot",
+              tokenExpiresAt: null,
+            });
+          });
+          vi.spyOn(RuntimeGitProvider.prototype, "gitlabBotCoverageResult").mockImplementation(
+            async () => {
+              if (++bots === 4) full.resolve(true);
+              await release.promise;
+              return {
+                memberships: [],
+                paginationComplete: true,
+                writeEvidence: { canPush: true, tokenExpiresAt: null },
+                repositoryObservations: [],
+              };
+            },
+          );
+          const first = mounted(db);
+          await full.promise;
+          let waits = 0;
+          vi.mocked(clock.observerClock).mockImplementation(async (tx) => {
+            const c = await checkpoint(tx, baseline);
+            const queued = c.pending.find((p) => p.id === "zz-app" && !p.admitted);
+            if (queued && c.reads.length === 4 && ++waits === 2) at = queued.until;
+            return at;
+          });
+          await mounted(replica);
+          vi.mocked(clock.observerClock).mockImplementation(() => Promise.resolve(at));
+          release.resolve(true);
+          await first;
+          expect(waits).toBe(2);
+          expect((await journal()).pending).toEqual([]);
+          expect(fake.requests).toHaveLength(0);
+          split.mockRestore();
+          at += 155000;
+        } else if (mode === "interrupted") {
+          const crash = vi
+            .spyOn(capacity, "withUpgradeRead")
+            .mockRejectedValueOnce(new Error("interrupted before admission"));
+          await mounted(db);
+          crash.mockRestore();
+          expect((await journal()).pending[0]?.admitted).toBe(false);
+          at += 245000;
+        } else {
+          appDns.mockImplementationOnce(async () => {
+            if (mode === "expired") at += 90000;
+            if (mode === "superseded")
+              await db.transaction(async (tx) => {
+                const c = await checkpoint(tx, baseline);
+                const [pending] = c.pending;
+                if (!pending) throw new Error("Missing attempt");
+                pending.replaced = true;
+                await capacity.saveCheckpoint(tx, c);
+              });
+            return answers;
+          });
+          await mounted(db);
+          expect(appDns).toHaveBeenCalledOnce();
+          expect(dispatch).toHaveBeenCalledTimes(mode === "lost" ? 1 : 0);
+          expect((await journal()).scans[0]?.unknown).toEqual(mode === "lost" ? [route.id] : []);
+        }
+        expect(await participant(db)).toBeNull();
+        await runMigrations({ databaseUrl });
+        await mounted(db);
+        if (mode === "lost") {
+          expect(await participant(db)).toBeNull();
+          await mounted(db);
+        }
+        expect(await participant(db)).not.toBeNull();
+      } finally {
+        release.resolve(true);
+        resetBoot();
+        await mock.close();
       }
     },
     120000,

@@ -62,6 +62,7 @@ const pending = z.strictObject({
   at: z.number(),
   until: z.number(),
   drain: z.number(),
+  admitted: z.boolean(),
   replaced: z.boolean(),
   routes: ids,
 });
@@ -315,7 +316,7 @@ export async function withUpgradeRead<T>(
   base: UpgradeReceipt,
   until: number,
   read: () => Promise<T>,
-  drain = until + 60_000,
+  observer?: ScanAttempt,
 ) {
   const id = crypto.randomUUID();
   for (let pause = 25; ; pause = Math.min(250, pause * 2)) {
@@ -323,14 +324,25 @@ export async function withUpgradeRead<T>(
       await serializeUpgrade(tx);
       const c = await checkpoint(tx, base);
       const now = await observerClock(tx);
-      requireEvidence(now < until, "read deadline", "database");
+      const pending = observer && c.pending.find((p) => p.attempt === observer.attempt);
+      if (observer && (!pending || pending.replaced)) return "expired";
+      if (now >= until) {
+        // No replica can have dispatched this attempt without a committed slot.
+        if (pending && !pending.admitted) {
+          c.pending = c.pending.filter((p) => p !== pending);
+          await saveCheckpoint(tx, c);
+        }
+        return "expired";
+      }
       c.reads = c.reads.filter((r) => r.drain > now);
-      if (c.reads.length >= UPGRADE_CONCURRENCY) return false;
-      c.reads.push({ id, drain });
+      if (c.reads.length >= UPGRADE_CONCURRENCY) return "wait";
+      if (pending) pending.admitted = true;
+      c.reads.push({ id, drain: pending?.drain ?? until + 60_000 });
       await saveCheckpoint(tx, c);
-      return true;
+      return "admitted";
     });
-    if (admitted) break;
+    requireEvidence(admitted !== "expired", "read deadline", "database");
+    if (admitted === "admitted") break;
     await delay(pause);
   }
   try {

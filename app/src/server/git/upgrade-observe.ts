@@ -105,12 +105,10 @@ async function activeScan(tx: Tx, run: string, attempt: string) {
   const { c, live } = await lockedEvidence(tx);
   const p = c.pending.find((a) => a.attempt === attempt);
   const o = live.observers.find((a) => a.id === p?.id);
-  requireEvidence(
-    c.run === run && p && !p.replaced && o && p.until > (await observerClock(tx)),
-    "stale scan",
-    "observer",
-  );
-  return { o, auth: await credential(tx, o) };
+  requireEvidence(c.run === run && p?.admitted && !p.replaced && o, "stale scan", "observer");
+  const auth = await credential(tx, o);
+  requireEvidence(p.until > (await observerClock(tx)), "expired scan", "observer");
+  return { o, auth };
 }
 
 export async function assertScanSend(
@@ -169,8 +167,8 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
   const at = await observerClock(tx);
   if (c.signing && c.signing.until > at && (!c.signing.complete || c.signing.complete + 5000 > at))
     return;
-  for (const p of c.pending.filter((p) => p.drain <= at)) lose(c, p);
-  c.pending = c.pending.filter((p) => p.drain > at);
+  for (const p of c.pending) if (p.admitted && p.drain <= at) lose(c, p);
+  c.pending = c.pending.filter((p) => (p.admitted ? p.drain > at : !p.replaced && p.until > at));
   if (
     scan.conflicts.length ||
     c.pending.some((p) => p.id === id && !p.replaced && p.until > at) ||
@@ -209,6 +207,7 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
     // A final 110s bot traversal can still own the authenticated ACK
     // waiter (35s grace) after the caller stops awaiting the scan.
     drain: until + 155_000,
+    admitted: false,
     replaced: false,
     routes: watched.map((r) => r.id),
   };
@@ -352,7 +351,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
             );
             enumerate();
             const result = await verifyPatRepositories(db, {
-              admit: (read) => withUpgradeRead(db, base, p.until, read, p.drain),
+              admit: (read) => withUpgradeRead(db, base, p.until, read, p),
               accountId,
               token,
               gitProvider: config.provider,
@@ -426,11 +425,12 @@ async function settle(
       } else seen.push(route.id);
     }
   }
-  if (!result.accounted || at >= p.drain) lose(c, p);
+  if (pending.admitted && (!result.accounted || at >= p.drain)) lose(c, pending);
   const latest = c.pending.filter((s) => s.id === p.id).at(-1)?.attempt === p.attempt;
   c.pending = c.pending.filter((s) => s.attempt !== p.attempt);
   if (
     latest &&
+    pending.admitted &&
     !pending.replaced &&
     result.accounted &&
     result.complete &&
@@ -461,7 +461,7 @@ export async function scanObserver(db: AppDb, id: string, renew: boolean) {
   const result = (
     job.auth.provider === "git_pat"
       ? read()
-      : withUpgradeRead(db, job.base, job.p.until, read, job.p.drain)
+      : withUpgradeRead(db, job.base, job.p.until, read, job.p)
   ).then((r) => db.transaction((tx) => settle(tx, job, r)));
   let timer: NodeJS.Timeout | undefined;
   try {
