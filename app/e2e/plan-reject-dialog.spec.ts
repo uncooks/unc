@@ -190,7 +190,8 @@ test.describe("plan Reject dialog", () => {
     const { dialog, feedback } = await openRejectDialog(page, pickTaskId);
     await feedback.pressSequentially(`Rework, see #${token}`, { delay: 5 });
 
-    const popover = page.getByTestId("mention-popover");
+    // The Plan tray's general comment has its own mention layer: take the dialog's.
+    const popover = dialog.getByTestId("mention-popover");
     const documentRow = page.getByTestId(`mention-document-${documentRef}`);
     const taskRow = page.getByTestId(`mention-task-${mentionTaskRef}`);
     const wireframeRow = popover

@@ -755,7 +755,8 @@ test.describe("Plan region comments — select to comment", () => {
     await startComment(page, "Saved by an outside press.");
     await page.getByRole("textbox", { name: "What should change?" }).press("End");
     await page.getByRole("textbox", { name: "What should change?" }).pressSequentially(" @");
-    const mentions = page.getByTestId("mention-popover");
+    // The Plan tray's general comment has its own mention layer: take the card's.
+    const mentions = popup.getByTestId("mention-popover");
     await expect(mentions).toBeVisible({ timeout: UI_TIMEOUT });
     // The editor's own layers are inside the card.
     await mentions.click({ position: { x: 4, y: 4 } });
@@ -1302,7 +1303,8 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(reject).toBeEnabled();
     const editor = await openPlanRegionComment(page, "Stream rows in batches", drawer);
     await editor.pressSequentially(`Change the drawer plan. See #${mentionToken}`);
-    const popover = drawer.getByTestId("mention-popover");
+    // The drawer's Plan tray has its own mention layer: take the card's.
+    const popover = drawer.getByTestId("anchored-comment-popover").getByTestId("mention-popover");
     const taskRow = page.getByTestId(`mention-task-${mentionTaskRef}`);
     await expect(page.getByTestId(`mention-document-${documentRef}`)).toBeVisible();
     await expect(taskRow).toBeVisible();

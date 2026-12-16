@@ -122,7 +122,12 @@ test.describe("Result and diff command recovery", () => {
       .getByRole("button", { name: "Open Result review" })
       .click();
     const panel = page.getByTestId("result-panel");
-    await fillCommandEditor(page, FEEDBACK, '[aria-label="Requested changes"]');
+    // The chat card keeps its own Requested changes field under the drawer.
+    await fillCommandEditor(
+      page,
+      FEEDBACK,
+      '[data-testid="result-panel"] [aria-label="Requested changes"]',
+    );
     const gate = await gateCommandProcedure(page, "task.submitReviewComments");
     const restore = await blockCommandStorageWrites(page);
     try {
