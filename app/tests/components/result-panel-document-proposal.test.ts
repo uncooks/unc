@@ -459,6 +459,7 @@ describe("Result document proposal rows", () => {
       });
       saved.resolve({ ok: true, id: "command-1" });
       await saved.promise;
+      await flushComponentMicrotasks();
       expect(onClose).toHaveBeenCalledOnce();
       expect(mocks.enqueueAndWait).not.toHaveBeenCalled();
     },
@@ -476,10 +477,11 @@ describe("Result document proposal rows", () => {
     expect(findComponent(tree, "CommentBar")?.props).toMatchObject({
       disabledReason: "Feedback must be 8,192 characters or fewer.",
     });
-    expect(findTestId(tree, "result-request-changes-submit")?.props).toMatchObject({
-      disabled: true,
-      "aria-describedby": expect.any(String),
-    });
+    const action = findTestId(tree, "result-request-changes-submit") as
+      | ReactElement<{ disabled: boolean; "aria-describedby"?: string }>
+      | undefined;
+    expect(action?.props.disabled).toBe(true);
+    expect(action?.props["aria-describedby"]).toBeTruthy();
   });
 
   it("offers Accept and publish to Canvas only when the view allows it", () => {

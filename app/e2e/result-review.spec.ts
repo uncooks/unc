@@ -1550,8 +1550,8 @@ test.describe("Result review", () => {
     await drawerField.focus();
     await expect(drawerField).toContainText("Feedback from the transcript.");
 
-    let release = () => {};
-    let start = () => {};
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
     const started = new Promise<void>((resolve) => {
       start = resolve;
     });
