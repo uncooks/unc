@@ -1,0 +1,416 @@
+import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
+import type { AppDb } from "@/server/db/client";
+import {
+  forgeCiHeadStates as heads,
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+  projectLoops,
+  projectLoopRevisions,
+  projectSubscriptions,
+  projectMembers,
+  taskResults,
+  taskStates,
+  tasks,
+} from "@/server/db/schema";
+import { publishInsertedTaskEvent } from "@/server/engine/events";
+import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
+import { publishProviderSignalReviewPostCommit } from "@/server/engine/results/provider-signal-review";
+import { requestResultChangesInTransaction } from "@/server/engine/results/review";
+import {
+  prepareResultReviewTransaction,
+  prelockResultReviewTransaction,
+} from "@/server/engine/results/review-locks";
+import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import type { Tx } from "@/server/task-state/tx";
+import { matchesFilter } from "../routing/filter";
+import { appendMachineInput } from "../routing/mailbox";
+import { evaluateConditions } from "../routing/template-language/conditions";
+import { render } from "../routing/template-language/render";
+import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
+import { lockedCiTask, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
+import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
+import {
+  forgeCiPayloadSchema,
+  forgeConnectionKey,
+  forgeRemoteSubscriptionConfigSchema,
+} from "./contracts";
+import { CI_KEY, insertMachineWork, MACHINE_MODE } from "./machine-inbox";
+import {
+  lockForgeRemoteMember,
+  matchesForgeRemoteSubscription,
+  prepareForgeRemoteAuthority,
+  revalidateForgeRemoteAuthority,
+} from "./remote-authority";
+import { FORGE_OWNER_RESOLVER } from "./routing-types";
+
+type Receipt = Parameters<PinnedCiReceiptWriter>[1];
+const recipientSchema = z.object({
+  taskId: z.string(),
+  projectId: z.string(),
+  remoteId: z.string(),
+  attemptId: z.string().nullable(),
+  subscriptionId: z.uuid(),
+  revisionId: z.uuid(),
+  runAs: z.string(),
+  activation: z.string(),
+  disposition: z.enum(["pending", "served", "stale"]),
+  inputId: z.string().optional(),
+  mailboxId: z.string().optional(),
+});
+export const machineReceiptSchema = z.object({
+  mode: z.literal(MACHINE_MODE),
+  head: z.string(),
+  transfer: z.string().optional(),
+  mr: z.number().optional(),
+  logOwnerTaskId: z.string().nullable(),
+  recipients: z.array(recipientSchema),
+});
+type Recipient = z.infer<typeof recipientSchema>;
+
+async function route(tx: Tx, owner: PinnedOwner, payload: Receipt["payload"]) {
+  const { pin, taskId } = owner;
+  const { accountId, projectId, remoteId, provider } = pin;
+  const authority = await prepareForgeRemoteAuthority(tx, { accountId, projectId, remoteId }, pin);
+  if (
+    !authority ||
+    !(await revalidateForgeRemoteAuthority(tx, authority, { activation: "enabled" }))
+  )
+    return null;
+  const type = provider + ".ci";
+  const event = { provider, type, text: "CI " + payload.outcome + " on " + payload.headSha };
+  const env = { payload, event, task: { id: taskId } };
+  const rows = await tx
+    .select({ sub: projectSubscriptions, revision: projectLoopRevisions })
+    .from(projectSubscriptions)
+    .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+    .innerJoin(projectLoopRevisions, eq(projectLoopRevisions.id, projectLoops.currentRevisionId))
+    .where(
+      and(
+        eq(projectSubscriptions.accountId, accountId),
+        eq(projectSubscriptions.projectId, projectId),
+        eq(projectSubscriptions.provider, provider),
+        eq(projectSubscriptions.connectionKey, forgeConnectionKey(provider, authority.config)),
+        arrayContains(projectSubscriptions.eventTypes, [type]),
+        eq(projectSubscriptions.enabled, true),
+        eq(projectLoops.enabled, true),
+        eq(projectLoops.action, "follow_up"),
+        isNull(projectLoops.deletedAt),
+      ),
+    )
+    .orderBy(projectLoops.priority, projectSubscriptions.id)
+    .for("share", { noWait: true });
+  for (const { sub, revision } of rows) {
+    const config = forgeRemoteSubscriptionConfigSchema.safeParse(sub.authorityConfig);
+    const c = revision.config;
+    if (
+      !config.success ||
+      !matchesForgeRemoteSubscription(authority, config.data) ||
+      c.action !== "follow_up" ||
+      c.ownerResolver !== FORGE_OWNER_RESOLVER ||
+      sub.routingKey ||
+      sub.subtype ||
+      !matchesFilter(sub.filter, payload) ||
+      !evaluateConditions(sub.conditions, env).matched
+    )
+      continue;
+    const user = revision.runAsUserId;
+    const template = c.messages[type];
+    if (!template || !user || !(await lockForgeRemoteMember(tx, accountId, user))) return null;
+    const [member] = await tx
+      .select()
+      .from(projectMembers)
+      .where(
+        and(
+          eq(projectMembers.accountId, accountId),
+          eq(projectMembers.projectId, projectId),
+          eq(projectMembers.userId, user),
+        ),
+      )
+      .for("share");
+    if (!member) return null;
+    return {
+      taskId,
+      projectId,
+      remoteId,
+      subscriptionId: sub.id,
+      revisionId: revision.id,
+      runAs: user,
+      activation: authority.activationEpoch,
+      body: render(template, env, { mode: "markdown" }).text,
+    };
+  }
+  return null;
+}
+
+export async function ciRecipients(tx: Tx, receipt: Receipt) {
+  const recipients: Recipient[] = [];
+  const { payload, owners, logOwnerTaskId } = receipt;
+  for (const owner of owners) {
+    if (logOwnerTaskId && owner.taskId !== logOwnerTaskId) continue;
+    const attempt = payload.settlement?.attempts.find((a) => a.taskId === owner.taskId);
+    if (payload.settlement?.episodeStart && !attempt) continue;
+    const candidate = await route(tx, owner, payload);
+    if (!candidate) continue;
+    recipients.push(
+      recipientSchema.parse({
+        ...candidate,
+        attemptId: attempt?.attemptId ?? null,
+        disposition: "pending",
+      }),
+    );
+  }
+  return recipients;
+}
+
+export const writeMachineCi: PinnedCiReceiptWriter = async (tx, receipt) => {
+  const { accountId, provider, occurrenceId, payload, logOwnerTaskId, mr } = receipt;
+  if (!payload.settlement) return false;
+  const recipients = await ciRecipients(tx, receipt);
+  const evidence = {
+    head: payload.settlement.headStateId,
+    recipients,
+    logOwnerTaskId,
+    ...(mr === undefined ? {} : { mr }),
+  };
+  const { delivery, created } = await insertMachineWork(tx, {
+    accountId,
+    provider,
+    connectionKey: CI_KEY,
+    occurrenceId,
+    payload,
+    evidence,
+  });
+  if (!created) return false;
+  if (!recipients.length)
+    await tx
+      .update(work)
+      .set({
+        status: "settled",
+        decision: "ignored",
+        dueAt: null,
+        settledAt: await dueWorkTime(tx),
+      })
+      .where(eq(work.id, delivery.id));
+  else if (payload.outcome === "failed") {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- The aggregate settlement owns this delivery and publishes its owners.
+    await tx
+      .update(heads)
+      .set({ outcomeDeliveryId: delivery.id })
+      .where(eq(heads.id, evidence.head));
+  }
+  return true;
+};
+
+function readWork(tx: Tx, id: string) {
+  return tx
+    .select({ delivery: work, inbox })
+    .from(work)
+    .innerJoin(inbox, eq(inbox.id, work.inboxId))
+    .where(
+      and(
+        eq(work.id, id),
+        eq(work.status, "pending"),
+        sql`${inbox.accessTarget}#>>'{frozen,mode}'='pinned_machine'`,
+      ),
+    );
+}
+
+async function serve(db: AppDb, id: string, taskId: string) {
+  const result = await db.transaction(async (tx) => {
+    const [sample] = await readWork(tx, id);
+    if (!sample) return null;
+    const input = sample.inbox;
+    const payload = forgeCiPayloadSchema.parse(input.payload);
+    const mark = payload.settlement;
+    const evidence = machineReceiptSchema.parse(input.accessTarget.frozen);
+    const r = evidence.recipients.find((t) => t.taskId === taskId);
+    if (!mark || !payload.headSha || r?.disposition !== "pending") return null;
+    const { attemptId } = r;
+    await lockRemoteCoverage(tx, input.accountId);
+    const [result] = attemptId
+      ? await tx
+          .select()
+          .from(taskResults)
+          .where(
+            and(
+              eq(taskResults.taskId, taskId),
+              eq(taskResults.currentAttemptId, attemptId),
+              eq(taskResults.state, "open"),
+            ),
+          )
+      : [];
+    if (result && attemptId && payload.outcome === "failed") {
+      const prepared = await prepareResultReviewTransaction(tx, {
+        taskId,
+        attemptId,
+        resultId: result.id,
+        decision: "changes_requested",
+      });
+      await prelockResultReviewTransaction(tx, prepared, { noWait: true });
+    }
+    const owner = await lockedCiTask(tx, taskId, payload.headSha);
+    const [state] = await tx
+      .select({ remote: tasks.remoteId, phase: taskStates.phase })
+      .from(tasks)
+      .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+      .where(eq(tasks.id, taskId))
+      .for("share", { noWait: true });
+    const [head] = await tx
+      .select()
+      .from(heads)
+      .where(eq(heads.id, mark.headStateId))
+      .for("update", { noWait: true });
+    const [current] = await readWork(tx, id).for("update", { noWait: true });
+    if (
+      !current ||
+      hashTaskStatePayload(input.accessTarget) !== hashTaskStatePayload(current.inbox.accessTarget)
+    )
+      return null;
+    if (
+      !head ||
+      head.accountId !== input.accountId ||
+      head.provider !== input.provider ||
+      head.forgeRepoId !== payload.repository.id ||
+      head.host !== payload.repository.host ||
+      head.headSha !== payload.headSha ||
+      evidence.head !== head.id ||
+      mark.generation > head.generation ||
+      input.occurrenceId !==
+        ciOutcomeOccurrenceId(head, mark.generation) +
+          (evidence.mr === undefined ? "" : ":mr:" + evidence.mr)
+    )
+      return null;
+    const witness = head.prWitnesses.find((w) => w.prNumber === evidence.mr);
+    const start =
+      evidence.mr === undefined ? await pinnedEpisodeStart(tx, head) : witness?.episodeStart;
+    const status = evidence.mr === undefined ? head.inventoryStatus : witness?.status;
+    const stale =
+      state?.phase === "closed" ||
+      state?.remote !== r.remoteId ||
+      (!!attemptId && !result) ||
+      (!!start && mark.generation < start);
+    let post, event;
+    if (stale) r.disposition = "stale";
+    else {
+      if (
+        !owner ||
+        !start ||
+        !status ||
+        status === "unknown" ||
+        status === "pending" ||
+        head.coveredDemandRevision !== head.demandRevision
+      )
+        return null;
+      if (
+        status !== payload.outcome ||
+        owner.pin.projectId !== r.projectId ||
+        (attemptId &&
+          (owner.attempt?.link.attemptId !== attemptId ||
+            !mark.attempts.some((a) => a.taskId === taskId && a.attemptId === attemptId))) ||
+        (evidence.mr &&
+          !pinnedRequests(owner).some(
+            (p) => p.prNumber === evidence.mr && p.refData.providerId === witness?.coveredMrId,
+          )) ||
+        (payload.uploadRefs && evidence.logOwnerTaskId !== taskId)
+      )
+        return null;
+      const live = await route(tx, owner, payload);
+      if (
+        !live ||
+        live.activation !== r.activation ||
+        live.subscriptionId !== r.subscriptionId ||
+        live.revisionId !== r.revisionId ||
+        live.runAs !== r.runAs
+      )
+        return null;
+      const [earlier] = await tx
+        .select({ id: inbox.id })
+        .from(inbox)
+        .where(
+          sql`${inbox.accountId}=${input.accountId} AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
+        )
+        .limit(1);
+      if (earlier) return null;
+      const key = [
+        "forge-ci",
+        head.id,
+        evidence.mr ?? "sha",
+        start,
+        taskId,
+        attemptId ?? "owner",
+      ].join(":");
+      const inputId = await appendMachineInput(
+        tx,
+        {
+          taskId,
+          deliveryId: id,
+          payload: live.body,
+          sender: { userId: r.runAs },
+          presentation: {
+            body: live.body,
+            integration: {
+              provider: head.provider,
+              eventType: head.provider + ".ci",
+              author: { kind: "machine" },
+            },
+          },
+        },
+        r.mailboxId ? "integration:" + id : key,
+        r.mailboxId,
+      );
+      if (!inputId) return null;
+      if (result && attemptId && status === "failed" && !r.mailboxId) {
+        const decision = await requestResultChangesInTransaction(
+          tx,
+          {
+            taskId,
+            resultId: result.id,
+            attemptId,
+            actor: { kind: "system", ingress: "git_webhook" },
+            feedback: "CI failed on submitted head " + head.headSha + ".",
+            commandId: key,
+          },
+          { feedback: "none", requireHeldPrelock: true },
+        );
+        post = decision.postCommit;
+      }
+      r.disposition = "served";
+      r.inputId = inputId.id;
+      event = inputId.event;
+      await finishRemoteFence(tx, owner.pin);
+    }
+    await tx
+      .update(inbox)
+      .set({ accessTarget: { ...input.accessTarget, frozen: evidence } })
+      .where(eq(inbox.id, input.id));
+    if (evidence.recipients.every((t) => t.disposition !== "pending"))
+      await tx
+        .update(work)
+        .set({
+          status: "settled",
+          decision: evidence.recipients.some((t) => t.inputId) ? "followup" : "ignored",
+          settledAt: await dueWorkTime(tx),
+          dueAt: null,
+        })
+        .where(eq(work.id, id));
+    await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+    return { post, event, served: r.disposition === "served" };
+  });
+  if (result?.post) await publishProviderSignalReviewPostCommit(db, result.post);
+  if (result?.event) await publishInsertedTaskEvent(db, result.event);
+  if (result?.served) await ensurePendingInputsDrainableForTask(db, taskId);
+  return !!result;
+}
+
+export async function deliverMachineCi(db: AppDb, id: string) {
+  const [row] = await db.transaction((tx) => readWork(tx, id));
+  if (!row) return 0;
+  let count = 0;
+  for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)
+    if (recipient.disposition === "pending" && (await serve(db, id, recipient.taskId))) count++;
+  return count;
+}
