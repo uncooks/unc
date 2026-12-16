@@ -379,6 +379,42 @@ describe("InAppForgeTokenMinter", () => {
     });
   });
 
+  it("keeps interrupted 403 mint responses retryable without exposing stream failures", async () => {
+    const headers = { "x-ratelimit-remaining": "15" };
+    const { minter } = minterWith([
+      () =>
+        new Response('{"message":', {
+          status: 403,
+          headers: { ...headers, "content-length": "80" },
+        }),
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"message":'));
+            },
+            pull(controller) {
+              controller.error(new Error("private stream failure"));
+            },
+          }),
+          { status: 403, headers },
+        ),
+      tokenResponse,
+    ]);
+    for (let i = 0; i < 2; i++) {
+      const error = await minter.mintInstallationToken(7).catch((e: Error) => e);
+      expect(error).toMatchObject({
+        status: 403,
+        retryAfterMs: 60_000,
+        message: "GitHub installation token failed with HTTP 403",
+      });
+      expect(JSON.stringify(error)).not.toContain("private stream failure");
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
   it("does not retry a 401 without skew and never leaks the token in errors", async () => {
     const { minter, calls } = minterWith([
       () => new Response("{}", { status: 401, headers: { date: new Date(NOW_MS).toUTCString() } }),
