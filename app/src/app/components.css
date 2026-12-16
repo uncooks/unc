@@ -2617,16 +2617,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: var(--text-14);
-  }
-  .comment-navigator-detail,
-  .comment-navigator-empty {
     color: var(--t2);
     font-size: var(--text-12);
-  }
-  .comment-navigator-empty {
-    padding: 8px;
-    margin: 0;
   }
   .comment-bar {
     display: flex;

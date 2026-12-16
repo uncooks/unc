@@ -39,7 +39,6 @@ export interface CommentNavigatorProps {
   /** Accessible name of the list chevron; defaults to "N comments". */
   listLabel?: string;
   count?: number;
-  emptyMessage?: string;
   onReveal?: (id: string) => void;
   /** Host clears this review/scope, including navigator-only comments; the overall note remains. */
   onClear?: () => void;
@@ -53,7 +52,6 @@ export function CommentNavigator({
   action,
   listLabel,
   count = items.length,
-  emptyMessage = "Select text to add a comment.",
   onReveal,
   onClear,
   disabled = false,
@@ -192,7 +190,6 @@ export function CommentNavigator({
               </li>
             ))}
           </ol>
-          {items.length === 0 ? <p className="comment-navigator-empty">{emptyMessage}</p> : null}
         </div>
       </PopoverContent>
     </Popover>
