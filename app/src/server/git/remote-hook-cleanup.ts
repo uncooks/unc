@@ -1065,12 +1065,11 @@ export function createRemoteHookCleanup(deps: {
           }
         } else {
           const cleared = await clearInstalled(tx, ref, current);
-          const replacing = cleared && owner.remote.webhookReplacementPendingAt !== null;
           if (
             !deletion &&
             !deleting &&
             owner.remote.state === "attached" &&
-            (!current.installedGeneration || replacing) &&
+            (!current.installedGeneration || cleared) &&
             (current.provider !== "github" || !(await remoteHasAppDelivery(tx, ref)))
           ) {
             const { armRemoteHookReconcile } = await import("./remote-hook-jobs");

@@ -1462,15 +1462,15 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
       updatedAt: sql`clock_timestamp()`,
     })
     .where(eq(cleanups.id, current.cleanup.id));
-  if (
-    row.webhookInstalledGeneration &&
+  const clearsInstalled =
+    row.webhookInstalledGeneration !== null &&
     row.webhookInstalledGeneration === current.cleanup.installedGeneration &&
     row.webhookId === current.cleanup.hookId &&
     row.webhookCallbackUrl === current.cleanup.callbackUrl &&
     row.forgeRepoId === current.cleanup.forgeRepoId &&
     row.repoUrl === current.cleanup.repoUrl &&
-    row.gitProvider === current.cleanup.provider
-  )
+    row.gitProvider === current.cleanup.provider;
+  if (clearsInstalled)
     await tx
       .update(remotes)
       .set({
@@ -1478,7 +1478,11 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
         webhookReplacementPendingAt: sql`clock_timestamp()`,
       })
       .where(owner(input));
-  if (!account.deletionStartedAt && !current.cleanup.deletionRequestId)
+  if (
+    !account.deletionStartedAt &&
+    !current.cleanup.deletionRequestId &&
+    (!current.cleanup.installedGeneration || clearsInstalled)
+  )
     await rearmAfterResolution(tx, row, input);
   return true;
 }
