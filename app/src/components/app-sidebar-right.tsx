@@ -438,7 +438,6 @@ export function agentErrorTooltip(
 }
 
 import { useUncLink } from "@/contexts/unc-link";
-import { useMemoryLinkContext } from "@/contexts/memory-link";
 import {
   shouldCheckGoalBaseBranch,
   showGitControls,
@@ -1960,16 +1959,12 @@ function TaskRightSidebar() {
     [uncLink, projectId, taskId],
   );
 
-  const memoryLink = useMemoryLinkContext();
-  /** A task or memory row's click: the shared drawer for what the row points at. */
+  /** A task row's click: the shared drawer for what the row points at. */
   const openArtifact = useCallback(
     (artifact: { type: ArtifactType; refData: ArtifactRefData }) => {
       const opens = artifactDrawerTarget(artifact);
       if (!opens || !projectId) return;
       switch (opens.kind) {
-        case "memory":
-          memoryLink?.openMemoryLink(opens.seq, { projectId, stageId: opens.stageId });
-          return;
         case "handoff":
           // The handoff is read off this task's own artifacts, live.
           if (taskId) {
@@ -1984,7 +1979,7 @@ function TaskRightSidebar() {
           return;
       }
     },
-    [uncLink, memoryLink, projectId, taskId],
+    [uncLink, projectId, taskId],
   );
   // Viewable file artifacts (screenshot / html-snippet / file) open the shared,
   // responsive `ArtifactDialog` in-page — same viewer as the chat transcript.
@@ -4415,39 +4410,26 @@ export function CollabChildrenSection({
   );
 }
 
-/** What a task or memory row opens, or null when the row names nothing it can open. */
+/** What a task row opens, or null when the row names nothing it can open. */
 export type ArtifactDrawerTarget =
   /** `projectId` is a linked child's own project; otherwise the task's. */
   | { kind: "task"; taskId: string; projectId?: string }
   /** Resolved from the owner task's live artifacts by the drawer itself. */
-  | { kind: "handoff"; handoffId: string }
-  | { kind: "memory"; seq: number; stageId?: string };
+  | { kind: "handoff"; handoffId: string };
 
 export function artifactDrawerTarget(artifact: {
   type: ArtifactType;
   refData: ArtifactRefData;
 }): ArtifactDrawerTarget | null {
+  if (artifact.type !== "task") return null;
   const ref = artifact.refData;
-  if (artifact.type === "task") {
-    if (typeof ref.handoff_id === "string") return { kind: "handoff", handoffId: ref.handoff_id };
-    if (typeof ref.child_task_id === "string" && ref.child_task_id.length > 0) {
-      return { kind: "task", taskId: ref.child_task_id };
-    }
-    // A linked child names its task only while the link projects both ids.
-    if (typeof ref.target_task_id === "string" && typeof ref.target_project_id === "string") {
-      return { kind: "task", taskId: ref.target_task_id, projectId: ref.target_project_id };
-    }
-    return null;
+  if (typeof ref.handoff_id === "string") return { kind: "handoff", handoffId: ref.handoff_id };
+  if (typeof ref.child_task_id === "string" && ref.child_task_id.length > 0) {
+    return { kind: "task", taskId: ref.child_task_id };
   }
-  if (
-    (artifact.type === "memory-created" || artifact.type === "memory-updated") &&
-    typeof ref.memory_seq === "number"
-  ) {
-    return {
-      kind: "memory",
-      seq: ref.memory_seq,
-      ...(typeof ref.stage_id === "string" ? { stageId: ref.stage_id } : {}),
-    };
+  // A linked child names its task only while the link projects both ids.
+  if (typeof ref.target_task_id === "string" && typeof ref.target_project_id === "string") {
+    return { kind: "task", taskId: ref.target_task_id, projectId: ref.target_project_id };
   }
   return null;
 }

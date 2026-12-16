@@ -63,8 +63,13 @@ export function CommentBar(props: CommentBarProps) {
   const action: CommentAction | undefined =
     tray && verb && Icon
       ? {
+          // The label hides below a 360px tray; the name and tooltip keep it.
+          "aria-label": verb.label,
+          tooltip: verb.label,
           ...tray.action,
-          label: verb.label,
+          // Icon only: 1 + 6 + 14 + 6 + 1, the 28px of the tray's other controls.
+          className: cn("@max-[360px]:px-1.5", tray.action.className),
+          label: <span className="comment-bar-action-label">{verb.label}</span>,
           icon: <Icon aria-hidden />,
           size: "sm",
           variant: tray.decisions != null ? "outline" : "default",

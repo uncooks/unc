@@ -532,7 +532,7 @@ describe("right sidebar folds", () => {
   });
 });
 
-describe("right sidebar task and memory rows", () => {
+describe("right sidebar task rows", () => {
   it("open the shared drawer for what the row points at", () => {
     expect(artifactDrawerTarget({ type: "task", refData: { child_task_id: "c-1" } })).toEqual({
       kind: "task",
@@ -557,13 +557,6 @@ describe("right sidebar task and memory rows", () => {
         handoffId: "h-1",
       });
     }
-    expect(
-      artifactDrawerTarget({ type: "memory-created", refData: { memory_seq: 4, stage_id: "s-1" } }),
-    ).toEqual({ kind: "memory", seq: 4, stageId: "s-1" });
-    expect(artifactDrawerTarget({ type: "memory-updated", refData: { memory_seq: 4 } })).toEqual({
-      kind: "memory",
-      seq: 4,
-    });
   });
 
   it("open nothing for a linked child missing either projected id", () => {
@@ -574,7 +567,6 @@ describe("right sidebar task and memory rows", () => {
     ]) {
       expect(artifactDrawerTarget({ type: "task", refData })).toBeNull();
     }
-    expect(artifactDrawerTarget({ type: "memory-deleted", refData: { memory_seq: 4 } })).toBeNull();
   });
 });
 

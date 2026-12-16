@@ -224,7 +224,7 @@ import {
 } from "@/components/document-diff-drawer-stack";
 import { UNC_REF_DRAWER_COPY } from "@/components/unc-ref-state";
 import { MemoryChangeFieldDiffs } from "@/components/memory-change-review";
-import type { DirectMemoryChange } from "@/lib/task-memory-changes";
+import type { DirectMemoryChange, StageMemoryChange } from "@/lib/task-memory-changes";
 
 const { MemoryChangeReview } = await vi.importActual<
   typeof import("@/components/memory-change-review")
@@ -472,6 +472,28 @@ describe("DocumentDiffDrawerStack", () => {
     expect(html).toContain("Proposed document changes");
   });
 
+  it("names the requested proposal ref while the diff loads and after it fails", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    const proposalRef = 'data-copy-ref="unc://docs/document/7/proposal/3"';
+    for (const result of [
+      { isPending: true, isError: false },
+      { isPending: false, isError: true, error: notFound() },
+      { isPending: false, isError: true, error: new Error("secret database detail") },
+    ]) {
+      mocks.queryInputs.length = 0;
+      mocks.queryResults.length = 0;
+      mocks.queryResults.push(result);
+      expect(render()).toContain(proposalRef);
+    }
+    // A revision review names the exact revision it was opened for.
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.context.stack = [revisionEntry];
+    mocks.queryResults.push({ isPending: true, isError: false });
+    expect(render()).toContain('data-copy-ref="unc://docs/document/7-1"');
+  });
+
   it("keeps stacked drawers independent and addresses close and expand by index", () => {
     if (!mocks.context) throw new Error("context fixture missing");
     mocks.context.stack = [proposalEntry, revisionEntry];
@@ -717,6 +739,69 @@ describe("MemoryChangeReview header", () => {
     expect(pending).not.toContain("data-copy-ref");
     mocks.routeProjectId = "other";
     expect(renderReview({ changes: [change] })).not.toContain("data-copy-ref");
+  });
+
+  it("names no ref for a deleted memory or a create applied to goal staging", () => {
+    const deleted = renderReview({
+      changes: [
+        {
+          ...change,
+          id: "delete",
+          op: "delete",
+          after: { description: null, content: null, kind: null },
+        },
+        change,
+      ],
+    });
+    expect(deleted).toContain('<span class="chip">applied</span>');
+    expect(deleted).not.toContain("data-copy-ref");
+
+    const goalStaged: StageMemoryChange = {
+      source: "stage",
+      id: "stage:goal",
+      stageId: "goal",
+      ownerTaskId: "t",
+      seq: 7,
+      cycle: 1,
+      op: "create",
+      status: "applied",
+      revision: 2,
+      description: "Release checklist",
+      title: "Release checklist",
+      content: "Body",
+      kindId: "kind",
+      visibility: 1,
+      kindName: "entity",
+      baseDescription: null,
+      baseContent: null,
+      baseKindId: null,
+      baseVisibility: null,
+      baseKindName: null,
+      appliedBaseDescription: null,
+      appliedBaseContent: null,
+      appliedBaseKindId: null,
+      appliedBaseVisibility: null,
+      appliedBaseKindName: null,
+      appliedDescription: "Release checklist",
+      appliedContent: "Body",
+      appliedKindId: "kind",
+      appliedVisibility: 1,
+      appliedKindName: "entity",
+      appliedVersion: "sgoal.2",
+      conflict: null,
+      conflictCurrentKindName: null,
+      settleReason: "late_goal_contribution",
+      settledAt: new Date(),
+      origins: [],
+      updatedAt: new Date(),
+    };
+    const staged = renderReview({ changes: [goalStaged] });
+    expect(staged).toContain("Applied to goal staging.");
+    expect(staged).not.toContain("data-copy-ref");
+    // The same create applied to shared memory is named by its ref.
+    expect(renderReview({ changes: [{ ...goalStaged, appliedVersion: "1" }] })).toContain(
+      'data-copy-ref="memory://7"',
+    );
   });
 
   it("offers the mode switcher collapsed only, and leaves repair to the manager", () => {
