@@ -600,7 +600,7 @@ describe("remote hook dispatch", () => {
           .where(eq(projectHookCleanups.id, cleanup.cleanupId));
         expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
         if (provider === "gitlab" && renewed?.witness) {
-          const deletionClaim = crypto.randomUUID();
+          let deletionClaim = crypto.randomUUID();
           const service = createRemoteHookCleanup({
             dispatch: remoteHookDispatch,
             admission: remoteHookDelivery,
@@ -637,9 +637,10 @@ describe("remote hook dispatch", () => {
             .set({ claimToken: null, claimUntil: null })
             .where(criteria);
           const freshBudget = async () => {
+            deletionClaim = crypto.randomUUID();
             await db
               .update(hardDeletionRequests)
-              .set({ claimUntil: long })
+              .set({ claimToken: deletionClaim, claimUntil: long })
               .where(eq(hardDeletionRequests.id, projectId));
             await db
               .update(projectHookCleanups)
@@ -649,30 +650,46 @@ describe("remote hook dispatch", () => {
               })
               .where(criteria);
           };
-          for (const parent of [true, false]) {
-            await freshBudget();
-            const count = transport.mock.calls.length;
-            transport.mockImplementationOnce(async (...args) => {
-              if (parent)
-                await db
-                  .update(hardDeletionRequests)
-                  .set({ claimUntil: short })
-                  .where(eq(hardDeletionRequests.id, projectId));
-              else
-                await db
-                  .update(projectHookCleanups)
-                  .set({ claimUntil: short })
-                  .where(eq(projectHookCleanups.id, cleanup.cleanupId));
-              return originalTransport(...args);
-            });
-            await expect(pass()).resolves.toMatchObject({ settled: false });
-            expect(transport.mock.calls).toHaveLength(count + 1);
-            await socketCheckpoint(ws);
-            expect(received).toEqual(before);
-            const [deferred] = await db.select().from(projectHookCleanups).where(criteria);
-            expect(deferred?.claimToken).toBeNull();
-            expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
-          }
+          const expired = sql`clock_timestamp()-interval '1 second'`;
+          for (const budget of [short, expired])
+            for (const parent of [true, false]) {
+              await freshBudget();
+              const count = transport.mock.calls.length;
+              transport.mockImplementationOnce(async (...args) => {
+                if (parent)
+                  await db
+                    .update(hardDeletionRequests)
+                    .set({ claimUntil: budget })
+                    .where(eq(hardDeletionRequests.id, projectId));
+                else
+                  await db
+                    .update(projectHookCleanups)
+                    .set({ claimUntil: budget })
+                    .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+                return originalTransport(...args);
+              });
+              await expect(pass()).resolves.toMatchObject({ settled: false });
+              expect(transport.mock.calls).toHaveLength(count + 1);
+              await socketCheckpoint(ws);
+              expect(received).toEqual(before);
+              const [deferred] = await db.select().from(projectHookCleanups).where(criteria);
+              expect(deferred).toMatchObject({
+                claimToken: null,
+                claimUntil: null,
+                completedAt: null,
+                outcome: null,
+              });
+              expect(deferred?.providerDispatchStartedAt).toBeInstanceOf(Date);
+              expect(deferred?.retryNotBefore).toBeInstanceOf(Date);
+              const [request] = await db
+                .select()
+                .from(hardDeletionRequests)
+                .where(eq(hardDeletionRequests.id, projectId));
+              expect(request?.claimToken).toBe(deletionClaim);
+              if (parent && budget === expired)
+                expect(request?.claimUntil?.getTime()).toBeLessThan(Date.now());
+              expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
+            }
           await freshBudget();
           reply = { ok: true, value: null };
           await pass();
