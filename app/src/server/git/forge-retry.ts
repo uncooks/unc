@@ -5,6 +5,8 @@ import {
 } from "@/server/engine/chat-failure-copy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry } from "@/server/db/retry";
+import type { Tx } from "@/server/task-state/tx";
 import { describeLockContention } from "@/server/db/error";
 import { forgeHeldCredentialCurrentSql } from "./forge-due-sql";
 import { withProviderSendBinder, type ProviderSendBinder } from "./provider-send-binder";
@@ -1046,8 +1048,8 @@ type OptionalForgeRead<T> =
 
 interface OptionalForgeReadOptions {
   projectId?: string;
-  /** Revalidate the caller's authority before writing or clearing an independent cause. */
-  assertCurrent?: () => Promise<void>;
+  /** Retain the caller's authority until the independent cause write or clear commits. */
+  lockCurrent?: (tx: Tx) => Promise<void>;
 }
 
 /**
@@ -1079,23 +1081,30 @@ export async function forgeOptionalReadDetailed<T>(
         : null,
   });
   if (admission.blocked) return { status: "blocked" };
+  const { lockCurrent } = options;
+  // Retry only the database work. A healthy read with no prior cause skips settlement.
+  const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
+    lockCurrent
+      ? withDbRetry(() =>
+          db.transaction(async (tx) => {
+            await lockCurrent(tx);
+            return write(tx);
+          }),
+        )
+      : write(db);
   let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
     if (admission.observedFailure) {
-      if (options.assertCurrent) {
-        guardedSettlement = true;
-        await options.assertCurrent();
-      }
-      await clearExternalFailureCause(db, admission);
+      guardedSettlement = !!lockCurrent;
+      await settle((tx) => clearExternalFailureCause(tx, admission));
     }
     return { status: "ok", data: result };
   } catch (error) {
     // A local settlement refusal must propagate without becoming a provider failure.
     if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof Error) {
-      await options.assertCurrent?.();
-      await recordExternalFailure(db, externalFailureReport(admission, error));
+      await settle((tx) => recordExternalFailure(tx, externalFailureReport(admission, error)));
     }
     if (
       error instanceof ExternalCauseBlockedError ||

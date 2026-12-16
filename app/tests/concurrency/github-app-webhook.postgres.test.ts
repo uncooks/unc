@@ -13,7 +13,8 @@ import { githubWebhookPayload, gitlabWebhookPayload } from "../helpers/fake-forg
 import * as webhookIngest from "@/server/git/webhook-ingest";
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { encryptAppSecret } from "@/server/app-secrets";
+import { encryptAppSecret, encryptGithubAppSecret } from "@/server/app-secrets";
+import { InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { AppDb } from "@/server/db/client";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import {
@@ -45,6 +46,7 @@ import {
   createFakeGithubApp,
   fakeStoredGithubApp,
   FAKE_GITHUB_APP_CREDENTIALS,
+  FAKE_GITHUB_API,
   stubFakeGithubAppEnv,
   type FakeGithubApp,
 } from "../helpers/fake-github-app";
@@ -376,6 +378,115 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     }
     expect(await sync).toMatchObject({ kind: "synced" });
   });
+
+  it.each([
+    ["record", "removal"],
+    ["clear", "removal"],
+    ["record", "settlement"],
+    ["clear", "settlement"],
+  ] as const)(
+    "serializes metadata %s with issuer deletion (%s first)",
+    async (operation, winner) => {
+      await bindSeed();
+      vi.unstubAllEnvs();
+      const app = FAKE_GITHUB_APP_CREDENTIALS;
+      await db(keeper)
+        .insert(instanceSettings)
+        .values({
+          key: "github_app",
+          value: {
+            ...fakeStoredGithubApp("gh-user"),
+            clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+            privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+          },
+        });
+      const githubDeps = {
+        ...github.deps,
+        minter: new InAppForgeTokenMinter({
+          db: db(first),
+          fetch: github.fetch,
+          apiOrigin: FAKE_GITHUB_API,
+        }),
+      };
+      const sync = () =>
+        syncInstallation(db(first), {
+          installationId: 42,
+          trigger: "lifecycle",
+          github: githubDeps,
+        });
+      const causes = () =>
+        keeper.query(
+          "SELECT failure_count, http_status, blocked_at IS NOT NULL AS blocked FROM external_failure_causes WHERE work_kind='github_app_installation:getApp'",
+        );
+      if (operation === "clear") {
+        // A transient failure leaves the next metadata read eligible to clear it.
+        github.setIntercept(({ path }) =>
+          path === "/app" ? new Response("{}", { status: 503 }) : undefined,
+        );
+        expect(await sync()).toMatchObject({ kind: "synced" });
+        expect(await causes()).toEqual([{ failure_count: 1, http_status: 503, blocked: false }]);
+      }
+      const before = await causes();
+      const remove = "DELETE FROM instance_settings WHERE key='github_app'";
+      github.install(42, { repos: [C] });
+      github.setIntercept(async ({ path }) => {
+        if (path !== "/app") return undefined;
+        // Park the mutation after admission and credential loading, while the response is in flight.
+        await second.query("BEGIN");
+        await second.query(
+          winner === "removal"
+            ? remove
+            : operation === "record"
+              ? "SELECT id FROM account_integrations FOR UPDATE"
+              : "SELECT id FROM external_failure_causes FOR UPDATE",
+        );
+        return operation === "record"
+          ? new Response("{}", { status: 403 })
+          : Response.json({
+              id: app.appId,
+              slug: app.slug,
+              name: "unc",
+              html_url: "https://github.com/apps/unc-test",
+              owner: null,
+              permissions: {},
+              events: ["push"],
+            });
+      });
+      const attempt = sync();
+      const settled = Promise.allSettled([attempt]);
+      let deletion: ReturnType<PostgresSession["query"]> | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: attempt })).toContain(second.pid);
+        const [activity] = await keeper.query<{ query: string }>(
+          "SELECT query FROM pg_stat_activity WHERE pid=$1",
+          [first.pid],
+        );
+        if (winner === "removal") {
+          expect(activity?.query).toMatch(/instance_settings.*for share/is);
+          await second.query("COMMIT");
+        } else {
+          expect(activity?.query).toMatch(
+            operation === "record"
+              ? /account_integrations.*for key share/is
+              : /external_failure_causes.*for update/is,
+          );
+          deletion = third.query(remove);
+          expect(await env.waitUntilBlocked(third, { operation: deletion })).toContain(first.pid);
+          expect(await causes()).toEqual(before);
+        }
+      } finally {
+        await second.query("ROLLBACK");
+        await deletion;
+        await settled;
+      }
+      await expect(attempt).rejects.toMatchObject({ reason: "conflict" });
+      expect(await coverageIds()).toEqual([A.id, B.id]);
+      if (winner === "removal") expect(await causes()).toEqual(before);
+      else if (operation === "record")
+        expect(await causes()).toEqual([{ failure_count: 1, http_status: 403, blocked: true }]);
+      else expect(await causes()).toMatchObject([{ failure_count: 0, blocked: false }]);
+    },
+  );
 
   it("retains the veto but refuses publication after stored issuer removal", async () => {
     vi.unstubAllEnvs();

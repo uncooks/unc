@@ -291,8 +291,8 @@ async function fetchState(
             },
             read,
             {
-              assertCurrent: async () => {
-                if ((await readGithubAppCredentialGeneration(db)) !== credentialGeneration)
+              lockCurrent: async (tx) => {
+                if ((await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration)
                   throw new InstallationSyncError("conflict");
               },
             },
