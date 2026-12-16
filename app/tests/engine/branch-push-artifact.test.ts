@@ -27,6 +27,55 @@ vi.mock("@/server/ui/hub", async (importOriginal) => {
   };
 });
 
+const historical = vi.hoisted(() => ({
+  frozen: [] as object[],
+  pinned: [] as ({ id: string } | null)[],
+  selections: [] as boolean[],
+}));
+vi.mock("@/server/git/remote-credentials", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/remote-credentials")>();
+  return {
+    ...actual,
+    currentHistoricalRepositorySource: vi.fn(
+      (...args: Parameters<typeof actual.currentHistoricalRepositorySource>) => {
+        historical.frozen.push(args[2]);
+        return actual.currentHistoricalRepositorySource(...args);
+      },
+    ),
+  };
+});
+vi.mock("@/server/git/repository-conflict", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/repository-conflict")>();
+  return {
+    ...actual,
+    readTaskPinnedRepository: vi.fn(
+      async (...args: Parameters<typeof actual.readTaskPinnedRepository>) => {
+        const pinned = await actual.readTaskPinnedRepository(...args);
+        historical.pinned.push(pinned && { id: pinned.id });
+        return pinned;
+      },
+    ),
+  };
+});
+vi.mock("@/server/git/remote-connection", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/git/remote-connection")>();
+  return {
+    ...actual,
+    requireRemoteSelection: vi.fn(
+      async (...args: Parameters<typeof actual.requireRemoteSelection>) => {
+        try {
+          const selection = await actual.requireRemoteSelection(...args);
+          historical.selections.push(true);
+          return selection;
+        } catch (error) {
+          historical.selections.push(false);
+          throw error;
+        }
+      },
+    ),
+  };
+});
+
 const BRANCH = "unc/frozen";
 const RUNNING_HEAD = "b".repeat(40);
 const STALE_HEAD = "a".repeat(40);
@@ -304,3 +353,129 @@ it.each(["explicit", "known", "missing", "mismatch"] as const)(
     }
   },
 );
+
+describe("historical branch e2e fixture evidence", () => {
+  it("reaches the real resolver's repository check with A's coordinates, and each transition denies at its stage", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const [{ e2eRouter }, { taskRouter }] = await Promise.all([
+        import("@/server/trpc/routers/e2e"),
+        import("@/server/trpc/routers/task"),
+      ]);
+      const now = new Date();
+      const ctx = {
+        db,
+        session: {
+          session: {
+            id: "fixture-session",
+            userId: s.userId,
+            token: "fixture-session",
+            expiresAt: new Date(now.getTime() + 86400000),
+            createdAt: now,
+            updatedAt: now,
+            activeOrganizationId: s.accountId,
+          },
+          user: {
+            id: s.userId,
+            name: "Fixture owner",
+            email: "fixture@example.test",
+            emailVerified: true,
+            image: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      };
+      vi.stubEnv("E2E_DB", "pglite");
+      const fixture = e2eRouter.createCaller(ctx).historicalBranchFixture;
+      const resolve = taskRouter.createCaller(ctx).resolveHistoricalBranchLink;
+      const A = { repoUrl: "https://github.com/acme/api", forgeRepoId: "101" };
+      const { remoteId } = await fixture({
+        kind: "pin",
+        projectId: s.projectId,
+        taskId: s.taskId,
+        repoUrl: A.repoUrl,
+        gitProvider: "github",
+        forgeRepoId: A.forgeRepoId,
+      });
+      const push = (event: "none" | "v35" | "ssh" | "legacy", sha: string) =>
+        fixture({
+          kind: "push",
+          projectId: s.projectId,
+          taskId: s.taskId,
+          branch: "fix/retry+metrics",
+          sha: sha.repeat(40),
+          origin: event === "ssh" ? "ssh" : "manual",
+          event,
+        });
+      const sidebar = await push("none", "a");
+      const v35 = await push("v35", "b");
+      const ssh = await push("ssh", "c");
+      const legacy = await push("legacy", "d");
+      const [v35Event] = await db
+        .select()
+        .from(events)
+        .where(eq(events.id, v35.eventId ?? ""));
+      const [sshEvent] = await db
+        .select()
+        .from(events)
+        .where(eq(events.id, ssh.eventId ?? ""));
+      expect(v35Event?.payload).toMatchObject({
+        url: "https://github.com/acme/api/tree/fix/retry%2Bmetrics",
+        artifactId: v35.artifactId,
+      });
+      expect(sshEvent?.payload).not.toHaveProperty("url");
+      expect(sshEvent?.payload).toMatchObject({ artifactId: ssh.artifactId });
+
+      const frozenA = { gitProvider: "github", repoId: A.forgeRepoId, repoUrl: A.repoUrl };
+      for (const item of [
+        { taskId: s.taskId, artifactId: sidebar.artifactId },
+        { taskId: s.taskId, eventId: v35.eventId ?? "" },
+        { taskId: s.taskId, eventId: ssh.eventId ?? "" },
+      ]) {
+        historical.frozen.length = 0;
+        historical.pinned.length = 0;
+        historical.selections.length = 0;
+        // No forge proof exists in this lane: the check stops at coverage.
+        await expect(resolve(item)).resolves.toBeNull();
+        expect(historical.frozen).toEqual([frozenA]);
+        expect(historical.pinned).toEqual([{ id: remoteId }]);
+        expect(historical.selections).toEqual([false]);
+      }
+      historical.frozen.length = 0;
+      await expect(
+        resolve({ taskId: s.taskId, eventId: legacy.eventId ?? "" }),
+      ).resolves.toBeNull();
+      expect(historical.frozen).toEqual([]);
+
+      // A sibling default leaves A pinned: denied at coverage, never by the sibling.
+      await fixture({
+        kind: "sibling-default",
+        projectId: s.projectId,
+        repoUrl: "https://github.com/acme/api-next",
+        forgeRepoId: "202",
+      });
+      historical.pinned.length = 0;
+      historical.selections.length = 0;
+      await expect(
+        resolve({ taskId: s.taskId, artifactId: sidebar.artifactId }),
+      ).resolves.toBeNull();
+      expect(historical.pinned).toEqual([{ id: remoteId }]);
+      expect(historical.selections).toEqual([false]);
+
+      // B replaces A at the same path: the pin check refuses before any probe.
+      await fixture({ kind: "replace", projectId: s.projectId, remoteId, forgeRepoId: "303" });
+      historical.pinned.length = 0;
+      historical.selections.length = 0;
+      await expect(
+        resolve({ taskId: s.taskId, artifactId: sidebar.artifactId }),
+      ).resolves.toBeNull();
+      expect(historical.pinned).toEqual([null]);
+      expect(historical.selections).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
