@@ -379,13 +379,27 @@ describe("task-orchestration settings mutations", () => {
         });
         expect((await taskRow(db, s.taskId))?.requirePlanApproval).toBe(false);
         expect((await taskRow(db, s.taskId))?.executionPolicy.planApproval).toBe(false);
-        const recomputed = await commitSetupTaskEdit(db, {
-          taskId: s.taskId,
-          projectId: s.projectId,
-          deliverable: "answer",
-          requireSetup: false,
-          projectSupportsDeliverable: () => true,
+
+        const changeToAnswer = ({ taskId, projectId }: Scaffold) =>
+          commitSetupTaskEdit(db, {
+            taskId,
+            projectId,
+            deliverable: "answer",
+            requireSetup: false,
+            projectSupportsDeliverable: () => true,
+          });
+        await expect(changeToAnswer(s)).rejects.toMatchObject({ reason: "not_setup" });
+
+        const setup = await scaffoldTask(db, { taskStatus: "created", requirePlanApproval: true });
+        const setupCaller = taskOrchestrationRouter.createCaller(buildCtx(db, setup));
+        await setupCaller.setRequirePlanApproval({
+          projectId: setup.projectId,
+          taskId: setup.taskId,
+          requirePlanApproval: false,
         });
+        expect((await taskRow(db, setup.taskId))?.executionPolicy.planApproval).toBe(false);
+        const recomputed = await changeToAnswer(setup);
+        expect(recomputed.deliveryCode).toBe("not_required");
         expect(recomputed.requirePlanApproval).toBe(false);
         expect(recomputed.executionPolicy.planApproval).toBe(false);
         expect(recomputed.deliveryCode).toBe(recomputed.executionPolicy.deliveryCode);
