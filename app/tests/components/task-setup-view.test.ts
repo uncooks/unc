@@ -2665,6 +2665,38 @@ describe("repository pair in a project with remotes", () => {
     },
   );
 
+  it.each([
+    ["a reset setup", true],
+    ["a kept setup", false],
+  ])(
+    "discards a recovered draft on Escape after the group was left, and Go writes nothing",
+    async (_shape, reset) => {
+      serveRepository(convertedSetup);
+      const ui = pairUi();
+      await ui.settle();
+      const draft = { remoteId: "r-another", branch: "release/next" };
+      ui.pair().onOpen();
+      ui.pair().onChange(draft, true);
+      if (reset) repo.cached = undefined;
+      failSetupRead();
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: draft, held: true });
+      await ui.pressRetry("setup");
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: draft, held: false });
+      // Left unwritten, reopened, then Escape: the saved pair is back.
+      await ui.leave();
+      ui.pair().onOpen();
+      ui.pair().onCancel();
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
+      ui.go();
+      await ui.settle();
+      expect(fakes.update).not.toHaveBeenCalled();
+      expectStart(basic);
+    },
+  );
+
   describe("one remote's draft held through a setup read", () => {
     const single = () => {
       serveRepository({ ...convertedSetup, remotes: [originRemote] });
@@ -2938,6 +2970,32 @@ describe("repository pair in a project with remotes", () => {
       ui.go();
       await ui.settle();
       expectStart(basic);
+    });
+
+    it("keeps focus on a check Retry whose read fails again, over an older grant", async () => {
+      const ui = pairUi();
+      await ui.settle();
+      ui.baseRow();
+      expect(access()).toBe("granted");
+      // Go's own check fails: its line and Retry show, access stays granted.
+      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
+      ui.go();
+      await ui.settle();
+      expect(ui.retry("check")).toMatchObject({ pending: false });
+      // A keyboard Retry fails the same way: the Retry stays, and so does focus.
+      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
+      ui.focus.activeElement = retryButton;
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(access()).toBe("granted");
+      expect(ui.retry("check")).toMatchObject({ pending: false });
+      expect(ui.message()).toBe("Provider failed");
+      expect(ui.focus.baseBranch.focus).not.toHaveBeenCalled();
+      // The next one answers: the line goes, and focus moves to the branch.
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(ui.retry("check")).toBeNull();
+      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(1);
     });
 
     it("stops Go on a refusal that arrives while its check is read, then times out", async () => {

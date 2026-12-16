@@ -2047,13 +2047,18 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     saveBaseBranch(draft, retireBranchDraft, true);
   };
-  /** Escape: the pair the editor opened with, unless that draft is settled. */
+  /**
+   * Escape: the pair the editor opened with, unless that draft is settled or
+   * was held back during recovery, which Escape discards for the saved pair.
+   */
   const cancelRepositoryEdit = () => {
     const opened = pairEditOpened.current;
     pairEditOpened.current = null;
     setTypedIntent(null);
     bumpGeneration();
-    setEditBaseBranch(opened && !retiredDrafts.current.has(opened) ? opened : savedBranchDraft());
+    const reopened =
+      opened && !retiredDrafts.current.has(opened) && !heldDrafts.current.has(opened);
+    setEditBaseBranch(reopened ? opened : savedBranchDraft());
     publishBranchChange();
   };
 
@@ -2269,22 +2274,28 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     retryingNow.current = true;
     setRetrying({ kind: "check", key: readPairKey, message: checkLine });
     try {
-      // The line shows what the read answered; a stale card revision is
-      // read again from the setup instead.
-      const conflict = await freshRead(
+      // The line shows what the read answered. What this read itself
+      // answered decides whether its Retry goes: an answer (the branch's data,
+      // or a signed-commit policy, which is not retried) or a stale card
+      // revision, which reads the setup again instead. A failure or a refusal
+      // keeps it, whatever an older answer still grants.
+      const settled = await freshRead(
         () => checkUtils.cancel(input),
         () => checkUtils.fetch(input, { staleTime: 0 }),
       ).then(
-        () => false,
-        (error: Error) => repositoryErrorCode(error) === "CONFLICT",
+        () => "answer" as const,
+        (error: Error) =>
+          repositoryErrorCode(error) === "CONFLICT"
+            ? ("conflict" as const)
+            : repositoryErrorOutcome(error, input.branch) === "grant"
+              ? ("answer" as const)
+              : ("failure" as const),
       );
-      // Its Retry goes once access is no longer denied and the answer counts
-      // (the branch's data, or a signed-commit policy, which is not retried),
-      // or when a stale card revision reads the setup again instead.
       const ledger = repositoryAccessLedger(queryClient);
       if (
+        settled !== "failure" &&
         ledger.pair(readAccessKey).state !== "denied" &&
-        (conflict || ledger.read("checkBranchExists", input) === "usable")
+        (settled === "conflict" || ledger.read("checkBranchExists", input) === "usable")
       )
         focusBaseBranch(button);
     } finally {

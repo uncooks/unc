@@ -1518,14 +1518,15 @@ test.describe("task setup: base branch with several remotes", () => {
       expect(
         await client.task.repositorySetup.query({ projectId: legacyProjectId, taskId: legacyTask }),
       ).toMatchObject({ legacy: true, remotes: [] });
-      const scopedBefore = stub.reads.length;
       await openSetup(page, legacyTask);
       await expect(page.getByTestId("task-setup-base-branch")).toHaveText("main", {
         timeout: 20_000,
       });
       await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
       await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
-      expect(stub.reads.slice(scopedBefore)).toEqual([]);
+      // The other task's page can still have a read on its way: only this
+      // task's reads count.
+      expect(stub.reads.filter((read) => read.scope.taskId === legacyTask)).toEqual([]);
     } finally {
       await stub.dispose();
     }
@@ -1905,6 +1906,22 @@ test.describe("task setup: base branch with several remotes", () => {
       expect(stub.files()).toHaveLength(timedOut);
       await expect(listed).toHaveCount(0);
       await clearOnly(page);
+      // Closed with Escape while that read is out: it is still the opening's
+      // one request when it times out, and nothing more is asked until # opens.
+      stub.failNext("project.listRepoFiles", originId, "main", "TIMEOUT", "Provider timed out");
+      const heldTree = stub.hold("project.listRepoFiles", originId, "main");
+      const asked = stub.files().length + 1;
+      await searchOnly(page);
+      await expect.poll(() => stub.files().length).toBe(asked);
+      await clearOnly(page);
+      heldTree.release();
+      expect(await heldTree.answer).toHaveProperty("error");
+      await expect
+        .poll(() => stub.settled.filter((entry) => entry.startsWith("project.listRepoFiles")))
+        .toHaveLength(asked);
+      await page.clock.fastForward(2_000);
+      await nextFrames(page);
+      expect(stub.files()).toHaveLength(asked);
       await reopen();
       await expect(listed).toBeVisible();
       await clearOnly(page);
@@ -2236,7 +2253,7 @@ test.describe("task setup: base branch with several remotes", () => {
       }
     });
 
-    test(`a reconnect and a failed setup read keep the open pair, its draft and focus (${viewport.name})`, async ({
+    test(`a reconnect and a failed setup read keep the open pair, its draft and focus; Escape discards it (${viewport.name})`, async ({
       page,
     }, info) => {
       test.setTimeout(120_000);
@@ -2247,8 +2264,10 @@ test.describe("task setup: base branch with several remotes", () => {
         workflowId,
         title: `Reconnect ${viewport.name}`,
       });
+      const runtime = await startableRuntime(client, projectId);
       const socket = await installUserSocketController(page);
       const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const gate = await gateCommandProcedure(page, "task.startTask");
       const saves = countTaskUpdateCalls(page);
       try {
         await openSetup(page, taskId);
@@ -2320,23 +2339,35 @@ test.describe("task setup: base branch with several remotes", () => {
         await expect(rest).toHaveText("another/release/next");
         await nextFrames(page);
         expect(saves.count()).toBe(0);
-        // Enter in the reopened group is the explicit commit.
+        // Reopened, Escape discards it: the saved pair is back, and Go
+        // checks and starts on it without writing the draft.
         await rest.click();
         await expect(branch).toHaveValue("release/next");
-        await branch.press("Enter");
-        await expect(rest).toHaveText("another/release/next");
-        await expect
-          .poll(async () => {
-            const setup = await client.task.repositorySetup.query({ projectId, taskId });
-            return [setup.remoteId, setup.baseBranch];
-          })
-          .toEqual([anotherId, "release/next"]);
-        expect(saves.count()).toBe(1);
+        await branch.press("Escape");
+        await expect(rest).toHaveText("origin/main");
+        await expect(rest).toBeFocused();
+        const primary = page.getByTestId("task-setup-primary");
+        await expect(primary).toBeEnabled();
+        await primary.click();
+        await expect.poll(() => gate.calls.length).toBe(1);
+        expect(stub.checks().at(-1)).toMatchObject({
+          remoteId: originId,
+          baseBranch: "main",
+          outer: { remoteId: originId, branch: "main" },
+        });
+        expect(stub.checks().at(-1)?.scope.draft).toBeUndefined();
+        gate.release("refuse");
+        expect(saves.count()).toBe(0);
+        const saved = await client.task.repositorySetup.query({ projectId, taskId });
+        expect([saved.remoteId, saved.baseBranch]).toEqual([originId, "main"]);
 
         // A second failure, recovered by a pointer Retry: focus stays in the
         // editor, and only Enter writes.
+        await expect(primary).toBeEnabled();
         await rest.click();
-        await branch.fill("main");
+        await remote.click();
+        await page.getByRole("option", { name: "another", exact: true }).click();
+        await branch.fill("release/next");
         stub.refuseSetup();
         await socket.disconnect();
         await expect(unverified).toBeVisible({ timeout: 30_000 });
@@ -2349,20 +2380,23 @@ test.describe("task setup: base branch with several remotes", () => {
         releasePointer();
         await expect(unverified).toHaveCount(0);
         await expect(branch).toBeFocused();
-        await expect(branch).toHaveValue("main");
+        await expect(branch).toHaveValue("release/next");
         await nextFrames(page);
-        expect(saves.count()).toBe(1);
+        expect(saves.count()).toBe(0);
         await branch.press("Enter");
-        await expect(rest).toHaveText("another/main");
+        await expect(rest).toHaveText("another/release/next");
         await expect
-          .poll(
-            async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
-          )
-          .toBe("main");
-        expect(saves.count()).toBe(2);
+          .poll(async () => {
+            const setup = await client.task.repositorySetup.query({ projectId, taskId });
+            return [setup.remoteId, setup.baseBranch];
+          })
+          .toEqual([anotherId, "release/next"]);
+        expect(saves.count()).toBe(1);
       } finally {
         saves.dispose();
+        await gate.dispose();
         await stub.dispose();
+        await runtime.close();
       }
     });
 

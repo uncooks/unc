@@ -161,7 +161,10 @@ export function MentionPopover({
   const treeInput = repoFiles
     ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
     : null;
-  /** Whether the tree read in flight is the one an opening made on an outdated tree. */
+  /**
+   * Whether the tree read in flight is the one an opening made on an outdated
+   * tree; it stays set until that read settles, open or closed.
+   */
   const openingRead = useRef(false);
   const {
     data: filesData,
@@ -202,12 +205,14 @@ export function MentionPopover({
     if (!referenceOpen) {
       opened.current = false;
       treeReadThisOpening.current = false;
-      openingRead.current = false;
+      // A recovery read still out when # closes keeps its single request
+      // until it settles: only a new opening asks again.
+      if (!filesFetching) openingRead.current = false;
       return;
     }
     if (!opened.current) {
       opened.current = true;
-      openingRead.current = !!repoFiles && treeOutdated;
+      if (!openingRead.current) openingRead.current = !!repoFiles && treeOutdated;
     }
     if (filesFetching) {
       treeReadThisOpening.current = true;
