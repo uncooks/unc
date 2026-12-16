@@ -58,27 +58,34 @@ async function readAdminPat(tx: Tx, input: Target) {
     integrationId: input.integrationId,
   });
   if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
-  const grantedProjectIds =
+  const storedGrants =
     row.accessMode === "selected_projects"
-      ? (
-          await tx
-            .select({ projectId: grants.projectId })
-            .from(grants)
-            .innerJoin(
-              projects,
-              and(eq(projects.id, grants.projectId), eq(projects.accountId, grants.accountId)),
-            )
-            .where(
-              and(
-                eq(grants.accountId, input.accountId),
-                eq(grants.accountIntegrationId, input.integrationId),
-                isNull(projects.canvasDeletionStartedAt),
-              ),
-            )
-            .orderBy(asc(grants.projectId))
-        ).map(({ projectId }) => projectId)
+      ? await tx
+          .select({
+            projectId: grants.projectId,
+            projectSlug: projects.slug,
+            deletionStartedAt: projects.canvasDeletionStartedAt,
+          })
+          .from(grants)
+          .innerJoin(
+            projects,
+            and(eq(projects.id, grants.projectId), eq(projects.accountId, grants.accountId)),
+          )
+          .where(
+            and(
+              eq(grants.accountId, input.accountId),
+              eq(grants.accountIntegrationId, input.integrationId),
+            ),
+          )
+          .orderBy(asc(grants.projectId))
       : [];
-  return { row, grantedProjectIds, ...readPatSnapshot(row) };
+  const grantedProjectIds = storedGrants
+    .filter(({ deletionStartedAt }) => deletionStartedAt === null)
+    .map(({ projectId }) => projectId);
+  const unavailableGrants = storedGrants
+    .filter(({ deletionStartedAt }) => deletionStartedAt !== null)
+    .map(({ projectId, projectSlug }) => ({ projectId, projectSlug }));
+  return { row, grantedProjectIds, unavailableGrants, ...readPatSnapshot(row) };
 }
 
 async function matchingRemotes(
@@ -133,7 +140,7 @@ function impactDto(row: Awaited<ReturnType<typeof matchingRemotes>>[number]) {
 export function getAccountGitPat(db: AppDb, input: Target) {
   return db.transaction(async (tx) => {
     const snapshot = await readAdminPat(tx, input);
-    const { row, config, status, coverage, grantedProjectIds } = snapshot;
+    const { row, config, status, coverage, grantedProjectIds, unavailableGrants } = snapshot;
     const matches = await matchingRemotes(tx, input.accountId, snapshot);
     return {
       id: row.id,
@@ -146,6 +153,7 @@ export function getAccountGitPat(db: AppDb, input: Target) {
       healthCheckedAt: row.healthCheckedAt,
       accessMode: row.accessMode,
       grantedProjectIds,
+      unavailableGrants,
       coverage: coverage.map((entry) => ({
         ...entry,
         membershipExpired: patMembershipExpired(entry, row.nowMs),
