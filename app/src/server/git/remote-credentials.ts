@@ -269,7 +269,8 @@ function provider(
               db,
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
-              selected ||
+              publication ||
+                selected ||
                 operation === "checkUserPushAccess" ||
                 (options?.kind === "forge" && options.branchIndependent)
                 ? branchIndependent

@@ -265,12 +265,19 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     push.runtimeId !== agent.runtimeId ||
     push.projectId !== task.projectId ||
     push.headSha?.toLowerCase() !== o.headSha ||
+    push.defaultBranch !== o.baseBranch ||
     push.repoUrl !== remote.repoUrl ||
     push.gitProvider !== anchor.provider ||
     push.forgeRepoId !== anchor.forgeRepoId
   )
     return refuse();
   const { gitPushOwnerMatches, gitPushActor } = await import("../git-push-requests");
+  if (
+    push.credentialFence &&
+    "checkout" in push.credentialFence &&
+    !(await gitPushOwnerMatches(tx, push, true, { historical: true }))
+  )
+    return refuse();
   if (o.producer.kind === "push") {
     if (
       push.origin === "publication" ||
@@ -355,7 +362,7 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
 export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
   await lockRemoteCoverage(tx, f.anchor.accountId);
   const live = await fencePinnedOwner(tx, f.anchor, f.owner);
-  await finishRemoteFence(tx, f.anchor);
+  await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
   return live;
 }
 

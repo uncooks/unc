@@ -5880,6 +5880,22 @@ describePostgres("account Git PAT authority races", () => {
               requiredCapabilities: [],
             };
             const { command } = message;
+            if (
+              scenario === "recover" &&
+              command.type === "ProviderOp" &&
+              command.op.type === "getPullRequest"
+            ) {
+              await writer.db
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "changed-before-read" })
+                .where(eq(projectGitRemotes.id, b.id));
+              const reply = await send(request);
+              await writer.db
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "changed-before-settle" })
+                .where(eq(projectGitRemotes.id, b.id));
+              return reply;
+            }
             if (command.type !== "ProviderOp" || command.op.type !== "createPullRequest")
               return send(request);
             const first = !captured;
@@ -5905,7 +5921,13 @@ describePostgres("account Git PAT authority races", () => {
               }
               return attempt;
             }
-            if (scenario === "recover") await checkAdmission(request);
+            if (scenario === "recover") {
+              await checkAdmission(request);
+              await writer.db
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "changed-mid-create" })
+                .where(eq(projectGitRemotes.id, b.id));
+            }
             if (scenario === "revoked") await rotate();
             if (scenario === "drain" && first) {
               if (!authority) throw new Error("no authority");
@@ -6876,8 +6898,101 @@ describePostgres("account Git PAT authority races", () => {
           id: "500",
         });
         await expect(publish()).resolves.toMatchObject({ kind: "ready" });
+        const { externalEffectRecoveryBlockedSql } =
+          await import("@/server/task-state/effects/external-selection");
+        const { hashTaskStatePayload } = await import("@/server/task-state/payload-hash");
+        const anchor = fence.anchor;
+        const blocked = async () =>
+          (
+            await db.execute<{ blocked: boolean }>(
+              sql`select (${externalEffectRecoveryBlockedSql(sql`${resultRef.id}`)}) as blocked`,
+            )
+          ).rows[0]?.blocked;
+        const key = {
+          accountId,
+          system: provider,
+          projectId,
+          integrationId: anchor.integrationId,
+          credentialKey:
+            "pinned-pr:" +
+            hashTaskStatePayload([
+              anchor.kind,
+              anchor.integrationId,
+              anchor.lifecycleRevision,
+              anchor.accessRevision,
+              anchor.slot,
+            ]),
+          workKind: "forge_publish:getPullRequest",
+          blockedAt: new Date(),
+          firstFailedAt: new Date(),
+          episode: 1,
+        };
+        const scope = (remoteId: string) =>
+          JSON.stringify(["pinned-pr", projectId, remoteId, anchor.repoUrl, anchor.forgeRepoId]);
+        const causeId = ulid();
+        await db
+          .insert(externalFailureCauses)
+          .values({ ...key, id: causeId, scopeKey: scope(a.id) });
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        expect(await blocked()).toBe(false);
+        await db
+          .update(externalFailureCauses)
+          .set({ scopeKey: scope(b.id) })
+          .where(eq(externalFailureCauses.id, causeId));
+        expect(await blocked()).toBe(true);
+        const priorFrames = frames;
+        await expect(result()).rejects.toThrow();
+        expect(frames).toBe(priorFrames);
+        const { clearExternalFailureCauses } = await import("@/server/external-failure");
+        await clearExternalFailureCauses(
+          db,
+          { accountId, credentialKey: "user:transport" },
+          "transport retry",
+        );
+        expect(await blocked()).toBe(true);
+        await coverage(false);
+        await coverage(true);
+        expect(await blocked()).toBe(false);
+        expect(await result()).toMatchObject({ kind: "ready" });
+        const [initialPr] = await db
+          .select()
+          .from(artifacts)
+          .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")));
+        if (!initialPr) throw new Error("Missing first head");
+        await db
+          .update(artifacts)
+          .set({ refData: { ...initialPr.refData, ci_test: "success", merge_conflict: true } })
+          .where(eq(artifacts.id, initialPr.id));
+        const [prior] = await db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.id, source.pushRequestId));
+        if (!prior?.completedAt) throw new Error("Missing prior landing");
+        const advanced = {
+          ...source,
+          pushRequestId: randomUUID(),
+          headSha: "d".repeat(40),
+          producer: { kind: "push" as const, effect: null },
+        };
+        status.headSha = advanced.headSha;
+        await db.insert(gitPushRequests).values({
+          ...prior,
+          id: advanced.pushRequestId,
+          origin: "manual",
+          ownerEffectId: null,
+          headSha: advanced.headSha,
+          completedAt: new Date(prior.completedAt.getTime() + 1),
+        });
+        const refresh = () => continuePinnedPublication(db, advanced);
+        expect(await refresh()).toMatchObject({ kind: "ready" });
+        expect(await refresh()).toMatchObject({ kind: "ready" });
+        await expect(publish()).rejects.toThrow();
+        const [updated] = await db.select().from(artifacts).where(eq(artifacts.id, initialPr.id));
+        expect(updated?.refData.headSha).toBe(advanced.headSha);
+        expect(updated?.refData.ci_test).toBeUndefined();
+        expect(updated?.refData.merge_conflict).toBeUndefined();
         status.state = "merged";
-        await expect(publish()).resolves.toEqual({ kind: "terminal" });
+        await expect(refresh()).resolves.toEqual({ kind: "terminal" });
         await expectOneArtifact();
         expect(posts).toBe(1);
         if (gh) expect(mint).toHaveBeenCalled();

@@ -68,7 +68,20 @@ export async function pinnedAction<T>(
           ? "forge_review_request:request_reviewers"
           : "forge_publish:" + name,
     },
-    { projectId: a.projectId, integrationId: a.integrationId },
+    {
+      projectId: a.projectId,
+      integrationId: a.integrationId,
+      ...(f.owner.producer.effect
+        ? {
+            owner: {
+              workKind: "task_effects" as const,
+              workId: f.owner.producer.effect.id,
+              taskId: f.owner.taskId,
+            },
+            scopedOwnerLink: true,
+          }
+        : {}),
+    },
   );
   try {
     const result = await withExternalCause(admission, () =>

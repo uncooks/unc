@@ -184,7 +184,7 @@ export async function prepareExpiredExternalEffectAdmission(
       and(
         eq(externalFailureBlockedWork.workKind, "task_effects"),
         eq(externalFailureBlockedWork.workId, effect.id),
-        effect.effectKind === "result_publish"
+        ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind)
           ? recoveryLinkSql(sql`${effect.id}`, sql`${externalFailureBlockedWork.causeId}`)
           : undefined,
       ),
@@ -192,7 +192,7 @@ export async function prepareExpiredExternalEffectAdmission(
     .orderBy(externalFailureCauses.id);
   const pinned =
     links.length > 0 &&
-    effect.effectKind === "result_publish" &&
+    ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind) &&
     !!(
       await tx.select({ remoteId: tasks.remoteId }).from(tasks).where(eq(tasks.id, effect.taskId))
     )[0]?.remoteId;

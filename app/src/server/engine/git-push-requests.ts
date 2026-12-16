@@ -1,3 +1,4 @@
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
@@ -187,6 +188,7 @@ import { hasCurrentResultPublicationOwner } from "@/server/engine/results/public
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
+  continuePinnedPublication,
   PullRequestStageError,
   ownsReachedGoalPush,
   pushStartFailureCause,
@@ -3007,6 +3009,7 @@ async function recordPushFailedEvent(
 export async function applyGitPushOutcome(
   db: AppDb,
   row: GitPushRequestRow,
+  effect?: TaskEffectRow,
 ): Promise<"succeeded" | "failed" | "obsolete"> {
   if (row.origin !== "ssh" && row.codeTargetEpoch !== null) {
     const [task] = await db
@@ -3068,6 +3071,45 @@ export async function applyGitPushOutcome(
     if (recorded === "not-owned") {
       await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
       return "obsolete";
+    }
+    if (
+      task.remoteId &&
+      effect?.leaseToken &&
+      row.ownerEffectId === effect.id &&
+      task.deliveryCode === "required" &&
+      !task.codeTarget &&
+      row.defaultBranch &&
+      taskRepositoryExecutionEnabled()
+    ) {
+      const checkout = ssh ? await frozenSshExecution(db, row) : pinnedFence(row)?.checkout;
+      if (!checkout) return "obsolete";
+      if (task.kind === "goal") {
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+        if (state?.phase !== "assess") return "succeeded";
+      }
+      try {
+        const pr = await continuePinnedPublication(db, {
+          taskId: task.id,
+          projectId: task.projectId,
+          cycle: effect.originCycle,
+          coordinatorAgentId: row.coordinatorAgentId,
+          executionGeneration: checkout.expectedExecutionGeneration,
+          pushRequestId: row.id,
+          headSha: row.headSha.toLowerCase(),
+          headBranch: row.branch,
+          baseBranch: row.defaultBranch,
+          producer: { kind: "push", effect: { id: effect.id, leaseToken: effect.leaseToken } },
+        });
+        if (pr.kind === "unresolved") throw new Error("Pull request outcome is unconfirmed");
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          isLockContention(error) ||
+          error instanceof EffectLeaseLostError
+        )
+          throw error;
+        throw new PullRequestStageError(error);
+      }
     }
     return "succeeded";
   }
@@ -3153,7 +3195,7 @@ export async function handleGitPushEffect(
     return missing.outcome === "recovered"
       ? { outcome: "compensated", error: "Superseded by manual landing" }
       : missing;
-  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+  const applied = await applyGitPushOutcome(db, row, effect).catch((error: Error) => {
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
@@ -3765,7 +3807,7 @@ export async function runGoalPush(
     return missing.outcome === "recovered"
       ? { outcome: "compensated", error: "Superseded by manual landing" }
       : missing;
-  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+  const applied = await applyGitPushOutcome(db, row, effect).catch((error: Error) => {
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;

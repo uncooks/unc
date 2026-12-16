@@ -417,7 +417,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       "provider preparation",
       async () => {
         const binder = currentProviderSendBinder();
-        if (!binder?.tracks(op.type))
+        if (this.snapshot.publication || !binder?.tracks(op.type))
           return this.runUntracked(op, schema, options, budgetMs, witness);
         await binder.prepare?.(op.type);
         const credential = await this.resolveOperationCredential(op, false);
@@ -743,6 +743,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         return result.data.value;
       };
       try {
+        if (this.snapshot.publication) return await sendAttempt();
         return await runProviderSend(
           { operation: op.type, credential, fresh: attempt > 0 },
           sendAttempt,
@@ -2244,7 +2245,9 @@ const pinnedPolicy = defineDispatchPolicy(
             if (timing.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < command.deadlineMs)
               throw new ProviderDispatchLeaseExpired();
           }
-          const now = await finishRemoteFence(tx, anchor);
+          const now = await finishRemoteFence(tx, anchor, undefined, "read", {
+            branchIndependent: true,
+          });
           if ((expiresAt !== null && now >= expiresAt) || Date.now() >= deadlineAt)
             throw new CoverageChangedError();
           if (!promote) {

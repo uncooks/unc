@@ -123,7 +123,7 @@ function externalEffectKeysFromOwnerSql(
         ) project
         WHERE et.id = ee.task_id
           AND NOT ${pinnedArchiveEffectSql(sql`ee.effect_kind`, sql`ee.payload`)}
-          AND NOT (ee.effect_kind = 'base_branch_provision' AND et.remote_id IS NOT NULL)
+          AND NOT (ee.effect_kind IN ('base_branch_provision','result_publish','result_member_merge','pr_close','repository_lineage_probe','provider_merge_reconcile') AND et.remote_id IS NOT NULL)
           AND (ee.effect_kind <> 'commit_artifact_reconcile'
             OR ${legacyTaskRepositoryLaunchAllowedSql(sql`et.id`)})
         LIMIT 1
@@ -154,7 +154,22 @@ function externalEffectKeysFromOwnerSql(
     ${userRequested ? sql`AND identities.use_user` : sql``} OFFSET 0`;
   if (!taskRepositoryExecutionEnabled() || (operation && operation !== "ListBranchCommits"))
     return legacy;
-  return sql`(${legacy}) UNION ALL (${pinnedReconcileKeysSql(owner, credentialKey, keysOnly)})`;
+  const bound = sql`(${legacy}) UNION ALL (${pinnedReconcileKeysSql(owner, credentialKey, keysOnly)})`;
+  if (operation || credentialKey) return bound;
+  // Scope owner-wide recovery to existing causes only. The operation admission
+  // resolves live credentials and gates new work separately from transport.
+  return sql`${bound} UNION ALL (
+    SELECT c.account_id,c.system,c.scope_key,c.work_kind,c.credential_key,
+      ${keysOnly ? sql`NULL::text AS project_id` : sql`t.project_id,c.integration_id,NULL::jsonb AS credential_fingerprint`}
+    FROM (${owner}) e JOIN tasks t ON t.id=e.task_id
+    JOIN project_git_remotes r ON r.id=t.remote_id AND r.project_id=t.project_id
+    JOIN external_failure_causes c ON c.account_id=r.account_id AND c.project_id=t.project_id
+    WHERE ((e.effect_kind='result_publish' AND c.work_kind IN ('forge_publish:getPullRequest','forge_publish:findPullRequests','forge_publish:createPullRequest'))
+      OR (e.effect_kind='result_member_merge' AND c.work_kind LIKE 'forge_merge:%')
+      OR (e.effect_kind='pr_close' AND c.work_kind IN ('forge_publish:updatePullRequest','forge_publish:getPullRequest','forge_publish:findPullRequests')
+        AND EXISTS(SELECT 1 FROM forge_self_operations op WHERE op.id::text=e.payload#>>'{request,id}'
+          AND op.owner_key NOT LIKE 'pinned-pr-v1:reserved:%')))
+    AND ${pinnedPrCauseSql()})`;
 }
 /**
  * A local walk never issues a token. Its recorded key comes from the exact
@@ -207,7 +222,7 @@ const externalKind = sql`task_effects.effect_kind IN (${sql.join(
   sql`, `,
 )}) AND NOT ${pinnedArchiveEffectSql(sql`task_effects.effect_kind`, sql`task_effects.payload`)}`;
 /** Claims and demand exclude retained links; fresh causes are authoritative only at pre-I/O admission. */
-const pinnedTransport = sql`task_effects.effect_kind='result_publish' AND EXISTS (SELECT 1 FROM tasks pinned_owner WHERE pinned_owner.id=task_effects.task_id AND pinned_owner.remote_id IS NOT NULL)`;
+const pinnedTransport = sql`task_effects.effect_kind IN ('result_publish','pr_close','result_member_merge','repository_lineage_probe','provider_merge_reconcile') AND EXISTS (SELECT 1 FROM tasks pinned_owner WHERE pinned_owner.id=task_effects.task_id AND pinned_owner.remote_id IS NOT NULL)`;
 
 export function externalEffectSuppressedSql(): SQL<boolean> {
   return sql<boolean>`CASE WHEN ${pinnedTransport} THEN false WHEN ${externalKind} THEN (
@@ -278,6 +293,25 @@ export function externalEffectCoarseObservationSql(): SQL<boolean> {
     ), false)) ELSE false END`;
 }
 
+// Compare the retained provider generation, not a linked user's transport key.
+// The provider still resolves the current winner before every operation.
+function pinnedPrCauseSql() {
+  const slot = sql`CASE WHEN i.provider='github_app' THEN 'null' ELSE
+    '{"kid":'||to_json(s.kid)::text||',"secretId":'||to_json(s.id)::text||',"updatedAt":'||
+    to_json(to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))::text||'}' END`;
+  return sql`c.system=r.git_provider AND c.account_id=r.account_id AND c.project_id=t.project_id
+    AND c.scope_key='["pinned-pr",'||to_json(t.project_id)::text||','||to_json(r.id)::text||','||
+      to_json(regexp_replace(r.repo_url,'^http://','https://'))::text||','||to_json(r.forge_repo_id)::text||']'
+    AND c.work_kind IN ('forge_publish:getPullRequest','forge_publish:createPullRequest',
+      'forge_publish:findPullRequests','forge_publish:updatePullRequest','forge_merge:mergePullRequest','forge_merge:getPullRequest')
+    AND EXISTS (SELECT 1 FROM account_integrations i LEFT JOIN secrets s ON s.account_id=i.account_id
+      AND s.scope='account' AND s.scope_id=i.id AND s.bind_purpose='git-token' AND s.bind_label=''
+      WHERE i.id=c.integration_id AND i.account_id=r.account_id AND i.disabled_at IS NULL
+      AND c.credential_key='pinned-pr:'||encode(sha256(convert_to(
+        '['||to_json(CASE i.provider WHEN 'git_pat' THEN 'pat' WHEN 'github_app' THEN 'github_app' ELSE 'gitlab_bot' END)::text||
+        ','||to_json(i.id)::text||','||i.lifecycle_revision||','||i.access_revision||','||${slot}||']','UTF8')),'hex'))`;
+}
+
 /** Retained links are owner-wide on scalar publication, operation-specific for pinned transport. */
 export function recoveryLinkSql(effectId: SQL, causeId: SQL): SQL<boolean> {
   const repository = repositoryScopeKeySql({
@@ -289,7 +323,8 @@ export function recoveryLinkSql(effectId: SQL, causeId: SQL): SQL<boolean> {
     SELECT 1 FROM task_effects e JOIN tasks t ON t.id=e.task_id
     JOIN project_git_remotes r ON r.id=t.remote_id
     JOIN external_failure_causes c ON c.id=${causeId}
-    WHERE e.id=${effectId} AND e.effect_kind='result_publish'
+    WHERE e.id=${effectId} AND e.effect_kind IN ('result_publish','result_member_merge','pr_close','git_push','goal_reached_publish')
+      AND NOT coalesce((${pinnedPrCauseSql()}),false)
       AND (c.work_kind <> 'forge_publish:push' OR c.scope_key <> ${repository}
         OR c.system <> r.git_provider OR c.credential_key IS DISTINCT FROM coalesce((
           SELECT p.credential_identity->>'key' FROM git_push_requests p
@@ -362,6 +397,7 @@ export function externalEffectRecordedKeySql(
         AND r.forge_repo_id = ee.payload->'bound'->'repositoryOwner'->>'repositoryId'
       WHERE ee.id = ${effectId}
         AND NOT ${pinnedArchiveEffectSql(sql`ee.effect_kind`, sql`ee.payload`)}
+        AND (et.remote_id IS NULL OR pinned.bound)
       `
     } LIMIT 1) ep
     JOIN (VALUES ${sql.join(
