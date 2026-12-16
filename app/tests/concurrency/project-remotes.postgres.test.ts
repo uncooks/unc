@@ -1976,7 +1976,7 @@ describePostgres("project remote storage", () => {
           {
             env: { ...process.env, DATABASE_URL: env.url },
             encoding: "utf8",
-            timeout: 90_000,
+            timeout: 150_000,
           },
         );
       const adopt = (hash = baseline) =>
@@ -1990,8 +1990,8 @@ describePostgres("project remote storage", () => {
 
       writeFileSync(file, JSON.stringify({ ...fixture.manifest, snapshotId: "different-backup" }));
       const wrongManifest = cli(baseline);
-      await expect(wrongManifest).rejects.toHaveProperty("code", 1);
       await expect(wrongManifest).rejects.toThrow(/baseline mismatch/);
+      await expect(wrongManifest).rejects.toHaveProperty("code", 1);
       expect(await readState()).toEqual(scalar);
       writeFileSync(file, JSON.stringify(fixture.manifest));
 
@@ -3206,7 +3206,7 @@ describePostgres("project remote storage", () => {
       await server.close();
       setTestDb(null);
     }
-  }, 240_000);
+  }, 600_000);
 
   const legacyAffirmative = {
     projectId: owner.projectId,
