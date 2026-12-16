@@ -287,6 +287,15 @@ async function listInstallationRepositoryObjects(
       signal,
     });
   } catch (error) {
+    // A definitive refusal of the sole held request accounts for zero rows.
+    // A lost or undecodable inventory cannot make the same assertion.
+    if (
+      observer &&
+      error instanceof GithubOperationFailedError &&
+      error.reason === "http" &&
+      (error.status === 401 || error.status === 403)
+    )
+      await observer.observe([]);
     if (!progress.harvested && observations.length === 0) throw error;
     throw new GithubPartialRepositoryListError(
       error instanceof GithubOperationFailedError

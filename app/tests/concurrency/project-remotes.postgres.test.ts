@@ -3903,7 +3903,7 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it.each(["crash", "dropped reply", "no ready runtime"])(
+  it.each(["crash", "dropped reply", "no ready runtime", "disconnect after identity"] as const)(
     "distinguishes unsent and interrupted bot reads across restart and omission on the effective port: %s",
     async (failure) => {
       const { db } = first;
@@ -3951,11 +3951,18 @@ describePostgres("project remote storage", () => {
       if (failure === "no ready runtime") {
         expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 0 });
         await expect(release()).rejects.toThrow();
-      } else if (failure === "dropped reply") {
-        const replica = await activationReplica(transfer, true);
+      } else if (failure === "dropped reply" || failure === "disconnect after identity") {
+        const replica = await activationReplica(transfer, failure);
         try {
-          expect(await replica.scan(scan)).toMatchObject({ status: "incomplete", unresolved: 1 });
-          expect(replica.ops.some((op) => op.type === "gitlabBotCoverage")).toBe(true);
+          const dispatched = failure === "dropped reply";
+          expect(await replica.scan(scan)).toMatchObject({
+            status: "incomplete",
+            unresolved: dispatched ? 1 : 0,
+          });
+          expect(replica.ops.map((op) => op.type)).toEqual(
+            dispatched ? ["gitlabBotIdentity", "gitlabBotCoverage"] : ["gitlabBotIdentity"],
+          );
+          await expect(release()).rejects.toThrow();
         } finally {
           await replica.close();
         }
@@ -3969,7 +3976,7 @@ describePostgres("project remote storage", () => {
       }
       pin = await freezeObservers(db, directory, transfer, original);
       vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
-      if (failure === "no ready runtime") {
+      if (failure === "no ready runtime" || failure === "disconnect after identity") {
         const replica = await activationReplica(transfer);
         try {
           expect(await replica.scan(scan)).toMatchObject({ status: "complete", unresolved: 0 });
@@ -4072,6 +4079,9 @@ describePostgres("project remote storage", () => {
           fetch: (url) =>
             Promise.resolve().then(() => {
               requests.push(url);
+              if (mode === "unauthorized") return new Response(null, { status: 401 });
+              if (mode === "forbidden") return new Response(null, { status: 403 });
+              if (mode === "truncated") return new Response('{"repositories":[');
               if (mode === "duplicate")
                 return Response.json({
                   total_count: 2,
@@ -4185,6 +4195,22 @@ describePostgres("project remote storage", () => {
       await release();
       await restart();
       expect(pin.observers[0]).toMatchObject({ lastReportedSize: 0 });
+      for (const refusal of ["unauthorized", "forbidden"]) {
+        mode = refusal;
+        expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 0 });
+        await expect(release()).rejects.toThrow();
+        mode = "empty";
+        expect(await scan()).toMatchObject({ status: "complete", unresolved: 0 });
+        await release();
+        await restart();
+      }
+      mode = "truncated";
+      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+      mode = "unauthorized";
+      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+      mode = "empty";
+      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+      await expect(release()).rejects.toThrow();
       mode = "full";
       expect(await scan()).toMatchObject({ status: "complete" });
       await release();
@@ -4232,7 +4258,10 @@ describePostgres("project remote storage", () => {
     }
   }
 
-  async function activationReplica(transfer: object, dropCoverage = false) {
+  async function activationReplica(
+    transfer: object,
+    failure?: "dropped reply" | "disconnect after identity",
+  ) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
     const presence = {
@@ -4272,7 +4301,7 @@ describePostgres("project remote storage", () => {
         } finally {
           ready.mockRestore();
         }
-        if (dropCoverage && command.op.type === "gitlabBotCoverage")
+        if (failure === "dropped reply" && command.op.type === "gitlabBotCoverage")
           throw new CommandAckLostError({
             runtimeId,
             commandId,
@@ -4305,6 +4334,14 @@ describePostgres("project remote storage", () => {
         });
         await transport.start();
         await client.start();
+        if (failure === "disconnect after identity") {
+          const send = client.send.bind(client);
+          vi.spyOn(client, "send").mockImplementationOnce(async (request) => {
+            const ack = await send(request);
+            installRuntimeReplicaPort(undefined);
+            return ack;
+          });
+        }
         installRuntimeReplicaPort(client);
         try {
           return await work();
