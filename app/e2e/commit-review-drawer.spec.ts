@@ -2187,7 +2187,6 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       projectId,
       ...sibling,
     });
-    await client.e2e.historicalBranchFixture.mutate({ kind: "scalar", projectId, ...sibling });
 
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);

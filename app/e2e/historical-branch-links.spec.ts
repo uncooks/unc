@@ -10,7 +10,7 @@ import {
 import superjson from "superjson";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
-import { waitForDurableTask } from "./helpers/cache-first";
+import { waitForCheckpointedTask } from "./helpers/cache-first";
 import { loginViaApi, signInThroughForm } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
@@ -284,9 +284,20 @@ async function showSidebar(page: Page, mobile: boolean) {
   await expect(sidebarBranch(page)).toBeVisible();
 }
 
+/**
+ * A tap on a touch-device tooltip trigger first reveals its tooltip and
+ * swallows the click; the second tap activates the row.
+ */
 async function activate(row: Locator, mobile: boolean) {
-  if (mobile) await row.tap();
-  else await row.click();
+  if (!mobile) {
+    await row.click();
+    return;
+  }
+  if ((await row.getAttribute("data-slot")) === "tooltip-trigger") {
+    await row.tap();
+    await expect(row.page().locator('[data-slot="tooltip-content"]')).toBeVisible();
+  }
+  await row.tap();
 }
 
 /** No branch anchor anywhere, and no stored branch URL left in the document. */
@@ -351,6 +362,8 @@ async function expectHeldReplyDropped(
   forge: Awaited<ReturnType<typeof forgeRoutes>>,
   row: Locator,
   invalidate: () => Promise<void>,
+  /** False while the page is held mid-navigation, where no locator resolves. */
+  pageSettles = true,
 ) {
   const opened = page.context().waitForEvent("page");
   await row.click();
@@ -360,7 +373,7 @@ async function expectHeldReplyDropped(
   await expect.poll(() => tab.isClosed()).toBe(true);
   await hold.answer(route, VERIFIED_URL);
   expect(forge.hits).toEqual([]);
-  await expect(page.getByText(DENIED)).toHaveCount(0);
+  if (pageSettles) await expect(page.getByText(DENIED)).toHaveCount(0);
 }
 
 for (const mobile of [false, true]) {
@@ -378,7 +391,6 @@ for (const mobile of [false, true]) {
       // The project has moved on: a sibling is the default and the current
       // repository, while the task stays pinned to A.
       await s.fixture({ kind: "sibling-default", projectId: s.projectId, ...SIBLING });
-      await s.fixture({ kind: "scalar", projectId: s.projectId, ...SIBLING });
       const sidebar = await s.push("none", "a");
       const v35 = await s.push("v35", "b");
       const forge = await forgeRoutes(page.context());
@@ -438,12 +450,6 @@ for (const mobile of [false, true]) {
         kind: "replace",
         projectId: s.projectId,
         remoteId: s.remoteId,
-        forgeRepoId: "303",
-      });
-      await s.fixture({
-        kind: "scalar",
-        projectId: s.projectId,
-        repoUrl: A.repoUrl,
         forgeRepoId: "303",
       });
       const forge = await forgeRoutes(page.context());
@@ -506,7 +512,14 @@ for (const mobile of [false, true]) {
       const forge = await forgeRoutes(page.context());
       await openTask(page, s.taskId, mobile);
       await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
-      await waitForDurableTask(page, s.taskId);
+      await waitForCheckpointedTask(page, s.taskId);
+      await expect
+        .poll(async () =>
+          (await readTaskEventRows(page)).some(
+            (r) => r.taskId === s.taskId && r.eventId === v35.eventId,
+          ),
+        )
+        .toBe(true);
 
       // The journal row as a client that cached the v35 payload would hold it.
       const rows = await readTaskEventRows(page);
@@ -600,18 +613,20 @@ test.describe("historical branch links — desktop lifecycle", () => {
 
     await page.getByRole("button", { name: "Git actions" }).click();
     await expect(page.getByRole("menuitem", { name: "Fetch" })).toBeVisible();
+    const fetchItem = await page.getByRole("menuitem", { name: "Fetch" }).elementHandle();
+    const branch = await sidebarBranch(page).elementHandle();
     const before = posts.length;
-    await page.evaluate(() => {
-      const fetchItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-        (item) => item.textContent.trim() === "Fetch",
-      );
-      const branch = document.querySelector<HTMLElement>(
-        '[data-testid="sidebar-historical-branch"]',
-      );
-      if (!fetchItem || !branch) throw new Error("controls missing");
-      fetchItem.click();
-      branch.click();
-    });
+    // Both clicks in one task: the Fetch mutation is queued for batching first.
+    await page.evaluate(
+      ([fetchControl, branchControl]) => {
+        if (!(fetchControl instanceof HTMLElement) || !(branchControl instanceof HTMLElement)) {
+          throw new Error("controls missing");
+        }
+        fetchControl.click();
+        branchControl.click();
+      },
+      [fetchItem, branch] as const,
+    );
     await expect.poll(() => posts.length - before).toBe(2);
     expect([...posts.slice(before)].sort((x, y) => x.path.localeCompare(y.path))).toEqual([
       { path: RESOLVER, batched: false },
@@ -636,7 +651,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
     const other = await s.client.task.create.mutate({
       projectId: s.projectId,
       workflowId: s.workflowId,
-      slug: `task-histbranch-other-${uniqueSuffix()}`,
+      slug: `other-${uniqueSuffix()}`,
       title: "Another task",
       content: "Elsewhere",
       requirePlanApproval: false,
@@ -710,12 +725,12 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await s.runtime.close();
   });
 
-  test("[simulated reply] with the project's repository cleared, the retained branch stays and opens through the resolver", async ({
+  test("[simulated reply] with A retired and no repository left, the retained branch stays and opens through the resolver", async ({
     page,
   }) => {
     const s = await scenario(page, seed);
     const pushed = await s.push("none", "a");
-    await s.fixture({ kind: "scalar", projectId: s.projectId, repoUrl: null, forgeRepoId: null });
+    await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
     const forge = await forgeRoutes(page.context());
     const hold = await holdResolver(page);
     await openTask(page, s.taskId, false);
@@ -751,15 +766,23 @@ test.describe("historical branch links — desktop lifecycle", () => {
       await loginHeld;
       await route.continue().catch(() => undefined);
     });
-    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
-      await page.context().clearCookies();
-      // Any RPC now answers UNAUTHORIZED.
-      await page.getByRole("button", { name: "Git actions" }).click();
-      await page.getByRole("menuitem", { name: "Fetch" }).click();
-      await expect.poll(() => loginRequested).toBe(true);
-    });
+    await expectHeldReplyDropped(
+      page,
+      hold,
+      forge,
+      sidebarBranch(page),
+      async () => {
+        await page.context().clearCookies();
+        // Any RPC now answers UNAUTHORIZED.
+        await page.getByRole("button", { name: "Git actions" }).click();
+        await page.getByRole("menuitem", { name: "Fetch" }).click();
+        await expect.poll(() => loginRequested).toBe(true);
+      },
+      false,
+    );
     releaseLogin();
     await page.waitForURL(/\/login\?/);
+    await expect(page.getByText(DENIED)).toHaveCount(0);
     await s.runtime.close();
   });
 

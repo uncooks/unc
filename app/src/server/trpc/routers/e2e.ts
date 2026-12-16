@@ -5701,10 +5701,9 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           forgeRepoId: z.string().min(1),
         }),
         z.strictObject({
-          kind: z.literal("scalar"),
+          kind: z.literal("retire"),
           projectId: z.string().min(1),
-          repoUrl: z.url().nullable(),
-          forgeRepoId: z.string().min(1).nullable(),
+          remoteId: z.string().min(1),
         }),
         z.strictObject({ kind: z.literal("access-signal"), projectId: z.string().min(1) }),
       ]),
@@ -5903,11 +5902,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           await publishProjectChanged(ctx.db, project.id);
           return { remoteId: replacement.id };
         }
-        case "scalar": {
-          await ctx.db
-            .update(projects)
-            .set({ repoUrl: input.repoUrl, forgeRepoId: input.forgeRepoId })
-            .where(eq(projects.id, project.id));
+        case "retire": {
+          const remote = await pinnedRemote(input.remoteId);
+          await ctx.db.transaction(async (tx) => {
+            const target = { ...owner, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+          });
           await publishProjectChanged(ctx.db, project.id);
           return { ok: true };
         }

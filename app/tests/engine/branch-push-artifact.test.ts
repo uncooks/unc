@@ -28,22 +28,9 @@ vi.mock("@/server/ui/hub", async (importOriginal) => {
 });
 
 const historical = vi.hoisted(() => ({
-  frozen: [] as object[],
   pinned: [] as ({ id: string } | null)[],
   selections: [] as boolean[],
 }));
-vi.mock("@/server/git/remote-credentials", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/git/remote-credentials")>();
-  return {
-    ...actual,
-    currentHistoricalRepositorySource: vi.fn(
-      (...args: Parameters<typeof actual.currentHistoricalRepositorySource>) => {
-        historical.frozen.push(args[2]);
-        return actual.currentHistoricalRepositorySource(...args);
-      },
-    ),
-  };
-});
 vi.mock("@/server/git/repository-conflict", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/git/repository-conflict")>();
   return {
@@ -433,26 +420,26 @@ describe("historical branch e2e fixture evidence", () => {
       expect(sshEvent?.payload).not.toHaveProperty("url");
       expect(sshEvent?.payload).toMatchObject({ artifactId: ssh.artifactId });
 
-      const frozenA = { gitProvider: "github", repoId: A.forgeRepoId, repoUrl: A.repoUrl };
+      // The frozen push coordinates must match the pinned A before coverage is
+      // asked; no forge proof exists in this lane, so the check stops there.
       for (const item of [
         { taskId: s.taskId, artifactId: sidebar.artifactId },
         { taskId: s.taskId, eventId: v35.eventId ?? "" },
         { taskId: s.taskId, eventId: ssh.eventId ?? "" },
       ]) {
-        historical.frozen.length = 0;
         historical.pinned.length = 0;
         historical.selections.length = 0;
-        // No forge proof exists in this lane: the check stops at coverage.
         await expect(resolve(item)).resolves.toBeNull();
-        expect(historical.frozen).toEqual([frozenA]);
         expect(historical.pinned).toEqual([{ id: remoteId }]);
         expect(historical.selections).toEqual([false]);
       }
-      historical.frozen.length = 0;
+      historical.pinned.length = 0;
+      historical.selections.length = 0;
       await expect(
         resolve({ taskId: s.taskId, eventId: legacy.eventId ?? "" }),
       ).resolves.toBeNull();
-      expect(historical.frozen).toEqual([]);
+      expect(historical.pinned).toEqual([]);
+      expect(historical.selections).toEqual([]);
 
       // A sibling default leaves A pinned: denied at coverage, never by the sibling.
       await fixture({

@@ -476,7 +476,7 @@ What is proven, and how:
   engine writes: a pinned remote A, a succeeded push request and its
   `branch-pushed` artifact on the same DB clock, and the event in its v35, SSH
   or legacy shape. It also drives sibling default, same-path replacement,
-  scalar repository and access-signal transitions. A PGlite test runs the real
+  retirement and access-signal transitions. A PGlite test runs the real
   resolver on that evidence. The sidebar, v35 and SSH evidence reaches the
   repository check with A's coordinates and the legacy event does not. A
   sibling default stops at coverage, and a same-path replacement is refused by
