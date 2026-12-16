@@ -204,6 +204,7 @@ import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { PROVIDER_RECEIPT_RECONCILE_REVIVED } from "@/server/engine/results/provider-merge-binding-repair";
 import {
   createProviderMergeBindingRepairJob,
+  dueWorkTime,
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { registeredDueWorkJobs } from "@/server/scheduler/due-work";
@@ -2271,17 +2272,28 @@ describe("drainRetentionJobs", () => {
       creationProvenance: "fixture",
     });
     vi.mocked(cleanupTaskWorktrees).mockClear();
+    const now = await dueWorkTime(db);
 
-    const summary = await drainRetentionJobs(db);
+    const summary = await drainRetentionJobs(db, now);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    expect(cleanupTaskWorktrees).toHaveBeenCalledWith(
-      db,
-      s.taskId,
-      expect.any(String),
-      expect.any(Object),
-    );
+    const cleanupOptions = vi.mocked(cleanupTaskWorktrees).mock.calls[0]?.[3];
+    const beforeCleanup = cleanupOptions?.beforeCleanup;
+    const token = cleanupOptions?.retentionClaim?.token;
+    expect(beforeCleanup).toBeTypeOf("function");
+    expect(token).toMatch(/\S/);
+    // Permanent cleanup uses exact runtime owners, not the project's scalar repository.
+    expect(cleanupTaskWorktrees).toHaveBeenCalledExactlyOnceWith(db, s.taskId, null, {
+      deleteAllUploads: true,
+      purgeSessions: true,
+      beforeCleanup,
+      retentionClaim: {
+        ownerTaskId: s.taskId,
+        token,
+        clock: now,
+      },
+    });
     const [preserved] = await db
       .select()
       .from(documents)
