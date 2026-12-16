@@ -871,44 +871,46 @@ async fn branch_spawns_record_their_parent_as_upstream() {
     let repo_url = origin.path().to_str().unwrap();
     git_output(origin.path(), &["branch", "release"]);
     let repos = tempfile::tempdir().unwrap();
-    let bare = unc_runtime::repo::ensure_bare_clone(repos.path(), repo_url, "", None).unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
 
     // An origin start tracks the remote parent, regardless of branch.autoSetupMerge.
     let coordinator = AgentId::new("upstream-coordinator");
-    engine
-        .handle_command(branch_spawn_command(
-            &coordinator,
-            repo_url,
-            "task/coordinator",
-            false,
-            false,
-            None,
-        ))
-        .await
-        .unwrap();
-    let path = spawned_worktree_path(&mut signals, &coordinator).await;
+    let path = checkout_path(
+        &spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(
+                &coordinator,
+                repo_url,
+                "task/coordinator",
+                false,
+                false,
+                None,
+            ),
+        )
+        .await,
+    );
     assert_eq!(
         git_output(&path, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
         "refs/remotes/origin/release"
     );
 
     // A local start tracks the local parent (the clone copied `release`).
+    let bare = std::path::PathBuf::from(git_output(
+        &path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
     assert!(unc_runtime::worktree::branch_ref_exists(&bare, "release"));
     let child = AgentId::new("upstream-child");
-    engine
-        .handle_command(branch_spawn_command(
-            &child,
-            repo_url,
-            "task/child",
-            true,
-            false,
-            None,
-        ))
-        .await
-        .unwrap();
-    let path = spawned_worktree_path(&mut signals, &child).await;
+    let path = checkout_path(
+        &spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(&child, repo_url, "task/child", true, false, None),
+        )
+        .await,
+    );
     assert_eq!(
         git_output(&path, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
         "refs/heads/release"

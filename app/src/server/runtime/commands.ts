@@ -9,6 +9,7 @@ import {
 } from "./dispatch-policy";
 import type { GitAuthScheme, ResolvedGitCredential } from "@/server/git/credentials";
 import type {
+  LegacyPark,
   VerifiedGitRepository,
   VerifiedRepositoryOwner,
 } from "@/server/git/verified-repository-owner";
@@ -212,7 +213,7 @@ export function opencodeAuthCommand(
 export const OPENCODE_AUTH_TIMEOUT_MS = 60_000;
 
 export interface GitConfigInput {
-  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
+  legacyPark?: LegacyPark;
   /** Required at wire dispatch; retained inputs may predate ownership evidence. */
   verifiedOwner?: VerifiedRepositoryOwner;
   repoUrl: string;

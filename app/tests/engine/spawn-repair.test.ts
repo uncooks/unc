@@ -1,3 +1,5 @@
+import { seedVerifiedGitTaskAgents, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import { sealTestSecret } from "../helpers/secrets";
 import { insertProjectRemote } from "@/server/git/project-remotes";
@@ -39,7 +41,7 @@ import { markRuntimeReady } from "@/server/runtime/connection";
 /* eslint-disable @typescript-eslint/no-restricted-types --
    The atomicity spec proxies `db.transaction`, whose callback result is opaque
    until it is narrowed against the owned-delivery shape. */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { ulid } from "ulid";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -428,6 +430,24 @@ async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
     candidate === runtimeId ? sessionAuthority(runtimeId, "spawn-repair-connection", 1) : null,
   );
   const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+  await seedVerifiedGitTaskAgents(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    if (
+      this.repository.repoUrl !== FIXTURE_GIT_ROUTE.repoUrl ||
+      this.repository.provider !== FIXTURE_GIT_ROUTE.verifiedOwner.provider
+    )
+      throw new Error("Unexpected spawn repair repository");
+    return Promise.resolve({
+      gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      defaultBranch: "main",
+      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    });
+  });
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   await db.update(runtimes).set({ accountId: s.accountId }).where(eq(runtimes.id, runtimeId));
   if (!s.worker) throw new Error("need a worker");
   // The exact shape from the incident: no runtime pin, no session to resume,
