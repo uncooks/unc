@@ -211,6 +211,72 @@ fn forge_refs(forge: &TestForge, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn deleted_source_lineage_uses_exact_pre_squash_request_object() {
+    use crate::types::GitProviderKind;
+    for (provider, namespace) in [
+        (GitProviderKind::Github, "pull"),
+        (GitProviderKind::Gitlab, "merge-requests"),
+    ] {
+        let forge = TestForge::start(ForgeOptions::default());
+        let initial = seed_repo(&forge, "repo");
+        let remote = forge.repo_path("repo");
+        let origin = git2::Repository::open_bare(&remote).unwrap();
+        origin
+            .reference(
+                "refs/heads/work",
+                git2::Oid::from_str(&initial).unwrap(),
+                false,
+                "fixture",
+            )
+            .unwrap();
+        let submitted = commit_on(&remote, "work", "submitted");
+        let (_dir, bare) = runtime_clone(&forge, "repo");
+        let tip = commit_on(&remote, "work", "advanced");
+        let squash = commit_on(&remote, "main", "squash");
+        let target = git2::Oid::from_str(&tip).unwrap();
+        origin
+            .reference(
+                &format!("refs/{namespace}/3/head"),
+                target,
+                false,
+                "fixture",
+            )
+            .unwrap();
+        origin
+            .find_reference("refs/heads/work")
+            .unwrap()
+            .delete()
+            .unwrap();
+        let url = forge.url("repo");
+        fetch(&bare, &url, &token(), FAST).result.unwrap();
+        let local = git2::Repository::open_bare(&bare).unwrap();
+        assert!(local.find_commit(target).is_err());
+        let from = git2::Oid::from_str(&submitted).unwrap();
+        assert!(!local
+            .graph_descendant_of(git2::Oid::from_str(&squash).unwrap(), from)
+            .unwrap());
+        assert!(
+            ensure_request_head(&bare, &url, &token(), provider, 3, &"e".repeat(40), None).is_err()
+        );
+        ensure_request_head(&bare, &url, &token(), provider, 3, &tip, None).unwrap();
+        assert!(local.graph_descendant_of(target, from).unwrap());
+        assert_eq!(
+            local.refname_to_id("refs/unc/request-heads/3").unwrap(),
+            target
+        );
+        origin
+            .find_reference(&format!("refs/{namespace}/3/head"))
+            .unwrap()
+            .delete()
+            .unwrap();
+        ensure_request_head(&bare, &url, &token(), provider, 3, &tip, None).unwrap();
+        assert!(
+            ensure_request_head(&bare, &url, &token(), provider, 3, &"f".repeat(40), None).is_err()
+        );
+    }
+}
+
+#[test]
 fn single_ref_fetch_updates_only_requested_tracking_branch_without_tags() {
     let forge = TestForge::start(ForgeOptions::default());
     let initial = seed_repo(&forge, "repo");

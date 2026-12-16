@@ -1,4 +1,5 @@
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
+import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { inArray, sql, type SQL } from "drizzle-orm";
 import {
   integrationOutbox,
@@ -66,6 +67,10 @@ const idList = (taskIds: string[]) =>
     taskIds.map((id) => sql`${id}`),
     sql`, `,
   );
+
+export function pendingTaskRequestSql(taskIds: string[]) {
+  return sql`exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})`;
+}
 
 /**
  * Cleanup-gate statement 1: the full inspection's lock set (project, parent-first
@@ -193,6 +198,7 @@ export async function renewThroughCleanupGate(
         WHERE n.id IS NOT NULL AND n.id NOT IN (${ids})
       )
       AND (SELECT unpinned FROM pins)
+      AND NOT ${pendingTaskRequestSql(taskIds)}
       AND NOT EXISTS (
         SELECT 1 FROM ${providerEventReceipts}
         WHERE ${inArray(providerEventReceipts.taskId, taskIds)} AND ${receiptBlocksSql(at)}

@@ -1,4 +1,3 @@
-import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
   externalCauseGate,
   withExternalCause,
@@ -26,7 +25,7 @@ import {
   settlePinnedRequest,
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
-import { prMarker } from "./pinned-pr-key";
+import { prMarker, pinnedPrCauseCoordinates } from "./pinned-pr-key";
 
 // Inspect-only Result may use proven evidence, never turn an inconclusive
 // observation into a failure of the reached owner's publication.
@@ -51,24 +50,26 @@ export async function pinnedAction<T>(
   const admission = await externalCauseGate(
     db,
     {
-      accountId: a.accountId,
-      system: a.provider,
-      scopeKey: JSON.stringify(["pinned-pr", a.projectId, a.remoteId, a.repoUrl, a.forgeRepoId]),
-      credentialKey:
-        "pinned-pr:" +
-        hashTaskStatePayload([
-          a.kind,
-          a.integrationId,
-          a.lifecycleRevision,
-          a.accessRevision,
-          a.slot,
-        ]),
+      ...pinnedPrCauseCoordinates(a),
       workKind:
         name === "request_reviewers"
           ? "forge_review_request:request_reviewers"
-          : "forge_publish:" + name,
+          : (f.owner.producer.kind === "member" ? "forge_merge:" : "forge_publish:") + name,
     },
-    { projectId: a.projectId, integrationId: a.integrationId },
+    {
+      projectId: a.projectId,
+      integrationId: a.integrationId,
+      ...(f.owner.producer.effect
+        ? {
+            owner: {
+              workKind: "task_effects" as const,
+              workId: f.owner.producer.effect.id,
+              taskId: f.owner.taskId,
+            },
+            scopedOwnerLink: true,
+          }
+        : {}),
+    },
   );
   try {
     const result = await withExternalCause(admission, () =>
@@ -112,7 +113,7 @@ function valid(f: PinnedFence, pr: CreatePullRequestResult) {
   );
 }
 
-async function inspect(
+export async function inspect(
   db: AppDb,
   f: PinnedFence,
   expected: { id?: string; number: number; url: string; operationId?: string },
@@ -133,7 +134,7 @@ async function inspect(
     : null;
 }
 
-async function recover(db: AppDb, f: PinnedFence, operationId: string) {
+export async function recover(db: AppDb, f: PinnedFence, operationId: string) {
   const candidates = await pinnedAction(db, f, { operationId }, "findPullRequests", (p) =>
     p.recoverBranch(f.owner.headBranch),
   );
@@ -190,6 +191,22 @@ export function pinnedBody(id: string, body: string) {
   let end = Math.min(bytes.length, 65536);
   while (end < bytes.length && ((bytes[end] ?? 0) & 192) === 128) end--;
   return bytes.toString("utf8", 0, end);
+}
+
+export async function inspectLinkedRequest(db: AppDb, f: PinnedFence, number: number) {
+  const o = f.owner;
+  if (!("headSha" in o) || o.producer.kind !== "result") return null;
+  const status = await pinnedAction(db, f, { number }, "getPullRequest", (provider) =>
+    provider.getPullRequestStatus({ number }),
+  );
+  return valid(f, status) &&
+    status.number === number &&
+    status.headBranch === o.headBranch &&
+    status.targetBranch === o.baseBranch &&
+    status.state === "open" &&
+    status.headSha.toLowerCase() === o.headSha
+    ? status
+    : null;
 }
 
 export type PinnedOutcome =

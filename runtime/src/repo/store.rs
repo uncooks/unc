@@ -111,6 +111,9 @@ pub struct StoreOwnerMarker {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct QuarantineMarker {
+    /// Only an isolated replacement may be released by restoring the exact original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced: Option<StoreOwnerMarker>,
     version: u8,
     bucket: String,
     endpoint_keys: BTreeSet<String>,
@@ -136,6 +139,8 @@ pub struct PartialUnlinkProof {
     /// Path relative to the admitted volume (begins with worktrees or agents).
     pub workspace_relative: PathBuf,
     pub workspace_identity: Inode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_identity: Option<Inode>,
     pub store: StoreOwnerMarker,
 }
 
@@ -507,7 +512,7 @@ impl RepoStore {
                 .directory_identity(&self.layout(bucket).bare_relative())?
                 .is_some()
             {
-                return Err(invalid("Git store has no offline ownership proof"));
+                return Err(invalid("Git store has no verified ownership proof"));
             }
             return Ok(None);
         };
@@ -537,7 +542,7 @@ impl RepoStore {
                     .directory_identity(&Path::new("worktrees").join(layout.bucket()))?
                     .is_some()
             {
-                return Err(invalid("Git store has no offline ownership proof"));
+                return Err(invalid("Git store has no verified ownership proof"));
             }
             return Ok(None);
         };
@@ -556,10 +561,7 @@ impl RepoStore {
             // Only a confirmed conflicting structural witness is durable;
             // transient I/O errors deny access without rewriting authority.
             if error.kind() == io::ErrorKind::InvalidData {
-                self.write_quarantine(
-                    layout.bucket(),
-                    BTreeSet::from([binding.endpoint_key().into()]),
-                )?;
+                self.quarantine_conflict(&marker, &bare, binding.endpoint_key())?;
             }
             return Err(error);
         }
@@ -833,6 +835,11 @@ impl RepoStore {
             let bare = match self.root.child(&layout.bare_relative(), false) {
                 Ok(bare) => bare,
                 Err(_) if index.quarantined.contains(bucket) => continue,
+                Err(_) if !marked.contains(bucket) => {
+                    index.unproven.insert(bucket.into());
+                    index.quarantined.insert(bucket.into());
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let origin_url = match sole_origin(&bare) {
@@ -850,6 +857,11 @@ impl RepoStore {
                     index.unproven.insert(bucket.into());
                     continue;
                 }
+                Err(_) if !marked.contains(bucket) => {
+                    index.unproven.insert(bucket.into());
+                    index.quarantined.insert(bucket.into());
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let key = stored_endpoint_key(&origin_url)?;
@@ -857,9 +869,8 @@ impl RepoStore {
             if let Some(marker) = self.owner_marker(bucket)? {
                 if marker.endpoint_key != key || self.check_marker(&layout, &bare, &marker).is_err()
                 {
-                    let keys = BTreeSet::from([key, marker.endpoint_key]);
                     if repair {
-                        self.write_quarantine(bucket, keys)?;
+                        self.quarantine_conflict(&marker, &bare, &key)?;
                     }
                     index.quarantined.insert(bucket.into());
                 }
@@ -889,7 +900,51 @@ impl RepoStore {
                 }
             }
         }
+        if repair {
+            for bucket in index.quarantined.clone() {
+                let Some(q) = self.quarantine_marker(&bucket)? else {
+                    continue;
+                };
+                let Some(marker) = q.displaced else { continue };
+                if marker.bucket == bucket
+                    && q.endpoint_keys == BTreeSet::from([marker.endpoint_key.clone()])
+                    && index.by_endpoint.get(&marker.endpoint_key)
+                        == Some(&BTreeSet::from([bucket.clone()]))
+                    && self.restored(&marker)?
+                {
+                    index.quarantined.remove(&bucket);
+                }
+            }
+        }
         Ok(index)
+    }
+
+    fn restored(&self, marker: &StoreOwnerMarker) -> io::Result<bool> {
+        let _lock = self.lock("quarantine.lock")?;
+        let bucket = &marker.bucket;
+        let layout = self.layout(bucket);
+        if self
+            .quarantine_marker(bucket)?
+            .and_then(|q| q.displaced)
+            .as_ref()
+            != Some(marker)
+            || self.owner_marker(bucket)?.as_ref() != Some(marker)
+        {
+            return Ok(false);
+        }
+        let Ok(bare) = self.root.child(&layout.bare_relative(), false) else {
+            return Ok(false);
+        };
+        if self.check_marker(&layout, &bare, marker).is_err()
+            || self.validate_registrations(&layout, &bare, marker).is_err()
+        {
+            return Ok(false);
+        }
+        self.private.remove_regular(&quarantine_path(bucket))?;
+        self.private
+            .child(Path::new("quarantine"), false)?
+            .sync_directory()?;
+        Ok(true)
     }
 
     fn owner_marker(&self, bucket: &str) -> io::Result<Option<StoreOwnerMarker>> {
@@ -918,15 +973,46 @@ impl RepoStore {
         Ok(marker)
     }
 
-    fn write_quarantine(&self, bucket: &str, mut keys: BTreeSet<String>) -> io::Result<()> {
+    fn quarantine_conflict(
+        &self,
+        marker: &StoreOwnerMarker,
+        bare: &PinnedRoot,
+        key: &str,
+    ) -> io::Result<()> {
+        let displaced = (marker.bare_identity != bare.identity()?
+            && marker.volume_identity == self.root.identity()?
+            && marker.endpoint_key == key
+            && sole_origin(bare).is_ok_and(|url| url == marker.origin_url))
+        .then(|| marker.clone());
+        self.record_quarantine(
+            &marker.bucket,
+            BTreeSet::from([key.into(), marker.endpoint_key.clone()]),
+            displaced,
+        )
+    }
+
+    fn write_quarantine(&self, bucket: &str, keys: BTreeSet<String>) -> io::Result<()> {
+        self.record_quarantine(bucket, keys, None)
+    }
+
+    fn record_quarantine(
+        &self,
+        bucket: &str,
+        mut keys: BTreeSet<String>,
+        mut displaced: Option<StoreOwnerMarker>,
+    ) -> io::Result<()> {
         let _lock = self.lock("quarantine.lock")?;
         if let Some(existing) = self.quarantine_marker(bucket)? {
+            if existing.displaced != displaced {
+                displaced = None;
+            }
             keys.extend(existing.endpoint_keys);
         }
         write_json(
             &self.private,
             &quarantine_path(bucket),
             &QuarantineMarker {
+                displaced,
                 version: 1,
                 bucket: bucket.into(),
                 endpoint_keys: keys,
@@ -960,11 +1046,28 @@ impl RepoStore {
         binding: &RepoBinding,
         frozen_repo_url: &str,
     ) -> io::Result<LegacyPreflightResult> {
+        let _lock = self.lock("volume.lock")?;
+        let (candidate, worktree_paths) =
+            self.legacy_candidate(bucket, binding, frozen_repo_url)?;
+        let marker = candidate.marker;
+        write_json(&self.private, &owner_path(bucket), &marker)?;
+        self.refresh()?;
+        Ok(LegacyPreflightResult {
+            marker,
+            worktree_paths,
+        })
+    }
+
+    fn legacy_candidate(
+        &self,
+        bucket: &str,
+        binding: &RepoBinding,
+        frozen_repo_url: &str,
+    ) -> io::Result<(ResolvedRepo, Vec<PathBuf>)> {
         validate_bucket(bucket)?;
         if bucket.starts_with(KEY_PREFIX) {
             return Err(invalid("a keyed Git store cannot be adopted as legacy"));
         }
-        let _lock = self.lock("volume.lock")?;
         let index = self.refresh()?;
         if index.select(binding.endpoint_key())? != Some(bucket) {
             return Err(invalid(
@@ -998,12 +1101,65 @@ impl RepoStore {
             ));
         }
         let worktree_paths = self.validate_registrations(&layout, &bare, &marker)?;
-        write_json(&self.private, &owner_path(bucket), &marker)?;
-        self.refresh()?;
-        Ok(LegacyPreflightResult {
-            marker,
+        Ok((
+            ResolvedRepo {
+                layout,
+                bare,
+                marker,
+            },
             worktree_paths,
-        })
+        ))
+    }
+
+    /// The caller holds the physical bucket guard. Network verification
+    /// runs outside the short volume metadata transaction.
+    pub(crate) fn adopt_parked(
+        &self,
+        layout: &RepoLayout,
+        binding: &RepoBinding,
+        park: &crate::types::LegacyPark,
+        transport: &super::RepoTransport,
+        preparation: &super::Preparation,
+        verify: impl Fn(&ResolvedRepo) -> io::Result<()>,
+    ) -> crate::types::Result<()> {
+        let bucket = layout.bucket();
+        let frozen = &park.frozen_repo_url;
+        if effective_git_endpoint(frozen)? != binding.endpoint() {
+            return Err(invalid("legacy repository endpoint changed").into());
+        }
+        if self.owner_marker(bucket)?.is_some() {
+            return Ok(());
+        }
+        if super::normalize_repo_name(frozen) != bucket {
+            return Err(invalid("unexpected legacy checkout bucket").into());
+        }
+        let candidate = {
+            let _lock = self.lock("volume.lock")?;
+            self.legacy_candidate(bucket, binding, frozen)?.0
+        };
+        verify(&candidate)?;
+        let fresh = tempfile::tempdir()?;
+        let destination = PinnedRoot::admit(fresh.path(), false)?;
+        transport.clone_into(
+            &destination,
+            crate::git_transport::SPAWN_NETWORK_RETRY,
+            Some(preparation),
+        )?;
+        let _lock = self.lock("volume.lock")?;
+        let (checked, paths) = self.legacy_candidate(bucket, binding, frozen)?;
+        if candidate.marker != checked.marker {
+            return Err(invalid("legacy Git store changed during verification").into());
+        }
+        verify(&checked)?;
+        verify_published_history(&checked.bare, &destination, &paths, park, preparation)
+            .map_err(|_| invalid("unverified legacy Git history"))?;
+        verify(&checked)?;
+        if !preparation.control.active() {
+            return Err(invalid("legacy verification cancelled").into());
+        }
+        write_json(&self.private, &owner_path(bucket), checked.marker())?;
+        self.refresh()?;
+        Ok(())
     }
 
     fn check_marker(
@@ -1210,6 +1366,33 @@ impl RepoStore {
     /// Prove this checkout belongs to the exact resolved store and return its
     /// held descriptor. An absent pointer is never accepted on this path.
     pub fn verify_workspace(&self, store: &ResolvedRepo, path: &Path) -> io::Result<PinnedRoot> {
+        self.verify_registration(store, path)
+            .map(|(workspace, _)| workspace)
+    }
+
+    fn require_unlocked(registration: &PinnedRoot) -> io::Result<()> {
+        match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
+            Ok(_) => Err(invalid("Git worktree registration is locked")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn verify_removable_workspace(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<PinnedRoot> {
+        let (workspace, registration) = self.verify_registration(store, path)?;
+        Self::require_unlocked(&registration)?;
+        Ok(workspace)
+    }
+
+    fn verify_registration(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<(PinnedRoot, PinnedRoot)> {
         self.check_marker(&store.layout, &store.bare, &store.marker)?;
         if self.quarantine_marker(store.bucket())?.is_some() {
             return Err(invalid("Git store bucket is quarantined"));
@@ -1234,7 +1417,7 @@ impl RepoStore {
             return Err(invalid("workspace registration is not reciprocal"));
         }
         self.verify_linked_claim(&relative, &store.marker)?;
-        Ok(workspace)
+        Ok((workspace, registration))
     }
 
     /// Remove only the reciprocal registration for this absent workspace.
@@ -1251,24 +1434,61 @@ impl RepoStore {
                 "workspace reappeared before Git registration cleanup",
             ));
         }
-        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
-            return Ok(());
+        let regs = optional_dir(&store.bare, Path::new("worktrees"))?;
+        let matched = match &regs {
+            Some(regs) => self.removal_registration(store, regs, &rel)?,
+            None => None,
         };
+        let mut proof = self.partial_unlink_proof(path)?;
+        if let Some(proof) = proof.as_mut() {
+            if proof.store != *store.marker() {
+                return Err(invalid("partial unlink store changed"));
+            }
+            if let Some((_, identity)) = &matched {
+                if proof
+                    .registration_identity
+                    .is_some_and(|id| id != *identity)
+                {
+                    return Err(invalid("registration changed before prune"));
+                }
+                // Bind a pre-upgrade witness before moving its registration.
+                if proof.registration_identity.is_none() {
+                    proof.registration_identity = Some(*identity);
+                    write_json(&self.private, &partial_path(&rel), proof)?;
+                    self.sync_partial_directory()?;
+                }
+            }
+        }
+        Self::stage_prune(
+            store,
+            &rel,
+            regs,
+            matched,
+            proof.and_then(|p| p.registration_identity),
+            "unc-worktree-pruned",
+        )
+    }
+
+    fn removal_registration(
+        &self,
+        store: &ResolvedRepo,
+        regs: &PinnedRoot,
+        rel: &Path,
+    ) -> io::Result<Option<(PathBuf, Inode)>> {
+        let mut matched = None;
         for entry in fs::read_dir(regs.descriptor_path())? {
-            let name = entry?.file_name();
-            let registration = regs.child(Path::new(&name), false)?;
+            let name = PathBuf::from(entry?.file_name());
+            let registration = regs.child(&name, false)?;
             if self.registration_workspace(&store.layout, &registration)? != rel {
                 continue;
             }
-            match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            if matched.is_some() {
+                return Err(invalid("duplicate checkout registration"));
             }
-            let (device, inode) = registration.identity()?;
-            return regs.remove_dir_all_if_identity(Path::new(&name), device, inode);
+            Self::require_unlocked(&registration)?;
+            matched = Some((name, registration.identity()?));
         }
-        Ok(())
+        Ok(matched)
     }
 
     /// Take exact pre-unlink evidence while the original checkout and Git
@@ -1287,8 +1507,10 @@ impl RepoStore {
         if path_owner(&relative) != Some(agent_id) {
             return Err(invalid("pre-unlink owner does not name this workspace"));
         }
-        let pinned = self.verify_workspace(store, workspace)?;
+        let (pinned, registration) = self.verify_registration(store, workspace)?;
+        Self::require_unlocked(&registration)?;
         let proof = PartialUnlinkProof {
+            registration_identity: Some(registration.identity()?),
             version: 1,
             agent_id: agent_id.into(),
             execution_generation,
@@ -1305,6 +1527,8 @@ impl RepoStore {
             ));
         }
         write_json(&self.private, &path, &proof)?;
+        self.sync_partial_directory()?;
+        self.private.sync_directory()?;
         Ok(proof)
     }
 
@@ -1389,7 +1613,16 @@ impl RepoStore {
             return Err(invalid("partial unlink workspace inode changed"));
         }
         if self.read_checkout_pointer(&workspace)?.is_some() {
-            self.verify_workspace(store, &expected)?;
+            self.verify_removable_workspace(store, &expected)?;
+        }
+        // The checkout pointer may already be gone. The reciprocal
+        // registration still owns the lock until the tree is absent.
+        let regs = store.bare.child(Path::new("worktrees"), false)?;
+        let (_, identity) = self
+            .removal_registration(store, &regs, &relative)?
+            .ok_or_else(|| invalid("missing partial unlink registration"))?;
+        if proof.registration_identity.is_some_and(|id| id != identity) {
+            return Err(invalid("partial unlink registration changed"));
         }
         Ok(Some(workspace))
     }
@@ -1398,7 +1631,14 @@ impl RepoStore {
         let path = partial_path(&proof.workspace_relative);
         let stored: Option<PartialUnlinkProof> = read_json(&self.private, &path)?;
         match stored {
-            Some(current) if &current == proof => {
+            Some(current)
+                if &current == proof
+                    || (proof.registration_identity.is_none() && {
+                        let mut original = current.clone();
+                        original.registration_identity = None;
+                        &original == proof
+                    }) =>
+            {
                 if self
                     .root
                     .directory_identity(&proof.workspace_relative)?
@@ -1410,7 +1650,15 @@ impl RepoStore {
             }
             None => Ok(()),
             Some(_) => Err(invalid("pre-unlink proof changed before retirement")),
+        }?;
+        self.sync_partial_directory()
+    }
+
+    pub(crate) fn sync_partial_directory(&self) -> io::Result<()> {
+        if let Some(dir) = optional_dir(&self.private, Path::new("partial"))? {
+            dir.sync_directory()?;
         }
+        Ok(())
     }
 
     fn validate_registrations(
@@ -1835,22 +2083,40 @@ impl RepoStore {
                 return Err(invalid("linked registration changed before prune"));
             }
         }
+        Self::stage_prune(
+            store,
+            &relative,
+            regs,
+            matched,
+            proof.map(|p| p.registration_identity),
+            "unc-linked-pruned",
+        )
+    }
+
+    fn stage_prune(
+        store: &ResolvedRepo,
+        relative: &Path,
+        regs: Option<PinnedRoot>,
+        matched: Option<(PathBuf, Inode)>,
+        expected: Option<Inode>,
+        namespace: &str,
+    ) -> io::Result<()> {
         // Move the entire admin directory out of Git's active namespace
         // before clearing it. The exact proof can also finish a staged prune.
-        let staged_name = match &proof {
+        let staged_name = match expected {
             Some(_) => sha256_hex(relative.as_os_str().as_encoded_bytes()),
             None if matched.is_some() => uuid::Uuid::new_v4().to_string(),
             None => return Ok(()),
         };
         let staged_name = Path::new(&staged_name);
-        let staging = store.bare.child(Path::new("unc-linked-pruned"), true)?;
+        let staging = store.bare.child(Path::new(namespace), true)?;
         store.bare.sync_directory()?;
         if let Some((name, identity)) = matched {
             let regs = regs.as_ref().unwrap();
             if regs.directory_identity(&name)? != Some(identity)
                 || staging.directory_identity(staged_name)?.is_some()
             {
-                return Err(invalid("linked registration changed before staging"));
+                return Err(invalid("registration changed before staging"));
             }
             let source = regs.descriptor_path().join(name);
             let destination = staging.descriptor_path().join(staged_name);
@@ -1868,14 +2134,17 @@ impl RepoStore {
             staging.sync_directory()?;
             staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
         } else if let Some(identity) = staging.directory_identity(staged_name)? {
-            if proof.as_ref().map(|proof| proof.registration_identity) != Some(identity) {
-                return Err(invalid("staged linked registration identity changed"));
+            if expected != Some(identity) {
+                return Err(invalid("staged registration identity changed"));
             }
             if let Some(regs) = &regs {
                 regs.sync_directory()?;
             }
             staging.sync_directory()?;
             staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
+        }
+        if let Some(regs) = regs {
+            regs.sync_directory()?;
         }
         staging.sync_directory()?;
         Ok(())
@@ -2005,6 +2274,72 @@ fn read_path_file(root: &PinnedRoot, file: &str, prefix: &str) -> io::Result<Opt
         }
     }
     Ok(Some(clean))
+}
+
+/// All commits (including detached history) must be independently published.
+/// Index-only blobs and working files do not establish or need history authority.
+fn verify_published_history(
+    bare: &PinnedRoot,
+    fresh: &PinnedRoot,
+    paths: &[PathBuf],
+    park: &crate::types::LegacyPark,
+    preparation: &super::Preparation,
+) -> Result<(), git2::Error> {
+    use git2::{ObjectType, Oid, Repository};
+    let unknown = || git2::Error::from_str("unproven published history");
+    let repo = Repository::open_bare(bare.descriptor_path())?;
+    let upstream = Repository::open_bare(fresh.descriptor_path())?;
+    let published = upstream.odb()?;
+    let local = repo.odb()?;
+    let mut receipts = BTreeSet::new();
+    let mut pending = Vec::new();
+    for head in &park.published_heads {
+        let id = Oid::from_str(head)?;
+        if local.exists(id) {
+            pending.push(id);
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if !preparation.control.active() {
+            return Err(unknown());
+        }
+        if published.exists(id) || !receipts.insert(id) {
+            continue;
+        }
+        let object = local.read(id)?;
+        if object.kind() != ObjectType::Commit
+            || Oid::hash_object(ObjectType::Commit, object.data())? != id
+        {
+            return Err(unknown());
+        }
+        pending.extend(repo.find_commit(id)?.parent_ids());
+    }
+    let known = |id| receipts.contains(&id) || published.exists(id);
+    let mut verified = true;
+    local.foreach(|id| {
+        verified = preparation.control.active()
+            && (known(*id)
+                || local
+                    .read_header(*id)
+                    .is_ok_and(|(_, kind)| kind != ObjectType::Commit));
+        verified
+    })?;
+    if !verified {
+        return Err(unknown());
+    }
+    for reference in repo.references()? {
+        let id = reference?.resolve()?.target().ok_or_else(unknown)?;
+        if !known(id) || !local.exists(id) {
+            return Err(unknown());
+        }
+    }
+    for path in paths {
+        let checkout = Repository::open(path)?;
+        if !known(checkout.head()?.peel_to_commit()?.id()) {
+            return Err(unknown());
+        }
+    }
+    Ok(())
 }
 
 fn legacy_origin_spelling(url: &str) -> io::Result<String> {
@@ -2160,6 +2495,28 @@ mod tests {
     }
 
     #[test]
+    fn unclassified_bucket_blocks_blind_allocation_but_not_known_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://forge.example.test/org/repo";
+        let binding = gitlab(url, "11");
+        let bucket = "forge.example.test-org-repo";
+        bare_legacy(&root, bucket, url);
+        open(&root)
+            .record_legacy_offline(bucket, &binding, url)
+            .unwrap();
+        let broken = root.path().join("broken.git");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("notes"), "keep").unwrap();
+        let reopened = open(&root);
+        assert!(reopened.lookup(&binding).unwrap().is_some());
+        assert!(reopened.lookup_bucket("broken").is_err());
+        assert!(reopened
+            .provisional(&gitlab("https://forge.example.test/other/repo", "12"))
+            .is_err());
+        assert_eq!(fs::read(broken.join("notes")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn preflight_refuses_duplicate_origins_and_replacement_after_recording() {
         let root = tempfile::tempdir().unwrap();
         let url = "https://forge.example.test/org/repo";
@@ -2174,6 +2531,18 @@ mod tests {
         assert!(later.lookup(&binding).is_err());
         assert!(later.lookup(&gitlab(url, "12")).is_err());
         assert!(later.quarantine_marker(bucket).unwrap().is_some());
+        fs::remove_dir_all(&bare).unwrap();
+        fs::rename(bare.with_extension("displaced"), &bare).unwrap();
+        assert!(open(&root).lookup(&binding).unwrap().is_some());
+        fs::rename(&bare, bare.with_extension("displaced")).unwrap();
+        bare_legacy(&root, bucket, url);
+        assert!(open(&root).lookup(&binding).is_err());
+        later
+            .write_quarantine(bucket, BTreeSet::from([binding.endpoint_key().into()]))
+            .unwrap();
+        fs::remove_dir_all(&bare).unwrap();
+        fs::rename(bare.with_extension("displaced"), &bare).unwrap();
+        assert!(open(&root).lookup(&binding).is_err());
 
         let duplicates = tempfile::tempdir().unwrap();
         bare_legacy(&duplicates, bucket, url);
@@ -2401,6 +2770,101 @@ mod tests {
     }
 
     #[test]
+    fn legacy_first_use_keeps_the_frozen_default_port_and_checks_the_effective_owner() {
+        let volume = tempfile::tempdir().unwrap();
+        let frozen = "https://forge.example.test:443/group/repo";
+        let binding = gitlab("https://forge.example.test/group/repo", "11");
+        let bucket = "forge.example.test:443-group-repo";
+        // Use an independent local fixture for the published history.
+        let upstream = tempfile::tempdir().unwrap();
+        let source = bare_legacy(&upstream, "source", frozen);
+        let transport = crate::repo::RepoTransport::from_binding(
+            &RepoBinding::local(&source).unwrap(),
+            "",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let bare = volume.path().join(format!("{bucket}.git"));
+        git(
+            volume.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(&bare, &["remote", "set-url", "origin", frozen]);
+        let cwd = add_checkout(&volume, &bare, bucket, "17", "validator");
+        let second = add_checkout(&volume, &bare, bucket, "18", "validator-two");
+        let original = PinnedRoot::admit(&second, false).unwrap();
+        fs::write(second.join("notes"), "keep").unwrap();
+        let store = open(&volume);
+        let layout = store.provisional(&binding).unwrap();
+        assert_eq!(layout.bucket(), bucket);
+        let park = crate::types::LegacyPark {
+            frozen_repo_url: frozen.into(),
+            runtime_id: "runtime".into(),
+            execution_generation: 1,
+            spawn_incarnation_id: uuid::Uuid::new_v4(),
+            worktree_path: cwd.clone(),
+            published_heads: vec![],
+        };
+        let preparation = crate::repo::Preparation {
+            control: crate::git_transport::OperationControl {
+                deadline: std::time::Instant::now() + LOCAL_GIT_TIMEOUT,
+                cancelled: vec![],
+                progress: None,
+            },
+            progress: tokio::sync::watch::channel(Default::default()).0,
+        };
+        store
+            .adopt_parked(
+                &layout,
+                &binding,
+                &park,
+                &transport,
+                &preparation,
+                |candidate| store.verify_workspace(candidate, &cwd).map(|_| ()),
+            )
+            .unwrap();
+        // The new worker selects the marked legacy alias through the canonical route.
+        let worker = store
+            .initialize(&layout, &binding, |_| panic!("unexpected clone"))
+            .unwrap();
+        let worker_path = add_checkout(&volume, &bare, worker.layout().bucket(), "19", "worker");
+        store.verify_workspace(&worker, &worker_path).unwrap();
+
+        let reopened = open(&volume);
+        let second_park = crate::types::LegacyPark {
+            spawn_incarnation_id: uuid::Uuid::new_v4(),
+            worktree_path: second.clone(),
+            ..park
+        };
+        let selected = reopened.provisional(&binding).unwrap();
+        assert_eq!(selected.worktree_path("18").unwrap(), second);
+        reopened
+            .adopt_parked(
+                &selected,
+                &binding,
+                &second_park,
+                &transport,
+                &preparation,
+                |candidate| reopened.verify_workspace(candidate, &second).map(|_| ()),
+            )
+            .unwrap();
+        let resolved = reopened.lookup(&binding).unwrap().unwrap();
+        let pinned = reopened.verify_workspace(&resolved, &second).unwrap();
+        assert_eq!(pinned.identity().unwrap(), original.identity().unwrap());
+        assert_eq!(fs::read(second.join("notes")).unwrap(), b"keep");
+        assert_eq!(resolved.marker().origin_url, frozen);
+        assert_eq!(resolved.layout().worktree_path("17").unwrap(), cwd);
+        assert!(reopened.lookup(&gitlab(frozen, "12")).is_err());
+    }
+
+    #[test]
     fn legacy_http_alias_reserves_exact_dirty_cwd_and_unpublished_commit_after_restart() {
         let root = tempfile::tempdir().unwrap();
         let http = "http://forge.example.test:443/org/a-b/c.git";
@@ -2541,6 +3005,12 @@ mod tests {
         let proof = store
             .record_pre_unlink(&resolved, &removing, "17", 1, uuid::Uuid::new_v4())
             .unwrap();
+        let reg = store
+            .verify_registration(&resolved, &removing)
+            .unwrap()
+            .1
+            .path()
+            .to_owned();
         fs::remove_file(removing.join(".git")).unwrap();
         drop(store);
         let store = open(&root);
@@ -2548,6 +3018,12 @@ mod tests {
         store.verify_workspace(&resolved, &parked).unwrap();
         assert_eq!(fs::read_to_string(parked.join("new")).unwrap(), "keep this");
         assert!(store.verify_workspace(&resolved, &removing).is_err());
+        fs::write(reg.join("locked"), "operator").unwrap();
+        fs::write(removing.join("notes"), "untouched").unwrap();
+        let err = store.resume_partial_unlink(&resolved, &proof).unwrap_err();
+        assert!(err.to_string().contains("registration is locked"));
+        assert_eq!(fs::read(removing.join("notes")).unwrap(), b"untouched");
+        fs::remove_file(reg.join("locked")).unwrap();
         assert!(store
             .resume_partial_unlink(&resolved, &proof)
             .unwrap()
@@ -2556,5 +3032,31 @@ mod tests {
         fs::create_dir(&removing).unwrap();
         assert!(store.resume_partial_unlink(&resolved, &proof).is_err());
         assert!(removing.exists());
+        fs::remove_dir(&removing).unwrap();
+        fs::rename(removing.with_extension("displaced"), &removing).unwrap();
+        fs::remove_dir_all(&removing).unwrap();
+
+        // Crash after the rename and a partial admin-directory deletion.
+        let staging = bare.join("unc-worktree-pruned");
+        fs::create_dir(&staging).unwrap();
+        let staged = staging.join(sha256_hex(
+            proof.workspace_relative.as_os_str().as_encoded_bytes(),
+        ));
+        fs::rename(reg, &staged).unwrap();
+        fs::remove_file(staged.join("gitdir")).unwrap();
+        drop(store);
+        let store = open(&root);
+        let resolved = store.lookup(&binding).unwrap().unwrap();
+        store.verify_workspace(&resolved, &parked).unwrap();
+        assert!(store
+            .resume_partial_unlink(&resolved, &proof)
+            .unwrap()
+            .is_none());
+        store.prune_absent_workspace(&resolved, &removing).unwrap();
+        assert!(!staged.exists());
+        store.finish_partial_unlink(&proof).unwrap();
+        store.finish_partial_unlink(&proof).unwrap();
+        assert!(store.partial_unlink_proof(&removing).unwrap().is_none());
+        assert_eq!(fs::read(parked.join("new")).unwrap(), b"keep this");
     }
 }

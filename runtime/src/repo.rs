@@ -729,6 +729,25 @@ impl PushTarget {
         )
     }
 
+    pub fn ensure_request_head(
+        &self,
+        bare: &Path,
+        provider: crate::types::GitProviderKind,
+        number: u64,
+        sha: &str,
+        deadline: Option<git_transport::FetchDeadline>,
+    ) -> Result<(), WorktreeCliError> {
+        git_transport::ensure_request_head(
+            bare,
+            &self.url,
+            &self.credential,
+            provider,
+            number,
+            sha,
+            deadline,
+        )
+    }
+
     pub fn fetch(
         &self,
         bare_path: &Path,

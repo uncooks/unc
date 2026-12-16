@@ -1313,6 +1313,44 @@ pub(crate) fn fetch_with_warnings(
     )
 }
 
+/// A squash commit cannot prove ancestry of the source tip.
+pub(crate) fn ensure_request_head(
+    bare: &Path,
+    url: &str,
+    credential: &Credential,
+    provider: crate::types::GitProviderKind,
+    number: u64,
+    sha: &str,
+    deadline: Option<FetchDeadline>,
+) -> Result<(), WorktreeCliError> {
+    let unavailable = || WorktreeCliError::CommandFailed("Request head unavailable".into());
+    let oid = git2::Oid::from_str(sha).map_err(|_| unavailable())?;
+    if git2::Repository::open_bare(bare).is_ok_and(|repo| repo.find_commit(oid).is_ok()) {
+        return Ok(());
+    }
+    let namespace = match provider {
+        crate::types::GitProviderKind::Github => "pull",
+        crate::types::GitProviderKind::Gitlab => "merge-requests",
+    };
+    let dest = format!("refs/unc/request-heads/{number}");
+    let spec = format!("+refs/{namespace}/{number}/head:{dest}");
+    fetch_refs(
+        bare,
+        url,
+        credential,
+        &[&spec],
+        AutotagOption::None,
+        NETWORK_RETRY,
+        deadline,
+    )
+    .result?;
+    let repo = git2::Repository::open_bare(bare).map_err(|_| unavailable())?;
+    if repo.refname_to_id(&dest).ok() != Some(oid) || repo.find_commit(oid).is_err() {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 fn fetch_refs(
     bare_path: &Path,
     url: &str,

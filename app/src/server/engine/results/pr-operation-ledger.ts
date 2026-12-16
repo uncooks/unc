@@ -359,8 +359,9 @@ export async function pinnedEvidence(
       ? { kind: "recover", operation: row }
       : blocked;
   }
+  if ("terminal" in o || live.task.codeTarget) return blocked;
   const logicalHost = legacyGitlabHost(r.provider, r.repoUrl, r.host);
-  let legacyJournal = false;
+  const legacyBranches = new Set<string>();
   const rows = await tx
     .select()
     .from(forgeSelfOperations)
@@ -389,6 +390,7 @@ export async function pinnedEvidence(
     );
   let known: Extract<Evidence, { kind: "known" }> | undefined;
   let pending: PrOperation | undefined;
+  const history = new Map<string, RequestIdentity & { baseBranch: string }>();
   for (const row of rows) {
     const ev = row.prEvidence;
     if (ev?.knownUnsent) continue;
@@ -402,12 +404,28 @@ export async function pinnedEvidence(
       row.repoId !== r.forgeRepoId ||
       ev.repoUrl !== r.repoUrl ||
       ev.projectId !== o.projectId ||
-      row.target !== o.headBranch ||
-      ev.headBranch !== o.headBranch ||
-      ev.baseBranch !== o.baseBranch
+      row.target !== ev.headBranch
     )
       return blocked;
     const req = ev.request;
+    if (req && !staged && row.host === logicalHost) legacyBranches.add(row.target);
+    // Rollover retains the previous request for cleanup. Only completed,
+    // repository-proven history can be separated from this branch's ownership.
+    if (row.target !== o.headBranch) {
+      if (!req || !ev.completedAt || !taskRepositoryPullRequest(req, r.forgeRepoId)) return blocked;
+      const prior = history.get(row.target);
+      if (
+        prior &&
+        (prior.baseBranch !== ev.baseBranch ||
+          prior.id !== req.id ||
+          prior.number !== req.number ||
+          prior.url !== req.url)
+      )
+        return blocked;
+      history.set(row.target, { ...req, baseBranch: ev.baseBranch });
+      continue;
+    }
+    if (ev.baseBranch !== o.baseBranch) return blocked;
     if (!req) {
       if (pending) return blocked;
       pending = row;
@@ -421,7 +439,6 @@ export async function pinnedEvidence(
       // Legacy evidence authorizes inspection, not staged ownership. Prefer
       // the staged UUID regardless of the order of the matching rows.
       known ??= { kind: "known", ...req };
-      if (!staged && row.host === logicalHost) legacyJournal = true;
       if (staged) {
         if (known.operationId && known.operationId !== row.id) return blocked;
         known.operationId = row.id;
@@ -445,15 +462,28 @@ export async function pinnedEvidence(
     );
   for (const item of existing) {
     const id = item.refData.providerId;
+    const branch = item.refData.headBranch;
     if (
       item.taskId !== o.taskId ||
       item.projectId !== o.projectId ||
+      typeof branch !== "string" ||
       (!authorizesPrArtifactRepository(item, r) &&
         !(
-          legacyJournal &&
           logicalHost &&
+          legacyBranches.has(branch) &&
           authorizesPrArtifactRepository(item, { ...r, host: logicalHost })
-        )) ||
+        ))
+    )
+      return blocked;
+    const previous = history.get(branch);
+    if (
+      previous &&
+      previous.id === id &&
+      previous.number === item.prNumber &&
+      previous.url === item.prUrl
+    )
+      continue;
+    if (
       item.refData.headBranch !== o.headBranch ||
       typeof id !== "string" ||
       !id ||
@@ -507,6 +537,7 @@ export async function pinnedEvidence(
       prEvidence: {
         projectId: o.projectId,
         repoUrl: r.repoUrl,
+        ...(!adoption ? { firstPushId: o.pushRequestId } : {}),
         cycle: o.cycle,
         headBranch: o.headBranch,
         baseBranch: o.baseBranch,
@@ -538,21 +569,42 @@ export async function settlePinnedRequest(
         throw new PinnedGoalOwnerRefusal(live.mode);
       if (live.mode === "cleanup") return;
     } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
-    const row = await operationForCall(tx, f.anchor, f.owner, operation.id);
-    const ev = row.prEvidence;
-    if (
-      !ev ||
-      row.ownerKey !== pinnedKey("possible", row.id) ||
-      (ev.request &&
-        (ev.request.id !== request.id ||
-          ev.request.number !== request.number ||
-          ev.request.url !== request.url))
-    )
-      throw new Error("Publication identity changed");
-    if (ev.request) return;
-    await tx
-      .update(forgeSelfOperations)
-      .set({ prEvidence: { ...ev, request, completedAt: new Date().toISOString() } })
-      .where(eq(forgeSelfOperations.id, row.id));
+    await settleJournalProof(tx, f, operation.id, pr);
+    if (!recovery) {
+      const locked = await lockPrTask(tx, f.owner.taskId);
+      const [current] = await tx
+        .select()
+        .from(forgeSelfOperations)
+        .where(eq(forgeSelfOperations.id, operation.id));
+      if (locked && current) await armLatePrCleanup(tx, locked, current);
+    }
   });
+}
+
+/** Also used by terminal owners inside their receipt or cleanup transaction. */
+export async function settleJournalProof(
+  tx: Tx,
+  f: PinnedFence,
+  id: string,
+  pr: CreatePullRequestResult,
+) {
+  const request = prRequestIdentity(pr, f.repository.forgeRepoId);
+  if (!request?.id) throw new Error("Missing request evidence");
+  const row = await operationForCall(tx, f.anchor, f.owner, id);
+  const ev = row.prEvidence;
+  if (
+    !ev ||
+    (row.ownerKey !== pinnedKey("possible", row.id) &&
+      !(row.ownerKey === pinnedKey("adopt", row.id) && ev.request)) ||
+    (ev.request &&
+      (ev.request.id !== request.id ||
+        ev.request.number !== request.number ||
+        ev.request.url !== request.url))
+  )
+    throw new Error("Publication identity changed");
+  if (ev.request) return;
+  await tx
+    .update(forgeSelfOperations)
+    .set({ prEvidence: { ...ev, request, completedAt: new Date().toISOString() } })
+    .where(eq(forgeSelfOperations.id, row.id));
 }
