@@ -196,6 +196,8 @@ interface DeadlineOptions {
   resultFeatures?: ("missing_commit" | "component_detail")[];
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
+  /** Historical links fall back to text instead of waiting for dispatch admission. */
+  historicalRead?: true;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
   dispatchLease?: ProviderDispatchLease;
   deadlineAt?: number;
@@ -503,6 +505,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                   ...common,
                   anchor: remote,
                   setupActor: this.snapshot.setupActor,
+                  historicalRead: options.historicalRead,
                   kid: credential.envelope.kid,
                   expiresAt: credential.expiresAt?.getTime() ?? null,
                 })
@@ -710,7 +713,18 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.branch_rules,
     );
   }
-  probe() {
+  async probe() {
+    const reply = await this.probeRepositoryIdentity();
+    if ("denied" in reply)
+      throw new GitProviderError(
+        "Repository probe could not verify the repository",
+        reply.denied === "transient" ? 503 : null,
+        reply.denied,
+      );
+    return reply;
+  }
+  /** Setup callers inspect denied replies without losing the attested repository. */
+  probeRepositoryIdentity() {
     return this.run(
       {
         type: "probe",
@@ -1105,19 +1119,37 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     return this.run({ type: "gitlabBotIdentity" }, providerOpResultSchemas.gitlabBotIdentity);
   }
   async gitlabBotCoverage(userId: string) {
+    const reply = await this.gitlabBotCoverageResult(userId);
+    if ("denied" in reply)
+      throw new GitProviderError(
+        "Incomplete bot coverage evidence",
+        reply.denied === "transient" ? 503 : null,
+        reply.denied,
+      );
+    return reply;
+  }
+  /** A denied inventory can attest direct projects but cannot grant coverage. */
+  async gitlabBotCoverageResult(userId: string) {
     const reply = await this.run(
       { type: "gitlabBotCoverage", userId, includeEvidence: true },
       providerOpResultSchemas.gitlabBotCoverage,
       {},
       110_000,
     );
+    if ("denied" in reply) return reply;
     if (
       !reply.writeEvidence ||
       reply.memberships.some(
         (m) => m.membershipExpiresAt === undefined || (m.kind === "project" && !m.projectId),
       )
-    )
+    ) {
+      if (reply.repositoryObservations?.length)
+        return {
+          denied: "unverified" as const,
+          repositoryObservations: reply.repositoryObservations,
+        };
       throw new GitProviderError("Incomplete bot coverage evidence", null, "invalid");
+    }
     return reply;
   }
   gitlabBotProjects(input: {
@@ -1800,6 +1832,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
     setupActor: setupActorSchema.optional(),
+    historicalRead: z.literal(true).optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1808,7 +1841,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, setupActor, kid, expiresAt, op, deadlineAt, nonWaiting },
+    { runtime, anchor, setupActor, historicalRead, kid, expiresAt, op, deadlineAt, nonWaiting },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -1820,10 +1853,13 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
-            await lockRemoteCoverage(tx, anchor.accountId, async () => {
-              if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
-              await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
-              await authority.assertHeld(tx);
+            await lockRemoteCoverage(tx, anchor.accountId, {
+              sessionGate: async () => {
+                if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
+                await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
+                await authority.assertHeld(tx);
+              },
+              nonWaiting: historicalRead,
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             const [key] = await tx
@@ -1851,7 +1887,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      nonWaiting,
+      historicalRead ?? nonWaiting,
     );
   },
 );
@@ -1931,9 +1967,11 @@ const remoteProvisionDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("base branch provision dispatch", () =>
           db.transaction(async (tx) => {
-            await lockRemoteCoverage(tx, anchor.accountId, async () => {
-              await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
-              await authority.assertHeld(tx);
+            await lockRemoteCoverage(tx, anchor.accountId, {
+              sessionGate: async () => {
+                await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
+                await authority.assertHeld(tx);
+              },
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             const projectId = recipe.projectId;

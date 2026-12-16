@@ -1446,7 +1446,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
         fetched.result.unwrap_err().error_class(),
         FailureClass::AuthRejected
     );
-    let pushed = push(
+    let pushed = push_branch(
         &bare,
         &forge.url("repo"),
         &credential,
@@ -1469,7 +1469,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
     fetch(&bare, &forge.url("repo"), &replacement, FAST)
         .result
         .unwrap();
-    push(
+    push_branch(
         &bare,
         &forge.url("repo"),
         &replacement,

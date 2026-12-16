@@ -1,3 +1,4 @@
+import { sshKeyBinding } from "@/lib/sealed-secret";
 import { isDeepStrictEqual } from "node:util";
 import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
@@ -668,7 +669,14 @@ describe("git push requests", () => {
       const row = await driveGitPush(db, started.pushId, {
         credential: {
           kind: "ssh",
-          privateKey: (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+          privateKey: (
+            await sealTestSecret(
+              db,
+              fixture.accountId,
+              "ssh-key",
+              sshKeyBinding("https://github.com/o/r"),
+            )
+          ).envelope,
         },
       });
       expect(wire).not.toHaveBeenCalled();
@@ -694,7 +702,14 @@ describe("git push requests", () => {
       await pushCoordinatorWithSshKey(
         db,
         fixture.taskId,
-        (await sealTestSecret(db, fixture.accountId, "ssh-key")).envelope,
+        (
+          await sealTestSecret(
+            db,
+            fixture.accountId,
+            "ssh-key",
+            sshKeyBinding("https://github.com/o/r"),
+          )
+        ).envelope,
       );
       const row = await onlyRow(db);
       expect(row).toMatchObject({
@@ -1054,7 +1069,14 @@ describe("git push requests", () => {
             transport === "ssh"
               ? {
                   kind: "ssh",
-                  privateKey: (await sealTestSecret(db, s.accountId, "ssh-key")).envelope,
+                  privateKey: (
+                    await sealTestSecret(
+                      db,
+                      s.accountId,
+                      "ssh-key",
+                      sshKeyBinding("https://github.com/o/r"),
+                    )
+                  ).envelope,
                 }
               : { kind: "token" },
         });
@@ -2945,7 +2967,8 @@ describe("short-lived push credentials", () => {
       await pushCoordinatorWithSshKey(
         db,
         s.taskId,
-        (await sealTestSecret(db, s.accountId, "ssh-key")).envelope,
+        (await sealTestSecret(db, s.accountId, "ssh-key", sshKeyBinding("https://github.com/o/r")))
+          .envelope,
         alice,
       );
       await runDueEffects(db, ["git_push"]);
@@ -4745,8 +4768,9 @@ describe("trigger-head push ownership fences", () => {
         .update(projects)
         .set({ repoUrl: "https://github.com/other/repointed" })
         .where(eq(projects.id, s.projectId));
-      for (const origin of ["manual", "auto", "ssh"] as const)
-        expect(await startCoordinatorPush(db, { taskId: s.taskId, origin })).toEqual({
+      const owners = [{ origin: "manual" }, { origin: "auto" }, { origin: "ssh" }] as const;
+      for (const owner of owners)
+        expect(await startCoordinatorPush(db, { taskId: s.taskId, ...owner })).toEqual({
           started: false,
           reason: "code_target_repository_mismatch",
         });

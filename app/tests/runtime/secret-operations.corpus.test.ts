@@ -25,6 +25,7 @@ import {
   runtimeSignalSchema,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
+  type RepositoryObservation,
 } from "@/server/runtime/protocol";
 import { RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION } from "@/server/runtime/signals";
 
@@ -188,7 +189,7 @@ describe("shared secret-operation protocol corpus", () => {
       }
       authSchemes.add(command.authScheme);
       const outcomes = new Set<boolean>();
-      const denials: string[] = [];
+      const denials = new Set<string>();
       let verified = 0;
       let membershipExpiryDenials = 0;
       for (const raw of entry.acks) {
@@ -210,13 +211,13 @@ describe("shared secret-operation protocol corpus", () => {
           if (!proof.ok) continue;
           if ("denied" in proof.value) {
             if (proof.value.denied === "membership_expired") {
-              expect(proof.value).toEqual({
+              expect(proof.value).toMatchObject({
                 denied: "membership_expired",
                 repoId: "17",
                 membershipExpiresAt: "2020-12-01T00:00:00Z",
               });
               membershipExpiryDenials++;
-            } else denials.push(proof.value.denied);
+            } else denials.add(proof.value.denied);
           } else {
             expect(proof.value.gitProvider).toBe(command.provider);
             if (command.provider === "github") expect(proof.value.membershipExpiresAt).toBeNull();
@@ -232,7 +233,7 @@ describe("shared secret-operation protocol corpus", () => {
       if (verifiesPat) {
         expect(verified).toBe(1);
         expect(membershipExpiryDenials).toBe(command.provider === "gitlab" ? 1 : 0);
-        expect(denials.sort()).toEqual([
+        expect([...denials].sort()).toEqual([
           "credential_rejected",
           "public_write_unverified",
           "repository_identity_mismatch",
@@ -256,6 +257,130 @@ describe("shared secret-operation protocol corpus", () => {
       "gitlab_oauth",
       "gitlab_private_token",
     ]);
+  });
+
+  it("binds hook IDs and cleanup callbacks and preserves certified no-send results", () => {
+    function hookCase(
+      type: "registerWebhook" | "findWebhookRegistration" | "updateWebhookEvents" | "deleteWebhook",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === `provider-${type}`);
+      if (!entry) throw new Error(`Missing fixture for ${type}`);
+      const { command } = controlPlaneToRuntimeMessageSchema.parse(entry.message);
+      if (command.type !== "ProviderOp" || command.op.type !== type)
+        throw new Error(`Expected ProviderOp ${type}`);
+      const results = entry.acks.map((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        expect(ack.accepted).toBe(true);
+        return providerOpResultSchemas[type].parse(ack.result);
+      });
+      return { op: command.op, results };
+    }
+
+    const callback = "https://control.example/webhook";
+    const registration = {
+      expectedRepositoryId: "8",
+      registrationId: "00000000-0000-4000-8000-000000000001",
+      webhookUrl: callback,
+    };
+    const register = hookCase("registerWebhook");
+    const find = hookCase("findWebhookRegistration");
+    const update = hookCase("updateWebhookEvents");
+    const remove = hookCase("deleteWebhook");
+    expect(register.op).toMatchObject({ ...registration, deferActivation: true });
+    expect(find.op).toMatchObject(registration);
+    expect(update.op).toMatchObject({
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      webhookUrl: callback,
+      disabled: true,
+    });
+    expect(remove.op).toEqual({
+      type: "deleteWebhook",
+      expectedRepositoryId: registration.expectedRepositoryId,
+      webhookId: "17",
+      url: callback,
+    });
+    expect(register.results).toContainEqual({
+      ok: true,
+      value: { id: "17", pendingActivation: true, signed: true },
+    });
+    expect(find.results).toContainEqual({ ok: true, value: { id: "17" } });
+    expect(register.results).toContainEqual({
+      ok: false,
+      error: {
+        class: "deadline",
+        message: "provider operation deadline exceeded",
+        unsent: true,
+      },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", unsent: true },
+    });
+    expect(remove.results).toContainEqual({
+      ok: false,
+      error: { class: "transient", httpStatus: 503, message: "Provider operation failed" },
+    });
+  });
+
+  it("preserves authenticated repository coordinates independently of coverage", () => {
+    function providerAcks(
+      name: string,
+      type: "probe" | "gitlabBotCoverage" | "verifyGitPatRepository",
+    ) {
+      const entry = cases.find((candidate) => candidate.name === name);
+      if (!entry) throw new Error(`Missing fixture ${name}`);
+      return entry.acks.flatMap((raw) => {
+        const ack = commandAckSchema.parse(raw);
+        if (!ack.accepted) return [];
+        const result = providerOpResultSchemas[type].parse(ack.result);
+        return result.ok ? [result.value] : [];
+      });
+    }
+
+    const githubRoute: RepositoryObservation = {
+      gitProvider: "github",
+      repoId: "18",
+      repoUrl: "https://github.com/owner/repo",
+    };
+    expect(providerAcks("provider-probe", "probe")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ...githubRoute, repoId: "17" }),
+        { denied: "repository_identity_mismatch", repositoryObservation: githubRoute },
+      ]),
+    );
+    expect(
+      providerAcks("provider-verifyGitPatRepository-github", "verifyGitPatRepository"),
+    ).toContainEqual({ denied: "write_denied", repositoryObservation: githubRoute });
+    const gitlabRoute: RepositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/team/repo",
+    };
+    expect(
+      providerAcks("provider-verifyGitPatRepository-gitlab", "verifyGitPatRepository"),
+    ).toEqual(
+      expect.arrayContaining([
+        { denied: "repository_identity_mismatch", repositoryObservation: gitlabRoute },
+        expect.objectContaining({
+          denied: "membership_expired",
+          repositoryObservation: { ...gitlabRoute, repoId: "17" },
+        }),
+      ]),
+    );
+    const bot = providerAcks("provider-gitlabBotCoverage", "gitlabBotCoverage");
+    const directProjects: RepositoryObservation[] = [
+      { gitProvider: "gitlab", repoId: "91", repoUrl: "https://gitlab.example/Team/Platform" },
+    ];
+    const botCoverage = bot.find(
+      (value) => "memberships" in value && Array.isArray(value.memberships),
+    );
+    expect(
+      botCoverage && "repositoryObservations" in botCoverage
+        ? botCoverage.repositoryObservations
+        : undefined,
+    ).toEqual(directProjects);
+    expect(bot).toContainEqual({ denied: "transient", repositoryObservations: directProjects });
   });
 
   it.each(cases)("preserves commands and each operation-specific ACK: $name", async (entry) => {
@@ -287,6 +412,13 @@ describe("shared secret-operation protocol corpus", () => {
     } else if (command.type === "GetGitPushStatus") {
       expect(command.agentId).toBe("1");
       expect(Object.keys(command).sort()).toEqual(["agentId", "pushId", "type"]);
+    } else if (command.type === "SetGitPushSshPermission") {
+      expect(command).toEqual({
+        type: "SetGitPushSshPermission",
+        pushId: "push-ssh-permission",
+        permissionId: "00000000-0000-4000-8000-00000000c006",
+        allowed: true,
+      });
     } else if (command.type === "RefuseGitPushCredentialRenewal")
       expect(Object.keys(command).sort()).toEqual(["pushId", "renewalId", "repoUrl", "type"]);
     else if (command.type === "McpOAuthRefresh")
@@ -341,6 +473,13 @@ describe("shared secret-operation protocol corpus", () => {
         expect(gitPushStatusResultSchema.parse(ack.result)).toEqual({
           pushId: command.pushId,
           running: false,
+        });
+      else if (command.type === "SetGitPushSshPermission")
+        expect(ack).toEqual({
+          kind: "commandAck",
+          v: RUNTIME_PROTOCOL_VERSION,
+          commandId: message.commandId,
+          accepted: true,
         });
       else if (command.type === "McpOAuthRefresh") {
         const result = mcpOAuthRefreshResultSchema.parse(ack.result);

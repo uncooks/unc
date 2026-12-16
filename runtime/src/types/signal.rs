@@ -203,6 +203,11 @@ pub enum Signal {
         adapter_type: String,
         error: String,
     },
+    /// Authorize one SSH write or a newly inferred landing for the reserved push.
+    GitPushSshPermissionRequested {
+        push_id: String,
+        permission_id: uuid::Uuid,
+    },
     /// Request a fresh credential for one push after its hook succeeds.
     GitPushCredentialRenewalRequested {
         push_id: String,
@@ -714,6 +719,7 @@ impl Signal {
             | Self::AuthComplete { .. }
             | Self::AuthFailed { .. }
             | Self::PrePushHookStarted { .. }
+            | Self::GitPushSshPermissionRequested { .. }
             | Self::GitPushCredentialRenewalRequested { .. }
             | Self::GitPushFinished { .. }
             | Self::PtyOutput { .. }
@@ -752,6 +758,7 @@ impl Signal {
             | Self::AuthComplete { .. }
             | Self::AuthFailed { .. }
             | Self::PrePushHookStarted { .. }
+            | Self::GitPushSshPermissionRequested { .. }
             | Self::GitPushCredentialRenewalRequested { .. }
             | Self::GitPushFinished { .. }
             | Self::InputSent { .. }
@@ -1345,6 +1352,9 @@ impl Signal {
                 timeout_secs,
             } => format!(
                 "PrePushHookStarted(push_id={push_id}, branch={branch:?}, timeout_secs={timeout_secs})"
+            ),
+            Signal::GitPushSshPermissionRequested { push_id, permission_id } => format!(
+                "GitPushSshPermissionRequested(push_id={push_id}, permission_id={permission_id})"
             ),
             Signal::GitPushCredentialRenewalRequested { push_id, renewal_id } => format!(
                 "GitPushCredentialRenewalRequested(push_id={push_id}, renewal_id={renewal_id})"

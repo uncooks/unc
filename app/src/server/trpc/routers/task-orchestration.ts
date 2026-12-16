@@ -250,6 +250,7 @@ import { preferredValidationEffort } from "@/server/engine/preferred-validation-
 import { taskSupportsValidation } from "@/lib/validation-effort";
 
 import { pushCoordinator, pushCoordinatorWithSshKey } from "@/server/engine/push";
+import { readSshPushRoute } from "@/server/engine/git-push-requests";
 import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
 import { hasRepo, requireRepo } from "@/server/engine/repo";
 import { createGitProviderForProject } from "@/server/git/provider";
@@ -5626,13 +5627,6 @@ export const taskOrchestrationRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      requireSecretBinding(input.sshPrivateKey, sshKeyBinding(project.repoUrl ?? ""));
-      const key = await (await brokerFor(ctx.db, project.accountId)).publicKey(project.accountId);
-      if (input.sshPrivateKey.kid !== key.kid)
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "SSH key envelope must use the project's active account key",
-        });
       const trows = await ctx.db
         .select()
         .from(tasks)
@@ -5642,6 +5636,20 @@ export const taskOrchestrationRouter = router({
       if (task?.projectId !== input.projectId) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
+      const route = await readSshPushRoute(ctx.db, project, task);
+      if (!route) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Task repository is unavailable",
+        });
+      }
+      requireSecretBinding(input.sshPrivateKey, sshKeyBinding(effectiveGitRepoUrl(route.repoUrl)));
+      const key = await (await brokerFor(ctx.db, project.accountId)).publicKey(project.accountId);
+      if (input.sshPrivateKey.kid !== key.kid)
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "SSH key envelope must use the project's active account key",
+        });
       try {
         await pushCoordinatorWithSshKey(
           ctx.db,
@@ -5649,6 +5657,7 @@ export const taskOrchestrationRouter = router({
           input.sshPrivateKey,
           ctx.session.user.id,
           input.requestId,
+          { remoteId: route.remoteId, repoUrl: route.repoUrl },
         );
       } catch (err) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Push failed", cause: err });
