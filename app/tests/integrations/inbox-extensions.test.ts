@@ -5059,9 +5059,21 @@ describe("forge frozen ownership and enrichment seams", () => {
       }
     }
 
+    async function seedReopenExecution() {
+      await seedVerifiedGitCoordinator(db, s, {
+        repoUrl: frozen.repository.url,
+        verifiedOwner: {
+          provider: frozen.provider,
+          forgeOrigin: new URL(frozen.repository.url).origin,
+          repositoryId: frozen.repository.id,
+        },
+      });
+    }
+
     it("revalidates task predicates after the pre-reopen owner hint and before changing the closed owner", async () => {
       await liveHeadHistory();
       await setLiveHead();
+      await seedReopenExecution();
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await closeRootOwner();
       const [closedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -5175,6 +5187,7 @@ describe("forge frozen ownership and enrichment seams", () => {
       async (event) => {
         const artifact = await liveHeadHistory();
         await setLiveHead();
+        await seedReopenExecution();
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
         await closeRootOwner();
         const [closedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
