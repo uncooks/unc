@@ -3,14 +3,15 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Maximize2, Shrink, Workflow } from "lucide-react";
+import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { drawnDiagramSvg, useCopyDiagramSource } from "@/components/diagram-controls";
 import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
 import { usePageScopedStack } from "@/hooks/use-page-scoped-stack";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { ZoomPan } from "@/components/zoom-pan";
-import { viewerDialogClass } from "@/components/viewer-dialog-size";
+import { VIEWER_DIALOG_BODY_CLASS, viewerDialogClass } from "@/components/viewer-dialog-size";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import {
   useDiagramCommentHost,
   type DiagramCommentHost,
@@ -67,51 +68,47 @@ export function DiagramDialog({
       <DialogContent
         data-comment-host
         data-testid="diagram-dialog"
-        className={cn("flex flex-col gap-3", viewerDialogClass(maximized))}
+        showCloseButton={false}
+        className={cn("flex flex-col gap-0", viewerDialogClass(maximized))}
       >
-        {/* Grouped with the built-in close button in the top-right corner. */}
-        <div className="absolute top-2 right-10 flex items-center gap-1">
-          <CopySourceButton source={source} />
-          {/* Hidden on mobile, where the dialog already fills the screen. */}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="hidden sm:inline-flex"
-            onClick={() => {
+        <RefHeader
+          surface="dialog"
+          kind="diagram"
+          kindLabel="Diagram"
+          refValue={null}
+          actions={<CopySourceAction source={source} />}
+          expand={{
+            mode: "maximize",
+            expanded: maximized,
+            onToggle: () => {
               setMaximized((m) => !m);
-            }}
-            title={maximized ? "Restore" : "Maximize"}
-            aria-label={maximized ? "Restore" : "Maximize"}
-          >
-            {maximized ? <Shrink /> : <Maximize2 />}
-          </Button>
+            },
+            // A phone's dialog already fills the screen.
+            className: "hidden sm:inline-flex",
+          }}
+        />
+        <div className={VIEWER_DIALOG_BODY_CLASS}>
+          {svg ? <DiagramViewer svg={svg} host={host} /> : null}
         </div>
-        <DialogHeader>
-          <DialogTitle className="flex min-w-0 items-center gap-2 pr-20 sm:pr-28">
-            <Workflow className="size-4 shrink-0" />
-            <span className="truncate">Diagram</span>
-          </DialogTitle>
-        </DialogHeader>
-        {svg ? <DiagramViewer svg={svg} host={host} /> : null}
       </DialogContent>
     </Dialog>
   );
 }
 
-function CopySourceButton({ source }: { source: string }) {
+function CopySourceAction({ source }: { source: string }) {
   const { copied, copy } = useCopyDiagramSource(source);
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-sm"
-      title="Copy diagram source"
-      aria-label="Copy diagram source"
+    <RefHeaderAction
+      label="Copy diagram source"
+      icon={
+        copied ? (
+          <Check className="size-3.5" aria-hidden="true" />
+        ) : (
+          <Copy className="size-3.5" aria-hidden="true" />
+        )
+      }
       onClick={copy}
-    >
-      {copied ? <Check /> : <Copy />}
-    </Button>
+    />
   );
 }
 

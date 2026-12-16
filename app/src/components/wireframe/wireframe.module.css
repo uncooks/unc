@@ -7,36 +7,6 @@
   min-height: 0;
   color: var(--t1);
 }
-.toolbar {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  min-height: 48px;
-  flex-shrink: 0;
-  padding: 8px 48px 8px 16px;
-  border-bottom: 1px solid var(--line);
-}
-.toolbar > div {
-  display: flex;
-  gap: 4px;
-}
-.title {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.toolbarStatus {
-  min-width: 0;
-  flex: 1;
-  color: var(--t3);
-  font-size: 12px;
-}
-.toolbarActions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 .body {
   display: grid;
   grid-template-columns: var(--wireframe-sidebar-width) minmax(0, 1fr) 200px;

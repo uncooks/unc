@@ -157,6 +157,7 @@ export function UncRefDrawer({
         artifact={resolved?.kind === "artifact" ? resolved.artifact : null}
         open
         onOpenChange={guard}
+        requestedRef={entry.href}
         unresolved={
           <RefDrawerState
             state={shellState === "ready" ? "missing" : shellState}
