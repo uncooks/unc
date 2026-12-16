@@ -305,6 +305,7 @@ function scopedInventory(exact: Inventory, pipelineId: string | null) {
 /** Zero is the branch-only scope. MR numbers are positive. */
 function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, Inventory>) {
   const { row, owners } = claim;
+  const scoped = row.prWitnesses.some((w) => w.scope?.revision === row.demandRevision);
   const groups = new Map<number, Claim["owners"]>();
   for (const owner of owners) {
     const d = owner.attempt?.designation;
@@ -354,6 +355,10 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
           pipelineId,
           coveredMrId: typeof coveredMrId === "string" ? coveredMrId : undefined,
           status,
+          scope:
+            scoped && mr && typeof coveredMrId === "string" && (terminal || status === "empty")
+              ? { revision: row.demandRevision, requestId: coveredMrId, state: "covered" as const }
+              : undefined,
           episodeStart: start,
           fingerprint,
         },
@@ -537,6 +542,43 @@ export async function settlePinnedCi(
     }
     return held;
   }
+  function resolveScopes(current: Claim["owners"]) {
+    const held = holds(current);
+    const remaining = hints.filter(({ id, mr }) => {
+      if (mr && displaced?.has(mr)) return false;
+      const affected = candidates?.filter((s) => !held.has(s.mr) && (!mr || s.mr === mr));
+      if (!affected?.length || read.status !== "ok") return true;
+      if (!id && mr) return !affected.some((s) => s.terminal);
+      if (!id) return !terminal || !!held.size || !!displaced?.size;
+      return !affected.some((s) => {
+        const inventory = s.exact;
+        if (inventory.excludedTagPipelineIds?.includes(id)) return true;
+        if (!s.terminal) return false;
+        if (s.sample.items.some((i) => i.pipelineId === id)) return true;
+        if (
+          inventory.commonReplacements?.some(
+            (r) => r.previous === id && s.sample.items.some((i) => i.pipelineId === r.current),
+          )
+        )
+          return true;
+        return (
+          !!s.witness.pipelineId &&
+          Number(s.witness.pipelineId) > Number(id) &&
+          row.prWitnesses.some(
+            (w) =>
+              w.prNumber === s.mr &&
+              w.coveredMrId === s.witness.coveredMrId &&
+              (w.pipelineId === id || w.retainedMrPipelineId === id),
+          )
+        );
+      });
+    });
+    // An equal predecessor watermark is not proof of the signed pipeline.
+    for (const hint of remaining) {
+      if (hint.mr && read.status === "ok") held.add(hint.mr);
+    }
+    return { held, remaining };
+  }
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
     !displaced?.size &&
@@ -546,7 +588,7 @@ export async function settlePinnedCi(
     (!candidates || (candidates.length === 1 && candidates[0]?.terminal === "failed")) &&
     (await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
-      return !holds((await assertCiRead(tx, reader, fence)).owners).size;
+      return !resolveScopes((await assertCiRead(tx, reader, fence)).owners).held.size;
     }));
   const logs = canPrepare
     ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
@@ -555,40 +597,13 @@ export async function settlePinnedCi(
     const result = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
-      const held = holds(current.owners);
+      const { held, remaining } = resolveScopes(current.owners);
       const scopes = candidates?.filter((s) => !held.has(s.mr));
       const lag = held.size > 0 && !scopes?.length;
       const changed = scopes
         ? scopes.some((s) => s.terminal && (s.fresh || s.pending))
         : newEpisode || pendingAttempts.length > 0;
       const proven = new Map([...byMr].filter(([mr]) => !held.has(mr)));
-      const remaining = hints.filter(({ id, mr }) => {
-        const affected = scopes?.filter((s) => !mr || s.mr === mr);
-        if (!affected?.length || read.status !== "ok") return true;
-        if (!id) return !terminal || !!held.size || !!displaced?.size;
-        return !affected.some((s) => {
-          const inventory = s.exact;
-          if (inventory.excludedTagPipelineIds?.includes(id)) return true;
-          if (!s.terminal) return false;
-          if (s.sample.items.some((i) => i.pipelineId === id)) return true;
-          if (
-            inventory.commonReplacements?.some(
-              (r) => r.previous === id && s.sample.items.some((i) => i.pipelineId === r.current),
-            )
-          )
-            return true;
-          return (
-            !!s.witness.pipelineId &&
-            Number(s.witness.pipelineId) > Number(id) &&
-            row.prWitnesses.some(
-              (w) =>
-                w.prNumber === s.mr &&
-                w.coveredMrId === s.witness.coveredMrId &&
-                (w.pipelineId === id || w.retainedMrPipelineId === id),
-            )
-          );
-        });
-      });
       if (!lag && read.status === "ok") {
         for (const owner of current.owners)
           for (const artifact of owner.prs) {

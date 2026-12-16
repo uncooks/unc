@@ -222,19 +222,22 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         LIMIT 1
       ) pr ON true
       LEFT JOIN LATERAL (
-        SELECT CASE WHEN machine.git_provider='gitlab' THEN (
-          SELECT w->>'status' FROM jsonb_array_elements(h.pr_witnesses) w
-            WHERE w->>'coveredMrId'=designation.request_id AND w->>'prNumber'=designation.pr_number::text LIMIT 1)
-          ELSE h.inventory_status END AS inventory_status,
-          CASE WHEN h.provider='gitlab' AND EXISTS (
-            SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
-            WHERE w->>'coveredMrId'=coalesce(designation.request_id,pr.ref_data->>'providerId')
-              AND w->>'prNumber'=coalesce(designation.pr_number,pr.pr_number)::text
-              AND w#>>'{scope,revision}'=h.demand_revision::text AND w#>>'{scope,state}'='covered'
-              AND w#>>'{scope,requestId}'=w->>'coveredMrId'
-          ) THEN h.demand_revision ELSE h.covered_demand_revision END AS covered_demand_revision,h.demand_revision
+        SELECT CASE WHEN h.provider='gitlab' AND tasks.remote_id IS NOT NULL
+            THEN mr.w->>'status' ELSE h.inventory_status END AS inventory_status,
+          CASE WHEN mr.w#>>'{scope,revision}'=h.demand_revision::text
+              AND mr.w#>>'{scope,state}'='covered'
+              AND mr.w#>>'{scope,requestId}'=mr.w->>'coveredMrId'
+            THEN h.demand_revision ELSE h.covered_demand_revision END AS covered_demand_revision,h.demand_revision
         FROM forge_ci_head_states h
         INNER JOIN projects p ON p.id = tasks.project_id AND p.account_id = h.account_id
+        LEFT JOIN LATERAL (
+          SELECT w FROM jsonb_array_elements(h.pr_witnesses) w
+          WHERE h.provider='gitlab' AND tasks.remote_id IS NOT NULL
+            AND w->>'prNumber'=coalesce(designation.pr_number,pr.pr_number)::text
+            AND w->>'coveredMrId'=coalesce(designation.request_id,pr.ref_data->>'providerId')
+            AND (machine.status IS NOT NULL OR w->>'coveredMrId'=pr.ref_data->>'providerId')
+          LIMIT 1
+        ) mr ON true
         WHERE h.provider = coalesce(machine.git_provider::text,pr.ref_data->'repository'->>'provider')
           AND h.host = coalesce(split_part(machine.origin,'://',2),pr.ref_data->'repository'->>'host')
           AND h.forge_repo_id = coalesce(machine.forge_repo_id,pr.ref_data->'repository'->>'forgeRepoId')

@@ -182,7 +182,7 @@ export async function observeCiView(
       async (tx) =>
         (
           await recomputeTaskEntityFields(tx, taskId, {
-            entityFields: ["ciOutcomeHandoff", "reviewChecksPending", "version"],
+            entityFields: ["ciOutcomeHandoff", "reviewChecksPending", "ciReportDueBy", "version"],
             internalFields: [],
           })
         )?.entity,

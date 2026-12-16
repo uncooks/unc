@@ -3491,7 +3491,10 @@ describePostgres("account Git PAT authority races", () => {
     const { observeCiView } = await import("../helpers/forge-state");
     return observeCiView(f.db, f.taskId, f.projectId, accountId, actorUserId);
   }
-  async function exactRefresh(f: Pick<Fixture, "db" | "projectId" | "read">) {
+  async function exactRefresh(
+    f: Pick<Fixture, "db" | "projectId" | "read">,
+    terminalPipelineId?: string,
+  ) {
     const { mergeCiHeadDemand } = await import("@/server/integrations/forge/ci-demand");
     const { lockPinnedCiProjection } = await import("@/server/integrations/forge/ci-handoff");
     const row = await f.read();
@@ -3506,6 +3509,8 @@ describePostgres("account Git PAT authority races", () => {
           projectIds: [f.projectId],
           prNumber: 7,
           signedRequestId: "501",
+          terminal: !!terminalPipelineId,
+          terminalPipelineId,
           observation: true,
           settled: true,
         },
@@ -3560,18 +3565,105 @@ describePostgres("account Git PAT authority races", () => {
     });
   });
 
+  async function armFixtureRequest(f: Fixture) {
+    const { armRequest } = await import("@/server/integrations/forge/request-work");
+    const { requestsFor } = await import("@/server/integrations/forge/request-fence");
+    return f.db.transaction(async (tx) => {
+      const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
+      const owner = await lockedCiTask(tx, f.taskId, sha);
+      const r = owner && requestsFor(owner, sha, "main")[0];
+      if (!r) throw Error("missing request");
+      const id = await armRequest(tx, r, true);
+      if (!id) throw Error("missing work");
+      return id;
+    });
+  }
+
+  async function tickReview(db: Fixture["db"], taskId: string, now: Date) {
+    const { createReviewReadyNotificationJob } = await import("@/server/scheduler/due-work-jobs");
+
+    const job = createReviewReadyNotificationJob(db, true);
+    const item = (await job.claim(db, { now, limit: 10 })).find((t) => t.row.id === taskId);
+    if (!item) throw Error("missing reviewer claim");
+    const outcome = await job.run(item);
+    await job.complete(item, outcome);
+    return outcome;
+  }
+
+  async function parkArtifactReview(f: Fixture) {
+    const { ensureDeliverableReviewFixture } = await import("../helpers/task-review-state");
+    await f.db.delete(artifacts).where(eq(artifacts.id, f.sibling));
+    const attempt = await f.attempt();
+    expect((await ensureDeliverableReviewFixture(f.db, f.taskId)).eligible).toBe(true);
+    return attempt;
+  }
+
+  it.each(["failure", "success"] as const)(
+    "pinned CI holds exact review on a passing predecessor of signed terminal %s",
+    async (conclusion) => {
+      const a = await pinnedFixture("gitlab");
+      const attempt = await parkArtifactReview(a);
+      const { pollRequest } = await import("@/server/integrations/forge/request-work");
+      const { machineReviewReady } = await import("@/server/engine/review-readiness");
+      a.hooks.mergeable = true;
+      expect(await pollRequest(reader.db, await armFixtureRequest(a))).toBe(true);
+      const ready = () =>
+        a.db.transaction((tx) => machineReviewReady(tx, a.taskId, new Date(0), clock));
+      const notifications = () =>
+        writer.query("select id from user_notifications where subject_ref=$1", [
+          "review:" + a.taskId,
+        ]);
+      const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+      b.replies.push(pipeline(14), pipeline(20));
+      await b.run();
+      expect(await attempt.ready()).toBe(true);
+      expect(await ready()).toBe(true);
+      const view = await watchCi(a);
+      await exactRefresh(a, "15");
+      expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+      b.replies.push(pipeline(14), pipeline(21));
+      const partial = await b.run();
+      expect(partial.terminalDemand).toBe(true);
+      expect(partial.prWitnesses.find((w) => w.prNumber === 7)).toMatchObject({
+        status: "unknown",
+        scope: { state: "outstanding" },
+      });
+      expect(partial.prWitnesses.find((w) => w.prNumber === 8)).toMatchObject({
+        pipelineId: "21",
+        status: "passed",
+      });
+      expect(await ready()).toBe(false);
+      const future = new Date(Date.now() + 900000);
+      expect(await tickReview(a.db, a.taskId, future)).toHaveProperty("next");
+      expect(await notifications()).toHaveLength(0);
+      expect(await attempt.ready()).toBe(false);
+      expect((await view.fresh())?.reviewChecksPending).toBe(true);
+      expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+      b.replies.push(pipeline(15, 15, conclusion), pipeline(21));
+      expect((await b.run()).terminalDemand).toBe(false);
+      expect((await view.fresh())?.reviewChecksPending).toBe(false);
+      expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(false);
+      expect(await attempt.ready()).toBe(conclusion === "success");
+      expect(await ready()).toBe(conclusion === "success");
+      await tickReview(a.db, a.taskId, new Date(future.getTime() + 86400000));
+      expect(await notifications()).toHaveLength(conclusion === "success" ? 1 : 0);
+    },
+  );
+
   it.each(["no-reader", "moved", "missing", "missing-commit", "held", "common"] as const)(
     "pinned CI scopes a running refresh across %s",
     async (mode) => {
       const a = await pinnedFixture("gitlab");
       const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
-      const attempt = await b.attempt();
+      const attempt = await parkArtifactReview(b);
       b.replies.push(pipeline(11, 11, "failure"), { ...empty, mrPipelineId: null });
       await b.run();
       expect(await attempt.ready()).toBe(true);
       const view = await watchCi(a);
       const peer = await watchCi(b);
+      expect(peer.initial?.ciReportDueBy).toBeTruthy();
       await exactRefresh(a);
+      expect((await peer.fresh())?.ciReportDueBy).toEqual(peer.initial?.ciReportDueBy);
       expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
       expect(await attempt.ready()).toBe(true);
       if (mode === "common") {
@@ -3613,8 +3705,30 @@ describePostgres("account Git PAT authority races", () => {
       if (mode === "held") {
         expect((await view.fresh())?.ciOutcomeHandoff?.stage).toBe("preparing");
         expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
-        b.replies.push(pipeline(12), { ...empty, mrPipelineId: null });
-        await b.run();
+        await writer.query(
+          "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+          [b.baseline.integrationId],
+        );
+        b.replies.push(pipeline(12));
+        const settled = await b.run();
+        expect(settled.prWitnesses.find((w) => w.prNumber === 8)?.status).toBe("empty");
+      }
+      if (mode === "held" || mode === "no-reader") {
+        expect(await peer.fresh()).toMatchObject({
+          reviewChecksPending: false,
+          ciReportDueBy: peer.initial?.ciReportDueBy,
+          version: peer.initial?.version,
+        });
+        expect(peer.frames).toEqual([]);
+      } else {
+        expect(await peer.fresh()).toMatchObject({
+          reviewChecksPending: true,
+          ciReportDueBy: null,
+        });
+        expect(peer.frames.at(-1)?.entity).toMatchObject({
+          reviewChecksPending: true,
+          ciReportDueBy: null,
+        });
       }
       expect((await view.fresh())?.ciOutcomeHandoff).toBeNull();
     },
@@ -4420,19 +4534,9 @@ describePostgres("account Git PAT authority races", () => {
       const f = await pinnedFixture(provider);
       await f.attempt();
       await f.run();
-      const { armRequest, pollRequest } = await import("@/server/integrations/forge/request-work");
-      const { requestsFor } = await import("@/server/integrations/forge/request-fence");
       const { machineReviewReady } = await import("@/server/engine/review-readiness");
-      const claim = async () =>
-        f.db.transaction(async (tx) => {
-          const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
-          const owner = await lockedCiTask(tx, f.taskId, sha);
-          const r = owner && requestsFor(owner, sha, "main")[0];
-          if (!r) throw Error("missing request");
-          const id = await armRequest(tx, r, true);
-          if (!id) throw Error("missing work");
-          return id;
-        });
+      const { pollRequest } = await import("@/server/integrations/forge/request-work");
+      const claim = () => armFixtureRequest(f);
       const ready = () =>
         f.db.transaction((tx) => machineReviewReady(tx, f.taskId, new Date(0), clock));
       const id = await claim();
@@ -10352,18 +10456,7 @@ describePostgres("account Git PAT authority races", () => {
                 await import("../helpers/task-review-state");
               const { recomputeTaskEntityFields } =
                 await import("@/server/task-state/entity-recompute");
-              const { createReviewReadyNotificationJob } =
-                await import("@/server/scheduler/due-work-jobs");
-              const tick = async (now: Date) => {
-                const job = createReviewReadyNotificationJob(db, true);
-                const item = (await job.claim(db, { now, limit: 10 })).find(
-                  (t) => t.row.id === taskId,
-                );
-                if (!item) throw Error("missing reviewer claim");
-                const outcome = await job.run(item);
-                await job.complete(item, outcome);
-                return outcome;
-              };
+              const tick = (now: Date) => tickReview(db, taskId, now);
               machineRead = true;
               const future = new Date(Date.now() + 900000);
               const pending = () =>
