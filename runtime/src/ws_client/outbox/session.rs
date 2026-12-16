@@ -168,7 +168,7 @@ impl SessionJournal {
     }
 
     /// A failed resume can advance the attempt without transferring the
-    /// checkout. Only the proof owner or the exact admitted attempt can discard it.
+    /// checkout. Only the physical proof owner can discard it.
     pub(super) fn review_for_cleanup(
         &self,
         id: &str,
@@ -186,10 +186,21 @@ impl SessionJournal {
                 && Some(key.generation) == generation
                 && Some(key.incarnation) == incarnation
         };
-        if !exact(&proof.execution.key) && !exact(&agent.attempt) {
+        if !exact(&proof.execution.key) {
             return Err(redacted_error("review checkout cleanup owner changed"));
         }
         Ok(Some(proof))
+    }
+
+    pub(super) fn owns_review(&self, record: &ExitedAgentRecord) -> bool {
+        matches!(
+            self.review_for_cleanup(
+                &record.agent_id,
+                record.execution_generation,
+                record.spawn_incarnation_id
+            ),
+            Ok(Some(_))
+        )
     }
 
     pub(super) fn execution(&self, agent: &str) -> Option<&SessionExecution> {
@@ -280,6 +291,8 @@ impl ExitedIndex {
             .filter_map(|key| self.records.get(key))
             .filter(|r| {
                 r.keep_worktree
+                    && !r.physical_cleanup_complete
+                    && !r.review_reservation
                     && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
                     && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
                     && r.worktree_disposition == ExitedAgentDisposition::Retained

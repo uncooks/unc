@@ -4432,6 +4432,7 @@ mod tests {
             agent_dir: Some(test_cleanup_relative(&root.path().join("repos/agents"))),
             live_session_facts: DurableLiveSessionFacts::default(),
             review_reservation: false,
+            physical_cleanup_complete: false,
             superseded: Vec::new(),
         };
         let prepared = durable

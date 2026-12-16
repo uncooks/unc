@@ -207,7 +207,7 @@ impl RuntimeEngine {
         Ok(())
     }
 
-    async fn legacy_execution(
+    pub(super) async fn legacy_execution(
         &self,
         record: &ExitedAgentRecord,
         saved: &Path,
@@ -452,7 +452,14 @@ impl RuntimeEngine {
                 }
             }
         }
-        let record = self.latest_session_exit(agent).await;
+        let record = match expected {
+            Some((generation, incarnation)) => {
+                store
+                    .exited_agent((agent.0.clone(), Some(generation), Some(incarnation)))
+                    .await?
+            }
+            None => self.latest_session_exit(agent).await,
+        };
         if let Some(e) = store.session_execution(agent.0.clone()).await? {
             if matches(&e) {
                 let record = record.clone().filter(|r| key_matches(r, &e.key));

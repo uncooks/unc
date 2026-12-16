@@ -1960,6 +1960,8 @@ pub struct RuntimeEngine {
 /// artifacts while a command deleting files under a starting agent is a
 /// corrupted workspace.
 struct CleanReservation {
+    generation: u64,
+    path: std::path::PathBuf,
     /// Process-group id of the `sh -c` child (== pid, it is `setsid`'d).
     pgid: i32,
     /// Set by a canceller before it kills the group, so the cleanup task
@@ -1977,6 +1979,8 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    #[cfg(test)]
+    fail_after_unlink: Arc<AtomicBool>,
     signals: Option<SignalSender>,
     repo_locks: Arc<RepoLockMap>,
     repos: crate::safe_remove::PinnedRoot,
@@ -2088,6 +2092,8 @@ impl CleanupRoots {
         )?);
         Ok(Self {
             repo_locks: Arc::new(RepoLockMap::new()),
+            #[cfg(test)]
+            fail_after_unlink: Arc::default(),
             signals: None,
             worktrees_identity: worktrees.identity()?,
             repos,
@@ -2266,6 +2272,7 @@ impl RuntimeEngine {
             agent_dir: artifacts,
             live_session_facts,
             review_reservation: false,
+            physical_cleanup_complete: false,
             superseded: Vec::new(),
         })
     }
@@ -4947,6 +4954,23 @@ impl RuntimeEngine {
             {
                 execution = Some(located.clone());
                 record = None;
+            } else if execution.is_none() {
+                if let Some(store) = self.signal_tx.durable_store() {
+                    if let Some(park) = store.legacy_review(agent_id.0.clone()).await?.filter(|r| {
+                        session_id.is_some()
+                            && r.live_session_facts.session_id.as_deref() == session_id
+                    }) {
+                        let path = roots.worktrees.path().join(
+                            &park
+                                .worktree
+                                .as_ref()
+                                .ok_or_else(review::mismatch)?
+                                .relative,
+                        );
+                        execution = Some(self.legacy_execution(&park, &path).await?);
+                        record = Some(park);
+                    }
+                }
             } else if let Some(e) = &execution {
                 record = self
                     .exited_agents
@@ -6163,11 +6187,22 @@ impl RuntimeEngine {
     /// Takes no other lock, so callers may hold none — call it before acquiring
     /// `agents`/`spawning`, never while holding them.
     async fn cancel_cleanup_for_agent(&self, agent_id: &AgentId) -> Result<()> {
+        self.cancel_clean_reservation(agent_id, None).await
+    }
+
+    async fn cancel_clean_reservation(
+        &self,
+        agent_id: &AgentId,
+        expected: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<()> {
         let done = {
             let cleaning = self.cleaning.read().await;
             let Some(reservation) = cleaning.get(agent_id) else {
                 return Ok(());
             };
+            if expected.is_some_and(|e| !Arc::ptr_eq(&e, &reservation.done)) {
+                return Err(review::mismatch());
+            }
             reservation.cancelled.store(true, Ordering::SeqCst);
             crate::dev_server::send_pgroup_signal(
                 reservation.pgid,
@@ -8648,6 +8683,8 @@ impl RuntimeEngine {
                     cleaning.insert(
                         expected_agent_id.clone(),
                         CleanReservation {
+                            generation: expected_execution_generation,
+                            path: canonical.clone(),
                             pgid: child_pgid,
                             cancelled: cancelled.clone(),
                             done: done.clone(),
@@ -10748,14 +10785,6 @@ impl RuntimeEngine {
                         }
                     }
                 }
-                // A cleanup running in the directory about to be deleted would
-                // race the unlink and report a failure nobody can act on. Cancel
-                // it first; the removal supersedes it either way. Only possible
-                // when the caller named the owner, since an identity-free orphan
-                // reclaim has no agent id to cancel against.
-                if let Some(owner) = expected_agent_id.as_ref() {
-                    self.cancel_cleanup_for_agent(owner).await?;
-                }
                 // The per-agent artifacts dir shares the WORKTREE's lifetime —
                 // it holds the PTY recording `ExportAgentSession` reads — and it
                 // sits outside the worktrees root, so nothing below reclaims it
@@ -10790,6 +10819,38 @@ impl RuntimeEngine {
                         return Err(RuntimeError::Other(format!(
                             "RemoveWorktree owner path mismatch for agent {owner}"
                         )));
+                    }
+                }
+                if let Some(owner) = expected_agent_id.as_ref() {
+                    let cleaning = self
+                        .cleaning
+                        .read()
+                        .await
+                        .get(owner)
+                        .map(|r| (r.generation, r.path.clone(), r.done.clone()));
+                    if let Some((generation, path, done)) = cleaning {
+                        if Some(generation) != expected_execution_generation
+                            || path.as_os_str() != wt.as_os_str()
+                        {
+                            return Err(review::mismatch());
+                        }
+                        // CleanWorktree holds the store lock until reaped. Pin
+                        // its reservation and recheck under our own claim below.
+                        let roots = roots.clone();
+                        let relative = relative.clone();
+                        let binding = binding.clone();
+                        let key = exact_key.clone();
+                        git_blocking_phase(move || {
+                            workspace_removal::check_removal_owner(
+                                &roots,
+                                &relative,
+                                binding.as_ref(),
+                                key.as_ref(),
+                                false,
+                            )
+                        })
+                        .await?;
+                        self.cancel_clean_reservation(owner, Some(done)).await?;
                     }
                 }
                 let cleanup_permit = crate::blocking::acquire_cleanup_permit().await;
@@ -10919,6 +10980,18 @@ impl RuntimeEngine {
                         .map(str::to_string)
                     })
                     .flatten();
+                if !agent_scratch && !workspace_phase_done {
+                    let guard = self.repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await;
+                    let roots = roots.clone();
+                    let relative = relative.clone();
+                    let binding = binding.clone();
+                    let key = exact_key.clone();
+                    let pending = cleanup_record.as_ref().is_some_and(|r| r.workspace_inode != 0);
+                    git_blocking_phase(move || {
+                        let _guard = guard;
+                        workspace_removal::check_removal_owner(&roots,&relative,binding.as_ref(),key.as_ref(),pending)
+                    }).await?;
+                }
                 if existed && !workspace_phase_done {
                     let owner = expected_agent_id.clone()
                         .or_else(|| canonical_owner.clone().map(AgentId::new))
@@ -10929,14 +11002,6 @@ impl RuntimeEngine {
                 }
                 let mut repo_fingerprint = cleanup_record.as_ref().and_then(|record| record.repo_fingerprint);
                 if let Some(binding) = binding.as_ref() {
-                    if let (Some(key), Some(store)) = (exact_key.as_ref(), self.signal_tx.durable_store()) {
-                        if store.session_attempt(key.agent_id.0.clone()).await?.is_some_and(|owner|
-                            Some(owner.generation) != key.execution_generation
-                                || Some(owner.incarnation) != key.spawn_incarnation_id)
-                        {
-                            return Err(RuntimeError::Other("RemoveWorktree execution owner changed".into()));
-                        }
-                    }
                     if let Some(inode) = current_workspace_identity {
                         if let Some(key) = exact_key.as_ref().filter(|_| self.signal_tx.durable_store().is_some()) {
                             let frozen = self.cleanup_session_repo(key, &wt).await?;
@@ -11052,12 +11117,22 @@ impl RuntimeEngine {
                     reclaim_boundary(agent_scratch, &relative),
                 )];
                 let remove_worktree = {
+                    let engine = self.clone();
+                    let receipt = cleanup_record.clone();
                     let roots = roots.clone();
                     let pinned_worktrees = pinned_worktrees.clone();
                     let key = exact_key.clone();
                     let relative = relative.clone();
                     move || {
                         if workspace_phase_done {
+                            if !agent_scratch {
+                                let path = roots.worktrees.path().join(&relative);
+                                if let Some(proof) = roots.repo_store.partial_unlink_proof(&path)? {
+                                    let key = key.as_ref().ok_or_else(review::mismatch)?;
+                                    workspace_removal::retained_cleanup_repo(&roots,&path,key,expected_workspace)?;
+                                    roots.repo_store.finish_partial_unlink(&proof)?;
+                                }
+                            }
                             return Ok(());
                         }
                         if pinned_worktrees.directory_identity(&relative)? != current_workspace_identity {
@@ -11068,9 +11143,9 @@ impl RuntimeEngine {
                                 &roots, &relative, expected_workspace, None,
                             )
                         } else {
-                            workspace_removal::unlink_git_workspace(
+                            workspace_removal::unlink_with_checkpoint(
                                 &roots, &relative, binding.as_ref(), None,
-                                expected_workspace, key.as_ref(),
+                                expected_workspace, key.as_ref(), receipt.clone().map(|r| (&engine,r)),
                             )
                         }
                     }
@@ -19848,6 +19923,7 @@ esac
             agent_dir: None,
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
             review_reservation: false,
+            physical_cleanup_complete: false,
             superseded: Vec::new(),
         }
     }
@@ -21136,6 +21212,7 @@ esac
                 agent_dir: None,
                 live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
                 review_reservation: false,
+                physical_cleanup_complete: false,
                 superseded: Vec::new(),
             },
         );
@@ -26118,6 +26195,7 @@ esac
             agent_dir: None,
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
             review_reservation: false,
+            physical_cleanup_complete: false,
             superseded: Vec::new(),
         }
     }

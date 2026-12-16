@@ -375,6 +375,11 @@ impl DurableSignalStore {
                     .exited
                     .retained
                     .range((Excluded(after), Unbounded))
+                    .filter(|(_, key)| {
+                        let record = &o.exited.records[*key];
+                        !record.review_reservation
+                            || o.exited.sidecars.session_journal.owns_review(record)
+                    })
                     .take(size + 1 - page.len())
                 {
                     let r = &o.exited.records[key];
