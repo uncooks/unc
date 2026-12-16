@@ -43,6 +43,7 @@ fn relative(relative: String, device: u64, inode: u64) -> DurableRelativePath {
 
 fn owned_record(agent_id: &str, incarnation: Uuid) -> ExitedAgentRecord {
     ExitedAgentRecord {
+        review_reservation: false,
         version: 2,
         agent_id: agent_id.to_owned(),
         execution_generation: Some(1),

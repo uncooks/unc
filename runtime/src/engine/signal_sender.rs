@@ -305,6 +305,7 @@ pub(super) struct DirectPublication {
 /// publication order.
 #[derive(Clone)]
 pub struct SignalSender {
+    pub(super) review_start: Option<Arc<super::review::Start>>,
     pub(crate) snapshots: Arc<crate::snapshot::SnapshotRuntime>,
     pub(super) artifact_uploads: Arc<super::artifact_upload::UploadJobs>,
     observers: broadcast::Sender<Signal>,
@@ -723,6 +724,7 @@ impl SignalSender {
             observers,
             durable: Arc::new(RwLock::new(None)),
             telemetry: Arc::new(RwLock::new(None)),
+            review_start: None,
             terminal_capture: None,
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),

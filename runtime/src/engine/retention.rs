@@ -192,6 +192,17 @@ impl RuntimeEngine {
                     runtime_dir.clone(),
                 ));
             }
+            if r.bare_repo.is_some() && !store.retirement_started(entry.clone()).await? {
+                self.admit_retained_git_cleanup(&r).await?;
+                if r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
+                    && workspace.target
+                        != r.worktree
+                            .as_ref()
+                            .map(|w| identity((w.target_device, w.target_inode)))
+                {
+                    return Err(review::mismatch());
+                }
+            }
             let done = store.advance_retirement(entry.clone(), scope, 0).await?;
             let key = CleanupExecutionKey {
                 agent_id: id.clone(),

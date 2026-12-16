@@ -299,17 +299,25 @@ impl RuntimeEngine {
             {
                 return Err(ambiguous_cwd());
             }
+            let record = store
+                .exited_agent((
+                    id.to_owned(),
+                    Some(session.key.generation),
+                    Some(session.key.incarnation),
+                ))
+                .await?;
             if store
                 .session_locator(id.to_owned())
                 .await?
-                .is_some_and(|locator| locator.execution.as_ref() == Some(&session))
+                .is_some_and(|locator| {
+                    locator.execution.as_ref() == Some(&session)
+                        || (locator.session_id.is_some()
+                            && locator.execution.is_some()
+                            && record.as_ref().is_none_or(|r| r.review_reservation))
+                })
             {
                 return Ok(proof.execution.repo);
             }
-            let record = self
-                .latest_session_exit(&AgentId::new(id))
-                .await
-                .filter(|r| key_matches(r, &session.key));
             store.persist_exact_session_locator(record, session).await?;
         }
         Ok(proof.execution.repo)

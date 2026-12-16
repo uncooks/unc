@@ -1041,6 +1041,9 @@ impl HttpProtocol for CodexHttpProtocol {
                         return;
                     }
                 };
+                if !ctx.signal_tx.review_ready().await {
+                    return;
+                }
                 if let Some(state) = state.as_mut() {
                     state.session_candidate = Some(candidate);
                 }

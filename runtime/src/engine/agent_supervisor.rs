@@ -3880,19 +3880,20 @@ async fn run_supervisor_with_git(
     // group-level kill. Snapshot them (while the tree is still intact) right
     // before we tear the agent down, so they can be SIGKILLed individually.
     let mut escapee_pids: Vec<u32> = Vec::new();
-    let _ = signal_tx
-        .send(Signal::AgentSpawned {
-            checked_out_head_sha,
-            agent_id: agent_id.clone(),
-            execution_generation,
-            spawn_incarnation_id,
-            turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
-            pid,
-            worktree_name: worktree_name.clone(),
-            worktree_path: worktree_path.clone(),
-        })
-        .await;
-
+    if signal_tx.review_ready().await {
+        let _ = signal_tx
+            .send(Signal::AgentSpawned {
+                checked_out_head_sha,
+                agent_id: agent_id.clone(),
+                execution_generation,
+                spawn_incarnation_id,
+                turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
+                pid,
+                worktree_name: worktree_name.clone(),
+                worktree_path: worktree_path.clone(),
+            })
+            .await;
+    }
     let mut detector = StateDetector::with_defaults(adapter.screen_parser()).with_reset_zone(
         crate::adapter::claude_reset_parse::ResetZone::from_tz_env(session.child_tz()),
     );

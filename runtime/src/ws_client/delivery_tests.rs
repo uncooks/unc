@@ -252,6 +252,7 @@ fn agent_relative(agent: &str) -> DurableRelativePath {
 
 fn exit_record(agent: &str, incarnation: Uuid) -> ExitedAgentRecord {
     ExitedAgentRecord {
+        review_reservation: false,
         version: 2,
         agent_id: agent.into(),
         execution_generation: Some(7),

@@ -229,6 +229,9 @@ pub(crate) struct ExitedAgentRecord {
     /// answered from this record's paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<SupersededExecution>,
+    /// A reservation samples paths for diagnostics, not checkout authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_reservation: bool,
 }
 
 /// Generation and incarnation of a superseded execution of the same agent.
@@ -3138,6 +3141,41 @@ impl DurableSignalOutbox {
         self.forget_cleanup(record.signal_id)
     }
 
+    fn admit_discard(&self, record: &ExitedAgentRecord) -> io::Result<()> {
+        if record.bare_repo.is_none() && !record.review_reservation {
+            return Ok(());
+        }
+        match self.exited.sidecars.session_journal.review_for_cleanup(
+            &record.agent_id,
+            record.execution_generation,
+            record.spawn_incarnation_id,
+        )? {
+            Some(proof)
+                if record.worktree.as_ref() != Some(&proof.workspace)
+                    || !record.bare_repo.as_ref().is_some_and(|bare| {
+                        bare == &proof.bare
+                            || (bare.target_inode == 0
+                                && Some(proof.execution.key.generation)
+                                    == record.execution_generation
+                                && Some(proof.execution.key.incarnation)
+                                    == record.spawn_incarnation_id
+                                && bare
+                                    == &DurableRelativePath {
+                                        target_device: 0,
+                                        target_inode: 0,
+                                        ..proof.bare.clone()
+                                    })
+                    }) =>
+            {
+                Err(redacted_error("review checkout cleanup identity changed"))
+            }
+            None if record.review_reservation => {
+                Err(redacted_error("review reservation lacks checkout proof"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[allow(dead_code)]
     fn prepare_exited_agent(
         &mut self,
@@ -3145,11 +3183,18 @@ impl DurableSignalOutbox {
         emission: crate::types::SignalEmission,
     ) -> io::Result<ExitedAgentRecord> {
         let crate::types::SignalEmission { signal, emitted_at } = emission;
+        // Publish the terminal even on refusal. The explicit Stop will
+        // receive the same refusal on conversion without a Pending fence.
+        if !record.keep_worktree && self.admit_discard(&record).is_err() {
+            record.keep_worktree = true;
+            record.worktree_disposition = ExitedAgentDisposition::Retained;
+        }
         if let Ok(mut existing) = self.exited_record(&record) {
             if existing.terminal_kind != record.terminal_kind {
                 return Err(redacted_error("exited agent terminal identity changed"));
             }
-            let keep = existing.keep_worktree && record.keep_worktree;
+            let keep = existing.keep_worktree
+                && (record.keep_worktree || self.admit_discard(&existing).is_err());
             if existing.keep_worktree != keep {
                 existing.keep_worktree = keep;
                 existing.worktree_disposition = ExitedAgentDisposition::Pending;
@@ -3290,19 +3335,8 @@ impl DurableSignalOutbox {
         if current.keep_worktree
             && !requested.keep_worktree
             && requested.worktree_disposition == ExitedAgentDisposition::Pending
-            && current.bare_repo.is_some()
         {
-            if let Some(proof) = self.exited.sidecars.session_journal.review_for_cleanup(
-                &current.agent_id,
-                current.execution_generation,
-                current.spawn_incarnation_id,
-            )? {
-                if current.worktree.as_ref() != Some(&proof.workspace)
-                    || current.bare_repo.as_ref() != Some(&proof.bare)
-                {
-                    return Err(redacted_error("review checkout cleanup identity changed"));
-                }
-            }
+            self.admit_discard(&current)?;
         }
         current.keep_worktree &= requested.keep_worktree;
         if !current.keep_worktree
@@ -5139,6 +5173,9 @@ impl DurableSignalOutbox {
             record.envelope_json = None;
         }
         let older = self.supersedable_by(&record);
+        if !older.is_empty() {
+            self.preserve_review_facts(&record.agent_id)?;
+        }
         absorb_superseded(&mut record, &older);
         self.stage_exited_agent(&record)?;
         Ok(Some(older))
@@ -5229,6 +5266,7 @@ impl DurableSignalOutbox {
             if older.is_empty() {
                 continue;
             }
+            self.preserve_review_facts(&record.agent_id)?;
             absorb_superseded(&mut record, &older);
             self.write_exited_agent(&record)?;
             for old in &older {
@@ -6323,6 +6361,7 @@ mod tests {
                     target_inode: 0,
                 }),
             },
+            review_reservation: false,
             superseded: Vec::new(),
         }
     }

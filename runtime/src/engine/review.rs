@@ -63,7 +63,139 @@ pub(super) fn proof(
     })
 }
 
+/// A launched review supervisor owns teardown. Never drop an accepted
+/// installation journal request and publish a competing reservation failure.
+pub(super) async fn spawn_deadline<T>(
+    deadline: tokio::time::Instant,
+    launched: &AtomicBool,
+    work: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
+    tokio::pin!(work);
+    match tokio::time::timeout_at(deadline, &mut work).await {
+        Err(_) if launched.load(Ordering::Acquire) => Ok(work.await),
+        result => result,
+    }
+}
+
+/// Only the installer can release a review supervisor. A failed supervisor
+/// wakes the installer too, so both sides agree on the terminal owner.
+pub(super) struct Start {
+    ready: watch::Sender<Option<bool>>,
+    decision: watch::Sender<Option<bool>>,
+    spawned: std::sync::Mutex<Option<Signal>>,
+}
+
+impl Start {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: watch::channel(None).0,
+            decision: watch::channel(None).0,
+            spawned: Default::default(),
+        })
+    }
+
+    pub(super) async fn wait_ready(
+        &self,
+        deadline: std::time::Instant,
+        cancel: &AtomicBool,
+        notify: &tokio::sync::Notify,
+    ) -> bool {
+        let mut ready = self.ready.subscribe();
+
+        loop {
+            let changed = notify.notified();
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => return false,
+                r = ready.wait_for(Option::is_some) => return r.is_ok_and(|r| *r == Some(true)),
+                _ = changed => {}
+            }
+        }
+    }
+
+    pub(super) async fn supervisor_ended(&self) -> bool {
+        self.ready.send_replace(Some(false));
+        let mut decision = self.decision.subscribe();
+        let _ = decision.wait_for(Option::is_some).await;
+        self.installed()
+    }
+
+    pub(super) fn finish(&self, installed: bool) {
+        self.decision.send_if_modified(|d| {
+            if d.is_some() {
+                return false;
+            }
+            *d = Some(installed);
+            true
+        });
+    }
+
+    pub(super) fn installed(&self) -> bool {
+        *self.decision.borrow() == Some(true)
+    }
+}
+
+impl SignalSender {
+    pub(super) fn defer_http_review(&self, signal: Signal) -> Option<Signal> {
+        if let Some(start) = &self.review_start {
+            *start.spawned.lock().unwrap() = Some(signal);
+            None
+        } else {
+            Some(signal)
+        }
+    }
+
+    pub(crate) async fn review_ready(&self) -> bool {
+        let Some(start) = &self.review_start else {
+            return true;
+        };
+        start.ready.send_replace(Some(true));
+        let mut decision = start.decision.subscribe();
+        if decision.wait_for(Option::is_some).await.is_err() || !start.installed() {
+            return false;
+        }
+        let spawned = start.spawned.lock().unwrap().take();
+        if let Some(signal) = spawned {
+            let _ = self.send(signal).await;
+        }
+        true
+    }
+}
+
 impl RuntimeEngine {
+    pub(super) async fn install_review(
+        &self,
+        id: &AgentId,
+        handle: &SupervisorHandle,
+    ) -> Result<()> {
+        let store = self.signal_tx.durable_store().ok_or_else(mismatch)?;
+        let execution = store
+            .session_execution(id.0.clone())
+            .await?
+            .ok_or_else(mismatch)?;
+        {
+            let status = handle.status_rx.borrow();
+            if Some(execution.key.generation) != status.execution_generation
+                || Some(execution.key.incarnation) != status.spawn_incarnation_id
+            {
+                return Err(mismatch());
+            }
+        }
+        let live = LiveReview::from_handle(handle)?;
+        let current = proof(
+            self.cleanup_roots.as_ref().ok_or_else(mismatch)?,
+            execution,
+            &live.marker,
+            &live.root,
+            true,
+        )?;
+        store.record_review(current).await?;
+        Ok(())
+    }
+
     // A prelaunch cancellation can emit AgentExited too. Only the installed
     // owner reaches this path, and only its original descriptors are trusted.
     pub(super) async fn promote_review_on_exit(
@@ -342,7 +474,7 @@ impl Resume {
         )?;
         // A failed fetch can publish an exit that supersedes the legacy
         // witness. Carry its corroborated inode forward before any network I/O.
-        if self.legacy.is_some() {
+        if let Some(park) = &self.legacy {
             let adopted = proof(
                 roots,
                 self.execution.clone(),
@@ -350,7 +482,8 @@ impl Resume {
                 &admitted.expected_workspace,
                 false,
             )?;
-            tokio::runtime::Handle::current().block_on(self.store.record_review(adopted))?;
+            tokio::runtime::Handle::current()
+                .block_on(self.store.adopt_review(adopted, park.clone()))?;
         }
         Ok(())
     }

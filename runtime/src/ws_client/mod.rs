@@ -4423,6 +4423,7 @@ mod tests {
             runtime_private: Some(test_cleanup_relative(&root.path().join("repos/runtime"))),
             agent_dir: Some(test_cleanup_relative(&root.path().join("repos/agents"))),
             live_session_facts: DurableLiveSessionFacts::default(),
+            review_reservation: false,
             superseded: Vec::new(),
         };
         let prepared = durable

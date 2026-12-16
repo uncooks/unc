@@ -380,6 +380,59 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("review journal unavailable"))?
     }
 
+    /// Adoption proves the parked inode, not installation of the adopter.
+    /// Keep the park's execution as owner until the launch commits.
+    pub(crate) async fn adopt_review(
+        &self,
+        mut proof: ReviewProof,
+        park: ExitedAgentRecord,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let id = &park.agent_id;
+                let mut agent = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| redacted_error("missing review attempt"))?;
+                if agent.review.is_some()
+                    || agent.attempt != proof.execution.key
+                    || !o.exited.legacy_reviews(id).any(|p| p == &park)
+                    || park.worktree.as_ref() != Some(&proof.workspace)
+                    || park.bare_repo.as_ref()
+                        != Some(&DurableRelativePath {
+                            target_device: 0,
+                            target_inode: 0,
+                            ..proof.bare.clone()
+                        })
+                {
+                    return Err(redacted_error("legacy review witness changed"));
+                }
+                proof.execution.key.generation = park
+                    .execution_generation
+                    .ok_or_else(|| redacted_error("missing parked generation"))?;
+                proof.execution.key.incarnation = park
+                    .spawn_incarnation_id
+                    .ok_or_else(|| redacted_error("missing parked identity"))?;
+                if !proof.valid_for(&agent.attempt) {
+                    return Err(redacted_error("invalid legacy review owner"));
+                }
+                if park.live_session_facts.session_id.is_some() {
+                    if read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id) {
+                        return Err(redacted_error("legacy review task mismatch"));
+                    }
+                    o.write_exact_locator(Some(park), proof.execution.clone())?;
+                }
+                agent.review = Some(proof);
+                o.write_session_entry(Entry::Agent(agent))
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
+    }
+
     pub(crate) async fn record_review(&self, proof: ReviewProof) -> io::Result<()> {
         self.writer
             .run(move |o| {
@@ -480,6 +533,9 @@ impl DurableSignalStore {
                         .is_some_and(|e| e.key == execution.key && *e != execution)
                 {
                     return Err(redacted_error("conflicting session execution evidence"));
+                }
+                if agent.execution.as_ref() != Some(&execution) {
+                    o.preserve_review_facts(&execution.key.agent_id)?;
                 }
                 agent.execution = Some(execution);
                 o.write_session_entry(Entry::Agent(agent))
