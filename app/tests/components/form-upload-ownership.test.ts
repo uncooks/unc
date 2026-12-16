@@ -1,4 +1,3 @@
-import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { quickCreateIntent, quickCreateWorkflowMatches } from "@/lib/quick-create-brief";
 import {
   canEditTaskIdentity,
@@ -87,19 +86,20 @@ vi.mock("react", async (importOriginal) => {
   };
 });
 
-vi.mock("@/components/command-draft-provider", async () => {
+const commandDrafts = await vi.hoisted(async () => {
   const { CommandDraftStore } = await import("@/lib/command-drafts");
-  const store = new CommandDraftStore();
-  return {
-    useCommandDraftStore: () => store,
-    useCommandDraftState: (owner: string, field: string, initial: string) => [
-      store.get(owner)[field] ?? initial,
-      (text: string) => {
-        store.set(owner, field, text);
-      },
-    ],
-  };
+  return new CommandDraftStore();
 });
+
+vi.mock("@/components/command-draft-provider", () => ({
+  useCommandDraftStore: () => commandDrafts,
+  useCommandDraftState: (owner: string, field: string, initial: string) => [
+    commandDrafts.get(owner)[field] ?? initial,
+    (text: string) => {
+      commandDrafts.set(owner, field, text);
+    },
+  ],
+}));
 
 vi.mock("@/hooks/use-async-control", () => ({
   useAsyncWrite: () => ({
@@ -344,7 +344,7 @@ const STANDARD_WORKFLOW = {
 let owner: ReturnType<typeof memoryOwnership>;
 
 beforeEach(() => {
-  useCommandDraftStore().reset();
+  commandDrafts.reset();
   vi.clearAllMocks();
   mocks.mutateAsync.mockImplementation(() => Promise.resolve({ ok: true }));
   mocks.quickWorkflows = [{ ...STANDARD_WORKFLOW }];
@@ -450,7 +450,7 @@ describe("document diff comment uploads", () => {
     body,
   });
   const host = (feedback = "") => {
-    useCommandDraftStore().set("document-diff:task:instance", "feedback", feedback);
+    commandDrafts.set("document-diff:task:instance", "feedback", feedback);
     return render(() =>
       DocumentDiffReview({
         projectId: "project",
@@ -487,7 +487,7 @@ describe("document diff comment uploads", () => {
   });
 
   it("flushes the overall note when switching away from the commenting body", () => {
-    const drafts = useCommandDraftStore();
+    const drafts = commandDrafts;
     const owner = "rendered-document-diff";
     drafts.set(owner, "feedback", "Earlier text");
     const submitter: DocumentDiffReviewSubmitter = {
@@ -621,7 +621,7 @@ describe("create task from document comments uploads", () => {
     { id: "two", quote: "Outro", body: `And ${uploadPill(UPLOAD_B)}` },
   ];
   const view = (note = "") => {
-    useCommandDraftStore().set("document-revision:instance", "note", note);
+    commandDrafts.set("document-revision:instance", "note", note);
     const outer = render(() =>
       DocumentRevisionView({
         projectId: "project",
@@ -713,7 +713,7 @@ describe("create task from document comments uploads", () => {
       dialog.trackSubmit(`Brief ${uploadPill(UPLOAD_A)}`, () => Promise.resolve(true)),
     ).resolves.toBe(true);
     expect(owner.deleted()).toEqual([UPLOAD_B, UPLOAD_C]);
-    release?.();
+    release();
   });
 
   it("holds an unconsumed note's uploads until its own create", async () => {
@@ -731,7 +731,7 @@ describe("create task from document comments uploads", () => {
     ).resolves.toBe(true);
     expect(owner.deleted()).toEqual([]);
     expect(owner.ownership.owned()).toContain(UPLOAD_C);
-    release?.();
+    release();
   });
 });
 

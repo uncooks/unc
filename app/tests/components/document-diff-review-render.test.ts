@@ -1,4 +1,3 @@
-import { useCommandDraftStore } from "@/components/command-draft-provider";
 import type { DiffPaneComment, DiffRevealRequest } from "@/components/diff-review/diff-pane";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -25,17 +24,18 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/components/command-draft-provider", async () => {
+const commandDrafts = await vi.hoisted(async () => {
   const { CommandDraftStore } = await import("@/lib/command-drafts");
-  const store = new CommandDraftStore();
-  return {
-    useCommandDraftStore: () => store,
-    useCommandDraftState: (owner: string, field: string, initial: string) => [
-      store.get(owner)[field] ?? initial,
-      vi.fn(),
-    ],
-  };
+  return new CommandDraftStore();
 });
+
+vi.mock("@/components/command-draft-provider", () => ({
+  useCommandDraftStore: () => commandDrafts,
+  useCommandDraftState: (owner: string, field: string, initial: string) => [
+    commandDrafts.get(owner)[field] ?? initial,
+    vi.fn(),
+  ],
+}));
 
 // Render the field without loading the interactive Milkdown editor.
 vi.mock("@/components/comments/surface-note-field", () => ({
@@ -410,7 +410,7 @@ describe("DocumentDiffReview rendering", () => {
     });
 
     function renderView(submitter: DocumentDiffReviewSubmitter, feedback = "") {
-      useCommandDraftStore().set(submitter.owner, "feedback", feedback);
+      commandDrafts.set(submitter.owner, "feedback", feedback);
       return renderToStaticMarkup(
         createElement(DocumentDiffReviewView, { diff: changed, expanded: true, submitter }),
       );
