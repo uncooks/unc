@@ -1,0 +1,469 @@
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
+import { resolveAgentCommandAttempts } from "@/server/engine/agent-command-attempts";
+import { updateTaskPolicy } from "../helpers/fixtures";
+import { installTestCodeTarget } from "../helpers/code-target";
+import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { eq } from "drizzle-orm";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  agents,
+  events,
+  projects,
+  runtimes,
+  taskEffects,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
+import {
+  invalidateAgentExecutionTargets,
+  requireExecutionInvalidationTeardown,
+  resolveNewAgentExecutionTarget,
+} from "@/server/engine/agent-execution-repo";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { readSchedulerRetryResumeCandidates } from "@/server/scheduler/tick";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { must } from "../helpers/assert";
+import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
+import {
+  connectTestRuntime,
+  createTestRuntime,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
+import {
+  identifiedRuntimeSignal,
+  testSignalContext,
+  TEST_STREAM_EPOCH,
+} from "../helpers/runtime-signal";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { checkedRuntimeCommandMock, acceptRuntimeCommand } =
+    await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
+  };
+});
+
+afterEach(() => {
+  resetRuntimeConnectionsForTests();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+async function fixture(db: TestDb, withWorker = false) {
+  const s = await scaffoldVerifiedGitTask(db, { withWorker, workerState: "unknown" });
+  const agentId = s.coordinator.id;
+  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  const connect = async () => {
+    const session = registerStubRuntimeSocket(runtimeId);
+    await connectTestRuntime(db, runtimeId, { session });
+    return session;
+  };
+  await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+  const incarnation = crypto.randomUUID();
+  await db
+    .update(agents)
+    .set({
+      runtimeId,
+      executionGeneration: 3,
+      turnIncarnationId: incarnation,
+      pid: 4242,
+      sessionId: "old-session",
+      worktreePath: "/old",
+    })
+    .where(eq(agents.id, agentId));
+  await seedAgentLifecycleProjection(db, agentId);
+  const owner = async () =>
+    must((await db.select().from(agents).where(eq(agents.id, agentId)))[0], "owner");
+  const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
+  const invalidate = async () => {
+    await db
+      .update(projects)
+      .set({ defaultBranch: "replacement" })
+      .where(eq(projects.id, s.projectId));
+    await invalidateAgentExecutionTargets(db, { executionProjectId: s.projectId });
+  };
+  const input = {
+    taskId: s.taskId,
+    projectId: s.projectId,
+    agentId,
+    userId: s.userId,
+    commandId: crypto.randomUUID(),
+  };
+  const start = async () => {
+    await expect(requestBrowserAgentRespawn(db, input)).resolves.toEqual({ ok: true });
+    await flushBackgroundWork();
+  };
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+    gitProvider: "github",
+    defaultBranch: "replacement",
+    repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+  });
+  return {
+    agentId,
+    runtimeId,
+    incarnation,
+    owner,
+    effects,
+    invalidate,
+    start,
+    connect,
+    input,
+    worker: s.worker,
+  };
+}
+
+function commands() {
+  return vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body);
+}
+
+it("cancels the provider retry and tears down only its exact execution on repeated invalidation", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const f = await fixture(db);
+    const sessionAuthority = await f.connect();
+    await setRuntimeStateStream(db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentStateChanged",
+        agentId: String(f.agentId),
+        executionGeneration: 3,
+        spawnIncarnationId: f.incarnation,
+        state: {
+          newState: "errored",
+          errorType: "overloaded",
+          providerCode: "serverOverloaded",
+          errorMessage: "Selected model is at capacity.",
+        },
+      }),
+      testSignalContext({
+        runtimeId: f.runtimeId,
+        connectionId: sessionAuthority.connectionId,
+        sessionAuthority,
+      }),
+    );
+    await flushBackgroundWork();
+    const due = must((await f.owner()).retryNotBefore, "provider retry");
+    const selected = () =>
+      readSchedulerRetryResumeCandidates(db, {
+        after: null,
+        now: new Date(due.getTime() + 1),
+        runtimeId: f.runtimeId,
+      });
+    expect(await selected()).toMatchObject([{ agentId: f.agentId }]);
+    await f.invalidate();
+    await f.invalidate();
+    expect(await f.owner()).toMatchObject({
+      executionGeneration: 4,
+      turnIncarnationId: f.incarnation,
+      errorType: "execution_repo_invalidated",
+      retryNotBefore: null,
+      retryReason: null,
+      worktreePath: "",
+      sessionId: null,
+    });
+    expect(await selected()).toEqual([]);
+    expect((await f.effects()).filter((e) => e.effectKind === "runtime_stop")).toMatchObject([
+      {
+        state: "succeeded",
+        runtimeId: f.runtimeId,
+        executionGeneration: 3,
+        spawnIncarnationId: f.incarnation,
+      },
+    ]);
+    expect(commands()).toMatchObject([
+      {
+        type: "StopAgent",
+        expectedExecutionGeneration: 3,
+        expectedSpawnIncarnationId: f.incarnation,
+      },
+      {
+        type: "RemoveWorktree",
+        worktreePath: "/old",
+        expectedExecutionGeneration: 3,
+        expectedSpawnIncarnationId: f.incarnation,
+      },
+      {
+        type: "PurgeAgentSession",
+        worktreePath: "/old",
+        expectedExecutionGeneration: 3,
+        expectedSpawnIncarnationId: f.incarnation,
+        ...FIXTURE_GIT_ROUTE,
+      },
+    ]);
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});
+
+it("refuses a stale observation when only the incarnation changes", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const f = await fixture(db);
+    await f.connect();
+    const observed = await f.owner();
+    await db
+      .update(agents)
+      .set({ turnIncarnationId: crypto.randomUUID() })
+      .where(eq(agents.id, f.agentId));
+    const winner = await f.owner();
+    const effects = await f.effects();
+    await expect(requireExecutionInvalidationTeardown(db, observed)).rejects.toMatchObject({
+      name: "TaskOwnerMutationConflictError",
+      diff: { diverged: ["turnIncarnationId"] },
+    });
+    expect(await f.owner()).toEqual(winner);
+    expect(await f.effects()).toEqual(effects);
+    expect(commands()).toEqual([]);
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});
+
+it.each(["pending", "succeeded"])(
+  "browser Start and replay with %s cleanup dispatch one replacement",
+  async (state) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await fixture(db);
+      if (state === "succeeded") await f.connect();
+      await f.invalidate();
+      expect((await f.effects()).filter((e) => e.effectKind === "runtime_stop")).toMatchObject([
+        { state },
+      ]);
+      if (state === "pending") await f.connect();
+      await f.start();
+      await f.start();
+      expect(commands().map((c) => c.type)).toEqual([
+        "StopAgent",
+        "RemoveWorktree",
+        "PurgeAgentSession",
+        "SpawnAgent",
+      ]);
+      const owner = await f.owner();
+      expect(owner).toMatchObject({
+        runtimeId: f.runtimeId,
+        executionGeneration: 5,
+        errorType: null,
+        executionRepo: { ...FIXTURE_GIT_ROUTE, defaultBranch: "replacement" },
+      });
+      expect(owner.turnIncarnationId).not.toBe(f.incarnation);
+      expect(commands()[3]).toMatchObject({
+        agentId: String(f.agentId),
+        executionGeneration: 5,
+        spawnIncarnationId: owner.turnIncarnationId,
+      });
+      const rows = await f.effects();
+      const children = rows.filter((e) => e.effectKind === "runtime_spawn");
+      expect(children).toMatchObject([
+        { executionGeneration: 5, spawnIncarnationId: owner.turnIncarnationId },
+      ]);
+      expect(rows.filter((e) => e.effectKind === "agent_spawn_request")).toMatchObject([
+        {
+          state: "succeeded",
+          result: {
+            childEffectId: children[0]?.id,
+            executionGeneration: 5,
+            spawnIncarnationId: owner.turnIncarnationId,
+          },
+        },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
+it.each(["resume", "incarnation", "checkout"])(
+  "the original deferred browser request checks its cleanup and checkout on sweep: %s",
+  async (mode) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await fixture(db);
+      await f.invalidate();
+      await f.start();
+      await f.start();
+      const parent = must(
+        (await f.effects()).find((e) => e.effectKind === "agent_spawn_request"),
+        "manual request",
+      );
+      expect(parent.state).toBe("pending");
+      expect(await f.owner()).toMatchObject({
+        turnIncarnationId: f.incarnation,
+        executionGeneration: 4,
+        worktreePath: "/old",
+      });
+      expect(commands()).toEqual([]);
+      await f.connect();
+      await requireExecutionInvalidationTeardown(db, await f.owner());
+      if (mode === "incarnation")
+        await db
+          .update(agents)
+          .set({ turnIncarnationId: crypto.randomUUID() })
+          .where(eq(agents.id, f.agentId));
+      if (mode === "checkout")
+        await db
+          .update(projects)
+          .set({ defaultBranch: "unrelated" })
+          .where(eq(projects.id, f.input.projectId));
+      const before = await f.owner();
+      const sweep = async (id: string) => {
+        const effectIds = [id];
+        await runEffectSweep(db, { effectIds, now: await effectRetryClock(db, { effectIds }) });
+      };
+      await sweep(parent.id);
+      const rows = await f.effects();
+      const requests = rows.filter((e) => e.effectKind === "agent_spawn_request");
+      expect(requests).toMatchObject([{ id: parent.id, state: "succeeded" }]);
+      const children = rows.filter((e) => e.effectKind === "runtime_spawn");
+      if (mode !== "resume") {
+        expect(children).toHaveLength(0);
+        expect(await f.owner()).toEqual(before);
+      } else {
+        expect(children).toHaveLength(1);
+        const child = must(children[0], "child");
+        expect(requests[0]?.result).toEqual({
+          childEffectId: child.id,
+          executionGeneration: 5,
+          spawnIncarnationId: child.spawnIncarnationId,
+        });
+        await sweep(child.id);
+      }
+      await f.start();
+      expect(commands().map((c) => c.type)).toEqual([
+        "StopAgent",
+        "RemoveWorktree",
+        "PurgeAgentSession",
+        ...(mode === "resume" ? ["SpawnAgent"] : []),
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
+it("settles Start with a manual cleanup reason on lost stop ACK even when the runtime disconnects", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const f = await fixture(db);
+    await f.invalidate();
+    await f.connect();
+    vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+      await runSendBoundary(args);
+      await db.update(runtimes).set({ status: "disconnected" }).where(eq(runtimes.id, f.runtimeId));
+      resetRuntimeConnectionsForTests();
+      throw new CommandAckLostError({
+        runtimeId: f.runtimeId,
+        commandId: String(args[4]),
+        commandType: "StopAgent",
+        dispatchedAt: new Date(),
+        message: "stop ACK lost",
+      });
+    });
+    await f.start();
+    await f.start();
+    const rows = await f.effects();
+    expect(rows.filter((e) => e.effectKind === "runtime_stop")).toMatchObject([
+      { state: "ambiguous" },
+    ]);
+    const parent = must(
+      rows.find((e) => e.effectKind === "agent_spawn_request"),
+      "manual request",
+    );
+    const attempts = await resolveAgentCommandAttempts(db, f.input.taskId, [parent.id]);
+    expect(attempts).toMatchObject([{ state: "dead" }]);
+    expect(attempts[0]?.reason).toContain("manually");
+    expect(rows.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(0);
+    expect(await f.owner()).toMatchObject({
+      turnIncarnationId: f.incarnation,
+      executionGeneration: 4,
+      worktreePath: "/old",
+    });
+    expect(commands().map((c) => c.type)).toEqual(["StopAgent"]);
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});
+
+it.each(["coordinator", "worker", "code target"])(
+  "refuses unsafe Start before any reset or wake: %s",
+  async (mode) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await fixture(db, mode === "worker");
+      const { taskId } = f.input;
+      if (mode === "code target") {
+        const { task, target } = await installTestCodeTarget(db, taskId);
+        await db
+          .update(tasks)
+          .set({
+            codeTarget: {
+              ...target,
+              repository: {
+                ...target.repository,
+                forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+              },
+            },
+          })
+          .where(eq(tasks.id, task.id));
+      } else {
+        const anchor = new Date("2026-07-01T11:59:00Z");
+        await updateTaskPolicy(db, taskId, {
+          kind: "collab",
+          origin: "channel",
+          dormancyStartedAt: anchor,
+        });
+        const parked = await applyDormancyPark(db, {
+          taskId,
+          anchor,
+          now: new Date("2026-07-01T12:00:00Z"),
+          agents: await db.select().from(agents),
+        });
+        expect(parked.parked).toBe(true);
+      }
+      await f.invalidate();
+      if (mode === "code target") {
+        const task = must((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0], "task");
+        expect(
+          (
+            await resolveNewAgentExecutionTarget(
+              db,
+              task.projectId,
+              (await f.owner()).roleId,
+              "required",
+              task,
+            )
+          ).snapshot,
+        ).toMatchObject(FIXTURE_GIT_ROUTE);
+      }
+      const snapshot = async () => ({
+        owners: await db.select().from(agents).orderBy(agents.id),
+        effects: await f.effects().orderBy(taskEffects.id),
+        events: await db.select().from(events).orderBy(events.id),
+        states: await db.select().from(taskStates),
+        tasks: await db.select().from(tasks),
+      });
+      const before = await snapshot();
+      await expect(
+        requestBrowserAgentRespawn(db, { ...f.input, agentId: f.worker?.id ?? f.agentId }),
+      ).rejects.toThrow(mode === "code target" ? /code target checkout/ : /dormant task/);
+      await flushBackgroundWork();
+      expect(await snapshot()).toEqual(before);
+      expect(commands()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
