@@ -3112,6 +3112,141 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
     });
 
+    it.each([
+      ["queued", "deleted"],
+      ["queued", "edited"],
+      ["consumed", "deleted"],
+      ["consumed", "edited"],
+      ["different task", "deleted"],
+      ["different grant", "edited"],
+    ] as const)(
+      "checks signed changes against B's committed comment (%s, %s)",
+      async (mode, action) => {
+        const separate = mode === "different grant";
+        const replaced = mode === "different task";
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(separate ? ["a"] : ["a", "b"]);
+        if (separate) await installPat(rb);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const root = async (id: number) => {
+          const admitted = await directAttempt(
+            b,
+            "root-" + id,
+            comment(55, id, "@unc b implement root"),
+          );
+          const created = await settleDestinationCopy(admitted.id, first.db, "created", null);
+          return must(created.taskId, "owner");
+        };
+        const body = separate ? "@unc implement followup" : "@unc a implement followup";
+        const raw = comment(55, 501, body);
+        const original = await directAttempt(a, "second", raw);
+        expect(original.createProjectId).toBe("a");
+        const initialOwner = replaced ? await root(500) : null;
+        const edited = action === "edited";
+        const change = {
+          ...raw,
+          action,
+          ...(edited ? { changes: { body: { from: body } } } : {}),
+          comment: {
+            id: 501,
+            body: edited ? "@unc implement revised" : body,
+            updated_at: "2026-10-20T10:01:00.000Z",
+            user: actor,
+          },
+        };
+        const mutation = await directAttempt(a, "mutation", change);
+        expect(mutation.createProjectId).toBe(replaced ? "b" : "a");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, mutation.inboxId));
+        const frozen = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+        expect(frozen.routing.destinations.some((d) => d.anchor.projectId === "b")).toBe(!separate);
+        expect(frozen.routing.owner?.taskId ?? null).toBe(initialOwner);
+        if (initialOwner) {
+          // Release the conversation so a different task on the same attachment can win.
+          await first.db
+            .update(taskSubscriptions)
+            .set({ status: "closed", closedAt: now() })
+            .where(eq(taskSubscriptions.taskId, initialOwner));
+        }
+        const taskId = await root(502);
+        expect(taskId).not.toBe(initialOwner);
+        const accepted = separate ? await directAttempt(b, "pat-copy", raw) : original;
+        await settleDestinationCopy(accepted.id, first.db, "followup", null);
+        const queued = must((await first.db.select().from(taskInputMailbox))[0], "undrained input");
+        expect(queued).toMatchObject({ deliveryId: accepted.id, taskId, drainedAt: null });
+        const subject = async () =>
+          must(
+            (
+              await first.db
+                .select()
+                .from(integrationSubjects)
+                .where(eq(integrationSubjects.canonicalDeliveryId, accepted.id))
+            )[0],
+            "committed subject",
+          );
+        expect(await subject()).toMatchObject({ taskId, mailboxEntryId: queued.id });
+        if (mode === "consumed") {
+          // Model the unmounted consumer after the original has been delivered.
+          await first.db
+            .update(taskInputMailbox)
+            .set({ drainedAt: now(), dueAt: null })
+            .where(eq(taskInputMailbox.id, queued.id));
+          await first.db
+            .update(integrationSubjects)
+            .set({ mailboxEntryId: null, handoff: "routed" })
+            .where(eq(integrationSubjects.mailboxEntryId, queued.id));
+        }
+        if (separate || replaced) {
+          await settleDestinationCopy(
+            mutation.id,
+            first.db,
+            "refused",
+            separate ? "owner_unauthorized" : "owner_changed",
+          );
+        } else {
+          const result = await settleDestinationCopy(mutation.id, first.db, "followup", action);
+          expect(result).toMatchObject({
+            taskId,
+            createProjectId: "a",
+            destinationProjectId: "b",
+            canonicalDeliveryId: accepted.id,
+          });
+          expect(await subject()).toMatchObject({ taskId, tombstone: !edited });
+        }
+        const count = (await deliveries()).length;
+        expect((await signedDirect(a, "mutation", change)).status).toBe(200);
+        expect((await signedDirect(a, "second", raw)).status).toBe(200);
+        await processPending();
+        expect(await deliveries()).toHaveLength(count);
+        const mail = await first.db.select().from(taskInputMailbox);
+        const pending = mail.filter((row) => !row.drainedAt);
+        if (separate || replaced) expect(mail).toEqual([queued]);
+        else if (mode === "consumed") {
+          expect(mail).toHaveLength(2);
+          expect(mail.find((row) => row.id === queued.id)?.payload).toBe(queued.payload);
+          expect(pending).toMatchObject([{ taskId, deliveryId: mutation.id }]);
+          expect(pending[0]?.payload).toContain(
+            edited ? "source message edited:" : "source message deleted",
+          );
+          if (edited) expect(pending[0]?.payload).toContain("implement revised");
+        } else if (edited) {
+          expect(mail).toMatchObject([
+            { taskId, id: queued.id, deliveryId: mutation.id, drainedAt: null },
+          ]);
+          expect(mail[0]?.payload).toContain("implement revised");
+          expect(mail[0]?.payload).not.toContain("implement followup");
+        } else {
+          expect(mail).toEqual([]);
+          expect((await subject()).mailboxEntryId).toBeNull();
+        }
+        expect(await first.db.$count(tasks)).toBe(replaced ? 2 : 1);
+      },
+    );
+
     function destinationCopies(b: Remote) {
       return async (projectId: "a" | "b", key: string, payload: JsonObject) => {
         const existing = new Set((await deliveries()).map(({ id }) => id));

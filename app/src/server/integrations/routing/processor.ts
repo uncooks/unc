@@ -783,10 +783,10 @@ async function processClaimedIntegrationDeliveryInternal(
         const changed = await db.transaction(async (tx) => {
           await lockRemoteRouting(tx, inbox);
           const origin = await readMutationOrigin(tx, inbox);
-          if (!origin) return false;
+          // Remote admission stays frozen. The mutation writer resolves the
+          // committed subject and fences its actual destination under routing locks.
+          if (!origin || remoteRoutingEvidence(inbox)) return false;
           const live = await lockRoutingDelivery(tx, delivery);
-          if (remoteRoutingEvidence(inbox) && delivery.createProjectId !== origin)
-            throw new RoutingRefusal("owner_changed");
           const changed = delivery.createProjectId !== origin;
           const selection = {
             createProjectId: origin,

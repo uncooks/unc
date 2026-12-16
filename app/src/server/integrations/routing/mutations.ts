@@ -1060,14 +1060,15 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
   const result = await db.transaction(async (tx) => {
     await prepareForgeRoutingWinner(tx, inbox, delivery);
     const remote = remoteRoutingEvidence(inbox);
+    const expectedOrigin = remote && owner ? owner.projectId : delivery.createProjectId;
     if (remote) {
       if (!sameSlot(await readSubject(tx, inbox))) throw new RoutingRetry("subject_changed");
       const origin = await readMutationOrigin(tx, inbox);
-      if (origin && origin !== delivery.createProjectId) throw new RoutingRefusal("owner_changed");
+      if (origin && origin !== expectedOrigin) throw new RoutingRefusal("owner_changed");
       const canonical = await readFrozenForgeOwner(tx, inbox);
       if (canonical && "refused" in canonical) throw new RoutingRefusal(canonical.refused);
       if (owner) {
-        if (canonical?.taskId !== owner.id || canonical.task.projectId !== delivery.createProjectId)
+        if (canonical?.taskId !== owner.id || canonical.task.projectId !== owner.projectId)
           throw new RoutingRefusal("owner_changed");
       } else if (canonical && canonical.task.projectId !== delivery.createProjectId) {
         // A conversation can acquire an owner while the mutation waits. Recheck
@@ -1182,7 +1183,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     await subjectLock(tx, inbox);
     let slot = await readSubject(tx, inbox);
     const origin = await readMutationOrigin(tx, inbox);
-    if (origin && origin !== delivery.createProjectId) {
+    if (origin && origin !== expectedOrigin) {
       if (remote) throw new RoutingRefusal("owner_changed");
       throw new RoutingRetry("subject_changed");
     }
