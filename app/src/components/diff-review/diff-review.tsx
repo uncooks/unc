@@ -712,10 +712,11 @@ export function DiffReview({
   });
   const { uploading } = note;
   // The card waits on the same gates as Send, including a general-comment upload.
-  const paneComments = useMemo(
-    () => lineComments.map((comment) => ({ ...comment, pending: commandPending, uploading })),
-    [lineComments, commandPending, uploading],
-  );
+  const paneComments = lineComments.map((comment) => ({
+    ...comment,
+    pending: commandPending,
+    uploading,
+  }));
 
   function sendFromButton() {
     // Include a line editor's live body when the pointer press closes the card.
