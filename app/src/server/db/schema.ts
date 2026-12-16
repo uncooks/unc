@@ -273,7 +273,7 @@ export const instanceSettings = pgTable(
   (t) => [
     check(
       "instance_settings_key_check",
-      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade')`,
+      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade', 'git_machine', 'git_release')`,
     ),
     check(
       "instance_settings_private_forge_hosts_shape",

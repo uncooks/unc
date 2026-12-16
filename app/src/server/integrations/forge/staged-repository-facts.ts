@@ -1,3 +1,8 @@
+import type { AppDb } from "@/server/db/client";
+import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
+import { ciReaderAuthority, lockedCiTask } from "./ci-pinned-owners";
+import { requestSchema, requestsFor } from "./request-fence";
+import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -49,6 +54,20 @@ const frozenSchema = z.strictObject({
   occurrence: z.string().min(1),
   /** Shared repository occurrence, without the attachment or the credential key. */
   semanticKey: z.string().length(64),
+  machine: z
+    .strictObject({
+      state: z.enum(["reserved", "admitted", "discarded"]),
+      copies: z.array(z.uuid()),
+      recipients: z.array(
+        z.strictObject({
+          taskId: z.string(),
+          sha: z.string(),
+          pushId: z.string().nullable(),
+          requests: z.array(requestSchema),
+        }),
+      ),
+    })
+    .optional(),
   completion: z
     .strictObject({
       kind: z.enum(["handed_off", "deletion_cancelled"]),
@@ -69,6 +88,7 @@ interface RepositoryFactInput {
   source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
   signedGitlabId?: string;
+  reservation?: { binding: string; phase: "reserve" | "consume" };
 }
 
 function ownership(ref: RemoteRef) {
@@ -83,7 +103,7 @@ function ownership(ref: RemoteRef) {
 
 // Unknown or malformed completion is not proof of settlement.
 function pending() {
-  return sql`( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
+  return sql`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
     OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
 
@@ -112,7 +132,7 @@ async function liveTarget(tx: Tx, target: RemoteHookTarget) {
 /** Transport owns authentication, the full account prefix and the exact attachment lock. */
 export async function stageForgeRepositoryFact(
   tx: Tx,
-  { target, source, occurrence, signedGitlabId }: RepositoryFactInput,
+  { target, source, occurrence, signedGitlabId, reservation }: RepositoryFactInput,
 ): Promise<"admitted" | "duplicate"> {
   assertRemoteCoverageHeld(tx, target.accountId);
   if (!(await liveTarget(tx, target))) throw new Error("Staged Forge fact target changed");
@@ -173,6 +193,47 @@ export async function stageForgeRepositoryFact(
   });
   const occurrenceId = rowKey(frozen.semanticKey);
   const payloadHash = contentHash(key);
+  if (reservation && payload.kind === "state") {
+    const [existing] = await tx
+      .select()
+      .from(inbox)
+      .where(
+        and(
+          ownership(target),
+          eq(inbox.provider, target.provider),
+          eq(inbox.occurrenceId, occurrenceId),
+        ),
+      )
+      .for("update");
+    const { binding, phase } = reservation;
+    if (existing) {
+      const first = frozenSchema.parse(existing.accessTarget.frozen);
+      const m = first.machine;
+      if (
+        existing.payloadHash !== payloadHash ||
+        !m ||
+        (phase === "consume" && !m.copies.includes(binding) && m.state !== "admitted")
+      )
+        throw Error("Unproved machine occurrence");
+      if (m.state === "admitted" || first.completion) return "duplicate";
+      if (phase === "consume") m.state = "admitted";
+      else {
+        m.state = "reserved";
+        if (!m.copies.includes(binding)) m.copies.push(binding);
+      }
+      await tx
+        .update(inbox)
+        .set({ accessTarget: { ...existing.accessTarget, frozen: first } })
+        .where(eq(inbox.id, existing.id));
+      return phase === "consume" ? "admitted" : "duplicate";
+    }
+    if (phase === "consume") throw Error("Machine reservation missing");
+    frozen.machine = {
+      state: "reserved",
+      copies: [binding],
+      recipients: await freezeRecipients(tx, target, payload),
+    };
+  }
   const [inserted] = await tx
     .insert(inbox)
     .values({
@@ -293,7 +354,12 @@ export async function handoffStagedForgeRepositoryFact(
   const [row] = await select().for("update");
   if (!row) return false;
   const frozen = frozenSchema.parse(row.accessTarget.frozen);
-  if (frozen.completion || !(await liveTarget(tx, frozen.target))) return false;
+  if (
+    (frozen.machine && frozen.machine.state !== "admitted") ||
+    frozen.completion ||
+    !(await liveTarget(tx, frozen.target))
+  )
+    return false;
   await apply({ tx, id: row.id, frozen, payload: forgePayloadSchema.parse(row.payload) });
   await tx
     .update(inbox)
@@ -361,4 +427,119 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
       accessTarget: sql`jsonb_set(${inbox.accessTarget}, '{frozen,completion}', ${JSON.stringify(terminal)}::jsonb)`,
     })
     .where(and(ownership(ref), pending()));
+}
+
+async function freezeRecipients(
+  tx: Tx,
+  target: RemoteHookTarget,
+  payload: import("./contracts").ForgeCoreStatePayload,
+) {
+  const recipients: NonNullable<FrozenFact["machine"]>["recipients"] = [];
+  const ci = payload.ci;
+  const numbers = new Set(
+    payload.cores.flatMap((c) => (c.kind === "pr" ? [c.payload.prNumber] : [])),
+  );
+  const branches = new Set(
+    payload.cores.flatMap((c) => (c.kind === "push" ? [c.payload.branch] : [])),
+  );
+  const candidates = await tx
+    .select({
+      id: tasks.id,
+      base: tasks.baseBranch,
+      branch: sql<
+        string | null
+      >`(select branch_name from agents where task_id=${tasks.id} and wire_name='coordinator')`,
+    })
+    .from(tasks)
+    .where(and(eq(tasks.remoteId, target.remoteId), eq(tasks.projectId, target.projectId)))
+    .orderBy(tasks.id);
+  for (const task of candidates) {
+    const shas = new Set((await ownerEvidence(tx, task.id)).map((e) => e.sha));
+    for (const sha of shas) {
+      if (typeof sha !== "string") continue;
+      const owner = await lockedCiTask(tx, task.id, sha);
+      if (!owner || owner.pin.remoteId !== target.remoteId) continue;
+      const requests = requestsFor(owner, sha, task.base).filter((r) => {
+        if (!ci) return numbers.has(r.number) || branches.has(r.branch);
+        if (ci.mergeRequestIid)
+          return ci.mergeRequestIid === r.number && (!ci.sourceSha || ci.sourceSha === sha);
+        // A synthetic pipeline SHA need not equal any source commit. Request
+        // reads verify each candidate independently; no hook state is applied.
+        return ci.headSha === sha || (target.provider === "gitlab" && !ci.sourceSha);
+      });
+      const pushId = (
+        ci ? !ci.mergeRequestIid && ci.headSha === sha : task.branch && branches.has(task.branch)
+      )
+        ? owner.pushId
+        : null;
+      if (requests.length || pushId) recipients.push({ taskId: task.id, sha, pushId, requests });
+      if (recipients.length > 128) throw Error("Machine fact fanout limit");
+    }
+  }
+  return recipients;
+}
+
+export async function recoverMachineFacts(db: AppDb) {
+  const rows = await db
+    .select({ id: inbox.id, access: inbox.accessTarget })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
+        pending(),
+        sql`${inbox.accessTarget}#>'{frozen,machine}' is not null`,
+      ),
+    )
+    .orderBy(inbox.id);
+  for (const row of rows)
+    await db.transaction(async (tx) => {
+      const ref = frozenSchema.parse(row.access.frozen).target;
+      await lockRemoteCoverage(tx, ref.accountId);
+      await lockForgeRemoteTargets(tx, [ref]);
+      const [current] = await tx
+        .select()
+        .from(inbox)
+        .where(and(eq(inbox.id, row.id), pending()))
+        .for("update");
+      if (!current) return;
+      const frozen = frozenSchema.parse(current.accessTarget.frozen);
+      const m = frozen.machine;
+      if (m?.state === "reserved") {
+        const copies = JSON.stringify(m.copies);
+        const { rows } =
+          await tx.execute(sql`select 1 from webhook_deliveries d left join webhook_installation_targets t on d.id=t.receipt_id and t.remote_id=${ref.remoteId}
+        where d.status <> 'done' and d.retry_gave_up_at is null and (
+          (d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.remote_retry#>>'{forgeRouting,machine,binding}')) or
+          (d.scope='installation' and t.outcome is null and ${copies}::jsonb ? (t.source#>>'{forgeRouting,machine,binding}'))) limit 1`);
+        if (!rows.length) {
+          m.state = "discarded";
+          await tx
+            .update(inbox)
+            .set({ accessTarget: { ...current.accessTarget, frozen } })
+            .where(eq(inbox.id, row.id));
+        }
+        return;
+      }
+      if (m?.state !== "admitted") return;
+      await handoffStagedForgeRepositoryFact(tx, ref, row.id, async () => {
+        for (const r of m.recipients) {
+          const owner = await lockedCiTask(tx, r.taskId, r.sha);
+          if (!owner || owner.pin.remoteId !== ref.remoteId) continue;
+          let live = !!r.pushId && r.pushId === owner.pushId;
+          for (const request of r.requests) if (await armRequest(tx, request, true)) live = true;
+          if (live)
+            await mergeCiHeadDemand(
+              tx,
+              {
+                authority: ciReaderAuthority(owner.pin),
+                projectIds: [ref.projectId],
+                sha: r.sha,
+                observation: true,
+                settled: true,
+              },
+              "pinned",
+            );
+        }
+      });
+    });
 }

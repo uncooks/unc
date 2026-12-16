@@ -35,12 +35,14 @@ import { lockedCiTask, pinnedRequests, type PinnedOwner } from "./ci-pinned-owne
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   forgeCiPayloadSchema,
+  forgeFrozenAuthoritySchema,
   forgeConnectionKey,
   forgeRemoteSubscriptionConfigSchema,
 } from "./contracts";
 import { CI_KEY, insertMachineWork, MACHINE_MODE } from "./machine-inbox";
 import {
   lockForgeRemoteMember,
+  resolveRetainedForgeRemoteAuthority,
   matchesForgeRemoteSubscription,
   prepareForgeRemoteAuthority,
   revalidateForgeRemoteAuthority,
@@ -64,7 +66,7 @@ const recipientSchema = z.object({
 export const machineReceiptSchema = z.object({
   mode: z.literal(MACHINE_MODE),
   head: z.string(),
-  transfer: z.string().optional(),
+  transfer: forgeFrozenAuthoritySchema.optional(),
   mr: z.number().optional(),
   logOwnerTaskId: z.string().nullable(),
   recipients: z.array(recipientSchema),
@@ -282,6 +284,15 @@ async function serve(db: AppDb, id: string, taskId: string) {
       input.occurrenceId !==
         ciOutcomeOccurrenceId(head, mark.generation) +
           (evidence.mr === undefined ? "" : ":mr:" + evidence.mr)
+    )
+      return null;
+    if (
+      evidence.transfer &&
+      !(await resolveRetainedForgeRemoteAuthority(
+        tx,
+        { accountId: input.accountId, remoteId: r.remoteId, projectId: r.projectId },
+        evidence.transfer,
+      ))
     )
       return null;
     const witness = head.prWitnesses.find((w) => w.prNumber === evidence.mr);

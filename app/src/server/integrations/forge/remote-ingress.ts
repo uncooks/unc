@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   accountIntegrations,
@@ -455,7 +456,11 @@ async function firstBind(
   return forgeRoutingSnapshotSchema.parse({ version: 1, authority, occurrences });
 }
 
-async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
+async function stageFacts(
+  tx: Tx,
+  input: RemoteHookRetryEnvelope,
+  reservation?: { binding: string; phase: "reserve" | "consume" },
+) {
   const { target, source } = input;
   const repository = forgeRepositorySchema.parse({
     host: new URL(target.origin).host,
@@ -474,6 +479,7 @@ async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
         target,
         source,
         occurrence,
+        reservation,
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"
     )
@@ -488,7 +494,11 @@ async function consume(
   const { target, forgeRouting: snapshot } = input;
   assertRemoteCoverageHeld(tx, target.accountId);
   if (!snapshot) return "rejected";
-  const { admitted: factsAdmitted, hasFacts } = await stageFacts(tx, input);
+  const { admitted: factsAdmitted, hasFacts } = await stageFacts(
+    tx,
+    input,
+    snapshot.machine && { binding: snapshot.machine.binding, phase: "consume" },
+  );
   const source = snapshot.authority;
   if (
     !source ||
@@ -540,9 +550,36 @@ async function consume(
 }
 
 /** @public Staged receiver and recovery share this exact first-bind and admission pair. */
-export function createForgeRemoteIngress(): RemoteHookConsumer {
-  return Object.assign(consume, { firstBind });
+export function createForgeRemoteIngress(options?: {
+  stageVerified?: VerifiedStage;
+}): RemoteHookConsumer {
+  if (!options) return Object.assign(consume, { firstBind });
+  const receiver: RemoteHookConsumer = (tx, d) => {
+    if (!d.input.forgeRouting?.machine) throw Error("Missing first-bound machine evidence");
+    return consume(tx, d);
+  };
+  receiver.firstBind = async (tx, d) => {
+    const snapshot = await firstBind(tx, d);
+    const binding = randomUUID();
+    const { hasFacts } = await stageFacts(tx, d.input, { binding, phase: "reserve" });
+    const { payload, event } = d.input;
+    const requiresStage =
+      snapshot.occurrences.length > 0 ||
+      !hasFacts ||
+      /release|tag/i.test(event) ||
+      (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/"));
+    const staged = requiresStage
+      ? await options.stageVerified?.(tx, { ...d, binding, snapshot })
+      : undefined;
+    if (requiresStage && !staged) throw Error("Verified Forge input staging required");
+    return forgeRoutingSnapshotSchema.parse({ ...snapshot, machine: { binding, staged } });
+  };
+  return receiver;
 }
+export type VerifiedStage = (
+  tx: Tx,
+  source: RemoteHookAdmittedDelivery & { binding: string; snapshot: ForgeRoutingSnapshot },
+) => Promise<string | undefined>;
 
 /** @public Historical webhook transport receipts alone are not Forge success evidence. */
 export async function readHistoricalForgeRoutingWinner(

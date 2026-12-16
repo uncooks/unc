@@ -1,0 +1,167 @@
+import { and, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import {
+  tasks,
+  taskStates,
+  forgeCiHeadStates as heads,
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+} from "@/server/db/schema";
+import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
+import { runReviewNotificationJob } from "@/server/engine/review-notify";
+import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
+import {
+  expireRemoteHookDeliveries,
+  recoverRemoteHookDeliveries,
+  remoteHookDelivery,
+} from "@/server/git/remote-hook-delivery";
+import {
+  receiveRemoteWebhook,
+  type RemoteWebhookReceiverDeps,
+} from "@/server/git/remote-webhook-receiver";
+import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
+import { ownerEvidence, reconcilePinnedCiDemand } from "./ci-demand";
+import { expireForgeCiHead } from "./ci-expiry";
+import { pinnedCiJob } from "./ci-pinned-job";
+import { lockedCiTask } from "./ci-pinned-owners";
+import { deliverMachineCi, writeMachineCi } from "./machine-receipts";
+import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
+import { createForgeRemoteIngress, type VerifiedStage } from "./remote-ingress";
+import { requestsFor } from "./request-fence";
+import { armRequest, pollRequest } from "./request-work";
+import { recoverMachineFacts } from "./staged-repository-facts";
+
+/** @public Only the exclusive scheduler owns this adapter. No timers or startup side effects. */
+export function createForgeMachine(
+  db: AppDb,
+  deps: { upgrade: RemoteWebhookReceiverDeps["upgrade"]; stageVerified?: VerifiedStage },
+) {
+  const consumer = createForgeRemoteIngress({ stageVerified: deps.stageVerified });
+  const ci = pinnedCiJob(db, writeMachineCi);
+  async function committed(taskId: string) {
+    await reconcilePinnedCiDemand(db, taskId);
+    const live: string[] = [];
+    await db.transaction(async (tx) => {
+      for (const sha of new Set((await ownerEvidence(tx, taskId)).map((e) => e.sha))) {
+        if (typeof sha !== "string") continue;
+        const owner = await lockedCiTask(tx, taskId, sha);
+        if (!owner) continue;
+        const [task] = await tx
+          .select({ base: tasks.baseBranch })
+          .from(tasks)
+          .where(eq(tasks.id, taskId));
+        for (const request of requestsFor(owner, sha, task?.base ?? null)) {
+          const id = await armRequest(tx, request);
+          if (id) live.push(id);
+        }
+      }
+      const removed = await tx
+        .update(inbox)
+        .set({
+          accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+        })
+        .where(
+          and(
+            eq(inbox.taskId, taskId),
+            eq(inbox.connectionKey, REQUEST_KEY),
+            sql`${inbox.accessTarget}#>>'{frozen,status}'='mergeable' and not exists(select 1 from integration_inbox_deliveries d where d.inbox_id=${inbox.id} and ${JSON.stringify(live)}::jsonb ? d.id::text)`,
+          ),
+        )
+        .returning();
+      if (removed.length)
+        await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+    });
+  }
+  async function sweep(after?: string) {
+    const page = await db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+      .where(
+        and(
+          isNotNull(tasks.remoteId),
+          ne(taskStates.phase, "closed"),
+          after ? gt(tasks.id, after) : undefined,
+        ),
+      )
+      .orderBy(tasks.id)
+      .limit(64);
+    for (const { id } of page) await committed(id);
+    return page.length === 64 ? page.at(-1)?.id : undefined;
+  }
+  async function refresh() {
+    let cursor: string | undefined;
+    do {
+      cursor = await sweep(cursor);
+    } while (cursor);
+    for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id))
+      await ci.refresh(id);
+  }
+  async function drain() {
+    for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id)) {
+      const claim = await ci.claim(id);
+      if (claim) await ci.complete(claim, await ci.run(claim));
+    }
+    const due = await db
+      .select({ id: work.id, key: inbox.connectionKey })
+      .from(work)
+      .innerJoin(inbox, eq(inbox.id, work.inboxId))
+      .where(
+        and(
+          eq(work.status, "pending"),
+          sql`${inbox.accessTarget}#>>'{frozen,mode}'='pinned_machine' AND (${work.claimUntil} is null OR ${work.claimUntil}<=clock_timestamp())`,
+        ),
+      )
+      .orderBy(inbox.createdAt, inbox.id);
+    for (const { id, key } of due) {
+      if (key === REQUEST_KEY) await pollRequest(db, id);
+      else await deliverMachineCi(db, id);
+    }
+  }
+  async function replay() {
+    await recoverRemoteHookDeliveries(db, consumer);
+    await recoverMachineFacts(db);
+  }
+  return {
+    consumer,
+    ci,
+    committed,
+    sweep,
+    refresh,
+    reconnect: refresh,
+    accessChanged: refresh,
+    drain,
+    replay,
+    async restart() {
+      await replay();
+      await refresh();
+      await drain();
+    },
+    receive: (request: Request, route: Parameters<typeof receiveRemoteWebhook>[1]) =>
+      receiveRemoteWebhook(request, route, {
+        db,
+        consumer,
+        delivery: remoteHookDelivery,
+        upgrade: deps.upgrade,
+      }),
+    installation: createRemoteGithubAppInstallationReceiver({
+      fanout: remoteHookDelivery.fanout,
+      consumer,
+    }),
+    expireRemoteHookDeliveries,
+    expireHead: (
+      ...args: [
+        Parameters<typeof expireForgeCiHead>[0],
+        Parameters<typeof expireForgeCiHead>[1],
+        Parameters<typeof expireForgeCiHead>[2],
+      ]
+    ) => expireForgeCiHead(...args, true),
+    notify: (task: Parameters<typeof runReviewNotificationJob>[1], now?: Date) =>
+      runReviewNotificationJob(db, task, now, true),
+    probe: (effect: Parameters<typeof handleMergeabilityProbe>[1]) =>
+      handleMergeabilityProbe(db, effect, true),
+    demand: (runtimeId: string, now?: Date, mode?: "exact" | "candidate") =>
+      runtimeRepositoryDemandSql(runtimeId, now, mode, true),
+  };
+}

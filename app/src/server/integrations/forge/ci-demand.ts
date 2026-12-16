@@ -488,8 +488,7 @@ export async function demandPinnedCi(
 
 /** Isolated producer composition only. Restart from committed evidence, not publication leases.
  * The caller must stop scalar writers, claims, wakes and deliveries for this database. */
-export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
-  if (!taskRepositoryExecutionEnabled()) return;
+export async function ownerEvidence(db: AppDb | Tx, taskId: string) {
   const pushes = await db
     .selectDistinct({ sha: gitPushRequests.headSha })
     .from(gitPushRequests)
@@ -506,7 +505,11 @@ export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
     })
     .from(resultAttemptPublications)
     .where(eq(resultAttemptPublications.taskId, taskId));
-  for (const witness of [...witnessed, ...attempts, ...pushes]) {
+  return [...witnessed, ...attempts, ...pushes];
+}
+export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
+  if (!taskRepositoryExecutionEnabled()) return;
+  for (const witness of await ownerEvidence(db, taskId)) {
     const sha = witness.sha;
     if (typeof sha !== "string") continue;
     await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
