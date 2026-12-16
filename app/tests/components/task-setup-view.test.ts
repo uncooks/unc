@@ -1,4 +1,4 @@
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { hashKey, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
 import { createElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -281,6 +281,7 @@ import {
 } from "@/lib/task-repository-pair";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 import { repositoryReadWitness } from "@/lib/repository-read-witness";
+import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
@@ -3986,6 +3987,179 @@ describe("scoped repository reads", () => {
     expect(ledger().pair(key).state).toBe("unknown");
     await heldRead("checkBranchExists", checkInput).fail("TIMEOUT");
     expect(ledger().pair(key).state).toBe("unknown");
+  });
+
+  describe("file picker budget", () => {
+    const listed = { files: ["README.md"], ...pair };
+    /**
+     * The `#` picker's scoped tree query on the real cache, wired as the
+     * popover wires it. `requests` counts what reaches the fetch layer; each
+     * request is held until the test answers it.
+     */
+    function picker(input: object = treeInput) {
+      const budget = new RepositoryTreeBudget(queryClient);
+      onTestFinished(budget.observe());
+      const held: PromiseWithResolvers<object>[] = [];
+      const queryFn = vi.fn(() => {
+        const request = Promise.withResolvers<object>();
+        held.push(request);
+        return request.promise;
+      });
+      let tree = readKey("listRepoFiles", input);
+      let open = false;
+      const options = () => ({
+        queryKey: tree,
+        queryFn,
+        staleTime: 10_000,
+        ...budget.queryOptions(hashKey(tree), open),
+      });
+      const sync = () => {
+        budget.sync(hashKey(tree), open);
+        observer.setOptions(options());
+      };
+      const observer = new QueryObserver(queryClient, options());
+      budget.sync(hashKey(tree), open);
+      onTestFinished(observer.subscribe(() => undefined));
+      const settle = () => vi.advanceTimersByTimeAsync(60_000);
+      return {
+        requests: () => queryFn.mock.calls.length,
+        open: () => {
+          open = true;
+          sync();
+        },
+        close: () => {
+          open = false;
+          sync();
+        },
+        rekey: (next: object) => {
+          tree = readKey("listRepoFiles", next);
+          sync();
+        },
+        /** What the popover does while its tree is outdated and idle. */
+        recover: () => {
+          budget.recover(hashKey(tree), () => observer.refetch());
+        },
+        answer: async (data: object) => {
+          held.at(-1)?.resolve(data);
+          await settle();
+        },
+        fail: async (code: string) => {
+          held.at(-1)?.reject(rpcError(code));
+          await settle();
+        },
+        /** The realtime reset after a repository signal. */
+        signal: async () => {
+          bumpRepositorySignal("project");
+          await queryClient.cancelQueries({ queryKey: tree });
+          // The reset's own read stays held until the test answers it.
+          void queryClient.resetQueries({ queryKey: tree }).catch(() => undefined);
+          await vi.advanceTimersByTimeAsync(0);
+        },
+      };
+    }
+
+    it("sends one recovery request per opening of a fresh cached tree", async () => {
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      const ui = picker();
+      ui.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ui.requests()).toBe(0);
+      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
+      expect(ledger().read("listRepoFiles", treeInput)).toBe("stale");
+      ui.recover();
+      expect(ui.requests()).toBe(1);
+      // A refetch while it is out replaces nothing.
+      await queryClient.invalidateQueries({ queryKey: readKey("listRepoFiles", treeInput) });
+      expect(ui.requests()).toBe(1);
+      await ui.fail("TIMEOUT");
+      expect(ui.requests()).toBe(1);
+      await ui.signal();
+      ui.recover();
+      expect(ui.requests()).toBe(1);
+      ui.rekey({ ...treeInput, scope: { ...checkInput.scope, expectedCardChangeSeq: 6 } });
+      await vi.advanceTimersByTimeAsync(0);
+      ui.recover();
+      expect(ui.requests()).toBe(1);
+      ui.close();
+      ui.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ui.requests()).toBe(2);
+    });
+
+    it("spends the opening's request on a reset's read, which does not retry", async () => {
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      const ui = picker();
+      ui.open();
+      await ui.signal();
+      expect(ui.requests()).toBe(1);
+      await ui.fail("TIMEOUT");
+      expect(ui.requests()).toBe(1);
+      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
+      ui.recover();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ui.requests()).toBe(1);
+    });
+
+    it("retries a cold opening's first read, then allows one more request", async () => {
+      const ui = picker();
+      ui.open();
+      await vi.advanceTimersByTimeAsync(0);
+      // Every transient failure of the first read is retried, as any first read.
+      let sent = 0;
+      while (ui.requests() > sent) {
+        sent = ui.requests();
+        await ui.fail("TIMEOUT");
+      }
+      expect(sent).toBe(4);
+      await ui.signal();
+      expect(ui.requests()).toBe(5);
+      await ui.fail("TIMEOUT");
+      expect(ui.requests()).toBe(5);
+      await ui.signal();
+      expect(ui.requests()).toBe(5);
+    });
+
+    it("sends nothing over a read still out from an earlier opening", async () => {
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      const ui = picker();
+      ui.open();
+      await ui.signal();
+      await ui.answer(listed);
+      ui.recover();
+      await heldRead("checkBranchExists", checkInput).fail("FORBIDDEN", "No access");
+      ui.close();
+      ui.open();
+      ui.recover();
+      expect(ui.requests()).toBe(2);
+      ui.close();
+      ui.open();
+      // An invalidation would cancel the read out and send another uncounted.
+      await queryClient.invalidateQueries({ queryKey: readKey("listRepoFiles", treeInput) });
+      ui.recover();
+      expect(ui.requests()).toBe(2);
+      await ui.fail("TIMEOUT");
+      ui.recover();
+      expect(ui.requests()).toBe(3);
+      await ui.fail("TIMEOUT");
+      ui.recover();
+      expect(ui.requests()).toBe(3);
+    });
+
+    it("keeps each read's retry policy after # closes", async () => {
+      const ui = picker();
+      ui.open();
+      await vi.advanceTimersByTimeAsync(0);
+      ui.close();
+      await ui.fail("TIMEOUT");
+      expect(ui.requests()).toBe(2);
+      await ui.answer(listed);
+      ui.open();
+      await ui.signal();
+      expect(ui.requests()).toBe(3);
+      ui.close();
+      await ui.fail("TIMEOUT");
+      expect(ui.requests()).toBe(3);
+    });
   });
 
   it("retries transient failures only", () => {

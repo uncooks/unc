@@ -1,16 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Editor } from "@milkdown/kit/core";
 import { editorViewCtx } from "@milkdown/kit/core";
 import { SlashProvider } from "@milkdown/kit/plugin/slash";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { trpc } from "@/components/providers";
-import {
-  repositoryResponseMatches,
-  retryRepositoryRead,
-  type RepositoryFileSource,
-} from "@/lib/task-repository-pair";
+import { repositoryResponseMatches, type RepositoryFileSource } from "@/lib/task-repository-pair";
 import {
   isNoopViewUpdate,
   MenuDismissal,
@@ -26,6 +23,8 @@ import {
 import { insertForgeItemPill } from "@/lib/milkdown-forge-item-pill";
 import { insertRefPill } from "@/lib/milkdown-ref-pill";
 import { cn } from "@/lib/utils";
+import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
+import { repositoryReadHash, repositoryReadQueryKey } from "@/lib/repository-read-witness";
 import { MentionQueryStatus } from "@/components/mention-query-status";
 import {
   buildAtMentionSections,
@@ -161,26 +160,27 @@ export function MentionPopover({
   const treeInput = repoFiles
     ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
     : null;
-  /**
-   * Whether the tree read in flight is the one an opening made on an outdated
-   * tree; it stays set until that read settles, open or closed.
-   */
-  const openingRead = useRef(false);
+  // Each opening of `#` has one budget of scoped tree requests, checked
+  // before any is sent: see `RepositoryTreeBudget`.
+  const queryClient = useQueryClient();
+  const [treeBudget] = useState(() => new RepositoryTreeBudget(queryClient));
+  const treeHash = treeInput
+    ? repositoryReadHash(repositoryReadQueryKey("project.listRepoFiles", treeInput))
+    : null;
+  useLayoutEffect(() => treeBudget.observe(), [treeBudget]);
+  useLayoutEffect(() => {
+    treeBudget.sync(treeHash, referenceOpen);
+  }, [treeBudget, treeHash, referenceOpen]);
+  const treeEnabled = referenceOpen && hasRepo;
   const {
     data: filesData,
     isFetching: filesFetching,
     isError: filesError,
     refetch: refetchFiles,
   } = trpc.project.listRepoFiles.useQuery(treeInput ?? { projectId }, {
-    enabled: referenceOpen && hasRepo,
-    // The read an opening makes on an outdated tree is its only one: a
-    // failure waits for the next opening instead of retrying.
-    ...(repoFiles
-      ? {
-          retry: (failures: number, error: object) =>
-            !openingRead.current && retryRepositoryRead(failures, error),
-        }
-      : {}),
+    ...(treeHash !== null
+      ? treeBudget.queryOptions(treeHash, treeEnabled)
+      : { enabled: treeEnabled }),
   });
   // A scoped tree lists only an answer for its pair that the access ledger
   // still counts: asked after the pair's latest refusal and under the latest
@@ -194,38 +194,14 @@ export function MentionPopover({
       repositoryResponseMatches(filesData, repoFiles.pair))
       ? (filesData?.files ?? [])
       : [];
-  // An opening on a cached tree that lists nothing now (refused, failed, or
+  // An open picker whose cached tree lists nothing now (refused, failed, or
   // answered before the pair's latest refusal or repository signal) reads it
-  // again, once: a read the query starts by itself on opening is that one
-  // read, and its refusal or failure does not ask again until `#` opens anew.
-  const treeReadThisOpening = useRef(false);
+  // again while its opening's budget allows.
   const treeOutdated = filesData !== undefined && (filesError || treeFreshness !== "usable");
-  const opened = useRef(false);
   useEffect(() => {
-    if (!referenceOpen) {
-      opened.current = false;
-      treeReadThisOpening.current = false;
-      // A recovery read still out when # closes keeps its single request
-      // until it settles: only a new opening asks again.
-      if (!filesFetching) openingRead.current = false;
-      return;
-    }
-    if (!opened.current) {
-      opened.current = true;
-      if (!openingRead.current) openingRead.current = !!repoFiles && treeOutdated;
-    }
-    if (filesFetching) {
-      treeReadThisOpening.current = true;
-      return;
-    }
-    if (treeReadThisOpening.current) {
-      openingRead.current = false;
-      return;
-    }
-    if (!repoFiles || !treeOutdated) return;
-    treeReadThisOpening.current = true;
-    void refetchFiles();
-  }, [referenceOpen, filesFetching, repoFiles, treeOutdated, refetchFiles]);
+    if (!referenceOpen || treeHash === null || !treeOutdated || filesFetching) return;
+    treeBudget.recover(treeHash, refetchFiles);
+  }, [referenceOpen, treeHash, treeOutdated, filesFetching, treeBudget, refetchFiles]);
   const uploadListInput = uploadScope
     ? uploadScope.type === "task"
       ? { projectId, taskId: uploadScope.taskId }
