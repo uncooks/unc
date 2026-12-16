@@ -5,6 +5,7 @@ import { TRPCError } from "@trpc/server";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
 import { isRetiredAgent } from "@/server/db/lifecycle";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agents, events, projects, tasks } from "@/server/db/schema";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
@@ -477,134 +478,142 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
   const persistedBase =
     amend && target.selected.kind === "pinned" ? normalizedBranch : opts.proposedBaseBranch;
   const text = formatBrowserGitSyncInstruction(mode, normalizedBranch, localGoal !== null);
-  const result = await commitOptionalTaskCardMutation<{
-    task: Task;
-    baseBranch: string;
-    event: typeof events.$inferSelect | null;
-  }>(
-    db,
-    {
-      taskId: task.id,
-      projectId: project.id,
-      writerKind: "task",
-      entitySources: ["tasks", "agents", "task_effects", "pending_agent_inputs"],
-      signals: [{ tag: "taskChanged" }],
-      beforeTaskLock: async (tx) => {
-        await lockExecutionCredentialCoverage(tx, project.accountId, credentials, async () => {
-          await target.runtime.authority.assertHeld(tx);
-        });
-        if (!(await lockRuntimeReachabilityForProject(tx, target.runtime.runtimeId, project.id)))
-          throw conflict();
-        if (!(await lockProjectRow(tx, project.id, "share"))) throw conflict();
-        if (localGoal) {
-          const [goal] = await tx
-            .select()
-            .from(tasks)
-            .where(eq(tasks.id, localGoal))
-            .for(TASK_ROW_LOCK);
-          const parent = await getCoordinatorAgentForTask(tx, localGoal);
-          const [goalie] = parent
-            ? await tx.select().from(agents).where(eq(agents.id, parent.id)).for("share")
-            : [];
-          const parentRepository = executionGitRepository(goalie?.executionRepo ?? null);
-          if (
-            goal?.kind !== "goal" ||
-            goal.projectId !== project.id ||
-            goal.remoteId !== task.remoteId ||
-            !goalie ||
-            isRetiredAgent(goalie) ||
-            (goal.runtimeId ?? goalie.runtimeId) !== target.runtime.runtimeId ||
-            goalie.runtimeId !== target.runtime.runtimeId ||
-            goalie.branchName !== normalizedBranch ||
-            goalie.errorType === EXECUTION_REPO_INVALIDATED ||
-            !parentRepository ||
-            !sameVerifiedGitRepository(parentRepository, target.repository)
-          )
-            throw precondition("The goal's local base is no longer on this repository runtime.");
-        }
-      },
-    },
-    async (tx) => {
-      const repeated = await replayGitSync(tx, task.id, key, userId, requestHash);
-      if (repeated !== null)
-        return { changed: false, value: { task, baseBranch: repeated, event: null } };
-      let current;
-      try {
-        current = await readLockedOwner(tx, target.witness, true);
-        await assertExecutionCredentialFences(tx, credentials);
-      } catch (error) {
-        if (error instanceof ProjectRepositoryMismatchError) throw conflict(error);
-        if (error instanceof CoverageChangedError || error instanceof GitProviderError)
-          throw precondition("Repository access changed; retry the request.", error);
-        throw error;
-      }
-      const { coord } = current;
-      if (isRetiredAgent(coord) || coord.goalAcceptanceFreezeToken)
-        throw precondition("Coordinator input refused.");
-      const event = await insertTaskEventRowIfAbsent(tx, {
+  const settle = () =>
+    commitOptionalTaskCardMutation<{
+      task: Task;
+      baseBranch: string;
+      event: typeof events.$inferSelect | null;
+    }>(
+      db,
+      {
         taskId: task.id,
-        agentId: coord.id,
-        source: "user",
-        eventType: "UserChat",
-        dedupeKey: key,
-        payload: {
-          type: "UserChat",
-          userId,
-          text,
-          gitSync: { requestHash, baseBranch: normalizedBranch },
+        projectId: project.id,
+        writerKind: "task",
+        entitySources: ["tasks", "agents", "task_effects", "pending_agent_inputs"],
+        signals: [{ tag: "taskChanged" }],
+        beforeTaskLock: async (tx) => {
+          await lockExecutionCredentialCoverage(tx, project.accountId, credentials, async () => {
+            await target.runtime.authority.assertHeld(tx);
+          });
+          if (!(await lockRuntimeReachabilityForProject(tx, target.runtime.runtimeId, project.id)))
+            throw conflict();
+          if (!(await lockProjectRow(tx, project.id, "share"))) throw conflict();
+          if (localGoal) {
+            const [goal] = await tx
+              .select()
+              .from(tasks)
+              .where(eq(tasks.id, localGoal))
+              .for(TASK_ROW_LOCK);
+            const parent = await getCoordinatorAgentForTask(tx, localGoal);
+            const [goalie] = parent
+              ? await tx.select().from(agents).where(eq(agents.id, parent.id)).for("share")
+              : [];
+            const parentRepository = executionGitRepository(goalie?.executionRepo ?? null);
+            if (
+              goal?.kind !== "goal" ||
+              goal.projectId !== project.id ||
+              goal.remoteId !== task.remoteId ||
+              !goalie ||
+              isRetiredAgent(goalie) ||
+              (goal.runtimeId ?? goalie.runtimeId) !== target.runtime.runtimeId ||
+              goalie.runtimeId !== target.runtime.runtimeId ||
+              goalie.branchName !== normalizedBranch ||
+              goalie.errorType === EXECUTION_REPO_INVALIDATED ||
+              !parentRepository ||
+              !sameVerifiedGitRepository(parentRepository, target.repository)
+            )
+              throw precondition("The goal's local base is no longer on this repository runtime.");
+          }
         },
-        publication: "caller",
-      });
-      if (!event.inserted) throw conflict();
-      const input = await insertPendingAgentInput(
-        tx,
-        {
-          id: ulid(),
-          taskId: task.id,
-          targetAgentId: coord.id,
-          payload: text,
-          kind: "git_sync_request",
-          interruptAfterInput: true,
-          notificationId: key,
-        },
-        { coveredByEventId: event.row.id },
-      );
-      if (!input.row) throw precondition("Coordinator input refused.");
-      let updated = current.task;
-      if (persistedBase !== undefined) {
-        const [amended] = await tx
-          .update(tasks)
-          .set({ baseBranch: persistedBase })
-          .where(eq(tasks.id, task.id))
-          .returning();
-        if (!amended) throw conflict();
-        updated = amended;
-        await armCommitArtifactReconcileForBaseChange(tx, {
-          taskId: task.id,
-          baseBranch: normalizedBranch,
-        });
-      }
-      // Arm the coordinator's amendment first so fetch repair can reuse that pending walk.
-      if (!localGoal) await rearmPartialCommitArtifactReconcilesInTransaction(tx, task.id);
-      if (warning)
-        await insertChatFailureEvent(tx, {
+      },
+      async (tx) => {
+        const repeated = await replayGitSync(tx, task.id, key, userId, requestHash);
+        if (repeated !== null)
+          return { changed: false, value: { task, baseBranch: repeated, event: null } };
+        let current;
+        try {
+          current = await readLockedOwner(tx, target.witness, true);
+          await assertExecutionCredentialFences(tx, credentials);
+        } catch (error) {
+          if (error instanceof ProjectRepositoryMismatchError) throw conflict(error);
+          if (error instanceof CoverageChangedError || error instanceof GitProviderError)
+            throw precondition("Repository access changed; retry the request.", error);
+          throw error;
+        }
+        const { coord } = current;
+        if (isRetiredAgent(coord) || coord.goalAcceptanceFreezeToken)
+          throw precondition("Coordinator input refused.");
+        const event = await insertTaskEventRowIfAbsent(tx, {
           taskId: task.id,
           agentId: coord.id,
+          source: "user",
+          eventType: "UserChat",
+          dedupeKey: key,
           payload: {
-            type: "SystemExternalFailed",
-            operation: "git_setup",
-            reason: publicFailureReason(warning.cause),
+            type: "UserChat",
+            userId,
+            text,
+            gitSync: { requestHash, baseBranch: normalizedBranch },
           },
-          dedupeKey: `fetch-warning:${task.id}:${requestId}`,
+          publication: "caller",
         });
-      await recordHumanTaskAction(tx, { taskId: task.id, userId });
-      await resetCounterForUserActionInTransaction(tx, coord, { commandId: key });
-      return {
-        changed: true,
-        value: { task: updated, baseBranch: normalizedBranch, event: event.row },
-      };
-    },
-  );
+        if (!event.inserted) throw conflict();
+        const input = await insertPendingAgentInput(
+          tx,
+          {
+            id: ulid(),
+            taskId: task.id,
+            targetAgentId: coord.id,
+            payload: text,
+            kind: "git_sync_request",
+            interruptAfterInput: true,
+            notificationId: key,
+          },
+          { coveredByEventId: event.row.id },
+        );
+        if (!input.row) throw precondition("Coordinator input refused.");
+        let updated = current.task;
+        if (persistedBase !== undefined) {
+          const [amended] = await tx
+            .update(tasks)
+            .set({ baseBranch: persistedBase })
+            .where(eq(tasks.id, task.id))
+            .returning();
+          if (!amended) throw conflict();
+          updated = amended;
+          await armCommitArtifactReconcileForBaseChange(tx, {
+            taskId: task.id,
+            baseBranch: normalizedBranch,
+          });
+        }
+        // Arm the coordinator's amendment first so fetch repair can reuse that pending walk.
+        if (!localGoal) await rearmPartialCommitArtifactReconcilesInTransaction(tx, task.id);
+        if (warning)
+          await insertChatFailureEvent(tx, {
+            taskId: task.id,
+            agentId: coord.id,
+            payload: {
+              type: "SystemExternalFailed",
+              operation: "git_setup",
+              reason: publicFailureReason(warning.cause),
+            },
+            dedupeKey: `fetch-warning:${task.id}:${requestId}`,
+          });
+        await recordHumanTaskAction(tx, { taskId: task.id, userId });
+        await resetCounterForUserActionInTransaction(tx, coord, { commandId: key });
+        return {
+          changed: true,
+          value: { task: updated, baseBranch: normalizedBranch, event: event.row },
+        };
+      },
+    );
+  // Each attempt reacquires the owners and checks the accepted fetch credential.
+  const result = credentials.length
+    ? await withDbRetry(settle, {
+        extraRetryableCodes: new Set(["55P03"]),
+        ...LOCK_TIMEOUT_CONTENTION_RETRY,
+      })
+    : await settle();
   if (result.value.event) {
     await publishInsertedTaskEvent(db, result.value.event);
     await dispatchQueuedInputAfterCommit(db, { agentId: target.witness.agentId, armed: null });

@@ -13,6 +13,9 @@ import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
   agents,
+  accountIntegrations,
+  events,
+  pendingAgentInputs,
   gitPushRequests,
   projects,
   runtimes,
@@ -38,14 +41,30 @@ import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server
 import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
 import { must } from "../helpers/assert";
 import { useFakeContentionClock } from "../helpers/contention-clock";
-import { scaffoldTask } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
+import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import { claimRuntimeAdmissionRow } from "@/server/runtime/runtime-row-lock";
+import { taskRouter } from "@/server/trpc/routers/task";
+import * as runtimePinning from "@/server/engine/runtime-pinning";
+import * as spawnRepair from "@/server/engine/spawn-repair";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import {
+  scaffoldVerifiedGitTask,
+  seedPinnedGithubCredential,
+  FIXTURE_GIT_ROUTE,
+} from "../helpers/verified-git-execution";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import {
   sealTestSecret,
   seedTestUserCredentialFence,
   TEST_USER_CREDENTIAL_CLIENT_ID,
 } from "../helpers/secrets";
-import { runSendBoundary, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  runSendBoundary,
+  wireEnvelopeOf,
+} from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
@@ -100,6 +119,143 @@ describePostgres("Git push credential row locking", () => {
     await holder.query("ROLLBACK");
     await env.destroy();
   });
+
+  it.each([
+    ["rebase", "release"],
+    ["amend", "release"],
+    ["rebase", "revoke"],
+    ["amend", "revoke"],
+    ["rebase", "exhaust"],
+    ["amend", "exhaust"],
+  ] as const)(
+    "retries only %s settlement behind a sibling runtime reconnect (%s)",
+    async (operation, outcome) => {
+      const { db } = seed;
+      const s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "running" });
+      const { accountId, projectId, taskId, userId } = s;
+      const { runtimeId } = await createTestRuntime(db, { accountId });
+      const sibling = await createTestRuntime(db, { accountId });
+      await connectTestRuntime(db, runtimeId);
+      await connectTestRuntime(db, sibling.runtimeId);
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId,
+          projectId,
+          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+          gitProvider: "github",
+          origin: "https://github.com",
+          state: "attached",
+          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+          defaultBranch: "stable/v2",
+        }),
+      );
+      const patId = await seedPinnedGithubCredential(db, accountId, [remote]);
+      await updateTaskPolicy(db, taskId, {
+        runtimeId,
+        kind: operation === "amend" ? "goal" : "regular",
+        baseBranch: "main",
+      });
+      await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, taskId));
+      await db.update(agents).set({ runtimeId }).where(eq(agents.id, s.coordinator.id));
+      const caller = taskRouter.createCaller({
+        db: first.db,
+        session: { user: { id: userId }, session: {} },
+      } as never);
+      const input = { taskId, projectId, requestId: crypto.randomUUID() };
+      const invoke = () =>
+        operation === "amend"
+          ? caller.amendGoalBase({ ...input, baseBranch: "" })
+          : caller.gitRebase(input);
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const check = vi
+        .spyOn(runtimePinning, "checkSelectedBaseBranch")
+        .mockResolvedValue({ exists: true });
+      const drain = vi
+        .spyOn(spawnRepair, "dispatchQueuedInputAfterCommit")
+        .mockResolvedValue(undefined);
+      const clock = useFakeContentionClock();
+      const locked = barrier();
+      const release = barrier();
+      let handshake: Promise<void> | undefined;
+      const accepted: string[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        const command = args[1];
+        if (command.type !== "FetchRepo" || !command.branch)
+          throw new Error("Expected pinned fetch");
+        accepted.push(command.branch);
+        handshake = holder.db.transaction(async (tx) => {
+          await lockRuntimeAuthorityGates(tx, [sibling.runtimeId], "update", { noWait: true });
+          const peer = must(
+            await claimRuntimeAdmissionRow(tx, sibling.runtimeId),
+            "sibling runtime",
+          );
+          await lockAccountKeyGenerations(tx, peer.accountId, "update");
+          locked.release();
+          await release.wait;
+        });
+        await Promise.race([locked.wait, handshake]);
+        return ack;
+      });
+      if (outcome !== "exhaust")
+        clock.sleep.mockImplementationOnce(async () => {
+          release.release();
+          await handshake;
+          if (outcome === "revoke")
+            await second.db
+              .update(accountIntegrations)
+              .set({ coverage: [] })
+              .where(eq(accountIntegrations.id, patId));
+        });
+      try {
+        const expected = operation === "amend" ? "stable/v2" : "main";
+        if (outcome === "release") {
+          await expect(invoke()).resolves.toMatchObject({
+            baseBranch: expected,
+            rebaseRequested: true,
+          });
+          await expect(invoke()).resolves.toMatchObject({
+            baseBranch: expected,
+            rebaseRequested: true,
+          });
+        } else if (outcome === "exhaust") {
+          await expect(invoke()).rejects.toMatchObject({
+            code: "CONFLICT",
+            message: "busy, try again",
+          });
+          expect(clock.elapsed()).toBe(LOCK_TIMEOUT_CONTENTION_RETRY.budgetMs);
+        } else {
+          await expect(invoke()).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "Repository access changed; retry the request.",
+          });
+        }
+        expect(clock.sleep).toHaveBeenCalled();
+        expect(accepted).toEqual([expected]);
+        expect(check).toHaveBeenCalledOnce();
+        const count = outcome === "release" ? 1 : 0;
+        expect(drain).toHaveBeenCalledTimes(count);
+        expect(
+          (await db.select().from(events).where(eq(events.taskId, taskId))).filter(
+            (row) => row.eventType === "UserChat",
+          ),
+        ).toHaveLength(count);
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
+        ).toHaveLength(count);
+        expect((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.baseBranch).toBe(
+          count ? expected : "main",
+        );
+      } finally {
+        release.release();
+        await handshake;
+        clock.restore();
+        check.mockRestore();
+        drain.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   async function fixture(frozen: boolean) {
     const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
