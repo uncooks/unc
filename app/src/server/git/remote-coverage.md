@@ -445,7 +445,9 @@ What the browser does:
 - A row opens only on an explicit click or key press, and only with an exact
   identity and its owning task. The sidebar sends
   `{taskId, artifactId}`, the transcript `{taskId, eventId}`. Anything else is
-  text. Nothing is asked on render, refetch, reconnect, replay or SSH push.
+  text. When the project has no current repository, a retained branch keeps a
+  Git section holding only that row. Nothing is asked on render, refetch,
+  reconnect, replay or SSH push.
 - `lib/historical-branch-open.ts` owns every open. The click reserves
   `about:blank` and sets its `opener` to null, then sends one call through the
   provider's imperative client. `lib/trpc-links.ts` sends the procedure on its
