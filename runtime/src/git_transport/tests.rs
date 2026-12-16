@@ -3260,16 +3260,20 @@ fn negotiated_refspecs_are_the_forced_tracking_forms() {
     }
     let glob = TrackingRefspec::parse("+refs/heads/*:refs/remotes/origin/*").unwrap();
     assert_eq!(
-        glob.destination_of("refs/heads/a/b").as_deref(),
-        Some("refs/remotes/origin/a/b")
+        glob.destination_of(b"refs/heads/a/b").as_deref(),
+        Some(&b"refs/remotes/origin/a/b"[..])
     );
-    assert_eq!(glob.destination_of("refs/tags/v1"), None);
     assert_eq!(
-        glob.source_of("refs/remotes/origin/HEAD").as_deref(),
-        Some("refs/heads/HEAD")
+        glob.destination_of(b"refs/heads/caf\xe9").as_deref(),
+        Some(&b"refs/remotes/origin/caf\xe9"[..])
+    );
+    assert_eq!(glob.destination_of(b"refs/tags/v1"), None);
+    assert_eq!(
+        glob.source_of(b"refs/remotes/origin/HEAD").as_deref(),
+        Some(&b"refs/heads/HEAD"[..])
     );
     let exact = TrackingRefspec::parse("+refs/heads/main:refs/remotes/origin/main").unwrap();
-    assert_eq!(exact.destination_of("refs/heads/main/x"), None);
+    assert_eq!(exact.destination_of(b"refs/heads/main/x"), None);
 }
 
 /// A commit in `repo` whose tree is `base`'s tree (empty without one) plus
@@ -3706,7 +3710,7 @@ fn raw_ref_id(repo: &Path, name: &[u8]) -> Option<String> {
 }
 
 #[test]
-fn a_remote_with_non_utf8_ref_names_clones_and_fetches_its_other_refs() {
+fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
     let forge = TestForge::start(ForgeOptions::default());
     let feature = seed_repo(&forge, "repo");
     let url = forge.url("repo");
@@ -3733,9 +3737,10 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_its_other_refs() {
     assert_eq!(raw_ref_id(&bare, b"refs/heads/caf\xe9"), Some(main.clone()));
     assert_eq!(raw_ref_id(&bare, b"refs/tags/caf\xe9"), Some(main.clone()));
 
-    // A full negotiated fetch applies the UTF-8 branches and tags, creates no
-    // tracking ref or tag for a non-UTF-8 name, and leaves a local non-UTF-8
-    // tracking ref alone although origin does not advertise its branch.
+    // A full negotiated fetch applies and prunes refs whatever their names'
+    // encoding, as libgit2 does: the non-UTF-8 branch advances and a new
+    // non-UTF-8 tag is followed, and a non-UTF-8 tracking ref whose branch
+    // origin does not advertise is pruned.
     update_raw_ref(&bare, b"refs/remotes/origin/gon\xe9", &feature);
     let main = commit_on(&origin, "main", "advance");
     git(&origin, &["branch", "topic", "main"]);
@@ -3748,12 +3753,12 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_its_other_refs() {
         branches(&[("feature", &feature), ("main", &main), ("topic", &main)])
     );
     assert_eq!(ref_id(&bare, "refs/tags/fresh"), main);
-    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
-    assert_eq!(raw_ref_id(&bare, b"refs/tags/fr\xe9sh"), None);
     assert_eq!(
-        raw_ref_id(&bare, b"refs/remotes/origin/gon\xe9"),
-        Some(feature.clone())
+        raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"),
+        Some(main.clone())
     );
+    assert_eq!(raw_ref_id(&bare, b"refs/tags/fr\xe9sh"), Some(main.clone()));
+    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/gon\xe9"), None);
     let origin_head = || {
         Repository::open_bare(&bare)
             .unwrap()
@@ -3782,7 +3787,14 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_its_other_refs() {
     assert_eq!(origin_head().as_deref(), Some("refs/remotes/origin/main"));
     assert_eq!(ref_id(&bare, "refs/heads/main"), local_main);
     assert_ne!(local_main, main);
+
+    // Once origin deletes the non-UTF-8 branch, the fetch prunes its tracking
+    // ref.
+    git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_raw(&origin, &[b"update-ref", b"-d", b"refs/heads/caf\xe9"]).unwrap();
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
     assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
 }
 
 #[test]

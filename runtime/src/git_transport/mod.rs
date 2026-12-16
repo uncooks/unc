@@ -1111,14 +1111,6 @@ struct AdvertisedRef {
     oid: Oid,
 }
 
-impl AdvertisedRef {
-    /// The name when it is UTF-8. The runtime names refs only through `&str`,
-    /// so it cannot address any other.
-    fn utf8_name(&self) -> Option<&str> {
-        std::str::from_utf8(&self.name).ok()
-    }
-}
-
 /// The advertisement of a remote that connected; it stays readable after the
 /// download or fetch returned. Read from libgit2 itself, since git2's
 /// `RemoteHead::name` panics on a name that is not UTF-8.
@@ -1464,33 +1456,107 @@ impl<'a> TrackingRefspec<'a> {
 
     /// The tracking ref of the advertised ref `name`, when this refspec takes
     /// it.
-    fn destination_of(&self, name: &str) -> Option<String> {
+    fn destination_of(&self, name: &[u8]) -> Option<Vec<u8>> {
         map_ref(name, self.source, self.destination, self.glob)
     }
 
     /// The advertised ref the tracking ref `name` stands for, when `name` lies
     /// under this refspec's destination.
-    fn source_of(&self, name: &str) -> Option<String> {
+    fn source_of(&self, name: &[u8]) -> Option<Vec<u8>> {
         map_ref(name, self.destination, self.source, self.glob)
-    }
-
-    /// Whether this refspec takes the advertised ref `name`, given as bytes.
-    fn takes(&self, name: &[u8]) -> bool {
-        if self.glob {
-            name.len() > self.source.len() && name.starts_with(self.source.as_bytes())
-        } else {
-            name == self.source.as_bytes()
-        }
     }
 }
 
-fn map_ref(name: &str, from: &str, to: &str, glob: bool) -> Option<String> {
+/// Map a ref name, given as bytes, from one refspec side to the other.
+fn map_ref(name: &[u8], from: &str, to: &str, glob: bool) -> Option<Vec<u8>> {
     if glob {
-        name.strip_prefix(from)
+        name.strip_prefix(from.as_bytes())
             .filter(|rest| !rest.is_empty())
-            .map(|rest| format!("{to}{rest}"))
+            .map(|rest| [to.as_bytes(), rest].concat())
     } else {
-        (name == from).then(|| to.to_owned())
+        (name == from.as_bytes()).then(|| to.as_bytes().to_vec())
+    }
+}
+
+/// libgit2 ref calls on a name given as bytes. git2 takes ref names only as
+/// `&str`, and git permits names that are not UTF-8.
+mod raw_ref {
+    use git2::{Binding, Error, ErrorClass, ErrorCode, Oid, Reference, Repository};
+    use std::ffi::CString;
+
+    fn c_name(name: &[u8]) -> Result<CString, Error> {
+        CString::new(name).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Reference,
+                "ref name contains NUL",
+            )
+        })
+    }
+
+    pub(super) fn is_valid(name: &[u8]) -> bool {
+        let Ok(name) = CString::new(name) else {
+            return false;
+        };
+        let mut valid = 0;
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let code = unsafe { libgit2_sys::git_reference_name_is_valid(&mut valid, name.as_ptr()) };
+        code == 0 && valid != 0
+    }
+
+    /// The ref `name`, `None` when it does not exist. An unreadable loose ref
+    /// is an error naming it.
+    pub(super) fn lookup<'repo>(
+        repo: &'repo Repository,
+        name: &[u8],
+    ) -> Result<Option<Reference<'repo>>, Error> {
+        let name = c_name(name)?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `repo` is a live handle and `name` is NUL-terminated; on
+        // success libgit2 hands over a ref that `Reference` frees.
+        let code =
+            unsafe { libgit2_sys::git_reference_lookup(&mut raw, repo.raw(), name.as_ptr()) };
+        if code < 0 {
+            let error = Error::last_error(code);
+            return if error.code() == ErrorCode::NotFound {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: libgit2 returned a valid ref owned by the caller.
+        Ok(Some(unsafe { Reference::from_raw(raw) }))
+    }
+
+    pub(super) fn create(
+        repo: &Repository,
+        name: &[u8],
+        oid: Oid,
+        force: bool,
+        log_message: &str,
+    ) -> Result<(), Error> {
+        let name = c_name(name)?;
+        let log_message = CString::new(log_message)
+            .map_err(|_| Error::from_str("reflog message contains NUL"))?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `repo` is a live handle, the strings are NUL-terminated and
+        // the id outlives the call; the created ref is freed right away.
+        let code = unsafe {
+            libgit2_sys::git_reference_create(
+                &mut raw,
+                repo.raw(),
+                name.as_ptr(),
+                oid.raw(),
+                i32::from(force),
+                log_message.as_ptr(),
+            )
+        };
+        if code < 0 {
+            return Err(Error::last_error(code));
+        }
+        // SAFETY: libgit2 returned a ref owned by the caller.
+        drop(unsafe { Reference::from_raw(raw) });
+        Ok(())
     }
 }
 
@@ -1507,9 +1573,8 @@ fn map_ref(name: &str, from: &str, to: &str, glob: bool) -> Option<String> {
 ///   never overwritten and unadvertised tags are never read.
 ///   `AutotagOption::None` applies no tags.
 ///
-/// An advertised name that is not UTF-8 is skipped: it gets no tracking ref
-/// or tag, and one warning per call counts the skipped refs these rules would
-/// have applied. A local ref whose name is not UTF-8 is never pruned.
+/// Names are handled as bytes, so a name that is not UTF-8 is applied and
+/// pruned like any other.
 ///
 /// An existing ref is read through a lookup, which reports an unreadable
 /// loose ref as `corrupted loose reference file: <ref>`.
@@ -1534,60 +1599,47 @@ fn apply_advertised_refs(
         }
     };
     let odb = repo.odb()?;
-    let mut skipped = 0usize;
     for head in heads {
-        let Some(name) = head.utf8_name() else {
-            let tag = head.name.starts_with(b"refs/tags/");
-            if (tag && follow_tags) || (!tag && specs.iter().any(|spec| spec.takes(&head.name))) {
-                skipped += 1;
-            }
-            continue;
-        };
-        if !git2::Reference::is_valid_name(name) {
+        if !raw_ref::is_valid(&head.name) {
             continue;
         }
-        if name.starts_with("refs/tags/") {
+        if head.name.starts_with(b"refs/tags/") {
             if follow_tags && odb.exists(head.oid) {
-                create_tag(repo, name, head.oid)?;
+                create_tag(repo, &head.name, head.oid)?;
             }
             continue;
         }
         for spec in &specs {
-            if let Some(tracking) = spec.destination_of(name) {
+            if let Some(tracking) = spec.destination_of(&head.name) {
                 update_tracking_ref(repo, &tracking, head.oid)?;
             }
         }
     }
-    if skipped > 0 {
-        tracing::warn!(
-            skipped,
-            "fetch skipped advertised refs whose names are not UTF-8"
-        );
-    }
     prune_tracking_refs(repo, &specs, heads)
 }
 
-fn update_tracking_ref(repo: &Repository, name: &str, oid: Oid) -> Result<(), git2::Error> {
-    match repo.refname_to_id(name) {
-        Ok(current) if current == oid => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.code() == ErrorCode::NotFound => {}
-        Err(error) => return Err(error),
+fn update_tracking_ref(repo: &Repository, name: &[u8], oid: Oid) -> Result<(), git2::Error> {
+    let current = match raw_ref::lookup(repo, name)? {
+        Some(reference) if reference.kind() == Some(git2::ReferenceType::Symbolic) => reference
+            .resolve()
+            .ok()
+            .and_then(|resolved| resolved.target()),
+        Some(reference) => reference.target(),
+        None => None,
+    };
+    if current == Some(oid) {
+        return Ok(());
     }
-    repo.reference(name, oid, true, FETCH_REFLOG_MESSAGE)?;
-    Ok(())
+    raw_ref::create(repo, name, oid, true, FETCH_REFLOG_MESSAGE)
 }
 
-fn create_tag(repo: &Repository, name: &str, oid: Oid) -> Result<(), git2::Error> {
-    match repo.find_reference(name) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.code() == ErrorCode::NotFound => {}
-        Err(error) => return Err(error),
+fn create_tag(repo: &Repository, name: &[u8], oid: Oid) -> Result<(), git2::Error> {
+    if raw_ref::lookup(repo, name)?.is_some() {
+        return Ok(());
     }
-    match repo.reference(name, oid, false, FETCH_REFLOG_MESSAGE) {
-        Ok(_) => Ok(()),
+    match raw_ref::create(repo, name, oid, false, FETCH_REFLOG_MESSAGE) {
         Err(error) if error.code() == ErrorCode::Exists => Ok(()),
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -1596,31 +1648,25 @@ fn prune_tracking_refs(
     specs: &[TrackingRefspec<'_>],
     heads: &[AdvertisedRef],
 ) -> Result<(), git2::Error> {
-    let advertised: std::collections::HashSet<&str> =
-        heads.iter().filter_map(AdvertisedRef::utf8_name).collect();
+    let advertised: std::collections::HashSet<&[u8]> =
+        heads.iter().map(|head| head.name.as_slice()).collect();
     let mut stale = std::collections::BTreeSet::new();
     for spec in specs.iter().filter(|spec| spec.glob) {
         for reference in repo.references_glob(&format!("{}*", spec.destination))? {
             let reference = reference?;
-            // A name that is not UTF-8 maps to no advertised branch the
-            // runtime can read, so its ref is kept.
-            let Ok(name) = reference.name() else {
-                continue;
-            };
+            let name = reference.name_bytes();
             let kept = specs
                 .iter()
                 .filter_map(|spec| spec.source_of(name))
-                .any(|source| advertised.contains(source.as_str()));
+                .any(|source| advertised.contains(source.as_slice()));
             if !kept {
-                stale.insert(name.to_owned());
+                stale.insert(name.to_vec());
             }
         }
     }
     for name in stale {
-        let mut reference = match repo.find_reference(&name) {
-            Ok(reference) => reference,
-            Err(error) if error.code() == ErrorCode::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(mut reference) = raw_ref::lookup(repo, &name)? else {
+            continue;
         };
         if reference.kind() != Some(git2::ReferenceType::Symbolic) {
             reference.delete()?;
