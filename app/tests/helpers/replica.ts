@@ -149,15 +149,18 @@ export async function socketOwnerTestReplicas(
         request.requiredCapabilities,
         request.authority,
         request.beforeDispatch,
-        async (dispatch) => {
-          const write = () => {
-            beforeWrite?.();
-            dispatch();
-          };
-          if (request.dispatchFence) await request.dispatchFence(write);
-          else write();
-          admitted.push(request);
-        },
+        Object.assign(
+          async (dispatch: () => void) => {
+            const write = () => {
+              beforeWrite?.();
+              dispatch();
+            };
+            if (request.dispatchFence) await request.dispatchFence(write);
+            else write();
+            admitted.push(request);
+          },
+          { policy: request.dispatchFence?.policy },
+        ),
         deadline,
       ),
   });

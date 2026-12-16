@@ -106,7 +106,7 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
-  recovery = false,
+  allowLogicalHttp = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -162,7 +162,7 @@ async function readRows(
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${recovery ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
@@ -359,7 +359,10 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
   // only for the actual HTTPS endpoint, preserving even an explicit :80.
   const legacy =
-    purpose === "recovery" && remoteId && provider === "gitlab" && savedUrl.startsWith("http://");
+    (purpose === "recovery" || purpose === "publication") &&
+    remoteId &&
+    provider === "gitlab" &&
+    savedUrl.startsWith("http://");
   const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
   if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
@@ -437,7 +440,7 @@ async function resolve(
     requests,
     withDefaultRules,
     undefined,
-    purpose === "recovery",
+    purpose === "recovery" || purpose === "publication",
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));

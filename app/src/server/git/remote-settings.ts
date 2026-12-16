@@ -1,3 +1,4 @@
+import { PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
 import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -113,6 +114,7 @@ export async function remoteViews(
 function pendingScope(row: Remote) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
   const host = new URL(origin).host;
+  const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;
   const ref = JSON.stringify({ projectId, remoteId: id });
   const array = (value: ReturnType<typeof sql>) => sql`
     jsonb_array_elements(case when jsonb_typeof(${value})='array' then ${value} else '[]'::jsonb end)
@@ -247,10 +249,11 @@ function pendingScope(row: Remote) {
       select * from result_member_merge_commands where project_id=${projectId}
         and (${pin(sql`task_id`)} or ${noPin(sql`task_id`)})
     ),
-    forge_self_operations as (
-      select * from forge_self_operations where account_id=${accountId}
-        and provider=${gitProvider} and host=${host} and repo_id=${forgeRepoId}
-    )`;
+    forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.provider=${gitProvider} and op.repo_id=${forgeRepoId}
+      and ((op.host=${host} and coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"}) or
+        (op.host=${publicationHost} and op.owner_key like ${PINNED_PR_PREFIX + "%"} and not exists (
+          select 1 from tasks t where t.id=op.task_id and t.project_id=op.pr_evidence->>'projectId'
+          and t.project_id<>${projectId}))))`;
 }
 
 // Home project and execution owner differ on linked read-only checkouts.

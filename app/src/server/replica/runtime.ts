@@ -1,4 +1,4 @@
-import { REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtime/dispatch-policy";
+import { pinnedSocketPolicy, REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtime/dispatch-policy";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import "@/server/db/unsent-dispatch-contention";
 import { errorNames, errorPrototypes, registerRuntimePolicyError } from "./runtime-policy-errors";
@@ -165,6 +165,7 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
               "Repository-bound hooks require a remote hook owner",
             );
 
+          pinnedSocketPolicy(message.command, fence, !!request.before);
           const before = request.before;
           if (before) validateDispatchPolicy(before);
           if (fence) validateDispatchPolicy(fence);
@@ -182,9 +183,12 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
                   }
                 : undefined,
               dispatchFence: fence
-                ? async (dispatch) => {
-                    await executeDispatchPolicy(context, fence, dispatch);
-                  }
+                ? Object.assign(
+                    async (dispatch: () => void) => {
+                      await executeDispatchPolicy(context, fence, dispatch);
+                    },
+                    { policy: fence },
+                  )
                 : async (dispatch) => {
                     const sent = await authority.runFenced(this.db, () => {
                       dispatch();

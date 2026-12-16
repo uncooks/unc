@@ -1,3 +1,4 @@
+import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { lockBranchTarget } from "./remote-settings-lock";
 import {
   executionFetchCredentialWitnessSchema,
@@ -203,6 +204,7 @@ function provider(
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
   options?:
+    | { kind: "publication"; call: PinnedCall }
     | {
         kind: "forge";
         branchIndependent?: true;
@@ -212,6 +214,7 @@ function provider(
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {
+  const publication = options?.kind === "publication" ? options.call : undefined;
   const selected = options?.kind === "execution" ? options : undefined;
   const setup = options?.kind === "setup" ? options : undefined;
   const historicalRead = setup?.historicalRead;
@@ -241,9 +244,10 @@ function provider(
     db,
     {
       remote: anchor,
+      publication,
       ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
-      taskId: selected?.taskId,
+      taskId: publication?.owner.taskId ?? selected?.taskId,
       ...(selected?.recipe && selected.taskId
         ? { baseProvision: { taskId: selected.taskId, recipe: selected.recipe } }
         : {}),
@@ -252,7 +256,7 @@ function provider(
       provider: anchor.provider,
       repoUrl: anchor.repoUrl,
       forgeRepoId: anchor.forgeRepoId,
-      resolve: (op, operation, fresh) =>
+      resolve: (op, operation, fresh, targetKind) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, {
               op: "push",
@@ -264,7 +268,7 @@ function provider(
           : issue(
               db,
               anchor,
-              { op, operation, fresh, actor: null, mintFence },
+              { op, operation, fresh, actor: null, targetKind, mintFence },
               selected ||
                 operation === "checkUserPushAccess" ||
                 (options?.kind === "forge" && options.branchIndependent)
@@ -275,10 +279,26 @@ function provider(
     },
     {
       ...(options?.kind === "forge" ? options.readOptions : {}),
-      readOnly: !selected?.recipe,
+      readOnly: publication ? publication.owner.producer.kind === "cleanup" : !selected?.recipe,
       historicalRead,
     },
   );
+}
+
+export function pinnedProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  call: PinnedCall,
+): Pick<
+  RuntimeGitProvider,
+  | "findPullRequests"
+  | "getPullRequestStatus"
+  | "recoverBranch"
+  | "readForgeItem"
+  | "createPullRequest"
+  | "requestReviewers"
+> {
+  return provider(db, anchor, undefined, { kind: "publication", call });
 }
 
 export async function observeDefaultBranch(

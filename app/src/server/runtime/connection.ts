@@ -1,3 +1,9 @@
+import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
+import {
+  pinnedSocketPolicy,
+  executeDispatchPolicy,
+  validateDispatchPolicy,
+} from "./dispatch-policy";
 import { safeGitPatVerificationAck } from "./git-pat-ack";
 import {
   verifyTrusteeAdmission,
@@ -2268,7 +2274,7 @@ export async function sendCommandWithAckLocal(
   /** Durable outbox marker committed only after a usable socket is selected. */
   beforeDispatch?: () => Promise<void>,
   /** Hold a durable authorization lock through synchronous registry + ws.send. */
-  dispatchFence?: (dispatch: () => void) => Promise<void>,
+  dispatchFence?: RuntimeDispatchFence,
   deadline: number = Date.now() + timeoutMs,
 ): Promise<CommandAckMessage> {
   assertRuntimeIoOutsideTransaction(message.command.type);
@@ -2317,6 +2323,12 @@ export async function sendCommandWithAckLocal(
   if (message.command.type === "ProviderOp") {
     const capability = providerOperationCapability(message.command.op);
     if (capability !== undefined) required.add(capability);
+  }
+  const pinned = pinnedSocketPolicy(message.command, dispatchFence?.policy, !!beforeDispatch);
+  if (pinned) {
+    if (!authority) throw new CommandNotDispatchedError("Missing publication session");
+    validateDispatchPolicy(pinned);
+    required.add(PINNED_PUBLICATION_CAPABILITY);
   }
   const requireSocketCapabilities = () => {
     const capabilities = capabilitiesBySocket.get(ws);
@@ -2512,7 +2524,13 @@ export async function sendCommandWithAckLocal(
   // as an unhandled rejection; the returned promise still rejects for callers.
   void result.catch(() => undefined);
   try {
-    if (dispatchFence) await dispatchFence(dispatch);
+    if (pinned && authority) {
+      await executeDispatchPolicy(
+        { db: getDb(), authority, command: message.command },
+        pinned,
+        dispatch,
+      );
+    } else if (dispatchFence) await dispatchFence(dispatch);
     else dispatch();
     if (!progress.entered)
       throw new CommandNotDispatchedError("Runtime dispatch policy declined the command");

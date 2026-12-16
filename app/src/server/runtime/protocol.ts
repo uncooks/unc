@@ -118,6 +118,7 @@ export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
+export const PINNED_PUBLICATION_CAPABILITY = "pinned-publication-v1";
 export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
 
 /** Feature availability varies by runtime host. */
@@ -937,6 +938,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   createPullRequestInputSchema
     .extend({
       type: z.literal("createPullRequest"),
+      expectedHeadSha: z
+        .string()
+        .regex(/^[0-9a-f]{40,64}$/i)
+        .optional(),
       expectedRepositoryId: forgeWireIdSchema,
       body: createPullRequestInputSchema.shape.body.unwrap().nullish(),
     })
@@ -1130,6 +1135,7 @@ export const providerOpErrorSchema = z
       "not_found",
       "unauthorized",
       "forbidden",
+      "create_refused",
       "merge_refused",
       "merge_raced",
       "merge_target_changed",
@@ -1805,6 +1811,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ProviderOp"),
+      pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
       token: sealedEnvelopeSchema,
