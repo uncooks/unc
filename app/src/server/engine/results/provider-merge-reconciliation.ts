@@ -241,6 +241,19 @@ export async function exactHeadPublicationForReceipt(
   return exactHeadCandidate(candidates, payload.terminalHeadSha) ?? null;
 }
 
+export async function exactArchivePublicationForReceipt(db: AppDb | Tx, receipt: Receipt) {
+  if (
+    !receipt.taskId ||
+    !receipt.deliveryId.startsWith(`provider-status:archive:${receipt.taskId}:`)
+  )
+    return null;
+  const publication = await exactHeadPublicationForReceipt(db, receipt);
+  return publication?.taskId === receipt.taskId &&
+    publication.providerPullRequestNumber === receipt.providerSubjectNumber
+    ? publication
+    : null;
+}
+
 export async function loadCurrentPublicationIntent(
   db: AppDb | Tx,
   receipt: Receipt,
@@ -1595,12 +1608,24 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     return { outcome: "compensated" as const, error: "provider receipt owner is invalid" };
   }
   parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
-  if (receipt.eventKind === "pull_request_merged" && !(await readProviderMergeIngress(db, receipt)))
+  const ingress = await readProviderMergeIngress(db, receipt);
+  if (receipt.eventKind === "pull_request_merged" && !ingress)
     return { outcome: "compensated" as const, error: "provider merge ingress is not applied" };
+  const exactArchivePublicationId =
+    payload.mode === "receipt" ? payload.exactArchivePublicationId : undefined;
   try {
     if (receipt.resolution !== "pending") {
       if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
       return await settleWithoutReview(db, effect, receipt, null);
+    }
+    if (exactArchivePublicationId) {
+      // Exact pinned Archive settlement is local and cannot fall back to a provider probe.
+      const publication =
+        ingress?.kind === "terminal" ? await exactArchivePublicationForReceipt(db, receipt) : null;
+      if (publication?.id !== exactArchivePublicationId)
+        return { outcome: "retryable" as const, error: "exact archive publication is unavailable" };
+      if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
+      return await finalizeMatched(db, effect, receipt, { kind: "existing", publication });
     }
     await assertEffectExternalOperation("getPullRequest");
     const publication = await selectPublication(
@@ -1632,6 +1657,11 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
       return { outcome: "contention_waiting" as const, site: error.site };
     if (error instanceof ExternalEffectLeaseLostError) return { outcome: "lost_lease" as const };
     if (error instanceof RepositoryEvidenceError || error instanceof Error) {
+      if (exactArchivePublicationId)
+        return {
+          outcome: "retryable" as const,
+          error: reportPublicFailure(error, "provider-merge-reconciliation"),
+        };
       const external = await effectExternalFailure(error, "getPullRequest");
       return {
         outcome: "retryable" as const,

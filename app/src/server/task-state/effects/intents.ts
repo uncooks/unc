@@ -471,6 +471,8 @@ export const EFFECT_INTENT_SPECS = {
         .object({
           mode: z.literal("receipt"),
           receiptId: z.string().min(1),
+          /** Verified at pinned Archive ingress; this effect may settle only this publication. */
+          exactArchivePublicationId: z.string().min(1).optional(),
         })
         .strict(),
       z
