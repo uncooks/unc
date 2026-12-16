@@ -1,6 +1,10 @@
 import type { TRPCLink } from "@trpc/client";
 import type { AnyRouter } from "@trpc/server";
 import { observable } from "@trpc/server/observable";
+import {
+  cancelAllHistoricalBranchOpens,
+  closeHistoricalBranchOpens,
+} from "@/lib/historical-branch-open";
 
 /**
  * One sign-in redirect per page load for a session that is gone.
@@ -52,6 +56,9 @@ export function reportAuthLoss(): void {
   if (fired || !navigate || typeof window === "undefined") return;
   if (window.location.pathname === "/login") return;
   fired = true;
+  // The old page stays live until the login document commits; a branch reply
+  // arriving in that window must not navigate.
+  closeHistoricalBranchOpens();
   navigate(loginHref(window.location));
 }
 
@@ -124,6 +131,9 @@ export function onLivePolicyClose(listener: () => void): () => void {
 
 /** A hub closed with 1008: redirect when the session is gone, else revalidate access. */
 export function handlePolicyClose(): void {
+  // Before the probe: the close may be a membership removal, and a branch reply
+  // must not navigate while the session and the route are being rechecked.
+  cancelAllHistoricalBranchOpens();
   void probeSessionLoss().then((alive) => {
     if (!alive) return;
     for (const listener of policyCloseListeners) listener();

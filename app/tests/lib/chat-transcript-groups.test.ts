@@ -297,6 +297,23 @@ describe("dedupeTaskOutcomeToolCalls", () => {
   });
 });
 
+describe("groupTranscriptDisplayItems — pushed branches", () => {
+  it.each([
+    ["with an artifact identity", { artifactId: "branch-1" }],
+    ["from a legacy event with neither identity nor link", {}],
+  ])("keeps a pushed branch %s out of Activity", (_label, over) => {
+    const branch = taskArtifact({
+      artifactType: "branch-pushed",
+      title: "fix/retry+metrics",
+      artifactId: undefined,
+      ...over,
+    });
+    const items = groupTranscriptDisplayItems([tool(), tool(), branch, tool(), tool()]);
+    expect(items.map((item) => item.type)).toEqual(["activity-group", "event", "activity-group"]);
+    expect(items[1] ? firstEventOfDisplayItem(items[1]) : null).toBe(branch);
+  });
+});
+
 describe("groupTranscriptDisplayItems — undelivered inputs", () => {
   it("keeps a failed input as its own row, outside system runs and activity", () => {
     const failed = system({ deliveryFailure: "Not delivered (dropped)" });
