@@ -41,6 +41,13 @@ function projectBaseURL(): string {
 
 const MOBILE = { width: 390, height: 844 };
 
+declare global {
+  interface Window {
+    /** Every layout viewport width seen since sampling started. */
+    __layoutWidths: Set<number>;
+  }
+}
+
 /** A 60-char run with nothing to break on — the shape (an identifier, a path, a
  *  branch name) that stretched a transcript line box to 754px in a 390px
  *  viewport before `overflow-wrap: anywhere`. */
@@ -201,6 +208,7 @@ test.describe("mobile layout", () => {
    *  carries the agent menu, the Validated chip and the Review plan split. */
   let planActionsTaskId = "";
   let planSendTaskId = "";
+  let planSafariSendTaskId = "";
 
   test.beforeAll(async ({ request, browser }, testInfo) => {
     test.setTimeout(120_000);
@@ -446,6 +454,7 @@ test.describe("mobile layout", () => {
       }
       planActionsTaskId = await seedPendingPlan("mobile-plan", "Mobile plan actions");
       planSendTaskId = await seedPendingPlan("mobile-send", "Mobile send focus");
+      planSafariSendTaskId = await seedPendingPlan("mobile-safari-send", "Mobile Safari send");
     } finally {
       await context.close();
     }
@@ -470,6 +479,47 @@ test.describe("mobile layout", () => {
         expect(Math.abs(now[key] - initial[key]), key).toBeLessThanOrEqual(1);
       }
     }
+
+    /** In Chromium mobile emulation a stray overflow widens the layout
+     *  viewport, and window resize notifications can miss it; sampling
+     *  `innerWidth` every frame records every width the page took. */
+    async function recordLayoutWidths(page: Page) {
+      await page.evaluate(() => {
+        const widths = new Set<number>();
+        const sample = () => {
+          widths.add(window.innerWidth);
+          requestAnimationFrame(sample);
+        };
+        sample();
+        window.__layoutWidths = widths;
+      });
+      return () => page.evaluate(() => [...window.__layoutWidths].sort((a, b) => a - b));
+    }
+
+    /** The centre of a target that has settled for a few rendered frames. */
+    async function frameCentre(page: Page, locator: Locator) {
+      await afterFrames(page);
+      const box = await locator.boundingBox();
+      if (!box) throw new Error("Missing gesture target bounds");
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    }
+
+    /** Safari, by default, never focuses a pressed plain button; an
+     *  uncancelled press clears focus instead. Runs after every page handler,
+     *  as a default action. */
+    async function emulateSafariButtonFocus(page: Page) {
+      await page.evaluate(() => {
+        window.addEventListener("mousedown", (event) => {
+          if (event.defaultPrevented) return;
+          if (!(event.target instanceof Element) || !event.target.closest("button")) return;
+          event.preventDefault();
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+      });
+    }
+
+    const procedures = (url: string) =>
+      decodeURIComponent(new URL(url).pathname.split("/api/trpc/")[1] ?? "").split(",");
 
     test("task chat: idle attachment opens and closes on single stationary touches", async ({
       page,
@@ -506,6 +556,7 @@ test.describe("mobile layout", () => {
         .poll(() => composer.evaluate((el) => el.contains(document.activeElement)))
         .toBe(false);
       const point = await stableCentre(trigger, "idle attachment");
+      const widths = await recordLayoutWidths(page);
       const initial = await trigger.boundingBox();
       const row = await composer.boundingBox();
       if (!initial || !row) throw new Error("Missing idle composer geometry");
@@ -631,15 +682,160 @@ test.describe("mobile layout", () => {
       await expect(title).toBeFocused();
       await expect(composer).not.toHaveAttribute("data-editing");
       await expect(attention).toBeVisible();
+      expect(await widths(), "a popup widened the page").toEqual([MOBILE.width]);
       await expectUnmoved(trigger, initial);
     });
 
-    test("task chat: a native Send returns an empty unfocused composer to its resting row", async ({
+    const sendCases = [
+      {
+        name: "task chat: a native Send returns an empty unfocused composer to its resting row",
+        taskId: () => planSendTaskId,
+        message: "Native mobile send focus regression",
+        safari: false,
+        press: "tap",
+      },
+      {
+        name: "task chat: a Send tap that clears focus (Safari) sends once",
+        taskId: () => planSafariSendTaskId,
+        message: "Safari mobile send tap regression",
+        safari: true,
+        press: "tap",
+      },
+      {
+        name: "task chat: a Send press held across frames (Safari) sends once",
+        taskId: () => planSafariSendTaskId,
+        message: "Safari held send press regression",
+        safari: true,
+        press: "held",
+      },
+    ] as const;
+
+    for (const sendCase of sendCases) {
+      test(sendCase.name, async ({ page }) => {
+        test.setTimeout(90_000);
+        await loginViaApi(page, seed);
+        await gotoResolved(page, `${projectBaseURL()}/api/go/task/${sendCase.taskId()}`);
+        await expect(page.getByText("Plan pending approval")).toBeVisible();
+        await suppressToastPointerEvents(page);
+        const collapse = page.getByRole("button", { name: "Collapse", exact: true });
+        await collapse.tap();
+        await expect(
+          page
+            .locator('[data-slot="tooltip-content"][data-open]')
+            .filter({ hasText: /^Collapse$/ }),
+        ).toBeVisible();
+        await collapse.tap();
+        await expect(collapse).toBeHidden();
+        expect(
+          await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches),
+        ).toBe(true);
+
+        const composer = page.getByTestId("chat-composer");
+        const toolbar = composer.getByTestId("composer-auxiliary-controls");
+        const editor = composer.locator(".ProseMirror[contenteditable=true]");
+        const trigger = composer.getByRole("button", { name: "Add attachment", exact: true });
+        const send = composer.getByTestId("task-chat-send");
+        const attention = page.getByTestId("task-attention-actions");
+        await expect(editor).toHaveAttribute("data-empty");
+        await expect(composer).not.toHaveAttribute("data-editing");
+        await expect(attention).toBeVisible();
+        if (sendCase.safari) await frameCentre(page, trigger);
+        else await stableCentre(trigger, "empty composer attachment");
+        const resting = await trigger.boundingBox();
+        if (!resting) throw new Error("Missing resting composer geometry");
+
+        const message = sendCase.message;
+        await editor.tap();
+        await page.keyboard.insertText(message);
+        await expect(editor).toBeFocused();
+        await expect(editor).toHaveText(message);
+        await expect(composer).toHaveAttribute("data-editing", "true");
+        await expect(attention).toBeHidden();
+        await expect(send).toBeEnabled();
+        const editingToolbar = await toolbar.boundingBox();
+        const editingRow = await composer.boundingBox();
+        if (!editingToolbar || !editingRow) throw new Error("Missing editing toolbar geometry");
+        expect(editingToolbar.y + editingToolbar.height).toBeLessThan(editingRow.y);
+        if (sendCase.safari) await emulateSafariButtonFocus(page);
+
+        // Send goes through the real browser command/outbox; prove server
+        // admission and a settled transcript row, not just an optimistic clear.
+        const receipt = page.waitForResponse(
+          (r) =>
+            r.request().method() === "POST" &&
+            procedures(r.url()).includes("task.sendCoordinatorInput"),
+        );
+        if (sendCase.press === "held") {
+          // A mouse press held across rendered frames: Send must stay under it.
+          const point = await frameCentre(page, send);
+          await page.mouse.move(point.x, point.y);
+          await page.mouse.down();
+          await afterFrames(page);
+          const held = await send.boundingBox();
+          if (!held) throw new Error("Send vanished while pressed");
+          expect(
+            Math.abs(held.x + held.width / 2 - point.x),
+            "Send moved under the press",
+          ).toBeLessThanOrEqual(1);
+          expect(
+            Math.abs(held.y + held.height / 2 - point.y),
+            "Send moved under the press",
+          ).toBeLessThanOrEqual(1);
+          await page.mouse.up();
+        } else {
+          const point = sendCase.safari
+            ? await frameCentre(page, send)
+            : await stableCentre(send, "native Send");
+          await page.touchscreen.tap(point.x, point.y);
+        }
+        const response = await receipt;
+        expect(response.ok()).toBe(true);
+        const index = procedures(response.url()).indexOf("task.sendCoordinatorInput");
+        const results = (await response.json()) as {
+          result?: {
+            data?: { json?: { ok: boolean; commandOutcome?: { kind: string; eventId?: string } } };
+          };
+        }[];
+        const result = results[index]?.result?.data?.json;
+        expect(result).toMatchObject({
+          ok: true,
+          commandOutcome: { kind: "sendCoordinatorInput", state: "accepted" },
+        });
+        const eventId = result?.commandOutcome?.eventId;
+        if (!eventId) throw new Error("Send receipt has no durable chat event");
+        await expect.poll(() => commandRows(page)).toEqual([]);
+        const sent = page.locator("[data-chat-event-id]").filter({ hasText: message });
+        await expect(sent).toHaveCount(1);
+        await expect(sent).toHaveAttribute("data-chat-event-id", eventId);
+        await expect(sent).toBeVisible();
+        await expect(sent.getByTestId("chat-delivery-failure-line")).toHaveCount(0);
+
+        // Do not tap anywhere else or move focus after the Send tap: the Send
+        // press alone must end the editing session.
+        await expect(editor).toHaveAttribute("data-empty");
+        await expect(editor).toHaveText("");
+        await expect(send).toHaveCount(0);
+        await expect
+          .poll(() => composer.evaluate((el) => el.contains(document.activeElement)))
+          .toBe(false);
+        await expect(composer).not.toHaveAttribute("data-editing");
+        await expect(attention).toBeVisible();
+        await afterFrames(page);
+        const row = await composer.boundingBox();
+        const aux = await toolbar.boundingBox();
+        if (!row || !aux) throw new Error("Missing resting toolbar geometry after Send");
+        expect(aux.y).toBeGreaterThanOrEqual(row.y);
+        expect(aux.y + aux.height).toBeLessThanOrEqual(row.y + row.height);
+        await expectUnmoved(trigger, resting);
+      });
+    }
+
+    test("task chat: a Send press released off Send (Safari) sends nothing and keeps editing", async ({
       page,
     }) => {
       test.setTimeout(90_000);
       await loginViaApi(page, seed);
-      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${planSendTaskId}`);
+      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${planSafariSendTaskId}`);
       await expect(page.getByText("Plan pending approval")).toBeVisible();
       await suppressToastPointerEvents(page);
       const collapse = page.getByRole("button", { name: "Collapse", exact: true });
@@ -649,86 +845,42 @@ test.describe("mobile layout", () => {
       ).toBeVisible();
       await collapse.tap();
       await expect(collapse).toBeHidden();
-      expect(
-        await page.evaluate(() => matchMedia("(hover: none) and (pointer: coarse)").matches),
-      ).toBe(true);
 
       const composer = page.getByTestId("chat-composer");
-      const toolbar = composer.getByTestId("composer-auxiliary-controls");
       const editor = composer.locator(".ProseMirror[contenteditable=true]");
-      const trigger = composer.getByRole("button", { name: "Add attachment", exact: true });
       const send = composer.getByTestId("task-chat-send");
-      const attention = page.getByTestId("task-attention-actions");
-      await expect(editor).toHaveAttribute("data-empty");
-      await expect(composer).not.toHaveAttribute("data-editing");
-      await expect(attention).toBeVisible();
-      await stableCentre(trigger, "empty composer attachment");
-      const resting = await trigger.boundingBox();
-      if (!resting) throw new Error("Missing resting composer geometry");
-
-      const message = "Native mobile send focus regression";
+      const draft = "Safari aborted send press keeps this draft";
       await editor.tap();
-      await page.keyboard.insertText(message);
-      await expect(editor).toBeFocused();
-      await expect(editor).toHaveText(message);
+      await page.keyboard.insertText(draft);
+      await expect(editor).toHaveText(draft);
       await expect(composer).toHaveAttribute("data-editing", "true");
-      await expect(attention).toBeHidden();
       await expect(send).toBeEnabled();
-      const editingToolbar = await toolbar.boundingBox();
-      const editingRow = await composer.boundingBox();
-      if (!editingToolbar || !editingRow) throw new Error("Missing editing toolbar geometry");
-      expect(editingToolbar.y + editingToolbar.height).toBeLessThan(editingRow.y);
-
-      // Send goes through the real browser command/outbox; prove server
-      // admission and a settled transcript row, not just an optimistic clear.
-      const procedures = (url: string) =>
-        decodeURIComponent(new URL(url).pathname.split("/api/trpc/")[1] ?? "").split(",");
-      const receipt = page.waitForResponse(
-        (r) =>
-          r.request().method() === "POST" &&
-          procedures(r.url()).includes("task.sendCoordinatorInput"),
-      );
-      const point = await stableCentre(send, "native Send");
-      await page.touchscreen.tap(point.x, point.y);
-      const response = await receipt;
-      expect(response.ok()).toBe(true);
-      const index = procedures(response.url()).indexOf("task.sendCoordinatorInput");
-      const results = (await response.json()) as {
-        result?: {
-          data?: { json?: { ok: boolean; commandOutcome?: { kind: string; eventId?: string } } };
-        };
-      }[];
-      const result = results[index]?.result?.data?.json;
-      expect(result).toMatchObject({
-        ok: true,
-        commandOutcome: { kind: "sendCoordinatorInput", state: "accepted" },
+      await emulateSafariButtonFocus(page);
+      let sends = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          procedures(request.url()).includes("task.sendCoordinatorInput")
+        )
+          sends += 1;
       });
-      const eventId = result?.commandOutcome?.eventId;
-      if (!eventId) throw new Error("Send receipt has no durable chat event");
-      await expect.poll(() => commandRows(page)).toEqual([]);
-      const sent = page.locator("[data-chat-event-id]").filter({ hasText: message });
-      await expect(sent).toHaveCount(1);
-      await expect(sent).toHaveAttribute("data-chat-event-id", eventId);
-      await expect(sent).toBeVisible();
-      await expect(sent.getByTestId("chat-delivery-failure-line")).toHaveCount(0);
+      const away = await frameCentre(
+        page,
+        page.locator(".chat-transcript-scroll").filter({ visible: true }).first(),
+      );
+      const point = await frameCentre(page, send);
 
-      // Do not tap anywhere else or programmatically blur the editor. Send's
-      // disappearing focused control must release the editing session itself.
-      await expect(editor).toHaveAttribute("data-empty");
-      await expect(editor).toHaveText("");
-      await expect(send).toHaveCount(0);
-      await expect
-        .poll(() => composer.evaluate((el) => el.contains(document.activeElement)))
-        .toBe(false);
-      await expect(composer).not.toHaveAttribute("data-editing");
-      await expect(attention).toBeVisible();
+      // Press Send, then release over the transcript: no click, so no send.
+      await page.mouse.move(point.x, point.y);
+      await page.mouse.down();
       await afterFrames(page);
-      const row = await composer.boundingBox();
-      const aux = await toolbar.boundingBox();
-      if (!row || !aux) throw new Error("Missing resting toolbar geometry after Send");
-      expect(aux.y).toBeGreaterThanOrEqual(row.y);
-      expect(aux.y + aux.height).toBeLessThanOrEqual(row.y + row.height);
-      await expectUnmoved(trigger, resting);
+      await page.mouse.move(away.x, away.y);
+      await page.mouse.up();
+      await afterFrames(page);
+      expect(sends).toBe(0);
+      await expect(editor).toHaveText(draft);
+      await expect(editor).toBeFocused();
+      await expect(composer).toHaveAttribute("data-editing", "true");
     });
 
     test("task setup: label tooltip owns first touch and the second opens the real menu", async ({

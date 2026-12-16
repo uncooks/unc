@@ -64,7 +64,7 @@ vi.mock("@/hooks/use-composer-upload-ownership", () => ({
 import { useEventCallback } from "@/hooks/use-event-callback";
 import { TaskRoute } from "@/components/task-route";
 import { TaskChatView } from "@/components/task-chat-view";
-import { ChatComposer } from "@/components/chat-composer";
+import { ChatComposer, focusedComposerEditor } from "@/components/chat-composer";
 import { MilkdownEditor } from "@/components/milkdown-editor";
 
 function findEditor(node: ReactNode): ComponentProps<typeof MilkdownEditor> {
@@ -165,6 +165,34 @@ describe("composer persistence", () => {
     await Promise.resolve();
     expect(state.clearDraft).not.toHaveBeenCalled();
     expect(state.editor.clear).not.toHaveBeenCalled();
+  });
+});
+
+describe("Send press focus", () => {
+  interface Focusable {
+    closest(selector: string): object | null;
+  }
+  const element = (inEditor: boolean): Focusable => ({
+    closest: (selector) => (inEditor && selector === ".ProseMirror" ? {} : null),
+  });
+  const composerOf = (...children: Focusable[]) => ({
+    contains: (node: Focusable) => children.includes(node),
+  });
+
+  it("finds the composer's editor when it holds focus", () => {
+    const editor = element(true);
+    expect(focusedComposerEditor(composerOf(editor), editor)).toBe(editor);
+  });
+
+  it("leaves a keyboard-focused Send alone, refused or not", () => {
+    const send = element(false);
+    expect(focusedComposerEditor(composerOf(send), send)).toBeNull();
+  });
+
+  it("leaves focus outside the composer, such as the task title, alone", () => {
+    const title = element(true);
+    expect(focusedComposerEditor(composerOf(), title)).toBeNull();
+    expect(focusedComposerEditor(null, title)).toBeNull();
   });
 });
 
