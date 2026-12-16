@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 export interface CommentNavigationItem {
   id: string;
   label: string;
+  anchor?: string;
   detail?: string;
   number?: number;
 }
@@ -39,9 +40,9 @@ export interface CommentNavigatorProps {
   listLabel?: string;
   count?: number;
   emptyMessage?: string;
-  onReveal: (id: string) => void;
+  onReveal?: (id: string) => void;
   /** Host clears this review/scope, including navigator-only comments; the overall note remains. */
-  onClear: () => void;
+  onClear?: () => void;
   disabled?: boolean;
   uploading?: boolean;
   className?: string;
@@ -145,18 +146,20 @@ export function CommentNavigator({
         <div ref={contentRef} tabIndex={-1} onKeyDown={onKeyDown}>
           <div className="comment-navigator-header">
             <span>{commentCountLabel(count)}</span>
-            <button
-              type="button"
-              className="comment-navigator-clear"
-              aria-label="Clear all comments"
-              disabled={busy || items.length === 0}
-              onClick={() => {
-                setOpen(false);
-                onClear();
-              }}
-            >
-              Clear
-            </button>
+            {onClear && (
+              <button
+                type="button"
+                className="comment-navigator-clear"
+                aria-label="Clear all comments"
+                disabled={busy || items.length === 0}
+                onClick={() => {
+                  setOpen(false);
+                  onClear();
+                }}
+              >
+                Clear
+              </button>
+            )}
           </div>
           <ol className="comment-navigator-list">
             {items.map((item, index) => (
@@ -168,14 +171,19 @@ export function CommentNavigator({
                   disabled={busy}
                   onClick={() => {
                     setOpen(false);
-                    onReveal(item.id);
+                    onReveal?.(item.id);
                   }}
                 >
                   <span className="comment-navigator-number" aria-hidden>
                     {item.number ?? index + 1}
                   </span>
                   <span className="min-w-0">
-                    <span className="comment-navigator-label">{item.label}</span>
+                    <span className="comment-navigator-label">
+                      {item.anchor && (
+                        <span className="comment-navigator-anchor">{item.anchor} · </span>
+                      )}
+                      {item.label}
+                    </span>
                     {item.detail ? (
                       <span className="comment-navigator-detail">{item.detail}</span>
                     ) : null}
