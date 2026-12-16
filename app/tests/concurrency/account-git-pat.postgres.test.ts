@@ -3992,6 +3992,7 @@ describePostgres("account Git PAT authority races", () => {
     "mailbox",
     "mailbox-after-pass",
     "mailbox-revised",
+    "mailbox-reconnected",
     "mailbox-working",
     "gitlab-unscoped",
     "unproved",
@@ -4147,7 +4148,31 @@ describePostgres("account Git PAT authority races", () => {
       }
       await release();
       if (scenario === "mailbox-revised") await f.revise(loop.id);
-      if (scenario === "mailbox") {
+      if (scenario === "mailbox-reconnected") {
+        const [attached] = await db
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, owner.pin.remoteId));
+        if (!attached?.forgeAutomation) throw Error("missing activation");
+        const change = (choices: typeof attached.forgeAutomation | null, epoch: string) =>
+          db
+            .update(projectGitRemotes)
+            .set({ forgeAutomation: choices, forgeAutomationEpoch: epoch })
+            .where(eq(projectGitRemotes.id, attached.id));
+        await change(null, attached.forgeAutomationEpoch);
+        await machine().drain();
+        expect((await db.select().from(taskInputMailbox))[0]?.drainedAt).toBeNull();
+        await change(attached.forgeAutomation, randomUUID());
+        await machine().drain();
+        expect((await db.select().from(taskInputMailbox))[0]?.drainedAt).not.toBeNull();
+        expect((await db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+          recipients: [{ disposition: "stale" }],
+        });
+        expect(
+          (await db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
+        ).toHaveLength(0);
+      }
+      if (scenario === "mailbox" || scenario === "mailbox-reconnected") {
         vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
           token: "synthetic-installation",
           expiresAt: new Date(Date.now() + 3600000),
@@ -4172,6 +4197,21 @@ describePostgres("account Git PAT authority races", () => {
         expect((await f.read()).inventoryStatus, JSON.stringify({ observed, sends: f.sends })).toBe(
           "passed",
         );
+      }
+      if (scenario === "mailbox-reconnected") {
+        await f.demand();
+        f.replies.push(inventory("failure"));
+        const { ci } = machine();
+        const c = await f.claim();
+        await ci.complete(c, await ci.run(c));
+        await machine().drain();
+        await machine().drain();
+        const inputs = (await db.select().from(pendingAgentInputs)).filter(
+          (r) => r.integrationDeliveryId,
+        );
+        expect(inputs).toMatchObject([{ taskId }]);
+        expect(inputs[0]?.integrationDeliveryId).not.toBe(delivery.id);
+        return;
       }
       await machine().drain();
       await release();
@@ -4348,41 +4388,59 @@ describePostgres("account Git PAT authority races", () => {
       ]);
     },
   );
-  it("pinned CI machine shares one receipt and waits behind mailbox backlog", async () => {
-    const a = await pinnedFixture();
-    await a.activate();
-    const b = await pinnedFixture("github", { otherToken: true });
-    await b.activate();
-    await a.attempt();
-    await b.attempt();
-    const c = await b.claim();
-    b.replies.push(inventory("failure"));
-    const { ci } = machine();
-    await ci.complete(c, await ci.run(c));
-    const [backlog] = await b.db
-      .insert(taskInputMailbox)
-      .values({
-        taskId: b.taskId,
-        deliveryId: randomUUID(),
-        payload: "older",
-        sender: { userId: actorUserId },
-      })
-      .returning();
-    if (!backlog) throw Error("no backlog");
-    const inputs = async () =>
-      (await b.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId);
-    await machine().drain();
-    expect(await inputs()).toMatchObject([{ taskId: a.taskId }]);
-    await b.db
-      .update(taskInputMailbox)
-      .set({ drainedAt: new Date() })
-      .where(eq(taskInputMailbox.id, backlog.id));
-    await machine().drain();
-    const rows = await inputs();
-    expect(new Set(rows.map((r) => r.taskId))).toEqual(new Set([a.taskId, b.taskId]));
-    expect(new Set(rows.map((r) => r.notificationId)).size).toBe(2);
-    expect(new Set(rows.map((r) => r.integrationDeliveryId)).size).toBe(1);
-  });
+  it.each([false, true])(
+    "pinned CI machine shares one receipt and waits behind mailbox backlog (close first: %s)",
+    async (close) => {
+      const a = await pinnedFixture();
+      await a.activate();
+      const b = await pinnedFixture("github", { otherToken: true });
+      await b.activate();
+      await a.attempt();
+      await b.attempt();
+      const c = await b.claim();
+      b.replies.push(inventory("failure"));
+      const { ci } = machine();
+      await ci.complete(c, await ci.run(c));
+      const [backlog] = await b.db
+        .insert(taskInputMailbox)
+        .values({
+          taskId: b.taskId,
+          deliveryId: randomUUID(),
+          payload: "older",
+          sender: { userId: actorUserId },
+        })
+        .returning();
+      if (!backlog) throw Error("no backlog");
+      const inputs = async () =>
+        (await b.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId);
+      await machine().drain();
+      const first = await inputs();
+      expect(first).toMatchObject([{ taskId: a.taskId }]);
+      if (close) {
+        const { rearmIntegrationInputsOnTerminal } =
+          await import("@/server/integrations/routing/claim-lifecycle");
+        await a.db.transaction(async (tx) => {
+          await tx.select().from(tasks).where(eq(tasks.id, a.taskId)).for("update");
+          await rearmIntegrationInputsOnTerminal(tx, a.taskId);
+        });
+        expect(await inputs()).toEqual([]);
+        expect(await a.db.select().from(integrationInboxDeliveries)).toMatchObject([
+          { status: "pending" },
+        ]);
+      }
+      await b.db
+        .update(taskInputMailbox)
+        .set({ drainedAt: new Date() })
+        .where(eq(taskInputMailbox.id, backlog.id));
+      await machine().drain();
+      await machine().drain();
+      const rows = [...(close ? first : []), ...(await inputs())];
+      expect(rows).toHaveLength(2);
+      expect(new Set(rows.map((r) => r.taskId))).toEqual(new Set([a.taskId, b.taskId]));
+      expect(new Set(rows.map((r) => r.notificationId)).size).toBe(2);
+      expect(new Set(rows.map((r) => r.integrationDeliveryId)).size).toBe(1);
+    },
+  );
   async function pinnedFixture(
     provider: "github" | "gitlab" = "github",
     opts: {

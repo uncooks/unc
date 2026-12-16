@@ -11,6 +11,7 @@ import {
   projectSubscriptions,
   resultAttempts,
   taskResults,
+  taskInputMailbox,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -50,6 +51,7 @@ import {
 } from "./contracts";
 import { CI_KEY, insertMachineWork, MACHINE_MODE } from "./machine-inbox";
 import {
+  readForgeRemote,
   resolveRetainedForgeRemoteAuthority,
   matchesForgeRemoteSubscription,
   prepareForgeRemoteAuthority,
@@ -337,7 +339,31 @@ async function serve(db: AppDb, id: string, taskId: string) {
           .where(and(eq(resultAttempts.id, attemptId), eq(resultAttempts.taskId, taskId)))
           .for("share", { noWait: true })
       : [];
+    // lockedCiOwners holds the attachment independently of reader availability.
+    // A new Connect epoch can never authorize an earlier admission.
+    const remote =
+      state?.remote === r.remoteId &&
+      (await readForgeRemote(tx, {
+        accountId: input.accountId,
+        remoteId: r.remoteId,
+        projectId: r.projectId,
+      }));
+    const [mail] = r.mailboxId
+      ? await tx
+          .select({ drainedAt: taskInputMailbox.drainedAt })
+          .from(taskInputMailbox)
+          .where(
+            and(
+              eq(taskInputMailbox.id, r.mailboxId),
+              eq(taskInputMailbox.taskId, taskId),
+              eq(taskInputMailbox.deliveryId, id),
+            ),
+          )
+          .for("update")
+      : [];
     const stale =
+      (!!remote && remote.activationEpoch !== r.activation) ||
+      !!mail?.drainedAt ||
       state?.phase === "closed" ||
       state?.remote !== r.remoteId ||
       (!r.mailboxId &&
@@ -345,8 +371,14 @@ async function serve(db: AppDb, id: string, taskId: string) {
           (!!attemptId && (!result || attempt?.state !== "submitted")) ||
           (!!start && mark.generation < start)));
     let post, event;
-    if (stale) r.disposition = "stale";
-    else {
+    if (stale) {
+      if (r.mailboxId && mail && !mail.drainedAt)
+        await tx
+          .update(taskInputMailbox)
+          .set({ drainedAt: await dueWorkTime(tx), dueAt: null })
+          .where(eq(taskInputMailbox.id, r.mailboxId));
+      r.disposition = "stale";
+    } else {
       if (
         state.phase === "setup" ||
         !pin ||

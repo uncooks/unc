@@ -1,3 +1,4 @@
+import { isMachineDelivery } from "./delivery-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { clearChannelContext } from "./channel-context";
 import {
@@ -137,6 +138,29 @@ export async function rearmIntegrationInputsOnTerminal(
       .select()
       .from(integrationInbox)
       .where(eq(integrationInbox.id, delivery.inboxId));
+    async function removeInputs() {
+      for (const row of inputs)
+        await terminallyRemovePendingInput(tx, {
+          identity: pendingInputTerminalRemovalIdentity(row),
+          reason: "task_terminal",
+        });
+    }
+    // A coordinator input is one recipient, not ownership of a shared delivery.
+    // Only the machine can settle the delivery after all recipients finish.
+    if (inbox && isMachineDelivery(inbox)) {
+      await removeInputs();
+      if (entries.length)
+        await tx
+          .update(taskInputMailbox)
+          .set({ drainedAt: dbNow(), dueAt: null })
+          .where(
+            inArray(
+              taskInputMailbox.id,
+              entries.map((e) => e.id),
+            ),
+          );
+      continue;
+    }
     const reopenAuthority =
       inbox !== undefined &&
       inbox.reopenAuthority &&
@@ -186,12 +210,7 @@ export async function rearmIntegrationInputsOnTerminal(
           updatedAt: dbNow(),
         })
         .where(eq(integrationReceipts.id, delivery.receiptId));
-    for (const row of inputs)
-      if (row.integrationDeliveryId === delivery.id)
-        await terminallyRemovePendingInput(tx, {
-          identity: pendingInputTerminalRemovalIdentity(row),
-          reason: "task_terminal",
-        });
+    await removeInputs();
     if (reopenAuthority) for (const input of inputs) await resetDecisionRuntimeInput(tx, input);
     for (const subject of subjects) {
       if (

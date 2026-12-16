@@ -5,13 +5,16 @@ export type RoutingDeliveryLane = "scalar" | "staged-forge";
 
 /** Match the mode marker even for invalid stored evidence; never fall back to scalar. */
 export function isStagedForgeDelivery(inbox: Pick<InboxOccurrence, "accessTarget">) {
+  return frozenMode(inbox) === "remote_ingress";
+}
+
+export function isMachineDelivery(inbox: Pick<InboxOccurrence, "accessTarget">) {
+  return frozenMode(inbox) === "pinned_machine";
+}
+
+function frozenMode(inbox: Pick<InboxOccurrence, "accessTarget">) {
   const frozen = inbox.accessTarget.frozen;
-  return (
-    frozen !== null &&
-    typeof frozen === "object" &&
-    !Array.isArray(frozen) &&
-    frozen.mode === "remote_ingress"
-  );
+  return frozen !== null && typeof frozen === "object" && !Array.isArray(frozen) && frozen.mode;
 }
 
 export function routingDeliveryLaneSql(lane: RoutingDeliveryLane) {
