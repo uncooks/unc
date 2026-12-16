@@ -9,6 +9,8 @@ import {
   type ReactNode,
   type SyntheticEvent,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
 import { GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -157,6 +159,17 @@ export function useProjectRemotes(owner: RemoteOwner) {
     retry: () => {
       void refetch();
     },
+  };
+}
+
+/** A direct read of the remotes, ordered against this page's own reads of them. */
+function useRemotesRead(owner: RemoteOwner): () => Promise<ProjectRemotesView> {
+  const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
+  return () => {
+    const key = { accountId: owner.accountId, projectId: owner.projectId };
+    const queryKey = getQueryKey(trpc.projectRemotes.get, key, "query");
+    return readRemotes(utils, key, () => queryClient.isFetching({ queryKey, exact: true }) > 0);
   };
 }
 
@@ -729,6 +742,7 @@ function RemoveRemoteDialog({
   onClose: () => void;
 }) {
   const utils = trpc.useUtils();
+  const readView = useRemotesRead(owner);
   const fence = useCutoverFence("removal", true);
   const session = useRef(0);
   const [check, setCheck] = useState<RemovalCheck>({ status: "checking" });
@@ -780,7 +794,7 @@ function RemoveRemoteDialog({
     setCheck({ status: "checking" });
     let fresh: ProjectRemotesView;
     try {
-      fresh = await readRemotes(utils, owner);
+      fresh = await readView();
     } catch (error) {
       if (!live(id)) return;
       setCheck({ status: "failed", message: errorText(error, REMOVAL_CHECK_FAILED) });
@@ -977,6 +991,7 @@ function RemoteAddForm({
   onDone: () => void;
 }) {
   const utils = trpc.useUtils();
+  const readView = useRemotesRead(owner);
   const remotes = useProjectRemotes(owner);
   const fence = useCutoverFence("remotes", true);
   const actions = useFormActions();
@@ -1040,7 +1055,7 @@ function RemoteAddForm({
   async function reconcile(): Promise<void> {
     setReconciling("pending");
     try {
-      await readRemotes(utils, owner);
+      await readView();
       setReconciling(null);
     } catch {
       setReconciling("failed");

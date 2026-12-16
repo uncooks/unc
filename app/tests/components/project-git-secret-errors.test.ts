@@ -115,6 +115,10 @@ const mocks = vi.hoisted(() => {
     libraryInvalidate: vi.fn(() => Promise.resolve()),
     remotesView: null as RemotesViewFixture | null,
     remotesInvalidate: vi.fn(() => Promise.resolve()),
+    remotesSetData: vi.fn(),
+    /** Whether an observer's read of the remotes view is out. */
+    remotesFetching: false,
+    remotesFetch: vi.fn(() => Promise.resolve()),
     subviewClose: vi.fn(),
     states: [] as HookValue[],
     connected: true,
@@ -168,6 +172,15 @@ vi.mock("react", async (original) => ({
     mocks.statefulHooks
       ? harness.hooks.useState(initial)
       : [mocks.states[mocks.index++] ?? initial, vi.fn()],
+}));
+vi.mock("@tanstack/react-query", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-query")>()),
+  useQueryClient: () => ({ isFetching: () => (mocks.remotesFetching ? 1 : 0) }),
+}));
+// The tRPC proxy is mocked, so its query keys are too.
+vi.mock("@trpc/react-query", async (original) => ({
+  ...(await original<typeof import("@trpc/react-query")>()),
+  getQueryKey: () => [["projectRemotes", "get"]],
 }));
 vi.mock("@/hooks/use-project-setting", () => ({
   useProjectSettingSource: () => ({
@@ -236,7 +249,8 @@ vi.mock("@/components/providers", () => {
           get: {
             invalidate: mocks.remotesInvalidate,
             cancel: () => Promise.resolve(),
-            setData: vi.fn(),
+            setData: mocks.remotesSetData,
+            fetch: mocks.remotesFetch,
             getData: () => mocks.remotesView ?? undefined,
           },
         },
@@ -432,6 +446,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
   mocks.surfacesQuery = null;
+  mocks.remotesFetching = false;
   mocks.surfacesFetch.mockImplementation(() => Promise.resolve(mocks.surfaces));
   mocks.surfacesCancel.mockImplementation(() => Promise.resolve());
   mocks.surfacesCached = undefined;
@@ -2593,6 +2608,101 @@ describe("project remotes contract", () => {
         });
         expect(mocks.remotes.add).toHaveBeenCalledOnce();
       });
+
+      it("refreshes the remotes when Back leaves an unknown add while the other reads settle", async () => {
+        mocks.remotes.probe.mockResolvedValue(API_PREVIEW);
+        mocks.remotes.add.mockRejectedValue(trpcFailure("INTERNAL_SERVER_ERROR", "boom"));
+        const library = Promise.withResolvers<undefined>();
+        mocks.libraryInvalidate.mockReturnValueOnce(library.promise);
+        const add = openAdd();
+        submit(add.form());
+        await vi.waitFor(() => {
+          expect(mocks.libraryInvalidate).toHaveBeenCalledOnce();
+        });
+        // The open form claimed the remotes read, so settlement left it out.
+        expect(mocks.remotesInvalidate).not.toHaveBeenCalled();
+        harness.dispose();
+        library.resolve(undefined);
+        await vi.waitFor(() => {
+          expect(mocks.remotesInvalidate).toHaveBeenCalledExactlyOnceWith(owner);
+        });
+        expect(mocks.remotesRead).not.toHaveBeenCalled();
+        expect(mocks.subviewClose).not.toHaveBeenCalled();
+        expect(mocks.remotes.add).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        ["answered", false],
+        ["still out", true],
+      ])(
+        "publishes no delayed read over a newer view another read %s, and keeps the draft",
+        async (_, inFlight) => {
+          mocks.remotes.probe.mockResolvedValue(API_PREVIEW);
+          mocks.remotes.add.mockRejectedValue(trpcFailure("INTERNAL_SERVER_ERROR", "boom"));
+          const withAdd = viewOf("v2", [
+            remote("origin", true, COVERED_URL),
+            remote("mirror", false, "https://github.com/acme/mirror"),
+            { ...remote("api", false, API_URL), forgeRepoId: "102" },
+          ]);
+          // Another tab removed the added remote again.
+          const removed = viewOf("v3", [
+            remote("origin", true, COVERED_URL),
+            remote("mirror", false, "https://github.com/acme/mirror"),
+          ]);
+          const held = Promise.withResolvers<RemotesViewFixture>();
+          mocks.remotesRead.mockReturnValueOnce(held.promise).mockResolvedValueOnce(removed);
+          const observer = Promise.withResolvers<undefined>();
+          if (inFlight)
+            mocks.remotesFetch.mockImplementationOnce(() =>
+              observer.promise.then(() => {
+                mocks.remotesView = removed;
+                mocks.remotesFetching = false;
+              }),
+            );
+          const add = openAdd();
+          submit(add.form());
+          await vi.waitFor(() => {
+            expect(mocks.remotesRead).toHaveBeenCalledOnce();
+          });
+          // The settings signal refetched this tab's view while the read was out.
+          if (inFlight) mocks.remotesFetching = true;
+          else mocks.remotesView = removed;
+          held.resolve(withAdd);
+          if (inFlight) {
+            await vi.waitFor(() => {
+              expect(mocks.remotesFetch).toHaveBeenCalledOnce();
+            });
+            // The delayed read waits for the observer's answer and publishes nothing.
+            expect(mocks.remotesRead).toHaveBeenCalledOnce();
+            expect(mocks.remotesSetData).not.toHaveBeenCalled();
+            observer.resolve(undefined);
+          }
+          // It disagrees with what was observed: one read sent after it decides.
+          await vi.waitFor(() => {
+            expect(mocks.remotesRead).toHaveBeenCalledTimes(2);
+          });
+          await vi.waitFor(() => {
+            expect(mocks.remotesSetData.mock.calls).toEqual([[owner, removed]]);
+          });
+          await vi.waitFor(() => {
+            expect(add.submitButton().disabled).toBe(false);
+          });
+          expect(mocks.remotesSetData).not.toHaveBeenCalledWith(owner, withAdd);
+          // The add is not in the settings: the draft stays open with its notice.
+          expect(hasTestId(add.form(), "project-remote-unconfirmed")).toBe(true);
+          expect(
+            (
+              find(add.form(), (props) => props["data-testid"] === "project-remote-name") as {
+                value?: string;
+              }
+            ).value,
+          ).toBe("api");
+          expect(mocks.subviewClose).not.toHaveBeenCalled();
+          expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+          expect(mocks.remotes.add).toHaveBeenCalledOnce();
+          expect(mocks.remotesFetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+        },
+      );
 
       it("closes only its own entry when the add lands after the form unmounted", async () => {
         mocks.remotes.probe.mockResolvedValue(API_PREVIEW);
