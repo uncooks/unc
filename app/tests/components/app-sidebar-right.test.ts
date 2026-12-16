@@ -840,7 +840,7 @@ describe("ArtifactRow labels", () => {
     title: "Port the parser",
     prNumber: null,
     prUrl: null,
-    refData: {},
+    refData: { child_task_id: "c-1" },
     seq: 1,
     agentId: 1,
     createdAt: new Date("2026-09-17T10:00:00Z"),
@@ -874,6 +874,25 @@ describe("ArtifactRow labels", () => {
     );
     expect(html).toContain('aria-label="Task: Port the parser"');
     expect(html).not.toContain("font-mono text-12 text-t3");
+  });
+
+  it("leaves a task row that names no task it can open static", () => {
+    const unavailable: Record<string, string>[] = [
+      { child_admission_id: "a-1" },
+      { target_task_id: "t-2" },
+    ];
+    for (const refData of unavailable) {
+      const html = renderToStaticMarkup(
+        createElement(ArtifactRow, {
+          artifact: { ...taskArtifact, title: "Linked task unavailable", refData },
+          onSelect: vi.fn(),
+          gitProvider: null,
+          repoUrl: null,
+        }),
+      );
+      expect(html).not.toContain("<button");
+      expect(html).toContain("Linked task unavailable");
+    }
   });
 
   it("reads a static row's type and cancellation as screen-reader text", () => {

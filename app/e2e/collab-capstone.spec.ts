@@ -2506,7 +2506,9 @@ test.describe("linked development task terminal join-back", () => {
       .locator('[data-slot="drawer-content"]')
       .filter({ hasText: input.brief });
     await expect(transcriptTaskDrawer).toBeVisible();
-    await expect(transcriptTaskDrawer).toContainText(`#${String(devTaskNumber)}`);
+    await expect(transcriptTaskDrawer).toContainText(
+      `unc://${targetProjectSlug}/task/${String(devTaskNumber)}`,
+    );
     await expect(transcriptTaskDrawer).toContainText(input.title);
     await expect(transcriptTaskDrawer.getByTestId("task-drawer-open-full-page")).toHaveAttribute(
       "href",
@@ -2524,18 +2526,16 @@ test.describe("linked development task terminal join-back", () => {
       .locator('[data-slot="drawer-content"]')
       .filter({ hasText: input.title });
     await expect(sidebarTaskDrawer).toBeVisible();
-    // The sidebar opens the handoff-specific drawer, not the transcript's task ref.
-    await expect(
-      sidebarTaskDrawer.getByRole("heading", {
-        name: `Task #${String(devTaskNumber)}`,
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(
-      sidebarTaskDrawer.getByRole("link", { name: "Open task", exact: true }),
-    ).toHaveAttribute(
+    // The sidebar's handoff row opens the shared task drawer on the handoff's
+    // target, named by its own project's ref.
+    const sidebarHeader = sidebarTaskDrawer.locator('[data-slot="ref-header"]');
+    await expect(sidebarHeader.locator('[data-slot="drawer-title"]')).toContainText(input.title);
+    await expect(sidebarHeader).toContainText(
+      `unc://${targetProjectSlug}/task/${String(devTaskNumber)}`,
+    );
+    await expect(sidebarTaskDrawer.getByTestId("task-drawer-open-full-page")).toHaveAttribute(
       "href",
-      `/${seed.organizationHandle}/${targetProjectSlug}/${String(devTaskNumber)}`,
+      `/api/go/task/${devTaskId}`,
     );
     await expect(sidebarTaskDrawer).toContainText(input.brief);
     await expect(sidebarTaskDrawer).not.toContainText("Task not found");

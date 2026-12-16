@@ -322,37 +322,3 @@ export function RelatedChainLinks({
     </nav>
   );
 }
-
-/**
- * The related chain as links, root first, for the task drawer. `current` adds
- * the drawer's own task as the last, unlinked tree line. Renders nothing for a
- * task with no related ancestor.
- */
-export function RelatedTaskChain({
-  projectId,
-  task,
-  current,
-}: {
-  projectId: string;
-  task: Pick<TaskItem, "id" | "relatedTaskId">;
-  current?: Pick<RelatedChainLine, "number" | "title" | "briefExcerpt">;
-}) {
-  const chain = useRelatedTaskChain(projectId, task);
-  if (task.relatedTaskId == null || chain.length === 0) return null;
-  return (
-    <div className="flex min-w-0 flex-col items-start gap-0.5">
-      <RelatedChainLinks taskId={task.id} projectId={projectId} chain={chain} />
-      {current ? (
-        <span
-          data-testid={`related-task-chain-current-${task.id}`}
-          className="flex max-w-full min-w-0 items-baseline gap-1.5 py-px text-13 whitespace-nowrap text-t1"
-          style={{ paddingLeft: `${treeLineIndentPx(chain.length).toFixed(0)}px` }}
-        >
-          <TreeGlyph className="shrink-0 font-mono text-xs text-t3" />
-          <span className="shrink-0 font-mono text-xs text-t3">#{current.number}</span>
-          <span className="min-w-0 truncate">{lineLabel(current)}</span>
-        </span>
-      ) : null}
-    </div>
-  );
-}

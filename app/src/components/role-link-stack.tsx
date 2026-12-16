@@ -6,23 +6,26 @@ import { MarkdownView } from "@/components/markdown-view";
 import { useRouteEntities } from "@/contexts/route-entities";
 import { useRoleLinkContext } from "@/contexts/role-link";
 import { useSettingsModal } from "@/contexts/settings-modal";
-import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
+import { Drawer } from "@/components/ui/drawer";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SkeletonRows } from "@/components/ui/skeleton";
 import { RoleAvatar } from "@/components/role-avatar";
-
-const drawerContentClass =
-  "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-line bg-content p-0 shadow-lg outline-none";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 
 function RoleLinkDrawer({
   roleId,
   projectId,
   taskId,
+  wireName,
   onClose,
 }: {
   roleId: string;
   projectId: string;
+  /** The agent it was opened from, named in the header. */
+  wireName?: string;
   /** Task the link was opened from, when on a task page — lets the role's
    *  system-prompt @-mentions resolve against that task's base branch rather
    *  than always falling back to the project default. */
@@ -45,28 +48,34 @@ function RoleLinkDrawer({
         if (!o) onClose();
       }}
     >
-      <DrawerContent className={drawerContentClass}>
-        <DrawerHeader className="shrink-0 border-b border-line px-4 py-4 text-left">
-          <DrawerTitle className="flex flex-wrap items-center gap-2">
-            {role ? (
-              <>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        header={
+          <RefHeader
+            surface="drawer"
+            kind="role"
+            kindLabel="Role"
+            title={role?.name}
+            lead={
+              role ? (
                 <RoleAvatar
                   roleId={role.id}
                   avatarVariant={role.avatarVariant}
                   avatarImage={role.avatarImage}
                   name={role.name}
-                  className="size-6"
+                  className="size-5"
                 />
-                <span className="min-w-0 flex-1 truncate">{role.name}</span>
-                {role.isValidator ? (
-                  <Badge className="shrink-0 font-mono text-[0.6rem] px-1 py-0">validator</Badge>
-                ) : null}
-              </>
-            ) : (
-              <span>Role</span>
-            )}
-          </DrawerTitle>
-        </DrawerHeader>
+              ) : undefined
+            }
+            badges={
+              role?.isValidator ? (
+                <Badge className="shrink-0 font-mono text-[0.6rem] px-1 py-0">validator</Badge>
+              ) : undefined
+            }
+            refValue={wireName ? `agent://${wireName}` : null}
+          />
+        }
+      >
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-4 px-4 py-4 text-sm">
             {!role ? (
@@ -116,7 +125,7 @@ function RoleLinkDrawer({
             )}
           </div>
         </ScrollArea>
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }
@@ -140,6 +149,7 @@ export function RoleLinkStack() {
             roleId={target.roleId}
             projectId={projectId}
             taskId={target.taskId ?? routeTaskId}
+            wireName={target.wireName}
             onClose={ctx.closeTop}
           />
         );
