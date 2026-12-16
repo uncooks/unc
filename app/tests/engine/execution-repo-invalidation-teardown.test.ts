@@ -739,60 +739,90 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
     }
   });
 
-  it("retries a leased stop when reconciliation joins after dispatch reads the old witness", async () => {
-    const { db, pglite } = await createTestDatabase();
-    const dispatch = await import("@/server/task-state/effects/dispatch-policy");
-    const { joinInvalidationWitness } = await import("@/server/engine/agent-execution-repo");
-    const load = dispatch.loadDispatchEffect;
-    const spy = vi.spyOn(dispatch, "loadDispatchEffect");
-    try {
-      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
-      await invalidateWhileDisconnected(db, projectId);
-      registerStubRuntimeSocket(runtimeId);
-      spy.mockImplementationOnce(async (...args) => {
-        const leased = await load(...args);
-        await db.transaction(async (tx) => {
-          const [current] = await tx
-            .select()
-            .from(agents)
-            .where(eq(agents.id, workerAgentId))
-            .for("update");
-          if (!current) throw new Error("Missing worker");
-          await joinInvalidationWitness(tx, current, {
-            eventId: ulid(),
-            worktreePath: "/live",
-            executionGeneration: 1,
+  it.each(["before send", "before rejection", "before ACK loss"])(
+    "retries a leased stop when reconciliation joins %s",
+    async (timing) => {
+      const { db, pglite } = await createTestDatabase();
+      const dispatch = await import("@/server/task-state/effects/dispatch-policy");
+      const { joinInvalidationWitness } = await import("@/server/engine/agent-execution-repo");
+      const load = dispatch.loadDispatchEffect;
+      const spy = vi.spyOn(dispatch, "loadDispatchEffect");
+      try {
+        const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+        await invalidateWhileDisconnected(db, projectId);
+        registerStubRuntimeSocket(runtimeId);
+        const join = async () => {
+          await db.transaction(async (tx) => {
+            const [current] = await tx
+              .select()
+              .from(agents)
+              .where(eq(agents.id, workerAgentId))
+              .for("update");
+            if (!current) throw new Error("Missing worker");
+            await joinInvalidationWitness(tx, current, {
+              eventId: ulid(),
+              worktreePath: "/live",
+              executionGeneration: 1,
+            });
+            await tx
+              .update(agents)
+              .set({ worktreePath: "/live" })
+              .where(eq(agents.id, workerAgentId));
           });
-          await tx
-            .update(agents)
-            .set({ worktreePath: "/live" })
-            .where(eq(agents.id, workerAgentId));
+        };
+        if (timing === "before send") {
+          spy.mockImplementationOnce(async (...args) => {
+            const leased = await load(...args);
+            await join();
+            return leased;
+          });
+        } else {
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+            await runSendBoundary(args);
+            await join();
+            if (timing === "before rejection")
+              throw new CommandAckRejectedError(String(args[4]), "execution generation mismatch");
+            throw new CommandAckLostError({
+              runtimeId,
+              commandId: String(args[4]),
+              commandType: args[1].type,
+              dispatchedAt: new Date(),
+              message: "disconnected",
+            });
+          });
+        }
+        await reconnectWithSnapshot(db, runtimeId, []);
+        expect(spy).toHaveBeenCalled();
+        const [stop] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.agentId, String(workerAgentId)));
+        expect(stop).toMatchObject({
+          state: "pending",
+          result: { invalidation: { witness: { worktreePath: "/live" } } },
         });
-        return leased;
-      });
-      await reconnectWithSnapshot(db, runtimeId, []);
-      expect(spy).toHaveBeenCalled();
-      const [stop] = await db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.agentId, String(workerAgentId)));
-      expect(stop).toMatchObject({
-        state: "pending",
-        result: { invalidation: { witness: { worktreePath: "/live" } } },
-      });
-      registerStubRuntimeSocket(runtimeId);
-      await reconnectWithSnapshot(db, runtimeId, []);
-      expect(sentCommands().slice(-4)).toMatchObject([
-        { type: "StopAgent", expectedExecutionGeneration: 1 },
-        { type: "RemoveWorktree", worktreePath: "/w" },
-        { type: "RemoveWorktree", worktreePath: "/live" },
-        { type: "PurgeAgentSession", worktreePath: "/live" },
-      ]);
-    } finally {
-      spy.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  });
+        if (!stop) throw new Error("Missing stop");
+        if (timing !== "before send")
+          expect(sentCommands()).toMatchObject([
+            { type: "StopAgent", expectedExecutionGeneration: 0 },
+          ]);
+        const retry = await runEffectSweep(db, {
+          effectIds: [stop.id],
+          now: new Date(stop.availableAt.getTime() + 1),
+        });
+        expect(retry.completed).toBe(1);
+        expect(sentCommands().slice(-4)).toMatchObject([
+          { type: "StopAgent", expectedExecutionGeneration: 1 },
+          { type: "RemoveWorktree", worktreePath: "/w" },
+          { type: "RemoveWorktree", worktreePath: "/live" },
+          { type: "PurgeAgentSession", worktreePath: "/live" },
+        ]);
+      } finally {
+        spy.mockRestore();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("does not credit empty projections for an expired dispatched lease with a live witness", async () => {
     const { db, pglite } = await createTestDatabase();
