@@ -315,7 +315,16 @@ export async function rebindForgeTaskChannels(
       .from(taskChannels)
       .where(eq(taskChannels.id, snapshot.id))
       .for("update");
-    if (channel?.status !== "active") continue;
+    if (
+      channel?.status !== "active" ||
+      (remote &&
+        (channel.taskId !== snapshot.taskId ||
+          channel.kind !== snapshot.kind ||
+          channel.provider !== snapshot.provider ||
+          channel.manual !== snapshot.manual ||
+          !isDeepStrictEqual(channel.coordinates, snapshot.coordinates)))
+    )
+      continue;
     const previous = stale(channel.coordinates);
     if (!previous) continue;
     if (remote) {
@@ -343,10 +352,15 @@ export async function rebindForgeTaskChannels(
         if (!mapped || mapped.remoteId !== remote.anchor.remoteId) continue;
       }
       const [task] = await tx
-        .select({ remoteId: tasks.remoteId })
+        .select({ remoteId: tasks.remoteId, projectId: tasks.projectId })
         .from(tasks)
         .where(eq(tasks.id, channel.taskId));
-      if (!task || (task.remoteId !== null && task.remoteId !== remote.anchor.remoteId)) continue;
+      if (
+        !task ||
+        task.projectId !== target.projectId ||
+        (task.remoteId !== null && task.remoteId !== remote.anchor.remoteId)
+      )
+        continue;
       // Do not change the channel underneath an unsent or unresolved provider obligation.
       const [outstanding] = await tx
         .select({ id: integrationOutbox.id })
