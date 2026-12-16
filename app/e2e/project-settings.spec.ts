@@ -1806,9 +1806,18 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     label: "GitHub App · acme-rf",
   } as const;
   const SURFACES_OFF = { remotes: false, removal: false, branchEditing: false };
+  const NO_REMOTE_TO_ADD_BESIDE =
+    "This project has no remote to add beside. Close this form and attach a repository.";
+  const UNCONFIRMED_REMOTE_CHANGE =
+    "Couldn't confirm the change. Current settings are shown — check before trying again.";
+  /** The branch and forge ID of the scalar project a rollback case creates for real. */
+  const LEGACY_BRANCH = "legacy-trunk";
+  const LEGACY_REPO_ID = "9101";
 
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let fixtures: RemoteFixtures | null = null;
+  /** Real-server refusals a case provokes on purpose, beside the fixture's own. */
+  let provokedByCase: RegExp[] = [];
 
   test.beforeAll(async ({ request }, testInfo) => {
     // Hooks run on the project timeout; describe.configure's timeout covers tests only.
@@ -1829,13 +1838,33 @@ test.describe("Project settings — project remotes on the fixture contract", ()
         accountId: seed.organizationId,
         ackCommands: true,
         capabilities: [],
+        // Only the scalar project a rollback case seeds through the real create reaches the forge.
+        results: {
+          ProviderOp: {
+            validateCredentials: () => ({
+              ok: true,
+              value: { login: "fixture-owner", email: null, repoId: LEGACY_REPO_ID },
+            }),
+            probe: () => ({
+              ok: true,
+              value: {
+                gitProvider: "github",
+                defaultBranch: LEGACY_BRANCH,
+                repoId: LEGACY_REPO_ID,
+              },
+            }),
+            registerWebhook: () => ({ ok: true, value: { id: "remotes-legacy-hook" } }),
+            deleteWebhook: () => ({ ok: true, value: null }),
+          },
+        },
       }),
     );
   });
 
   test.afterEach(() => {
     if (!fixtures) return;
-    provokedDiagnostics = fixtures.expectedDiagnostics();
+    provokedDiagnostics = [...fixtures.expectedDiagnostics(), ...provokedByCase];
+    provokedByCase = [];
     const failures = [...fixtures.failures];
     fixtures = null;
     expect(failures).toEqual([]);
@@ -3011,6 +3040,114 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   }
 
+  for (const viewport of VIEWPORTS) {
+    test(`New project: Cancel during a held probe sends nothing; Git off by keyboard clears the probe failure and creates once (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const cancelled = uniqueSlug("cancelled");
+      const covered = repoUrl(cancelled);
+      f.grant(covered, APP);
+      const form = await openNewProject(page, viewport);
+      await form.getByTestId("new-project-slug").fill(cancelled);
+      await form.getByTestId("new-project-repo").fill(covered);
+      await expectCovered(form, "new-project-coverage");
+      const probe = f.hold("probe");
+      await form.getByTestId("new-project-save").click();
+      await probe.arrived;
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(page.getByTestId("org-add-project")).toBeVisible({ timeout: UI_TIMEOUT });
+      probe.release();
+      const [held] = f.callsTo("projectRemotes.probe");
+      if (!held) throw new Error("New project sent no probe");
+      await expect.poll(() => held.outcome?.kind, { timeout: UI_TIMEOUT }).toBe("result");
+
+      // Keyboard only from here: focus moves by focus(), every action is a key press.
+      const slug = uniqueSlug("git-off");
+      await page.getByTestId("org-add-project").focus();
+      await page.keyboard.press("Enter");
+      const slugInput = form.getByTestId("new-project-slug");
+      await expect(slugInput).toBeVisible({ timeout: UI_TIMEOUT });
+      await expect(slugInput).toHaveValue("");
+      await slugInput.focus();
+      await page.keyboard.type(slug);
+      await form.getByTestId("new-project-repo").focus();
+      await page.keyboard.type(covered);
+      await expectCovered(form, "new-project-coverage");
+      f.denyNextProbe("access");
+      const save = form.getByTestId("new-project-save");
+      await save.focus();
+      await page.keyboard.press("Enter");
+      const denied = form.getByTestId("new-project-verification-error");
+      await expect(denied).toContainText(ACCESS_DENIED_MESSAGE, { timeout: UI_TIMEOUT });
+      const git = form.getByTestId("new-project-connect-repository");
+      await git.focus();
+      await page.keyboard.press("Space");
+      await expect(git).toHaveAttribute("aria-checked", "false");
+      // A project without a repository shows no repository refusal.
+      await expect(denied).toHaveCount(0);
+      await expect(form.getByTestId("new-project-repo")).toHaveCount(0);
+      await shot(page, "new-project-git-off", viewport);
+      await save.focus();
+      await page.keyboard.press("Enter");
+      const row = page.locator('[data-testid^="org-project-row-"]').filter({ hasText: slug });
+      await expect(row).toBeVisible({ timeout: UI_TIMEOUT });
+      await expect(row).toContainText("—");
+      await shot(page, "new-project-git-off-listed", viewport);
+
+      const creates = inputsOf(f, "projectRemotes.createForAccount");
+      expect(creates).toEqual([expect.objectContaining({ accountId: seed.organizationId, slug })]);
+      expect(creates[0]).not.toHaveProperty("preview");
+      expect(f.callsTo("projectRemotes.probe")).toHaveLength(2);
+      expect(f.callsTo("project.createForAccount")).toEqual([]);
+      expectNoGitToken(f);
+    });
+
+    test(`remote summaries keep each branch and connection word on one line (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "words");
+      const first = repoUrl(`${project.slug}-api-gateway-service`);
+      const second = repoUrl(`${project.slug}-web`);
+      f.grant(first, APP);
+      f.grant(second, APP);
+      f.seedRemote(project, {
+        name: "origin",
+        repoUrl: first,
+        defaultBranch: "release-candidate-2026",
+      });
+      f.seedRemote(project, { name: "upstream", repoUrl: second, defaultBranch: "main" });
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      const words = section.locator(
+        '[data-testid="project-remote-summary-branch"], [data-testid="project-remote-summary-connection"]',
+      );
+      await expect(words).toHaveCount(4, { timeout: UI_TIMEOUT });
+      await expect(section.getByTestId("project-remote-summary-origin")).toContainText(
+        "release-candidate-2026",
+      );
+      // Each word of a branch or connection label sits on exactly one line.
+      const split = await words.evaluateAll((spans) =>
+        spans.flatMap((span) => {
+          const text = span.firstChild;
+          if (!(text instanceof Text)) return [`${span.textContent}: not one text node`];
+          const broken: string[] = [];
+          for (const match of text.data.matchAll(/\S+/g)) {
+            const range = document.createRange();
+            range.setStart(text, match.index);
+            range.setEnd(text, match.index + match[0].length);
+            const lines = new Set([...range.getClientRects()].map((rect) => Math.round(rect.top)));
+            if (lines.size !== 1) broken.push(match[0]);
+          }
+          return broken;
+        }),
+      );
+      expect(split).toEqual([]);
+      await shot(page, "remote-summaries", viewport, section);
+    });
+  }
+
   test("projectListChanged refreshes the open Projects table with exactly one projectRemotes.list", async ({
     page,
   }) => {
@@ -3057,6 +3194,27 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     const multi = await realProject(page, "rollback");
     f.seedRemote(multi, { name: "origin", repoUrl: repoUrl(`${multi.slug}-api`) });
     f.seedRemote(multi, { name: "upstream", repoUrl: repoUrl(`${multi.slug}-web`) });
+    // A project the scalar contract created, with its own URL and branch, now shown through one remote.
+    const legacySlug = uniqueSlug("rollback-scalar");
+    const legacyUrl = repoUrl(`${legacySlug}-legacy`);
+    const client = createTrpcClient(
+      projectBaseURL(),
+      (await page.context().cookies()).map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
+    );
+    const scalar = await createRealProject(page, {
+      accountId: seed.organizationId,
+      slug: legacySlug,
+      repoUrl: legacyUrl,
+      defaultBranch: LEGACY_BRANCH,
+      gitProvider: "github",
+      gitToken: await sealForAccount(
+        client,
+        seed.organizationId,
+        "synthetic-rollback-legacy-pat",
+        legacyUrl,
+      ),
+    });
+    f.seedRemote(scalar, { name: "origin", repoUrl: repoUrl(`${legacySlug}-remote`) });
     await page.goto("/home");
     await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
     await openAccountSettings(page, "organizations");
@@ -3065,6 +3223,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await expect(row).toContainText(`${repoUrl(`${multi.slug}-api`)}+1`, {
       timeout: UI_TIMEOUT,
     });
+    const scalarRow = page.getByTestId(`org-project-row-${scalar.id}`);
+    await expect(scalarRow).toContainText(repoUrl(`${legacySlug}-remote`));
+    await expect(scalarRow).toContainText("main");
     await expect.poll(() => f.pendingCalls).toBe(0);
 
     // The router is unmounted again: its reads are gone, with no signal about the switch.
@@ -3074,12 +3235,269 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await publishUserSignal(page, { kind: "projectListChanged", accountId: seed.organizationId });
     await expect(row).not.toContainText("+1", { timeout: UI_TIMEOUT });
     await expect(row).toContainText("—");
+    // The persisted scalar URL and branch come back, not the remote's.
+    await expect(scalarRow).toContainText(legacyUrl);
+    await expect(scalarRow).not.toContainText(repoUrl(`${legacySlug}-remote`));
+    await expect(scalarRow).toContainText(LEGACY_BRANCH);
     await expect.poll(() => f.pendingCalls).toBe(0);
     const [listed, ...again] = f.callsTo("projectRemotes.list", before);
     if (!listed) throw new Error("The Projects table did not read projectRemotes.list");
     // The missing procedure is not retried; the served contract is read again instead.
     expect(again).toEqual([]);
     expect(f.callsTo("remoteCutover.surfaces", listed.seq)).not.toHaveLength(0);
+  });
+
+  test("Back during a held attach, then reopen: the release keeps the new draft open and the remote persists", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "held-add");
+    const first = repoUrl(`${project.slug}-api`);
+    const draft = repoUrl(`${project.slug}-draft`);
+    f.grant(first, APP);
+    f.grant(draft, APP);
+    await openSettings(page, project.id, "desktop");
+    const form = await openAttach(page);
+    await form.getByTestId("project-remote-url-input").fill(first);
+    await expectCovered(form, "project-remote-coverage");
+    const add = f.hold("add");
+    await form.getByTestId("project-remote-submit").click();
+    await add.arrived;
+    await page.getByTestId("settings-modal-back").click();
+    const reopened = await openAttach(page);
+    await reopened.getByTestId("project-remote-url-input").fill(draft);
+    await expectCovered(reopened, "project-remote-coverage");
+    const released = add.release();
+    // The settled add refreshes the remotes; the reopened form takes a name beside them.
+    await expect
+      .poll(() => callsFor(f, "projectRemotes.get", project.id, released).length, {
+        timeout: UI_TIMEOUT,
+      })
+      .toBeGreaterThan(0);
+    await expect(reopened.getByTestId("project-remote-name")).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    await expect(reopened).toBeVisible();
+    await expect(reopened.getByTestId("project-remote-url-input")).toHaveValue(draft);
+    expect(inputsOf(f, "projectRemotes.add")).toEqual([
+      expect.objectContaining({
+        projectId: project.id,
+        preview: expect.objectContaining({ repoUrl: first }),
+      }),
+    ]);
+    expect(
+      f.remotesOf(project.id).map(({ name, repoUrl, state }) => ({ name, repoUrl, state })),
+    ).toEqual([{ name: "origin", repoUrl: first, state: "attached" }]);
+    await page.getByTestId("settings-modal-back").click();
+    await expect((await remotesSection(page)).getByTestId("project-remote-url")).toHaveText(first, {
+      timeout: UI_TIMEOUT,
+    });
+  });
+
+  test("an out-of-band removal during a held probe: the single Edit view closes, the multi Add view stays with its notice, and no add is sent", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "detached");
+    const second = repoUrl(`${project.slug}-web`);
+    f.grant(second, APP);
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+    await openSettings(page, project.id, "desktop");
+    await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+    const section = await remotesSection(page);
+    await section.getByTestId("project-remote-edit").click();
+    const form = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+    await form.getByTestId("project-remote-name").fill("upstream");
+    await form.getByTestId("project-remote-url-input").fill(second);
+    await expectCovered(form, "project-remote-coverage");
+    const probe = f.hold("probe");
+    await form.getByTestId("project-remote-submit").click();
+    await probe.arrived;
+    f.retire(project.id, "origin");
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect(page.getByTestId("project-remote-repository")).toHaveCount(0, {
+      timeout: UI_TIMEOUT,
+    });
+    await expect(section.getByTestId("project-remote-attach-open")).toBeVisible();
+    probe.release();
+    const [singleProbe] = callsFor(f, "projectRemotes.probe", project.id);
+    if (!singleProbe) throw new Error("The Edit view sent no probe");
+    await expect.poll(() => singleProbe.outcome?.kind, { timeout: UI_TIMEOUT }).toBe("result");
+
+    const multi = await realProject(page, "detached-multi");
+    const docs = repoUrl(`${multi.slug}-docs`);
+    f.grant(docs, APP);
+    f.seedRemote(multi, { name: "origin", repoUrl: repoUrl(`${multi.slug}-api`) });
+    f.seedRemote(multi, { name: "upstream", repoUrl: repoUrl(`${multi.slug}-web`) });
+    await openSettings(page, multi.id, "desktop");
+    await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+    const multiSection = await remotesSection(page);
+    await multiSection.getByTestId("project-remote-add-open").click();
+    const add = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+    await add.getByTestId("project-remote-name").fill("docs");
+    await add.getByTestId("project-remote-url-input").fill(docs);
+    await expectCovered(add, "project-remote-coverage");
+    const held = f.hold("probe");
+    await add.getByTestId("project-remote-submit").click();
+    await held.arrived;
+    f.retire(multi.id, "origin");
+    f.retire(multi.id, "upstream");
+    await publishUserSignal(page, { kind: "projectChanged", projectId: multi.id });
+    const notice = add.getByTestId("project-remote-add-context");
+    await expect(notice).toHaveText(NO_REMOTE_TO_ADD_BESIDE, { timeout: UI_TIMEOUT });
+    held.release();
+    const [multiProbe] = callsFor(f, "projectRemotes.probe", multi.id);
+    if (!multiProbe) throw new Error("The Add view sent no probe");
+    await expect.poll(() => multiProbe.outcome?.kind, { timeout: UI_TIMEOUT }).toBe("result");
+    // With nothing to add beside, the form offers no Add.
+    await expect(add.getByTestId("project-remote-submit")).toBeDisabled();
+    await expect(notice).toHaveText(NO_REMOTE_TO_ADD_BESIDE);
+    await expect(add.getByTestId("project-remote-unconfirmed")).toHaveCount(0);
+    await shot(page, "add-without-remote", "desktop");
+    expect(f.callsTo("projectRemotes.add")).toEqual([]);
+  });
+
+  test("a rename after an unconfirmed add survives the read that finds the add", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "rename");
+    const second = repoUrl(`${project.slug}-docs`);
+    f.grant(second, APP);
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+    await openSettings(page, project.id, "desktop");
+    const section = await remotesSection(page);
+    await section.getByTestId("project-remote-edit").click();
+    const form = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+    await form.getByTestId("project-remote-name").fill("docs");
+    await form.getByTestId("project-remote-url-input").fill(second);
+    await expectCovered(form, "project-remote-coverage");
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    // The add lands but its reply is lost, and the read that would settle it fails.
+    f.failAfterCommit("add", "abort");
+    f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+    await form.getByTestId("project-remote-submit").click();
+    await expect(form.getByTestId("project-remote-unconfirmed")).toHaveText(
+      UNCONFIRMED_REMOTE_CHANGE,
+      { timeout: UI_TIMEOUT },
+    );
+    const failed = form.getByTestId("project-remote-reconcile-failed");
+    await expect(failed).toBeVisible({ timeout: UI_TIMEOUT });
+    const name = form.getByTestId("project-remote-name");
+    await expect(name).toBeEditable();
+    await name.fill("docs-renamed");
+    const before = f.mark();
+    await failed.getByTestId("project-remote-reconcile-failed-retry").click();
+    // The read landed: the added repository is now one of this project's remotes.
+    await expect(
+      form.getByText("This repository is already a remote of this project."),
+    ).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(failed).toHaveCount(0);
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
+    // The read shows the add; the edited draft is not that add, so it stays.
+    await expect(form).toBeVisible();
+    await expect(name).toHaveValue("docs-renamed");
+    await expect(form.getByTestId("project-remote-url-input")).toHaveValue(second);
+    expect(f.callsTo("projectRemotes.add")).toHaveLength(1);
+    expect(
+      f
+        .remotesOf(project.id)
+        .filter((remote) => remote.state === "attached")
+        .map((remote) => remote.name),
+    ).toEqual(["origin", "docs"]);
+  });
+
+  test("a failed removal check: Check again reads the remotes, checks the new version, and Remove sends it once", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "stale-remove");
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+    f.seedRemote(project, { name: "upstream", repoUrl: repoUrl(`${project.slug}-web`) });
+    await openSettings(page, project.id, "desktop");
+    const section = await remotesSection(page);
+    await expect(section.getByTestId("project-remote-row-upstream")).toBeVisible({
+      timeout: UI_TIMEOUT,
+    });
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    const shown = f.versionOf(project.id);
+    // Another writer moves the settings without a signal, and the first check fails.
+    f.changeBranch(project.id, "origin", "release");
+    const current = f.versionOf(project.id);
+    f.refuseNext("removalPreflight", "INTERNAL_SERVER_ERROR", "Synthetic removal check failure.");
+    const opened = f.mark();
+    await section.getByTestId("project-remote-remove-upstream").click();
+    const dialog = page.getByTestId("project-remote-remove-dialog");
+    const recheck = dialog.getByTestId("project-remote-remove-recheck");
+    const submit = dialog.getByTestId("project-remote-remove-submit");
+    await expect(recheck).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect(submit).toBeDisabled();
+    expect(inputsOf(f, "projectRemotes.removalPreflight", opened)).toEqual([
+      expect.objectContaining({ version: shown }),
+    ]);
+
+    const again = f.mark();
+    await recheck.click();
+    await expect(submit).toBeEnabled({ timeout: UI_TIMEOUT });
+    const [read, ...moreReads] = callsFor(f, "projectRemotes.get", project.id, again);
+    const [check, ...moreChecks] = f.callsTo("projectRemotes.removalPreflight", again);
+    if (!read || !check) throw new Error("Check again did not read and check");
+    expect(moreReads).toEqual([]);
+    expect(moreChecks).toEqual([]);
+    expect(read.seq).toBeLessThan(check.seq);
+    expect(check.input).toMatchObject({ version: current });
+
+    await submit.click();
+    await expect(dialog).toBeHidden({ timeout: UI_TIMEOUT });
+    await expect(section.getByTestId("project-remote-url")).toContainText(
+      repoUrl(`${project.slug}-api`),
+      { timeout: UI_TIMEOUT },
+    );
+    expect(inputsOf(f, "projectRemotes.remove")).toEqual([
+      expect.objectContaining({ projectId: project.id, version: current }),
+    ]);
+  });
+
+  test("a credential URL typed on the scalar contract is never sent to remotes coverage after the switch", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    f.surfaces = { ...SURFACES_OFF };
+    const secret = `ghp_${crypto.randomUUID().replaceAll("-", "")}`;
+    const credentialUrl = `https://x-access-token:${secret}@github.com/acme-rf/switched`;
+    const clean = repoUrl(uniqueSlug("switched"));
+    f.grant(clean, APP);
+    // The scalar lookup refuses a credential URL server-side, as it always has.
+    provokedByCase = [
+      /^tRPC 400: .*\/api\/trpc\/project\.repositoryCoverage/,
+      /^console: Failed to load resource: the server responded with a status of 400 \(Bad Request\)$/,
+      /^tRPC error BAD_REQUEST: [\s\S]*Repository URLs must not contain a username or password[\s\S]*\/api\/trpc\/project\.repositoryCoverage/,
+    ];
+    const create = await openNewProject(page, "desktop");
+    await expect(create.getByTestId("new-project-token")).toBeVisible();
+    await create.getByTestId("new-project-repo").fill(credentialUrl);
+    // The scalar lookup shows the URL settled on the contract it was typed under.
+    await expect
+      .poll(() => inputsOf(f, "project.repositoryCoverage"), { timeout: UI_TIMEOUT })
+      .toContainEqual(expect.objectContaining({ repoUrl: credentialUrl }));
+    f.surfaces = { remotes: true, removal: true, branchEditing: true };
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    await expect(create.getByTestId("new-project-path-changed")).toHaveText(PATH_CHANGED, {
+      timeout: UI_TIMEOUT,
+    });
+    await expect(create.getByTestId("new-project-token")).toHaveCount(0);
+    await expect(create.getByText(CREDENTIAL_URL)).toBeVisible();
+    // A clean URL's coverage read is the barrier: anything debounced before it was already sent.
+    await create.getByTestId("new-project-repo").fill(clean);
+    await expectCovered(create, "new-project-coverage");
+    expect(inputsOf(f, "projectRemotes.coverage")).toEqual([
+      expect.objectContaining({ repoUrl: clean }),
+    ]);
+    expect(
+      f.requestsContaining(secret).filter((request) => request.includes("projectRemotes.coverage")),
+    ).toEqual([]);
   });
 
   test("projectChanged refreshes the open settings with exactly one projectRemotes.get", async ({

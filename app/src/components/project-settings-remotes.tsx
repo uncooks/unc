@@ -106,19 +106,26 @@ function shortRepositoryUrl(url: string): string {
 }
 
 /**
- * Where a remote points. Only the URL may break anywhere; the branch and the
- * connection break inside a word only when it alone is wider than the line.
+ * Where a remote points. Only the URL may break anywhere. The branch and the
+ * connection each move to the next line whole, hyphens included, and break
+ * inside only when wider than the line.
  */
 function RemoteSummary({ remote }: { remote: ProjectRemote }) {
   return (
     <span data-testid={`project-remote-summary-${remote.name}`}>
       <span className="wrap-anywhere">{shortRepositoryUrl(remote.repoUrl)}</span>
       {" · "}
-      <span className="wrap-break-word" data-testid="project-remote-summary-branch">
+      <span
+        className="inline-block max-w-full wrap-break-word"
+        data-testid="project-remote-summary-branch"
+      >
         {remote.defaultBranch}
       </span>
       {" · "}
-      <span className="wrap-break-word" data-testid="project-remote-summary-connection">
+      <span
+        className="inline-block max-w-full wrap-break-word"
+        data-testid="project-remote-summary-connection"
+      >
         {remote.connection?.label ?? NOT_CONNECTED_LABEL}
       </span>
     </span>

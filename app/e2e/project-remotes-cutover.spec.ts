@@ -66,8 +66,16 @@ const READ_CAPABILITIES: NonNullable<ReturnType<typeof providerOperationCapabili
   "repository-bound-branches-v1",
 ];
 
+/** Branches that exist on every live repository; any other is missing. */
+const KNOWN_BRANCHES: ReadonlySet<string> = new Set(["main", "release"]);
+
 /** Every forge read the fake runtime answered, in arrival order. */
-const commandLog: { op: ProviderOperationType; repoUrl: string }[] = [];
+const commandLog: {
+  op: ProviderOperationType;
+  repoUrl: string;
+  branch?: string;
+  expectedRepositoryId?: string;
+}[] = [];
 /** Project A of the selected-projects case; the branch case edits its remaining remote. */
 let grantedProject: string | null = null;
 
@@ -75,8 +83,14 @@ function liveRepository(
   op: ProviderOperationType,
   repoUrl: string,
   expectedRepositoryId?: string,
+  branch?: string,
 ): LiveRepository & { repoUrl: string } {
-  commandLog.push({ op, repoUrl });
+  commandLog.push({
+    op,
+    repoUrl,
+    ...(branch === undefined ? {} : { branch }),
+    ...(expectedRepositoryId === undefined ? {} : { expectedRepositoryId }),
+  });
   const row = LIVE_REPOSITORIES.get(repoUrl);
   if (!row) throw new Error(`ProviderOp.${op} reached an unknown repository: ${repoUrl}`);
   if (expectedRepositoryId !== undefined && expectedRepositoryId !== row.repoId)
@@ -120,8 +134,13 @@ const PROVIDER_OPS: FakeProviderOpResults = {
     // A branch is proven on one exact repository, never on whatever the URL names now.
     if (command.op.expectedRepositoryId === undefined)
       throw new Error(`ProviderOp.checkBranch for ${command.repoUrl} carried no repository pin`);
-    liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
-    return { ok: true, value: { exists: true } };
+    liveRepository(
+      command.op.type,
+      command.repoUrl,
+      command.op.expectedRepositoryId,
+      command.op.branch,
+    );
+    return { ok: true, value: { exists: KNOWN_BRANCHES.has(command.op.branch) } };
   },
   registerWebhook: (command) => {
     const row = liveRepository(command.op.type, command.repoUrl);
@@ -758,7 +777,18 @@ test("a default branch change is proven on the exact remote and persists", async
   await branch.fill("release");
   await branch.press("Enter");
   await expect(branch).toHaveValue("release");
-  expect(forgeOps(R2, branchMark)).toContain("checkBranch");
+  // The reload below shows only what the server kept, so wait for the save to land first.
+  await expect
+    .poll(
+      async () =>
+        (await client.projectRemotes.get.query(owner, deadline())).remotes.find(
+          (remote) => remote.state === "attached" && remote.repoUrl === R2,
+        )?.defaultBranch,
+    )
+    .toBe("release");
+  expect(commandLog.slice(branchMark).filter((entry) => entry.op === "checkBranch")).toEqual([
+    { op: "checkBranch", repoUrl: R2, branch: "release", expectedRepositoryId: "202" },
+  ]);
   section = await reloadRemotes(page, grantedProject);
   await expect(section.getByTestId("project-remote-branch-input")).toHaveValue("release");
   const after = await client.projectRemotes.get.query(owner, deadline());

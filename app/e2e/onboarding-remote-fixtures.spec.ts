@@ -39,6 +39,10 @@ const BOT = {
 } as const;
 /** Verified with a PAT; no integration covers it. */
 const PAT_URL = "https://github.com/onboarding-fixtures/pat-app";
+/** Covered by the same bot: the URL an edit during a held Continue switches to. */
+const EDITED_URL = "https://gitlab.com/onboarding-fixtures/native-edited";
+/** The Project slug a second tab saves while this tab's Create is held. */
+const TAB_TWO_SLUG = "tab-two-app";
 const URL_SECRET = "secret-text";
 const CREDENTIAL_URL = `https://user:${URL_SECRET}@github.com/acme/repo`;
 const CLEAN_URL = "https://github.com/acme/repo";
@@ -121,6 +125,15 @@ async function savedRevisionBefore(fixtures: RemoteFixtures, seq: number): Promi
   return savedProgress.parse(outcome.data).revision;
 }
 
+/** A full-page screenshot kept with the run's output. */
+async function capture(page: Page, name: string): Promise<void> {
+  await page.screenshot({
+    path: test.info().outputPath(`${name}.png`),
+    animations: "disabled",
+    caret: "hide",
+  });
+}
+
 function probesAfter(fixtures: RemoteFixtures, after: number) {
   return fixtures
     .callsTo("projectRemotes.probeOnboarding", after)
@@ -168,6 +181,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   const fixtures = await RemoteFixtures.install(page, accountId);
   const background = captureBackgroundErrors(page);
   fixtures.grant(NATIVE_URL, BOT);
+  fixtures.grant(EDITED_URL, BOT);
 
   await page.getByTestId("settings-runtime-name").fill("Fixture runtime");
   await page.getByTestId("settings-runtime-submit").click();
@@ -450,8 +464,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await expect(gitHeading).toBeVisible();
   });
 
-  let slug = "";
-  await test.step("8. Skip, then Create completes setup once without a repository", async () => {
+  await test.step("8. a failed native coverage read offers Retry, then Continue verifies once", async () => {
     fixtures.surfaces = { remotes: true, removal: true, branchEditing: true };
     const reload = fixtures.mark();
     await page.reload();
@@ -460,6 +473,147 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await expect
       .poll(() => fixtures.callsTo("projectRemotes.coverage", reload).length)
       .toBeGreaterThan(0);
+    fixtures.coverageFails = true;
+    await repoUrl.fill(NATIVE_URL);
+    await gitlabSwitch.click();
+    await expect(gitlabSwitch).toHaveAttribute("aria-checked", "true");
+    const retry = page.getByTestId("onboarding-coverage-retry");
+    await expect(retry).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    await capture(page, "onboarding-native-coverage-failed");
+    fixtures.coverageFails = false;
+    const retried = fixtures.mark();
+    await retry.click();
+    await expect(retry).toHaveCount(0);
+    await expect(gitContinue).toBeEnabled();
+    expect(
+      fixtures
+        .callsTo("projectRemotes.coverage", retried)
+        .map((call) => z.object({ repoUrl: z.string() }).parse(call.input).repoUrl),
+    ).toEqual([NATIVE_URL]);
+    const from = fixtures.mark();
+    await gitContinue.click();
+    await expect(projectHeading).toBeVisible();
+    const probe = only(probesAfter(fixtures, from), "probe");
+    expect(probe.input).toMatchObject({ accountId, repoUrl: NATIVE_URL, step: "git" });
+    expect(probe.input.revision).toBe(await savedRevisionBefore(fixtures, probe.call.seq));
+  });
+
+  await test.step("9. an edit during Continue's held contract read sends no probe and no step move", async () => {
+    await backToGit();
+    await expect(gitContinue).toBeEnabled();
+    const held = fixtures.holdSurfaces();
+    const from = fixtures.mark();
+    await gitContinue.click();
+    await held.arrived;
+    await repoUrl.fill(EDITED_URL);
+    const released = held.release();
+    await expect(gitContinue).toBeEnabled();
+    expect(probesAfter(fixtures, from)).toEqual([]);
+    const steps = () =>
+      fixtures
+        .callsTo("bootstrap.save", from)
+        .filter((call) => saveInput.parse(call.input).step !== undefined);
+    expect(steps()).toEqual([]);
+    await expect(gitHeading).toBeVisible();
+
+    // The next Continue verifies the edited draft, once.
+    const again = fixtures.mark();
+    await gitContinue.click();
+    await expect(projectHeading).toBeVisible();
+    const probes = probesAfter(fixtures, from);
+    expect(probes.map(({ input }) => input.repoUrl)).toEqual([EDITED_URL]);
+    expect(only(probes, "probe").call.seq).toBeGreaterThan(Math.max(again, released));
+    expect(steps().map((call) => saveInput.parse(call.input).step)).toEqual(["project"]);
+    expect(await progressOf(client)).toMatchObject({
+      step: "project",
+      draft: { repoUrl: EDITED_URL, source: "gitlab" },
+    });
+  });
+
+  await test.step("10. a missing first-run probe re-reads the served contract", async () => {
+    await backToGit();
+    fixtures.refuseNext(
+      "probeOnboarding",
+      "NOT_FOUND",
+      'No procedure found on path "projectRemotes.probeOnboarding"',
+    );
+    const from = fixtures.mark();
+    await gitContinue.click();
+    await expect.poll(() => probesAfter(fixtures, from).length).toBe(1);
+    const refused = only(probesAfter(fixtures, from), "refused probe");
+    expect(await answered(refused.call)).toMatchObject({ kind: "error", code: "NOT_FOUND" });
+    await expect
+      .poll(() => fixtures.callsTo("remoteCutover.surfaces", refused.call.seq).length)
+      .toBeGreaterThan(0);
+    await expect(gitHeading).toBeVisible();
+    expect(
+      fixtures
+        .callsTo("bootstrap.save", from)
+        .filter((call) => saveInput.parse(call.input).step !== undefined),
+    ).toEqual([]);
+    await expect(gitContinue).toBeEnabled();
+    await gitContinue.click();
+    await expect(projectHeading).toBeVisible();
+    expect(probesAfter(fixtures, from)).toHaveLength(2);
+  });
+
+  await test.step("11. another tab's Project save during a held Create probe: the held Create sends nothing", async () => {
+    const create = page.getByTestId("new-project-save");
+    await expect(create).toBeEnabled();
+    const probe = fixtures.hold("probeOnboarding");
+    const from = fixtures.mark();
+    await create.click();
+    await probe.arrived;
+    const held = only(probesAfter(fixtures, from), "Create probe");
+    expect(held.input).toMatchObject({ accountId, repoUrl: EDITED_URL, step: "project" });
+    const flushed = await savedRevisionBefore(fixtures, held.call.seq);
+    expect(held.input.revision).toBe(flushed);
+
+    // A second tab of the same session, not intercepted, saves a new slug.
+    const second = await page.context().newPage();
+    try {
+      await second.goto("/onboarding");
+      const secondSlug = second.getByTestId("new-project-slug");
+      await expect(secondSlug).toBeEditable();
+      const saved = second.waitForResponse(
+        (response) => response.url().includes("bootstrap.save") && response.ok(),
+      );
+      await secondSlug.fill(TAB_TWO_SLUG);
+      await saved;
+      const tabTwo = await progressOf(client);
+      expect(tabTwo?.revision).toBeGreaterThan(flushed);
+      expect(tabTwo?.draft.slug).toBe(TAB_TWO_SLUG);
+
+      // This tab comes back into view and reads that save.
+      const status = page.waitForResponse(
+        (response) => response.url().includes("bootstrap.status") && response.ok(),
+      );
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      });
+      await status;
+      await expect(page.getByTestId("new-project-slug")).toHaveValue(TAB_TWO_SLUG);
+      probe.release();
+      expect((await answered(held.call)).kind).toBe("result");
+      await expect.poll(() => fixtures.pendingCalls).toBe(0);
+      await expect(create).toBeEnabled();
+      expect(fixtures.callsTo("projectRemotes.createOnboarding")).toEqual([]);
+      expect(await progressOf(client)).toMatchObject({
+        step: "project",
+        revision: tabTwo?.revision,
+        draft: { slug: TAB_TWO_SLUG, repoUrl: EDITED_URL },
+      });
+      await expect(secondSlug).toHaveValue(TAB_TWO_SLUG);
+      await expect(page.getByTestId("new-project-slug")).toHaveValue(TAB_TWO_SLUG);
+    } finally {
+      await second.close();
+    }
+  });
+
+  let slug = "";
+  await test.step("12. Skip, then an unconfirmed Create completes setup once without a repository", async () => {
+    await backToGit();
     await page.getByTestId("onboarding-git-skip").click();
     await expect(projectHeading).toBeVisible();
     expect(await progressOf(client)).toMatchObject({
@@ -467,21 +621,25 @@ test("first-run Git and Project steps on the project remotes contract", async ({
       draft: { connectRepository: false },
     });
     slug = await page.getByTestId("new-project-slug").inputValue();
-    expect(slug).toBe("repo");
+    expect(slug).toBe(TAB_TWO_SLUG);
 
+    // The create commits, and its reply is lost.
+    const held = fixtures.hold("createOnboarding", "abort");
+    const createButton = page.getByTestId("new-project-save");
     const from = fixtures.mark();
-    await page.getByTestId("new-project-save").click();
-    await expect
-      .poll(() => fixtures.callsTo("projectRemotes.createOnboarding", from).length)
-      .toBe(1);
+    await createButton.click();
+    await held.arrived;
     const create = only(fixtures.callsTo("projectRemotes.createOnboarding", from), "create");
     if (create.input === undefined || !isJsonObject(create.input))
       throw new Error("createOnboarding sent no input");
     expect(create.input).toMatchObject({ accountId, slug });
     expect(Object.keys(create.input)).not.toContain("preview");
     expect(Object.keys(create.input)).not.toContain("gitToken");
-    const created = await answered(create);
-    expect(created).toMatchObject({ kind: "result", data: { slug, accountId } });
+    await expect(createButton).toBeDisabled();
+    held.release();
+    // A status read settles the unknown outcome: setup completed, so the page leaves.
+    await expect(page).toHaveURL(/\/home(\?|$)/);
+    expect(create.outcome).toBeUndefined();
     expect(probesAfter(fixtures, from)).toEqual([]);
     expect(fixtures.callsTo("project.createForAccount", from)).toEqual([]);
 
@@ -490,9 +648,6 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     expect(status.progress).toBeNull();
     const projects = await client.project.listForAccount.query({ accountId }, deadline());
     expect(projects.map((project) => project.slug)).toEqual([slug]);
-    expect(created.kind === "result" ? created.data : null).toMatchObject({
-      id: projects[0]?.id,
-    });
     expect(fixtures.remotesOf(projects[0]?.id ?? "")).toEqual([]);
     expect(fixtures.callsTo("projectRemotes.createOnboarding")).toHaveLength(1);
   });
@@ -506,7 +661,9 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   await background.expectAllowed(fixtures.expectedDiagnostics());
   background.dispose();
 
-  await test.step("8. Create lands on the new project", async () => {
-    await expect(page).toHaveURL(new RegExp(`/${ORG_HANDLE}/${slug}$`));
+  await test.step("13. setup stays complete: the first-run page sends the user home", async () => {
+    await page.goto("/onboarding");
+    await expect(page).toHaveURL(/\/home(\?|$)/);
+    expect(slug).toBe(TAB_TWO_SLUG);
   });
 });

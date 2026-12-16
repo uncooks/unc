@@ -1401,6 +1401,82 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(page.getByTestId("new-project-playbook-feature")).not.toBeChecked();
     await capture("onboarding-project");
     await expect(page.getByTestId("onboarding-step-5")).toBeInViewport();
+
+    // A second tab saves the Project draft while this tab's Create is in flight:
+    // the held create carries this tab's flushed revision and completes nothing.
+    const tabTwoSlug = "tab-two-app";
+    const heldCreate = Promise.withResolvers<Request>();
+    const releaseCreate = Promise.withResolvers<undefined>();
+    const raceRoutes = routeTracker();
+    const holdCreate = raceRoutes.track(async (route) => {
+      if (!procedures(route.request()).includes("project.createForAccount")) {
+        await route.fallback();
+        return;
+      }
+      heldCreate.resolve(route.request());
+      await releaseCreate.promise;
+      await route.continue();
+    });
+    await page.route("**/api/trpc/**", holdCreate);
+    const otherTab = await page.context().newPage();
+    try {
+      await createProject.click();
+      const held = await heldCreate.promise;
+      const heldPayload = z
+        .record(
+          z.string(),
+          z.object({
+            json: z.object({ slug: z.string(), onboarding: z.object({ revision: z.number() }) }),
+          }),
+        )
+        .parse(held.postDataJSON())["0"]?.json;
+      const flushed = (await client.bootstrap.status.query()).progress?.revision;
+      expect(heldPayload).toEqual({ slug: "web-app", onboarding: { revision: flushed } });
+
+      await otherTab.goto("/onboarding");
+      const secondSlug = otherTab.getByTestId("new-project-slug");
+      await expect(secondSlug).toBeEditable();
+      const saved = otherTab.waitForResponse(
+        (response) => procedures(response.request()).includes("bootstrap.save") && response.ok(),
+      );
+      await secondSlug.fill(tabTwoSlug);
+      await saved;
+      const tabTwo = (await client.bootstrap.status.query()).progress;
+      expect(tabTwo?.revision).toBeGreaterThan(flushed ?? Number.POSITIVE_INFINITY);
+      expect(tabTwo?.draft.slug).toBe(tabTwoSlug);
+
+      const status = page.waitForResponse(
+        (response) => procedures(response.request()).includes("bootstrap.status") && response.ok(),
+      );
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      });
+      await status;
+      await expect(page.getByTestId("new-project-slug")).toHaveValue(tabTwoSlug);
+
+      const answer = page.waitForResponse((response) => response.request() === held);
+      releaseCreate.resolve(undefined);
+      expect((await answer).status()).toBe(409);
+      expect(await client.project.listForAccount.query({ accountId })).toEqual([]);
+      expect((await client.bootstrap.status.query()).progress).toMatchObject({
+        step: "project",
+        revision: tabTwo?.revision,
+        draft: { slug: tabTwoSlug },
+      });
+      await expect(secondSlug).toHaveValue(tabTwoSlug);
+      await expect(page.getByTestId("new-project-slug")).toHaveValue(tabTwoSlug);
+      await expect(createProject).toBeEnabled();
+    } finally {
+      releaseCreate.resolve(undefined);
+      await otherTab.close();
+      await page.unroute("**/api/trpc/**", holdCreate);
+      await raceRoutes.drain();
+    }
+    // This tab takes its slug back before the create below.
+    await page.getByTestId("new-project-slug").fill("web-app");
+    await expect
+      .poll(async () => (await client.bootstrap.status.query()).progress?.draft.slug)
+      .toBe("web-app");
     const createSent = page.waitForRequest((sent) =>
       procedures(sent).includes("project.createForAccount"),
     );
