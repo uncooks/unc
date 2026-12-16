@@ -656,7 +656,10 @@ async function selectPinnedArchivePublication(
   if (!matching.length) return null;
   const exact = exactHeadCandidate(matching, terminal.terminalHeadSha);
   if (exact) return exact;
-  if (!pin.request && matching.length === 1 && matching[0]) return matching[0];
+  if (!pin.request) {
+    if (matching.length === 1 && matching[0]) return matching[0];
+    throw new PinnedArchivePendingError("Missing request proof for pinned ancestry");
+  }
   for (const candidate of matching)
     if (await provenCandidate(db, receipt, archive, candidate)) return candidate;
   return null;

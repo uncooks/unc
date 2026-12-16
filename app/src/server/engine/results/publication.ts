@@ -304,7 +304,6 @@ async function loadExactPublishOwners(
       !repo ||
       repo.repositoryConflictRevision ||
       owner.item.snapshotSourceTaskId !== payload.taskId ||
-      owner.coordinator.turnIncarnationId !== payload.spawnIncarnationId ||
       owner.attempt.validationStanding === "running" ||
       owner.attempt.validationStanding === "failed" ||
       owner.result.taskId !== payload.taskId ||

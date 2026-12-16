@@ -411,7 +411,10 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       p.submittedHeadSha !== o.headSha ||
       p.coordinatorAgentId !== agent.id ||
       p.executionGeneration !== agent.executionGeneration ||
-      p.spawnIncarnationId !== agent.turnIncarnationId
+      // Same-generation resume may reserve a fresh command. Its exact checkout
+      // incarnation is fenced above by gitPushOwnerMatches, not by submission.
+      (!(push.credentialFence && "checkout" in push.credentialFence) &&
+        p.spawnIncarnationId !== agent.turnIncarnationId)
     )
       return refuse();
     const [exact] = await tx
@@ -637,7 +640,7 @@ export async function validatePinnedCall(
         (request && request.number !== op.number) ||
         (live.mode === "cleanup" &&
           !possible &&
-          (!request || row?.ownerKey !== pinnedKey("adopt", row.id)))
+          (!request || row.ownerKey !== pinnedKey("adopt", row.id)))
       )
         return refuse();
       return;
@@ -653,7 +656,7 @@ export async function validatePinnedCall(
         op.number !== call.number ||
         request.sourceRepositoryId !== anchor.forgeRepoId ||
         request.targetRepositoryId !== anchor.forgeRepoId ||
-        !row?.prEvidence?.completedAt
+        !row.prEvidence?.completedAt
       )
         return refuse();
       const effect = o.producer.effect;

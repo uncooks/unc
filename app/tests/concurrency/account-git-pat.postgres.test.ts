@@ -51,7 +51,7 @@ import { POST } from "@/app/api/trpc/[trpc]/route";
 import { randomUUID } from "node:crypto";
 import { pinnedCiJob } from "@/server/integrations/forge/ci-pinned-job";
 import type { PinnedCiReceiptWriter } from "@/server/integrations/forge/ci-pinned-settle";
-import { demandPinnedCi } from "@/server/integrations/forge/ci-demand";
+import { demandPinnedCi, reconcilePinnedCiDemand } from "@/server/integrations/forge/ci-demand";
 import { readPinnedArtifactCi } from "@/server/integrations/forge/ci-readiness";
 import { readPinnedReviewReadiness } from "@/server/engine/review-readiness";
 import { GITLAB_CI_PROOF } from "@/server/runtime/protocol";
@@ -4216,6 +4216,7 @@ describePostgres("account Git PAT authority races", () => {
   }, 120_000);
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     nextProof = undefined;
     resetRuntimeConnectionsForTests();
     setTestDb(null);
@@ -5449,8 +5450,20 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "linked-archive"],
     ["github", "member"],
     ["gitlab", "member"],
+    ["github", "journey-ssh"],
+    ["gitlab", "journey-ssh"],
+    ["github", "journey-auto"],
+    ["gitlab", "journey-auto"],
+    ["github", "journey-manual"],
+    ["gitlab", "journey-manual"],
     ["github", "reached-release"],
     ["gitlab", "reached-release"],
+    ["github", "reached-possible"],
+    ["gitlab", "reached-possible"],
+    ["github", "reached-reserved"],
+    ["gitlab", "reached-reserved"],
+    ["github", "reached-stale"],
+    ["gitlab", "reached-stale"],
     ["github", "reached-empty"],
     ["gitlab", "reached-empty"],
     ["github", "linked-result"],
@@ -5516,7 +5529,12 @@ describePostgres("account Git PAT authority races", () => {
             : GITLAB_REPO;
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
-      const ssh = scenario === "race" || scenario === "ssh-stale" || scenario === "goal-lost";
+      const journey = scenario.startsWith("journey-");
+      const ssh =
+        scenario === "journey-ssh" ||
+        scenario === "race" ||
+        scenario === "ssh-stale" ||
+        scenario === "goal-lost";
       const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
       const s = await scaffoldTask(db, {
         accountId,
@@ -5553,6 +5571,7 @@ describePostgres("account Git PAT authority races", () => {
       const sender = checkedSpyOn(connection, "sendCommandWithAck");
       let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
       const peers: WebSocket[] = [];
+      const starts: string[] = [];
       let frames = 0;
       const preflight = scenario.startsWith("preflight-");
       const failedRead = scenario.startsWith("failure-");
@@ -5579,6 +5598,7 @@ describePostgres("account Git PAT authority races", () => {
                 availableAdapters: [],
                 capabilities: [
                   "pinned-publication-v1",
+                  "pinned_push_v1",
                   "repository-bound-reads-v1",
                   "pinned-merge-v1",
                   "pinned-lineage-v1",
@@ -5605,6 +5625,25 @@ describePostgres("account Git PAT authority races", () => {
             );
             if (!frame.success) return;
             const { command, commandId } = frame.data;
+            if (journey && (command.type === "GitPush" || command.type === "GitPushSsh")) {
+              expect(command).toMatchObject({ branch: "work", repoUrl: transport });
+              if (command.type === "GitPush")
+                expect(command.pinned).toMatchObject({
+                  taskId,
+                  expectedExecutionGeneration: agent?.executionGeneration,
+                });
+              starts.push(command.pushId);
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: true,
+                  result: { started: true, pushId: command.pushId },
+                }),
+              );
+              return;
+            }
             if (ancestry && (command.type === "FetchRepo" || command.type === "InspectGitMerge")) {
               expect(command).toMatchObject({
                 repoUrl: transport,
@@ -5660,6 +5699,7 @@ describePostgres("account Git PAT authority races", () => {
         }
         await connect();
         if (!gh) replicas = await socketOwnerTestReplicas(socket.db, runtimeId);
+        const baseBranch = journey ? "stable/v2" : "main";
         const target = {
           projectId,
           accountId,
@@ -5681,7 +5721,7 @@ describePostgres("account Git PAT authority races", () => {
         );
         await db
           .update(tasks)
-          .set({ runtimeId, remoteId: b.id, baseBranch: "main", deliveryCode: "required" })
+          .set({ runtimeId, remoteId: b.id, baseBranch, deliveryCode: "required" })
           .where(eq(tasks.id, taskId));
         const verifiedOwner = {
           provider,
@@ -5716,9 +5756,9 @@ describePostgres("account Git PAT authority races", () => {
           executionGeneration: agent.executionGeneration,
           cycle: 1,
           headBranch: "work",
-          baseBranch: "main",
+          baseBranch,
           headSha: "a".repeat(40),
-          pushRequestId: randomUUID(),
+          pushRequestId: ulid(),
         };
         const effect = {
           id: await insertPendingEffect(reader, {
@@ -5821,7 +5861,7 @@ describePostgres("account Git PAT authority races", () => {
           state: "open",
           headSha: source.headSha,
           headBranch: "work",
-          targetBranch: "main",
+          targetBranch: baseBranch,
           mergeable: true,
           mergeCommitSha: null,
           mergedAt: null,
@@ -5959,6 +5999,33 @@ describePostgres("account Git PAT authority races", () => {
               requiredCapabilities: [],
             };
             const { command } = message;
+            const capability =
+              command.type === "FetchRepo" && command.requestHead
+                ? "pinned-lineage-v1"
+                : command.type === "ProviderOp" && command.op.type === "mergePullRequest"
+                  ? "pinned-merge-v1"
+                  : null;
+            if (capability) {
+              const unsupported = registerStubRuntimeSocket(randomUUID(), [
+                "pinned-publication-v1",
+                "repository-bound-reads-v1",
+              ]);
+              const other = gh
+                ? undefined
+                : await socketOwnerTestReplicas(socket.db, unsupported.runtimeId);
+              try {
+                const probe = {
+                  ...request,
+                  runtimeId: unsupported.runtimeId,
+                  authority: unsupported,
+                };
+                await expect(other ? other.caller.send(probe) : send(probe)).rejects.toThrow(
+                  "required capability: " + capability,
+                );
+              } finally {
+                await other?.close();
+              }
+            }
             if (
               scenario === "recover" &&
               command.type === "ProviderOp" &&
@@ -6079,7 +6146,7 @@ describePostgres("account Git PAT authority races", () => {
             case "createPullRequest":
               expect(op).toMatchObject({
                 headBranch: "work",
-                baseBranch: "main",
+                baseBranch,
                 expectedHeadSha: source.headSha,
               });
               creates++;
@@ -6294,6 +6361,79 @@ describePostgres("account Git PAT authority races", () => {
             { payload: { artifactId: saved[0]?.id, url: status.webUrl } },
           ]);
         }
+        async function restartProducer(sha: string, designated: boolean) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          if (gh)
+            await writer.query(
+              `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where account_id=$1`,
+              [accountId],
+            );
+          const landings = () =>
+            db
+              .select()
+              .from(gitPushRequests)
+              .where(eq(gitPushRequests.taskId, taskId))
+              .orderBy(gitPushRequests.id);
+          const before = frames,
+            pushes = await landings();
+          const read = () => db.select().from(forgeCiHeadStates);
+          const restart = () => reconcilePinnedCiDemand(db, taskId);
+          await coverage(false);
+          await restart();
+          expect(await read()).toHaveLength(0);
+          await coverage(true);
+          if (scenario === "linked-result") {
+            const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+            if (!task?.inboxDeliveryId) throw Error("Missing admission");
+            await db.update(tasks).set({ inboxDeliveryId: null }).where(eq(tasks.id, taskId));
+            await restart();
+            await db
+              .update(tasks)
+              .set({
+                inboxDeliveryId: task.inboxDeliveryId,
+                codeTargetRemoteHeadSha: "a".repeat(40) === sha ? "b".repeat(40) : "a".repeat(40),
+              })
+              .where(eq(tasks.id, taskId));
+            await restart();
+            await db
+              .update(tasks)
+              .set({ codeTargetRemoteHeadSha: sha })
+              .where(eq(tasks.id, taskId));
+            await db
+              .update(resultAttempts)
+              .set({ validationStanding: "failed" })
+              .where(eq(resultAttempts.id, attemptId));
+            await restart();
+            await db
+              .update(resultAttempts)
+              .set({ validationStanding: "unavailable" })
+              .where(eq(resultAttempts.id, attemptId));
+            expect(await read()).toHaveLength(0);
+          }
+          await restart();
+          const heads = await read();
+          expect(heads).toMatchObject([
+            {
+              forgeRepoId: "41",
+              provider,
+              headSha: sha,
+              projectIds: [projectId],
+              pendingAttempts: designated ? [{ taskId, attemptId, projectId }] : [],
+              prWitnesses: [{ prNumber: 3, pipelineSha: null }],
+            },
+          ]);
+          const [head] = heads;
+          if (!head) throw Error("Missing pinned demand");
+          const proof = [{ prNumber: 3, pipelineSha: "9".repeat(40) }];
+          await db
+            .update(forgeCiHeadStates)
+            .set({ prWitnesses: proof })
+            .where(eq(forgeCiHeadStates.id, head.id));
+          await restart();
+          expect(await read()).toEqual([{ ...head, prWitnesses: proof }]);
+          expect(frames).toBe(before);
+          expect(await landings()).toEqual(pushes);
+        }
         if (scenario.startsWith("cleanup-")) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const unsent = scenario === "cleanup-unsent";
@@ -6492,6 +6632,7 @@ describePostgres("account Git PAT authority races", () => {
           return;
         }
         if (
+          journey ||
           scenario === "result-first" ||
           scenario === "member" ||
           scenario === "journal-archive" ||
@@ -6501,7 +6642,9 @@ describePostgres("account Git PAT authority races", () => {
         ) {
           const reached = scenario.startsWith("reached-") ? await installReachedOwner() : null;
           if (reached) {
-            await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
+            await writer.query("update tasks set kind='goal',progress_pct=100 where id=$1", [
+              taskId,
+            ]);
             await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
           }
           if (scenario.startsWith("linked-")) {
@@ -6615,7 +6758,63 @@ describePostgres("account Git PAT authority races", () => {
                 ownerSnapshot: await readLifecycleOwnerIds(tx, taskId, 1),
               }),
             );
-          expect(await arm()).toBe(true);
+          if (scenario === "journey-auto") {
+            const { validations, resultValidationLinks } = await import("@/server/db/schema");
+            const { settleRoundIfTerminal } = await import("@/server/engine/validation-rounds");
+            const validationId = ulid(),
+              roundId = ulid();
+            await db
+              .update(resultAttempts)
+              .set({ validationRequired: true, validationStanding: "running" })
+              .where(eq(resultAttempts.id, attemptId));
+            await db.insert(validationRounds).values({
+              id: roundId,
+              taskId,
+              projectId,
+              targetKind: "result",
+              resultId,
+              attemptId,
+            });
+            await db.insert(validations).values({
+              id: validationId,
+              taskId,
+              projectId,
+              kind: "result",
+              roundId,
+              number: 1,
+              attemptId,
+              commitSha: source.headSha,
+            });
+            await db.insert(resultValidationLinks).values({
+              id: ulid(),
+              taskId,
+              projectId,
+              validationTaskId: taskId,
+              validationId,
+              resultId,
+              attemptId,
+            });
+            expect(await arm()).toBe(false);
+            expect(
+              await settleRoundIfTerminal(db, {
+                validationId,
+                status: "completed",
+                summary: "PASS. No findings.",
+              }),
+            ).toMatchObject({ settled: true });
+            expect(await arm()).toBe(false);
+          } else {
+            await db
+              .update(resultAttempts)
+              .set({ validationStanding: "failed" })
+              .where(eq(resultAttempts.id, attemptId));
+            expect(await arm()).toBe(false);
+            await db
+              .update(resultAttempts)
+              .set({ validationStanding: "unavailable" })
+              .where(eq(resultAttempts.id, attemptId));
+            expect(await arm()).toBe(true);
+          }
           const claim = async () => {
             const [owner] = await db
               .update(taskEffects)
@@ -6627,9 +6826,9 @@ describePostgres("account Git PAT authority races", () => {
             if (!owner?.leaseToken) throw new Error("Missing publication lease");
             return owner;
           };
-          const owner = await claim();
+          let owner = await claim();
           const pushId = reached
-            ? randomUUID()
+            ? await loadCurrentPushId(db, reached, "goal_reached_publish")
             : await loadCurrentPushId(db, owner.id, "result_publish");
           const { projectRepoSelection } = await import("@/server/engine/repo");
           const [project] = await db
@@ -6637,33 +6836,115 @@ describePostgres("account Git PAT authority races", () => {
             .from(projects)
             .where(eq(projects.id, projectId));
           if (!project) throw new Error("Missing project");
-          expect(
-            await db.transaction((tx) =>
-              insertGitPushRequest(tx, {
-                taskId,
-                project,
-                coordinator: { id: coord, branchName: "work" },
-                runtimeId,
-                pushId,
-                ownerEffectId: reached ?? owner.id,
-                sourceSha: source.headSha,
-                origin: reached ? "goal" : "publication",
-              }),
-            ),
-          ).toBe("inserted");
-          await db
-            .update(gitPushRequests)
-            .set({
-              state: "succeeded",
-              headSha: source.headSha,
+          if (journey) {
+            const { settleGitPush, handleGitPushEffect } =
+              await import("@/server/engine/git-push-requests");
+            const origin = ssh ? "ssh" : scenario === "journey-auto" ? "auto" : "manual";
+            const id = source.pushRequestId;
+            expect(
+              await db.transaction((tx) =>
+                insertGitPushRequest(tx, {
+                  taskId,
+                  project,
+                  coordinator: { id: coord, branchName: "work" },
+                  runtimeId,
+                  pushId: id,
+                  ownerEffectId: effect.id,
+                  origin,
+                  actorUserId: origin === "manual" ? actorUserId : null,
+                }),
+              ),
+            ).toBe("inserted");
+            const credential = ssh
+              ? {
+                  kind: "ssh" as const,
+                  privateKey: (
+                    await sealTestSecret(db, accountId, "synthetic-ssh-key", sshKeyBinding(repoUrl))
+                  ).envelope,
+                }
+              : { kind: "token" as const };
+            const dispatched = await withProviderEffectDispatch(db, effect, () =>
+              driveGitPush(db, id, { credential, leaseToken: effect.leaseToken, nonWaiting: true }),
+            );
+            expect(dispatched).toMatchObject({
+              state: "running",
+              defaultBranch: baseBranch,
               sendAttempts: 1,
-              completedAt: new Date(),
-            })
-            .where(eq(gitPushRequests.id, pushId));
+            });
+            expect(starts).toEqual([id]);
+            expect(
+              await settleGitPush(db, {
+                pushId: id,
+                runtimeId,
+                authenticatedReport: { branch: "work" },
+                outcome: { state: "succeeded", headSha: source.headSha },
+              }),
+            ).toMatchObject({ settled: true });
+            const [consumer] = await db
+              .select()
+              .from(taskEffects)
+              .where(eq(taskEffects.id, effect.id));
+            if (!consumer) throw Error("Missing push effect");
+            const consume = () =>
+              withProviderEffectDispatch(db, effect, () => handleGitPushEffect(db, consumer));
+            expect(await consume()).toMatchObject({ outcome: "retryable" });
+            expect(posts).toBe(1);
+            await db
+              .update(projectGitRemotes)
+              .set({ defaultBranch: "changed-on-retry" })
+              .where(eq(projectGitRemotes.id, b.id));
+            expect(await consume()).toMatchObject({ outcome: "succeeded" });
+            expect(await journal()).toHaveLength(1);
+            await expectOneArtifact();
+            await db
+              .update(taskEffects)
+              .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+              .where(eq(taskEffects.id, effect.id));
+          }
           const run = (o: typeof owner) =>
             withProviderEffectDispatch(db, { id: o.id, leaseToken: o.leaseToken ?? "" }, () =>
               handleResultPublishEffect(db, o),
             );
+          if (journey) {
+            const { settleGitPush } = await import("@/server/engine/git-push-requests");
+            expect(await run(owner)).toMatchObject({ outcome: "retry_scheduled" });
+            expect(starts).toEqual([source.pushRequestId, pushId]);
+            expect(
+              await settleGitPush(db, {
+                pushId,
+                runtimeId,
+                authenticatedReport: { branch: "work" },
+                outcome: { state: "succeeded", headSha: source.headSha },
+              }),
+            ).toMatchObject({ settled: true });
+            const stale = owner;
+            owner = await claim();
+            expect(await run(stale)).toMatchObject({ outcome: "lost_lease" });
+          } else {
+            expect(
+              await db.transaction((tx) =>
+                insertGitPushRequest(tx, {
+                  taskId,
+                  project,
+                  coordinator: { id: coord, branchName: "work" },
+                  runtimeId,
+                  pushId,
+                  ownerEffectId: reached ?? owner.id,
+                  sourceSha: source.headSha,
+                  origin: reached ? "goal" : "publication",
+                }),
+              ),
+            ).toBe("inserted");
+            await db
+              .update(gitPushRequests)
+              .set({
+                state: "succeeded",
+                headSha: source.headSha,
+                sendAttempts: 1,
+                completedAt: new Date(),
+              })
+              .where(eq(gitPushRequests.id, pushId));
+          }
           const designations = () =>
             db
               .select()
@@ -6671,25 +6952,43 @@ describePostgres("account Git PAT authority races", () => {
               .where(eq(resultAttemptPublications.taskId, taskId));
           if (reached) {
             const reachedRef = { id: reached, leaseToken: randomUUID() };
-            await db
+            const [reachedEffect] = await db
               .update(taskEffects)
               .set({ ...lease, leaseToken: reachedRef.leaseToken })
-              .where(eq(taskEffects.id, reached));
-            const published = scenario === "reached-release";
-            if (published)
+              .where(eq(taskEffects.id, reached))
+              .returning();
+            if (!reachedEffect) throw Error("No reached owner");
+            const ambiguous = scenario === "reached-possible";
+            const published = scenario === "reached-release" || ambiguous;
+            if (scenario === "reached-reserved") {
+              const fence = await preparePinnedFence(db, {
+                ...source,
+                pushRequestId: pushId,
+                producer: { kind: "push", effect: reachedRef },
+              });
+              expect(
+                await db.transaction((tx) => pinnedEvidence(tx, fence, "reserve")),
+              ).toMatchObject({ kind: "create" });
+            }
+            if (scenario === "reached-stale") {
+              await db
+                .update(gitPushRequests)
+                .set({ headSha: "c".repeat(40) })
+                .where(eq(gitPushRequests.id, pushId));
+            }
+            if (published) {
+              const { runGoalPush } = await import("@/server/engine/git-push-requests");
               expect(
                 await withProviderEffectDispatch(db, reachedRef, () =>
-                  continuePinnedPublication(db, {
-                    ...source,
-                    pushRequestId: pushId,
-                    producer: { kind: "push", effect: reachedRef },
-                  }),
+                  runGoalPush(db, reachedEffect, taskId),
                 ),
-              ).toMatchObject({ kind: "ready" });
+              ).toMatchObject({ outcome: ambiguous ? "retryable" : "succeeded" });
+            }
             await db
               .update(taskEffects)
               .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
               .where(eq(taskEffects.id, reached));
+            const earlier = await journal();
             await run(owner);
             expect(await designations()).toHaveLength(published ? 1 : 0);
             expect(
@@ -6698,7 +6997,7 @@ describePostgres("account Git PAT authority races", () => {
             expect(posts).toBe(published ? 1 : 0);
             if (!published) {
               await run(await claim());
-              expect(await journal()).toHaveLength(0);
+              expect(await journal()).toEqual(earlier);
               expect(posts).toBe(0);
             } else await expectOneArtifact();
             return;
@@ -6851,6 +7150,19 @@ describePostgres("account Git PAT authority races", () => {
             expect(posts).toBe(scenario === "linked-archive" ? 0 : 1);
             return;
           }
+          if (journey) {
+            expect(await run(owner)).toMatchObject({ outcome: "settled" });
+            expect(await arm()).toBe(false);
+            expect(await designations()).toMatchObject([
+              { attemptId, baseBranch, providerPullRequestId: "500" },
+            ]);
+            await expectOneArtifact();
+            await restartProducer(source.headSha, true);
+            await archive();
+            expect(starts).toEqual([source.pushRequestId, pushId]);
+            expect(posts).toBe(1);
+            return;
+          }
           if (scenario === "member") {
             expect(await run(owner)).toMatchObject({ outcome: "settled" });
             await writer.query(
@@ -6913,6 +7225,7 @@ describePostgres("account Git PAT authority races", () => {
               { attemptId, providerPullRequestNumber: 3 },
             ]);
             expect(await exactDesignationCurrent(db, { taskId, attemptId })).toBe(true);
+            await restartProducer(source.headSha, true);
             await archive();
             expect(await journal()).toHaveLength(0);
             expect(posts).toBe(0);
@@ -6943,6 +7256,7 @@ describePostgres("account Git PAT authority races", () => {
           ]);
           expect(posts).toBe(1);
           await expectOneArtifact();
+          await restartProducer(source.headSha, true);
           return;
         }
         if (scenario === "http-ack") {
@@ -7766,6 +8080,7 @@ describePostgres("account Git PAT authority races", () => {
         status.state = "merged";
         await expect(refresh()).resolves.toEqual({ kind: "terminal" });
         await expectOneArtifact();
+        await restartProducer(advanced.headSha, false);
         expect(posts).toBe(1);
         if (gh) expect(mint).toHaveBeenCalled();
       } finally {

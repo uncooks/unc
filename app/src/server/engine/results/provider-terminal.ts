@@ -1,3 +1,4 @@
+import { TRPCError } from "@trpc/server";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { taskRepositoryIdentity, readTaskExecutionRepository } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
@@ -682,7 +683,10 @@ export async function ingestInTransaction(
         taskRepositoryIdentity(archive.repository),
       )
     )
-      throw new McpToolError("Terminal repository changed");
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "Task repository changed; reload and retry",
+      });
     await archive.assertRequestEvidence(tx, archiveTask);
   }
 

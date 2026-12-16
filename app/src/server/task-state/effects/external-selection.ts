@@ -164,7 +164,7 @@ function externalEffectKeysFromOwnerSql(
     FROM (${owner}) e JOIN tasks t ON t.id=e.task_id
     JOIN project_git_remotes r ON r.id=t.remote_id AND r.project_id=t.project_id
     JOIN external_failure_causes c ON c.account_id=r.account_id AND c.project_id=t.project_id
-    WHERE ((e.effect_kind='result_publish' AND c.work_kind IN ('forge_publish:getPullRequest','forge_publish:findPullRequests','forge_publish:createPullRequest'))
+    WHERE ((e.effect_kind IN ('result_publish','goal_reached_publish','git_push') AND c.work_kind IN ('forge_publish:getPullRequest','forge_publish:findPullRequests','forge_publish:createPullRequest'))
       OR (e.effect_kind='result_member_merge' AND c.work_kind LIKE 'forge_merge:%')
       OR (e.effect_kind='pr_close' AND c.work_kind IN ('forge_publish:updatePullRequest','forge_publish:getPullRequest','forge_publish:findPullRequests')
         AND EXISTS(SELECT 1 FROM forge_self_operations op WHERE op.id::text=e.payload#>>'{request,id}'

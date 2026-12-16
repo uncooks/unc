@@ -9253,6 +9253,23 @@ mod tests {
     }
 
     #[test]
+    fn bounded_fetch_validates_request_head() {
+        for (number, sha, branch, valid) in [
+            (3, "a".repeat(40), None, true),
+            (0, "a".repeat(40), None, false),
+            (3, "0".repeat(40), None, false),
+            (3, "c".repeat(39), None, false),
+            (3, "b".repeat(40), Some("main"), false),
+        ] {
+            let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
+                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},
+                    "gitToken":null,"authScheme":null,"deadlineMs":1000,"branch":branch,"requestHead":{"number":number,"sha":sha}}});
+            let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
+            assert_eq!(wire_command_to_command(msg.command).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn bounded_fetch_validates_deadline() {
         for deadline in [0_u64, 1_800_000_000_000, 9_007_199_254_740_992] {
             let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",

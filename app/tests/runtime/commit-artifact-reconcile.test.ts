@@ -2306,6 +2306,25 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     );
   }
 
+  async function amendPinnedBase(ctx: Awaited<ReturnType<typeof seed>>) {
+    const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "fixture-fetch-token",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      permissions: { contents: "read", metadata: "read" },
+      repositoryIds: [2],
+      repositorySelection: "selected",
+    });
+    try {
+      await gitCaller(ctx).amendGoalBase({
+        projectId: ctx.projectId,
+        taskId: ctx.taskId,
+        baseBranch: "release",
+      });
+    } finally {
+      mint.mockRestore();
+    }
+  }
   async function pinSecondRepository(ctx: Awaited<ReturnType<typeof seed>>) {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { insertProjectRemote } = await import("@/server/git/project-remotes");
@@ -2412,23 +2431,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     reply = fullReply;
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
-    const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
-    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
-      token: "fixture-fetch-token",
-      expiresAt: new Date(Date.now() + 3_600_000),
-      permissions: { contents: "read", metadata: "read" },
-      repositoryIds: [2],
-      repositorySelection: "selected",
-    });
-    try {
-      await gitCaller(ctx).amendGoalBase({
-        projectId: ctx.projectId,
-        taskId: ctx.taskId,
-        baseBranch: "release",
-      });
-    } finally {
-      mint.mockRestore();
-    }
+    await amendPinnedBase(ctx);
     expect(checkAmendBranch).toHaveBeenCalledWith(ctx.db, expect.objectContaining(checkout), {
       branch: "release",
     });
@@ -2655,11 +2658,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
       "stayed unpaired",
     );
 
-    await gitCaller(ctx).amendGoalBase({
-      projectId: ctx.projectId,
-      taskId: ctx.taskId,
-      baseBranch: "release",
-    });
+    await amendPinnedBase(ctx);
     const armed = await effectRows(ctx.db, ctx.taskId);
     expect(
       armed

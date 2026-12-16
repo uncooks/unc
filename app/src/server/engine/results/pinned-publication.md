@@ -3,7 +3,8 @@
 This is a server-only path. Neither a saved remote ID, a successful push, nor
 an available runtime enables it. Do not mount individual producers separately.
 
-- Deploy matching app replicas and runtimes with pinned-publication-v1. The
+- Deploy matching app replicas and runtimes with pinned push support,
+  pinned-publication-v1, pinned-merge-v1 and pinned-lineage-v1. The
   socket owner must execute the pinned policy. Drain legacy work and sockets
   before switching. Never mix scalar and pinned writers on one task.
 - After pinned transport commits its succeeded push and repository-stamped
@@ -26,7 +27,21 @@ an available runtime enables it. Do not mount individual producers separately.
   and shared request ID, including push-originated operations without the
   original coordinator generation. Do not look up only a Result effect key.
   Fetch through current coverage on the original repository.
-- Activate pinned CI demand and settlement for account/provider/host/repository
+- Trigger-head Results link only to the retained admitted delivery's request
+  number on the verified repository. No delivery means no link, and no link
+  grants cleanup authority. Recheck that witness during terminal reconciliation.
+  Member merge preserves conversation checkpoints. Only explicit Archive
+  requests closure. Rehearse a deleted source and verify the pre-squash head
+  from the immutable repository; no squash-commit or newest-attempt fallback.
+- The restart producer reconcilePinnedCiDemand is for isolated use only, on
+  committed artifacts and designations. Stop **all** scalar writers, claims,
+  wakes and deliveries first: the aggregate table is shared. Rehearse replay
+  after publication commits but before demand. That replay does not activate
+  signed ingress, polling, delivery or acceptance readiness.
+- Block rollout until joint CI cutover and a repository-bound mergeability
+  recheck handle each current request/head (including checking to conflict or
+  ready); never schedule scalar jobs as a substitute.
+  Activate pinned CI demand and settlement for account/provider/host/repository
   ID/SHA and mergeability rechecks for the exact request and current head.
   Include push, Result and adopted artifacts. Verify signed fact replay and
   polling on matching and colliding repositories. Do not start scalar jobs.
@@ -65,8 +80,8 @@ current closure and lease at every dispatch and durable settlement.
    consumer must retain B and the task until the current closure has handled
    that request and cleanup drains. An unresolved-only scan misses this case.
    Rehearse replay without another CREATE or duplicate close.
-4. Before activation extend task-retention-gate to preserve unresolved owners
-   independent of pending cleanup effects. Mature an abandoned task past expiry
+4. Verify retention and removal protect unresolved or undrained operations
+   independently of pending cleanup effects. Mature an abandoned task past expiry
    with a reserved or possible-send UUID and no live retry. Prove task, evidence
    and removal blocker survive; run cleanup after maturity. Incomplete proof
    stays protected. Exact settlement with cleanup drained or certified no-write
