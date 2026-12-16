@@ -3410,6 +3410,124 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     ).toEqual(["origin", "docs"]);
   });
 
+  for (const failedReads of [0, 1]) {
+    test(`an unconfirmed add closes from the read that finds it after the settings refresh failed${failedReads ? ", on Retry once that read failed too" : ""}`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "refresh-failed");
+      const second = repoUrl(`${project.slug}-docs`);
+      f.grant(second, APP);
+      f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+      await openSettings(page, project.id, "desktop");
+      await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+      const section = await remotesSection(page);
+      await section.getByTestId("project-remote-edit").click();
+      const form = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+      await form.getByTestId("project-remote-name").fill("docs");
+      await form.getByTestId("project-remote-url-input").fill(second);
+      await expectCovered(form, "project-remote-coverage");
+      await expect.poll(() => f.pendingCalls).toBe(0);
+      // The add lands on arrival; its reply is held, then lost.
+      const sent = f.hold("add", "abort");
+      const before = f.mark();
+      await form.getByTestId("project-remote-submit").click();
+      await sent.arrived;
+      // The add's settings signal refreshes the view shown, and that refresh fails.
+      for (let read = 0; read <= failedReads; read += 1)
+        f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await expect
+        .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
+          timeout: UI_TIMEOUT,
+        })
+        .toBe(1);
+      sent.release();
+      await expect(form.getByTestId("project-remote-unconfirmed")).toHaveText(
+        UNCONFIRMED_REMOTE_CHANGE,
+        { timeout: UI_TIMEOUT },
+      );
+      if (failedReads) {
+        const failed = form.getByTestId("project-remote-reconcile-failed");
+        await expect(failed).toBeVisible({ timeout: UI_TIMEOUT });
+        await expect(form.getByTestId("project-remote-submit")).toBeDisabled();
+        await expect(page.getByTestId("project-remote-summary-docs")).toHaveCount(0);
+        await failed.getByTestId("project-remote-reconcile-failed-retry").click();
+      }
+      // The read finds the add: the settings shown take it, and the unchanged draft closes.
+      await expect(form).toHaveCount(0, { timeout: UI_TIMEOUT });
+      await expect(page.getByTestId("project-remote-summary-docs")).toBeVisible({
+        timeout: UI_TIMEOUT,
+      });
+      await expect.poll(() => f.pendingCalls).toBe(0);
+      expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(2 + failedReads);
+      expect(f.callsTo("projectRemotes.add")).toHaveLength(1);
+    });
+  }
+
+  test("an unconfirmed add stays open when the read finds it removed, over a failed refresh that still showed it", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "removed-again");
+    const second = repoUrl(`${project.slug}-docs`);
+    f.grant(second, APP);
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+    await openSettings(page, project.id, "desktop");
+    await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+    const section = await remotesSection(page);
+    await section.getByTestId("project-remote-edit").click();
+    const form = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+    await form.getByTestId("project-remote-name").fill("docs");
+    await form.getByTestId("project-remote-url-input").fill(second);
+    await expectCovered(form, "project-remote-coverage");
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    const sent = f.hold("add", "abort");
+    const before = f.mark();
+    await form.getByTestId("project-remote-submit").click();
+    await sent.arrived;
+    // The add's signal refreshes the view shown, which now has the add.
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect(page.getByTestId("project-remote-summary-docs")).toBeVisible({
+      timeout: UI_TIMEOUT,
+    });
+    // Another tab removes it again, and the refresh after that fails.
+    f.retire(project.id, "docs");
+    f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect
+      .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
+        timeout: UI_TIMEOUT,
+      })
+      .toBe(2);
+    sent.release();
+    // The read finds the add gone: the settings shown take that, and the draft stays.
+    await expect(page.getByTestId("project-remote-summary-docs")).toHaveCount(0, {
+      timeout: UI_TIMEOUT,
+    });
+    const submit = form.getByTestId("project-remote-submit");
+    await expect(submit).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    await expect(form.getByTestId("project-remote-unconfirmed")).toHaveText(
+      UNCONFIRMED_REMOTE_CHANGE,
+    );
+    await expect(form.getByTestId("project-remote-name")).toHaveValue("docs");
+    await expect(form.getByTestId("project-remote-url-input")).toHaveValue(second);
+    expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(3);
+    expect(f.callsTo("projectRemotes.add")).toHaveLength(1);
+    // Sent again, it carries the version the settings show, and lands.
+    const version = f.versionOf(project.id);
+    await submit.click();
+    await expect(form).toHaveCount(0, { timeout: UI_TIMEOUT });
+    expect(inputsOf(f, "projectRemotes.add")).toEqual([
+      expect.objectContaining({ name: "docs" }),
+      expect.objectContaining({ name: "docs", version }),
+    ]);
+    await expect(page.getByTestId("project-remote-summary-docs")).toBeVisible({
+      timeout: UI_TIMEOUT,
+    });
+  });
+
   test("a delayed read after an unconfirmed add waits for the newer read queued behind it and publishes nothing older", async ({
     page,
   }) => {

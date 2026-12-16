@@ -177,6 +177,8 @@ interface ControlledRequest {
   signal: AbortSignal | null | undefined;
   /** Answers every operation in the request, in order. */
   respond(...values: JsonValue[]): void;
+  /** Answers every operation in the request with a server error. */
+  fail(): void;
 }
 
 function defined<T>(value: T | null | undefined): T {
@@ -196,6 +198,16 @@ function controlledFetch() {
         respond: (...values) => {
           const results = values.map((value) => ({ result: { data: superjson.serialize(value) } }));
           resolve(Response.json(url.includes("batch=1") ? results : results[0]));
+        },
+        fail: () => {
+          const error = {
+            error: superjson.serialize({
+              message: "Synthetic server error",
+              code: -32603,
+              data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+            }),
+          };
+          resolve(Response.json(url.includes("batch=1") ? [error] : error, { status: 500 }));
         },
       });
       init?.signal?.addEventListener("abort", () => {
@@ -454,6 +466,123 @@ describe("a direct read settled against the cache's own reads of the same query"
     await invalidated;
     expect(queryClient.getQueryData(queryKey)).toEqual(latest);
     projects.close();
+  });
+});
+
+describe("a direct read of a view the page shows, after the page's own refresh of it failed", () => {
+  const input = { accountId: "a", projectId: "p" };
+  const queryKey = [["projectRemotes", "get"], { input, type: "query" }];
+  const before = { version: "v1", remotes: ["origin"] };
+  const added = { version: "v2", remotes: ["origin", "docs"] };
+  const renamed = { version: "v3", remotes: ["origin", "docs-renamed"] };
+
+  async function setup() {
+    const { requests, fetchImpl } = controlledFetch();
+    const client = serialClient(fetchImpl);
+    const queryClient = new QueryClient();
+    const queryFn = ({ signal }: { signal: AbortSignal }) =>
+      client.projectRemotes.get.query(input, { signal });
+    const read = () =>
+      readAuthoritative({
+        queryClient,
+        queryKey,
+        read: () => client.projectRemotes.get.query(input),
+        join: () => queryClient.query({ queryKey, queryFn, staleTime: 0, retry: false }),
+        publish: (view) => {
+          queryClient.setQueryData(queryKey, view);
+        },
+        same: (a, b) => a.version === b.version,
+      });
+    // The settings shown: read on mount, again on every mark, never retried.
+    const settings = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn,
+      staleTime: 0,
+      retry: false,
+    });
+    const close = settings.subscribe(() => undefined);
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(1);
+    });
+    defined(requests[0]).respond(before);
+    await vi.waitFor(() => {
+      expect(settings.getCurrentResult().data).toEqual(before);
+    });
+    // The add's settings signal marks the view; its refresh fails.
+    const refreshed = queryClient.invalidateQueries({ queryKey });
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    defined(requests[1]).fail();
+    await refreshed;
+    const shown = settings.getCurrentResult();
+    expect(shown.data).toEqual(before);
+    expect(shown.isError).toBe(true);
+    expect(queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+    return { requests, queryClient, settings, read, close };
+  }
+
+  it("publishes its answer, so the settings shown catch up", async () => {
+    const { requests, queryClient, settings, read, close } = await setup();
+    const reading = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    defined(requests[2]).respond(added);
+    await expect(reading).resolves.toEqual(added);
+    expect(settings.getCurrentResult().data).toEqual(added);
+    expect(settings.getCurrentResult().isError).toBe(false);
+    expect(queryClient.getQueryState(queryKey)?.isInvalidated).toBe(false);
+    expect(requests).toHaveLength(3);
+    close();
+  });
+
+  it("publishes Retry's answer after the first read failed too", async () => {
+    const { requests, settings, read, close } = await setup();
+    const first = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    defined(requests[2]).fail();
+    await expect(first).rejects.toThrow("Synthetic server error");
+    expect(settings.getCurrentResult().data).toEqual(before);
+    const retry = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+    defined(requests[3]).respond(added);
+    await expect(retry).resolves.toEqual(added);
+    expect(settings.getCurrentResult().data).toEqual(added);
+    expect(requests).toHaveLength(4);
+    close();
+  });
+
+  it("keeps a newer mark made while it is out: the settings read again, and that answer stands", async () => {
+    const { requests, queryClient, settings, read, close } = await setup();
+    const reading = read();
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    // A rename in another tab marks the view again: the settings read it, queued behind this read.
+    const marked = queryClient.invalidateQueries({ queryKey });
+    expect(queryClient.isFetching({ queryKey, exact: true })).toBe(1);
+    defined(requests[2]).respond(added);
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+    // The held answer is older than the mark: nothing is published until the newer read answers.
+    expect(settings.getCurrentResult().data).toEqual(before);
+    defined(requests[3]).respond(renamed);
+    // They disagree: one read sent after both decides.
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(5);
+    });
+    expect(settings.getCurrentResult().data).toEqual(renamed);
+    defined(requests[4]).respond(renamed);
+    await expect(reading).resolves.toEqual(renamed);
+    await marked;
+    expect(settings.getCurrentResult().data).toEqual(renamed);
+    close();
   });
 });
 

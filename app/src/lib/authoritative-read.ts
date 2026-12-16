@@ -11,7 +11,7 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
  */
 export interface ObservedReads<T> {
   /** Its query state is a new object whenever the query is read, set or invalidated. */
-  queryClient: Pick<QueryClient, "isFetching" | "getQueryState">;
+  queryClient: Pick<QueryClient, "isFetching" | "getQueryState" | "getQueryCache">;
   queryKey: QueryKey;
   /** Settles with the cache's read of the query, answered or cancelled. */
   join: () => Promise<T>;
@@ -52,20 +52,29 @@ export async function settleObservedReads<T>(reads: ObservedReads<T>): Promise<v
  * nothing and rejects with `ReadConflictError`; a failed read rejects with its
  * error. The cache is never taken for an answer.
  *
- * A query already marked stale is never published over: marking it again
- * changes nothing the cache records, so a later mark is invisible here and
- * publishing would erase it. The answer is returned, and the next read of the
- * cache decides what it shows.
+ * A query already marked stale, such as one whose last read failed, is
+ * published over only while something on the page observes it, before and
+ * after the read: every mark refetches an observed query, and that read shows
+ * here. Unobserved, marking it again changes nothing the cache records, so a
+ * later mark is invisible here and publishing would erase it. The answer is
+ * then returned unpublished, and the next read of the cache decides what it
+ * shows.
  */
 export async function readAuthoritative<T>(query: CachedQueryRead<T>): Promise<T> {
   const state = () => query.queryClient.getQueryState<T>(query.queryKey);
+  const observed = () =>
+    query.queryClient
+      .getQueryCache()
+      .find({ queryKey: query.queryKey, exact: true })
+      ?.isActive() === true;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const before = state();
+    const watched = before?.isInvalidated === true && observed();
     const value = await query.read();
     await settleObservedReads(query);
     const after = state();
     if (after === before) {
-      if (!after?.isInvalidated) query.publish(value);
+      if (!after?.isInvalidated || (watched && observed())) query.publish(value);
       return value;
     }
     if (after && !after.isInvalidated && after.data !== undefined && query.same(after.data, value))

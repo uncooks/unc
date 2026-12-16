@@ -120,6 +120,11 @@ const mocks = vi.hoisted(() => {
     remotesView: null as RemotesViewFixture | null,
     remotesInvalidate: vi.fn(() => Promise.resolve()),
     remotesSetData: vi.fn(),
+    /** Whether the cached remotes view is marked stale, as a failed refresh leaves it. */
+    remotesInvalidated: false,
+    /** Whether something on the page observes the remotes view or the project list. */
+    remotesObserved: true,
+    projectsObserved: false,
     /** Whether an observer's read of the remotes view is out. */
     remotesFetching: false,
     remotesFetch: vi.fn(() => Promise.resolve()),
@@ -196,10 +201,20 @@ vi.mock("@tanstack/react-query", async (original) => ({
         : 0,
     getQueryState: (queryKey: CachedQueryKey) =>
       ({
-        remotes: () => queryState(mocks.remotesView ?? undefined, false),
+        remotes: () => queryState(mocks.remotesView ?? undefined, mocks.remotesInvalidated),
         projects: () => queryState(mocks.projectsCached, mocks.projectsInvalidated),
         surfaces: () => queryState(mocks.surfacesCached, false),
       })[cachedQuery(queryKey)](),
+    getQueryCache: () => ({
+      find: ({ queryKey }: { queryKey: CachedQueryKey }) => ({
+        isActive: () =>
+          ({
+            remotes: mocks.remotesObserved,
+            projects: mocks.projectsObserved,
+            surfaces: true,
+          })[cachedQuery(queryKey)],
+      }),
+    }),
   }),
 }));
 type CachedQueryKey = [object | undefined];
@@ -502,6 +517,14 @@ beforeEach(() => {
   mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
   mocks.surfacesQuery = null;
   mocks.remotesFetching = false;
+  mocks.remotesInvalidated = false;
+  mocks.remotesObserved = true;
+  mocks.projectsObserved = false;
+  // Setting the view is what the cache shows from then on, no longer stale.
+  mocks.remotesSetData.mockImplementation((_key: object, view: RemotesViewFixture) => {
+    mocks.remotesView = view;
+    mocks.remotesInvalidated = false;
+  });
   mocks.projectsCached = undefined;
   mocks.projectsInvalidated = false;
   mocks.projectsFetching = false;
@@ -2639,6 +2662,10 @@ describe("project remotes contract", () => {
           ).value,
         ).toBe("api2");
         expect(mocks.subviewClose).not.toHaveBeenCalled();
+        // The add landed: its repository is in the settings shown, so it cannot be added again.
+        expect(add.submitButton().disabled).toBe(true);
+        submit(add.form());
+        await Promise.resolve();
         expect(mocks.remotes.probe).toHaveBeenCalledOnce();
         expect(mocks.remotes.add).toHaveBeenCalledOnce();
       });
@@ -2661,6 +2688,174 @@ describe("project remotes contract", () => {
           void add.form();
           expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(add.entry);
         });
+        expect(mocks.remotes.add).toHaveBeenCalledOnce();
+      });
+
+      const LANDED_ROWS = () => [
+        remote("origin", true, COVERED_URL),
+        remote("mirror", false, "https://github.com/acme/mirror"),
+        { ...remote("api", false, API_URL), forgeRepoId: "102" },
+      ];
+      const nameOf = (form: ReactNode) =>
+        (
+          find(form, (props) => props["data-testid"] === "project-remote-name") as {
+            value?: string;
+          }
+        ).value;
+      const retryOf = (form: ReactNode) =>
+        jsxNodes<{ onRetry: () => void; children?: ReactNode }>(form).find(
+          (node) => node.type === ReconcileRetry,
+        );
+      /** The remotes the settings section lists. */
+      const listed = () =>
+        jsxNodes<{ remote?: { name: string }; children?: ReactNode }>(section()()).flatMap(
+          (node) => (node.props.remote ? [node.props.remote.name] : []),
+        );
+      /**
+       * Opens Add and sends it; `whileOut` runs while the add is out, then its
+       * reply is lost.
+       */
+      async function unknownAdd(whileOut: () => void) {
+        mocks.remotes.probe.mockResolvedValue(API_PREVIEW);
+        const sent = Promise.withResolvers<object>();
+        mocks.remotes.add.mockReturnValueOnce(sent.promise);
+        const add = openAdd();
+        submit(add.form());
+        await vi.waitFor(() => {
+          expect(mocks.remotes.add).toHaveBeenCalledOnce();
+        });
+        whileOut();
+        sent.reject(trpcFailure("INTERNAL_SERVER_ERROR", "boom"));
+        return add;
+      }
+
+      it.each([
+        ["after the settings refresh failed", 0],
+        ["on Retry after the settings refresh and the first read failed", 1],
+      ])(
+        "closes the unchanged draft from the read that answers %s, and shows its settings",
+        async (_, failedReads) => {
+          const landed = viewOf("v2", LANDED_ROWS());
+          if (failedReads > 0) mocks.remotesRead.mockRejectedValueOnce(new Error("offline"));
+          mocks.remotesRead.mockResolvedValueOnce(landed);
+          const add = await unknownAdd(() => {
+            // The settings signal's refresh failed: the view before the add stays shown, marked stale.
+            mocks.remotesInvalidated = true;
+          });
+          if (failedReads > 0) {
+            const retry = await vi.waitFor(() => {
+              const found = retryOf(add.form());
+              if (!found) throw new Error("Retry missing");
+              return found;
+            });
+            expect(add.submitButton().disabled).toBe(true);
+            expect(mocks.remotesSetData).not.toHaveBeenCalled();
+            expect(listed()).toEqual(["origin", "mirror"]);
+            retry.props.onRetry();
+          }
+          await vi.waitFor(() => {
+            void add.form();
+            expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(add.entry);
+          });
+          // The answer is what the settings show now, no longer marked stale.
+          expect(mocks.remotesSetData.mock.calls).toEqual([[owner, landed]]);
+          expect(mocks.remotesInvalidated).toBe(false);
+          expect(listed()).toEqual(["origin", "mirror", "api"]);
+          expect(mocks.remotesRead).toHaveBeenCalledTimes(failedReads + 1);
+          expect(mocks.remotes.probe).toHaveBeenCalledOnce();
+          expect(mocks.remotes.add).toHaveBeenCalledOnce();
+        },
+      );
+
+      it("keeps a draft open when the read shows its remote gone, over a stale view that still has it", async () => {
+        // Another tab removed the added remote again.
+        const removed = viewOf("v3", [
+          remote("origin", true, COVERED_URL),
+          remote("mirror", false, "https://github.com/acme/mirror"),
+        ]);
+        mocks.remotesRead.mockResolvedValueOnce(removed);
+        const add = await unknownAdd(() => {
+          // The view with the add was shown, then its refresh after the removal failed.
+          mocks.remotesView = viewOf("v2", LANDED_ROWS());
+          mocks.remotesInvalidated = true;
+        });
+        await vi.waitFor(() => {
+          expect(mocks.remotesSetData.mock.calls).toEqual([[owner, removed]]);
+        });
+        await vi.waitFor(() => {
+          expect(add.submitButton().disabled).toBe(false);
+        });
+        expect(listed()).toEqual(["origin", "mirror"]);
+        expect(mocks.subviewClose).not.toHaveBeenCalled();
+        expect(hasTestId(add.form(), "project-remote-unconfirmed")).toBe(true);
+        expect(nameOf(add.form())).toBe("api");
+        // Sending it again is checked against the settings shown and sent with their version.
+        mocks.remotes.add.mockResolvedValueOnce({ remoteId: "remote-api" });
+        submit(add.form());
+        await vi.waitFor(() => {
+          expect(mocks.remotes.add).toHaveBeenCalledTimes(2);
+        });
+        expect(mocks.remotes.add).toHaveBeenLastCalledWith(
+          expect.objectContaining({ version: "v3", name: "api" }),
+        );
+      });
+
+      it("keeps the form read-only while the settings shown cannot take the read's answer", async () => {
+        const landed = viewOf("v2", LANDED_ROWS());
+        mocks.remotesRead.mockResolvedValueOnce(landed).mockResolvedValueOnce(landed);
+        let before: RemotesViewFixture | null = null;
+        const add = await unknownAdd(() => {
+          // The stale view is not observed, so a later mark on it could not be seen.
+          before = mocks.remotesView;
+          mocks.remotesInvalidated = true;
+          mocks.remotesObserved = false;
+        });
+        const retry = await vi.waitFor(() => {
+          const found = retryOf(add.form());
+          if (!found) throw new Error("Retry missing");
+          return found;
+        });
+        expect(mocks.remotesRead).toHaveBeenCalledOnce();
+        expect(mocks.remotesSetData).not.toHaveBeenCalled();
+        expect(mocks.remotesView).toBe(before);
+        expect(add.submitButton().disabled).toBe(true);
+        expect(mocks.subviewClose).not.toHaveBeenCalled();
+        // Observed again, Retry's answer is shown and settles the draft.
+        mocks.remotesObserved = true;
+        retry.props.onRetry();
+        await vi.waitFor(() => {
+          void add.form();
+          expect(mocks.subviewClose).toHaveBeenCalledExactlyOnceWith(add.entry);
+        });
+        expect(mocks.remotesSetData.mock.calls).toEqual([[owner, landed]]);
+        expect(mocks.remotes.add).toHaveBeenCalledOnce();
+      });
+
+      it("decides from the read, not from a later view that replaces it", async () => {
+        const missing = viewOf("v2", [
+          remote("origin", true, COVERED_URL),
+          remote("mirror", false, "https://github.com/acme/mirror"),
+        ]);
+        mocks.remotesRead.mockResolvedValueOnce(missing);
+        const add = await unknownAdd(() => undefined);
+        await vi.waitFor(() => {
+          expect(mocks.remotesSetData.mock.calls).toEqual([[owner, missing]]);
+        });
+        await vi.waitFor(() => {
+          expect(add.submitButton().disabled).toBe(false);
+        });
+        // A later signal shows a remote of that name and repository: the read
+        // that settles the add did not see it, so the form stays.
+        mocks.remotesView = viewOf("v3", LANDED_ROWS());
+        expect(listed()).toEqual(["origin", "mirror", "api"]);
+        void add.form();
+        await Promise.resolve();
+        expect(mocks.subviewClose).not.toHaveBeenCalled();
+        // The repository is in the settings shown, so it cannot be added again.
+        expect(add.submitButton().disabled).toBe(true);
+        submit(add.form());
+        await Promise.resolve();
+        expect(mocks.remotes.probe).toHaveBeenCalledOnce();
         expect(mocks.remotes.add).toHaveBeenCalledOnce();
       });
 

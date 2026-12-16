@@ -1014,6 +1014,8 @@ function RemoteAddForm({
   } | null>(null);
   /** The read that settles an unknown add: pending, or failed until its Retry succeeds. */
   const [reconciling, setReconciling] = useState<"pending" | "failed" | null>(null);
+  /** The view that read answered, once the settings shown are that view. */
+  const [confirmed, setConfirmed] = useState<ProjectRemotesView | null>(null);
   const runtime = trpc.runtime.repositoryStatus.useQuery(
     { accountId: owner.accountId },
     { refetchInterval: (query) => (query.state.data?.connected ? false : 5_000) },
@@ -1040,33 +1042,50 @@ function RemoteAddForm({
   const noRemoteBeside = mode === "add" && !!remotes.view && remotes.attached.length === 0;
   const nameError = name.trim() ? remoteNameError(name, rows) : null;
   const duplicateRepository = strict?.key ? remoteRepositoryError(strict.key, rows) : null;
-  // Both keys must match: a remote of that name for another repository, or
-  // this repository under another name, is someone else's change.
+  // Only the read that settles the add decides, and only while the settings
+  // shown are what it answered. Both keys must match: a remote of that name
+  // for another repository, or this repository under another name, is
+  // someone else's change.
   const settled =
     pinned !== null &&
+    confirmed !== null &&
     reconciling === null &&
+    remotes.view?.version === confirmed.version &&
     name === pinned.draft.name &&
     repoUrl === pinned.draft.repoUrl &&
-    remotes.attached.some(
-      (row) => row.name === pinned.name && repositoryKey(row.repoUrl) === pinned.key,
+    confirmed.remotes.some(
+      (row) =>
+        row.state === "attached" &&
+        row.name === pinned.name &&
+        repositoryKey(row.repoUrl) === pinned.key,
     );
 
   /** Reads the remotes from the server after an add whose outcome is unknown. */
   async function reconcile(): Promise<void> {
     setReconciling("pending");
+    setConfirmed(null);
+    let view: ProjectRemotesView;
     try {
-      await readView();
-      setReconciling(null);
+      view = await readView();
     } catch {
       setReconciling("failed");
+      return;
     }
+    // The next Add is checked against the settings shown and sent with their
+    // version: until they are this answer, the form stays read-only.
+    if (utils.projectRemotes.get.getData(owner)?.version !== view.version) {
+      setReconciling("failed");
+      return;
+    }
+    setConfirmed(view);
+    setReconciling(null);
   }
   useEffect(() => {
     if (settled) onDone();
   }, [settled, onDone]);
 
   async function submit(): Promise<void> {
-    if (pending || reconciling || !remotes.view || noRemoteBeside) return;
+    if (pending || reconciling || settled || !remotes.view || noRemoteBeside) return;
     setNotice(null);
     setCheckFailed(false);
     verification.clear();
@@ -1268,7 +1287,8 @@ function RemoteAddForm({
           !!duplicateRepository ||
           !!nameError ||
           noRemoteBeside ||
-          reconciling !== null
+          reconciling !== null ||
+          settled
         }
         submitTestId="project-remote-submit"
       />
