@@ -2719,7 +2719,9 @@ describePostgres("account Git PAT authority races", () => {
             const reply = respond(frame.data);
             if (reply && holdRead) {
               readGate.arrive();
-              void readGate.released.then(() => ws.send(JSON.stringify(reply)));
+              void readGate.released.then(() => {
+                ws.send(JSON.stringify(reply));
+              });
             } else if (reply) ws.send(JSON.stringify(reply));
             else if (scenario === "race") {
               lost.arrive();
@@ -3557,7 +3559,7 @@ describePostgres("account Git PAT authority races", () => {
           try {
             await awaitGateBeforeSettle(readGate, attempt, "publication read");
             if (!control) goal = await installReachedOwner();
-            if (settled)
+            if (goal && settled)
               await holder.query("update task_effects set state='succeeded' where id=$1", [goal]);
           } finally {
             holdRead = false;
@@ -3568,6 +3570,7 @@ describePostgres("account Git PAT authority races", () => {
             expect(await failures()).toMatchObject([{ httpStatus: 403, failureCount: 1 }]);
             return;
           }
+          if (!goal) throw new Error("Missing reached owner");
           await expect(attempt).resolves.toEqual({
             kind: push ? "skip_goal_owner" : "defer_goal_owner",
           });
