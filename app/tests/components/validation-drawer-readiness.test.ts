@@ -56,6 +56,10 @@ vi.mock("@/components/markdown-view", () => ({
   MarkdownView: ({ value }: { value: string }) => createElement("div", null, value),
 }));
 vi.mock("@/components/prose-input", () => ({ ProseInput: () => null }));
+vi.mock("@/contexts/project-slugs", async (original) => ({
+  ...(await original<typeof import("@/contexts/project-slugs")>()),
+  useProjectSlug: () => "other",
+}));
 
 import { ValidationFindingsBody } from "@/components/validation-findings";
 
@@ -64,7 +68,11 @@ beforeEach(() => {
   mocks.fetching = true;
   mocks.fetchedInDocument = false;
   mocks.freshness.mockClear();
-  mocks.target.mockReset().mockImplementation(() => ({
+  mocks.target.mockReset().mockImplementation(() => targetRead());
+});
+/** The target read, with its data overridden where a case needs to. */
+function targetRead(data: { selectedValidationId?: string | null; passes?: object[] } = {}) {
+  return {
     isSuccess: true,
     isFetchedAfterMount: mocks.fetched,
     isFetching: mocks.fetching,
@@ -89,9 +97,10 @@ beforeEach(() => {
           options: ["Allow the change", "Keep the scope"],
         },
       ],
+      ...data,
     },
-  }));
-});
+  };
+}
 const render = () =>
   renderToStaticMarkup(
     createElement(ValidationFindingsBody, {
@@ -128,5 +137,35 @@ describe("cross-task validation drawer confirmation", () => {
     mocks.fetching = false;
     mocks.fetchedInDocument = true;
     expect(control(render(), "finding-decision-own")).not.toContain('disabled=""');
+  });
+});
+
+describe("validation drawer header", () => {
+  const pass = {
+    id: "pass-12",
+    number: 12,
+    attempt: 1,
+    purpose: "plan",
+    status: "completed",
+    completedAt: null,
+    summary: null,
+    findings: [],
+  };
+  const withPasses = (selectedValidationId: string | null) => {
+    mocks.target.mockReturnValue(targetRead({ selectedValidationId, passes: [pass] }));
+  };
+
+  it("names the selected pass by its validation ref", () => {
+    withPasses("pass-12");
+    const html = render();
+    expect(html).toContain('data-copy-ref="unc://other/validation/12"');
+    expect(html).not.toContain("All passes");
+  });
+
+  it("names no ref for All passes, which is no single pass", () => {
+    withPasses(null);
+    const html = render();
+    expect(html).not.toContain("data-copy-ref");
+    expect(html).toContain("<span>All passes</span>");
   });
 });

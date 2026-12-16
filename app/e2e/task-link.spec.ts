@@ -675,7 +675,10 @@ test.describe("unc:// task refs resolve to the real task", () => {
 
     const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: targetTitle });
     await expect(drawer).toBeVisible({ timeout: 10_000 });
-    await expect(drawer).toContainText(`#${String(targetNumber)}`);
+    // The header names the task by its ref in the project the link named.
+    await expect(
+      drawer.locator('[data-slot="ref-header"]').getByRole("button", { name: "Copy ref" }),
+    ).toHaveAttribute("data-copy-ref", `unc://${projectASlug}/task/${String(targetNumber)}`);
     await expect(drawer).not.toContainText("Task not found");
     // The same-numbered neighbour in project B is never what a project-A ref opens.
     await expect(
