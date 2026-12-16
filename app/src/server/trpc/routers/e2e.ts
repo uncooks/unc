@@ -5644,27 +5644,15 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
     }),
 
   /**
-   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
-   * that links to it, bypassing the runtime's `CommitDetected` signal.
-   *
-   * Both halves are required: the artifact is what `task.getArtifact` reads
-   * when the drawer opens, and the event row is the only thing in the
-   * transcript a person can click to open it.
-   *
-   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
-   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
-   * omitted them would pass while the schema silently stripped them, which is
-   * exactly the failure this shape exists to prevent.
-   */
-  /**
    * Historical branch evidence and the repository transitions that must deny it.
    *
    * `pin` attaches repository A and pins the task to it. `push` records one
    * branch push the way the engine does: the `branch-pushed` artifact and its
    * succeeded push request share coordinates and the DB clock, and the event
    * carries what each shape stores (`v35`: link and artifact id, `ssh`: artifact
-   * id only, `legacy`: link only). `sibling-default`, `replace` and `scalar`
-   * change the project's repositories and publish `projectChanged`;
+   * id only, `legacy`: link only). `sibling-default` attaches a sibling as the
+   * project's default, `replace` gives remote A another forge repository at the
+   * same path, and `retire` retires remote A; each publishes `projectChanged`.
    * `access-signal` only publishes `projectListChanged`, with no access change.
    */
   historicalBranchFixture: protectedProcedure
@@ -6050,6 +6038,19 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
     }),
 
+  /**
+   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
+   * that links to it, bypassing the runtime's `CommitDetected` signal.
+   *
+   * Both halves are required: the artifact is what `task.getArtifact` reads
+   * when the drawer opens, and the event row is the only thing in the
+   * transcript a person can click to open it.
+   *
+   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
+   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
+   * omitted them would pass while the schema silently stripped them, which is
+   * exactly the failure this shape exists to prevent.
+   */
   injectCommitArtifact: protectedProcedure
     .input(
       z.object({

@@ -191,19 +191,52 @@ async function scenario(page: Page, seed: Seed): Promise<Scenario> {
   };
 }
 
-/** Every request to the resolver, as the browser sent it. */
+/** What the resolver answered: a decoded result, or the tRPC error code. */
+type ResolverReply =
+  | { status: number; data: string | null }
+  | { status: number; error: string }
+  | { status: null };
+
+/** Every request to the resolver, as the browser sent it, with its reply. */
 function captureResolver(page: Page) {
-  const calls: { path: string; batched: boolean; method: string; body: object | null }[] = [];
+  const calls: {
+    path: string;
+    batched: boolean;
+    method: string;
+    body: object | null;
+    reply: Promise<ResolverReply>;
+  }[] = [];
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (!url.pathname.startsWith("/api/trpc/")) return;
     const path = decodeURIComponent(url.pathname.slice("/api/trpc/".length));
     if (!path.split(",").includes(RESOLVER)) return;
+    const reply = request
+      .response()
+      .then(async (response): Promise<ResolverReply> => {
+        if (!response) return { status: null };
+        const body = (await response.json()) as {
+          result?: { data: Parameters<typeof superjson.deserialize>[0] };
+          error?: Parameters<typeof superjson.deserialize>[0];
+        };
+        if (body.result) {
+          return {
+            status: response.status(),
+            data: superjson.deserialize<string | null>(body.result.data),
+          };
+        }
+        const error = body.error
+          ? superjson.deserialize<{ data?: { code?: string } }>(body.error)
+          : null;
+        return { status: response.status(), error: error?.data?.code ?? "unknown" };
+      })
+      .catch((): ResolverReply => ({ status: null }));
     calls.push({
       path,
       batched: url.searchParams.has("batch"),
       method: request.method(),
       body: request.postDataJSON() as object | null,
+      reply,
     });
   });
   return calls;
@@ -327,6 +360,8 @@ async function expectDenied(
   expect(call?.method).toBe("POST");
   expect(call?.batched).toBe(false);
   expect(call?.path).toBe(RESOLVER);
+  // The router answered with no proof; a server error would toast the same.
+  expect(await call?.reply).toEqual({ status: 200, data: null });
 }
 
 /** [simulated reply] Click, hold the reply, release a verified URL, land once on the forge. */
@@ -714,6 +749,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
     expect(calls.at(-1)?.body).toEqual(
       superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),
     );
+    expect(await calls.at(-1)?.reply).toEqual({ status: 200, data: null });
     await expect.poll(() => tabs.at(-1)?.isClosed()).toBe(true);
     await expect(page.getByText(DENIED).first()).toBeVisible();
     await expect(sidebarBranch(page)).toContainText(BRANCH);
