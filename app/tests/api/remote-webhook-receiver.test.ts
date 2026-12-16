@@ -413,6 +413,42 @@ describe("verified GitHub installation adapter", () => {
     expect(fanout).toHaveBeenCalledOnce();
   });
 
+  it("rejects an unfinished historical installation receipt without rebinding recipients", async () => {
+    await seedNative();
+    const historical = vi.fn<RemoteGithubAppFanoutDeps["fanout"]>(async (db, input) => {
+      await db.insert(webhookDeliveries).values({
+        scope: "installation",
+        id: receiptId,
+        installationId: input.installationId,
+        deliveryId: input.deliveryId,
+        event: input.event,
+        bodySha256: input.bodySha256,
+        status: "failed",
+      });
+      return "in_progress";
+    });
+    expect((await receive("push", historical)).status).toBe(202);
+    const admit = vi.fn(consumer);
+    const rediscover = vi.fn(() => {
+      throw new Error("Historical receipt cannot discover a new target set");
+    });
+    const resume: RemoteGithubAppFanoutDeps["fanout"] = (db, input, _candidates, consume) =>
+      remoteHookDelivery.fanout(db, input, rediscover, consume);
+    expect((await receive("push", resume, admit)).status).toBe(404);
+    expect((await receive("push", resume, admit)).status).toBe(404);
+    expect(rediscover).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+    const [parent] = await db.select().from(webhookDeliveries);
+    expect(parent).toMatchObject({
+      id: receiptId,
+      status: "done",
+      remoteOutcome: null,
+      lastError: "native_snapshot_missing",
+      installationFanout: null,
+    });
+    expect(await db.select().from(webhookInstallationTargets)).toEqual([]);
+  });
+
   it("re-enters a failed bound parent on a changed header and still bumps lifecycle", async () => {
     // At the receipt boundary this simulates a first bind whose first target
     // has not been admitted. A changed header must reach the same authority.

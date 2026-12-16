@@ -192,8 +192,13 @@ function checkEnvelope(row: Receipt, event: string, hash: string) {
   if (row.event !== event || row.bodySha256 !== hash) throw new WebhookDeliveryConflictError();
 }
 
+const missingInstallationSnapshot = "native_snapshot_missing";
+
 function doneOutcome(row: Receipt): RemoteHookAdmissionOutcome {
-  return row.remoteOutcome === "rejected" ||
+  return (row.scope === "installation" &&
+    !row.installationFanout &&
+    row.lastError === missingInstallationSnapshot) ||
+    row.remoteOutcome === "rejected" ||
     row.remoteOutcome === "deletion_cancelled" ||
     row.remoteOutcome === "exhausted"
     ? "rejected"
@@ -237,12 +242,19 @@ async function lockClaim(tx: Tx, claim: Claim, at?: Date) {
   return row?.leaseUntil && row.leaseUntil > (await receiptClock(tx, at)) ? row : null;
 }
 
-async function finish(tx: Tx, id: string, outcome: RemoteHookTerminalOutcome, now: Date) {
+async function finish(
+  tx: Tx,
+  id: string,
+  outcome: RemoteHookTerminalOutcome | null,
+  now: Date,
+  lastError?: string,
+) {
   await tx
     .update(receipts)
     .set({
       status: "done",
       remoteOutcome: outcome,
+      ...(lastError ? { lastError } : {}),
       completedAt: now,
       updatedAt: now,
       claimToken: null,
@@ -536,7 +548,7 @@ async function claimBoundFanout(
   if (!claimAvailable(row, now, scheduled)) return { outcome: "in_progress" };
   if (!row.installationFanout) {
     // An unfinished legacy parent has no durable target set. Never rediscover one on resend.
-    await finish(tx, row.id, "rejected", now);
+    await finish(tx, row.id, null, now, missingInstallationSnapshot);
     return { outcome: "rejected" };
   }
   return { claimed: await claimReceipt(tx, row, now) };
