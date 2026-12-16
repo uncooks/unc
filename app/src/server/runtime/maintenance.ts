@@ -57,6 +57,7 @@ export const maintenanceReadSchema = z.discriminatedUnion("kind", [
   upgradeScope,
   z.strictObject({
     ...common,
+    automatic: z.uuid().optional(),
     kind: z.literal("observer"),
     integrationId: z.string().min(1),
     provider: z.enum(["git_pat", "gitlab_bot"]),
@@ -65,6 +66,7 @@ export const maintenanceReadSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     ...common,
+    automatic: z.uuid().optional(),
     kind: z.literal("signing"),
     remoteId: z.string(),
     branch: z.string(),
@@ -110,7 +112,7 @@ export function scopedProviderSend(
             !!op.bot === (scope.source === "gitlab_bot") &&
             op.cutoverExpiry &&
             op.expectedRepositoryId === scope.forgeRepoId)
-      : !upgradeRun() &&
+      : (scope.automatic ? scope.runId === upgradeRun() : !upgradeRun()) &&
         (scope.kind === "signing"
           ? op.type === "branch_rules" &&
             op.branch === scope.branch &&

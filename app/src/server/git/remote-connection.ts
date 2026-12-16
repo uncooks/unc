@@ -781,3 +781,53 @@ export async function finishRemoteFence(
     throw new CoverageChangedError();
   return pinned.nowMs;
 }
+
+/** Setup-shaped reads do not depend on the held project's online visibility.
+ * Only the upgrade checkpoint can authorize use of these candidates. */
+export async function upgradeCandidates(
+  db: AppDbOrTx,
+  routes: readonly (SetupRequest & { forgeRepoId: string | null })[],
+) {
+  if (!routes.length) return [];
+  const rows = await readRows(
+    db,
+    routes.map((r) => ({
+      accountId: r.accountId,
+      projectId: r.projectId,
+      forgeRepoId: r.forgeRepoId ?? undefined,
+      repoUrl: effectiveGitRepoUrl(r.repoUrl),
+    })),
+    false,
+  );
+  return routes.map((route, idx) => {
+    const matches = rows
+      .filter((r) => r.idx === idx && r.integrationId)
+      .sort((a, b) => b.specificity - a.specificity);
+    const candidates = matches.map((row) => {
+      const { accountId, projectId, provider, repoUrl, forgeRepoId } = row;
+      const selection = eligible(
+        row,
+        {
+          accountId,
+          projectId,
+          provider,
+          repoUrl,
+          forgeRepoId,
+          remoteId: null,
+          defaultBranch: null,
+        },
+        "held_signing",
+        true,
+      );
+      return {
+        id: row.integrationId,
+        native: row.kind !== "pat",
+        rank: row.specificity,
+        selection: selection?.anchor.forgeRepoId === route.forgeRepoId ? selection : null,
+      };
+    });
+    const native = candidates.filter((c) => c.native);
+    const top = native.length ? native.filter((c) => c.rank === native[0]?.rank) : candidates;
+    return { candidates, selected: top.length === 1 ? top[0]?.selection : null };
+  });
+}

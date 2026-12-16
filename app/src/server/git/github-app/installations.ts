@@ -3,7 +3,7 @@ import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { forgeOAuthEndpoints } from "@/server/auth/forge-oauth-endpoints";
 import type { GithubAppCoverageEntry } from "@/server/db/json-types";
-import { publicFetch } from "@/server/network/public-fetch";
+import { publicFetch, fencedSend, type SendFence } from "@/server/network/public-fetch";
 import { getForgeTokenMinter, type ForgeTokenMinter } from "../forge-token-minter";
 import type { ObserverHooks } from "../observer-scan";
 import { repositoryCoordinates } from "../repo-url";
@@ -56,6 +56,7 @@ export class GithubPartialRepositoryListError extends GithubOperationFailedError
 
 export interface GithubInstallationsDeps {
   minter?: ForgeTokenMinter;
+  fence?: SendFence;
   /** User- and installation-token requests. Defaults to `publicFetch` with forge limits. */
   fetch?: FetchImpl;
   apiOrigin?: string;
@@ -96,16 +97,19 @@ async function paginate<T>(input: {
     let response: Response;
     let text: string;
     try {
-      response = await fetchImpl(url, {
-        method: "GET",
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${input.token}`,
-          "x-github-api-version": "2022-11-28",
-        },
-        signal: input.signal,
-        redirect: "error",
-      });
+      const endpoint: string = url;
+      const send = () =>
+        fetchImpl(endpoint, {
+          method: "GET",
+          headers: {
+            accept: "application/vnd.github+json",
+            authorization: `Bearer ${input.token}`,
+            "x-github-api-version": "2022-11-28",
+          },
+          signal: input.signal,
+          redirect: "error",
+        });
+      response = input.deps.fence ? await fencedSend(input.deps.fence, send) : await send();
       if (input.single && !response.ok) {
         void response.body?.cancel().catch(() => undefined);
         text = "";
@@ -230,7 +234,7 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
-  observer?: ObserverHooks,
+  observer?: Pick<ObserverHooks, "beginEnumeration" | "observe">,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -238,7 +242,10 @@ async function listInstallationRepositoryObjects(
     token = (
       await (deps.minter ?? getForgeTokenMinter()).mintInstallationToken(
         installationId,
-        { permissions: COVERAGE_TOKEN_PERMISSIONS },
+        {
+          permissions: COVERAGE_TOKEN_PERMISSIONS,
+          ...(deps.fence ? { mintFence: deps.fence, fresh: true } : {}),
+        },
         signal,
       )
     ).token;
@@ -334,7 +341,7 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
-  observer?: ObserverHooks,
+  observer?: Pick<ObserverHooks, "beginEnumeration" | "observe">,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
     (await listInstallationRepositoryObjects(installationId, deps, observations, observer)).map(

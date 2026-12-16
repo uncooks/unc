@@ -1,3 +1,5 @@
+import { checkpoint, observerKey, serializeUpgrade } from "./upgrade-checkpoint";
+import { observerInventory } from "./observer-inventory";
 import { isDeepStrictEqual } from "node:util";
 import { upgradeRun, type UpgradeScope } from "../runtime/maintenance";
 import type { RuntimeCommandBody } from "../runtime/protocol";
@@ -198,7 +200,8 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
 }
 export type UpgradeInput = NonNullable<Awaited<ReturnType<typeof upgradeInput>>>;
 
-export async function lockedAttempt(tx: Tx, scope: UpgradeScope) {
+export async function lockedAttempt(tx: Tx, scope: UpgradeScope, lateConflict = false) {
+  await serializeUpgrade(tx);
   const [row] = await tx
     .select()
     .from(instanceSettings)
@@ -219,10 +222,19 @@ export async function lockedAttempt(tx: Tx, scope: UpgradeScope) {
     scope.source !== input.source.kind ||
     scope.forgeRepoId !== input.forgeRepoId ||
     !state.until ||
-    state.until <= (await observerClock(tx))
+    (!lateConflict && state.until <= (await observerClock(tx)))
   )
     throw new CoverageChangedError();
-  return { input, state, project };
+  const record = await checkpoint(tx, receipt);
+  const owner = record.owners.find((o) => o.id === project.id);
+  if (!owner || !isDeepStrictEqual(owner.current, input.source) || !!owner.moved !== !!state.moved)
+    throw new CoverageChangedError();
+  if (owner.moved) {
+    const row = (await observerInventory(tx, true)).observers.find((a) => a.id === state.moved);
+    if (!row || hashTaskStatePayload(observerKey(row)) !== owner.moved)
+      throw new CoverageChangedError();
+  }
+  return { input, state, project, receipt };
 }
 
 export async function assertUpgradeDispatch(

@@ -14,7 +14,8 @@ import {
 import { runObserverAction } from "@/server/git/observer-scan";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { migrateStoppedGit } from "@/server/git/upgrade-convert";
-import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
+import { verifyUpgradeClearance } from "@/server/git/upgrade-clearance";
+import { startUpgradeVerification, verifyUpgradeConnections } from "@/server/git/upgrade-verify";
 import { installUpgradeHold, maintenanceHttp } from "@/server/runtime/maintenance";
 import { startScheduler } from "@/server/scheduler/runner";
 import * as remoteConnection from "@/server/git/remote-connection";
@@ -4314,6 +4315,139 @@ describePostgres("project remote storage", () => {
     }
   }, 120_000);
 
+  it("rechecks an existing PAT through the maintenance relay without adding a grant", async () => {
+    const { db } = first;
+    await first.query("delete from instance_settings where key='git_upgrade'");
+    const pat = await seedGithubPat([
+      { repoUrl: root.repoUrl, repoUrlKey: "github.com/team/repo", forgeRepoId: "42", verifiedAt },
+    ]);
+    await first.query(
+      `update account_integrations set config=jsonb_set(config,'{owner,login}','"member"') where id=$1`,
+      [pat.id],
+    );
+    const baseline = await db.transaction(migrateStoppedGit);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    setTestDb(db);
+    try {
+      installUpgradeHold(baseline.run);
+      const replica = await activationReplica({});
+      try {
+        await replica.scan(async () => {
+          const stop = startUpgradeVerification(db);
+          try {
+            await stop.initial;
+          } finally {
+            stop();
+          }
+          return {};
+        });
+        expect(replica.ops).toEqual([
+          { type: "verifyGitPatRepository", expectedRepositoryId: "42", cutoverExpiry: true },
+        ]);
+        const proof = await db.transaction(async (tx) =>
+          verifyUpgradeClearance(tx, {
+            baseline,
+            holds: (await tx.select().from(projects).orderBy(projects.id)).flatMap((p) =>
+              p.gitUpgrade ? [{ id: p.id, git_upgrade: p.gitUpgrade }] : [],
+            ),
+          }),
+        );
+        expect(proof).not.toBeNull();
+        expect(
+          await first.query(
+            "select project_id from account_integration_projects where account_integration_id=$1",
+            [pat.id],
+          ),
+        ).toEqual([]);
+      } finally {
+        await replica.close();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      setTestDb(null);
+    }
+  }, 120000);
+
+  it("observes then signs through the maintenance socket owner on automatic reconnect", async () => {
+    const { db } = first;
+    const origin = "http://forge.example:444";
+    const repoUrl = origin + "/Team/Repo.git";
+    const effective = "https://forge.example:444/Team/Repo.git";
+    await first.query("delete from instance_settings where key='git_upgrade'");
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...repo, gitProvider: "gitlab", repoUrl, origin }),
+    );
+    await seedGitlabBot(db, {
+      ...owner,
+      host: "forge.example:444",
+      memberships: [
+        {
+          kind: "project",
+          path: "team/repo",
+          accessLevel: 40,
+          projectId: "42",
+          membershipExpiresAt: null,
+        },
+      ],
+      grants: [owner.projectId],
+    });
+    await db.insert(remoteBranchRules).values({
+      projectId: owner.projectId,
+      remoteId: remote.id,
+      branch: "policy/exact",
+      forgeRepoId: "42",
+      requiresSignedCommits: true,
+      checkedAt: legacyAffirmative.checkedAt,
+    });
+    const baseline = await db.transaction(migrateStoppedGit);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    setTestDb(db);
+    const start = async () => {
+      const stop = startUpgradeVerification(db);
+      try {
+        await stop.initial;
+      } finally {
+        stop();
+      }
+      return {};
+    };
+    const proof = () =>
+      db.transaction(async (tx) =>
+        verifyUpgradeClearance(tx, {
+          baseline,
+          holds: (await tx.select().from(projects).orderBy(projects.id)).flatMap((p) =>
+            p.gitUpgrade ? [{ id: p.id, git_upgrade: p.gitUpgrade }] : [],
+          ),
+        }),
+      );
+    try {
+      installUpgradeHold(baseline.run);
+      await start();
+      expect(await proof()).toBeNull();
+      const replica = await activationReplica({}, undefined, effective);
+      try {
+        replica.setRule(false);
+        await replica.scan(start);
+        expect(replica.ops.map((o) => o.type)).toEqual([
+          "gitlabBotIdentity",
+          "gitlabBotCoverage",
+          "branch_rules",
+        ]);
+        expect(replica.signingUrls).toEqual([effective]);
+        expect(await proof()).not.toBeNull();
+        expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", "127.0.0.1")).toBe(false);
+        expect(runtimeConnections.readyRuntimeSessions()).toHaveLength(0);
+      } finally {
+        await replica.close();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      setTestDb(null);
+    }
+  }, 120000);
+
   function activationReply(op: ProviderOperation, observed: boolean | null) {
     switch (op.type) {
       case "verifyGitPatRepository":
@@ -4474,6 +4608,9 @@ describePostgres("project remote storage", () => {
           await client.close();
           await transport.close();
         }
+      },
+      setRule(value: boolean) {
+        observed = value;
       },
       activate(required: boolean | null, steal = false) {
         stealReservation = steal;

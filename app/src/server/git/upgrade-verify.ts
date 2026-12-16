@@ -1,3 +1,12 @@
+import { scanObserver } from "./upgrade-observe";
+import { signUpgrade } from "./upgrade-clearance";
+import {
+  creditConnection,
+  boundedReads,
+  checkpoint,
+  saveCheckpoint,
+  serializeUpgrade,
+} from "./upgrade-checkpoint";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -25,7 +34,7 @@ import {
 } from "./pat-verification";
 import { planPat } from "./backfill-pat";
 import { verifiedPatCoverage } from "./pat-storage";
-import { requireEvidence, type Evidence, type Tx } from "./backfill-evidence";
+import { BackfillBlock, requireEvidence, type Evidence, type Tx } from "./backfill-evidence";
 import { planForgeAdoption } from "./backfill-forge";
 import { GitProviderError } from "./errors";
 
@@ -233,7 +242,11 @@ async function settlePat(
 }
 
 async function finish(tx: Tx, scope: UpgradeScope, result: Outcome, start: number, at: number) {
-  const { state, project, input } = await lockedAttempt(tx, scope);
+  const { state, project, input, receipt } = await lockedAttempt(
+    tx,
+    scope,
+    result.status === "conflict",
+  );
   const { accountId, projectId, remote, forgeRepoId } = input;
   delete state.mint;
   delete state.attempt;
@@ -290,6 +303,7 @@ async function finish(tx: Tx, scope: UpgradeScope, result: Outcome, start: numbe
     state.source = final.source;
     state.until = result.deadline;
     state.verifiedAt = at;
+    await creditConnection(tx, receipt, projectId, input.source, state);
   }
   await save(tx, projectId, state);
   const now = await observerClock(tx);
@@ -326,9 +340,12 @@ async function verifyOne(
   id: string,
   accountId: string,
   ready: boolean,
+  renew: boolean,
 ) {
   const start = performance.now();
   const claim = await db.transaction(async (tx) => {
+    await serializeUpgrade(tx);
+    const c = await checkpoint(tx, receipt);
     const project = await lockUpgradeOwner(tx, accountId, id, receipt.issuer);
     const state = project.gitUpgrade;
     if (
@@ -342,7 +359,9 @@ async function verifyOne(
     if (
       (state.status === "checking" || state.status === "retry") &&
       state.until &&
-      state.until > at
+      // Do not reclaim while a final 20s read can still deliver a
+      // contradiction via the authenticated ACK waiter. No credit extension.
+      state.until + (state.status === "checking" ? 60_000 : 0) > at
     )
       return;
     const input = await upgradeInput(tx, project, state.moved);
@@ -362,9 +381,14 @@ async function verifyOne(
       state.verifiedAt &&
       at >= state.verifiedAt &&
       state.until &&
-      state.until > at
+      state.until > at &&
+      (!renew || !ready || !!c.signing)
     )
       return;
+    if (c.signing) {
+      c.signing = null;
+      await saveCheckpoint(tx, c);
+    }
     delete state.attempt;
     delete state.mint;
     delete state.verifiedAt;
@@ -415,7 +439,7 @@ async function verifyOne(
 }
 
 let reportedRun: string | undefined;
-export async function verifyUpgradeConnections(db: AppDb) {
+export async function verifyUpgradeConnections(db: AppDb, renew = false) {
   const receipt = await checkUpgrade(db);
   if (!receipt.converted || receipt.run !== upgradeRun()) return;
   if (reportedRun !== receipt.run) {
@@ -431,40 +455,99 @@ export async function verifyUpgradeConnections(db: AppDb) {
     .select({ id: projects.id, accountId: projects.accountId, state: projects.gitUpgrade })
     .from(projects)
     .where(sql`${projects.gitUpgrade} is not null`);
-  for (const { id, accountId, state } of rows) {
-    if (!state) continue;
+  rows.sort((a, b) => (a.state?.until ?? 0) - (b.state?.until ?? 0));
+  await boundedReads(rows, async ({ id, accountId, state }) => {
+    if (!state) return;
     if (!state.source || state.status === "denied" || state.status === "conflict") {
       report(id, state);
-      continue;
+      return;
     }
     try {
-      await verifyOne(db, receipt, id, accountId, ready);
+      await verifyOne(db, receipt, id, accountId, ready, renew);
       if (!last.has(id)) report(id, state);
     } catch {
       report(id, state, "retry");
     }
-  }
+  });
+}
+
+async function startupPass(db: AppDb) {
+  const receipt = await checkUpgrade(db);
+  if (!receipt.converted || receipt.run !== upgradeRun()) return;
+  const phase = await db.transaction(async (tx) => {
+    await serializeUpgrade(tx);
+    const c = await checkpoint(tx, receipt);
+    const at = await observerClock(tx);
+    const pass = c.signing;
+    if (pass && pass.until > at) {
+      if (pass.complete === null) return { wait: 15000 };
+      const due = Math.min(pass.until, Math.max(pass.complete + 5000, pass.until - 30000));
+      if (at < due) return { wait: due - at };
+    }
+    if (pass) {
+      c.signing = null;
+      await saveCheckpoint(tx, c);
+    }
+    const holds = await tx
+      .select({ state: projects.gitUpgrade })
+      .from(projects)
+      .where(sql`${projects.gitUpgrade} is not null`);
+    const expiring =
+      holds.some(
+        ({ state }) => state?.status === "verified" && state.until && state.until <= at + 30000,
+      ) || c.scans.some((s) => s.proof && s.proof.until <= at + 30000);
+    return {
+      renew: !!pass || expiring,
+      ids: c.scans.sort((a, b) => (a.proof?.until ?? 0) - (b.proof?.until ?? 0)).map((s) => s.id),
+    };
+  });
+  if (phase.wait !== undefined) return phase.wait;
+  await verifyUpgradeConnections(db, phase.renew);
+  if (
+    !readyRuntimeSessions(receipt.run).length &&
+    (receipt.observers.length || receipt.projects.length)
+  )
+    return;
+  await boundedReads(phase.ids, async (id) => {
+    try {
+      await scanObserver(db, id, phase.renew);
+    } catch {
+      console.warn("[git-upgrade] Observer unavailable; held for retry.");
+    }
+  });
+  const delay = await signUpgrade(db);
+  if (delay === null)
+    console.warn(
+      "[git-upgrade] Observer or signing evidence incomplete; operations remain disabled.",
+    );
+  return delay;
 }
 
 export function startUpgradeVerification(db: AppDb) {
-  let running = false;
-  const tick = () => {
-    if (running) return;
-    running = true;
-    void verifyUpgradeConnections(db)
-      .catch(() => {
-        console.warn(
-          "[git-upgrade] Check the matched database and issuer; verification will retry.",
-        );
-      })
-      .finally(() => {
-        running = false;
-      });
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const tick = async () => {
+    let delay: number | null | undefined;
+    try {
+      delay = await startupPass(db);
+    } catch (error) {
+      console.warn(
+        error instanceof BackfillBlock
+          ? "[git-upgrade] Original access or signing evidence incomplete; operations remain disabled."
+          : "[git-upgrade] Check the matched database and issuer; verification will retry.",
+      );
+    }
+    if (!stopped) {
+      timer = setTimeout(() => void tick(), Math.max(1000, Math.min(delay ?? 15000, 15000)));
+      timer.unref();
+    }
   };
-  tick();
-  const timer = setInterval(tick, 15_000);
-  timer.unref();
-  return () => {
-    clearInterval(timer);
-  };
+  const initial = tick();
+  return Object.assign(
+    () => {
+      stopped = true;
+      clearTimeout(timer);
+    },
+    { initial },
+  );
 }

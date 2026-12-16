@@ -1,0 +1,463 @@
+import { and, eq, sql } from "drizzle-orm";
+import { hashTaskStatePayload as hash } from "@/server/task-state/payload-hash";
+import { accountIntegrations, secrets, accountKeys } from "@/server/db/schema";
+import {
+  githubAppInstallationConfigSchema,
+  gitlabBotConfigSchema,
+  gitPatConfigSchema,
+  gitPatCoverageSchema,
+} from "@/server/db/json-types";
+import type { AppDb } from "@/server/db/client";
+import { getEnvelopeWithIdentity, SECRET_NAMES } from "../kbs/secrets-store";
+import type { RepositoryObservation, RuntimeCommandBody } from "../runtime/protocol";
+import { withMaintenanceRead, type maintenanceRead } from "../runtime/maintenance";
+import { requireEvidence, type Tx } from "./backfill-evidence";
+import { checkUpgrade } from "./upgrade-state";
+import {
+  serializeUpgrade,
+  checkpoint,
+  checkCustody,
+  saveCheckpoint,
+  type Clearance,
+  type ScanAttempt,
+} from "./upgrade-checkpoint";
+import { observerClock, observerInventory, type Observer } from "./observer-inventory";
+import { matchesRepositoryRoute } from "./repository-conflict";
+import { GitProviderError } from "./errors";
+import { RuntimeRequiredError } from "./runtime-required";
+import {
+  requirePatRepositories,
+  verifyPatRepositories,
+  GIT_PAT_PROOF_TTL_MS,
+} from "./pat-verification";
+import { gitlabHostOps, probeGitlabBot, unsavedBotCredential } from "./gitlab-bot/host-ops";
+import { getForgeTokenMinter } from "./forge-token-minter";
+import { freshInstallationPermissions } from "./github-app/capabilities";
+import { hasPushPermissions } from "./github-app/operation-permissions";
+import {
+  GithubPartialRepositoryListError,
+  listInstallationRepositories,
+} from "./github-app/installations";
+
+export type AutomaticScope = Exclude<
+  NonNullable<ReturnType<typeof maintenanceRead>>,
+  { kind: "upgrade" }
+>;
+export async function lockedEvidence(tx: Tx) {
+  await serializeUpgrade(tx);
+  const base = await checkUpgrade(tx);
+  const c = await checkpoint(tx, base);
+  const live = await observerInventory(tx, true);
+  await checkCustody(tx, c, live, base);
+  return { c, live, base };
+}
+
+export function dutyScope(c: Clearance, id: string) {
+  return hash([c.baseline, c.inventory, id]);
+}
+async function credential(tx: Tx, o: Observer) {
+  const [row] = await tx.select().from(accountIntegrations).where(eq(accountIntegrations.id, o.id));
+  requireEvidence(row && row.accountId === o.accountId && !row.healthError, "observer owner", o.id);
+  if (o.provider === "github_app")
+    return { provider: o.provider, config: githubAppInstallationConfigSchema.parse(row.config) };
+  const identity = {
+    scope: "account" as const,
+    scopeId: o.id,
+    name: o.provider === "git_pat" ? SECRET_NAMES.gitPatToken : SECRET_NAMES.gitlabBotToken,
+  };
+  const stored = await getEnvelopeWithIdentity(tx, identity, { exactTimestamp: true });
+  const [slot] = await tx
+    .select({ last4: secrets.last4 })
+    .from(secrets)
+    .innerJoin(
+      accountKeys,
+      and(eq(accountKeys.id, secrets.kid), eq(accountKeys.accountId, secrets.accountId)),
+    )
+    .where(
+      and(
+        eq(secrets.accountId, o.accountId),
+        eq(secrets.id, stored?.secretId ?? ""),
+        sql`${accountKeys.status} in ('active','retiring') and ${accountKeys.retireRequestedAt} is null`,
+      ),
+    );
+  requireEvidence(stored && slot, "missing observer slot", o.id);
+  const token = { envelope: stored.envelope, last4: slot.last4 };
+  if (o.provider === "gitlab_bot")
+    return { provider: o.provider, config: gitlabBotConfigSchema.parse(row.config), token };
+  const config = gitPatConfigSchema.parse(row.config);
+  requireEvidence(
+    config.verifiedSecret?.id === stored.secretId &&
+      config.verifiedSecret.updatedAt === stored.secretUpdatedAt,
+    "unverified PAT",
+    o.id,
+  );
+  return {
+    provider: o.provider,
+    config,
+    token,
+    coverage: gitPatCoverageSchema.parse(row.coverage),
+  };
+}
+
+async function activeScan(tx: Tx, run: string, attempt: string) {
+  const { c, live } = await lockedEvidence(tx);
+  const p = c.pending.find((a) => a.attempt === attempt);
+  const o = live.observers.find((a) => a.id === p?.id);
+  requireEvidence(
+    c.run === run && p && !p.replaced && o && p.until > (await observerClock(tx)),
+    "stale scan",
+    "observer",
+  );
+  return { o, auth: await credential(tx, o) };
+}
+
+export async function assertScanSend(
+  tx: Tx,
+  scope: Extract<AutomaticScope, { kind: "observer" }>,
+  command: Extract<RuntimeCommandBody, { type: "ProviderOp" }>,
+) {
+  const { o, auth } = await activeScan(tx, scope.runId, scope.automatic ?? "");
+  requireEvidence(
+    auth.provider !== "github_app" &&
+      auth.provider === scope.provider &&
+      o.accountId === scope.accountId &&
+      o.id === scope.integrationId &&
+      o.accessRevision === scope.accessRevision &&
+      o.lifecycleRevision === scope.lifecycleRevision &&
+      hash(auth.token.envelope) === hash(command.token),
+    "wrong observer",
+    o.id,
+  );
+  const op = command.op;
+  if (auth.provider === "git_pat") {
+    requireEvidence(
+      op.type === "verifyGitPatRepository" &&
+        command.provider === auth.config.provider &&
+        auth.coverage.some(
+          (r) => r.repoUrl === command.repoUrl && r.forgeRepoId === op.expectedRepositoryId,
+        ),
+      "wrong PAT route",
+      o.id,
+    );
+  } else
+    requireEvidence(
+      command.repoUrl === "https://" + auth.config.host &&
+        (op.type === "gitlabBotIdentity" ||
+          (op.type === "gitlabBotCoverage" && op.userId === auth.config.botUserId)),
+      "wrong bot route",
+      o.id,
+    );
+}
+
+function lose(c: Clearance, p: ScanAttempt) {
+  const scan = c.scans.find((s) => s.id === p.id);
+  if (!scan) return;
+  // A probe that predates conclusive loss cannot recover it.
+  for (const other of c.pending) if (other.id === p.id) other.replaced = true;
+  scan.unknown = [...new Set([...scan.unknown, ...p.routes])];
+  scan.proof = null;
+  c.signing = null;
+}
+
+async function reserve(tx: Tx, id: string, renew: boolean) {
+  const { c, live, base } = await lockedEvidence(tx);
+  const scan = c.scans.find((s) => s.id === id);
+  const o = live.observers.find((r) => r.id === id);
+  requireEvidence(scan && o, "missing duty", id);
+  const at = await observerClock(tx);
+  if (c.signing && c.signing.until > at && (!c.signing.complete || c.signing.complete + 5000 > at))
+    return;
+  for (const p of c.pending.filter((p) => p.drain <= at)) lose(c, p);
+  c.pending = c.pending.filter((p) => p.drain > at);
+  if (
+    scan.conflicts.length ||
+    c.pending.some((p) => p.id === id && !p.replaced && p.until > at) ||
+    (!renew && scan.proof && scan.proof.until > at)
+  ) {
+    await saveCheckpoint(tx, c);
+    return;
+  }
+  // A replacement may recover a pending route only with a positive match.
+  // Keep the older waiter itself until its authenticated drain settles.
+  for (const old of c.pending.filter((p) => p.id === id)) lose(c, old);
+  requireEvidence(o.provider !== "github_app" || base.issuer, "missing App issuer", id);
+  const auth = await credential(tx, o);
+  const uses = c.inventory.uses.filter((u) => u.id === id);
+  const budget = o.provider === "github_app" ? 90_000 : GIT_PAT_PROOF_TTL_MS;
+  const until = Math.min(
+    at + budget,
+    o.provider === "github_app" ? Infinity : (o.expires ?? Infinity),
+  );
+  requireEvidence(until > at, "expired observer", id);
+  const p = {
+    id,
+    attempt: crypto.randomUUID(),
+    at,
+    until,
+    // A final 110s bot traversal can still own the authenticated ACK
+    // waiter (35s grace) after the caller stops awaiting the scan.
+    drain: until + 155_000,
+    replaced: false,
+    routes: o.candidates.map((r) => r.id),
+  };
+  c.pending.push(p);
+  scan.proof = null;
+  c.signing = null;
+  await saveCheckpoint(tx, c);
+  return { p, o, auth, uses, run: c.run };
+}
+
+type Reservation = NonNullable<Awaited<ReturnType<typeof reserve>>>;
+async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
+  let accounted = true;
+  let complete = false;
+  let rows: readonly RepositoryObservation[] = [];
+  let deadline = p.at + GIT_PAT_PROOF_TTL_MS;
+  const limit = (v?: string | null) => {
+    if (v != null) deadline = Math.min(deadline, Date.parse(v));
+  };
+  const { id, accountId, accessRevision, lifecycleRevision } = o;
+  const enumerate = () => {
+    accounted = false;
+  };
+  try {
+    requireEvidence(
+      uses.every((u) => u.valid),
+      "invalid use",
+      id,
+    );
+    if (auth.provider === "github_app") {
+      const { config } = auth;
+      const cached = freshInstallationPermissions(config.capabilities, p.at);
+      const installation = Number(o.externalId);
+      requireEvidence(
+        !config.suspendedAt &&
+          Number.isSafeInteger(installation) &&
+          installation > 0 &&
+          String(installation) === o.externalId &&
+          (!uses.length || !cached || hasPushPermissions(cached)),
+        "installation denied",
+        id,
+      );
+      const fence = (send: () => void) =>
+        db.transaction(async (tx) => {
+          await activeScan(tx, run, p.attempt);
+          send();
+        });
+      const signal = AbortSignal.timeout(90_000);
+      const target = await getForgeTokenMinter().getInstallation(installation, signal, fence);
+      requireEvidence(
+        target?.id === installation &&
+          target.suspendedAt === null &&
+          target.suspensionExplicit !== false &&
+          target.targetLogin === config.targetLogin &&
+          target.targetType === config.targetType &&
+          target.permissions &&
+          (!uses.length || hasPushPermissions(target.permissions)),
+        "installation changed",
+        id,
+      );
+      const observations: RepositoryObservation[] = [];
+      await listInstallationRepositories(installation, { signal, fence }, observations, {
+        beginEnumeration: enumerate,
+        observe: () => {
+          accounted = true;
+          return Promise.resolve();
+        },
+      });
+      rows = observations;
+      accounted = true;
+      complete = uses.every((u) =>
+        o.candidates.some(
+          (r) =>
+            r.id === u.route &&
+            rows.some((v) => matchesRepositoryRoute(r, v) && r.forgeRepoId === v.repoId),
+        ),
+      );
+    } else {
+      limit(o.expires === null ? null : new Date(o.expires).toISOString());
+      await withMaintenanceRead(
+        {
+          kind: "observer",
+          provider: auth.provider,
+          accountId,
+          accessRevision,
+          lifecycleRevision,
+          integrationId: id,
+          automatic: p.attempt,
+          runId: run,
+        },
+        async () => {
+          if (auth.provider === "gitlab_bot") {
+            const { config } = auth;
+            const ops = gitlabHostOps(db, {
+              accountId,
+              host: config.host,
+              credential: {
+                ...unsavedBotCredential(auth.token.envelope),
+                coverageFence: { integrationId: id, accessRevision, lifecycleRevision },
+              },
+            });
+            const identity = await ops.identity();
+            requireEvidence(
+              identity.bot && identity.userId === config.botUserId,
+              "bot changed",
+              id,
+            );
+            limit(identity.tokenExpiresAt);
+            enumerate();
+            const result = await probeGitlabBot(
+              { ...ops, identity: () => Promise.resolve(identity) },
+              (observations, ok) => {
+                rows = observations;
+                accounted = !!ok;
+              },
+              true,
+            );
+            accounted = true;
+            limit(result.tokenExpiresAt);
+            complete =
+              (!uses.length || !!result.canPush) &&
+              uses.every((u) => {
+                const route = o.candidates.find((r) => r.id === u.route);
+                const grants = result.namespaces.filter(
+                  (n) => n.kind === u.kind && n.path === u.path,
+                );
+                const [grant] = grants;
+                if (
+                  !grant ||
+                  grants.length !== 1 ||
+                  grant.accessLevel < 30 ||
+                  grant.membershipExpiresAt === undefined ||
+                  !route ||
+                  (grant.kind === "project" && grant.projectId !== route.forgeRepoId)
+                )
+                  return false;
+                limit(grant.membershipExpiresAt);
+                return true;
+              });
+          } else {
+            const { config, coverage, token } = auth;
+            const { repositories, origin } = requirePatRepositories(
+              config.provider,
+              coverage.map((r) => r.repoUrl),
+              config.origin,
+            );
+            enumerate();
+            const result = await verifyPatRepositories(db, {
+              accountId,
+              token,
+              gitProvider: config.provider,
+              origin,
+              repositories,
+              retained: coverage,
+              refresh: { knownTokenExpiry: config.expiresAt },
+              held: [],
+              start: performance.now(),
+              verifiedAt: new Date(p.at),
+            });
+            rows = result.repositoryObservations;
+            accounted = rows.length === repositories.length;
+            if ("proof" in result) {
+              limit(result.proof.expiresAt);
+              for (const r of result.proof.coverage) limit(r.membershipExpiresAt);
+              complete = accounted && hash(result.proof.owner) === hash(config.owner);
+            }
+          }
+        },
+      );
+    }
+  } catch (error) {
+    if (error instanceof GithubPartialRepositoryListError) {
+      rows = error.repositoryObservations;
+      accounted = error.accounted;
+    }
+    if (
+      auth.provider === "gitlab_bot" &&
+      (error instanceof RuntimeRequiredError ||
+        (error instanceof GitProviderError && !error.wireProvider)) &&
+      error.mutationUnsent
+    )
+      accounted = true;
+  }
+  return { rows, accounted, complete, deadline };
+}
+
+// Accounting and contradictions commit together. Only the current reservation
+// may earn credit; replaced replies can still add a veto before handoff.
+async function settle(
+  tx: Tx,
+  { p, o, run }: Reservation,
+  result: Awaited<ReturnType<typeof collect>>,
+) {
+  await serializeUpgrade(tx);
+  const base = await checkUpgrade(tx);
+  const c = await checkpoint(tx, base);
+  const live = await observerInventory(tx, true);
+  const current = live.observers.find((a) => a.id === p.id);
+  requireEvidence(
+    current &&
+      current.binding === o.binding &&
+      current.generation === o.generation &&
+      hash(current.candidates) === hash(o.candidates),
+    "observer changed",
+    p.id,
+  );
+  const scan = c.scans.find((s) => s.id === p.id);
+  const pending = c.pending.find((s) => s.attempt === p.attempt);
+  if (!pending || !scan || c.run !== run) return;
+  const at = await observerClock(tx);
+  const seen: string[] = [];
+  for (const route of o.candidates) {
+    for (const row of result.rows) {
+      if (!matchesRepositoryRoute(route, row)) continue;
+      if (route.forgeRepoId !== row.repoId) {
+        if (!scan.conflicts.includes(route.id)) scan.conflicts.push(route.id);
+        scan.proof = null;
+        c.signing = null;
+      } else seen.push(route.id);
+    }
+  }
+  if (!result.accounted || at >= p.drain) lose(c, p);
+  const latest = c.pending.filter((s) => s.id === p.id).at(-1)?.attempt === p.attempt;
+  c.pending = c.pending.filter((s) => s.attempt !== p.attempt);
+  if (
+    latest &&
+    !pending.replaced &&
+    result.accounted &&
+    result.complete &&
+    !scan.conflicts.length &&
+    at >= p.at &&
+    at < p.until &&
+    at < result.deadline
+  ) {
+    scan.unknown = scan.unknown.filter((r) => !seen.includes(r));
+    if (!scan.unknown.length)
+      scan.proof = {
+        attempt: p.attempt,
+        at: p.at,
+        until: result.deadline,
+        scope: dutyScope(c, p.id),
+        seen,
+      };
+  }
+  await saveCheckpoint(tx, c);
+}
+
+export async function scanObserver(db: AppDb, id: string, renew: boolean) {
+  const job = await db.transaction((tx) => reserve(tx, id, renew));
+  if (!job) return;
+  const result = collect(db, job).then((r) => db.transaction((tx) => settle(tx, job, r)));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      result,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, job.p.until - job.p.at);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

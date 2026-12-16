@@ -1,3 +1,4 @@
+import { checkpoint, freezeClearance } from "./upgrade-checkpoint";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -241,7 +242,11 @@ export async function migrateStoppedGit(tx: Tx) {
     .select()
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "git_upgrade"));
-  if (existing) return checkUpgrade(tx);
+  if (existing) {
+    const base = await checkUpgrade(tx);
+    if (base.converted) await checkpoint(tx, base);
+    return base;
+  }
   const run = randomUUID();
   const database = await databaseIdentity(tx);
   const all = (await pendingWork(tx, sql.empty(), true)).rows;
@@ -317,6 +322,7 @@ export async function migrateStoppedGit(tx: Tx) {
       result.projects.push(id);
       result.inventory.push(holdDigest(state));
     }
+    await freezeClearance(tx, result, live);
     requireEvidence(isDeepStrictEqual(rules, await signing(tx)), "signing changed", "database");
   }
   await tx.insert(instanceSettings).values({ key: "git_upgrade", value: result });
