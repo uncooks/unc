@@ -1,3 +1,4 @@
+import { runningCiPredicate } from "./owners";
 import { agentExecutionStatusSql } from "./agent-execution-status";
 import { agentSlotWaitingSql } from "./agent-slot-wait";
 import { taskHasSucceededWakeCandidateSql } from "@/server/engine/spawn-owner-query";
@@ -324,6 +325,15 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
   INNER JOIN projects handoff_project ON handoff_project.id = tasks.project_id
   CROSS JOIN LATERAL (
     SELECT h.head_sha, CASE
+      WHEN h.provider='gitlab' AND (
+        handoff_pr.ref_data->>'ci_gitlab_scope' IN ('success','running')
+        OR (h.covered_demand_revision=h.demand_revision AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
+          WHERE w->>'prNumber'=handoff_pr.pr_number::text
+            AND w->>'coveredMrId'=handoff_pr.ref_data->>'providerId'
+            AND w->>'status' IN ('passed','empty','failed','cancelled')
+        ))
+      ) THEN NULL
       WHEN h.last_outcome = 'failed' AND EXISTS (
         SELECT 1 FROM integration_inbox_deliveries handoff_delivery
         WHERE handoff_delivery.id = h.outcome_delivery_id
@@ -580,10 +590,7 @@ export function taskEntityRecomputeSelect(selection: TaskEntityRecomputeSelectio
             SELECT 1 FROM artifacts
             WHERE artifacts.task_id = tasks.id
               AND artifacts.type = 'pr'
-              AND jsonb_path_exists(
-                artifacts.ref_data,
-                '$.keyvalue() ? (((@.key like_regex "^ci_") && !(@.key like_regex "_err$") && @.value == "running") || (@.key == "merge_conflict" && @.value == "checking"))'
-              )
+              AND ${runningCiPredicate}
           )`,
         }
       : {}),

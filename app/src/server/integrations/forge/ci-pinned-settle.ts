@@ -229,6 +229,19 @@ async function apply(
         // ciRun has one numeric clock, while the badge covers every proven
         // branch job plus this MR (including pipeline-only failures).
         const status = aggregateCiOutcome(sample.items);
+        const diagnostics =
+          status === "failed"
+            ? sample.settlements.flatMap((s) =>
+                s.kind === "completed"
+                  ? s.failed.map((name) => s.errorByCheck?.[name] ?? name)
+                  : [],
+              )
+            : [];
+        const failures = diagnostics.length
+          ? diagnostics
+          : sample.items
+              .filter((i) => CI_FAILED_CONCLUSIONS.has(i.conclusion ?? ""))
+              .map((i) => i.name);
         await updateWebhookArtifactInTransaction(
           tx,
           artifact,
@@ -239,8 +252,12 @@ async function apply(
                 Object.entries(data).filter(([key]) => !isCiRefDataKey(key)),
               );
             }
+            const next = { ...data };
+            delete next.ci_gitlab_scope_err;
+            if (status === "failed" && failures.length)
+              next.ci_gitlab_scope_err = [...new Set(failures)].join("\n");
             return {
-              ...data,
+              ...next,
               ci_gitlab_scope:
                 status === "passed"
                   ? "success"

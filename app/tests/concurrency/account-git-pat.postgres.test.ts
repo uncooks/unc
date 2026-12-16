@@ -3429,7 +3429,14 @@ describePostgres("account Git PAT authority races", () => {
       const { deriveCiState } = await import("@/lib/ci-status");
       await f.db
         .update(artifacts)
-        .set({ refData: { ...f.data, merge_conflict } })
+        .set({
+          refData: {
+            ...f.data,
+            merge_conflict,
+            ci_obsolete: "failure",
+            ci_obsolete_err: "obsolete",
+          },
+        })
         .where(eq(artifacts.id, f.artifactId));
       f.replies.push(
         { ...pipeline(11, 11, "failure"), mrPipelineId: null },
@@ -3438,6 +3445,7 @@ describePostgres("account Git PAT authority races", () => {
       );
       expect(await f.run()).toMatchObject({ inventoryStatus: "failed" });
       expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
+      expect(deriveCiState((await f.pr()) ?? {}).errorLines).toEqual(["build"]);
       await a.request();
       expect(await f.run()).toMatchObject({ inventoryStatus: "unknown" });
       expect(await f.pr()).toMatchObject({ ci_gitlab_scope: "failure" });
@@ -3522,13 +3530,26 @@ describePostgres("account Git PAT authority races", () => {
       const a = await first.attempt();
       const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
       const b = await other.attempt();
+      await other.db
+        .update(artifacts)
+        .set({
+          refData: {
+            ...other.data,
+            ci_obsolete: "failure",
+            ci_obsolete_err: "obsolete",
+            ci_old: "running",
+          },
+        })
+        .where(eq(artifacts.id, other.artifactId));
       const data = { ...first.data, ci_build: "running", ciRun: { pipelineId: 12, jobs: {} } };
       await first.db
         .update(artifacts)
         .set({ refData: data })
         .where(eq(artifacts.id, first.artifactId));
       await first.db.update(heads).set({
+        terminalDemand: true,
         prWitnesses: [
+          { prNumber: 0, pipelineSha: null, terminalHints: [{ id: "12", mr: 7 }] },
           {
             prNumber: 7,
             coveredMrId: "501",
@@ -3555,6 +3576,27 @@ describePostgres("account Git PAT authority races", () => {
       expect(await a.ready()).toBe(false);
       expect(await b.ready()).toBe(true);
       expect(await other.pr()).toMatchObject({ ci_gitlab_scope: "success" });
+      expect(lag.terminalDemand).toBe(true);
+      const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+      const projection = () =>
+        other.db.transaction((tx) =>
+          recomputeTaskEntityFields(tx, other.taskId, {
+            entityFields: ["ciOutcomeHandoff", "ciRunning"],
+            internalFields: [],
+          }),
+        );
+      expect((await projection())?.entity).toMatchObject({
+        ciOutcomeHandoff: null,
+        ciRunning: false,
+      });
+      await other.db
+        .update(artifacts)
+        .set({ refData: { ...(await other.pr()), ci_old: "success" } })
+        .where(eq(artifacts.id, other.artifactId));
+      expect((await projection())?.entity).toMatchObject({
+        ciOutcomeHandoff: null,
+        ciRunning: false,
+      });
       expect(await first.db.select().from(integrationInbox)).toMatchObject([
         { payload: { settlement: { attempts: [{ attemptId: b.attemptId }] } } },
       ]);
@@ -4277,15 +4319,25 @@ describePostgres("account Git PAT authority races", () => {
           .from(integrationInboxDeliveries)
           .where(eq(integrationInboxDeliveries.taskId, f.taskId));
       await machine().committed(f.taskId);
-      f.hooks.target = "release";
-      await machine().drain();
-      expect(await f.pr()).toMatchObject({ headSha: sha, providerTargetBranch: "release" });
-      await machine().restart();
-      expect(await polls()).toMatchObject([{ status: "settled", dueAt: null }]);
-      expect(f.sends.filter((x) => x === "getPullRequest")).toHaveLength(1);
-      await f.db.update(artifacts).set({ refData: f.data }).where(eq(artifacts.id, f.artifactId));
-      await machine().committed(f.taskId);
-      expect(await polls()).toMatchObject([{ status: "pending" }]);
+      const [original] = await polls();
+      if (!original) throw Error("missing poll");
+      for (const count of [1, 2]) {
+        f.hooks.target = "release";
+        await machine().drain();
+        expect(await f.pr()).toMatchObject({ headSha: sha, providerTargetBranch: "release" });
+        await machine().restart();
+        expect(await polls()).toMatchObject([{ id: original.id, status: "settled", dueAt: null }]);
+        expect(f.sends.filter((x) => x === "getPullRequest")).toHaveLength(count);
+        if (count === 1) {
+          // Same-head adoption changes only the confirmed provider target.
+          await f.db
+            .update(artifacts)
+            .set({ refData: { ...(await f.pr()), providerTargetBranch: "main" } })
+            .where(eq(artifacts.id, f.artifactId));
+          await machine().committed(f.taskId);
+          expect(await polls()).toMatchObject([{ id: original.id, status: "pending" }]);
+        }
+      }
     },
   );
   it("pinned CI machine wakes an idle compatible peer for request work while CI is blocked", async () => {

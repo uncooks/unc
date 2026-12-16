@@ -19,16 +19,21 @@ export interface CiState {
   errorLines: string[];
 }
 
+export function gitlabScopeStatus(refData: ArtifactRefData) {
+  return isRecord(refData.repository) &&
+    refData.repository.provider === "gitlab" &&
+    typeof refData.ci_gitlab_scope === "string"
+    ? refData.ci_gitlab_scope
+    : null;
+}
+
 export function deriveCiState(refData: ArtifactRefData): CiState {
   let hasCiData = false;
   let hasFailure = false;
   let hasRunning = false;
   const errorLines: string[] = [];
 
-  const scoped =
-    isRecord(refData.repository) &&
-    refData.repository.provider === "gitlab" &&
-    typeof refData.ci_gitlab_scope === "string";
+  const scoped = gitlabScopeStatus(refData) !== null;
   for (const [key, value] of Object.entries(refData)) {
     if (key.startsWith("ci_") && !key.endsWith("_err")) {
       if (scoped && key !== "ci_gitlab_scope") continue;

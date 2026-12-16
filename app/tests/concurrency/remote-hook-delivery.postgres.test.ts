@@ -1217,12 +1217,14 @@ describePostgres("remote webhook transport", () => {
     }
 
     it.each([
-      ["Pipeline Hook", true],
-      ["Pipeline Hook", false],
-      ["Job Hook", false],
+      ["Pipeline Hook", "direct"],
+      ["Pipeline Hook", "witnessed"],
+      ["Pipeline Hook", "unproved"],
+      ["Job Hook", "witnessed"],
     ] as const)(
-      "machine signed GitLab %s exact=%s refreshes only the original associated MR",
-      async (event, exact) => {
+      "machine signed GitLab %s %s refreshes only the original associated MR",
+      async (event, mode) => {
+        const exact = event === "Pipeline Hook" && mode !== "unproved";
         const row = await remote("a", "ra", "shared", "gitlab");
         await installPat(row);
         const binding = await activate(row);
@@ -1274,8 +1276,8 @@ describePostgres("remote webhook transport", () => {
         consumer = createForgeRemoteIngress({
           stageVerified: (_, d) => Promise.resolve(d.binding),
         });
-        const synthetic = exact ? headSha : "d".repeat(40);
-        if (event === "Job Hook") {
+        const synthetic = mode === "direct" ? headSha : "d".repeat(40);
+        if (mode === "witnessed") {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
@@ -1314,6 +1316,8 @@ describePostgres("remote webhook transport", () => {
               "select payload#>>'{ci,terminalPipelineId}' id from integration_inbox where connection_key='forge_staged_fact:v1'",
             ),
           ).toEqual([{ id: null }]);
+          if (mode === "witnessed")
+            await first.query("update forge_ci_head_states set pr_witnesses='[]'");
           consumer = current;
         } else expect((await send()).status).toBe(200);
         await add(3, 12);
@@ -1335,6 +1339,10 @@ describePostgres("remote webhook transport", () => {
               pr_witnesses: [{ prNumber: 12 }, { terminalHints: [{ id: "99", mr: 12 }] }],
             },
           ]);
+        else
+          expect(
+            await first.query("select terminal_demand,settled_demand from forge_ci_head_states"),
+          ).toEqual([{ terminal_demand: false, settled_demand: true }]);
         expect(
           await first.query("select head_sha,inventory_status from forge_ci_head_states"),
         ).toEqual([{ head_sha: headSha, inventory_status: null }]);

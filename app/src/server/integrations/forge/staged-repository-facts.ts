@@ -71,6 +71,13 @@ const frozenSchema = z.strictObject({
           sha: z.string(),
           pushId: z.string().nullable(),
           requests: z.array(requestSchema),
+          pipelineBinding: z
+            .strictObject({
+              id: z.string(),
+              mr: z.number(),
+              requestId: z.string(),
+            })
+            .optional(),
         }),
       ),
     })
@@ -530,7 +537,28 @@ async function freezeRecipients(
       )
         ? owner.pushId
         : null;
-      if (requests.length || pushId) recipients.push({ taskId: task.id, sha, pushId, requests });
+      // Synthetic merge commits identify a source head only through an exact
+      // provider pipeline and MR witness present at first bind.
+      const bound =
+        ci?.terminal && pipelineId && !ci.sourceSha && known.length === 1 && known[0]?.exact
+          ? requests.find(
+              (r) =>
+                known[0]?.sha === sha &&
+                known[0].number === r.number &&
+                known[0].id === r.requestId,
+            )
+          : undefined;
+      if (requests.length || pushId)
+        recipients.push({
+          taskId: task.id,
+          sha,
+          pushId,
+          requests,
+          ...(bound &&
+            pipelineId && {
+              pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
+            }),
+        });
       if (recipients.length > 128) throw Error("Machine fact fanout limit");
     }
   }
@@ -606,12 +634,24 @@ export async function recoverMachineFacts(db: AppDb) {
         for (const { r, owner } of ready) {
           let live = !!r.pushId && r.pushId === owner.pushId;
           let exactMr = false;
+          let witnessedMr: number | undefined;
           for (const request of r.requests)
             if (await armRequest(tx, request, true)) {
               live = true;
               if (ci?.mergeRequestIid === request.number) exactMr = true;
+              const binding = r.pipelineBinding;
+              if (
+                binding &&
+                binding.id === m.terminalPipelineId &&
+                binding.mr === request.number &&
+                binding.requestId === request.requestId
+              )
+                witnessedMr = request.number;
             }
-          const terminal = ci?.terminal && ci.headSha === r.sha && (!ci.mergeRequestIid || exactMr);
+          const terminal =
+            ci?.terminal &&
+            (witnessedMr !== undefined ||
+              (ci.headSha === r.sha && (!ci.mergeRequestIid || exactMr)));
           if (live)
             await mergeCiHeadDemand(
               tx,
@@ -622,7 +662,7 @@ export async function recoverMachineFacts(db: AppDb) {
                 ...(terminal && {
                   terminal: true,
                   terminalPipelineId: m.terminalPipelineId,
-                  prNumber: ci.mergeRequestIid,
+                  prNumber: witnessedMr ?? ci.mergeRequestIid,
                 }),
                 observation: true,
                 settled: true,

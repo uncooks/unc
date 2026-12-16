@@ -249,7 +249,8 @@ export async function pollRequest(db: AppDb, id: string) {
           await updateWebhookArtifactInTransaction(
             tx,
             artifact,
-            "poll-base:" + id,
+            // Readoption can repeat the same base transition on this delivery.
+            "poll-base:" + id + ":" + claim.token,
             (data) => ({ ...data, providerTargetBranch: status.targetBranch }),
             undefined,
             source,

@@ -1149,6 +1149,12 @@ describe("PR row CI progress", () => {
       ["sending", "Sending CI failure to the coordinator"],
     ] as const) {
       // The task's handoff names the row's head, whatever its case.
+      expect(
+        prCiHandoff(
+          { headSha: "ABCDEF0123456789", stage },
+          { ...failedRefData, repository: { provider: "gitlab" }, ci_gitlab_scope: "success" },
+        ),
+      ).toBeNull();
       const html = render({ headSha: "ABCDEF0123456789", stage });
       expect(dotLabel(html)).toBe(sentence);
       expect(dotClass(html)?.slice(1).join(" ")).toContain("pulse-soft");
