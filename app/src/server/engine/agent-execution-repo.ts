@@ -1262,6 +1262,7 @@ async function armExecutionInvalidationStop(
         changes: {
           runtimeId: agent.runtimeId,
           executionGeneration: supersedingExecutionGeneration,
+          turnIncarnationId: agent.turnIncarnationId,
           state: "errored" as const,
           pid: null,
           errorType: EXECUTION_REPO_INVALIDATED,
