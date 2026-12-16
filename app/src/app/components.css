@@ -2638,6 +2638,61 @@
     border-top: 1px solid var(--line);
     background: var(--content);
   }
+  .comment-bar--tray {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    container-type: inline-size;
+  }
+  .comment-bar-row,
+  .comment-bar-decisions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .comment-bar-decisions {
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+  }
+  .comment-bar--tray[data-tray-decisions] .comment-bar-actions button[data-slot="button"] {
+    border-color: var(--line);
+  }
+  .comment-bar-decisions > :last-child {
+    margin-inline-start: auto;
+  }
+  @container (width < 360px) {
+    .comment-bar-decisions {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+  }
+  .comment-bar-hint,
+  .comment-bar-reason {
+    margin: 0;
+    font-size: var(--text-12);
+  }
+  .comment-bar-hint {
+    color: var(--t3);
+  }
+  .comment-bar-reason {
+    color: var(--tone-error);
+  }
+  .comment-bar--tray .comment-surface-note-field {
+    padding-block: 2px;
+  }
+  .comment-bar--tray textarea.comment-surface-note-input {
+    box-sizing: border-box;
+    min-height: 28px;
+    padding-block: 2px;
+  }
+  .comment-navigator-anchor {
+    font-family: var(--font-mono);
+    color: var(--t3);
+  }
   .comment-bar-note {
     min-width: 160px;
     flex: 1;

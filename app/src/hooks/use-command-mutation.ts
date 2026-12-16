@@ -31,7 +31,7 @@ export function useCommandMutation<Kind extends BrowserCommandKind>(
     () => ({
       isPending,
       isPersisting: persisting,
-      async mutateAsync(input: Inputs[Kind]) {
+      async mutateAsync(input: Inputs[Kind], options?: { draftFields?: readonly string[] }) {
         setPersisting(true);
         try {
           const result = await submit({
@@ -43,6 +43,7 @@ export function useCommandMutation<Kind extends BrowserCommandKind>(
             label,
             input,
             draft,
+            draftFields: options?.draftFields,
           });
           if (result.ok) onPersisted?.();
           return result;
@@ -50,9 +51,19 @@ export function useCommandMutation<Kind extends BrowserCommandKind>(
           setPersisting(false);
         }
       },
-      mutate(input: Inputs[Kind]) {
+      mutate(input: Inputs[Kind], options?: { draftFields?: readonly string[] }) {
         setPersisting(true);
-        void submit({ kind, projectId, taskId, ownerRef, surface, label, input, draft })
+        void submit({
+          kind,
+          projectId,
+          taskId,
+          ownerRef,
+          surface,
+          label,
+          input,
+          draft,
+          draftFields: options?.draftFields,
+        })
           .then((result) => {
             if (result.ok) onPersisted?.();
           })

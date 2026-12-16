@@ -30,6 +30,7 @@ import { useFileUploader, type UploadScope } from "@/hooks/use-file-uploader";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
 import { type RefPillInput, refsMarkdown, uploadRefs } from "@/lib/milkdown-ref-pill";
 import { cn } from "@/lib/utils";
+import type { TrayUploadBatch } from "@/lib/tray-note-runtime";
 
 const NO_SCOPE: UploadScope = { type: "task", taskId: "" };
 
@@ -62,6 +63,8 @@ export function useProseUploads({
   captureDestination?: () => {
     insertRef: RefObject<InsertRef | null>;
     onFallback?: (markdown: string) => void;
+    batch?: TrayUploadBatch;
+    canInsert?: () => boolean;
   };
   uploadScope?: UploadScope | null;
   insertRef: RefObject<InsertRef | null>;
@@ -88,24 +91,31 @@ export function useProseUploads({
         insertRef,
         onFallback: onFallbackRef.current,
       };
+      const { batch, canInsert } = destination;
       const onBatchUploaded = onUploadedRef.current;
+      const current = () => batch?.isCurrent() ?? true;
+      const canPlace = () => current() && (canInsert?.() ?? true);
       setInFlight((count) => count + 1);
       // A pending pill per file at the caret now; each turns into the file's
       // pill when its upload returns.
-      const placeholders =
-        destination.insertRef.current?.pending(files.map((file) => file.name)) ?? [];
+      let placeholders: ReturnType<InsertRef["pending"]> = [];
       // Refs whose pending pill is gone by the time they land.
       const unplaced: RefPillInput[] = [];
       try {
+        if (canPlace())
+          placeholders =
+            destination.insertRef.current?.pending(files.map((file) => file.name)) ?? [];
         const results = await upload(files, (index, result) => {
           const placeholder = placeholders[index];
           if (!result) {
             placeholder?.cancel();
             return;
           }
-          onBatchUploaded?.([result.id]);
+          if (batch) {
+            if (!batch.onUploaded([result.id], onBatchUploaded)) return;
+          } else onBatchUploaded?.([result.id]);
           for (const ref of uploadRefs([result])) {
-            if (!placeholder?.resolve(ref)) unplaced.push(ref);
+            if (!canPlace() || !placeholder?.resolve(ref)) unplaced.push(ref);
           }
         });
         if (results.length === 0) return;
@@ -115,12 +125,16 @@ export function useProseUploads({
             ? { projectId, taskId: uploadScope.taskId }
             : { projectId, draftId: uploadScope.draftId },
         );
-        if (unplaced.length === 0) return;
-        if (destination.insertRef.current) destination.insertRef.current(unplaced);
+        if (!current() || unplaced.length === 0) return;
+        if (canPlace() && destination.insertRef.current) destination.insertRef.current(unplaced);
         else destination.onFallback?.(refsMarkdown(unplaced));
       } finally {
-        for (const placeholder of placeholders) placeholder.cancel();
-        setInFlight((count) => count - 1);
+        try {
+          for (const placeholder of placeholders) placeholder.cancel();
+        } finally {
+          batch?.finish();
+          setInFlight((count) => count - 1);
+        }
       }
     },
     [captureDestination, insertRef, projectId, upload, uploadScope, utils],
@@ -131,6 +145,8 @@ export function useProseUploads({
 export interface ProseInputProps {
   value: string;
   onChange?: (markdown: string) => void;
+  captureChange?: () => ((markdown: string) => void) | undefined;
+  onFocusChange?: (focused: boolean) => void;
   projectId: string;
   /** The task the field belongs to. Scopes agent mentions and documents. */
   taskId?: string | null;
@@ -218,6 +234,8 @@ const FIELD_BOX =
 export function ProseInput({
   value,
   onChange,
+  captureChange,
+  onFocusChange,
   projectId,
   taskId,
   uploadScope,
@@ -376,9 +394,16 @@ export function ProseInput({
         <Textarea
           id={id}
           value={value}
-          onChange={(event) => onChange?.(event.target.value)}
+          onChange={(event) => {
+            (captureChange ? captureChange() : onChange)?.(event.target.value);
+            onEmptyChange?.(isBlankMarkdown(event.target.value));
+          }}
           onKeyDown={onPlainKeyDown}
-          onBlur={(event) => onBlur?.(event.target.value)}
+          onFocus={() => onFocusChange?.(true)}
+          onBlur={(event) => {
+            onBlur?.(event.target.value);
+            onFocusChange?.(false);
+          }}
           placeholder={placeholder}
           aria-label={ariaLabel}
           aria-labelledby={ariaLabelledBy}
@@ -396,6 +421,12 @@ export function ProseInput({
     <div
       ref={dropRef}
       data-testid={testId}
+      onFocusCapture={(event) => {
+        if (event.currentTarget.contains(event.target)) onFocusChange?.(true);
+      }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) onFocusChange?.(false);
+      }}
       inert={disabled}
       aria-disabled={disabled === true ? true : undefined}
       className={cn(
@@ -413,6 +444,7 @@ export function ProseInput({
         enableMentions
         value={value}
         onChange={onChange}
+        captureChange={captureChange}
         projectId={projectId}
         taskId={taskId ?? undefined}
         uploadScope={uploads.scope ?? undefined}
