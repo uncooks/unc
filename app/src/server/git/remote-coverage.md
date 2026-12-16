@@ -450,14 +450,17 @@ pass together. Use disposable fixtures for replacement and retirement.
   metadata with at most one authorization retry. Each App attempt can issue
   two installation-token POSTs including one clock-skew retry (four total).
   SSH admission is independent of historical link proof.
-- Reserve a blank tab during the click, detach its opener, then navigate it
-  only for a still-current successful response. A successful open returns a
-  URL for immediate navigation. Later forge changes can invalidate it.
+- Reserve a blank tab during the click and detach its opener. Navigate it
+  with a `no-referrer` policy only for a still-current successful response.
+  A successful open returns a URL for immediate navigation. Later forge
+  changes can invalidate it.
   Discard on item/task/account/access or remote changes, newer request or
   unmount. On null, rejection, cancellation or invalidation close the inert
   tab and retain the text. A new click starts from scratch.
 - Verify a delayed matching A proof actually navigates from the sidebar,
   persisted v35 transcript and new SSH transcript even with a sibling default.
+  For each delayed success, verify the destination has a null `window.opener`
+  and the forge receives no `Referer` header.
   Record A's SSH push, replace A with B at the same path, then check a tab with
   cached v35 data and reload all three readers. Require retained labels, no
   navigation to B and no stale href. Repeat with missing coverage and retired

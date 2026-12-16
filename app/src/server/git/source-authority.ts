@@ -1,5 +1,5 @@
 import { and, eq, lte, sql } from "drizzle-orm";
-import { isValidBranchName } from "@/lib/branch-name-template";
+import { normalizeBranchName } from "@/lib/git-ref";
 import {
   artifacts,
   events,
@@ -151,12 +151,14 @@ export async function currentHistoricalBranchArtifactSource(
     !gitPushRequestOrigins.includes(push.origin) ||
     push.title !== push.branch ||
     push.refData.branch !== push.branch ||
-    !isValidBranchName(push.branch) ||
     typeof push.refData.sha !== "string" ||
     !/^[a-f0-9]{40}$/i.test(push.refData.sha) ||
     (event && (event.agentId !== push.agentId || event.title !== push.title))
   )
     return null;
+  // A pushed PR head can be any valid Git branch. Never trim a historical ref.
+  const branch = normalizeBranchName(push.branch);
+  if (!branch.ok || branch.value !== push.branch) return null;
   const source = forgeSourceSchema.safeParse(push.refData.repository);
   if (
     !source.success ||

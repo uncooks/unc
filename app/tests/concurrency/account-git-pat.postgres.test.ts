@@ -1,4 +1,5 @@
 import { ulid } from "ulid";
+import { branchUrlFor } from "@/lib/git-urls";
 import { jsonValueSchema } from "@/lib/json-value";
 import { createServer } from "node:http";
 import * as network from "@/server/network/public-fetch";
@@ -3110,10 +3111,9 @@ describePostgres("account Git PAT authority races", () => {
     sshId = ulid(),
     legacyId = ulid(),
     prId = ulid();
-  async function historicalBranch() {
+  async function historicalBranch(branch = "unc/review/coordinator") {
     const ref = await attachRemote();
     const taskId = "historical";
-    const branch = "unc/review/coordinator";
     const artifactId = "branch-artifact";
     const sha = "a".repeat(40);
     const repository = { provider: "github" as const, host: "github.com", forgeRepoId: "41" };
@@ -3234,7 +3234,7 @@ describePostgres("account Git PAT authority races", () => {
     const api = taskRouter.createCaller(apiContext());
     const sidebar = { taskId, artifactId };
     const items = [sidebar, { taskId, eventId: v35Id }, { taskId, eventId: sshId }];
-    const href = REPO + "/tree/" + branch;
+    const href = branchUrlFor("github", REPO, branch);
     const open = () => api.resolveHistoricalBranchLink(sidebar);
     async function checkAll(expected: string | null) {
       for (const item of items)
@@ -3244,7 +3244,7 @@ describePostgres("account Git PAT authority races", () => {
   }
 
   it("resolves historical sidebar and both event forms lazily, never from defaults or journal URLs", async () => {
-    const { api, ref, taskId, branch, href, checkAll } = await historicalBranch();
+    const { api, ref, taskId, branch, checkAll } = await historicalBranch("fix/retry+metrics");
     await checkAll(null);
     await create();
     const sibling = await writer.db.transaction((tx) =>
@@ -3292,7 +3292,7 @@ describePostgres("account Git PAT authority races", () => {
     await history();
     expect(await api.resolveHistoricalBranchLink({ taskId, eventId: legacyId })).toBeNull();
     expect(sends).not.toHaveBeenCalled();
-    await checkAll(href);
+    await checkAll(REPO + "/tree/fix/retry%2Bmetrics");
     expect(sends).toHaveBeenCalledTimes(6);
     exactSetupMismatch();
     expect(await api.resolveHistoricalBranchLink({ taskId, eventId: v35Id })).toBeNull();
@@ -3325,6 +3325,18 @@ describePostgres("account Git PAT authority races", () => {
     await checkAll(null);
     expect(sends).not.toHaveBeenCalled();
   });
+
+  it.each(["fix/../metrics", " fix/retry+metrics", "fix/retry+metrics "])(
+    "rejects invalid or inexact historical branch %j before provider work",
+    async (branch) => {
+      const { checkAll } = await historicalBranch(branch);
+      await create();
+      const sends = vi.mocked(sendRuntimeCommand);
+      sends.mockClear();
+      await checkAll(null);
+      expect(sends).not.toHaveBeenCalled();
+    },
+  );
 
   it("reveals no historical destination to an authenticated member of another account", async () => {
     const { sidebar, taskId } = await historicalBranch();
