@@ -389,6 +389,17 @@ async function checkStagedOriginalDestination(
       stagedDestination.activationEpoch !== destination.activationEpoch
     )
       return false;
+    if (stagedRemote.routing.owner) {
+      // A replacement task can own the same attachment and activation epoch.
+      const owner = await readFrozenForgeOwner(tx, original);
+      if (
+        !owner ||
+        "refused" in owner ||
+        owner.taskId !== stagedRemote.routing.owner.taskId ||
+        owner.task.projectId !== projectId
+      )
+        return false;
+    }
     if (marker.projectId !== projectId) {
       // A late owner changes the route, not the grant or the accepted mutation's epoch.
       // Both attempts must cover both attachments. Never rebind the marker to the owner.

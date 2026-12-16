@@ -3118,12 +3118,15 @@ describePostgres("remote webhook transport", () => {
       ["consumed", "deleted"],
       ["consumed", "edited"],
       ["different task", "deleted"],
+      ["staged before replacement", "edited"],
+      ["staged before replacement", "deleted"],
       ["different grant", "edited"],
     ] as const)(
       "checks signed changes against B's committed comment (%s, %s)",
       async (mode, action) => {
         const separate = mode === "different grant";
-        const replaced = mode === "different task";
+        const staged = mode === "staged before replacement";
+        const replaced = staged || mode === "different task";
         const ra = await remote("a", "ra", "shared");
         const rb = await remote("b", "rb", "shared");
         await installApp(separate ? ["a"] : ["a", "b"]);
@@ -3165,6 +3168,20 @@ describePostgres("remote webhook transport", () => {
         const frozen = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
         expect(frozen.routing.destinations.some((d) => d.anchor.projectId === "b")).toBe(!separate);
         expect(frozen.routing.owner?.taskId ?? null).toBe(initialOwner);
+        if (staged) {
+          await settleDestinationCopy(
+            mutation.id,
+            first.db,
+            "followup",
+            "staged_awaiting_original",
+          );
+          expect(
+            (await first.db.select().from(integrationSubjects)).find((s) => !s.taskId),
+          ).toMatchObject({
+            tombstone: !edited,
+            winningContent: { stagingAuthority: { projectId: "b" } },
+          });
+        }
         if (initialOwner) {
           // Release the conversation so a different task on the same attachment can win.
           await first.db
@@ -3200,7 +3217,11 @@ describePostgres("remote webhook transport", () => {
             .set({ mailboxEntryId: null, handoff: "routed" })
             .where(eq(integrationSubjects.mailboxEntryId, queued.id));
         }
-        if (separate || replaced) {
+        if (staged) {
+          expect(queued.payload).toContain(body);
+          expect(queued.payload).not.toContain("implement revised");
+          expect((await subject()).tombstone).toBe(false);
+        } else if (separate || replaced) {
           await settleDestinationCopy(
             mutation.id,
             first.db,
