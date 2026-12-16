@@ -783,7 +783,7 @@ describe("runtime command dispatch", () => {
       capable = await connect(port, runtimeId, apiKey, [
         MCP_STDIO_CAPABILITY,
         "repository-bound-reads-v1",
-        "gitlab-ci-empty-proof-v1",
+        "gitlab-ci-proof-v2",
       ]);
       replacement = await connect(port, runtimeId, apiKey, []);
       const received: ControlPlaneToRuntimeMessage["command"][] = [];
@@ -846,7 +846,7 @@ describe("runtime command dispatch", () => {
         }),
       ).rejects.toMatchObject({
         name: "CommandNotDispatchedError",
-        missingCapabilities: ["gitlab-ci-empty-proof-v1"],
+        missingCapabilities: ["gitlab-ci-proof-v2"],
       });
       expect(received).toEqual([]);
     } finally {

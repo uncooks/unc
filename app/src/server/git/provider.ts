@@ -82,7 +82,7 @@ import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import {
   providerOperationSchema,
-  GITLAB_CI_EMPTY_PROOF,
+  GITLAB_CI_PROOF,
   providerOperationCapability,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
@@ -442,9 +442,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         : leaseSignal;
     }
     const pinnedCapability =
-      this.snapshot.ciRead && this.snapshot.provider === "gitlab"
-        ? GITLAB_CI_EMPTY_PROOF
-        : undefined;
+      this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     const operationCapability = providerOperationCapability(op);
     const provisionCapabilities = this.snapshot.baseProvision
@@ -1937,7 +1935,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (
               ciRead &&
               anchor.provider === "gitlab" &&
-              !runtimeHasCapability(runtime.id, GITLAB_CI_EMPTY_PROOF)
+              !runtimeHasCapability(runtime.id, GITLAB_CI_PROOF)
             )
               throw new RuntimeRequiredError();
             const [key] = await tx

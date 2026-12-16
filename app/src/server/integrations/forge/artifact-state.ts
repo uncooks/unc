@@ -631,6 +631,7 @@ export async function updateWebhookArtifactInTransaction(
 export function acceptsCiProgress(
   current: ArtifactRefData,
   update: CiRunUpdate | undefined,
+  exactMr = false,
 ): boolean {
   if (!update) return true;
   const run = readCiRun(current);
@@ -655,6 +656,9 @@ export function acceptsCiProgress(
       (job.status === "queued" || job.status === "running")
     )
       return false;
+    // A retry on an older pipeline can have a higher job ID than the new head.
+    if (exactMr && update.pipelineId !== undefined && update.pipelineId !== run?.pipelineId)
+      continue;
     const stored = run?.jobs[job.key];
     if (!stored) continue;
     if (job.id !== undefined && stored.id !== undefined && job.id < stored.id) return false;
@@ -668,7 +672,7 @@ export function acceptsCiProgress(
   return true;
 }
 
-function withWebhookCiRunUpdate(
+export function withWebhookCiRunUpdate(
   refData: ArtifactRefData,
   update: CiRunUpdate | undefined,
 ): ArtifactRefData {
@@ -736,7 +740,11 @@ export async function handleCheckStartedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(current, payload.progress)
+        !acceptsCiProgress(
+          current,
+          payload.progress,
+          "exactArtifact" in project && target.source.provider === "gitlab",
+        )
       )
         return null;
       const next = { ...current };
@@ -768,7 +776,11 @@ export async function handleCheckClearedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(current, payload.progress)
+        !acceptsCiProgress(
+          current,
+          payload.progress,
+          "exactArtifact" in project && target.source.provider === "gitlab",
+        )
       )
         return null;
       const next = { ...current };
@@ -1160,7 +1172,11 @@ export async function handleCheckCompletedInTransaction(
     `ci-complete:${commandIdentity}`,
     (current) =>
       prArtifactRecordsHead(current, payload.headSha) &&
-      acceptsCiProgress(current, payload.progress)
+      acceptsCiProgress(
+        current,
+        payload.progress,
+        "exactArtifact" in project && target.source.provider === "gitlab",
+      )
         ? nextCi(current)
         : null,
     undefined,
@@ -1171,7 +1187,11 @@ export async function handleCheckCompletedInTransaction(
     !fresh ||
     !authorizesPrArtifactRepository(fresh, source) ||
     !prArtifactRecordsHead(fresh.refData, payload.headSha) ||
-    !acceptsCiProgress(artifact.refData, payload.progress)
+    !acceptsCiProgress(
+      artifact.refData,
+      payload.progress,
+      "exactArtifact" in project && source.provider === "gitlab",
+    )
   )
     return result;
   // A completion recorded on the head's branch-pushed artifact waits for

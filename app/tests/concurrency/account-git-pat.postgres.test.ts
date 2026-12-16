@@ -28,7 +28,7 @@ import type { PinnedCiReceiptWriter } from "@/server/integrations/forge/ci-pinne
 import { demandPinnedCi } from "@/server/integrations/forge/ci-demand";
 import { readPinnedArtifactCi } from "@/server/integrations/forge/ci-readiness";
 import { readPinnedReviewReadiness } from "@/server/engine/review-readiness";
-import { GITLAB_CI_EMPTY_PROOF } from "@/server/runtime/protocol";
+import { GITLAB_CI_PROOF } from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
   integrationInbox,
@@ -1261,6 +1261,30 @@ describePostgres("account Git PAT authority races", () => {
     ],
     failedJobs: conclusion === "failure" ? [{ jobId: "9", checkName: "build", name: "build" }] : [],
   });
+  const pipeline = (
+    pipelineId: number,
+    jobId = pipelineId,
+    conclusion: "success" | "failure" = "success",
+  ) => {
+    const result = inventory(conclusion);
+    return {
+      ...result,
+      mrPipelineId: String(pipelineId),
+      items: result.items.map((item) => ({ ...item, kind: "pipeline", id: String(pipelineId) })),
+      settlements: result.settlements.map((s) => ({
+        ...s,
+        progress: {
+          pipelineId,
+          jobs: [{ key: "build", name: "build", id: jobId, status: conclusion }],
+        },
+      })),
+    };
+  };
+  const withPush = (mr: ReturnType<typeof pipeline>, push: ReturnType<typeof pipeline>) => ({
+    ...mr,
+    items: [...mr.items, ...push.items],
+    settlements: [...mr.settlements, ...push.settlements],
+  });
   const empty = { status: "ok", items: [], settlements: [], failedJobs: [] };
   const denied = {
     ok: false,
@@ -1313,7 +1337,11 @@ describePostgres("account Git PAT authority races", () => {
   it("pinned CI distinguishes missing, unknown, verified empty and grace", async () => {
     const f = await pinnedFixture("gitlab");
     const a = await f.attempt();
-    f.replies.push({ status: "missing_commit" }, { status: "unknown" }, empty);
+    f.replies.push(
+      { status: "missing_commit" },
+      { status: "unknown" },
+      { ...empty, mrPipelineId: null },
+    );
     expect(await f.run()).toMatchObject({
       dueAt: null,
       inventoryStatus: null,
@@ -1835,15 +1863,16 @@ describePostgres("account Git PAT authority races", () => {
     const a = await first.attempt();
     const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
     const b = await other.attempt();
-    const pipeline = (id: string) => {
-      const result = inventory();
-      return { ...result, items: result.items.map((item) => ({ ...item, kind: "pipeline", id })) };
-    };
     await first.db
       .update(artifacts)
       .set({ refData: { ...first.data, ciRun: { pipelineId: 12, jobs: {} } } })
       .where(eq(artifacts.id, first.artifactId));
-    other.replies.push(pipeline("11"), pipeline("13"), pipeline("12"), pipeline("13"));
+    other.replies.push(
+      withPush(pipeline(11), pipeline(13)),
+      pipeline(14),
+      withPush(pipeline(12), pipeline(13)),
+      pipeline(14),
+    );
     const lag = await other.run();
     expect(lag).toMatchObject({
       coveredDemandRevision: null,
@@ -1865,6 +1894,88 @@ describePostgres("account Git PAT authority races", () => {
     expect(other.mrReads).toEqual([7, 8, 7, 8]);
     expect(await a.ready()).toBe(true);
     expect(await b.ready()).toBe(true);
+  });
+
+  it("pinned CI replays independent MR watermarks and keeps push failures in the aggregate", async () => {
+    const first = await pinnedFixture("gitlab");
+    const a = await first.attempt();
+    const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const b = await other.attempt();
+    const mr7 = pipeline(12);
+    const mr8 = pipeline(13);
+    for (const pass of [1, 2]) {
+      if (pass === 2) await a.request();
+      other.replies.push(mr7, mr8);
+      expect(await other.run()).toMatchObject({ generation: 1, inventoryStatus: "passed" });
+      expect(await a.ready()).toBe(true);
+      expect(await b.ready()).toBe(true);
+      expect(await first.pr()).toMatchObject({ ciRun: { pipelineId: 12 } });
+      expect(await other.pr()).toMatchObject({ ciRun: { pipelineId: 13 } });
+    }
+    await a.request();
+    const push = pipeline(14, 14, "failure");
+    other.replies.push(withPush(mr7, push), withPush(mr8, push));
+    expect(await other.run()).toMatchObject({ generation: 2, inventoryStatus: "failed" });
+    expect(await a.ready()).toBe(false);
+    expect(await first.pr()).toMatchObject({ ciRun: { pipelineId: 12 }, ci_build: "success" });
+    expect(await other.pr()).toMatchObject({ ciRun: { pipelineId: 13 }, ci_build: "success" });
+  });
+
+  it("pinned CI holds missing MR proof and absent claimed pipeline without accepting push progress", async () => {
+    const f = await pinnedFixture("gitlab");
+    const a = await f.attempt();
+    const push = pipeline(13);
+    const { items, settlements } = push;
+    f.replies.push(
+      { ...empty, items, settlements },
+      { ...push, mrPipelineId: "11" },
+      { ...push, mrPipelineId: null },
+    );
+    for (const count of [1, 2]) {
+      expect(await f.run()).toMatchObject({
+        generation: 0,
+        inventoryStatus: "unknown",
+        coveredDemandRevision: null,
+        prWitnesses: [],
+      });
+      expect(f.mrReads).toHaveLength(count);
+      expect(await a.ready()).toBe(false);
+    }
+    expect(await f.run()).toMatchObject({ generation: 1, inventoryStatus: "passed" });
+    expect(await f.pr()).not.toHaveProperty("ciRun");
+    expect(await a.ready()).toBe(true);
+  });
+
+  it("pinned CI acknowledges only applied MR progress and scopes job retries by pipeline", async () => {
+    const f = await pinnedFixture("gitlab");
+    const where = eq(artifacts.id, f.artifactId);
+    const reconcile = async () =>
+      (await f.db.select().from(artifacts).where(where))[0]?.ciReconcileHead;
+    await f.db
+      .update(artifacts)
+      .set({
+        ciReconcileHead: sha,
+        refData: {
+          ...f.data,
+          ciRun: { pipelineId: 12, jobs: { build: { id: 99, name: "build", status: "running" } } },
+        },
+      })
+      .where(where);
+    f.replies.push(
+      pipeline(12, 98),
+      withPush({ ...pipeline(13, 50), settlements: [] }, pipeline(14)),
+      pipeline(13, 50),
+    );
+    expect(await f.run()).toMatchObject({ inventoryStatus: "unknown" });
+    expect(await reconcile()).toBe(sha);
+    expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
+    expect(await reconcile()).toBe(sha);
+    await f.demand();
+    expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
+    expect(await f.pr()).toMatchObject({
+      ciRun: { pipelineId: 13, jobs: { build: { id: 50, status: "success" } } },
+    });
+    expect(await reconcile()).toBeNull();
   });
 
   it("pinned CI restores missing MR coverage after another project settles the SHA", async () => {
@@ -1899,6 +2010,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(other.mrReads).toEqual([8, 7, 8]);
     expect(await a.ready()).toBe(false);
     other.hooks.failedMr = undefined;
+    other.replies.push(pipeline(11), pipeline(9));
     await a.request();
     expect(await other.run()).toMatchObject({ inventoryStatus: "passed" });
     expect(await a.ready()).toBe(true);
@@ -1909,8 +2021,13 @@ describePostgres("account Git PAT authority races", () => {
     const peer = f.compatible;
     if (!peer) throw Error("missing peer");
     f.hooks.before = async () => {
-      await connectTestRuntime(f.db, peer, { session: registerStubRuntimeSocket(peer) });
-      await f.db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, peer));
+      await connectTestRuntime(f.db, peer, {
+        session: registerStubRuntimeSocket(peer, ["gitlab-ci-empty-proof-v1"]),
+      });
+      await f.db
+        .update(runtimes)
+        .set({ capabilities: ["gitlab-ci-empty-proof-v1"] })
+        .where(eq(runtimes.id, peer));
     };
     const waiting = await f.run();
     expect(waiting.coveredDemandRevision).toBeNull();
@@ -1928,16 +2045,14 @@ describePostgres("account Git PAT authority races", () => {
 
   it("pinned CI skips logs behind a known pipeline watermark and recovers on fresh inventory", async () => {
     const f = await pinnedFixture("gitlab");
-    const failure = inventory("failure");
-    const failedPipeline = (id: string) => ({
-      ...failure,
-      items: failure.items.map((item) => ({ ...item, kind: "pipeline", id })),
-    });
     await f.db
       .update(artifacts)
       .set({ refData: { ...f.data, ciRun: { pipelineId: 12, jobs: {} } } })
       .where(eq(artifacts.id, f.artifactId));
-    f.replies.push(failedPipeline("11"), failedPipeline("12"));
+    f.replies.push(
+      withPush(pipeline(11, 11, "failure"), pipeline(13)),
+      pipeline(12, 12, "failure"),
+    );
     expect(await f.run()).toMatchObject({
       generation: 0,
       inventoryStatus: "unknown",
@@ -2085,11 +2200,11 @@ describePostgres("account Git PAT authority races", () => {
     async function connect() {
       const { runtimeId } = await createTestRuntime(db, { accountId });
       await connectTestRuntime(db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, [GITLAB_CI_EMPTY_PROOF]),
+        session: registerStubRuntimeSocket(runtimeId, [GITLAB_CI_PROOF]),
       });
       await db
         .update(runtimes)
-        .set({ capabilities: [GITLAB_CI_EMPTY_PROOF] })
+        .set({ capabilities: [GITLAB_CI_PROOF] })
         .where(eq(runtimes.id, runtimeId));
       return runtimeId;
     }
@@ -2179,7 +2294,7 @@ describePostgres("account Git PAT authority races", () => {
       await hooks.after?.();
       let value: object;
       if (cmd.op.type === "getPullRequestTarget") {
-        expect(args[7]).toBe(GITLAB_CI_EMPTY_PROOF);
+        expect(args[7]).toBe(GITLAB_CI_PROOF);
         if (hooks.denyMr) return { ...ack, result: denied };
         value = {
           id: String(494 + cmd.op.number),
@@ -2201,7 +2316,7 @@ describePostgres("account Git PAT authority races", () => {
       else {
         expect(cmd.op).toMatchObject({ sha, ...(github ? {} : { verifyEmptyCommit: true }) });
         if (!github) {
-          expect(runtimeHasCapability(args[0], GITLAB_CI_EMPTY_PROOF)).toBe(true);
+          expect(runtimeHasCapability(args[0], GITLAB_CI_PROOF)).toBe(true);
           if (cmd.op.type === "readCommitChecks" && cmd.op.pullRequestNumber) {
             mrReads.push(cmd.op.pullRequestNumber);
             expect(cmd.op.expectedPullRequestId).toBe(String(494 + cmd.op.pullRequestNumber));
@@ -2211,11 +2326,11 @@ describePostgres("account Git PAT authority races", () => {
           cmd.op.type === "readCommitChecks" &&
           hooks.failedMr &&
           cmd.op.pullRequestNumber === hooks.failedMr
-            ? {
-                ...inventory("failure"),
-                items: inventory("failure").items.map((item) => ({ ...item, id: "10" })),
-              }
-            : (replies.shift() ?? inventory());
+            ? pipeline(10, 10, "failure")
+            : (replies.shift() ??
+              (cmd.op.type === "readCommitChecks" && cmd.op.expectedPullRequestId
+                ? pipeline(9)
+                : inventory()));
       }
       return { ...ack, result: "ok" in value ? value : { ok: true, value } };
     });

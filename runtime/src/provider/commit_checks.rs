@@ -122,6 +122,8 @@ struct Inventory<'a> {
     items: Vec<Value>,
     settlements: Vec<Value>,
     failed_jobs: Vec<Value>,
+    // Only bound MR reads emit evidence. JSON null proves an explicit absence.
+    mr_pipeline_id: Option<Value>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -133,6 +135,7 @@ impl<'a> Inventory<'a> {
             items: vec![],
             settlements: vec![],
             failed_jobs: vec![],
+            mr_pipeline_id: None,
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -208,7 +211,11 @@ impl<'a> Inventory<'a> {
         if self.items.len() > ITEM_CAP {
             return json!({"status":"unknown"});
         }
-        json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs})
+        let mut result = json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs});
+        if let Some(id) = self.mr_pipeline_id {
+            result["mrPipelineId"] = id;
+        }
+        result
     }
 }
 
@@ -529,6 +536,12 @@ async fn read_gitlab(
             }
         }
         let pipeline = &mr["head_pipeline"];
+        if expected_mr_id.is_some() && pipeline.is_null() {
+            if mr.get("head_pipeline").is_none() {
+                return Err(incomplete());
+            }
+            i.mr_pipeline_id = Some(Value::Null);
+        }
         // A stale PR witness cannot lend authority to another head's pipeline.
         if head == Some(sha) && !pipeline.is_null() {
             let accepted = if pipeline["sha"] == sha {
@@ -544,6 +557,12 @@ async fn read_gitlab(
             } else {
                 false
             };
+            if expected_mr_id.is_some() {
+                if !accepted {
+                    return Err(incomplete());
+                }
+                i.mr_pipeline_id = Some(json!(numeric_id(pipeline)?.to_string()));
+            }
             if accepted {
                 let mut pipeline = pipeline.clone();
                 // The MR snapshot can omit source. Reuse list evidence or read
@@ -562,6 +581,16 @@ async fn read_gitlab(
                 }
                 select_pipeline(&mut latest, pipeline)?;
             }
+        }
+    }
+    // A newer SHA lane can displace the MR snapshot. Retry rather than certify
+    // a pipeline whose jobs and bridges will not be collected.
+    if let Some(Value::String(id)) = &i.mr_pipeline_id {
+        if !latest
+            .values()
+            .any(|pipeline| numeric_id(pipeline).is_ok_and(|n| n.to_string() == *id))
+        {
+            return Err(incomplete());
         }
     }
     for pipeline in latest.values() {

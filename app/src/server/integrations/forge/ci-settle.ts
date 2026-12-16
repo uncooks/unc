@@ -399,7 +399,24 @@ export async function collectCiInventory(
       unknown = true;
       continue;
     }
-    if (mr && pinned) byMr.set(mr.number, read);
+    if (mr && pinned) {
+      // Keep the full read for the SHA outcome. Only the bound MR head may
+      // advance this artifact; absence of proof leaves the MR unsampled.
+      const id = read.mrPipelineId;
+      const items = read.items.filter((item) => item.kind === "pipeline" && item.id === id);
+      if (id === null || (items.length === 1 && Number.isSafeInteger(Number(id)))) {
+        byMr.set(mr.number, {
+          status: "ok",
+          items,
+          mrPipelineId: id,
+          settlements:
+            id === null
+              ? []
+              : read.settlements.filter((s) => s.progress?.pipelineId === Number(id)),
+          failedJobs: [],
+        });
+      }
+    }
     reads.push(read);
   }
   if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr };

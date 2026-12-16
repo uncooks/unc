@@ -18,7 +18,7 @@ import {
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
-import { GITLAB_CI_EMPTY_PROOF } from "@/server/runtime/protocol";
+import { GITLAB_CI_PROOF } from "@/server/runtime/protocol";
 import {
   repositoryRuntimeWaitableSql,
   REPOSITORY_RUNTIME_WAIT_MS,
@@ -53,7 +53,7 @@ export interface Claim {
 }
 
 async function placeable(tx: Tx, row: ForgeCiHeadState) {
-  const required = row.provider === "gitlab" ? GITLAB_CI_EMPTY_PROOF : undefined;
+  const required = row.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
   const result = await tx.execute<{ ok: boolean }>(
     sql`SELECT ${repositoryRuntimeWaitableSql(sql`${row.accountId}`, undefined, required)} AS ok`,
   );

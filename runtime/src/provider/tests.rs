@@ -6528,6 +6528,7 @@ async fn gitlab_commit_checks_revalidate_the_bound_mr_after_target_read() {
             }
             assert_eq!(e.uri, "/api/v4/projects/17/merge_requests/2");
             let mut mr = pull();
+            mr["head_pipeline"] = Value::Null;
             let mut count = seen.lock().unwrap();
             *count += 1;
             if *count == 2 {
@@ -6550,6 +6551,11 @@ async fn gitlab_commit_checks_revalidate_the_bound_mr_after_target_read() {
         }
         let result = gl(&t, op).await.unwrap();
         assert_eq!(result["status"], status, "{field}");
+        if pinned && status == "ok" {
+            assert_eq!(result.get("mrPipelineId"), Some(&Value::Null));
+        } else {
+            assert!(result.get("mrPipelineId").is_none());
+        }
         assert_eq!(*calls.lock().unwrap(), 2);
         task.abort();
     }
@@ -6811,6 +6817,48 @@ async fn commit_checks_bound_unicode_names_and_status_keys_without_losing_revisi
     }
     assert_eq!(result["settlements"][1]["statusRevision"], 2);
     task.abort();
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_prove_only_the_bound_head_alongside_push_pipelines() {
+    for case in ["valid", "wrong-parent", "displaced", "missing"] {
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
+            assert!(e.uri.starts_with("/api/v4/projects/17/"));
+            if e.uri.contains("/pipelines?") {
+                return response(200, json!([{"id":13,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"}]));
+            }
+            if e.uri.ends_with("/merge_requests/2") {
+                let mut mr = pull();
+                if case == "displaced" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"});
+                } else if case != "missing" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"a".repeat(40),"ref":"refs/merge-requests/2/merge","source":"merge_request_event","status":"success"});
+                }
+                return response(200,mr);
+            }
+            if e.uri.contains("/repository/commits/") {
+                let parent = if case == "wrong-parent" {"d"} else {"b"};
+                return response(200,json!({"id":"a".repeat(40),"parent_ids":["c".repeat(40),parent.repeat(40)]}));
+            }
+            assert!(e.uri.contains("/jobs?") || e.uri.contains("/bridges?"));
+            response(200,json!([]))
+        }).await;
+        let mut op = commit_checks_op(Some(2));
+        op["verifyEmptyCommit"] = json!(true);
+        op["expectedPullRequestId"] = json!("1");
+        let result = gl(&t, op).await.unwrap();
+        if case == "valid" {
+            assert_eq!(result["mrPipelineId"], "11");
+            assert_eq!(result["items"].as_array().unwrap().len(), 2);
+            let scalar = gl(&t, commit_checks_op(Some(2))).await.unwrap();
+            assert!(scalar.get("mrPipelineId").is_none());
+            assert_eq!(scalar["items"], result["items"]);
+        } else {
+            assert_eq!(result, json!({"status":"unknown"}), "{case}");
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]

@@ -1,3 +1,5 @@
+import { readCiRun } from "@/lib/ci-status";
+import { acceptsCiProgress, withWebhookCiRunUpdate } from "./artifact-state";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
@@ -137,13 +139,21 @@ async function receipt(
     throw new Error("CI receipt missing or conflicting");
 }
 
-async function apply(tx: Tx, claim: Claim, read: Inventory, terminal: boolean) {
+async function apply(
+  tx: Tx,
+  claim: Claim,
+  read: Inventory,
+  byMr: ReadonlyMap<number, Inventory>,
+  terminal: boolean,
+) {
   const result = emptyWebhookCoreResult();
   const fingerprint =
     terminal && claim.row.provider === "github" ? ciInventoryFingerprint(read.items) : null;
   for (const owner of claim.owners) {
     for (const artifact of owner.prs) {
       if (!artifact.prNumber) continue;
+      const sample = claim.row.provider === "gitlab" ? byMr.get(artifact.prNumber) : read;
+      if (!sample) throw new StaleCiRead();
       const applied = await applyRecoveredCiSettlements(
         tx,
         { exactArtifact: artifact, source: pinnedSource(owner.pin) },
@@ -153,16 +163,33 @@ async function apply(tx: Tx, claim: Claim, read: Inventory, terminal: boolean) {
           prNumber: artifact.prNumber,
           headSha: claim.row.headSha,
         },
-        read.settlements,
+        sample.settlements,
         fingerprint,
       );
       result.publications.events.push(...applied.publications.events);
       result.publications.taskIds.push(...applied.publications.taskIds);
       if (
         artifact.ciReconcileHead === claim.row.headSha &&
-        read.settlements.length &&
-        read.settlements.every((s) => s.progress?.jobs.length)
+        sample.settlements.length &&
+        sample.settlements.every((s) => s.progress?.jobs.length)
       ) {
+        if (claim.row.provider === "gitlab") {
+          const expected = sample.settlements.reduce(
+            (data, s) => withWebhookCiRunUpdate(data, s.progress),
+            artifact.refData,
+          );
+          const [stored] = await tx
+            .select({ data: artifacts.refData })
+            .from(artifacts)
+            .where(eq(artifacts.id, artifact.id));
+          if (
+            !stored ||
+            !isDeepStrictEqual(readCiRun(expected), readCiRun(stored.data)) ||
+            !isDeepStrictEqual(expected.ciClearedJobs, stored.data.ciClearedJobs) ||
+            !isDeepStrictEqual(expected.ciFinalJobs, stored.data.ciFinalJobs)
+          )
+            continue;
+        }
         // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Acknowledge only the locked exact PR after monotonic inventory application.
         await tx
           .update(artifacts)
@@ -199,9 +226,15 @@ export async function settlePinnedCi(
     read.status === "ok" &&
     current.some((o) =>
       o.prs.some((a) => {
-        // A newer synthetic pipeline from a sibling MR cannot satisfy this watermark.
-        const sampled = row.provider === "gitlab" ? byMr.get(a.prNumber ?? 0) : read;
-        return !sampled || inventoryLagsProgress(a.refData, sampled, row.provider);
+        if (row.provider === "github") return inventoryLagsProgress(a.refData, read, row.provider);
+        const sample = byMr.get(a.prNumber ?? 0);
+        const observed = readCiRun(a.refData)?.pipelineId;
+        return (
+          !sample ||
+          (observed !== undefined &&
+            (!sample.mrPipelineId || Number(sample.mrPipelineId) < observed)) ||
+          sample.settlements.some((s) => !acceptsCiProgress(a.refData, s.progress, true))
+        );
       }),
     );
   // Never start optional I/O for a generation already behind a locked watermark.
@@ -236,7 +269,7 @@ export async function settlePinnedCi(
             : outcome;
       const publications =
         read.status === "ok" && !lag && !empty
-          ? await apply(tx, { ...claim, owners: current.owners }, read, !!terminal)
+          ? await apply(tx, { ...claim, owners: current.owners }, read, byMr, !!terminal)
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";
       if (settled && changed)
