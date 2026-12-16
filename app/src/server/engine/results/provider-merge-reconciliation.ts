@@ -108,6 +108,10 @@ const RECOVERABLE_PUBLICATION_STAGES = new Set([
   "ambiguous_reconciliation",
 ]);
 
+export function repairDeliveryId(taskId: string, attemptId: string): string {
+  return `provider-status:result-binding-repair:${taskId}:${attemptId}`;
+}
+
 export function resultBindingRepairOriginKey(receiptId: string) {
   return stableTaskEffectOriginKey("result_binding_repair", receiptId);
 }
@@ -267,6 +271,7 @@ interface PinnedArchiveSettlement {
   pin: PinnedArchiveProvenance;
   cycle: number;
   parent?: TaskEffectRow;
+  repairAttemptId?: string;
   repair?: Extract<PublicationSelection, { kind: "recover" }>;
 }
 
@@ -575,6 +580,31 @@ export async function assertProbeCandidate(
   return p.pinnedArchive;
 }
 
+/** A derived binding may reuse only the exact, immutable merged observation. */
+export async function originalPollPin(db: AppDb, receipt: Receipt) {
+  if (!receipt.taskId || !receipt.ingressLifecycleEventId) return;
+  const [effect, duplicate] = await db
+    .select({ payload: taskEffects.payload })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, receipt.taskId),
+        eq(taskEffects.effectKind, "provider_merge_reconcile"),
+        eq(taskEffects.target, receipt.id),
+        eq(taskEffects.originKey, lifecycleEffectOriginKey(receipt.ingressLifecycleEventId)),
+      ),
+    )
+    .limit(2);
+  const payload = EFFECT_INTENT_SPECS.provider_merge_reconcile.payloadSchema.safeParse(
+    effect?.payload,
+  ).data;
+  if (duplicate || payload?.mode !== "receipt" || payload.receiptId !== receipt.id) return;
+  const pin = payload.pinnedArchive;
+  if (pin?.poll?.artifactId && pin.request && pin.poll.deliveryId === receipt.deliveryId)
+    return pin;
+  return undefined;
+}
+
 /** Select the current missing designation before considering older attempts. */
 async function selectPinnedArchivePublication(
   db: AppDb | Tx,
@@ -589,7 +619,10 @@ async function selectPinnedArchivePublication(
     !taskId ||
     (receipt.eventKind !== "pull_request_merged" && !pin.poll) ||
     (pin.poll
-      ? receipt.deliveryId !== pin.poll.deliveryId
+      ? receipt.deliveryId !==
+        (archive.repairAttemptId
+          ? repairDeliveryId(taskId, archive.repairAttemptId)
+          : pin.poll.deliveryId)
       : pin.memberCommandId
         ? receipt.deliveryId !== "provider-status:" + pin.memberCommandId
         : !receipt.deliveryId.startsWith(`provider-status:archive:${taskId}:`)) ||
@@ -632,7 +665,27 @@ async function selectPinnedArchivePublication(
       throw new PinnedArchivePendingError("Pinned Archive publication owner could not be verified");
   }
   if (pin.poll) {
-    if (!pin.poll.designationId) return null;
+    if (!pin.poll.designationId || archive.repairAttemptId) {
+      // Artifact-only polls can recover the exact current publication, not
+      // choose an older designation or infer ancestry from the branch.
+      if (!pin.poll.artifactId || !pin.request)
+        throw new PinnedArchivePendingError("Missing poll artifact");
+      const repair = await archiveRepairCandidate(db, receipt, archive);
+      if (
+        repair &&
+        repair.sourcePublication.submittedHeadSha === terminal.terminalHeadSha &&
+        (!archive.repairAttemptId || repair.attemptId === archive.repairAttemptId)
+      ) {
+        archive.repair = repair;
+        return repair.sourcePublication;
+      }
+      if (
+        archive.repairAttemptId ||
+        (await hasUnresolvedArchivePublication(db, receipt, archive, matching))
+      )
+        throw new PinnedArchivePendingError("Polled publication is not settled");
+      return null;
+    }
     const exact = matching.find(
       (p) => p.id === pin.poll?.designationId && p.submittedHeadSha === terminal.terminalHeadSha,
     );
@@ -708,7 +761,11 @@ async function assertPinnedArchiveSelection(
     locked.payloadHash !== expected.payloadHash
   )
     throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
-  const current: PinnedArchiveSettlement = { pin: archive.pin, cycle: archive.cycle };
+  const current: PinnedArchiveSettlement = {
+    pin: archive.pin,
+    cycle: archive.cycle,
+    repairAttemptId: archive.repairAttemptId,
+  };
   const selected = await selectPinnedArchivePublication(tx, locked, current);
   if (
     !isDeepStrictEqual(current.repair, archive.repair) ||
@@ -2147,7 +2204,7 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
     return { outcome: "compensated" as const, error: "provider merge ingress is not applied" };
   const exactArchivePublicationId =
     payload.mode === "receipt" ? payload.exactArchivePublicationId : undefined;
-  const pinnedArchive = payload.mode === "receipt" ? payload.pinnedArchive : undefined;
+  const pinnedArchive = payload.pinnedArchive;
   try {
     if (receipt.resolution !== "pending") {
       if (!(await renew(db, effect))) return { outcome: "lost_lease" as const };
@@ -2162,8 +2219,17 @@ async function handleProviderMergeReconcileEffectInner(db: AppDb, effect: TaskEf
           !pinnedArchive.poll)
       )
         throw new PinnedArchivePendingError("Pinned Archive terminal ingress is unavailable");
+      if (
+        payload.mode === "binding_repair" &&
+        (!sourceReceipt ||
+          !pinnedArchive.poll?.artifactId ||
+          sourceReceipt.payloadHash !== receipt.payloadHash ||
+          !isDeepStrictEqual(pinnedArchive, await originalPollPin(db, sourceReceipt)))
+      )
+        throw new PinnedArchivePendingError("Original poll evidence changed");
       const archive: PinnedArchiveSettlement = {
         pin: pinnedArchive,
+        repairAttemptId: payload.mode === "binding_repair" ? payload.attemptId : undefined,
         cycle: ingress?.cycle ?? effect.originCycle,
         parent: effect,
       };

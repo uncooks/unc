@@ -6160,6 +6160,9 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "lineage"],
     ["github", "negative"],
     ["gitlab", "negative"],
+    ["github", "poll-repair"],
+    ["github", "poll-binding"],
+    ["gitlab", "poll-repair"],
     ["github", "journal-archive"],
     ["gitlab", "journal-archive"],
     ["github", "linked-archive"],
@@ -6268,7 +6271,9 @@ describePostgres("account Git PAT authority races", () => {
       const { db } = reader;
       const gh = provider === "github";
       const ancestry = scenario === "lineage" || scenario === "negative";
-      const older = ancestry || scenario === "older-archive";
+      const binding = scenario === "poll-binding";
+      const poll = binding || scenario === "poll-repair";
+      const older = ancestry || scenario === "older-archive" || binding;
       const inspections: string[] = [];
       const rollover = scenario.startsWith("rollover-"),
         scalar = scenario === "rollover-scalar";
@@ -6336,7 +6341,7 @@ describePostgres("account Git PAT authority races", () => {
         repositoryIds,
         repositorySelection: "selected",
       });
-      if (scenario === "linked-result")
+      if (scenario === "linked-result" || poll)
         await writer.query("delete from runtimes where id<>$1", [runtimeId]);
       const socket = await env.session("publication socket");
       setTestDb(socket.db);
@@ -7334,13 +7339,16 @@ describePostgres("account Git PAT authority races", () => {
             { payload: { artifactId: saved[0]?.id, url: status.webUrl } },
           ]);
         }
-        async function restartProducer(sha: string, designated: boolean) {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        async function enableCiReads() {
           if (gh)
             await writer.query(
               `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where account_id=$1`,
               [accountId],
             );
+        }
+        async function restartProducer(sha: string, designated: boolean) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          await enableCiReads();
           const landings = () =>
             db
               .select()
@@ -7874,6 +7882,7 @@ describePostgres("account Git PAT authority races", () => {
           retryAccess ||
           rollover ||
           scenario === "member" ||
+          poll ||
           scenario === "journal-archive" ||
           older ||
           scenario.startsWith("linked-") ||
@@ -8422,54 +8431,167 @@ describePostgres("account Git PAT authority races", () => {
               ),
             ).toEqual([{ attempt_id: attemptId }]);
           };
-          if (scenario === "journal-archive" || scenario === "linked-archive" || older) {
-            if (older) {
-              const prior = randomUUID(),
-                itemId = randomUUID(),
-                head = "b".repeat(40);
-              await db.insert(resultAttempts).values({
-                ...resultOwner,
-                id: prior,
-                resultId,
-                attemptNumber: 1,
-                coordinatorAgentId: coord,
-                commandId: randomUUID(),
-                summary: "prior",
-                requestHash: "b".repeat(64),
-                validationRequired: false,
-                state: "changes_requested",
-              });
-              await db.insert(resultItems).values({
-                projectId,
-                attemptId: prior,
-                id: itemId,
-                position: 0,
-                registeredType: "repository_snapshot",
-                role: "primary",
-                title: "prior",
-                displayMetadata: {},
-                snapshotSourceTaskId: taskId,
-                snapshotBranch: "work",
-                snapshotHeadSha: head,
-                snapshotProvider: provider,
-              });
-              await db.insert(resultAttemptPublications).values({
-                id: ulid(),
-                projectId,
-                taskId,
-                resultId,
-                attemptId: prior,
-                primaryItemId: itemId,
-                provider,
-                providerPullRequestId: "500",
-                providerPullRequestNumber: 3,
-                providerPullRequestUrl: status.webUrl,
-                baseBranch: "main",
-                headBranch: "work",
-                submittedHeadSha: head,
-                publicationCommandId: randomUUID(),
-              });
+          const prior = randomUUID();
+          if (older) {
+            const itemId = randomUUID(),
+              head = binding ? source.headSha : "b".repeat(40);
+            await db.insert(resultAttempts).values({
+              ...resultOwner,
+              id: prior,
+              resultId,
+              attemptNumber: 1,
+              coordinatorAgentId: coord,
+              commandId: randomUUID(),
+              summary: "prior",
+              requestHash: "b".repeat(64),
+              validationRequired: false,
+              state: "changes_requested",
+            });
+            await db.insert(resultItems).values({
+              projectId,
+              attemptId: prior,
+              id: itemId,
+              position: 0,
+              registeredType: "repository_snapshot",
+              role: "primary",
+              title: "prior",
+              displayMetadata: {},
+              snapshotSourceTaskId: taskId,
+              snapshotBranch: "work",
+              snapshotHeadSha: head,
+              snapshotProvider: provider,
+            });
+            await db.insert(resultAttemptPublications).values({
+              id: ulid(),
+              projectId,
+              taskId,
+              resultId,
+              attemptId: prior,
+              primaryItemId: itemId,
+              provider,
+              providerPullRequestId: "500",
+              providerPullRequestNumber: 3,
+              providerPullRequestUrl: status.webUrl,
+              baseBranch: "main",
+              headBranch: "work",
+              submittedHeadSha: head,
+              publicationCommandId: randomUUID(),
+            });
+          }
+          if (poll) {
+            const artifactId = randomUUID();
+            await db.insert(artifacts).values({
+              id: artifactId,
+              taskId,
+              agentId: coord,
+              projectId,
+              type: "pr",
+              prNumber: status.number,
+              prUrl: status.webUrl,
+              refData: {
+                providerId: status.id,
+                headBranch: status.headBranch,
+                headSha: status.headSha,
+                repository: { provider, host: new URL(transport).host, forgeRepoId: "41" },
+              },
+            });
+            await db
+              .update(taskEffects)
+              .set({
+                state: "dead",
+                leaseToken: null,
+                leaseExpiresAt: null,
+                resultPublishStage: "pr_lookup",
+              })
+              .where(eq(taskEffects.id, owner.id));
+            await enableCiReads();
+            if (binding) {
+              // Restore a historical matched receipt whose original designation is stale.
+              await db
+                .update(resultAttempts)
+                .set({ state: "changes_requested" })
+                .where(eq(resultAttempts.id, attemptId));
+              await db
+                .update(resultAttempts)
+                .set({ state: "submitted" })
+                .where(eq(resultAttempts.id, prior));
+              await db
+                .update(taskResults)
+                .set({ currentAttemptId: prior })
+                .where(eq(taskResults.id, resultId));
+            } else expect(await designations()).toEqual([]);
+            merged();
+            machineRead = true;
+            await machine().committed(taskId);
+            await machine().drain();
+            await machine().drain();
+            expect(
+              await writer.query(
+                "select resolution from provider_event_receipts where task_id=$1",
+                [taskId],
+              ),
+              JSON.stringify(
+                await writer.query(
+                  "select state,last_error from task_effects where effect_kind='provider_merge_reconcile'",
+                ),
+              ),
+            ).toEqual([{ resolution: "matched" }]);
+            if (binding) {
+              const { providerEventReceipts } = await import("@/server/db/schema");
+              const { runProviderMergeBindingRepair } =
+                await import("@/server/engine/results/provider-merge-binding-repair");
+              const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+              const [receipt] = await db
+                .select()
+                .from(providerEventReceipts)
+                .where(eq(providerEventReceipts.taskId, taskId));
+              if (!receipt) throw Error("missing polled source");
+              await db
+                .update(resultAttempts)
+                .set({ state: "submitted" })
+                .where(eq(resultAttempts.id, attemptId));
+              await db
+                .update(taskResults)
+                .set({
+                  currentAttemptId: attemptId,
+                  state: "open",
+                  acceptanceCause: null,
+                  acceptedAt: null,
+                  acceptanceActorKind: null,
+                  acceptanceActorId: null,
+                })
+                .where(eq(taskResults.id, resultId));
+              const before = frames;
+              for (let i = 0; i < 2; i++)
+                expect(await runProviderMergeBindingRepair(db, receipt.id)).toMatchObject({
+                  next: null,
+                });
+              expect(
+                await runEffectSweep(db, { limit: 1, kinds: ["provider_merge_reconcile"] }),
+              ).toMatchObject({ claimed: 1, lostLease: 0 });
+              expect(frames).toBe(before);
+              expect(
+                await designations(),
+                JSON.stringify(
+                  await writer.query(
+                    "select state,last_error from task_effects where effect_kind='provider_merge_reconcile'",
+                  ),
+                ),
+              ).toHaveLength(2);
             }
+            expect((await designations()).filter((d) => d.attemptId === attemptId)).toMatchObject([
+              { attemptId, providerPullRequestId: "500" },
+            ]);
+            expect(
+              await writer.query(
+                "select attempt_id from result_reviews where decision='provider_merge' and attempt_id=$1",
+                [attemptId],
+              ),
+            ).toEqual([{ attempt_id: attemptId }]);
+            expect(posts).toBe(0);
+            return;
+          }
+          if (scenario === "journal-archive" || scenario === "linked-archive" || older) {
             if (scenario !== "linked-archive") {
               await run(owner);
               expect(posts).toBe(1);

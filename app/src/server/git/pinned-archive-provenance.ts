@@ -28,7 +28,7 @@ export type PinnedArchiveProvenance = z.infer<typeof pinnedArchiveProvenanceSche
 /** Pinned Archive effects cannot select a scalar provider credential. */
 export function pinnedArchiveEffectSql(kind: SQL, payload: SQL): SQL<boolean> {
   return sql<boolean>`(${kind} = 'provider_merge_reconcile'
-    AND (${payload}->>'mode') IS NOT DISTINCT FROM 'receipt'
+    AND coalesce(${payload}->>'mode','') IN ('receipt','binding_repair')
     AND (coalesce(${payload}->'pinnedArchive' <> 'null'::jsonb, false)
       OR coalesce(${payload}->>'exactArchivePublicationId', '') <> ''))`;
 }

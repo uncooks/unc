@@ -325,7 +325,7 @@ export function createProviderMergeBindingRepairJob(db: AppDb) {
     columns: providerMergeRepairColumns,
     id: (r) => r.id,
     token: (r) => r.repairClaimToken,
-    // Pinned Archive only revives its local reconcile; no serving runtime is required.
+    // Pinned reconciliation and exact poll repair use stored provenance, not a scalar runtime.
     predicate: (now) => sql`(
       ${pinnedArchiveReceiptSql(sql`${providerEventReceipts.id}`, sql`${providerEventReceipts.taskId}`)}
       OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now)}
