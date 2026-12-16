@@ -1,4 +1,7 @@
-import { routingSubjectNamespace } from "../forge/remote-routing";
+import type { ForgeRemoteAuthority } from "../forge/contracts";
+import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
+import { readForgeRoutingSubject, sameForgeRoutingRepository } from "../forge/remote-routing-owner";
+import { RoutingRefusal } from "./settlement-errors";
 import { and, asc, eq, inArray, isNotNull, or } from "drizzle-orm";
 import {
   integrationInbox,
@@ -9,15 +12,89 @@ import {
 import type { Tx } from "@/server/task-state/tx";
 import type { NormalizedOccurrence } from "./registry";
 
-/** A mutation's prose cannot re-designate an already selected subject. */
-export async function readMutationOrigin(
+type Mutation = Pick<
+  NormalizedOccurrence,
+  "accountId" | "provider" | "connectionKey" | "eventClass"
+> & {
+  subjectKey?: string | null;
+  accessTarget?: import("./registry").InboxOccurrence["accessTarget"];
+};
+
+export async function readForgeMutationOrigin(
   tx: Tx,
-  inbox: Pick<NormalizedOccurrence, "accountId" | "provider" | "connectionKey" | "eventClass"> & {
-    subjectKey?: string | null;
-    accessTarget?: import("./registry").InboxOccurrence["accessTarget"];
-  },
-): Promise<string | null> {
+  inbox: Pick<Mutation, "eventClass" | "subjectKey">,
+  authority: ForgeRemoteAuthority,
+): Promise<string | { refused: string } | null> {
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
+  const resolved = await readForgeRoutingSubject(tx, authority, inbox.subjectKey);
+  if (resolved && "refused" in resolved) return resolved;
+  const subject = resolved?.subject;
+  // Staged work cannot mutate scalar identity/chooser holds or passive channel context.
+  if (resolved?.legacy && (!subject?.taskId || subject.winningContent?.channelContext))
+    return { refused: "subject_origin_not_settled" };
+  if (subject?.taskId) {
+    const [owner] = await tx
+      .select({ projectId: tasks.projectId })
+      .from(tasks)
+      .where(eq(tasks.id, subject.taskId));
+    return owner?.projectId ?? { refused: "owner_changed" };
+  }
+  if (subject?.canonicalDeliveryId) {
+    const [original] = await tx
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, subject.canonicalDeliveryId));
+    const selected = original?.destinationProjectId ?? original?.createProjectId;
+    if (selected) return selected;
+  }
+
+  const rows = await tx
+    .select({
+      frozen: integrationInbox.accessTarget,
+      selected: integrationInboxDeliveries.createProjectId,
+      destination: integrationInboxDeliveries.destinationProjectId,
+    })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(
+      and(
+        eq(integrationInbox.accountId, authority.accountId),
+        eq(integrationInbox.provider, authority.provider),
+        eq(integrationInbox.subjectKey, inbox.subjectKey),
+        inArray(integrationInbox.eventClass, ["fresh", "state_fact"]),
+      ),
+    );
+  const selected = new Set<string>();
+  const marker = stagingProject(subject);
+  if (marker) selected.add(marker);
+  for (const row of rows) {
+    const prior = forgeRoutingEvidenceSchema.safeParse(row.frozen.frozen);
+    const projectId = row.destination ?? row.selected;
+    if (projectId && prior.success && sameForgeRoutingRepository(prior.data.authority, authority))
+      selected.add(projectId);
+  }
+  return selected.size > 1 ? { refused: "ambiguous_owner" } : ([...selected][0] ?? null);
+}
+
+function stagingProject(subject?: typeof integrationSubjects.$inferSelect) {
+  const marker = subject?.winningContent?.stagingAuthority;
+  return marker &&
+    typeof marker === "object" &&
+    !Array.isArray(marker) &&
+    typeof marker.projectId === "string"
+    ? marker.projectId
+    : null;
+}
+
+/** A mutation's prose cannot re-designate an already selected subject. */
+export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<string | null> {
+  if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
+  const remote = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget?.frozen);
+  if (remote.success) {
+    const origin = await readForgeMutationOrigin(tx, inbox, remote.data.authority);
+    if (origin && typeof origin !== "string") throw new RoutingRefusal(origin.refused);
+    return origin;
+  }
   const [subject] = await tx
     .select()
     .from(integrationSubjects)
@@ -25,7 +102,7 @@ export async function readMutationOrigin(
       and(
         eq(integrationSubjects.accountId, inbox.accountId),
         eq(integrationSubjects.provider, inbox.provider),
-        eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
+        eq(integrationSubjects.connectionKey, inbox.connectionKey),
         eq(integrationSubjects.subjectKey, inbox.subjectKey),
       ),
     );
@@ -44,7 +121,6 @@ export async function readMutationOrigin(
     const selected = original?.destinationProjectId ?? original?.createProjectId;
     if (selected) return selected;
   }
-  if (routingSubjectNamespace(inbox) !== inbox.connectionKey) return null;
   // Admission selects a destination before a worker reserves the canonical subject.
   const [admittedOriginal] = await tx
     .select({
@@ -70,11 +146,5 @@ export async function readMutationOrigin(
     .limit(1);
   const selected = admittedOriginal?.destination ?? admittedOriginal?.selected;
   if (selected) return selected;
-  const marker = subject?.winningContent?.stagingAuthority;
-  return marker &&
-    typeof marker === "object" &&
-    !Array.isArray(marker) &&
-    typeof marker.projectId === "string"
-    ? marker.projectId
-    : null;
+  return stagingProject(subject);
 }

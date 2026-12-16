@@ -437,12 +437,9 @@ async function claimFanout(
     // Installation receipts already identify this exact provider delivery, even
     // without an attached fanout envelope or original remote designation.
     if (seen?.status === "done") return { outcome: doneOutcome(seen) };
-    if (seen?.installationFanout) {
+    if (seen) {
       const [row] = await tx.select().from(receipts).where(eq(receipts.id, seen.id)).for("update");
       if (row) return claimBoundFanout(tx, row, input, false);
-      // A retained terminal receipt can expire between the read and row lock.
-    } else if (seen && !claimAvailable(seen, await receiptClock(tx), false)) {
-      return { outcome: "in_progress" };
     }
 
     const initial = typeof candidates === "function" ? await candidates(tx) : candidates;
@@ -501,38 +498,24 @@ async function claimFanout(
     const now = await receiptClock(tx);
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
-      if (row.installationFanout) return claimBoundFanout(tx, row, input, false);
-      if (row.status === "done") return { outcome: doneOutcome(row) };
-      if (!claimAvailable(row, now, false)) return { outcome: "in_progress" };
-      [row] = await tx
-        .update(receipts)
-        .set({
-          installationFanout: envelope,
-          retryAttempts: 0,
-          retryFirstFailedAt: now,
-          retryGaveUpAt: null,
-          remoteOutcome: null,
-        })
-        .where(eq(receipts.id, row.id))
-        .returning();
-    } else {
-      [row] = await tx
-        .insert(receipts)
-        .values({
-          id: ulid(),
-          scope: "installation",
-          installationId,
-          deliveryId,
-          event: envelope.event,
-          action: envelope.action,
-          bodySha256: envelope.bodySha256,
-          installationFanout: envelope,
-          status: "failed",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
+      return claimBoundFanout(tx, row, input, false);
     }
+    [row] = await tx
+      .insert(receipts)
+      .values({
+        id: ulid(),
+        scope: "installation",
+        installationId,
+        deliveryId,
+        event: envelope.event,
+        action: envelope.action,
+        bodySha256: envelope.bodySha256,
+        installationFanout: envelope,
+        status: "failed",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
     if (!row) throw new Error("Installation receipt was not recorded");
     if (rows.length)
       await tx.insert(targets).values(rows.map((item) => ({ ...item, receiptId: row.id })));
@@ -551,6 +534,11 @@ async function claimBoundFanout(
   if (row.status === "done") return { outcome: doneOutcome(row) };
   const now = await receiptClock(tx, at);
   if (!claimAvailable(row, now, scheduled)) return { outcome: "in_progress" };
+  if (!row.installationFanout) {
+    // An unfinished legacy parent has no durable target set. Never rediscover one on resend.
+    await finish(tx, row.id, "rejected", now);
+    return { outcome: "rejected" };
+  }
   return { claimed: await claimReceipt(tx, row, now) };
 }
 
@@ -619,7 +607,10 @@ async function runFanout(
           source,
           forgeRouting: source.forgeRouting,
         };
-        const accepted = await validateSource(tx, input, owner);
+        const accepted =
+          consumer.firstBind && !source.forgeRouting
+            ? null
+            : await validateSource(tx, input, owner);
         const outcome = accepted ? await consumer(tx, accepted) : "rejected";
         await tx
           .update(targets)

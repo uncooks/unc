@@ -50,6 +50,8 @@ export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStag
     const remote = remoteRoutingEvidence(inbox);
     if (remote) {
       await lockRemoteRouting(tx, inbox);
+      const origin = await readMutationOrigin(tx, inbox);
+      if (origin && origin !== delivery.createProjectId) throw new RoutingRefusal("owner_changed");
       const marker = stagingAuthoritySchema.safeParse(authority).data;
       const destination = marker && frozenForgeDestination(remote, marker.projectId);
       if (

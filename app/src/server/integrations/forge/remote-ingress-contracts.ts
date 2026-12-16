@@ -23,6 +23,8 @@ const designationSchema = z.union([
 
 const frozenRoutingSchema = z.strictObject({
   semanticId: id,
+  // Optional for retained version-one snapshots and inbox evidence.
+  semanticHash: digest.optional(),
   designation: designationSchema.nullable(),
   destinations: z.array(forgeRemoteAuthoritySchema).max(512),
   createProjectId: id.nullable(),

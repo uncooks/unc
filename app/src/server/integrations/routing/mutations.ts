@@ -11,6 +11,7 @@ import { readWakeBotPrincipal, withWakeBotDelivery, claimWakeBotDelivery } from 
 import { integrationActorSchema } from "./actor-schema";
 import { routePassiveContextMutation } from "./passive-context";
 import { readMutationOrigin } from "./mutation-origin";
+import { readForgeRoutingSubject } from "../forge/remote-routing-owner";
 import { completeDeliveryMessage } from "./message-render";
 import { lockRoutingAccountPrefix } from "./access-fence";
 import { lockDecisionGroup } from "./decision-lock";
@@ -197,7 +198,7 @@ export async function discardStagedSubject(db: AppDb, context: RoutingStageConte
         tombstone: false,
         updatedAt: dbNow(),
       })
-      .where(subjectWhere(original));
+      .where(subjectWhere(original, slot));
     context.delivery.routingTrace = [
       ...live.routingTrace.slice(-63),
       { step: "subject", reason: "staged_sender_ineligible" },
@@ -210,11 +211,11 @@ export async function discardStagedSubject(db: AppDb, context: RoutingStageConte
     context.inbox = original;
   });
 }
-export const subjectWhere = (inbox: InboxOccurrence) =>
+export const subjectWhere = (inbox: InboxOccurrence, slot?: Pick<Subject, "connectionKey">) =>
   and(
     eq(integrationSubjects.accountId, inbox.accountId),
     eq(integrationSubjects.provider, inbox.provider),
-    eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
+    eq(integrationSubjects.connectionKey, slot?.connectionKey ?? routingSubjectNamespace(inbox)),
     eq(integrationSubjects.subjectKey, inbox.subjectKey ?? ""),
   );
 const content = (inbox: InboxOccurrence): JsonObject => ({
@@ -265,6 +266,12 @@ export function withWinningContent(inbox: InboxOccurrence, slot: Subject): Inbox
     : inbox;
 }
 export async function readSubject(tx: Tx, inbox: InboxOccurrence) {
+  const remote = remoteRoutingEvidence(inbox);
+  if (remote) {
+    const resolved = await readForgeRoutingSubject(tx, remote.authority, inbox.subjectKey);
+    if (resolved && "refused" in resolved) throw new RoutingRefusal(resolved.refused);
+    return resolved?.subject;
+  }
   return (await tx.select().from(integrationSubjects).where(subjectWhere(inbox)))[0];
 }
 export async function checkStagedMutationAuthority(
@@ -283,9 +290,11 @@ export async function checkStagedMutationAuthority(
 }
 async function subjectLock(tx: Tx, inbox: InboxOccurrence) {
   if (!inbox.subjectKey) return;
+  await lockRemoteRouting(tx, inbox);
+  const slot = remoteRoutingEvidence(inbox) ? await readSubject(tx, inbox) : undefined;
   await lockIntegrationSubject(tx, {
     ...inbox,
-    connectionKey: routingSubjectNamespace(inbox),
+    connectionKey: slot?.connectionKey ?? routingSubjectNamespace(inbox),
     subjectKey: inbox.subjectKey,
   });
 }
@@ -476,7 +485,7 @@ export async function prepareOriginalSubject(
         tombstone: slot.tombstone,
         updatedAt: dbNow(),
       })
-      .where(subjectWhere(original));
+      .where(subjectWhere(original, slot));
     return { handled: false, original, slot };
   });
   if (prepared.handled) return true;
@@ -697,7 +706,7 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
             reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
             updatedAt: dbNow(),
           })
-          .where(subjectWhere(inbox));
+          .where(subjectWhere(inbox, slot));
         if (inbox.isDelete)
           await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
         await settleRoutingDelivery(
@@ -766,15 +775,27 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     return true;
   }
   let documentAttachments = emptyHumanTextAttachments();
+  const sameSlot = (slot?: Subject) =>
+    slot?.connectionKey === snapshot?.connectionKey &&
+    slot?.taskId === snapshot?.taskId &&
+    slot?.canonicalDeliveryId === snapshot?.canonicalDeliveryId;
   const result = await db.transaction(async (tx) => {
     await prepareForgeRoutingWinner(tx, inbox, delivery);
+    if (remoteRoutingEvidence(inbox)) {
+      if (!sameSlot(await readSubject(tx, inbox))) throw new RoutingRetry("subject_changed");
+      const origin = await readMutationOrigin(tx, inbox);
+      if (origin && origin !== delivery.createProjectId) throw new RoutingRefusal("owner_changed");
+    }
     const canonical = await readFrozenForgeOwner(tx, inbox);
     if (
       remoteRoutingEvidence(inbox) &&
-      canonical &&
-      ("refused" in canonical || canonical.taskId !== owner?.id)
+      ((canonical && "refused" in canonical) ||
+        canonical?.taskId !== owner?.id ||
+        (owner && owner.projectId !== delivery.createProjectId))
     )
-      throw new RoutingRefusal("refused" in canonical ? canonical.refused : "owner_changed");
+      throw new RoutingRefusal(
+        canonical && "refused" in canonical ? canonical.refused : "owner_changed",
+      );
     if (owner && !inbox.isDelete)
       await prepareRoutingHumanDocumentRefParticipants(tx, [
         {
@@ -879,12 +900,11 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     await subjectLock(tx, inbox);
     let slot = await readSubject(tx, inbox);
     const origin = await readMutationOrigin(tx, inbox);
-    if (origin && origin !== delivery.createProjectId) throw new RoutingRetry("subject_changed");
-    if (
-      (slot?.taskId ?? null) !== (snapshot?.taskId ?? null) ||
-      (slot?.canonicalDeliveryId ?? null) !== (snapshot?.canonicalDeliveryId ?? null)
-    )
+    if (origin && origin !== delivery.createProjectId) {
+      if (remoteRoutingEvidence(inbox)) throw new RoutingRefusal("owner_changed");
       throw new RoutingRetry("subject_changed");
+    }
+    if (!sameSlot(slot)) throw new RoutingRetry("subject_changed");
     const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
     if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
     if (
@@ -955,7 +975,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         tombstone: inbox.isDelete,
         updatedAt: dbNow(),
       })
-      .where(subjectWhere(inbox));
+      .where(subjectWhere(inbox, slot));
     live.appliedRevision = inbox.subjectRevision;
     live.canonicalDeliveryId = slot.canonicalDeliveryId;
     if (!owner) {
@@ -1090,7 +1110,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         await tx
           .update(integrationSubjects)
           .set({ mailboxEntryId: null })
-          .where(subjectWhere(inbox));
+          .where(subjectWhere(inbox, slot));
       } else {
         if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
         const message = await mutationMessage(correction);
@@ -1232,7 +1252,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           materializedOriginal: slot.winningContent?.materializedOriginal === true,
         },
       })
-      .where(subjectWhere(inbox));
+      .where(subjectWhere(inbox, slot));
     await settleRoutingDelivery(tx, live, "followup", inbox.isDelete ? "deleted" : "edited", {
       taskId: owner.id,
       destinationProjectId: owner.projectId,
