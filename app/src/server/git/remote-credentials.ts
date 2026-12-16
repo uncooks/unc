@@ -45,7 +45,7 @@ import {
   type RemoteSelection,
   type SetupRequest,
 } from "./remote-connection";
-import { repositoryCoordinates } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "./repo-url";
 import {
   historicalRepositoryCoordinates,
   recoveryVersion,
@@ -512,7 +512,11 @@ async function prepareRemoteProbe(
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
   const { recovery } = options;
-  const { anchor, nowMs } = await requireRemoteSelection(db, recovery ?? request);
+  const { anchor, nowMs } = await requireRemoteSelection(
+    db,
+    recovery ?? request,
+    recovery ? "recovery" : "automation",
+  );
   if (
     recovery &&
     (anchor.forgeRepoId !== recovery.forgeRepoId || anchor.repoUrl !== request.repoUrl)
@@ -793,7 +797,7 @@ async function reverify(
   );
   if (!start.forgeRepoId || !start.repositoryConflictRevision) throw new CoverageChangedError();
   const revision = start.repositoryConflictRevision;
-  const request = { accountId, projectId, repoUrl: start.repoUrl };
+  const request = { accountId, projectId, repoUrl: effectiveGitRepoUrl(start.repoUrl) };
   const handle = await prepareRemoteProbe(db, request, {
     recovery: { accountId, projectId, remoteId, forgeRepoId: start.forgeRepoId },
     setupActor,
@@ -807,11 +811,13 @@ async function reverify(
     throw new CoverageChangedError();
 
   await db.transaction(async (tx) => {
-    assertAccountNotDeleting(
-      await lockAccountDeletionAuthority(tx, accountId, "update", { noWait: true }),
+    await confirmRemoteProbe(
+      tx,
+      request,
+      handle,
+      () => lockSetupDispatch(tx, accountId, setupActor),
+      { nonWaiting: true },
     );
-    await lockSetupDispatch(tx, accountId, setupActor);
-    await confirmRemoteProbe(tx, request, handle, undefined, { nonWaiting: true });
     const [remote] = await tx
       .select()
       .from(projectGitRemotes)

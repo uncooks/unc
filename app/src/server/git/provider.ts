@@ -1744,7 +1744,8 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
 }
 
 function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor?: SetupActor) {
-  if (anchor.purpose !== "automation") throw new CoverageChangedError();
+  if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))
+    throw new CoverageChangedError();
   if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
     throw new CoverageChangedError();
   if (anchor.remoteId === null || actor?.recovery) {

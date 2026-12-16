@@ -36,6 +36,7 @@ export async function mintCoverageInstallationToken(
     operation: GitCredentialOperation | null;
     fresh?: boolean;
     requirePush?: boolean;
+    beforeAppMint?: () => Promise<void>;
   },
 ): Promise<InstallationToken> {
   const { installationId, operation } = input;
@@ -45,6 +46,7 @@ export async function mintCoverageInstallationToken(
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,
+      ...(input.beforeAppMint && { beforePost: input.beforeAppMint }),
     });
   } catch (error) {
     const status = error instanceof GithubAppApiError ? error.status : null;
@@ -162,7 +164,6 @@ export const githubAppCoverageSource: CoverageSource = {
       .limit(1);
     if (!integration?.installationId || !Number.isSafeInteger(repoId))
       throw new CoverageChangedError();
-    await input.beforeAppMint?.();
     const token = await mintCoverageInstallationToken(db, {
       installationId: integration.installationId,
       repoId,
@@ -170,6 +171,7 @@ export const githubAppCoverageSource: CoverageSource = {
       operation,
       fresh: input.fresh,
       requirePush: input.requirePush,
+      beforeAppMint: input.beforeAppMint,
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {

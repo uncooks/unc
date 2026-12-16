@@ -156,6 +156,7 @@ export interface GithubAppHookDeliveryPage {
 }
 
 export interface InstallationTokenOptions {
+  beforePost?: () => Promise<void>;
   fresh?: boolean;
   repositoryIds?: readonly number[];
   permissions?: Readonly<Record<string, "read" | "write">>;
@@ -201,13 +202,17 @@ export class GithubAppClient {
     path: string,
     body: object | undefined,
     signal: AbortSignal | undefined,
+    beforeSend?: () => Promise<void>,
   ) {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const jwt = await this.appJwt();
+    // Admission belongs to each HTTP attempt, including a re-signed clock-skew retry.
+    if (beforeSend) await beforeSend();
     return this.fetchImpl(`${this.apiOrigin}${path}`, {
       method,
       headers: {
         accept: "application/vnd.github+json",
-        authorization: `Bearer ${await this.appJwt()}`,
+        authorization: `Bearer ${jwt}`,
         "x-github-api-version": "2022-11-28",
         ...(body ? { "content-type": "application/json" } : {}),
       },
@@ -228,8 +233,9 @@ export class GithubAppClient {
     path: string,
     body?: object,
     signal?: AbortSignal,
+    beforeSend?: () => Promise<void>,
   ) {
-    let response = await this.send(method, path, body, signal);
+    let response = await this.send(method, path, body, signal, beforeSend);
     if (response.status === 401) {
       const serverMs = Date.parse(response.headers.get("date") ?? "");
       if (Number.isFinite(serverMs)) {
@@ -237,7 +243,7 @@ export class GithubAppClient {
         if (Math.abs(offset) > GITHUB_APP_CLOCK_SKEW_RETRY_SECONDS) {
           this.clockOffsetSeconds = offset;
           await response.body?.cancel();
-          response = await this.send(method, path, body, signal);
+          response = await this.send(method, path, body, signal, beforeSend);
         }
       }
     }
@@ -327,12 +333,16 @@ export class GithubAppClient {
       ...(options.permissions ? { permissions: { ...options.permissions } } : {}),
     };
     const parsed = installationTokenSchema.parse(
-      await this.requestAsApp(
-        "installation token",
-        "POST",
-        `/app/installations/${String(installationId)}/access_tokens`,
-        body,
-      ),
+      (
+        await this.requestAsAppWithHeaders(
+          "installation token",
+          "POST",
+          `/app/installations/${String(installationId)}/access_tokens`,
+          body,
+          undefined,
+          options.beforePost,
+        )
+      ).json,
     );
     return {
       token: parsed.token,

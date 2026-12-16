@@ -1,4 +1,5 @@
-import * as runtimePinning from "@/server/engine/runtime-pinning";
+import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
+import { recordRepositoryObservations } from "@/server/git/repository-conflict";
 import * as userSignals from "@/server/engine/user-signals";
 import { randomUUID } from "node:crypto";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
@@ -19,7 +20,7 @@ import {
   probeRemote,
 } from "@/server/git/remote-credentials";
 import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
@@ -56,7 +57,7 @@ import {
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
-import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
   createGitPat,
@@ -3245,8 +3246,8 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
-  it.each(["demotion", "revision"] as const)(
-    "rechecks %s after runtime selection but before App mint",
+  it.each(["demotion", "revision", "clock skew"] as const)(
+    "rechecks recovery after loading App credentials and before each token POST (%s)",
     async (race) => {
       await app("90");
       const ref = await attachRemote();
@@ -3256,27 +3257,30 @@ describePostgres("account Git PAT authority races", () => {
       await connectTestRuntime(writer.db, runtimeId, {
         session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
       });
+      const loadCredentials = vi.fn(async () => {
+        if (race === "revision") await setConflict(ref.remoteId);
+        if (race === "demotion") await writer.db.update(members).set({ role: "member" });
+        return FAKE_GITHUB_APP_CREDENTIALS;
+      });
+      const fetch = vi.fn(async () => {
+        await setConflict(ref.remoteId);
+        return new Response(null, {
+          status: 401,
+          headers: { date: new Date(Date.now() + 120000).toUTCString() },
+        });
+      });
+      const real = new InAppForgeTokenMinter({ loadCredentials, fetch });
       const mint = vi
         .spyOn(getForgeTokenMinter(), "mintInstallationToken")
-        .mockRejectedValue(new Error("Unexpected mint"));
-      const select = runtimePinning.selectRuntimeForProviderOp;
-      const spy = vi
-        .spyOn(runtimePinning, "selectRuntimeForProviderOp")
-        .mockImplementationOnce(async (...args) => {
-          const runtime = await select(...args);
-          if (race === "revision") await setConflict(ref.remoteId);
-          else await writer.db.update(members).set({ role: "member" });
-          return runtime;
-        });
+        .mockImplementation(real.mintInstallationToken.bind(real));
       try {
         await expect(remoteApi().reverify(input)).rejects.toMatchObject(
-          race === "revision" ? staleRecovery : deniedRecovery,
+          race === "demotion" ? deniedRecovery : staleRecovery,
         );
-        expect(spy).toHaveBeenCalledOnce();
-        expect(mint).not.toHaveBeenCalled();
+        expect(loadCredentials).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledTimes(race === "clock skew" ? 1 : 0);
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
       } finally {
-        spy.mockRestore();
         mint.mockRestore();
       }
     },
@@ -3388,8 +3392,9 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
-  async function seedRecoveryGroupBot() {
+  async function seedRecoveryGroupBot(host?: string) {
     const bot = await seedGitlabBot(writer.db, {
+      host,
       accountId,
       botUserId: "100",
       memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
@@ -3405,6 +3410,66 @@ describePostgres("account Git PAT authority races", () => {
       session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
     });
   }
+
+  it.each(["bot", "pat"] as const)(
+    "reverifies a legacy GitLab pin over exact HTTPS with %s",
+    async (kind) => {
+      const host = kind === "bot" ? "gitlab.example:80" : "gitlab.example";
+      const repoUrl = "http://" + host + "/team/subgroup/app";
+      const transport = "https://" + host + "/team/subgroup/app";
+      if (kind === "bot") await seedRecoveryGroupBot(host);
+      else await create("gitlab");
+      const remote = await writer.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId,
+          projectId: PROJECT,
+          ...repositoryCoordinates(repoUrl),
+          forgeRepoId: "41",
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+      const ref = { accountId, projectId: PROJECT, remoteId: remote.id };
+      expect(
+        await recordRepositoryObservations(writer.db, accountId, [
+          { gitProvider: "gitlab", repoUrl: transport, repoId: "42" },
+        ]),
+      ).toBe(1);
+      const input = await reviewed(ref);
+      const send = vi.mocked(sendRuntimeCommand);
+      send.mockClear();
+      send
+        .mockImplementationOnce(async (...args) => ({
+          ...(await acceptRuntimeCommand(...args)),
+          result: {
+            ok: true,
+            value: { gitProvider: "gitlab", defaultBranch: "main", repoId: "41" },
+          },
+        }))
+        .mockImplementationOnce(async (...args) => ({
+          ...(await acceptRuntimeCommand(...args)),
+          result: {
+            ok: true,
+            value: {
+              gitProvider: "gitlab",
+              repoUrl: transport,
+              repoId: "41",
+              owner: { userId: "100", login: "operator", email: null },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            },
+          },
+        }));
+      await expect(remoteApi().reverify(input)).resolves.toEqual(verified);
+      expect(send.mock.calls.map((call) => call[1])).toMatchObject([
+        { repoUrl: transport, op: { type: "probe" } },
+        { repoUrl: transport, op: { type: "verifyGitPatRepository", expectedRepositoryId: "41" } },
+      ]);
+      expect(
+        await readProjectRemote(writer.db, { accountId, projectId: PROJECT, id: remote.id }),
+      ).toMatchObject({ ...remote, repositoryConflictRevision: null });
+    },
+  );
 
   it.each(["history", "recovery"] as const)(
     "uses the frozen repository ID for group-only GitLab verification on %s",
