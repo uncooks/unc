@@ -1,3 +1,14 @@
+import {
+  preparePinnedFence,
+  PinnedGoalOwnerRefusal,
+  pinnedGoalMode,
+  lockPinnedPublication,
+  type PublicationSource,
+  type PinnedFence,
+} from "./results/pinned-publication-fence";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { ensurePinnedRequest, type PinnedOutcome } from "./results/pinned-request";
+import { onPinnedRequestReady } from "@/server/git/pr-hooks";
 import { resolveProjectConnections } from "@/server/git/connection";
 import { getUrlPolicy } from "@/server/routing/url-policy";
 import { externalUrlFor } from "@/lib/tenant-host";
@@ -23,6 +34,7 @@ import {
 } from "@/server/git/errors";
 import {
   admitPrCreate,
+  pinnedEvidence,
   isPrMutationKnownUnsent,
   markPrCreateUnsent,
   recordAdoptedPr,
@@ -317,7 +329,7 @@ export async function recordSuccessfulPush(
     stillOwnedForPublication?: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {
-  const tokenRepo = opts.ssh ? null : requireRepo(project);
+  const tokenRepo = opts.ssh || task.remoteId ? null : requireRepo(project);
   const artifact = await recordBranchPushArtifact(db, {
     taskId,
     project,
@@ -327,9 +339,12 @@ export async function recordSuccessfulPush(
     headSha,
     repositoryHeadAdvance: opts.repositoryHeadAdvance,
     ssh: opts.ssh,
+    pinned: !!task.remoteId,
     stillOwned: opts.stillOwned,
   });
   if (artifact === "not-owned") return "not-owned";
+  // The pinned continuation needs its own live PR authority, independent of this durable landing.
+  if (task.remoteId) return "recorded";
   let stillOwned = opts.stillOwned;
   if (opts.ssh) {
     // PR operations have a separate, live authority requirement; a stored SSH
@@ -434,6 +449,7 @@ export async function recordBranchPushArtifact(
     project: RepoProject;
     repository: SourceRepositoryIdentity;
     ssh?: true;
+    pinned?: boolean;
     agentId: number;
     branch: string;
     headSha: string;
@@ -452,7 +468,8 @@ export async function recordBranchPushArtifact(
   const branchUrl = `${branchBase}${branchSep}/tree/${encodeURIComponent(input.branch)}`;
   const sha = input.headSha.toLowerCase();
   const source = frozenForgeSource(input.repository);
-  if (!source || (input.ssh && !input.stillOwned)) return "not-owned";
+  const checkoutBound = input.ssh ?? input.pinned;
+  if (!source || (checkoutBound && !input.stillOwned)) return "not-owned";
 
   // A new head can invalidate the task's submitted Result inside this
   // transaction; its follow-up work is flushed after commit.
@@ -466,7 +483,7 @@ export async function recordBranchPushArtifact(
       .where(eq(projects.id, input.project.id));
     if (
       !currentProject ||
-      (!input.ssh &&
+      (!checkoutBound &&
         (currentProject.repoUrl !== input.repository.repoUrl ||
           !sameForgeSource(source, await projectForgeSource(tx, currentProject))))
     )
@@ -493,7 +510,7 @@ export async function recordBranchPushArtifact(
       )
       .limit(1);
     if (existing) {
-      if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+      if (!checkoutBound) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
       await cancelTaskCardMutation(tx, reservation.card);
       return "exists" as const;
     }
@@ -534,7 +551,7 @@ export async function recordBranchPushArtifact(
         artifactId: id,
       },
     });
-    if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+    if (!checkoutBound) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
     // Invalidation and the artifact share one cursor, including any repair notice and validation stop.
     const publication =
       postcommit.length > 0
@@ -897,7 +914,7 @@ async function recordPullRequestArtifact(
     branch: string;
     title: string;
     task: typeof tasks.$inferSelect;
-    prepared: PreparedPublicationFence;
+    prepared: PreparedPublicationFence | PinnedFence;
     pr: { id: string; number: number; webUrl: string; headSha: string };
     /** Locked owner check; a displaced owner records nothing (`not-owned`). */
     stillOwned?: (tx: AppDbOrTx) => Promise<boolean>;
@@ -906,7 +923,12 @@ async function recordPullRequestArtifact(
   const { pr } = input;
   const postcommit: FrozenResultInvalidationPostcommitCollector = [];
   const inserted = await db.transaction(async (tx) => {
-    await fencePublicationFence(tx, input.prepared);
+    const staged = "owner" in input.prepared;
+    if ("owner" in input.prepared) {
+      const live = await lockPinnedPublication(tx, input.prepared);
+      if (live.mode === "skip_goal_owner") throw new PinnedGoalOwnerRefusal(live.mode);
+      if (live.mode !== "publish") return "not-owned" as const;
+    } else await fencePublicationFence(tx, input.prepared);
     // `stillOwned` locks the project; it goes before the task card lock.
     if (input.stillOwned) await lockProjectRow(tx, input.projectId, "share");
     const reservation = await reserveArtifactInsert(tx, {
@@ -935,8 +957,20 @@ async function recordPullRequestArtifact(
       )
       .limit(1);
     if (existing) {
-      if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr))
-        throw new Error("PR artifact repository changed");
+      if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr)) {
+        // A logical-host artifact requires the same completed legacy journal
+        // and verified adoption under the final task and branch locks.
+        const evidence =
+          "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
+        if (
+          evidence?.kind !== "known" ||
+          !evidence.operationId ||
+          evidence.id !== pr.id ||
+          evidence.number !== pr.number ||
+          evidence.url !== pr.webUrl
+        )
+          throw new Error("PR artifact repository changed");
+      }
       await cancelTaskCardMutation(tx, reservation.card);
       return null;
     }
@@ -950,20 +984,26 @@ async function recordPullRequestArtifact(
         type: "pr",
         title: input.title,
         refData: withPrArtifactRepository(
-          await withTaskMergeabilityHead(
-            tx,
-            input.taskId,
-            {},
-            { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha },
-          ),
+          staged
+            ? { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha }
+            : await withTaskMergeabilityHead(
+                tx,
+                input.taskId,
+                {},
+                { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha },
+              ),
           input.prepared.repository,
         ),
         prNumber: pr.number,
         prUrl: pr.webUrl,
       },
-      { reservation, resultInvalidationPostcommit: postcommit },
+      {
+        reservation,
+        resultInvalidationPostcommit: postcommit,
+        stagedPr: staged ? true : undefined,
+      },
     );
-    await armMergeabilityRecheck(tx, id);
+    if (!staged) await armMergeabilityRecheck(tx, id);
     return await insertTaskEventRow(tx, {
       taskId: input.taskId,
       agentId: input.agentId,
@@ -988,4 +1028,50 @@ async function recordPullRequestArtifact(
     await flushFrozenResultInvalidationPostcommit(db, postcommit);
   }
   return "recorded";
+}
+
+/** @public Explicit post-landing integration seam. Result owns its later designation transaction. */
+export async function continuePinnedPublication(
+  db: AppDb,
+  source: PublicationSource,
+): Promise<PinnedOutcome> {
+  const mode = await db.transaction((tx) => pinnedGoalMode(tx, source));
+  if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
+  let f: PinnedFence;
+  try {
+    f = await preparePinnedFence(db, source);
+  } catch (error) {
+    if (error instanceof CoverageChangedError) {
+      const current = await db.transaction((tx) => pinnedGoalMode(tx, source));
+      if (current !== "publish")
+        return { kind: current === "inspect" ? "defer_goal_owner" : current };
+    }
+    throw error;
+  }
+  const live = await db.transaction((tx) => lockPinnedPublication(tx, f));
+  if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
+    return { kind: live.mode };
+  const title = automaticPullRequestTitle(live.task);
+  try {
+    const outcome = await ensurePinnedRequest(db, f, title, () =>
+      composeTaskPullRequestBody(db, live.task),
+    );
+    if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
+    const recorded = await recordPullRequestArtifact(db, {
+      taskId: source.taskId,
+      projectId: source.projectId,
+      task: live.task,
+      agentId: source.coordinatorAgentId,
+      branch: source.headBranch,
+      title,
+      prepared: f,
+      pr: outcome.status,
+    });
+    if (recorded === "not-owned") return { kind: "blocked" };
+    await onPinnedRequestReady(db, f, outcome.operationId, outcome.status.number);
+    return outcome;
+  } catch (error) {
+    if (error instanceof PinnedGoalOwnerRefusal) return { kind: error.outcome };
+    throw error;
+  }
 }

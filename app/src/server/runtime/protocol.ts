@@ -118,6 +118,7 @@ export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
+export const PINNED_PUBLICATION_CAPABILITY = "pinned-publication-v1";
 export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
 
 /** Feature availability varies by runtime host. */
@@ -938,6 +939,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   createPullRequestInputSchema
     .extend({
       type: z.literal("createPullRequest"),
+      expectedHeadSha: z
+        .string()
+        .regex(/^[0-9a-f]{40,64}$/i)
+        .optional(),
       expectedRepositoryId: forgeWireIdSchema,
       body: createPullRequestInputSchema.shape.body.unwrap().nullish(),
     })
@@ -1055,6 +1060,12 @@ export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
 
 /** Shared by runtime preference and the last physical-socket check. */
+export function pinnedPushCapability(command: RuntimeCommandBody) {
+  return (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned
+    ? "pinned_push_v1"
+    : undefined;
+}
+
 export function repositoryHookCapability(op: ProviderOperation) {
   if (
     (op.type === "registerWebhook" ||
@@ -1126,6 +1137,7 @@ export const providerOpErrorSchema = z
       "not_found",
       "unauthorized",
       "forbidden",
+      "create_refused",
       "merge_refused",
       "merge_raced",
       "merge_target_changed",
@@ -1790,6 +1802,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("RenewGitPushCredential"),
+      pinned: z.literal(true).optional(),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
       ...verifiedGitRepositoryFields,
@@ -1805,6 +1818,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ProviderOp"),
+      pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
       token: sealedEnvelopeSchema,
@@ -1935,6 +1949,13 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("GitPush"),
+      pinned: z
+        .strictObject({
+          ...exactTaskExecutionFields,
+          worktreePath: pathStringSchema,
+          sourceSha: remoteHeadShaSchema.optional(),
+        })
+        .optional(),
       credentialExpiresAt: z.iso.datetime({ offset: true }).nullable(),
       agentId: wireAgentIdSchema,
       ...verifiedGitRepositoryFields,

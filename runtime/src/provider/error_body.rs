@@ -130,6 +130,25 @@ fn collect(value: &Value, parts: &mut Vec<String>, depth: u8) {
     }
 }
 
+/// A diagnostic from one entry cannot certify the outcome of the whole POST.
+pub(super) fn github_no_commits(bytes: &[u8], base: &str, head: &str) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some([item]) = body["errors"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    body["message"] == "Validation Failed"
+        && body.get("status").is_none_or(|s| s == "422" || s == 422)
+        && body.get("documentation_url").is_none_or(Value::is_string)
+        && item.get("field").is_none_or(Value::is_string)
+        && github_validation(item) == Some(PublicCode::PrNoCommits)
+        && match item.get("message") {
+            Some(message) => message == &format!("No commits between {base} and {head}"),
+            None => item["code"] == "no_commits",
+        }
+}
+
 fn github_validation(item: &Value) -> Option<PublicCode> {
     if item["resource"].as_str() != Some("PullRequest") {
         return None;

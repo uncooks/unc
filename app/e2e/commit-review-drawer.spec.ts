@@ -73,10 +73,16 @@ const CHANGED_FILES = [
   },
 ];
 
-/** Open the commit drawer from its transcript row. */
-async function openCommitDrawer(page: Page): Promise<void> {
+/**
+ * Open the commit drawer from its transcript row. The transcript is windowed:
+ * scroll to its top until the row mounts.
+ */
+async function openCommitDrawer(
+  page: Page,
+  message = "feat: e2e commit under review",
+): Promise<void> {
   const viewport = page.locator('.chat-transcript-scroll [data-slot="scroll-area-viewport"]');
-  const commit = page.getByText("feat: e2e commit under review", { exact: false }).first();
+  const commit = page.getByText(message, { exact: false }).first();
   await expect
     .poll(async () => {
       await viewport.evaluate((element) => {
@@ -435,11 +441,14 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByText("2 files ·", { exact: false })).toBeVisible();
     await expect(page.getByText("+13", { exact: false }).first()).toBeVisible();
 
-    // The identity lives in the drawer HEADER, once, and both halves link out.
+    // The identity lives in the drawer HEADER, once. The sha links out; the
+    // branch is history, so it reads as text rather than linking to whatever
+    // the project's current repository holds under that name today.
     await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(/7094b08/);
-    await expect(page.getByTestId("commit-drawer-branch-link")).toContainText(
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
       "unc/commit-review-454/coordinator",
     );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
 
     const modified = page.getByTestId("commit-file-app/src/server/mcp/register-tools.ts");
     const added = page.getByTestId(
@@ -1679,7 +1688,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const titleBox = await title.boundingBox();
     expect(titleBox).not.toBeNull();
     if (titleBox) expect(titleBox.width).toBeGreaterThan(100);
-    const branch = page.getByTestId("commit-drawer-branch-link").first();
+    const branch = page.getByTestId("commit-drawer-branch").first();
     await expect(branch).toBeVisible();
     const branchBox = await branch.boundingBox();
     expect(branchBox).not.toBeNull();
@@ -1726,10 +1735,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit past the size cap", { exact: false }).first().click();
-    await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
-      timeout: 20_000,
-    });
+    await openCommitDrawer(page, "feat: e2e commit past the size cap");
     await enterReview(page);
 
     // The file list survived the cap, so the tree is real.
@@ -1747,10 +1753,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit with a large file", { exact: false }).first().click();
-    await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
-      timeout: 20_000,
-    });
+    await openCommitDrawer(page, "feat: e2e commit with a large file");
     await enterReview(page);
 
     const pane = page.getByTestId("diff-content-padding");
@@ -2158,5 +2161,67 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     expect(
       Math.abs((await x(longLabel)) - (await x(fileLabel("app/drizzle/migrations/_journal.json")))),
     ).toBeLessThanOrEqual(1);
+  });
+
+  // Last in the serial run: it moves the project's default repository.
+  test("after the project's default moves to a sibling, the commit drawer shows branch refs as text", async ({
+    page,
+  }) => {
+    const origin = projectBaseURL();
+    await loginViaApi(page, seed);
+    const cookies = await page.context().cookies();
+    const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
+    const sibling = { repoUrl: "https://github.com/acme/api-next", forgeRepoId: "202" };
+    // The task keeps its commits and its pin to A; the project now defaults
+    // to a sibling, and its current repository is that sibling.
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "pin",
+      projectId,
+      taskId,
+      repoUrl: "https://github.com/acme/api",
+      gitProvider: "github",
+      forgeRepoId: "101",
+    });
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "sibling-default",
+      projectId,
+      ...sibling,
+    });
+
+    await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
+    await suppressToastPointerEvents(page);
+    await openCommitDrawer(page);
+    const content = page.locator('[data-slot="drawer-content"]');
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
+      "unc/commit-review-454/coordinator",
+    );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    // The sha keeps its link.
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveAttribute(
+      "href",
+      `${sibling.repoUrl}/commit/${SHA}`,
+    );
+
+    // Expanded to the task scope, the base ref is text too.
+    await enterReview(page);
+    await page.getByTestId("diff-scope-task").click();
+    await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
+    // Base from the saved task snapshot, then the head; the unmarked "base"
+    // placeholder shown while the snapshot loads does not count.
+    await expect(content.getByTestId("commit-drawer-branch")).toHaveText([
+      "master",
+      "unc/commit-review-454/coordinator",
+    ]);
+    await expect(content.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
+    await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api/tree");
+    expect(await content.innerHTML()).not.toContain("github.com/acme/api-next/tree");
+
+    // The separate scope drawer keeps its existing branch links.
+    await page.keyboard.press("Escape");
+    await expect(content).toHaveCount(0);
+    await page.getByTestId("sidebar-git-heading").click();
+    await expect(page.getByTestId("commit-drawer-branch-link").first()).toBeVisible();
   });
 });

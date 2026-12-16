@@ -18,6 +18,14 @@ import {
 import type { ChatFailureNotice, ChatFailureStageOwner } from "@/server/engine/chat-failure-events";
 import { mergeabilityEpisode, sameHead } from "@/server/engine/mergeability-state";
 import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
+import {
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import {
+  assertSelectedBaseProvisionRecipe,
+  SelectedBaseProvisionRecipeChanged,
+} from "@/server/task-state/goal-base-provision-intent";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
@@ -139,13 +147,29 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
       if (
         !owner ||
         owner.task.projectId !== payload.projectId ||
-        owner.repoUrl !== payload.repoUrl ||
-        owner.defaultBranch !== payload.defaultBranch ||
         owner.task.baseBranch !== payload.branch ||
         owner.state.phase === "closed" ||
         owner.state.cycle !== effect.originCycle
       )
         return null;
+      if (payload.bound) {
+        try {
+          await assertSelectedBaseProvisionRecipe(tx, owner.task, payload);
+        } catch (error) {
+          if (
+            error instanceof SelectedBaseProvisionRecipeChanged ||
+            error instanceof TaskRepositoryUnavailable ||
+            error instanceof TaskRepositoryExecutionHeld
+          )
+            return null;
+          throw error;
+        }
+      } else if (
+        owner.repoUrl !== payload.repoUrl ||
+        owner.defaultBranch !== payload.defaultBranch
+      ) {
+        return null;
+      }
       const [spawn] = await tx
         .select({ agentId: agents.id, payload: taskEffects.payload })
         .from(taskEffects)

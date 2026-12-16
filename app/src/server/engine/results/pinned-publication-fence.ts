@@ -1,0 +1,514 @@
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { z } from "zod";
+import { applicableForgeAutomation } from "@/lib/forge-automation";
+import type { AppDb } from "@/server/db/client";
+import { assertNormalProviderDispatch } from "@/server/db/provider-dispatch-lease";
+import {
+  agents,
+  gitPushRequests,
+  remoteBranchRules,
+  resultAttempts,
+  resultItems,
+  taskResults,
+  tasks,
+  taskStates,
+  forgeSelfOperations,
+  projectGitRemotes,
+  credentialAccounts,
+  gitReviewRequests,
+} from "@/server/db/schema";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
+import {
+  finishRemoteFence,
+  lockRemoteCoverage,
+  lockRemoteFenceTarget,
+  requireRemoteSelection,
+  type RemoteAnchor,
+} from "@/server/git/remote-connection";
+import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
+import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
+import type { Tx } from "@/server/task-state/tx";
+import type { ProviderOperation } from "@/server/runtime/protocol";
+import { pinnedKey, prMarker } from "./pinned-pr-key";
+
+const lease = z.strictObject({ id: z.string(), leaseToken: z.string() });
+const source = z.strictObject({
+  taskId: z.string(),
+  projectId: z.string(),
+  cycle: z.number().int(),
+  baseBranch: z.string().min(1),
+  headBranch: z.string().min(1),
+});
+const publication = source.extend({
+  pushRequestId: z.string(),
+  coordinatorAgentId: z.number().int(),
+  executionGeneration: z.number().int(),
+  headSha: z.string().regex(/^[0-9a-f]{40,64}$/),
+  producer: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("push"), effect: lease.nullable() }),
+    z.strictObject({ kind: z.literal("result"), effect: lease }),
+  ]),
+});
+const pinnedOwnerSchema = z.union([
+  publication,
+  source.extend({
+    producer: z.strictObject({ kind: z.literal("cleanup"), effect: lease }),
+    operationId: z.uuid(),
+  }),
+]);
+export type PublicationSource = z.infer<typeof publication>;
+export type PinnedOwner = z.infer<typeof pinnedOwnerSchema>;
+export const pinnedCallSchema = z.strictObject({
+  owner: pinnedOwnerSchema,
+  operationId: z.uuid().optional(),
+  number: z.number().int().positive().optional(),
+  reviewLinkId: z.string().optional(),
+});
+export type PinnedCall = z.infer<typeof pinnedCallSchema>;
+export interface PinnedFence {
+  owner: PinnedOwner;
+  anchor: RemoteAnchor;
+  repository: { repoUrl: string; provider: "github" | "gitlab"; host: string; forgeRepoId: string };
+}
+function refuse(): never {
+  throw new CoverageChangedError();
+}
+
+export async function preparePinnedFence(db: AppDb, input: PinnedOwner) {
+  const owner = pinnedOwnerSchema.parse(input);
+  const [remote] = await db
+    .select({
+      remoteId: projectGitRemotes.id,
+      accountId: projectGitRemotes.accountId,
+      repoUrl: projectGitRemotes.repoUrl,
+    })
+    .from(tasks)
+    .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
+    .where(
+      and(
+        eq(tasks.id, owner.taskId),
+        eq(tasks.projectId, owner.projectId),
+        eq(projectGitRemotes.projectId, owner.projectId),
+      ),
+    );
+  if (!remote) return refuse();
+  const { anchor } = await requireRemoteSelection(
+    db,
+    { remoteId: remote.remoteId, accountId: remote.accountId, projectId: owner.projectId },
+    "publication",
+  );
+  const { provider, forgeRepoId } = anchor;
+  const { repoUrl } = remote;
+  if (!forgeRepoId || effectiveGitRepoUrl(repoUrl) !== anchor.repoUrl) return refuse();
+  return {
+    owner,
+    anchor,
+    repository: { repoUrl, provider, forgeRepoId, host: new URL(anchor.repoUrl).host },
+  };
+}
+
+async function lockPinnedBranch(tx: Tx, anchor: RemoteAnchor, branch: string) {
+  const key = JSON.stringify([
+    anchor.provider,
+    new URL(anchor.repoUrl).host,
+    anchor.forgeRepoId,
+    branch,
+  ]);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`);
+}
+
+async function goalMode(
+  tx: Tx,
+  o: PublicationSource,
+): Promise<"publish" | "skip_goal_owner" | "defer_goal_owner" | "inspect"> {
+  const goal = await loadGoalPublicationOwner(tx, o.taskId, o.cycle);
+  if (!goal) return "publish";
+  if (o.producer.kind === "push")
+    return goal.id === o.producer.effect?.id ? "publish" : "skip_goal_owner";
+  return goal.state === "leased" || goal.state === "pending" ? "defer_goal_owner" : "inspect";
+}
+
+// A superseded landing has no credential requirement. This early check cannot
+// authorize I/O: claim, dispatch and settlement repeat it under the owner locks.
+export async function pinnedGoalMode(tx: Tx, o: PublicationSource) {
+  const [goal] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(and(eq(tasks.id, o.taskId), eq(tasks.projectId, o.projectId), eq(tasks.kind, "goal")))
+    .for(TASK_ROW_LOCK);
+  if (!goal) return "publish" as const;
+  const [state] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, o.taskId))
+    .for("update");
+  if (state?.phase !== "assess" || state.cycle !== o.cycle) return refuse();
+  return goalMode(tx, o);
+}
+
+async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
+  if (
+    !anchor.remoteId ||
+    !anchor.forgeRepoId ||
+    anchor.projectId !== o.projectId ||
+    anchor.purpose !== "publication"
+  )
+    return refuse();
+  await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
+  await lockRemoteFenceTarget(tx, anchor);
+  const [remote] = await tx
+    .select()
+    .from(projectGitRemotes)
+    .where(eq(projectGitRemotes.id, anchor.remoteId));
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK);
+  const [state] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, o.taskId))
+    .for("update");
+  if (
+    !remote ||
+    remote.repositoryConflictRevision ||
+    remote.state !== "attached" ||
+    remote.forgeRepoId !== anchor.forgeRepoId ||
+    effectiveGitRepoUrl(remote.repoUrl) !== anchor.repoUrl ||
+    remote.gitProvider !== anchor.provider ||
+    remote.projectId !== o.projectId ||
+    remote.accountId !== anchor.accountId ||
+    !task ||
+    task.remoteId !== remote.id ||
+    task.projectId !== o.projectId ||
+    task.codeTarget ||
+    task.baseBranch !== o.baseBranch ||
+    task.deliveryCode !== "required" ||
+    !state ||
+    state.cycle !== o.cycle
+  )
+    return refuse();
+  await lockPinnedBranch(tx, anchor, o.headBranch);
+  const ref = o.producer.effect;
+  const held = ref ? await lockActiveEffectLeaseForCommit(tx, ref) : null;
+  const effect = held?.outcome === "applied" ? held.effect : null;
+  if (ref && (!effect || effect.taskId !== task.id || effect.originCycle !== o.cycle))
+    return refuse();
+  const automation = applicableForgeAutomation(remote.forgeAutomation, {
+    provider: anchor.provider,
+    repositoryId: anchor.forgeRepoId,
+    host: new URL(anchor.repoUrl).host,
+    connectionKey:
+      anchor.kind === "pat"
+        ? "pat:" + anchor.integrationId
+        : anchor.kind + ":" + anchor.integrationId,
+  });
+  if ("operationId" in o) {
+    if (effect?.effectKind !== "pr_close" || state.phase !== "closed") return refuse();
+    const p = EFFECT_INTENT_SPECS.pr_close.payloadSchema.parse(effect.payload);
+    const stamp =
+      state.outcome === "abandoned" && p.closure.kind === "abandoned"
+        ? state.phaseChangedAt
+        : state.outcome === "error" && p.closure.kind === "error_archived"
+          ? task.errorArchivedAt
+          : null;
+    if (
+      stamp?.toISOString() !== p.closure.stamp ||
+      p.request.kind !== "operation" ||
+      p.request.id !== o.operationId ||
+      effect.target !== "operation:" + o.operationId ||
+      p.repository.repoUrl !== remote.repoUrl ||
+      p.repository.provider !== anchor.provider ||
+      p.repository.host !== new URL(anchor.repoUrl).host ||
+      p.repository.forgeRepoId !== anchor.forgeRepoId
+    )
+      return refuse();
+    return { task, automation: false, mode: "cleanup" as const, actor: null };
+  }
+  if (state.phase === "closed" || (task.kind === "goal" && state.phase !== "assess"))
+    return refuse();
+  const mode = task.kind === "goal" ? await goalMode(tx, o) : "publish";
+  if (mode === "skip_goal_owner" || mode === "defer_goal_owner")
+    return { task, automation: false, mode, actor: null };
+  const [agent] = await tx
+    .select()
+    .from(agents)
+    .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")))
+    .for("share");
+  const [push] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.taskId, task.id),
+        eq(gitPushRequests.branch, o.headBranch),
+        eq(gitPushRequests.state, "succeeded"),
+      ),
+    )
+    .orderBy(
+      desc(gitPushRequests.completedAt),
+      desc(gitPushRequests.createdAt),
+      desc(gitPushRequests.id),
+    )
+    .limit(1)
+    .for("share");
+  if (
+    !agent ||
+    agent.id !== o.coordinatorAgentId ||
+    agent.branchName !== o.headBranch ||
+    agent.executionGeneration !== o.executionGeneration ||
+    !push ||
+    push.id !== o.pushRequestId ||
+    !push.completedAt ||
+    push.coordinatorAgentId !== agent.id ||
+    push.runtimeId !== agent.runtimeId ||
+    push.projectId !== task.projectId ||
+    push.headSha?.toLowerCase() !== o.headSha ||
+    push.repoUrl !== remote.repoUrl ||
+    push.gitProvider !== anchor.provider ||
+    push.forgeRepoId !== anchor.forgeRepoId
+  )
+    return refuse();
+  const { gitPushOwnerMatches, gitPushActor } = await import("../git-push-requests");
+  if (o.producer.kind === "push") {
+    if (
+      push.origin === "publication" ||
+      (push.origin === "ssh" &&
+        !(await gitPushOwnerMatches(tx, push, true, { historical: true }))) ||
+      push.ownerEffectId !== (effect?.id ?? null) ||
+      (push.origin === "goal"
+        ? effect?.effectKind !== "goal_reached_publish"
+        : effect
+          ? effect.effectKind !== "git_push"
+          : push.origin === "auto")
+    )
+      return refuse();
+  } else {
+    if (effect?.effectKind !== "result_publish" || task.goalTaskId) return refuse();
+    const p = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
+    if (
+      effect.target !== p.attemptId ||
+      p.projectId !== task.projectId ||
+      p.taskId !== task.id ||
+      p.provider !== anchor.provider ||
+      p.repoUrl !== remote.repoUrl ||
+      p.baseBranch !== o.baseBranch ||
+      p.headBranch !== o.headBranch ||
+      p.submittedHeadSha !== o.headSha ||
+      p.coordinatorAgentId !== agent.id ||
+      p.executionGeneration !== agent.executionGeneration ||
+      p.spawnIncarnationId !== agent.turnIncarnationId
+    )
+      return refuse();
+    const [exact] = await tx
+      .select({ id: resultItems.id })
+      .from(resultAttempts)
+      .innerJoin(taskResults, eq(taskResults.id, resultAttempts.resultId))
+      .innerJoin(resultItems, eq(resultItems.attemptId, resultAttempts.id))
+      .where(
+        and(
+          eq(resultAttempts.id, p.attemptId),
+          eq(taskResults.id, p.resultId),
+          eq(taskResults.taskId, task.id),
+          eq(taskResults.cycle, o.cycle),
+          eq(resultItems.snapshotSourceTaskId, task.id),
+          sql`${resultAttempts.validationStanding} is distinct from 'failed' and ${resultAttempts.validationStanding} is distinct from 'running'`,
+          eq(taskResults.currentAttemptId, p.attemptId),
+          eq(taskResults.state, "open"),
+          eq(resultAttempts.state, "submitted"),
+          eq(resultAttempts.cycle, o.cycle),
+          eq(resultAttempts.coordinatorAgentId, agent.id),
+          eq(resultAttempts.taskId, task.id),
+          eq(resultAttempts.projectId, task.projectId),
+          eq(resultItems.id, p.primaryItemId),
+          eq(resultItems.role, "primary"),
+          eq(resultItems.registeredType, "repository_snapshot"),
+          eq(resultItems.snapshotProvider, p.provider),
+          eq(resultItems.snapshotBranch, o.headBranch),
+          eq(resultItems.snapshotHeadSha, o.headSha),
+        ),
+      )
+      .for("share");
+    if (!exact) return refuse();
+  }
+  const signed = await tx
+    .select()
+    .from(remoteBranchRules)
+    .where(
+      and(
+        eq(remoteBranchRules.remoteId, remote.id),
+        inArray(remoteBranchRules.branch, [o.baseBranch, o.headBranch]),
+      ),
+    )
+    .for("share");
+  if (signed.some((r) => r.forgeRepoId !== anchor.forgeRepoId || r.requiresSignedCommits))
+    return refuse();
+  return {
+    task,
+    mode,
+    automation,
+    actor: gitPushActor(push, task)?.userId ?? null,
+  };
+}
+
+export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
+  await lockRemoteCoverage(tx, f.anchor.accountId);
+  const live = await fencePinnedOwner(tx, f.anchor, f.owner);
+  await finishRemoteFence(tx, f.anchor);
+  return live;
+}
+
+export async function operationForCall(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner, id: string) {
+  const [row] = await tx
+    .select()
+    .from(forgeSelfOperations)
+    .where(eq(forgeSelfOperations.id, id))
+    .for("update");
+  if (
+    !row?.prEvidence ||
+    row.prEvidence.knownUnsent ||
+    (row.kind !== "pr_open" && row.kind !== "pr_adopt") ||
+    row.taskId !== o.taskId ||
+    row.accountId !== anchor.accountId ||
+    row.repoId !== anchor.forgeRepoId ||
+    row.host !== new URL(anchor.repoUrl).host ||
+    row.provider !== anchor.provider ||
+    row.target !== o.headBranch ||
+    row.prEvidence.projectId !== o.projectId ||
+    effectiveGitRepoUrl(row.prEvidence.repoUrl) !== anchor.repoUrl ||
+    row.prEvidence.headBranch !== o.headBranch ||
+    row.prEvidence.baseBranch !== o.baseBranch
+  )
+    return refuse();
+  return row;
+}
+
+// The socket owner can observe a new reached owner after reservation.
+// Preserve its arbitration across the replica boundary, not as a forge failure.
+export class PinnedGoalOwnerRefusal extends Error {
+  constructor(readonly outcome: "skip_goal_owner" | "defer_goal_owner") {
+    super("The reached goal owner controls publication");
+  }
+}
+registerRuntimePolicyError("PinnedGoalOwnerRefusal", PinnedGoalOwnerRefusal.prototype);
+
+export async function validatePinnedCall(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  call: PinnedCall,
+  op: ProviderOperation,
+  promote: boolean,
+) {
+  const o = call.owner;
+  const live = await fencePinnedOwner(tx, anchor, o);
+  if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
+    throw new PinnedGoalOwnerRefusal(live.mode);
+  if (live.mode === "inspect" && op.type === "createPullRequest")
+    throw new PinnedGoalOwnerRefusal("defer_goal_owner");
+  if (!("expectedRepositoryId" in op) || op.expectedRepositoryId !== anchor.forgeRepoId)
+    return refuse();
+  if ("operationId" in o && call.operationId !== o.operationId) return refuse();
+  const row = call.operationId ? await operationForCall(tx, anchor, o, call.operationId) : null;
+  const possible = row?.ownerKey === pinnedKey("possible", row?.id ?? "");
+  const request = row?.prEvidence?.request;
+  switch (op.type) {
+    case "findPullRequests":
+      if (
+        live.mode === "cleanup" ||
+        op.headBranch !== o.headBranch ||
+        op.baseBranch !== o.baseBranch
+      )
+        return refuse();
+      return;
+    case "createPullRequest":
+      if (
+        !row?.prEvidence ||
+        request ||
+        row.ownerKey !== pinnedKey(promote ? "reserved" : "possible", row.id) ||
+        live.mode !== "publish" ||
+        !("headSha" in o) ||
+        row.sha !== o.headSha ||
+        row.prEvidence.cycle !== o.cycle ||
+        op.expectedHeadSha !== o.headSha ||
+        !op.body?.startsWith(prMarker(row.id)) ||
+        op.headBranch !== o.headBranch ||
+        op.baseBranch !== o.baseBranch ||
+        Date.parse(row.prEvidence.deadlineAt) <= Date.now()
+      )
+        return refuse();
+      if (promote) {
+        const update = await tx
+          .update(forgeSelfOperations)
+          .set({ ownerKey: pinnedKey("possible", row.id) })
+          .where(
+            and(eq(forgeSelfOperations.id, row.id), eq(forgeSelfOperations.ownerKey, row.ownerKey)),
+          )
+          .returning();
+        if (!update.length) return refuse();
+      }
+      return;
+    case "listForgeItems":
+      if (
+        !possible ||
+        request ||
+        op.targetKind !== "pr" ||
+        op.state !== "all" ||
+        op.page ||
+        op.query ||
+        op.recoveryBranch !== o.headBranch
+      )
+        return refuse();
+      return;
+    case "readForgeItem":
+      if (
+        !possible ||
+        request ||
+        op.number !== call.number ||
+        op.targetKind !== "pr" ||
+        op.includeConversation ||
+        op.allowConfidential
+      )
+        return refuse();
+      return;
+    case "getPullRequest":
+      if (
+        op.number !== call.number ||
+        (request && request.number !== op.number) ||
+        (live.mode === "cleanup" && !possible)
+      )
+        return refuse();
+      return;
+    case "request_reviewers": {
+      if (
+        live.mode !== "publish" ||
+        !live.automation ||
+        !live.actor ||
+        !call.reviewLinkId ||
+        !request ||
+        op.number !== request.number
+      )
+        return refuse();
+      const [claim] = await tx
+        .select()
+        .from(gitReviewRequests)
+        .innerJoin(credentialAccounts, eq(credentialAccounts.id, gitReviewRequests.linkId))
+        .where(
+          and(
+            eq(gitReviewRequests.projectId, o.projectId),
+            eq(gitReviewRequests.repoUrl, anchor.repoUrl),
+            eq(gitReviewRequests.prNumber, op.number),
+            eq(gitReviewRequests.linkId, call.reviewLinkId),
+            eq(credentialAccounts.userId, live.actor),
+            eq(credentialAccounts.accountId, op.userId),
+            eq(credentialAccounts.forgeLogin, op.login),
+          ),
+        )
+        .for("share");
+      if (!claim) return refuse();
+      return;
+    }
+    default:
+      return refuse();
+  }
+}

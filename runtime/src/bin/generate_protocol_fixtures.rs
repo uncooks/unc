@@ -553,6 +553,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             base_branch: "main".into(),
         },
         CreatePullRequest {
+            expected_head_sha: Some("a".repeat(40)),
             expected_repository_id: "8".into(),
             head_branch: "feature".into(),
             base_branch: "main".into(),
@@ -714,6 +715,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             login: "dependabot[bot]".into(),
         },
         ListForgeItems {
+            recovery_branch: None,
             expected_repository_id: "7".into(),
             target_kind: unc_runtime::types::ForgeCommentKind::Issue,
             state: unc_runtime::types::ForgeItemListState::Open,
@@ -953,6 +955,7 @@ fn secret_operations() -> Value {
         let (provider, scheme, repo_url) = if matches!(
             op,
             ProviderOperation::GetCollaboratorPermission { .. }
+                | ProviderOperation::CreatePullRequest { .. }
                 | ProviderOperation::Probe { .. }
                 | ProviderOperation::ListForgeItems { .. }
                 | ProviderOperation::ReadForgeItem { .. }
@@ -996,7 +999,7 @@ fn secret_operations() -> Value {
         } else {
             sealed("git-token")
         };
-        let message = command_message(
+        let mut message = command_message(
             &id,
             json!({"type":"ProviderOp", "authScheme": scheme,"provider":provider,
             "repoUrl":repo_url,"token":token,"deadlineMs":120000,"op":op_json}),
@@ -1060,6 +1063,12 @@ fn secret_operations() -> Value {
             op,
             unc_runtime::types::ProviderOperation::CreatePullRequest { .. }
         ) {
+            message["command"]["pinnedPublication"] = json!(true);
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":false,"error":{"class":"create_refused","message":"Pull request has no commits",
+                    "httpStatus":422,"publicCode":"pr_no_commits"}}),
+            ));
             acks.push(CommandAckMessage::accepted_with_result(
                 id.clone(),
                 json!({"ok":false,"error":{"class":"invalid","message":"Validation Failed",
@@ -1139,6 +1148,7 @@ fn secret_operations() -> Value {
             command["gitToken"] = sealed("git-token");
             command["authScheme"] = json!("github_token");
             command["credentialExpiresAt"] = Value::Null;
+            command["pinned"] = json!({"taskId":"9","worktreePath":"/repos/worktrees/repo/1","expectedExecutionGeneration":2,"expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":"c".repeat(40)});
         }
         cases.push(json!({"name":name, "message":command_message(&id, command), "acks":[CommandAckMessage::accepted_with_result(id.clone(), json!({"pushId":"explicit-lease", "started":true}))]}));
     }

@@ -53,6 +53,7 @@ export async function insertArtifact(
   options?: {
     reservation?: ArtifactInsertReservation;
     deferCardPublication?: boolean;
+    stagedPr?: true;
     /**
      * Whether this row announces a NEW head for the worktree (default true).
      *
@@ -102,7 +103,7 @@ export async function insertArtifact(
       })
       .returning();
     if (!row) throw new McpToolError("artifact insert failed");
-    if (row.type === "pr") await demandArtifactCi(tx, row.id);
+    if (row.type === "pr" && !options?.stagedPr) await demandArtifactCi(tx, row.id);
     const invalidatedFrozenResult = await invalidateChangedFrozenResultInputs(tx, {
       taskId: values.taskId,
       cardReservation: reservation.card,

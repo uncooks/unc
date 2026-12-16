@@ -8,6 +8,7 @@ import { disarmAuthRedirect } from "@/lib/auth-redirect";
 import { shutdownRealtime } from "@/contexts/realtime-shutdown";
 import { resetTaskEventCache } from "@/hooks/use-task-ui-events";
 import { clearAllClientCache } from "@/lib/client-db/db";
+import { closeHistoricalBranchOpens } from "@/lib/historical-branch-open";
 
 /** Sign the viewer out and tear down every client cache before leaving for `/login`. */
 export function useSignOut(): { signOut: () => Promise<void>; signingOut: boolean } {
@@ -16,6 +17,9 @@ export function useSignOut(): { signOut: () => Promise<void>; signingOut: boolea
   const [signingOut, setSigningOut] = useState(false);
 
   async function signOut(): Promise<void> {
+    // First and synchronous: a branch open pending now, or clicked while the
+    // sign-out request is in flight, must never navigate for this session.
+    closeHistoricalBranchOpens();
     setSigningOut(true);
     disarmAuthRedirect();
     await authClient.signOut();

@@ -1,0 +1,255 @@
+/**
+ * Explicit opens of a historical pushed branch on its original repository.
+ *
+ * History never carries a usable branch URL: a stored, cached or rebuilt one
+ * can point at a repository that has since been replaced at the same path, or
+ * at today's default instead of the one the branch was pushed to. Each open
+ * therefore asks the server for fresh proof (`task.resolveHistoricalBranchLink`)
+ * and uses the answer once.
+ *
+ * The click reserves a blank tab synchronously, while the browser still counts
+ * it as a user gesture, and detaches the tab's opener. The tab is navigated only
+ * if the reply is still current when it arrives; otherwise it is closed, so no
+ * open leaves an orphaned blank tab behind. Every open in this document is
+ * owned by one registry, which page unload, sign-out, auth loss and observed
+ * access or project changes cancel synchronously.
+ *
+ * Each click also has its own deadline. A reply that stalls in transit would
+ * otherwise hold the blank tab and the row's busy state with no way to retry:
+ * when the deadline passes the tab closes, the open reports a denial, and a
+ * late reply is dropped. The next click sends a fresh request.
+ */
+
+/**
+ * How long one click waits for its proof. It covers a slow forge check behind
+ * the call; past it, the user can retry rather than watch a blank tab.
+ */
+export const HISTORICAL_BRANCH_OPEN_DEADLINE_MS = 30_000;
+
+/** The task that owns the history plus the exact artifact or transcript event. */
+export type HistoricalBranchItem =
+  | { taskId: string; artifactId: string }
+  | { taskId: string; eventId: string };
+
+export function historicalBranchItemKey(item: HistoricalBranchItem): string {
+  return "artifactId" in item
+    ? `${item.taskId}:artifact:${item.artifactId}`
+    : `${item.taskId}:event:${item.eventId}`;
+}
+
+export function isWebUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/** The part of a reserved `Window` this module touches. */
+export interface ReservedTab {
+  opener: object | null;
+  readonly closed: boolean;
+  close(): void;
+  readonly document: Document;
+}
+
+/**
+ * Navigate the reserved tab from inside its own blank document: the request's
+ * referrer then comes from that document and the link's `no-referrer` policy,
+ * never from the app page. Assigning `location` from the app would send the
+ * app's origin as `Referer`.
+ */
+export function navigateReservedTab(tab: ReservedTab, url: string): void {
+  const doc = tab.document;
+  const policy = doc.createElement("meta");
+  policy.name = "referrer";
+  policy.content = "no-referrer";
+  doc.head.append(policy);
+  const link = doc.createElement("a");
+  link.href = url;
+  link.rel = "noreferrer";
+  link.referrerPolicy = "no-referrer";
+  doc.body.append(link);
+  link.click();
+}
+
+/**
+ * - `navigated`: the reserved tab is on its way to the verified branch.
+ * - `denied`: the server returned no link, failed, or missed the click's
+ *   deadline; the tab is closed and any later reply is dropped.
+ * - `blocked`: the browser refused the tab; nothing was sent.
+ * - `stale`: cancelled or no longer current; the tab is closed, the reply ignored.
+ * - `ignored`: the same item is already opening in a tab that is still open, or
+ *   opens are closed for this session.
+ */
+export type HistoricalBranchOutcome = "navigated" | "denied" | "blocked" | "stale" | "ignored";
+
+export interface HistoricalBranchOpenDeps {
+  /** Must run synchronously inside the click so the browser allows the tab. */
+  reserve: () => ReservedTab | null;
+  /** One server call; never retried. */
+  resolve: (item: HistoricalBranchItem, signal: AbortSignal) => Promise<string | null>;
+  /** Reply-time check of the opener's committed identity (row, task, viewer). */
+  isCurrent: () => boolean;
+  navigate?: (tab: ReservedTab, url: string) => void;
+}
+
+export interface HistoricalBranchOpenHandle {
+  readonly outcome: Promise<HistoricalBranchOutcome>;
+  /** Close the tab and drop the reply. A no-op once the open has settled. */
+  cancel: () => void;
+  /**
+   * Still waiting, with its reserved tab open. A user who closed the tab has
+   * given up on this open, so a new click may start a fresh one.
+   */
+  isWaiting: () => boolean;
+}
+
+interface Flight {
+  readonly key: string;
+  readonly projectId: string;
+  readonly tab: ReservedTab;
+  readonly controller: AbortController;
+}
+
+const CANCELLED = Symbol("cancelled");
+const EXPIRED = Symbol("expired");
+const flights = new Set<Flight>();
+/** Latched by sign-out and auth loss; the next authenticated mount reopens. */
+let closed = false;
+let pagehideInstalled = false;
+
+function closeTab(tab: ReservedTab): void {
+  try {
+    if (!tab.closed) tab.close();
+  } catch {
+    /* A tab the browser already tore down needs nothing more. */
+  }
+}
+
+function discard(flight: Flight): void {
+  if (!flights.delete(flight)) return;
+  flight.controller.abort();
+  closeTab(flight.tab);
+}
+
+function installPagehide(): void {
+  if (pagehideInstalled || typeof window === "undefined") return;
+  pagehideInstalled = true;
+  // Reload, close and full-page navigation skip React cleanup; pagehide does not.
+  window.addEventListener("pagehide", cancelAllHistoricalBranchOpens);
+}
+
+const settled = (outcome: HistoricalBranchOutcome): HistoricalBranchOpenHandle => ({
+  outcome: Promise.resolve(outcome),
+  cancel: () => undefined,
+  isWaiting: () => false,
+});
+
+export function startHistoricalBranchOpen(
+  item: HistoricalBranchItem,
+  projectId: string,
+  deps: HistoricalBranchOpenDeps,
+): HistoricalBranchOpenHandle {
+  const key = historicalBranchItemKey(item);
+  if (closed) return settled("ignored");
+  for (const flight of flights) {
+    if (flight.key === key && !flight.tab.closed) return settled("ignored");
+  }
+  // A newer open supersedes any other in flight, including one whose tab the
+  // user closed.
+  cancelAllHistoricalBranchOpens();
+  const tab = deps.reserve();
+  if (!tab) return settled("blocked");
+  try {
+    tab.opener = null;
+  } catch {
+    closeTab(tab);
+    return settled("blocked");
+  }
+  const flight: Flight = { key, projectId, tab, controller: new AbortController() };
+  flights.add(flight);
+  installPagehide();
+
+  const current = () => !closed && flights.has(flight) && !tab.closed && deps.isCurrent();
+  const { signal } = flight.controller;
+  // Cancellation settles the open at once, whether or not the call honours the signal.
+  const cancelled = new Promise<typeof CANCELLED>((resolve) => {
+    signal.addEventListener(
+      "abort",
+      () => {
+        resolve(CANCELLED);
+      },
+      { once: true },
+    );
+  });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<typeof EXPIRED>((resolve) => {
+    deadline = setTimeout(() => {
+      resolve(EXPIRED);
+    }, HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
+  });
+  const outcome = (async (): Promise<HistoricalBranchOutcome> => {
+    let url: string | null;
+    try {
+      const reply = await Promise.race([deps.resolve(item, signal), cancelled, expired]);
+      if (reply === CANCELLED) return "stale";
+      if (reply === EXPIRED) {
+        // Aborting drops the reply still in transit; this open is over.
+        const live = current();
+        discard(flight);
+        return live ? "denied" : "stale";
+      }
+      url = reply;
+    } catch {
+      const live = current();
+      discard(flight);
+      return live ? "denied" : "stale";
+    } finally {
+      clearTimeout(deadline);
+    }
+    if (!current()) {
+      discard(flight);
+      return "stale";
+    }
+    if (url === null || !isWebUrl(url)) {
+      discard(flight);
+      return "denied";
+    }
+    flights.delete(flight);
+    try {
+      (deps.navigate ?? navigateReservedTab)(tab, url);
+    } catch {
+      // The user took the tab elsewhere, so its document is no longer ours.
+      return "stale";
+    }
+    return "navigated";
+  })();
+  return {
+    outcome,
+    cancel: () => {
+      discard(flight);
+    },
+    isWaiting: () => flights.has(flight) && !tab.closed,
+  };
+}
+
+export function cancelAllHistoricalBranchOpens(): void {
+  for (const flight of [...flights]) discard(flight);
+}
+
+export function cancelHistoricalBranchOpensForProject(projectId: string): void {
+  for (const flight of [...flights]) if (flight.projectId === projectId) discard(flight);
+}
+
+/** Sign-out and auth loss: cancel everything and refuse new opens until reopened. */
+export function closeHistoricalBranchOpens(): void {
+  closed = true;
+  cancelAllHistoricalBranchOpens();
+}
+
+/** A confirmed authenticated session mounted: opens work again. */
+export function reopenHistoricalBranchOpens(): void {
+  closed = false;
+}
