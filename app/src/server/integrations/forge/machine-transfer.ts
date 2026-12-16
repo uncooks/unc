@@ -163,7 +163,9 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
     return "ambiguous input progress";
   let mr: number | undefined;
   const recipients = [];
-  const targets = box ? mark.attempts.filter((a) => a.taskId === box.taskId) : mark.attempts;
+  // Accepted mail is addressed by the committed receipt, not by a list
+  // of attempts eligible for a review that may never have existed.
+  const targets = box ? [{ taskId: box.taskId, attemptId: null }] : mark.attempts;
   if (!targets.length || targets.length !== new Set(targets.map((a) => a.taskId)).size)
     return "unproved original recipient";
   if (payload.uploadRefs && targets.length !== 1) return "ambiguous logs";
@@ -173,8 +175,6 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
         task: tasks,
         remote: projectGitRemotes,
         hold: projects.gitUpgrade,
-        attempt: resultAttempts,
-        item: resultItems,
       })
       .from(tasks)
       .innerJoin(projects, eq(projects.id, tasks.projectId))
@@ -185,26 +185,28 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
           eq(projectGitRemotes.projectId, tasks.projectId),
         ),
       )
-      .innerJoin(
-        resultAttempts,
-        and(eq(resultAttempts.taskId, tasks.id), eq(resultAttempts.id, attemptId)),
-      )
-      .innerJoin(
-        resultItems,
-        and(eq(resultItems.attemptId, resultAttempts.id), eq(resultItems.role, "primary")),
-      )
       .where(eq(tasks.id, taskId));
-    if (
-      !owner ||
-      owner.item.snapshotHeadSha !== head.headSha ||
-      owner.item.snapshotSourceTaskId !== taskId ||
-      owner.item.snapshotProvider !== head.provider ||
-      (!box && owner.attempt.state !== "submitted") ||
-      (i.taskId && i.taskId !== taskId) ||
-      (d.taskId && d.taskId !== taskId)
-    )
-      return "attempt missing or decided";
-    if (head.provider === "gitlab") {
+    if (!owner || (i.taskId && i.taskId !== taskId) || (d.taskId && d.taskId !== taskId))
+      return "task owner missing";
+    if (attemptId !== null) {
+      const [attempt] = await tx
+        .select({ id: resultAttempts.id })
+        .from(resultAttempts)
+        .innerJoin(resultItems, eq(resultItems.attemptId, resultAttempts.id))
+        .where(
+          and(
+            eq(resultAttempts.taskId, taskId),
+            eq(resultAttempts.id, attemptId),
+            eq(resultAttempts.state, "submitted"),
+            eq(resultItems.role, "primary"),
+            eq(resultItems.snapshotHeadSha, head.headSha),
+            eq(resultItems.snapshotProvider, head.provider),
+            eq(resultItems.snapshotSourceTaskId, taskId),
+          ),
+        );
+      if (!attempt) return "attempt missing or decided";
+    }
+    if (head.provider === "gitlab" && attemptId !== null) {
       const [d] = await tx
         .select()
         .from(resultAttemptPublications)
@@ -221,6 +223,20 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
         (mr !== undefined && mr !== d.providerPullRequestNumber)
       )
         return "ambiguous MR inventory";
+      // A scalar union cannot attest which MR failed. Do not initialize a
+      // new scope over an outstanding receipt or route it to a new owner.
+      const witness = head.prWitnesses.find(
+        (w) =>
+          w.prNumber === d.providerPullRequestNumber && w.coveredMrId === d.providerPullRequestId,
+      );
+      if (
+        !witness?.episodeStart ||
+        witness.episodeStart > mark.generation ||
+        witness.status !== payload.outcome ||
+        !witness.fingerprint ||
+        witness.fingerprint !== head.lastFingerprint
+      )
+        return "unproved GitLab CI scope";
       mr = d.providerPullRequestNumber;
     }
     const { remote, hold } = owner;
@@ -287,7 +303,7 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
       taskId,
       projectId,
       remoteId: remote.id,
-      attemptId: box ? null : attemptId,
+      attemptId,
       runAs: revision.runAsUserId,
       activation: remote.forgeAutomationEpoch,
       subscriptionId: candidate.subscriptionId,

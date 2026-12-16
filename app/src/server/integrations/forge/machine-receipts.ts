@@ -75,6 +75,22 @@ export const machineReceiptSchema = z.object({
 });
 type Recipient = z.infer<typeof recipientSchema>;
 
+async function canRun(tx: Tx, accountId: string, projectId: string, user: string) {
+  if (!(await lockForgeRemoteMember(tx, accountId, user))) return false;
+  const [member] = await tx
+    .select()
+    .from(projectMembers)
+    .where(
+      and(
+        eq(projectMembers.accountId, accountId),
+        eq(projectMembers.projectId, projectId),
+        eq(projectMembers.userId, user),
+      ),
+    )
+    .for("share");
+  return !!member;
+}
+
 async function route(
   tx: Tx,
   owner: Pick<PinnedOwner, "pin" | "taskId">,
@@ -127,19 +143,7 @@ async function route(
       continue;
     const user = revision.runAsUserId;
     const template = c.messages[type];
-    if (!template || !user || !(await lockForgeRemoteMember(tx, accountId, user))) return null;
-    const [member] = await tx
-      .select()
-      .from(projectMembers)
-      .where(
-        and(
-          eq(projectMembers.accountId, accountId),
-          eq(projectMembers.projectId, projectId),
-          eq(projectMembers.userId, user),
-        ),
-      )
-      .for("share");
-    if (!member) return null;
+    if (!template || !user || !(await canRun(tx, accountId, projectId, user))) return null;
     return {
       taskId,
       projectId,
@@ -350,24 +354,53 @@ async function serve(db: AppDb, id: string, taskId: string) {
               ))
       )
         return null;
-      if (
+      const retained =
         evidence.transfer &&
-        !(await resolveRetainedForgeRemoteAuthority(
+        (await resolveRetainedForgeRemoteAuthority(
           tx,
           { accountId: input.accountId, remoteId: r.remoteId, projectId: r.projectId },
           evidence.transfer,
-        ))
-      )
-        return null;
-      const live = await route(tx, { taskId, pin }, payload);
-      if (
-        !live ||
-        live.activation !== r.activation ||
-        live.subscriptionId !== r.subscriptionId ||
-        live.revisionId !== r.revisionId ||
-        live.runAs !== r.runAs
-      )
-        return null;
+        ));
+      if (evidence.transfer && !retained) return null;
+      let body: string | undefined;
+      if (r.mailboxId) {
+        // Admission freezes the loop revision and rendered input. Recheck
+        // access, not which revision would win a new routing contest.
+        if (
+          !retained ||
+          retained.activationEpoch !== r.activation ||
+          !(await revalidateForgeRemoteAuthority(tx, retained, { activation: "enabled" })) ||
+          !(await canRun(tx, input.accountId, r.projectId, r.runAs))
+        )
+          return null;
+        const [revision] = await tx
+          .select()
+          .from(projectLoopRevisions)
+          .where(
+            and(
+              eq(projectLoopRevisions.id, r.revisionId),
+              eq(projectLoopRevisions.projectId, r.projectId),
+              eq(projectLoopRevisions.runAsUserId, r.runAs),
+            ),
+          )
+          .for("share");
+        if (
+          revision?.config.action !== "follow_up" ||
+          revision.config.ownerResolver !== FORGE_OWNER_RESOLVER
+        )
+          return null;
+      } else {
+        const live = await route(tx, { taskId, pin }, payload);
+        if (
+          !live ||
+          live.activation !== r.activation ||
+          live.subscriptionId !== r.subscriptionId ||
+          live.revisionId !== r.revisionId ||
+          live.runAs !== r.runAs
+        )
+          return null;
+        body = live.body;
+      }
       const [earlier] = await tx
         .select({ id: inbox.id })
         .from(inbox)
@@ -386,22 +419,23 @@ async function serve(db: AppDb, id: string, taskId: string) {
       ].join(":");
       const inputId = await appendMachineInput(
         tx,
-        {
-          taskId,
-          deliveryId: id,
-          payload: live.body,
-          sender: { userId: r.runAs },
-          presentation: {
-            body: live.body,
-            integration: {
-              provider: head.provider,
-              eventType: head.provider + ".ci",
-              author: { kind: "machine" },
+        body === undefined
+          ? { taskId, deliveryId: id, mailboxId: r.mailboxId }
+          : {
+              taskId,
+              deliveryId: id,
+              payload: body,
+              sender: { userId: r.runAs },
+              presentation: {
+                body,
+                integration: {
+                  provider: head.provider,
+                  eventType: head.provider + ".ci",
+                  author: { kind: "machine" },
+                },
+              },
             },
-          },
-        },
         r.mailboxId ? "integration:" + id : key,
-        r.mailboxId,
       );
       if (!inputId) return null;
       if (result && attemptId && status === "failed" && !r.mailboxId) {

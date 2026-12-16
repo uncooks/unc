@@ -991,9 +991,10 @@ async function appendIntegrationInput(
 /** Machine consumer holds the current task, head and delivery and checks the frozen recipient. */
 export async function appendMachineInput(
   tx: Tx,
-  input: Omit<IntegrationInput, "sourceAuthorization">,
+  input:
+    | Omit<IntegrationInput, "sourceAuthorization">
+    | { taskId: string; deliveryId: string; mailboxId: string | undefined },
   notificationId: string,
-  mailboxId?: string,
 ) {
   const [first] = await tx
     .select()
@@ -1002,12 +1003,20 @@ export async function appendMachineInput(
     .orderBy(taskInputMailbox.sequence)
     .limit(1)
     .for("update");
-  if (first?.id !== mailboxId || (first && first.deliveryId !== input.deliveryId)) return null;
+  let message: Omit<IntegrationInput, "sourceAuthorization">;
+  if ("mailboxId" in input) {
+    if (!first || first.id !== input.mailboxId || first.deliveryId !== input.deliveryId)
+      return null;
+    message = { ...first, presentation: first.presentation ?? undefined };
+  } else {
+    if (first) return null;
+    message = input;
+  }
   const coordinator = await getCoordinatorAgentForTask(tx, input.taskId);
   if (!coordinator) return null;
   const inserted = await appendIntegrationInput(
     tx,
-    first ? { ...first, presentation: first.presentation ?? undefined } : input,
+    message,
     coordinator.id,
     coordinator.wireName,
     notificationId,

@@ -3987,19 +3987,31 @@ describePostgres("account Git PAT authority races", () => {
       await writer.query("select id from result_reviews where decision='provider_merge'"),
     ).toEqual([]);
   });
-  it.each(["queued", "mailbox", "mailbox-after-pass", "unproved"] as const)(
+  const transferScenarios = [
+    "queued",
+    "mailbox",
+    "mailbox-after-pass",
+    "mailbox-revised",
+    "mailbox-working",
+    "gitlab-unscoped",
+    "unproved",
+  ] as const;
+  it.each(transferScenarios)(
     "pinned CI machine transfers restored scalar %s exclusively",
     async (scenario) => {
       const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
       const { transferStoppedMachine, releaseMachine } =
         await import("@/server/integrations/forge/machine-transfer");
       const { hashTaskStatePayload } = await import("@/server/task-state/payload-hash");
-      const { forgeAuthorityKind } = await import("@/server/integrations/forge/contracts");
+      const { forgeAuthorityKind, forgeConnectionKey } =
+        await import("@/server/integrations/forge/contracts");
       const { integrationReceipts } = await import("@/server/db/schema");
       await writer.db.transaction((tx) => migrateStoppedGit(tx));
-      const f = await pinnedFixture("github", { legacy: true });
+      const gitlab = scenario === "gitlab-unscoped";
+      const provider = gitlab ? "gitlab" : "github";
+      const f = await pinnedFixture(provider, { legacy: true });
       const loop = await f.activate();
-      const { attemptId } = await f.attempt();
+      const attemptId = scenario === "mailbox-working" ? null : (await f.attempt()).attemptId;
       const { db, projectId, taskId } = f;
       const head = await f.read();
       const { ciReaderAuthority, lockedCiTask } =
@@ -4007,7 +4019,7 @@ describePostgres("account Git PAT authority races", () => {
       const owner = await db.transaction((tx) => lockedCiTask(tx, taskId, sha));
       if (!owner) throw Error("no mapped owner");
       const authority = ciReaderAuthority(owner.pin);
-      expect(authority.config.via).toBe("installation");
+      expect(authority.config.via).toBe(gitlab ? "pat" : "installation");
       const payload = {
         kind: "ci",
         action: "failed",
@@ -4020,15 +4032,19 @@ describePostgres("account Git PAT authority races", () => {
         runId: null,
         jobId: null,
         url: null,
-        settlement: { headStateId: head.id, generation: 1, attempts: [{ taskId, attemptId }] },
+        settlement: {
+          headStateId: head.id,
+          generation: 1,
+          attempts: attemptId ? [{ taskId, attemptId }] : [],
+        },
       };
       const actor = { providerUserId: "", machine: true, isBot: true };
       const receivedAt = new Date();
       const box = scenario.startsWith("mailbox");
       const key = {
         accountId,
-        provider: "github",
-        connectionKey: "github_app:99",
+        provider,
+        connectionKey: forgeConnectionKey(provider, authority.config),
         occurrenceId: "ci-outcome:" + head.host + ":41:" + sha + ":1:" + head.id,
         payloadHash: hashTaskStatePayload(payload),
       };
@@ -4041,18 +4057,18 @@ describePostgres("account Git PAT authority races", () => {
         .values({
           ...key,
           eventClass: "fresh",
-          eventType: "github.ci",
+          eventType: provider + ".ci",
           payload,
           actor,
           receivedAt,
           envelope: {
-            provider: "github",
-            type: "github.ci",
+            provider,
+            type: provider + ".ci",
             actor,
             subject: {},
             receivedAt: receivedAt.toISOString(),
           },
-          accessTarget: { kind: forgeAuthorityKind("github"), frozen: authority },
+          accessTarget: { kind: forgeAuthorityKind(provider), frozen: authority },
         })
         .returning();
       if (!input || !receipt) throw Error("missing original");
@@ -4122,12 +4138,15 @@ describePostgres("account Git PAT authority races", () => {
         db.transaction((tx) =>
           releaseMachine(tx, (_, value) => Promise.resolve(hashTaskStatePayload(value))),
         );
-      if (scenario === "unproved") {
-        await expect(release()).rejects.toThrow("ambiguous subscription");
+      if (scenario === "unproved" || gitlab) {
+        await expect(release()).rejects.toThrow(
+          gitlab ? "unproved GitLab CI scope" : "ambiguous subscription",
+        );
         expect(await db.select().from(integrationInbox)).toEqual([input]);
         return;
       }
       await release();
+      if (scenario === "mailbox-revised") await f.revise(loop.id);
       if (scenario === "mailbox") {
         vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
           token: "synthetic-installation",
@@ -4161,9 +4180,9 @@ describePostgres("account Git PAT authority races", () => {
         (r) => r.integrationDeliveryId,
       );
       expect(inputs).toMatchObject([{ taskId, integrationDeliveryId: delivery.id }]);
-      expect(await db.select().from(resultAttempts)).toMatchObject([
-        { state: box ? "submitted" : "changes_requested" },
-      ]);
+      expect(await db.select().from(resultAttempts)).toMatchObject(
+        !attemptId ? [] : [{ state: box ? "submitted" : "changes_requested" }],
+      );
       if (box) {
         expect(inputs[0]?.payload).toContain("accepted original body");
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
@@ -4401,6 +4420,8 @@ describePostgres("account Git PAT authority races", () => {
         .set({ id: original })
         .where(eq(projectGitRemotes.id, b.id));
       b.id = original;
+    }
+    if (opts.legacy && github) {
       await app("99");
       await writer.query(
         'update account_integrations set config=jsonb_set(config,\'{capabilities,permissions}\',(config#>\'{capabilities,permissions}\') || \'{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}\'::jsonb) where id=\'99\'',
@@ -4715,20 +4736,14 @@ describePostgres("account Git PAT authority races", () => {
       expect(await request()).toBe(true);
       return { ready, attemptId, publication, request };
     }
-    return {
-      db,
-      job,
-      taskId,
-      projectId,
-      id,
-      async activate() {
-        const { CI_FOLLOWUP_TEMPLATE } =
-          await import("@/server/integrations/forge/seed-definitions");
-        ensureRoutingProviders();
-        await db
-          .insert(projectMembers)
-          .values({ id: randomUUID(), accountId, projectId, userId: actorUserId })
-          .onConflictDoNothing();
+    async function publishAutomation(revise?: string) {
+      const { CI_FOLLOWUP_TEMPLATE } = await import("@/server/integrations/forge/seed-definitions");
+      ensureRoutingProviders();
+      await db
+        .insert(projectMembers)
+        .values({ id: randomUUID(), accountId, projectId, userId: actorUserId })
+        .onConflictDoNothing();
+      if (!revise)
         await db
           .update(projectGitRemotes)
           .set({
@@ -4736,7 +4751,7 @@ describePostgres("account Git PAT authority races", () => {
               provider,
               host: data.repository.host,
               repositoryId: "41",
-              connectionKey: opts.legacy ? "github_app:99" : "git_pat:" + integrationId,
+              connectionKey: opts.legacy && github ? "github_app:99" : "git_pat:" + integrationId,
               runtimeId: "r",
               runAsUserId: actorUserId,
               implementWorkflowId: "implement",
@@ -4744,42 +4759,65 @@ describePostgres("account Git PAT authority races", () => {
             },
           })
           .where(eq(projectGitRemotes.id, b.id));
-        return db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, accountId);
-          const frozen = await prepareForgeRemoteAuthority(tx, {
-            accountId,
-            projectId,
-            remoteId: b.id,
-          });
-          if (!frozen) throw Error("missing authority");
-          return withForgeRemotePublication(tx, frozen, async () => {
-            const eventType = provider + ".ci";
-            const definition = {
-              projectId,
-              name: "CI failures",
-              action: "follow_up" as const,
-              runAsUserId: actorUserId,
-              trigger: {
-                provider,
-                eventTypes: [eventType],
-                authorityConfig: {
-                  ...frozen.config,
-                  repository: { host: data.repository.host, id: "41" },
-                },
-                conditions: [{ path: "payload.outcome", op: "eq" as const, value: "failed" }],
-              },
-              config: {
-                ownerResolver: "task_code",
-                messages: { [eventType]: CI_FOLLOWUP_TEMPLATE },
-                channelReplies: "{event.text}",
-                attachAsChannel: false,
-                afterClose: { mode: "stop" as const, ttlDays: 0 },
-              },
-            };
-            await prepareLoopCreation(tx, definition);
-            return createLoop(tx, definition, actorUserId, { enabled: true });
-          });
+      return db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const frozen = await prepareForgeRemoteAuthority(tx, {
+          accountId,
+          projectId,
+          remoteId: b.id,
         });
+        if (!frozen) throw Error("missing authority");
+        return withForgeRemotePublication(tx, frozen, async () => {
+          const eventType = provider + ".ci";
+          const definition = {
+            name: "CI failures",
+            action: "follow_up" as const,
+            runAsUserId: actorUserId,
+            trigger: {
+              provider,
+              eventTypes: [eventType],
+              authorityConfig: {
+                ...frozen.config,
+                repository: { host: data.repository.host, id: "41" },
+              },
+              conditions: [{ path: "payload.outcome", op: "eq" as const, value: "failed" }],
+            },
+            config: {
+              ownerResolver: "task_code",
+              messages: { [eventType]: CI_FOLLOWUP_TEMPLATE },
+              channelReplies: "{event.text}",
+              attachAsChannel: false,
+              afterClose: { mode: "stop" as const, ttlDays: 0 },
+            },
+          };
+          if (revise) {
+            const { prepareLoopRevision } =
+              await import("@/server/integrations/routing/metadata-authority");
+            const { publishLoopRevision } =
+              await import("@/server/integrations/routing/loop-publication");
+            definition.config.messages[eventType] = "Changed message";
+            const authored = { ...definition, loopId: revise };
+            await prepareLoopRevision(tx, revise, authored);
+            await publishLoopRevision(tx, authored, actorUserId);
+            return null;
+          }
+          const initial = { ...definition, projectId };
+          await prepareLoopCreation(tx, initial);
+          return createLoop(tx, initial, actorUserId, { enabled: true });
+        });
+      });
+    }
+    return {
+      db,
+      job,
+      taskId,
+      projectId,
+      id,
+      revise: (id: string) => publishAutomation(id),
+      async activate() {
+        const loop = await publishAutomation();
+        if (!loop) throw Error("missing loop");
+        return loop;
       },
       claim,
       run,
