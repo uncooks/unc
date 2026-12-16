@@ -352,17 +352,20 @@ async function taskBlocker(tx: Tx, remote: Remote) {
 
 // Mailbox handoff settles the delivery. Keep the sources that drain reauthorizes:
 // the current input, its canonical original and the winning staged edit.
-async function hasQueuedForgeMail(tx: Tx, row: Remote, pending = false) {
+async function forgeMailHolds(tx: Tx, row: Remote) {
   const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
-  const result = await tx.execute(sql`
-    select 1 from task_input_mailbox m
+  // A close can swap the pending row for its slot in one commit. Read both in one snapshot.
+  const result = await tx.execute<{ queued: boolean | null; pending: boolean | null }>(sql`
+    select bool_or(m.drained_at is null) queued, bool_or(p.id is not null) pending
+    from task_input_mailbox m
+    left join pending_agent_inputs p on p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id
     join integration_inbox_deliveries d on d.id=m.delivery_id
     join integration_inbox i on i.id=d.inbox_id
     join tasks t on t.id=m.task_id
     left join integration_subjects s on s.task_id=m.task_id and s.mailbox_entry_id=m.id
     left join integration_inbox_deliveries original on original.id=coalesce((m.presentation#>>'{obligation,originalId}')::uuid,s.canonical_delivery_id)
     left join integration_inbox oi on oi.id=original.inbox_id
-    where ${pending ? sql`exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id)` : sql`m.drained_at is null`} and d.account_id=${row.accountId}
+    where (m.drained_at is null or p.id is not null) and d.account_id=${row.accountId}
       and i.provider in ('github','gitlab')
       and ((t.project_id=${row.projectId} and t.remote_id=${row.id})
         or exists (
@@ -372,8 +375,8 @@ async function hasQueuedForgeMail(tx: Tx, row: Remote, pending = false) {
             or (d.destination_project_id=${row.projectId} and
               evidence#>'{frozen,routing,destinations}' @> jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))
         ))
-    limit 1`);
-  return result.rows.length > 0;
+    `);
+  return result.rows[0];
 }
 
 /** The assignment is owed independently of a Code pin, including for scratch work. */
@@ -389,7 +392,8 @@ async function hasForgeStartDemand(tx: Tx, row: Remote) {
  and (t.auto_start_requested_at is not null or
   (t.initial_assignment_handed_off_at is null and t.integration_provenance->'forgeAssignment' is not null
    and t.integration_provenance#>>'{forgeAssignment,refused}' is distinct from 'true'))
- and (i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb or
+ and (t.integration_provenance#>'{forgeStart,edit,accessTarget,frozen,authority,anchor}' @> ${ref}::jsonb or
+ i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb or
  (t.project_id=${row.projectId} and i.access_target#>'{frozen,routing,destinations}' @>
  jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))) limit 1`);
   return result.rows.length > 0;
@@ -425,10 +429,9 @@ export async function remoteWorkBlockers(tx: Tx, row: Remote) {
   const blockers: string[] = [];
   if (await hasForgeStartDemand(tx, row))
     blockers.push("Finish or cancel the pending Forge assignment before removal.");
-  if (await hasQueuedForgeMail(tx, row))
-    blockers.push("Drain or cancel queued Forge mailbox input before removal.");
-  if (await hasQueuedForgeMail(tx, row, true))
-    blockers.push("Settle pending Forge agent input before removal.");
+  const mail = await forgeMailHolds(tx, row);
+  if (mail?.queued) blockers.push("Drain or cancel queued Forge mailbox input before removal.");
+  if (mail?.pending) blockers.push("Settle pending Forge agent input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
   if (
     !pending &&

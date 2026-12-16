@@ -113,7 +113,8 @@ export async function settleRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) throw new RoutingRetry("lost_lease");
-  if (delivery.inputRearmedAt && decision !== "followup") await retireParkedInput(tx, delivery.id);
+  if (delivery.inputRearmedAt && decision !== "followup")
+    await retireParkedInput(tx, delivery.id, delivery.taskId);
   const projectId = fields.destinationProjectId ?? delivery.destinationProjectId;
   if (
     !delivery.inputRearmedAt &&
@@ -187,7 +188,7 @@ export async function expireRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) return false;
-  if (delivery.inputRearmedAt) await retireParkedInput(tx, delivery.id);
+  if (delivery.inputRearmedAt) await retireParkedInput(tx, delivery.id, delivery.taskId);
   await afterRoutingSettlement(tx, settled);
   if (delivery.receiptId)
     await tx

@@ -497,6 +497,8 @@ export async function commitRoutingOwnerInput(
         sourceAuthorization,
         taskId: profile.task.id,
         deliveryId: live.id,
+        scalarRequeue:
+          context.inbox.provider === "slack" && !!live.inputRearmedAt && !live.decisionSequence,
         payload,
         displayBody: message.text,
         sender: { userId },

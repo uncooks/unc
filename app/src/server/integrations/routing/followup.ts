@@ -79,6 +79,10 @@ export async function deliverIntegrationFollowUp(
     sourceAuthorization: input.sourceAuthorization,
     taskId: input.task.id,
     deliveryId: input.delivery.id,
+    scalarRequeue:
+      input.origin.inbox.provider === "slack" &&
+      !!input.delivery.inputRearmedAt &&
+      !input.delivery.decisionSequence,
     payload: input.payload,
     displayBody: input.displayBody,
     sender: input.sender,

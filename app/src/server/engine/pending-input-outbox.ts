@@ -455,15 +455,7 @@ async function removePendingInput(
       );
   }
   if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason === "dropped") {
-    const { claimTaskCloseTransition } = await import("./close-transition");
-    await claimTaskCloseTransition(tx, removed.taskId, {
-      status: "failed",
-      cause: "runtime",
-      ingress: "scheduler",
-      commandId: "forge-assignment-refused:" + removed.id,
-      failureReason: "The initial Forge assignment could not be delivered.",
-      reclaimWorktreesOnFailure: true,
-    });
+    await failForgeAssignment(tx, removed.taskId, removed.id);
   }
   if (removed && input.restoreCoveredNotices && input.reason !== "consumed") {
     const restored =
@@ -1541,6 +1533,18 @@ export function lostPendingInputCandidateSql(opts: {
 /** When a claimed input of an observed-idle target becomes a lost delivery. */
 export const lostPendingInputDueAtSql = sql`greatest(${pendingAgentInputs.dispatchClaimedAt} + interval '24 hours', ${agents.runtimeObservedAt} + interval '5 minutes')`;
 
+export function lostPendingInputOwnerSql() {
+  return and(
+    isNotNull(pendingAgentInputs.dispatchClaimedAt),
+    scalarRecoveryAllowed(),
+    eq(pendingAgentInputs.sentSpawnIncarnationId, agents.turnIncarnationId),
+    sql`${agents.runtimeObservedState} = 'idle'`,
+    eq(agents.runtimeObservedSpawnIncarnationId, pendingAgentInputs.sentSpawnIncarnationId),
+    isNotNull(agents.runtimeObservedAt),
+    isNotNull(agents.pid),
+  );
+}
+
 /** Claimed inputs whose lost-delivery deadline is still ahead, over the input joined to its target. */
 export function lostPendingInputFutureSql(opts: {
   runtimeId?: string | SQL;
@@ -1549,13 +1553,7 @@ export function lostPendingInputFutureSql(opts: {
   return (
     and(
       opts.runtimeId === undefined ? undefined : sql`${agents.runtimeId} = ${opts.runtimeId}`,
-      isNotNull(pendingAgentInputs.dispatchClaimedAt),
-      scalarRecoveryAllowed(),
-      eq(pendingAgentInputs.sentSpawnIncarnationId, agents.turnIncarnationId),
-      sql`${agents.runtimeObservedState} = 'idle'`,
-      eq(agents.runtimeObservedSpawnIncarnationId, pendingAgentInputs.sentSpawnIncarnationId),
-      isNotNull(agents.runtimeObservedAt),
-      isNotNull(agents.pid),
+      lostPendingInputOwnerSql(),
       sql`${lostPendingInputDueAtSql} > ${opts.now !== undefined ? timestamptzArg(opts.now) : sql`now()`}`,
     ) ?? sql`true`
   );
@@ -1865,4 +1863,23 @@ export async function purgeClosedTaskPendingInputOrphans(
     );
   }
   return removed;
+}
+
+/** A missing assignment and an explicitly dropped one share the same terminal command. */
+export async function failForgeAssignment(
+  db: AppDbOrTx,
+  taskId: string,
+  pendingId: string,
+  precondition?: import("@/server/task-state/terminal-writers").TerminalPrecondition,
+) {
+  const { claimTaskCloseTransition } = await import("./close-transition");
+  await claimTaskCloseTransition(db, taskId, {
+    precondition,
+    status: "failed",
+    cause: "runtime",
+    ingress: "scheduler",
+    commandId: "forge-assignment-refused:" + pendingId,
+    failureReason: "The initial Forge assignment could not be delivered.",
+    reclaimWorktreesOnFailure: true,
+  });
 }

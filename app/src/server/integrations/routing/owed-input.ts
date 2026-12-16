@@ -174,13 +174,16 @@ export async function owedTaskId(tx: Tx, deliveryId: string) {
 }
 
 /** Local, under the task fence. A subject pointer can already belong to a newer correction. */
-export async function retireParkedInput(tx: Tx, deliveryId: string) {
+export async function retireParkedInput(tx: Tx, deliveryId: string, rearmedTaskId?: string | null) {
   const [entry] = await tx
     .update(mail)
     .set({ drainedAt: dbNow(), dueAt: null, claimToken: null, claimUntil: null })
     .where(and(eq(mail.deliveryId, deliveryId), isNull(mail.drainedAt)))
     .returning();
-  if (!entry) return;
+  if (!entry) {
+    if (rearmedTaskId) await wakeScalarSuccessors(tx, rearmedTaskId);
+    return;
+  }
   await tx
     .update(subjects)
     .set({ mailboxEntryId: null, updatedAt: dbNow() })
@@ -198,6 +201,18 @@ export async function wakeMailHead(tx: Tx, taskId: string) {
     "integration-inbox-delivery",
     "staged-forge-inbox-delivery",
   ]);
+}
+
+export function scalarRequeueSql(guard: import("drizzle-orm").SQL) {
+  return sql`(${guard}->>'scalarRequeue' is not distinct from 'true')`;
+}
+
+export async function wakeScalarSuccessors(tx: Tx, taskId: string) {
+  const resumed = await tx.execute(
+    sql`update integration_inbox_deliveries set due_at=date_trunc('milliseconds',now()) where status='pending' and claim_token is null and failure_owner_task_id=${taskId} and routing_trace @> '[{"step":"deferred","reason":"scalar_predecessor"}]'::jsonb returning id`,
+  );
+  if (resumed.rows.length) wakeDueWorkJobs(["staged-forge-inbox-delivery"]);
+  return resumed.rows.length > 0;
 }
 
 /** Scalar recovery owns legacy or cleared sends until disposition. */
@@ -218,9 +233,14 @@ export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
   }
   const result = await tx.execute(sql`select 1 from pending_agent_inputs p
  where p.task_id=${taskId} and p.kind='integration_delivery' and p.integration_delivery_id is not null
- and (p.dispatch_guard->>'kind' is distinct from 'integration_input' or
+ and (${scalarRequeueSql(sql`p.dispatch_guard`)} or p.dispatch_guard->>'kind' is distinct from 'integration_input' or
       (p.dispatch_guard->>'staged'='false' and (p.dispatch_guard->'prior' is not null or
        (p.dispatch_claimed_at is null and p.dispatch_guard#>>'{attempt,phase}'='possible_send') or (p.dispatch_claimed_at is not null and p.dispatch_guard#>>'{attempt,attemptId}' is distinct from p.delivery_attempt_id))))
+ union all
+ select 1 from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
+ where d.task_id=${taskId} and i.provider='slack' and d.status<>'settled'
+   and d.input_rearmed_at is not null and d.decision_sequence is null
+   and not exists(select from task_input_mailbox m where m.task_id=d.task_id and m.delivery_id=d.id and m.drained_at is null)
  limit 1`);
   if (result.rows.length) throw new RoutingDeferred("scalar_predecessor");
 }

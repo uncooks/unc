@@ -1781,6 +1781,7 @@ export interface TaskIntegrationProvenance {
     refused?: true;
   };
   forgeStart?: {
+    edit?: { accessTarget: IntegrationAccessTarget; actor: IntegrationActor; eventType: string };
     deliveryId: string;
     runtimeId: string;
     actorId: string;

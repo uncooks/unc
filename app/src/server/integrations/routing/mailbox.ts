@@ -118,6 +118,7 @@ function boundedPresentationBody(text: string): string {
 }
 
 interface IntegrationInput {
+  scalarRequeue?: boolean;
   sourceAuthorization: RoutingSourceAuthorization;
   taskId: string;
   deliveryId: string;
@@ -310,6 +311,7 @@ async function insertIntegrationPendingInput(
         slotId: input.slotId ?? null,
         deliveryId: input.deliveryId,
         staged: !!input.presentation?.obligation,
+        ...(input.scalarRequeue ? { scalarRequeue: true } : {}),
       },
       createdAt,
       coveredAttachmentNotices,
@@ -958,7 +960,14 @@ async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): 
 
 function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?: Date | SQL) {
   // Seek from due/lease ranges, then verify the candidate's live FIFO head.
-  return sql`${mailboxLane(lane)} AND ${drainable} AND ${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
+  // Admission commits the staged obligation with the slot. Parked slots
+  // have neither a due clock nor a lease; arming and locked drain check both
+  // delivery and pending state before making a slot runnable.
+  const eligible =
+    lane === "scalar"
+      ? sql`task_input_mailbox.presentation->'obligation' is null`
+      : sql`${mailboxLane(lane)} AND ${drainable}`;
+  return sql`${eligible} AND ${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
     ${taskId ? sql`AND ${taskInputMailbox.taskId} = ${taskId}` : sql``}`;
 }
 

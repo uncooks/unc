@@ -1515,6 +1515,7 @@ async function settleExhaustedRoutingDelivery(
         .update(integrationInboxDeliveries)
         .set({
           status: "settled",
+          inputRearmedAt: null,
           identityHoldActive: false,
           failureOwnerTaskId: null,
           decision: "refused",
@@ -1536,7 +1537,7 @@ async function settleExhaustedRoutingDelivery(
           .update(integrationReceipts)
           .set({ decision: "refused", reason, updatedAt: dbNow() })
           .where(eq(integrationReceipts.id, row.receiptId));
-      await retireParkedInput(tx, row.id);
+      await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
       if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
       await recordDeadLetterTaskEvents(tx, {
         deliveryId: row.id,

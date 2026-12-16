@@ -1,3 +1,4 @@
+import { stagedRoutingSource } from "./source-channel";
 import {
   frozenForgeDestination,
   remoteRoutingEvidence,
@@ -355,10 +356,20 @@ export async function materializeIntegrationTask(
   const launchBase =
     codeTarget?.baseBranch ??
     (config.product === "code" ? (baseBranch ?? destination?.anchor.defaultBranch ?? null) : null);
+  const edit = stagedRoutingSource(inbox)?.inbox;
   const forgeStart =
     remote && !inbox.actor.machine && !inbox.actor.isBot
       ? {
           deliveryId: delivery.id,
+          ...(edit
+            ? {
+                edit: {
+                  accessTarget: edit.accessTarget,
+                  actor: edit.actor,
+                  eventType: edit.eventType,
+                },
+              }
+            : {}),
           runtimeId: runtime.runtime.id,
           actorId: createdBy,
           subscriptionId: candidate.subscriptionId,

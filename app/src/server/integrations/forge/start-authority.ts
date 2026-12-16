@@ -4,8 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { tasks, integrationInboxDeliveries, projectLoopRevisions } from "@/server/db/schema";
+import type { InboxOccurrence } from "../routing/registry";
 import type { Tx } from "@/server/task-state/tx";
 import {
+  withEffectiveActor,
   isEligibleUncUser,
   prepareRoutingWitness,
   authorizeRoutingActor,
@@ -39,6 +41,23 @@ async function origin(db: AppDb | Tx, id: string) {
   return { inbox, delivery };
 }
 
+function retainedEdit(inbox: InboxOccurrence, key: Start) {
+  const edit = key.edit;
+  return (
+    edit &&
+    withEffectiveActor(
+      {
+        ...inbox,
+        subjectRevision: key.subjectRevision,
+        accessTarget: edit.accessTarget,
+        eventType: edit.eventType,
+        envelope: { ...inbox.envelope, type: edit.eventType },
+      },
+      edit.actor,
+    )
+  );
+}
+
 /** The task owns the winner, including on manual Start with no scheduler demand. */
 export async function prepareForgeStart(db: AppDb, task: Task) {
   const key = task.integrationProvenance?.forgeStart;
@@ -47,11 +66,15 @@ export async function prepareForgeStart(db: AppDb, task: Task) {
   if (!check?.(task)) throw new ForgeStartDenied();
   const source = await origin(db, key.deliveryId);
   if (!source || !remoteRoutingEvidence(source.inbox)) throw new ForgeStartDenied();
-  const witness = await prepareRoutingWitness(db, source.inbox).catch((error: Error) => {
+  const edit = retainedEdit(source.inbox, key);
+  const [witness, editWitness] = await Promise.all([
+    prepareRoutingWitness(db, source.inbox),
+    edit ? prepareRoutingWitness(db, edit) : null,
+  ]).catch((error: Error) => {
     if (error instanceof RoutingRefusal) throw new ForgeStartDenied();
     throw error;
   });
-  return { key, source, witness };
+  return { key, source, witness, editWitness };
 }
 
 export async function lockForgeStart(
@@ -86,7 +109,16 @@ export async function lockForgeStart(
   );
   const destination = frozenForgeDestination(evidence, projectId);
   if (!destination || !candidate) return null;
+  const edit = retainedEdit(inbox, key);
+  if (!edit && inbox.subjectRevision !== key.subjectRevision) return null;
   await lockRemoteRouting(tx, inbox);
+  if (edit) {
+    const edited = remoteRoutingEvidence(edit);
+    if (!edited) return null;
+    await lockRemoteRouting(tx, edit);
+    if ("refused" in (await checkFrozenForgeDestination(tx, edited, { projectId }, true)))
+      return null;
+  }
   if (
     "refused" in (await checkFrozenForgeDestination(tx, evidence, candidate, true)) ||
     "refused" in (await checkFrozenForgeCandidateRoute(tx, inbox, candidate, true))
@@ -113,17 +145,28 @@ export async function lockForgeStart(
       !isDeepStrictEqual(prepared.source.inbox, inbox)
     )
       return null;
-    const witness = forgePermissionWitnessSchema.safeParse(prepared.witness).data;
-    if (witness && Date.now() - witness.checkedAt > FORGE_WITNESS_TTL_MS)
-      throw new Error("Forge start witness expired");
-    const principal = await authorizeRoutingActor(
-      tx,
-      inbox,
-      projectId,
-      revision.runAsUserId,
-      prepared.witness,
-    );
-    if ("refused" in principal || principal.userId !== key.actorId) return null;
+    for (const [actor, proof] of [
+      [inbox, prepared.witness],
+      [edit, prepared.editWitness],
+    ] as const) {
+      if (!actor) continue;
+      const witness = forgePermissionWitnessSchema.safeParse(proof).data;
+      if (witness && Date.now() - witness.checkedAt > FORGE_WITNESS_TTL_MS)
+        throw new Error("Forge start witness expired");
+      const principal = await authorizeRoutingActor(
+        tx,
+        actor,
+        projectId,
+        revision.runAsUserId,
+        proof,
+      );
+      if (
+        "refused" in principal ||
+        !principal.userId ||
+        (actor === inbox && principal.userId !== key.actorId)
+      )
+        return null;
+    }
   }
   return (task: Task) =>
     task.id === taskId &&

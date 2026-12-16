@@ -1,4 +1,4 @@
-import { preFrameDue } from "@/server/engine/input-transport";
+import { preFrameDue, preFrameScope } from "@/server/engine/input-transport";
 import {
   agents,
   pendingAgentInputs,
@@ -21,10 +21,8 @@ import {
   pendingInputCancellationNextAtSql,
 } from "@/server/engine/pending-input-cancellations";
 import {
-  lostPendingInputCandidateSql,
-  lostPendingInputCutoffs,
   lostPendingInputDueAtSql,
-  lostPendingInputFutureSql,
+  lostPendingInputOwnerSql,
 } from "@/server/engine/pending-input-outbox";
 import { staleBlockersDeadlineSql } from "@/server/engine/stale-blocker-nudge";
 import {
@@ -143,16 +141,6 @@ interface MaintenanceProbeSlots extends Record<string, string | Date> {
   runtimeId: string;
   now: Date;
   passStartedAt: Date;
-  claimCutoff: Date;
-  idleCutoff: Date;
-}
-
-function runtimeInputWorkSql(runtimeId: string | SQL, predicate: SQL, hasQueue: SQL): SQL {
-  return sql`CASE WHEN ${hasQueue}
-    THEN EXISTS (SELECT 1 FROM ${agents}
-    CROSS JOIN LATERAL (SELECT 1 FROM ${pendingAgentInputs}
-      WHERE ${pendingAgentInputs.targetAgentId} = ${agents.id} AND ${predicate} LIMIT 1) work
-    WHERE ${agents.runtimeId} = ${runtimeId}) ELSE false END`;
 }
 
 function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
@@ -176,11 +164,6 @@ function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
   const queueOnRuntime = sql`${pendingAgentInputs.targetAgentId} BETWEEN bounds.first_id AND bounds.last_id`;
   const hasClaims = sql`${pendingAgentInputs.dispatchClaimedAt} IS NOT NULL`;
   const unclaimed = sql`${pendingAgentInputs.dispatchClaimedAt} IS NULL`;
-  const lostCutoffs = {
-    claimCutoff: compiledClockArg(args.claimCutoff),
-    idleCutoff: compiledClockArg(args.idleCutoff),
-  };
-  const checkpointDue = sql`(select min(${preFrameDue()}) from ${pendingAgentInputs} where ${queueOnRuntime} and ${hasClaims} and ${pendingAgentInputs.dispatchGuard}#>>'{attempt,phase}'='pre_frame' and ${pendingAgentInputs.dispatchGuard}#>>'{attempt,runtimeId}'=${runtimeId})`;
   const claimed = sql`EXISTS (SELECT 1 FROM ${pendingAgentInputs} WHERE ${queueOnRuntime} AND ${hasClaims})`;
   const intake = sql`SELECT
       coalesce(bool_or(NOT phase.unclaimed), false) AS ownerless,
@@ -205,13 +188,7 @@ function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
   return sql`SELECT
     coalesce(work.cancellation_at <= ${now}, false) AS cancellations,
     work.cancellation_at::text AS cancellations_at,
-    coalesce(${checkpointDue}<=${now},false) or ${runtimeInputWorkSql(runtimeId, lostPendingInputCandidateSql({ cutoffs: lostCutoffs }), sql`work.claimed`)} AS lost,
-    CASE WHEN work.claimed
-    THEN least(${checkpointDue},(SELECT min(lost.due) FROM ${agents}
-      CROSS JOIN LATERAL (SELECT ${lostPendingInputDueAtSql} AS due FROM ${pendingAgentInputs}
-        WHERE ${pendingAgentInputs.targetAgentId} = ${agents.id} AND ${lostPendingInputFutureSql({ now: clock })}
-        ORDER BY ${pendingAgentInputs.dispatchClaimedAt} LIMIT 1) lost
-      WHERE ${onRuntime}))::text END AS lost_at,
+    coalesce(recovery.ready,false) as lost, recovery.deadline::text as lost_at,
     intake.ownerless,
     intake.drain,
     EXISTS (SELECT 1 FROM ${agents}
@@ -255,6 +232,16 @@ function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
     CROSS JOIN LATERAL (
       SELECT ${claimed} AS claimed, ${pendingInputCancellationNextAtSql(runtimeId)} AS cancellation_at OFFSET 0
     ) work
+    CROSS JOIN LATERAL (
+      SELECT bool_or(frame.due<=${now}) ready, min(frame.due) filter(where frame.due>${now}) deadline
+      FROM ${agents}
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN ${preFrameScope(runtimeId)} THEN ${preFrameDue()}
+          WHEN ${lostPendingInputOwnerSql()} THEN ${lostPendingInputDueAtSql} END due
+        FROM ${pendingAgentInputs}
+        WHERE ${pendingAgentInputs.targetAgentId}=${agents.id} AND ${hasClaims} OFFSET 0
+      ) frame WHERE work.claimed AND ${onRuntime}
+    ) recovery
     CROSS JOIN LATERAL (${effectWork}) effects
     CROSS JOIN LATERAL (${intake}) intake
   `;
@@ -294,7 +281,6 @@ export async function probeRuntimeMaintenance(
         runtimeId: context.runtimeId,
         now: context.now,
         passStartedAt: context.passStartedAt,
-        ...lostPendingInputCutoffs(context.now),
       }),
     );
   const result = await (jitDisabledTx ? read(jitDisabledTx) : withoutJit(context.db, read));
@@ -476,7 +462,6 @@ registerRuntimePlanCase(
   () =>
     maintenanceProbeSql({
       ...planContext,
-      ...lostPendingInputCutoffs(planNow),
     }),
   [
     ...effectPlanColumns,

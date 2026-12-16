@@ -1,8 +1,9 @@
 import { asError } from "@/server/tracing";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, getColumns, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
+  agents,
   pendingAgentInputs as inputs,
   tasks,
   taskInputMailbox as mail,
@@ -19,6 +20,8 @@ import {
   prepareMailAuthority,
   retireParkedInput,
   wakeMailHead,
+  scalarRequeueSql,
+  wakeScalarSuccessors,
 } from "@/server/integrations/routing/owed-input";
 import {
   ForgeStartDenied,
@@ -41,10 +44,10 @@ export function transportGuard(row: Row) {
 
 // Scalar ownership changes only when a staged obligation has actually joined the queue.
 function mixed(taskId: string | typeof inputs.taskId) {
-  return sql`exists(select from task_input_mailbox m where m.task_id=${taskId} and m.presentation->'obligation' is not null and (m.drained_at is null or exists(select from pending_agent_inputs x where x.task_id=m.task_id and x.integration_delivery_id=m.delivery_id)))`;
+  return sql`exists(select from task_input_mailbox m where m.task_id=${taskId} and m.presentation->'obligation' is not null and (m.drained_at is null or exists(select from pending_agent_inputs x where x.task_id=m.task_id and x.integration_delivery_id=m.delivery_id offset 0)) offset 0)`;
 }
 export function scalarRecoveryAllowed() {
-  return sql`not (coalesce(${inputs.dispatchGuard}->>'kind'='forge_assignment',false) or (coalesce(${inputs.dispatchGuard}->>'kind'='integration_input',false) and (${inputs.dispatchGuard}->>'staged'='true' or ${mixed(inputs.taskId)})))`;
+  return sql`not (coalesce(${inputs.dispatchGuard}->>'kind'='forge_assignment',false) or (coalesce(${inputs.dispatchGuard}->>'kind'='integration_input',false) and (${inputs.dispatchGuard}->>'staged'='true' or (not ${scalarRequeueSql(sql`${inputs.dispatchGuard}`)} and ${mixed(inputs.taskId)}))))`;
 }
 async function ownership(tx: Tx, row: Row) {
   const [status] = await tx
@@ -299,10 +302,8 @@ export async function afterDisposition(tx: Tx, row: Row, parked: boolean) {
     );
   }
   if (guard) await retireParkedInput(tx, row.integrationDeliveryId);
-  const resumed = await tx.execute(
-    sql`update integration_inbox_deliveries set due_at=date_trunc('milliseconds',now()) where status='pending' and claim_token is null and failure_owner_task_id=${row.taskId} and routing_trace @> '[{"step":"deferred","reason":"scalar_predecessor"}]'::jsonb returning id`,
-  );
-  if (!guard && !resumed.rows.length) return;
+  const resumed = await wakeScalarSuccessors(tx, row.taskId);
+  if (!guard && !resumed) return;
   await wakeMailHead(tx, row.taskId);
   await requestDispatch(tx, transportGuard(row)?.attempt?.runtimeId);
 }
@@ -401,20 +402,27 @@ export async function afterClaimClear(tx: Tx, row: Row) {
   await rearmIntegrationInputsOnTerminal(tx, row.taskId, true);
 }
 
+export function preFrameScope(runtimeId?: string | SQL) {
+  return sql`${inputs.targetAgentId}=${agents.id} and ${inputs.dispatchClaimedAt} is not null
+    and ${inputs.dispatchGuard}#>>'{attempt,phase}'='pre_frame'
+    ${runtimeId ? sql`and ${inputs.dispatchGuard}#>>'{attempt,runtimeId}'=${runtimeId}` : sql``}`;
+}
 export function preFrameDue() {
   return sql`(${inputs.dispatchGuard}#>>'{attempt,deadline}')::timestamptz`;
 }
 export async function reclaimExpiredFrames(db: AppDb, runtimeId?: string, clock?: Date) {
   const now = await dueWorkTime(db, clock);
-  const rows = await db
+  const expired = db
     .select()
     .from(inputs)
-    .where(
-      and(
-        sql`${inputs.dispatchClaimedAt} is not null and ${inputs.dispatchGuard}#>>'{attempt,phase}'='pre_frame' and ${preFrameDue()}<=${now.toISOString()}`,
-        runtimeId ? sql`${inputs.dispatchGuard}#>>'{attempt,runtimeId}'=${runtimeId}` : undefined,
-      ),
-    )
+    .where(sql`${preFrameScope(runtimeId)} and ${preFrameDue()}<=${now.toISOString()}`)
+    .limit(64)
+    .as("expired");
+  const rows = await db
+    .select(getColumns(expired))
+    .from(agents)
+    .crossJoinLateral(expired)
+    .where(runtimeId ? eq(agents.runtimeId, runtimeId) : undefined)
     .limit(64);
   for (const row of rows)
     await db.transaction(async (tx) => {

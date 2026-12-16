@@ -139,12 +139,14 @@ import type {
 import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import {
+  instrumentPostgresPool,
   barrier,
   createPostgresTestEnv,
   describePostgres,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { nodes, type ExplainRow } from "../helpers/postgres-plan";
 import { must } from "../helpers/assert";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
@@ -2893,9 +2895,37 @@ describePostgres("remote webhook transport", () => {
       );
     }
 
+    for (const mode of [
+      "editAuto",
+      "editBrowser",
+      "editSend",
+      "editReplay",
+      "editRetry",
+      "editRace",
+    ] as const)
+      it.each(["github", "gitlab"] as const)(
+        "protects early edit through " + mode + " on %s",
+        (provider) => exerciseDrain(provider, mode),
+      );
+
+    for (const mode of ["scalarSend", "scalarRefuse", "scalarExhaust"] as const)
+      it.each(["github", "gitlab"] as const)(
+        "defers behind terminal Slack requeue " + mode + " on %s",
+        (provider) => exerciseDrain(provider, mode),
+      );
+
     async function exerciseDrain(
       provider: "github" | "gitlab",
       mode:
+        | "scalarSend"
+        | "scalarRefuse"
+        | "scalarExhaust"
+        | "editAuto"
+        | "editBrowser"
+        | "editSend"
+        | "editReplay"
+        | "editRetry"
+        | "editRace"
         | "rebuild"
         | "maintainer"
         | "closeFirst"
@@ -2922,9 +2952,10 @@ describePostgres("remote webhook transport", () => {
       const row = await remote("a", "ra", "shared", provider);
       const replying =
         mode === "reply" || mode === "uncertain" || mode === "overlap" || mode === "lease";
-      const sibling = replying ? await remote("c", "rc", "shared", provider) : null;
-      const dest = replying ? await remote("b", "rb", "shared", provider) : null;
-      const ids = replying ? ["a", "b"] : ["a"];
+      const edited = mode.startsWith("edit");
+      const sibling = replying || edited ? await remote("c", "rc", "shared", provider) : null;
+      const dest = replying || edited ? await remote("b", "rb", "shared", provider) : null;
+      const ids = edited ? ["a", "b", "c"] : replying ? ["a", "b"] : ["a"];
       if (provider === "github") await installApp(ids);
       else {
         vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
@@ -2937,26 +2968,35 @@ describePostgres("remote webhook transport", () => {
           forgeLogin: actor.login,
         });
         await installPat(row, ids);
+        if (edited)
+          await first.query(
+            "update project_git_remotes set webhook_integration_id=a.webhook_integration_id,webhook_credential_witness=a.webhook_credential_witness from project_git_remotes a where a.id='ra' and project_git_remotes.id='rc'",
+          );
       }
       const a = await activate(row, "comment.created", { reopen: true });
       const binding = dest ? await activate(dest, "comment.created", { reopen: true }) : a;
+      const editorBinding =
+        edited && sibling ? await activate(sibling, "comment.created", { reopen: true }) : null;
       const prefix = dest ? "@unc b implement " : "@unc implement ";
       const post = async (id: number, text: string, process = true, edit = false) => {
         const updated = "2026-10-20T10:01:00.000Z";
         const result =
           provider === "github"
             ? edit
-              ? await signedNative("edit-" + id, {
-                  ...comment(65, id, text),
-                  action: "edited",
-                  comment: { id, body: text, updated_at: updated, user: actor },
-                  changes: { body: { from: prefix + "first" } },
-                })
+              ? await (editorBinding && sibling ? signedDirect.bind(null, sibling) : signedNative)(
+                  "edit-" + id,
+                  {
+                    ...comment(65, id, text),
+                    action: "edited",
+                    comment: { id, body: text, updated_at: updated, user: actor },
+                    changes: { body: { from: prefix + "first" } },
+                  },
+                )
               : dest
                 ? await signedDirect(row, "reply-" + id, comment(65, id, prefix + text))
                 : await signedNative("drain-" + id, comment(65, id, prefix + text))
             : await signedDirect(
-                row,
+                edit && editorBinding && sibling ? sibling : row,
                 (edit ? "edit-" : "") + String(id),
                 {
                   object_kind: "note",
@@ -2980,9 +3020,63 @@ describePostgres("remote webhook transport", () => {
       };
       const scheduler = await import("@/server/engine/scheduled-dispatch");
       const start =
-        mode === "rebuild" ? vi.spyOn(scheduler, "spawnCoordinatorAndDeliverTask") : undefined;
-      await post(356, "owner");
+        mode === "rebuild" || mode === "editReplay" || mode === "editRetry"
+          ? vi.spyOn(scheduler, "spawnCoordinatorAndDeliverTask")
+          : undefined;
+      const early = async (id: number) => {
+        await post(id, "first", false);
+        const original = must(
+          (await deliveries()).find((x) => !x.decision),
+          "original",
+        );
+        await post(id, prefix + "edited winner", false, true);
+        const change = must(
+          (await deliveries()).find((x) => !x.decision && x.id !== original.id),
+          "edit",
+        );
+        await settleDestinationCopy(change.id, first.db, "followup", "staged_awaiting_original");
+        await deferredPostCommitWork.run([], () =>
+          processStagedForgeDelivery(first.db, original.id),
+        );
+      };
+      const holds = async (active: boolean) => {
+        for (const target of [row, must(dest, "B"), must(sibling, "C")]) {
+          expect(
+            (await blockersFor(target)).some((x) => x.includes("pending Forge assignment")),
+            target.target.projectId,
+          ).toBe(active);
+        }
+      };
+      const waiting = mode === "editAuto" || mode === "editBrowser";
+      if (waiting) vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
+      if (edited && mode !== "editRace") await early(356);
+      else await post(356, "owner");
       const task = await assertCreated(binding);
+      if (edited && mode !== "editRace") {
+        expect(task.content).toContain("edited winner");
+        await holds(true);
+        if (waiting) {
+          await disconnect(must(editorBinding, "C").ref);
+          if (mode === "editAuto")
+            expect(await routed.startRoutedTask(second.db, task.id)).toBe("skipped");
+          else
+            await expect(
+              taskOrchestrationRouter.createCaller(browserContext()).startTask({
+                projectId: "b",
+                taskId: task.id,
+                runtimeId,
+                adapterType: "claude",
+                model: "sonnet",
+                action: { kind: "start_task", ownerKind: "task", ownerId: null },
+                commandId: randomUUID(),
+              }),
+            ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+          expect(await first.db.$count(agents)).toBe(0);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          await holds(false);
+          return;
+        }
+      }
       const assignment = must((await first.db.select().from(pendingAgentInputs))[0], "assignment");
       const close = async () => {
         const [state] = await first.db.select().from(taskStates);
@@ -3335,6 +3429,51 @@ describePostgres("remote webhook transport", () => {
         await drainStagedHead();
         expect(await first.db.$count(pendingAgentInputs)).toBe(2);
         await first.db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, assignment.id));
+        if (mode === "editRetry") {
+          const eligibility = await import("@/server/integrations/routing/eligibility");
+          const prepare = eligibility.prepareRoutingWitness;
+          const witness = vi
+            .spyOn(eligibility, "prepareRoutingWitness")
+            .mockImplementationOnce(prepare)
+            .mockRejectedValueOnce(new Error("temporary edit permission outage"));
+          try {
+            await expect(
+              deferredPostCommitWork.run([], () =>
+                scheduler.spawnCoordinatorAndDeliverTask(first.db, opts),
+              ),
+            ).rejects.toThrow("temporary edit permission outage");
+            await holds(true);
+            expect(await first.db.$count(pendingAgentInputs)).toBe(1);
+          } finally {
+            witness.mockRestore();
+          }
+        }
+        if (mode === "editReplay") {
+          const grants = await first.db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.projectId, "c"))
+            .returning();
+          expect(grants.length).toBeGreaterThan(0);
+          const replay = () =>
+            deferredPostCommitWork.run([], () =>
+              scheduler.spawnCoordinatorAndDeliverTask(first.db, opts),
+            );
+          await expect(replay()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+          expect((await first.db.select().from(taskStates))[0]).toMatchObject({
+            phase: "closed",
+            outcome: "error",
+          });
+          expect(
+            (await first.db.select().from(tasks))[0]?.integrationProvenance?.forgeAssignment
+              ?.refused,
+          ).toBe(true);
+          await holds(false);
+          await first.db.insert(accountIntegrationProjects).values(grants);
+          await expect(replay()).rejects.toThrow();
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          expect(inputFrames).toEqual([]);
+          return;
+        }
         await deferredPostCommitWork.run([], () =>
           scheduler.spawnCoordinatorAndDeliverTask(first.db, opts),
         );
@@ -3371,6 +3510,8 @@ describePostgres("remote webhook transport", () => {
         mode === "maintainer" ||
         mode === "refuse" ||
         mode === "assignment" ||
+        edited ||
+        mode.startsWith("scalar") ||
         race ||
         late ||
         correction
@@ -3383,10 +3524,11 @@ describePostgres("remote webhook transport", () => {
           .update(taskEffects)
           .set({ state: "succeeded" })
           .where(eq(taskEffects.taskId, task.id));
-        if (mode === "assignment") {
-          await disconnect(a.ref);
+        if (mode === "assignment" || mode === "editSend") {
+          await disconnect(editorBinding?.ref ?? a.ref);
           await dispatch();
           expect(inputFrames).toHaveLength(0);
+          if (edited) await holds(false);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           expect((await first.db.select().from(tasks))[0]).toMatchObject({
             initialAssignmentHandedOffAt: null,
@@ -3479,6 +3621,224 @@ describePostgres("remote webhook transport", () => {
             reason: "consumed",
           }),
         );
+      if (mode.startsWith("scalar")) {
+        const { createSlackCoreHarness, slackCoreMessage, SLACK_CORE } =
+          await import("../helpers/slack-core");
+        const slack = await createSlackCoreHarness(first.db, {
+          existing: {
+            runtimeId,
+            scaffold: {
+              accountId,
+              userId,
+              projectId: "a",
+              projectSlug: "a",
+              workflowId: binding.workflowId,
+              taskId: task.id,
+              taskNumber: task.number,
+              taskTitle: task.title,
+              membershipId: "forge-writer-member",
+              workerRoleId: "",
+              coordinatorRoleId: "a-coordinator",
+              coordinator: { id: agentId, wireName: "coordinator" },
+            },
+          },
+        });
+        try {
+          await slack.publishSeed("mention", { afterClose: { mode: "reopen", ttlDays: 1 } });
+          const sendSlack = async (event: ReturnType<typeof slackCoreMessage>) => {
+            slack.seedRemoteMessage(event);
+            await slack.receive(event);
+            await deferredPostCommitWork.run([], () =>
+              deferredPendingInputTargets.run(new Set(), () => slack.inboxPass()),
+            );
+          };
+          vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
+          await sendSlack(slackCoreMessage());
+          // Seed an attached Slack thread on the assigned task with a real reopenable claim.
+          const root = must((await slack.createdTasks())[0], await reportDeliveries());
+          await first.db
+            .update(taskChannels)
+            .set({ taskId: task.id })
+            .where(eq(taskChannels.taskId, root.id));
+          await first.db
+            .update(taskSubscriptions)
+            .set({ taskId: task.id })
+            .where(eq(taskSubscriptions.taskId, root.id));
+          await sendSlack(
+            slackCoreMessage({
+              ts: "1800000001.000100",
+              thread_ts: SLACK_CORE.rootTs,
+              text: "<@UCOREBOT> Slack predecessor",
+            }),
+          );
+          const pending = must(
+            (await first.db.select().from(pendingAgentInputs))[0],
+            await reportDeliveries(),
+          );
+          expect(pending.taskId).toBe(task.id);
+          const slackId = must(pending.integrationDeliveryId, "Slack input");
+          await close();
+          await finishClose(task.id);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          expect(await first.db.$count(taskInputMailbox)).toBe(0);
+          const lookup = async (id: string) =>
+            must(
+              (await deliveries()).find((x) => x.id === id),
+              "delivery",
+            );
+          expect((await lookup(slackId)).status).toBe("pending");
+          expect((await lookup(slackId)).inputRearmedAt).toBeInstanceOf(Date);
+          await post(357, "first");
+          const frozen = must(
+            (await deliveries()).find((x) => x.id !== slackId && !x.decision),
+            await reportDeliveries(),
+          );
+          const deferred = async () => {
+            expect(await lookup(frozen.id), await reportDeliveries()).toMatchObject({
+              status: "pending",
+              retryAttempts: 0,
+              failureOwnerTaskId: task.id,
+            });
+            expect((await lookup(frozen.id)).routingTrace.at(-1)).toEqual({
+              step: "deferred",
+              reason: "scalar_predecessor",
+            });
+            expect(await first.db.$count(taskInputMailbox)).toBe(0);
+          };
+          await deferred();
+          expect(
+            (await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]
+              ?.phase,
+          ).toBe("closed");
+          if (mode === "scalarExhaust") {
+            await first.db
+              .update(integrationInboxDeliveries)
+              .set({
+                retryGaveUpAt: now(),
+                dueAt: null,
+                retryAttempts: 10,
+                retryLastError: "deferred:runtime_offline",
+                retryFirstFailedAt: now(),
+              })
+              .where(eq(integrationInboxDeliveries.id, slackId));
+            await (
+              await import("@/server/integrations/routing/processor")
+            ).settleExhaustedRoutingDeliveries(first.db);
+          } else {
+            if (mode === "scalarRefuse")
+              await first.db
+                .delete(accountIntegrationProjects)
+                .where(eq(accountIntegrationProjects.accountIntegrationId, slack.installation.id));
+            await deferredPostCommitWork.run([], () =>
+              deferredPendingInputTargets.run(new Set(), () =>
+                processIntegrationDelivery(first.db, slackId),
+              ),
+            );
+          }
+          if (mode === "scalarSend") {
+            const next = must(
+              (await first.db.select().from(pendingAgentInputs))[0],
+              await reportDeliveries(),
+            );
+            expect(next.dispatchGuard).toMatchObject({ scalarRequeue: true });
+            await first.db
+              .update(integrationInboxDeliveries)
+              .set({ dueAt: now() })
+              .where(eq(integrationInboxDeliveries.id, frozen.id));
+            await processStagedForgeDelivery(second.db, frozen.id);
+            await deferred();
+            const [live] = await first.db
+              .update(agents)
+              .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+              .where(eq(agents.id, next.targetAgentId))
+              .returning();
+            await first.db
+              .update(taskEffects)
+              .set({ state: "succeeded" })
+              .where(eq(taskEffects.taskId, task.id));
+            await deferredPostCommitWork.run([], () =>
+              dispatchPendingInputsForAgent(second.db, must(live, "reopened").id, {
+                throwOnDirectFailure: true,
+              }),
+            );
+            expect(inputFrames[1]).toContain("Slack predecessor");
+            await verdict(next.id, "started");
+          } else
+            expect(await lookup(slackId), await reportDeliveries()).toMatchObject({
+              status: "settled",
+              decision: "refused",
+            });
+          await deferredPostCommitWork.run([], () =>
+            processStagedForgeDelivery(second.db, frozen.id),
+          );
+          expect(await lookup(frozen.id), await reportDeliveries()).toMatchObject({
+            status: "settled",
+            decision: "followup",
+            taskId: task.id,
+          });
+          expect(await first.db.$count(taskInputMailbox)).toBe(1);
+        } finally {
+          slack.dispose();
+        }
+        return;
+      }
+      if (mode === "editRace" && editorBinding && sibling && dest) {
+        await early(357);
+        await drainStagedHead();
+        expect((await first.db.select().from(pendingAgentInputs))[0]?.payload).toContain(
+          "edited winner",
+        );
+        await disconnect(editorBinding.ref);
+        const { pendingRemoteDependencies } = await import("@/server/git/remote-lifecycle");
+        const held = () =>
+          second.db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, accountId);
+            return pendingRemoteDependencies(tx, accountId, ["c"], () => Promise.resolve(false));
+          });
+        expect(await held()).toBe(true);
+        const keeper = await env.session("closing mail");
+        const gate = await installTriggerGate(
+          keeper,
+          "task_input_mailbox",
+          "UPDATE",
+          "old.drained_at is not null and new.drained_at is null",
+        );
+        await gate.close();
+        const closing = close();
+        try {
+          expect(await env.waitUntilBlocked(first, { operation: closing })).toContain(keeper.pid);
+          const reads = instrumentPostgresPool(second.db.$client);
+          try {
+            reads.start();
+            expect(await held()).toBe(true);
+            reads.stop();
+            const mailReads = reads.queries.filter((q) => q.sql.includes("task_input_mailbox"));
+            expect(mailReads).toHaveLength(1);
+            expect(mailReads[0]?.sql).toContain("pending_agent_inputs");
+          } finally {
+            reads.restore();
+          }
+        } finally {
+          await gate.open();
+          await closing;
+          await gate.drop();
+        }
+        await finishClose(task.id);
+        for (const target of [row, dest, sibling])
+          expect(await blockersFor(target)).toContainEqual(
+            expect.stringContaining("queued Forge mailbox"),
+          );
+        const admin = settingsCaller();
+        const { version } = await admin.get({ accountId, projectId: "c" });
+        await expect(admin.remove({ ...editorBinding.ref, version })).rejects.toThrow(
+          "queued Forge mailbox",
+        );
+        const mail = must((await first.db.select().from(taskInputMailbox))[0], "restored");
+        await processStagedForgeDelivery(second.db, mail.deliveryId);
+        expect(await held()).toBe(false);
+        await removeUnhooked(sibling);
+        return;
+      }
       if (race) {
         const authority = must(authorityForRuntime(runtimeId), "runtime");
         const { activeAgentsSignal } = await import("../helpers/runtime-signal");
@@ -3810,7 +4170,61 @@ describePostgres("remote webhook transport", () => {
             signal: abort.signal,
             onClaimCommitted: async ({ row }) => {
               expect(row.dispatchGuard).toMatchObject({ attempt: { phase: "pre_frame" } });
-              await expire();
+              const other = await createTestRuntime(first.db, { accountId });
+              const [target] = await first.db
+                .insert(agents)
+                .values({
+                  taskId: task.id,
+                  runtimeId: other.runtimeId,
+                  roleId: "a-coordinator",
+                  state: "unknown",
+                  agentConfig: { type: "claude", model: "sonnet" },
+                  worktreePath: "",
+                  branchName: "other",
+                  wireName: "other",
+                })
+                .returning();
+              const otherId = must(target, "other runtime agent").id;
+              await first.query(
+                `insert into pending_agent_inputs
+                (id,task_id,target_agent_id,payload,kind,dispatch_claimed_at,delivery_attempt_id,sent_spawn_incarnation_id)
+                select 'foreign-'||n,$1,$2,'other','integration_delivery',now(),'foreign-'||n,'other'
+                from generate_series(1,1024) n`,
+                [task.id, otherId],
+              );
+              const recorder = instrumentPostgresPool(first.db.$client, {
+                captureParameters: (q) => q.includes("pre_frame") && /join lateral/i.test(q),
+              });
+              try {
+                recorder.start();
+                await expire();
+                recorder.stop();
+                const read = must(
+                  recorder.queries.find(
+                    (q) => q.sql.includes("pre_frame") && /join lateral/i.test(q.sql),
+                  ),
+                  "frame recovery",
+                );
+                const [result] = await first.query<ExplainRow>(
+                  "explain (analyze,format json) " + read.sql,
+                  read.parameters,
+                );
+                const root = must(result?.["QUERY PLAN"][0], "frame plan").Plan;
+                expect(read.rowCount).toBe(1);
+                expect(nodes(root).some((n) => n["Index Cond"]?.includes("target_agent_id"))).toBe(
+                  true,
+                );
+                expect(
+                  nodes(root).some(
+                    (n) =>
+                      n["Relation Name"] === "pending_agent_inputs" &&
+                      n["Node Type"] === "Seq Scan",
+                  ),
+                ).toBe(false);
+              } finally {
+                recorder.restore();
+                await first.db.delete(agents).where(eq(agents.id, otherId));
+              }
               expired = true;
               abort.abort();
             },

@@ -177,7 +177,10 @@ export async function rearmIntegrationInputsOnTerminal(
         pendingInputId: null,
         inputRearmedAt:
           reopenAuthority &&
-          (mixed || inbox?.eventClass === "input_mutation" || delivery.decisionSequence)
+          (mixed ||
+            inbox?.eventClass === "input_mutation" ||
+            delivery.decisionSequence ||
+            (inbox?.provider === "slack" && inputs.length > 0 && !entries.length))
             ? dbNow()
             : null,
         dueAt: reopenAuthority ? dbNow() : null,

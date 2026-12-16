@@ -6618,6 +6618,7 @@ export type PendingInputDispatchGuard =
       slotId: string | null;
       deliveryId: string;
       staged: boolean;
+      scalarRequeue?: true;
       prior?: InputTransportAttempt;
       attempt?: InputTransportAttempt;
     }
