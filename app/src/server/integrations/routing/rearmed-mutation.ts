@@ -54,7 +54,11 @@ import type { Tx } from "@/server/task-state/tx";
 import { destinationFenceSortKey, lockDestinationAccess } from "./access-fence";
 import { authorizedMemberText, authorizeRoutingActor, prepareRoutingWitness } from "./eligibility";
 import { routingCloseEligibility } from "./lifecycle-eligibility";
-import { insertIntegrationInput, type IntegrationAttachmentNotices } from "./mailbox";
+import {
+  insertIntegrationInput,
+  integrationInputIdentity,
+  type IntegrationAttachmentNotices,
+} from "./mailbox";
 import { renderMutationMessage, readSubject, withWinningContent } from "./mutations";
 import type { RoutingStageContext } from "./processor";
 import type { IntegrationReopenOptions } from "./reopen-contract";
@@ -261,7 +265,7 @@ export async function routeRearmedIntegrationInput(
     const input = await insertIntegrationInput(tx, {
       sourceAuthorization: obligation.sourceAuthorization,
       taskId: task.id,
-      deliveryId: delivery.id,
+      ...integrationInputIdentity(effective, obligation.live),
       payload,
       displayBody,
       sender: { userId },

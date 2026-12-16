@@ -2908,7 +2908,12 @@ describePostgres("remote webhook transport", () => {
         (provider) => exerciseDrain(provider, mode),
       );
 
-    for (const mode of ["scalarSend", "scalarRefuse", "scalarExhaust"] as const)
+    for (const mode of [
+      "scalarSend",
+      "scalarEditBeforeClose",
+      "scalarRefuse",
+      "scalarExhaust",
+    ] as const)
       it.each(["github", "gitlab"] as const)(
         "defers behind terminal Slack requeue " + mode + " on %s",
         (provider) => exerciseDrain(provider, mode),
@@ -2918,6 +2923,7 @@ describePostgres("remote webhook transport", () => {
       provider: "github" | "gitlab",
       mode:
         | "scalarSend"
+        | "scalarEditBeforeClose"
         | "scalarRefuse"
         | "scalarExhaust"
         | "editAuto"
@@ -3676,7 +3682,26 @@ describePostgres("remote webhook transport", () => {
             await reportDeliveries(),
           );
           expect(pending.taskId).toBe(task.id);
-          const slackId = must(pending.integrationDeliveryId, "Slack input");
+          const editReply = async (previous: typeof pending) => {
+            const { slackMessageChangedEvent } = await import("../helpers/slack");
+            await sendSlack(
+              slackMessageChangedEvent({
+                channel: SLACK_CORE.channelId,
+                messageTs: "1800000001.000100",
+                threadTs: SLACK_CORE.rootTs,
+                userId: SLACK_CORE.humanUserId,
+                revisionTs: "1800000002.000100",
+                text: "<@UCOREBOT> Edited Slack predecessor",
+              }),
+            );
+            const [replacement] = await first.db.select().from(pendingAgentInputs);
+            const editedReply = must(replacement, await reportDeliveries());
+            expect(editedReply.id).not.toBe(previous.id);
+            expect(editedReply.integrationDeliveryId).not.toBe(previous.integrationDeliveryId);
+            return editedReply;
+          };
+          const owed = mode === "scalarEditBeforeClose" ? await editReply(pending) : pending;
+          const slackId = must(owed.integrationDeliveryId, "Slack input");
           await close();
           await finishClose(task.id);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
@@ -3735,11 +3760,13 @@ describePostgres("remote webhook transport", () => {
               ),
             );
           }
-          if (mode === "scalarSend") {
+          if (mode === "scalarSend" || mode === "scalarEditBeforeClose") {
             const next = must(
               (await first.db.select().from(pendingAgentInputs))[0],
               await reportDeliveries(),
             );
+            expect(next.integrationDeliveryId).toBe(slackId);
+            expect((await lookup(slackId)).inputRearmedAt).toBeNull();
             expect(next.dispatchGuard).toMatchObject({ scalarRequeue: true });
             const retryForge = async () => {
               await first.db
@@ -3750,23 +3777,12 @@ describePostgres("remote webhook transport", () => {
               await deferred();
             };
             await retryForge();
-            const { slackMessageChangedEvent } = await import("../helpers/slack");
-            await sendSlack(
-              slackMessageChangedEvent({
-                channel: SLACK_CORE.channelId,
-                messageTs: "1800000001.000100",
-                threadTs: SLACK_CORE.rootTs,
-                userId: SLACK_CORE.humanUserId,
-                revisionTs: "1800000002.000100",
-                text: "<@UCOREBOT> Edited Slack predecessor",
-              }),
-            );
-            const [replacement] = await first.db.select().from(pendingAgentInputs);
-            const editedReply = must(replacement, await reportDeliveries());
-            expect(editedReply.id).not.toBe(next.id);
-            expect(editedReply.integrationDeliveryId).not.toBe(slackId);
-            expect(editedReply.dispatchGuard).toMatchObject({ scalarRequeue: true });
-            await retryForge();
+            let editedReply = next;
+            if (mode === "scalarSend") {
+              editedReply = await editReply(next);
+              expect(editedReply.dispatchGuard).toMatchObject({ scalarRequeue: true });
+              await retryForge();
+            }
             const [live] = await first.db
               .update(agents)
               .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })

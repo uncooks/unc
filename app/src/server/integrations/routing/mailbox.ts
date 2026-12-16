@@ -91,7 +91,12 @@ import { subjectRoutingBasis } from "./subject-basis";
 import { logRoutingDiagnostic } from "./diagnostics";
 import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { lockIntegrationSubject } from "./subject-lock";
-import { getIntegrationProvider, scopedKey, type InboxOccurrence } from "./registry";
+import {
+  getIntegrationProvider,
+  scopedKey,
+  type InboxDelivery,
+  type InboxOccurrence,
+} from "./registry";
 import { decorateDeliveryAttachmentInput, linkDeliveryAttachments } from "./attachments";
 
 import { formatUserWire } from "@/server/ids/wire";
@@ -336,6 +341,22 @@ async function insertIntegrationPendingInput(
       notices.emitted,
     );
   return inserted;
+}
+
+/** Match the Slack predecessor probe. Only direct insertion copies the marker;
+ * a parked delivery keeps its mailbox position instead. */
+export function integrationInputIdentity(
+  inbox: InboxOccurrence,
+  delivery: InboxDelivery,
+  replacesScalarRequeue = false,
+) {
+  return {
+    deliveryId: delivery.id,
+    scalarRequeue:
+      inbox.provider === "slack" &&
+      delivery.decisionSequence === null &&
+      (delivery.inputRearmedAt !== null || replacesScalarRequeue),
+  };
 }
 
 /** Backlog admission is serialized by the caller's task lock. */

@@ -21,6 +21,7 @@ import type { SystemInputSender } from "@/server/engine/system-input-payload";
 import type { RoutingSourceAuthorization } from "./source-channel";
 import {
   insertIntegrationInput,
+  integrationInputIdentity,
   type IntegrationAdmission,
   type IntegrationAttachmentNotices,
 } from "./mailbox";
@@ -79,11 +80,7 @@ export async function deliverIntegrationFollowUp(
   return insertIntegrationInput(tx, {
     sourceAuthorization: input.sourceAuthorization,
     taskId: input.task.id,
-    deliveryId: input.delivery.id,
-    scalarRequeue:
-      input.origin.inbox.provider === "slack" &&
-      (!!input.delivery.inputRearmedAt || !!input.replacesScalarRequeue) &&
-      !input.delivery.decisionSequence,
+    ...integrationInputIdentity(input.origin.inbox, input.delivery, input.replacesScalarRequeue),
     payload: input.payload,
     displayBody: input.displayBody,
     sender: input.sender,

@@ -84,7 +84,7 @@ import {
   type PreparedTaskChannelDestinations,
 } from "./channel-destinations";
 import { getIntegrationProvider, type InboxOccurrence, type RoutingTask } from "./registry";
-import { insertIntegrationInput } from "./mailbox";
+import { insertIntegrationInput, integrationInputIdentity } from "./mailbox";
 import { deliverIntegrationFollowUp } from "./followup";
 import {
   lockRoutingDelivery,
@@ -496,9 +496,7 @@ export async function commitRoutingOwnerInput(
     ? await insertIntegrationInput(tx, {
         sourceAuthorization,
         taskId: profile.task.id,
-        deliveryId: live.id,
-        scalarRequeue:
-          context.inbox.provider === "slack" && !!live.inputRearmedAt && !live.decisionSequence,
+        ...integrationInputIdentity(context.inbox, live),
         payload,
         displayBody: message.text,
         sender: { userId },
