@@ -1,3 +1,5 @@
+import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
+import { projects } from "@/server/db/schema";
 import { ulid } from "ulid";
 import {
   invalidationProgress,
@@ -951,9 +953,21 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
     }
   });
 
-  it.each(["/w", "/w-live"])(
-    "retries teardown when the agent is PRESENT in the snapshot at the fenced generation (projection %s)",
-    async (projection) => {
+  it.each([
+    ["/w", "pending"],
+    ["/w-live", "pending"],
+    ["/w-live", "leased"],
+    ["/w-live", "legacy"],
+    ["/w-live", "conflict"],
+    ["/w-live", "missing"],
+    ["/w", "fresh"],
+    ["/w-live", "fresh"],
+    ["/w", "rejected"],
+    ["/w", "mixedSuccess"],
+    ["/w", "mixedFailure"],
+  ] as const)(
+    "retries teardown when the agent is PRESENT in the snapshot at the fenced generation (projection %s, %s)",
+    async (projection, mode) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { projectId, runtimeId, workerAgentId, coordinatorAgentId } =
@@ -977,6 +991,20 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
             spawnIncarnationId: SPAWN_INCARNATION_ID,
           },
         });
+        const mixed = mode.startsWith("mixed");
+        const legacy = ["legacy", "conflict", "missing"].includes(mode);
+        const owner = legacy
+          ? {
+              agentId: workerAgentId,
+              runtimeId,
+              worktreePath: projection,
+              repoUrl: chain.owner.repoUrl,
+              verifiedOwner:
+                mode === "conflict"
+                  ? { ...chain.owner.verifiedOwner, repositoryId: "456" }
+                  : chain.owner.verifiedOwner,
+            }
+          : chain.owner;
         const parentEffectId = ulid();
         const cycle = chain.effect.originCycle;
         const [state] = await db
@@ -1002,7 +1030,20 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           originCycle: cycle,
           originKey: `lifecycle:${closed.event.id}`,
           state: "pending",
-          payload: { sessionOwners: [chain.owner] },
+          payload: {
+            sessionOwners: mixed
+              ? [
+                  {
+                    agentId: coordinatorAgentId,
+                    runtimeId,
+                    repoUrl: null,
+                    executionGeneration: 0,
+                    spawnIncarnationId: SPAWN_INCARNATION_ID,
+                  },
+                  owner,
+                ]
+              : [owner],
+          },
         });
         expect(await runEffectSweep(db, { lane: "db", effectIds: [parentEffectId] })).toMatchObject(
           { completed: 1 },
@@ -1014,12 +1055,82 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
         if (!child) throw new Error("missing purge");
         const now = new Date();
         await connectTestRuntime(db, runtimeId, { now });
-        expect(
-          await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now }),
-        ).toMatchObject({ claimed: 1, completed: 0 });
+        if (mixed) {
+          const authority = authorityForRuntime(runtimeId);
+          if (!authority) throw new Error("Missing session");
+          await db
+            .update(runtimes)
+            .set({
+              activeConnectionId: authority.connectionId,
+              activeConnectionSeq: authority.activeConnectionSeq,
+            })
+            .where(eq(runtimes.id, runtimeId));
+          // Reveal the committed invalidation between the optimistic read and the send fence.
+          await db.update(agents).set({ errorType: null }).where(eq(agents.id, workerAgentId));
+          const sent: string[] = [];
+          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+            const command = args[1];
+            if (command.type !== "PurgeAgentSession") throw new Error("unexpected command");
+            if (command.agentId === String(workerAgentId))
+              await db
+                .update(agents)
+                .set({ errorType: agent.errorType })
+                .where(eq(agents.id, workerAgentId));
+            const ack = await acceptRuntimeCommand(...args);
+            sent.push(command.agentId);
+            if (mode === "mixedFailure")
+              throw new CommandAckRejectedError(String(args[4]), "session refused");
+            return ack;
+          });
+          await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now });
+          expect(sent).toEqual([String(coordinatorAgentId)]);
+          expect(sentCommands()).toHaveLength(2);
+          const [batch] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
+          expect(batch).toMatchObject({
+            state: "pending",
+            retryAttempts: mode === "mixedFailure" ? 1 : 0,
+          });
+          vi.mocked(sendRuntimeCommand).mockClear().mockImplementation(acceptRuntimeCommand);
+        } else if (!legacy) {
+          expect(
+            await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now }),
+          ).toMatchObject({ claimed: 1, completed: 0 });
+        }
         const [waiting] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
         expect(waiting?.state).toBe("pending");
         expect(sentCommands()).toHaveLength(0);
+        if (!mixed && mode !== "fresh") {
+          await db
+            .update(taskEffects)
+            .set({
+              retryAttempts: 1,
+              retryFirstFailedAt: now,
+              retryLastError: "Session purge unresolved",
+              ...(mode === "leased"
+                ? {
+                    state: "leased" as const,
+                    leaseToken: ulid(),
+                    leaseExpiresAt: now,
+                    attemptState: "claimed" as const,
+                  }
+                : {}),
+            })
+            .where(eq(taskEffects.id, child.id));
+          resetRuntimeConnectionsForTests();
+          registerStubRuntimeSocket(runtimeId);
+        }
+        if (mode === "rejected")
+          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+            if (args[1].type === "RemoveWorktree") {
+              await runSendBoundary(args);
+              throw new CommandAckRejectedError(
+                String(args[4]),
+                "cannot remove",
+                "cleanup_permission_denied",
+              );
+            }
+            return acceptRuntimeCommand(...args);
+          });
         // A supervisor that already observed the fenced generation (a spawn that
         // raced invalidation and was compensated) still reports the process as
         // alive. The reconcile must tear it down instead of reviving the row.
@@ -1034,6 +1145,24 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           },
         ]);
 
+        if (mode === "rejected") {
+          const [stop] = await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.id, chain.effect.id));
+          expect(stop?.state).toBe("dead");
+          await runEffectSweep(db, {
+            lane: "runtime",
+            effectIds: [child.id],
+            now: new Date(now.getTime() + 60000),
+          });
+          expect(
+            (await db.select().from(taskEffects).where(eq(taskEffects.id, child.id)))[0]
+              ?.retryAttempts,
+          ).toBe(2);
+          expect(sentCommandTypes()).not.toContain("PurgeAgentSession");
+          return;
+        }
         expect(sentCommandTypes()).toEqual([
           "StopAgent",
           "RemoveWorktree",
@@ -1059,10 +1188,21 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
         expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
         if (!waiting) throw new Error("Missing waiting child");
         const later = new Date(waiting.availableAt.getTime() + RETRY_GIVE_UP_MS + 1);
+        if (mode === "missing")
+          await db.delete(taskEffects).where(eq(taskEffects.id, chain.effect.id));
+        if (mode === "leased")
+          expect(await sweepExpiredLeases(db, { now: later })).toMatchObject({ rearmed: 1 });
+        later.setTime(later.getTime() + 2000);
         await connectTestRuntime(db, runtimeId, { now: later });
         await runEffectSweep(db, { lane: "runtime", effectIds: [child.id], now: later });
         const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, child.id));
-        expect(settled?.state).toBe("succeeded");
+        if (mixed) {
+          expect(settled?.state).toBe(mode === "mixedFailure" ? "dead" : "succeeded");
+          expect(sentCommands()).toHaveLength(mode === "mixedFailure" ? 4 : 5);
+          return;
+        }
+        const blocked = mode === "conflict" || mode === "missing";
+        expect(settled?.state).toBe(blocked ? "dead" : "succeeded");
         expect(waiting).toMatchObject({ retryAttempts: 0, retryFirstFailedAt: null });
         expect(sentCommands()).toHaveLength(4);
         await db
@@ -1075,6 +1215,32 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
             sessionId: null,
           })
           .where(eq(agents.id, coordinatorAgentId));
+        if (legacy) {
+          await db
+            .update(projects)
+            .set({ taskDataRetentionDays: 1 })
+            .where(eq(projects.id, projectId));
+          const [claim] = await db
+            .update(tasks)
+            .set({
+              taskDataRetentionDueAt: later,
+              taskDataRetentionClaimToken: ulid(),
+              taskDataRetentionClaimUntil: new Date(later.getTime() + 60000),
+            })
+            .where(eq(tasks.id, agent.taskId))
+            .returning();
+          if (!claim) throw new Error("Missing retention owner");
+          const result = await runTaskDataRetention(db, claim, later);
+          expect(
+            await db.select().from(tasks).where(eq(tasks.id, agent.taskId)),
+            JSON.stringify(result),
+          ).toHaveLength(blocked ? 1 : 0);
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.id, parentEffectId)),
+          ).toHaveLength(blocked ? 1 : 0);
+          expect(sentCommands()).toHaveLength(blocked ? 4 : 5);
+          return;
+        }
         await cleanupTaskWorktrees(db, agent.taskId, null, { purgeSessions: true });
         expect(sentCommands().at(-1)).toMatchObject({
           type: "PurgeAgentSession",

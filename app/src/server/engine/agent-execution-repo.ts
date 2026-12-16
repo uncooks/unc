@@ -1276,6 +1276,7 @@ export async function readInvalidatedSessionOwner(
     agent.worktreePath === "" || agent.worktreePath === head.owner.worktreePath;
   return {
     projectionMatches,
+    supersedingExecutionGeneration: agent.executionGeneration,
     unresolved,
     settled: projectionMatches && unresolved.size === 0 && head.effect.state === "succeeded",
     owner: head.owner,
