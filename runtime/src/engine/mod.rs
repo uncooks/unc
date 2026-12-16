@@ -7833,6 +7833,9 @@ impl RuntimeEngine {
                 }
                 let phase = Arc::new(AtomicU8::new(SpawnPhase::Adapter as u8));
                 let capture_source = fork_from.clone();
+                let review_attempt = matches!(git.as_ref().map(|g| &g.worktree),
+                    Some(WorktreeKind::Branch { review_head_sha: Some(_), .. })
+                ).then(|| (engine.clone(), task_id.clone()));
                 let make_params = {
                     let engine = engine.clone();
                     let agent_id = agent_id.clone();
@@ -7918,7 +7921,15 @@ impl RuntimeEngine {
                     if spawn_start_rx.await.is_err() {
                         return;
                     }
-                    let ready = match toolchains {
+                    // A discard-stop can arrive during toolchain preparation.
+                    // Journal the exact cleanup key, not a cwd or checkout witness.
+                    let admission = match review_attempt {
+                        Some((owner, task)) => owner.begin_session_attempt(
+                            &id_for_task, &task, execution_generation, spawn_incarnation_id_for_task,
+                        ).await,
+                        None => Ok(()),
+                    };
+                    let ready = admission.is_ok() && match toolchains {
                         Some(state) => state.wait_for_spawn(waiter, &capture_cancel, &filesystem_notify_for_task).await,
                         None => true,
                     };
@@ -7934,7 +7945,9 @@ impl RuntimeEngine {
                             );
                         }
                     }
-                    let spawn_result = if ready {
+                    let spawn_result = if let Err(error) = admission {
+                        Ok(Ok(Err(error)))
+                    } else if ready {
                         let params = make_params();
                         tokio::time::timeout_at(
                             tokio::time::Instant::from_std(params.deadline),
@@ -13575,14 +13588,22 @@ async fn perform_spawn_inner(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SpawnOutcome::Cancelled);
     }
-    engine
-        .begin_session_attempt(
-            &agent_id,
-            &task_id,
-            execution_generation,
-            spawn.spawn_incarnation_id,
-        )
-        .await?;
+    let review_target = git.as_ref().and_then(|gc| match &gc.worktree {
+        WorktreeKind::Branch {
+            review_head_sha, ..
+        } => review_head_sha.clone(),
+        _ => None,
+    });
+    if review_target.is_none() {
+        engine
+            .begin_session_attempt(
+                &agent_id,
+                &task_id,
+                execution_generation,
+                spawn.spawn_incarnation_id,
+            )
+            .await?;
+    }
     let session_repo = session_paths::spawn_session_repo(git.as_ref())?;
     spawn.model = adapter_catalog.resolve_model(adapter.name(), &spawn.model)?;
     filesystem_ops.fetch_add(1, Ordering::SeqCst);
@@ -13680,12 +13701,6 @@ async fn perform_spawn_inner(
     // work. A cancel that removes the reused tree would
     // delete work no branch can give back.
     let mut created_git_worktree = false;
-    let review_target = git.as_ref().and_then(|gc| match &gc.worktree {
-        WorktreeKind::Branch {
-            review_head_sha, ..
-        } => review_head_sha.clone(),
-        _ => None,
-    });
     let mut checked_out_head_sha = None;
     let (mut repo_root, mut worktree_path, worktree_name, parent_branch) = if let Some(gc) = git {
         let selection = repo_selection.expect("validated Git spawn has a store reservation");

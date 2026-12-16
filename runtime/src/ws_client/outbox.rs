@@ -5156,6 +5156,11 @@ impl DurableSignalOutbox {
                     && record.keep_worktree
                     && record.worktree_disposition == ExitedAgentDisposition::Retained
                     && record.worktree.as_ref() == Some(worktree)
+                    // A prelaunch cancellation can name the same inode without
+                    // ever corroborating the preflight-era checkout.
+                    && !(record.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
+                        && successor.bare_repo.as_ref().is_some_and(|b| b.target_inode != 0)
+                        && !self.exited.sidecars.session_journal.has_review(&record.agent_id))
             })
             .cloned()
             .collect::<Vec<_>>();

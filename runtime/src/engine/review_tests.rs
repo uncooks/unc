@@ -27,6 +27,8 @@ enum Attempt {
     LaunchFailure,
     FetchFailure,
     StopBeforeCreation,
+    KeepDuringToolchains,
+    DiscardDuringToolchains,
     StopBeforeLaunch,
 }
 
@@ -80,7 +82,23 @@ impl Fixture {
         }
         let mut signals = self.engine.subscribe_signals();
         self.engine.assert_spawn_settled_for_test(&self.id).await;
-        self.engine.handle_command(command).await.unwrap();
+        let waiting = matches!(kind, KeepDuringToolchains | DiscardDuringToolchains);
+        if waiting {
+            let home = tempfile::tempdir().unwrap();
+            let state = crate::toolchain::ToolchainState::with_home(
+                home.path().join("hook"),
+                home.path().to_owned(),
+            );
+            state.mark_admitted();
+            let engine = self.engine.as_ref().clone().with_toolchains(Some(state));
+            engine.handle_command(command).await.unwrap();
+            engine
+                .handle_command(self.stop(n, kind == KeepDuringToolchains))
+                .await
+                .unwrap();
+        } else {
+            self.engine.handle_command(command).await.unwrap();
+        }
         if matches!(kind, StopBeforeCreation | StopBeforeLaunch) {
             while gate.0.entered() == 0 {
                 tokio::task::yield_now().await;
@@ -185,9 +203,16 @@ impl Fixture {
                     exit_reason: crate::types::ExitReason::Stopped,
                     ..
                 },
-                StopBeforeCreation | StopBeforeLaunch,
+                StopBeforeCreation
+                | StopBeforeLaunch
+                | KeepDuringToolchains
+                | DiscardDuringToolchains,
             ) => {}
             _ => panic!("{n} {kind:?}: {outcome:?}"),
+        }
+        if kind == DiscardDuringToolchains {
+            self.engine.assert_spawn_settled_for_test(&self.id).await;
+            return;
         }
         // Wait on the ACKed key and its service disposition, never resubmit a spawn.
         loop {
@@ -296,6 +321,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("first-stop", StopBeforeLaunch),
         ("before", StopBeforeCreation),
         ("discard", LaunchFailure),
+        ("early-discard", DiscardDuringToolchains),
         ("discard-conflict", Conflict),
         ("discard-missing", Conflict),
     ] {
@@ -345,6 +371,12 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 fs::write(r.path.join("seed"), "dirty").unwrap();
             }
             r.attempt(2, &r.second, kind).await;
+            if kind == DiscardDuringToolchains {
+                assert!(!r.path.exists());
+                assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                r.attempt(3, &r.second, Review).await;
+                return;
+            }
             assert_eq!(r.proof().await, proof);
             if kind == Conflict {
                 assert_eq!(fs::read(r.path.join("seed")).unwrap(), b"dirty");
@@ -501,13 +533,26 @@ async fn review_legacy_fetch_refusal_retains_proof_through_socket_ack() {
             }
             tokio::task::yield_now().await;
         }
+        r.attempt(2, &r.second, Attempt::KeepDuringToolchains).await;
+        assert!(r
+            .store
+            .review_proof(r.id.0.clone())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(r
+            .store
+            .exited_agent((r.id.0.clone(), Some(1), Some(token)))
+            .await
+            .unwrap()
+            .is_some());
         let offline = root.path().join("offline");
         fs::rename(&origin, &offline).unwrap();
-        r.attempt(2, &r.second, Attempt::FetchFailure).await;
+        r.attempt(3, &r.second, Attempt::FetchFailure).await;
         assert_eq!(r.proof().await.workspace.target_inode, inode);
         assert!(worktree::review_head_matches(&r.path, &r.first));
         fs::rename(offline, &origin).unwrap();
-        r.attempt(3, &r.second, Attempt::Review).await;
+        r.attempt(4, &r.second, Attempt::Review).await;
         assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
         assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
     })

@@ -161,6 +161,12 @@ fn receipt_key(key: &SessionExecutionKey) -> (String, u64, Uuid) {
 }
 
 impl SessionJournal {
+    pub(super) fn has_review(&self, id: &str) -> bool {
+        self.agents
+            .get(id)
+            .is_some_and(|agent| agent.review.is_some())
+    }
+
     pub(super) fn execution(&self, agent: &str) -> Option<&SessionExecution> {
         self.agents.get(agent).and_then(|a| a.execution.as_ref())
     }
