@@ -23,6 +23,9 @@ import {
 import { checkPending, fence, frozenInventory } from "./backfill-fence";
 import { patProofExpired, planPat } from "./backfill-pat";
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
+import { planLegacyHook } from "./backfill-hook";
+
+const INVENTORY_VERSION = 2;
 
 function aad(table: "projects" | "project_git_remotes", rowId: string) {
   return { table, column: "webhook_secret_ciphertext", rowId };
@@ -79,12 +82,24 @@ async function prepare(tx: Tx, evidence: Evidence) {
     p.webhookSecret === null ? null : decryptAppSecret(aad("projects", projectId), p.webhookSecret);
   const { inventory, history, pins, rows } = await planPins(tx, evidence, root);
   const owner = { projectId, accountId };
+  const existing = await tx.select().from(remotes).where(eq(remotes.projectId, projectId));
+  const moved = existing.length > 0;
+  const pat = await planPat(tx, evidence, moved, p.gitTokenLogin, p.gitTokenEmail);
+  const { metadata: hookMetadata, getBotExpiryBlocker } = await planLegacyHook(
+    tx,
+    owner,
+    root,
+    current,
+    p,
+    pat?.hookWitness ?? null,
+  );
   const expected: (typeof remotes.$inferInsert)[] = [];
   if (root)
     expected.push({
       ...owner,
       ...root,
       ...settings,
+      ...hookMetadata,
       id: legacyOriginId(owner),
       name: "origin",
       state: "attached",
@@ -103,25 +118,29 @@ async function prepare(tx: Tx, evidence: Evidence) {
       webhookCutoverIntegrationId: null,
       webhookEventsVersion: 0,
       webhookIntegrationId: null,
+      webhookCallbackUrl: null,
+      webhookRegistrarKind: null,
+      webhookCredentialWitness: null,
+      webhookInstalledGeneration: null,
       webhookReplacementPendingAt: null,
       webhookBotDenied: null,
       webhookSetupFailure: null,
       forgeAutomation: null,
       forgeAutomationEpoch: id,
     });
-  const existing = await tx.select().from(remotes).where(eq(remotes.projectId, projectId));
-  const moved = existing.length > 0;
   requireEvidence(!moved || existing.length === expected.length, "partial remote set", projectId);
   for (const row of existing) {
     const wanted = expected.find((r) => r.id === row.id);
-    const { webhookSecret, createdAt, updatedAt } = row;
+    const { repositoryConflictRevision, ...checkpoint } = row;
+    const { webhookSecret, createdAt, updatedAt } = checkpoint;
     const clear =
       webhookSecret === null
         ? null
         : decryptAppSecret(aad("project_git_remotes", row.id), webhookSecret);
     requireEvidence(
       wanted &&
-        isDeepStrictEqual(row, { ...wanted, webhookSecret, createdAt, updatedAt }) &&
+        repositoryConflictRevision === null &&
+        isDeepStrictEqual(checkpoint, { ...wanted, webhookSecret, createdAt, updatedAt }) &&
         clear === (row.isDefault ? hook : null),
       "remote checkpoint mismatch",
       projectId,
@@ -133,7 +152,6 @@ async function prepare(tx: Tx, evidence: Evidence) {
       "pin mismatch",
       row.id,
     );
-  const pat = await planPat(tx, evidence, moved, p.gitTokenLogin, p.gitTokenEmail);
   return {
     info: {
       projectId,
@@ -143,6 +161,7 @@ async function prepare(tx: Tx, evidence: Evidence) {
       pinned: pins.size,
       remotes: expected.length,
       pat: !!pat,
+      getBotExpiryBlocker,
       hash: digest([
         evidence,
         p.repoUrl,
@@ -251,12 +270,20 @@ async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.par
       const pat = proof.current?.pat;
       return pat && patProofExpired(pat, now) ? [projectId] : [];
     });
+    const integrityOnly = mode === "preflight" && run.baseline !== undefined;
     const [expired] = expiredPatProjects;
-    if (expired !== undefined && !(mode === "preflight" && run.baseline !== undefined))
-      throw new BackfillBlock(JSON.stringify({ reason: "PAT expired", id: expired }));
+    requireEvidence(integrityOnly || expired === undefined, "PAT expired", expired ?? "database");
+    const expiredBotProjects = checks.flatMap(({ projectId, getBotExpiryBlocker }) => {
+      const reason = getBotExpiryBlocker?.(now);
+      if (!reason) return [];
+      requireEvidence(integrityOnly, reason, projectId);
+      return [projectId];
+    });
     const report = {
       expiredPatProjects,
-      baseline: digest([manifest, checks.map((c) => c.hash), frozen]),
+      expiredBotProjects,
+      baseline: digest([INVENTORY_VERSION, manifest, checks.map((c) => c.hash), frozen]),
+      inventoryVersion: INVENTORY_VERSION,
       projects: checks.length,
       pats: pats.length,
       tasks: checks.reduce((n, c) => n + c.tasks, 0),
@@ -314,6 +341,8 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
         "source changed",
         check.projectId,
       );
+      const beforeExpiry = live.info.getBotExpiryBlocker?.(Date.now());
+      if (beforeExpiry) requireEvidence(false, beforeExpiry, check.projectId);
       await live.write();
       const after = await checkpoint(tx, check.proof);
       requireEvidence(
@@ -321,6 +350,8 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
         "checkpoint failed",
         check.projectId,
       );
+      const afterExpiry = after.info.getBotExpiryBlocker?.(Date.now());
+      if (afterExpiry) requireEvidence(false, afterExpiry, check.projectId);
     });
     run.onCommit?.(check.projectId);
   }

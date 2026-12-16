@@ -14,7 +14,7 @@ import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
 import { brokerFor } from "@/server/kbs/key-broker";
-import { GithubAppApiError, type InstallationToken } from "./client";
+import { GithubAppApiError, type InstallationToken, type InstallationTokenOptions } from "./client";
 import { githubAppCoverageContainsSql, githubAppCoverageEligibleSql } from "./coverage";
 import {
   GITHUB_APP_OPERATION_PERMISSIONS,
@@ -34,19 +34,34 @@ export async function mintCoverageInstallationToken(
     repoId: number;
     permissions: GithubAppPermissions;
     operation: GitCredentialOperation | null;
+    mintFence?: InstallationTokenOptions["mintFence"];
     fresh?: boolean;
     requirePush?: boolean;
   },
 ): Promise<InstallationToken> {
-  const { installationId, operation } = input;
+  const { installationId, operation, mintFence } = input;
+  // publicFetch sanitizes transport failures. Preserve only our local authority refusal.
+  let refusal: CoverageChangedError | undefined;
+  const guard: InstallationTokenOptions["mintFence"] = mintFence
+    ? async (send) => {
+        try {
+          await mintFence(send);
+        } catch (error) {
+          if (error instanceof CoverageChangedError) refusal = error;
+          throw error;
+        }
+      }
+    : undefined;
   let token: InstallationToken;
   try {
     token = await getForgeTokenMinter().mintInstallationToken(Number(installationId), {
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,
+      ...(guard && { mintFence: guard }),
     });
   } catch (error) {
+    if (refusal) throw refusal;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
       await db.transaction((tx) =>
@@ -169,6 +184,7 @@ export const githubAppCoverageSource: CoverageSource = {
       operation,
       fresh: input.fresh,
       requirePush: input.requirePush,
+      mintFence: input.mintFence,
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {

@@ -180,6 +180,10 @@ import {
   resolveStoredAgentExecutionTarget,
 } from "@/server/engine/agent-execution-repo";
 import { projectRepoSelection } from "@/server/engine/repo";
+import {
+  readProjectDefaultExecutionRepository,
+  readTaskExecutionRepository,
+} from "@/server/git/task-repository";
 import { insertValidationCancelledEvents } from "@/server/engine/validation-cancellation-events";
 import {
   buildActiveValidationCancellation,
@@ -764,6 +768,7 @@ export async function preCreateWorkflowAgents(
       and(
         eq(projectLinks.sourceProjectId, task.projectId),
         eq(projectLinks.targetProjectId, roles.scopeProjectId),
+        eq(projectLinks.accountId, projects.accountId),
       ),
     )
     .where(eq(workflowRoles.workflowId, wf.id));
@@ -796,13 +801,6 @@ export async function preCreateWorkflowAgents(
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_|_$/g, "");
     const wireName = totalInstances === 1 ? roleSlug : `${roleSlug}_${String(instanceIndex)}`;
-    const executionTarget = resolvePreparedNewAgentExecutionTarget({
-      project: wr.project,
-      scopeProjectId: role.scopeProjectId,
-      linkId: wr.linkId,
-      deliveryCode: task.codeTarget ? "required" : task.deliveryCode,
-    });
-
     // The row and its lifecycle baseline commit together: an agent that exists
     // without a baseline cannot start, and its first runtime signal takes the
     // whole runtime socket down. See `appendAgentCreatedBaseline`.
@@ -818,6 +816,25 @@ export async function preCreateWorkflowAgents(
         if (existingAfterLock[0]) return { value: false, sources: [] };
       }
 
+      const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!currentTask || currentTask.workflowId !== wf.id)
+        throw new McpToolError("Worker task configuration changed");
+      const hostSelection = await readTaskExecutionRepository(
+        tx,
+        currentTask,
+        wr.project?.id === currentTask.projectId ? wr.project : undefined,
+      );
+      const selection =
+        role.scopeProjectId !== null && wr.project && wr.linkId
+          ? await readProjectDefaultExecutionRepository(tx, wr.project)
+          : hostSelection;
+      const executionTarget = resolvePreparedNewAgentExecutionTarget({
+        project: wr.project,
+        scopeProjectId: role.scopeProjectId,
+        linkId: wr.linkId,
+        deliveryCode: currentTask.codeTarget ? "required" : currentTask.deliveryCode,
+        selection,
+      });
       const inserted = await tx
         .insert(agents)
         .values({
@@ -2254,11 +2271,14 @@ async function addWorkerForContext(
     workerRole.agent,
   );
   const insertWorkerRow = async (tx: Tx, meta: { wireName: string; instanceIndex: number }) => {
+    const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (!currentTask) throw new McpToolError("task not found");
     const workerExecution = await resolveNewAgentExecutionTarget(
       tx,
-      task.projectId,
+      currentTask.projectId,
       workerRole.id,
-      task.codeTarget ? "required" : task.deliveryCode,
+      currentTask.codeTarget ? "required" : currentTask.deliveryCode,
+      currentTask,
     );
     await assertForkConfigAvailable(tx, task, workerAgentConfig);
     const rows = await tx

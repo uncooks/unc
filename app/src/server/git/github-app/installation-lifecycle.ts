@@ -1,3 +1,6 @@
+import { isRetryableDbError } from "@/server/db/error";
+import { withDbRetry } from "@/server/db/retry";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { lockInstallationReconcile } from "./reconcile-pending";
 import {
   recordExternalFailure,
@@ -15,7 +18,9 @@ import {
   type WebhookClaim,
 } from "../webhook-deliveries";
 import {
-  installationAdvisoryLock,
+  InstallationIssuerConflict,
+  lockInstallationEvidence,
+  type InstallationFetchAuthority,
   InstallationSyncError,
   recordInstallationSyncFailure,
   syncInstallation,
@@ -65,6 +70,7 @@ export async function processInstallationDelivery(
       await finishWebhookDelivery(tx, receiptId, claimToken);
     },
   };
+  let authority: InstallationFetchAuthority | undefined;
   let failureReport: ExternalFailureReport | undefined;
   let successfulReads: ExternalAdmission[] = [];
   try {
@@ -81,6 +87,9 @@ export async function processInstallationDelivery(
             trigger: "lifecycle",
             github: input.github,
             receipt: done,
+            onEvidence: (selected) => {
+              authority = selected;
+            },
             hooks: input.syncHooks,
             deadlineMs: input.deadlineMs,
           });
@@ -97,15 +106,16 @@ export async function processInstallationDelivery(
       throw syncError;
     }
     if (outcome && ["synced", "uninstalled"].includes(outcome.kind)) {
-      const successes = (attempt.externalSuccesses ?? []).filter(
-        (success) => success.observedFailure,
-      );
-      if (successes.length)
-        await db.transaction(async (tx) => {
-          await installationAdvisoryLock(tx, input.installationId);
-          await lockInstallationReconcile(tx, String(input.installationId));
-          for (const success of successes) await clearExternalFailureCause(tx, success);
-        });
+      const selected = authority;
+      const successes = successfulReads.filter((success) => success.observedFailure);
+      if (selected && successes.length)
+        await withDbRetry(() =>
+          db.transaction(async (tx) => {
+            if (!(await lockInstallationEvidence(tx, input.installationId, selected))) return;
+            await lockInstallationReconcile(tx, String(input.installationId));
+            for (const success of successes) await clearExternalFailureCause(tx, success);
+          }),
+        );
     }
     return outcome?.kind === "lost_claim" ? "lost_claim" : "done";
   } catch (error) {
@@ -115,26 +125,31 @@ export async function processInstallationDelivery(
       event: input.event,
       reason: error.reason,
     });
-    const failed = await recordInstallationSyncFailure(db, {
-      installationId: input.installationId,
-      receipt: {
-        receiptId,
-        lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken),
-        complete: async (tx) => {
-          await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${error.reason}` });
-          for (const success of successfulReads)
-            if (success.observedFailure) await clearExternalFailureCause(tx, success);
-          if (failureReport)
-            await recordExternalFailure(tx, failureReport, {
-              firstFailedAt: failureReport.admission.firstFailedAt,
-              owner: {
-                workKind: "github_app_installation_reconciles",
-                workId: String(input.installationId),
-              },
-            });
+    const failed = await withDbRetry(() =>
+      recordInstallationSyncFailure(db, {
+        authority,
+        installationId: input.installationId,
+        receipt: {
+          receiptId,
+          lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken),
+          complete: async (tx, current) => {
+            const reason = authority && !current ? "conflict" : error.reason;
+            await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${reason}` });
+            if (!current) return;
+            for (const success of successfulReads)
+              if (success.observedFailure) await clearExternalFailureCause(tx, success);
+            if (failureReport)
+              await recordExternalFailure(tx, failureReport, {
+                firstFailedAt: failureReport.admission.firstFailedAt,
+                owner: {
+                  workKind: "github_app_installation_reconciles",
+                  workId: String(input.installationId),
+                },
+              });
+          },
         },
-      },
-    });
+      }),
+    );
     return failed.lostClaim ? "lost_claim" : "failed";
   }
 }
@@ -153,12 +168,12 @@ export async function finishWithoutEffect(
 
 /**
  * One run of the reconcile job for a claimed pending installation: a fresh
- * read of GitHub's state, whatever events caused the bumps. A failure writes
- * the fail-closed state and returns retryable, so the due-row protocol backs
- * off and gives up after 24 hours with the installation still sync_failed.
+ * read of GitHub's state, whatever events caused the bumps. Failures close
+ * coverage. Issuer rechecks preserve the provider retry window.
  */
 async function reconcilePendingInstallationInner(
   db: AppDb,
+  onEvidence: SyncInstallationInput["onEvidence"],
   installationId: string,
   deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number } = {},
 ): Promise<DueWorkOutcome> {
@@ -167,6 +182,7 @@ async function reconcilePendingInstallationInner(
   try {
     await syncInstallation(db, {
       installationId: id,
+      onEvidence,
       trigger: "lifecycle",
       github: deps.github ?? {},
       deadlineMs: deps.deadlineMs,
@@ -178,7 +194,9 @@ async function reconcilePendingInstallationInner(
       installationId: id,
       reason: error.reason,
     });
-    await recordInstallationSyncFailure(db, { installationId: id });
+    // Supplying an error would attribute this local conflict to the last provider admission.
+    if (error instanceof InstallationIssuerConflict) return issuerRecheck();
+    if (error.reason === "conflict") return { retryable: "sync_conflict" };
     return {
       retryable: `sync_${error.reason}`,
       error: error.cause instanceof Error ? error.cause : error,
@@ -186,16 +204,56 @@ async function reconcilePendingInstallationInner(
   }
 }
 
+function issuerRecheck() {
+  return { retryable: "sync_conflict", recheckAfterMs: 60_000 };
+}
+
 export async function reconcilePendingInstallation(
   db: AppDb,
   installationId: string,
   deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number } = {},
 ): Promise<DueWorkOutcome> {
-  return runForgeDueUnit(
+  let authority: InstallationFetchAuthority | undefined;
+  const outcome = await runForgeDueUnit(
     db,
     "github_app_installation_reconciles",
     installationId,
-    () => reconcilePendingInstallationInner(db, installationId, deps),
-    undefined,
+    () =>
+      reconcilePendingInstallationInner(
+        db,
+        (selected) => {
+          authority = selected;
+        },
+        installationId,
+        deps,
+      ),
   );
+  // Keep the health transaction outside provider attribution. A captured denial
+  // can park reconciliation only after coverage has closed.
+  if ("retryable" in outcome) {
+    try {
+      await withDbRetry(() =>
+        recordInstallationSyncFailure(db, { installationId: Number(installationId) }),
+      );
+    } catch (error) {
+      if (!isRetryableDbError(error)) throw error;
+      console.warn("[github-app] installation failure write deferred", { installationId });
+      return { next: new Date((await dueWorkTime(db)).getTime() + 60_000), preserveRetry: true };
+    }
+  }
+  if (
+    !("retryable" in outcome && outcome.external) &&
+    !outcome.externalSuccesses?.some((read) => read.observedFailure)
+  )
+    return outcome;
+
+  const selected = authority;
+  return {
+    ...outcome,
+    fenceExternal: async (tx) => {
+      if (selected && (await lockInstallationEvidence(tx, Number(installationId), selected)))
+        return null;
+      return "retryable" in outcome ? issuerRecheck() : { next: outcome.next, preserveRetry: true };
+    },
+  };
 }

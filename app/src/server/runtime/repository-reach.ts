@@ -15,7 +15,7 @@ import {
   descriptors,
 } from "@/server/git/forge-due-sql";
 import { projectHookRestoreSql } from "@/server/git/github-app/project-hook-mode";
-import { getTableName, sql, type SQL } from "drizzle-orm";
+import { getTableName, sql, SQL } from "drizzle-orm";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -33,6 +33,11 @@ import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { closedTaskSql, dueOwnersClosedSql } from "@/server/scheduler/due-owner-liveness";
+import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 
 /**
  * Repository reach: socket-free work that reaches the forge picks its runtime
@@ -67,10 +72,41 @@ const asleepSql = (): SQL =>
     sql`, `,
   )})`;
 
+type RuntimeCapabilities = string | readonly string[];
+
+function capabilityArraySql(required: readonly string[]) {
+  return sql`ARRAY[${sql.join(
+    required.map((capability) => sql`${capability}`),
+    sql`,`,
+  )}]::text[]`;
+}
+
+function capabilityFilterSql(alias: string, required?: RuntimeCapabilities | SQL): SQL {
+  if (required === undefined) return sql``;
+  const advertised = sql`${sql.identifier(alias)}.capabilities`;
+  return typeof required === "string"
+    ? sql`AND ${required} = ANY(${advertised})`
+    : required instanceof SQL
+      ? sql`AND (${required} IS NULL OR ${advertised} @> ${required})`
+      : sql`AND ${advertised} @> ${capabilityArraySql(required)}`;
+}
+
+function provisionCapabilitySql(): SQL | undefined {
+  if (!taskRepositoryExecutionEnabled()) return undefined;
+  return sql`(CASE WHEN task_effects.effect_kind = 'base_branch_provision'
+    AND task_effects.payload ? 'bound'
+    THEN ${capabilityArraySql(REPOSITORY_BOUND_PROVISION_CAPABILITIES)} END)`;
+}
+
 /** Some serving runtime is connected or asleep: a wait for it can end. */
-export function repositoryRuntimeWaitableSql(account: SQL, now?: Date | SQL): SQL<boolean> {
+export function repositoryRuntimeWaitableSql(
+  account: SQL,
+  now?: Date | SQL,
+  requiredCapability?: RuntimeCapabilities,
+): SQL<boolean> {
   return sql<boolean>`coalesce((SELECT true FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
+    WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
+      AND (${connectedSql(now)} OR ${asleepSql()})
     LIMIT 1), false)`;
 }
 
@@ -84,9 +120,21 @@ export function repositoryRuntimeNotHeldSql(
   account: SQL,
   now?: Date | SQL,
   alreadyAdmitted = false,
+  requiredCapability?: RuntimeCapabilities | SQL,
 ): SQL<boolean> {
-  return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR COALESCE((SELECT bool_or(${connectedSql(now)}) OR NOT bool_or(${asleepSql()})
-    FROM runtimes reach_rt WHERE ${servesAccountSql(account)}), true))`;
+  const liveOrUnplaceable = sql`bool_or(${connectedSql(now)}) OR NOT bool_or(${asleepSql()})`;
+  // A bound recipe may outlive a reconnect to an older binary. Leave it
+  // unclaimed until a matching live session exists rather than retrying unsent.
+  const available =
+    requiredCapability === undefined
+      ? sql`COALESCE(${liveOrUnplaceable}, true)`
+      : requiredCapability instanceof SQL
+        ? sql`CASE WHEN ${requiredCapability} IS NULL THEN COALESCE(${liveOrUnplaceable}, true)
+          ELSE COALESCE(bool_or(${connectedSql(now)}), false) END`
+        : sql`COALESCE(bool_or(${connectedSql(now)}), false)`;
+  return sql<boolean>`(${alreadyAdmitted ? sql`false` : repositoryAccountWorkSuppressedSql(account, now)} OR (SELECT ${available}
+    FROM runtimes reach_rt WHERE ${servesAccountSql(account)}
+      ${capabilityFilterSql("reach_rt", requiredCapability)}))`;
 }
 
 /** No serving runtime is connected, and one is asleep: the work waits for its wake. */
@@ -104,9 +152,15 @@ const servingOrder = (alias: string, live: SQL, pin: SQL | null) => {
  * The runtime that serves the account's repository work: connected first, as
  * provider selection prefers live sockets, then the task pin, Shared, and id.
  */
-export function repositoryServingRuntimeSql(account: SQL, pin: SQL | null, now?: Date | SQL): SQL {
+export function repositoryServingRuntimeSql(
+  account: SQL,
+  pin: SQL | null,
+  now?: Date | SQL,
+  requiredCapability?: RuntimeCapabilities,
+): SQL {
   return sql`(SELECT reach_rt.id FROM runtimes reach_rt
-    WHERE ${servesAccountSql(account)} AND (${connectedSql(now)} OR ${asleepSql()})
+    WHERE ${servesAccountSql(account)} ${capabilityFilterSql("reach_rt", requiredCapability)}
+      AND (${connectedSql(now)} OR ${asleepSql()})
     ORDER BY ${servingOrder("reach_rt", connectedSql(now), pin)}
     LIMIT 1)`;
 }
@@ -115,9 +169,10 @@ export function repositoryServingRuntimeSql(account: SQL, pin: SQL | null, now?:
 export async function isRepositoryRuntimeWaitable(
   db: AppDbOrTx,
   accountId: string,
+  requiredCapability?: RuntimeCapabilities,
 ): Promise<boolean> {
   const result = await db.execute<{ waitable: boolean }>(
-    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`)} AS waitable`,
+    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`, undefined, requiredCapability)} AS waitable`,
   );
   return result.rows[0]?.waitable === true;
 }
@@ -261,7 +316,7 @@ export const repositoryReachAccounts = {
   projectHookReconcile: projectAccount(sql`project_hook_reconciles.project_id`),
   forgeCiHead: sql`forge_ci_head_states.account_id`,
   forgeTagConfirmation: sql`forge_tag_confirmations.account_id`,
-  projectHookCleanup: sql`project_hook_cleanups.account_id`,
+  projectHookCleanup: sql`CASE WHEN project_hook_cleanups.remote_id IS NULL THEN project_hook_cleanups.account_id END`,
   integrationOutbox: sql`integration_outbox.account_id`,
 };
 
@@ -380,7 +435,7 @@ export function repositoryEffectNotHeldSql(
     REPOSITORY_REACH_EFFECT_KINDS.map((kind) => sql`${kind}`),
     sql`, `,
   )}) OR ${closedTaskRepositoryEffectSql()}
-    OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.taskEffect, now, alreadyAdmitted)})`;
+    OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.taskEffect, now, alreadyAdmitted, provisionCapabilitySql())})`;
 }
 
 /**
@@ -454,7 +509,8 @@ export function forgeCiHeadCheckedSql(now?: Date | SQL): SQL {
 
 /** Predicate shared by the ordinary hook-cleanup claim and its wake arm. */
 export function ordinaryHookCleanupPredicateSql(): SQL {
-  return sql`(project_hook_cleanups.completed_at IS NULL
+  return sql`(project_hook_cleanups.remote_id IS NULL
+    AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NULL
     AND project_hook_cleanups.registration_id IS NULL
     AND (SELECT true FROM projects p
@@ -468,7 +524,8 @@ export function ordinaryHookCleanupPredicateSql(): SQL {
 /** Deletion's claim and runtime demand share retry, completion and lease eligibility. */
 export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
   const clock = clockSql(now);
-  return sql`(project_hook_cleanups.completed_at IS NULL
+  return sql`(project_hook_cleanups.remote_id IS NULL
+    AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NOT NULL
     AND project_hook_cleanups.retry_gave_up_at IS NULL
     AND coalesce(project_hook_cleanups.retry_not_before, '-infinity'::timestamptz) <= ${clock}
@@ -542,16 +599,19 @@ export function runtimeRepositoryDemandSql(
 ): SQL {
   const candidate = mode === "candidate";
   const clock = clockSql(now);
+  const provisionCapability = provisionCapabilitySql();
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
     SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
+      ${provisionCapability ? sql`reach_rt.capabilities,` : sql``}
       ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
       WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
     WHERE live OR asleep)`;
-  const serves = (account: SQL, pin: SQL | null) =>
+  const serves = (account: SQL, pin: SQL | null, requiredCapability?: SQL) =>
     candidate
       ? sql`true`
       : sql`(SELECT s.id FROM serving s WHERE s.account_id = ${account}
+      ${capabilityFilterSql("s", requiredCapability)}
       ORDER BY ${servingOrder("s", sql`s.live`, pin)} LIMIT 1) = ${runtimeId}`;
   const accounts = repositoryReachAccounts;
   const rowArm = (
@@ -596,7 +656,7 @@ export function runtimeRepositoryDemandSql(
   const cleanupRows = readyRowsSql("project_hook_cleanups", [
     ...dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
       (ready) =>
-        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
+        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.remote_id IS NULL AND project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
     ),
     sql`${deletionHookCleanupReadySql(now)} AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
       WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)`,
@@ -640,11 +700,13 @@ export function runtimeRepositoryDemandSql(
         candidate
           ? sql`true`
           : sql`NOT ${repositoryWorkSuppressedSql("task_effects", "retry_first_failed_at", "id", now)}
-      AND NOT ${closedTaskRepositoryEffectSql()}`
+      AND NOT ${closedTaskRepositoryEffectSql()}
+      AND (task_effects.effect_kind <> 'base_branch_provision'
+        OR ${taskRepositoryLaunchAllowedSql(sql`task_effects.task_id`)})`
       }
       AND task_effects.retry_gave_up_at IS NULL
       AND greatest(task_effects.available_at, task_effects.retry_not_before) <= ${clock}
-      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`))})
+      AND ${serves(accounts.taskEffect, taskPin(sql`task_effects.task_id`), provisionCapability)})
     OR ${prDemand}
     OR ${rowArm(
       "artifacts",

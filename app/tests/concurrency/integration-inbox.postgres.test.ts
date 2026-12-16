@@ -739,7 +739,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       now: new Date("2030-01-07T09:00:00Z"),
     });
     if (!tick || "refused" in tick || !tick.deliveryId) throw new Error("No schedule tick");
-    expect((await repositoryPreflight(seed)).routing).toBeGreaterThan(before.routing ?? 0);
+    expect((await repositoryPreflight(seed)).routing).toBeGreaterThan(before.routing);
     await processIntegrationDelivery(seed.db, tick.deliveryId);
     await seed.db.transaction((tx) => setDefaultProjectRemote(tx, other));
     const [row] = await seed.db
@@ -754,7 +754,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       [row.id],
     );
     expect((await repositoryPreflight(seed)).expiring_holders).toBeGreaterThan(
-      before.expiring_holders ?? 0,
+      before.expiring_holders,
     );
     // Expiry without a subsequent delivery leaves the holder reopenable on disk.
     await seed.query(
@@ -6311,7 +6311,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       async (action) => {
         const before = await repositoryPreflight(seed);
         const { f, root } = await rootFixture("stop");
-        const pending = (before.pending_roots ?? 0) + 1;
+        const pending = before.pending_roots + 1;
         expect((await repositoryPreflight(seed)).pending_roots).toBe(pending);
         fixtureOutboundControls.dispatch = () => Promise.resolve({ ambiguous: true as const });
         const { job, claimed } = await claimOne(first.db);

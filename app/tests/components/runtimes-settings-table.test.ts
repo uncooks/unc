@@ -1,4 +1,5 @@
 import { Children, createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Input } from "@/components/ui/input";
 import {
@@ -229,6 +230,9 @@ interface ControlProps {
   }) => void;
   onInput?: (event: { currentTarget: { value: string; validity: { badInput: boolean } } }) => void;
   onClick?: (event?: { target?: EventTarget | null; preventDefault?: () => void }) => void;
+  ref?: { current: object | null };
+  className?: string;
+  inert?: boolean;
 }
 function elements(node: ReactNode): ReactElement<ControlProps>[] {
   if (!isValidElement<ControlProps>(node)) return [];
@@ -333,6 +337,7 @@ afterEach(() => {
   mocks.settingsRendering = false;
   settingsQueryClient.clear();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 it("shows toolchain and assignee controls only for settings creation", () => {
@@ -786,6 +791,278 @@ describe("runtime Toolchains settings", () => {
 
     api.close(next);
     expect(activeEntry(shell())).toBeUndefined();
+  });
+
+  /** Just enough of an element for the shell's focus return (`focusedOpener`, `canTakeFocus`). */
+  class FakeElement {
+    readonly focus = vi.fn<(options?: FocusOptions) => void>();
+    readonly querySelector = vi.fn<(selector: string) => FakeElement | null>(() => null);
+    isConnected = true;
+    disabled = false;
+    /** The nearest `[inert], [hidden]` ancestor. */
+    coveredBy: FakeElement | null = null;
+    constructor(
+      readonly id = "",
+      private readonly attributes: Readonly<Record<string, string>> = {},
+      private readonly menu: FakeElement | null = null,
+    ) {}
+    closest(selector: string) {
+      if (selector === '[role="menu"]') return this.menu;
+      return selector === "[inert], [hidden]" ? this.coveredBy : null;
+    }
+    matches(selector: string) {
+      return selector === ":disabled" && this.disabled;
+    }
+    getAttribute(name: string) {
+      return this.attributes[name] ?? null;
+    }
+  }
+  function stubDocument(triggers: readonly FakeElement[] = []) {
+    const body = new FakeElement();
+    const dom = {
+      body,
+      activeElement: body,
+      querySelectorAll: vi.fn((selector: string) =>
+        selector === "[aria-controls]" ? [...triggers] : [],
+      ),
+    };
+    vi.stubGlobal("HTMLElement", FakeElement);
+    vi.stubGlobal("document", dom);
+    return dom;
+  }
+  /** The shell on `shallowHooks`, whose effects commit after each frame and re-run only when
+   *  their deps change. A shallow frame attaches no refs, so each frame hands the rendered
+   *  Back and content pane their fakes, read by the next frame's effect as a committed ref
+   *  would be. The frame that first shows Back therefore has no Back to focus yet. */
+  function focusShell() {
+    mocks.settingsRendering = true;
+    const frame = settingsHarness.mount();
+    const panels = createElement("section", { "data-testid": "settings-panels" });
+    const back = new FakeElement();
+    const panel = new FakeElement();
+    const pane = new FakeElement();
+    pane.querySelector.mockImplementation((selector) =>
+      selector === '[role="tabpanel"]:not([hidden])' ? panel : null,
+    );
+    function attach(node: ReactElement<ControlProps> | undefined, element: FakeElement) {
+      if (node?.props.ref) node.props.ref.current = element;
+    }
+    function render() {
+      const nodes = elements(
+        frame(() =>
+          SettingsModalShell({
+            open: true,
+            onOpenChange: vi.fn(),
+            title: "Account",
+            tabs: [],
+            tab: "runtimes",
+            onTabChange: vi.fn(),
+            children: panels,
+          }),
+        ),
+      );
+      attach(control(nodes, "settings-modal-back"), back);
+      attach(
+        nodes.find(({ props }) => props.className?.includes("@container/settings")),
+        pane,
+      );
+      return nodes;
+    }
+    /** The tab panels' wrapper as markup, where an unset `inert` is no attribute at all. */
+    function covered() {
+      const wrapper = render().find(({ props }) => props.children === panels);
+      return renderToStaticMarkup(must(wrapper, "Tab panels wrapper"));
+    }
+    return { api: readApi(render()), render, covered, back, panel, pane };
+  }
+
+  it("makes the covered tab panels inert only while an isolating stack is open", () => {
+    const shell = focusShell();
+    const content = createElement("input");
+    expect(shell.covered()).toContain('<section data-testid="settings-panels"></section>');
+    expect(shell.covered()).not.toContain("inert");
+    shell.api.open({ title: "Runtime", content, isolateCovered: true });
+    expect(shell.covered()).toContain(' inert=""');
+    shell.api.close();
+    expect(shell.covered()).not.toContain("inert");
+
+    shell.api.open({ title: "Runtime", content });
+    expect(shell.covered()).not.toContain("inert");
+    shell.api.close();
+    expect(shell.covered()).not.toContain("inert");
+  });
+
+  it("carries isolation from the bottom entry into a pushed entry", () => {
+    const shell = focusShell();
+    const content = createElement("input");
+    shell.api.open({ title: "Runtime", content, isolateCovered: true });
+    const toolchain = shell.api.push({ title: "Toolchain", content });
+    expect(activeEntry(shell.render())?.props.entry).toMatchObject({
+      id: toolchain,
+      isolateCovered: true,
+    });
+    expect(shell.covered()).toContain(' inert=""');
+
+    shell.api.close();
+    shell.api.open({ title: "Runtime", content });
+    const plain = shell.api.push({ title: "Toolchain", content });
+    const entry = activeEntry(shell.render())?.props.entry;
+    expect(entry?.id).toBe(plain);
+    expect(entry?.isolateCovered).toBeUndefined();
+    expect(shell.covered()).not.toContain("inert");
+  });
+
+  it("returns focus to each isolating entry's opener as it leaves", () => {
+    const dom = stubDocument();
+    const shell = focusShell();
+    const content = createElement("input");
+    const list = new FakeElement();
+    const detail = new FakeElement();
+    dom.activeElement = list;
+    shell.api.open({ title: "Runtime", content, isolateCovered: true });
+    shell.render();
+    dom.activeElement = detail;
+    shell.api.push({ title: "Toolchain", content });
+    shell.render();
+    // Entering an entry still focuses Back.
+    expect(shell.back.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+
+    shell.api.pop();
+    shell.render();
+    expect(detail.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(list.focus).not.toHaveBeenCalled();
+    expect(shell.back.focus).toHaveBeenCalledOnce();
+
+    shell.api.close();
+    shell.render();
+    expect(list.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(detail.focus).toHaveBeenCalledOnce();
+    expect(shell.back.focus).toHaveBeenCalledOnce();
+    expect(shell.panel.focus).not.toHaveBeenCalled();
+  });
+
+  it("returns focus from a menu item to the trigger that controls its menu", () => {
+    const menu = new FakeElement("m1");
+    const other = new FakeElement("", { "aria-controls": "m0" });
+    const trigger = new FakeElement("", { "aria-controls": "m1" });
+    const item = new FakeElement("", {}, menu);
+    const dom = stubDocument([other, trigger]);
+    const shell = focusShell();
+    dom.activeElement = item;
+    shell.api.open({ title: "Runtime", content: createElement("input"), isolateCovered: true });
+    shell.render();
+    shell.api.close();
+    shell.render();
+    expect(dom.querySelectorAll).toHaveBeenCalledWith("[aria-controls]");
+    expect(trigger.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(item.focus).not.toHaveBeenCalled();
+    expect(other.focus).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "disconnected",
+      (element: FakeElement) => {
+        element.isConnected = false;
+      },
+    ],
+    [
+      "disabled",
+      (element: FakeElement) => {
+        element.disabled = true;
+      },
+    ],
+    [
+      "inside an inert or hidden subtree",
+      (element: FakeElement) => {
+        element.coveredBy = new FakeElement();
+      },
+    ],
+  ] as const)(
+    "falls back to Back, then the visible tab panel, when the opener is %s",
+    (_, spoil) => {
+      const dom = stubDocument();
+      const shell = focusShell();
+      const content = createElement("input");
+      const list = new FakeElement();
+      const detail = new FakeElement();
+      dom.activeElement = list;
+      shell.api.open({ title: "Runtime", content, isolateCovered: true });
+      shell.render();
+      dom.activeElement = detail;
+      shell.api.push({ title: "Toolchain", content });
+      shell.render();
+      expect(shell.back.focus).toHaveBeenCalledOnce();
+      spoil(list);
+      spoil(detail);
+
+      shell.api.pop();
+      shell.render();
+      expect(detail.focus).not.toHaveBeenCalled();
+      expect(shell.back.focus).toHaveBeenCalledTimes(2);
+      expect(shell.back.focus).toHaveBeenLastCalledWith({ preventScroll: true });
+
+      shell.api.close();
+      shell.render();
+      expect(list.focus).not.toHaveBeenCalled();
+      expect(shell.back.focus).toHaveBeenCalledTimes(2);
+      expect(shell.pane.querySelector).toHaveBeenCalledExactlyOnceWith(
+        '[role="tabpanel"]:not([hidden])',
+      );
+      expect(shell.panel.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    },
+  );
+
+  it("never returns focus to an opener when the stack does not isolate", () => {
+    const dom = stubDocument();
+    const shell = focusShell();
+    const content = createElement("input");
+    const list = new FakeElement();
+    const detail = new FakeElement();
+    dom.activeElement = list;
+    shell.api.open({ title: "Runtime", content });
+    shell.render();
+    dom.activeElement = detail;
+    shell.api.push({ title: "Toolchain", content });
+    shell.render();
+    shell.api.pop();
+    shell.render();
+    // Back on every change of the active entry, as before isolation existed.
+    expect(shell.back.focus).toHaveBeenCalledTimes(2);
+    shell.api.close();
+    shell.render();
+    expect(shell.back.focus).toHaveBeenCalledTimes(2);
+    expect(detail.focus).not.toHaveBeenCalled();
+    expect(list.focus).not.toHaveBeenCalled();
+    expect(shell.pane.querySelector).not.toHaveBeenCalled();
+    expect(shell.panel.focus).not.toHaveBeenCalled();
+  });
+
+  it("moves no focus for a pop or close fenced to a covered entry", () => {
+    const dom = stubDocument();
+    const shell = focusShell();
+    const content = createElement("input");
+    const list = new FakeElement();
+    const detail = new FakeElement();
+    dom.activeElement = list;
+    const runtime = shell.api.open({ title: "Runtime", content, isolateCovered: true });
+    shell.render();
+    dom.activeElement = detail;
+    const toolchain = shell.api.push({ title: "Toolchain", content });
+    shell.render();
+
+    shell.api.pop(runtime);
+    shell.api.close(runtime);
+    expect(activeEntry(shell.render())?.props.entry?.id).toBe(toolchain);
+    expect(shell.covered()).toContain(' inert=""');
+    expect(shell.back.focus).toHaveBeenCalledOnce();
+    // A refused dismissal leaves no return target behind for the next change to use.
+    const next = shell.api.open({ title: "Other runtime", content, isolateCovered: true });
+    expect(activeEntry(shell.render())?.props.entry?.id).toBe(next);
+    expect(shell.back.focus).toHaveBeenCalledTimes(2);
+    expect(detail.focus).not.toHaveBeenCalled();
+    expect(list.focus).not.toHaveBeenCalled();
+    expect(shell.panel.focus).not.toHaveBeenCalled();
   });
 
   it("opens a write-only environment subview and keeps the detail mounted", async () => {

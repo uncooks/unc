@@ -1,6 +1,5 @@
-import { lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
-import { eq } from "drizzle-orm";
-import { dbNow } from "@/server/db/sql-clock";
+import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
+import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -33,7 +32,11 @@ import {
   remoteConnections,
   type SetupRequest,
 } from "@/server/git/remote-connection";
-import { confirmRemoteProbe, probeRemote } from "@/server/git/remote-credentials";
+import {
+  confirmRemoteProbe,
+  probeRemote,
+  recoverRemoteRepository,
+} from "@/server/git/remote-credentials";
 import {
   remoteViews,
   removalBlockers,
@@ -265,7 +268,7 @@ async function confirm(
   lock?: () => Promise<void>,
 ) {
   if (!prepared.handle) {
-    await lockRemoteCoverage(tx, prepared.accountId, lock);
+    await lockRemoteCoverage(tx, prepared.accountId, { sessionGate: lock });
     return prepared.preview;
   }
   try {
@@ -348,8 +351,8 @@ const target = edit.extend({ remoteId: id });
 async function readViews(db: AppDb, userId: string, accountId: string, projectId?: string) {
   return db.transaction(
     async (tx) => {
-      await lockRemoteActor(tx, accountId, userId);
-      return remoteViews(tx, accountId, projectId);
+      const actor = await lockRemoteActor(tx, accountId, userId);
+      return remoteViews(tx, accountId, canRecover(actor.role), projectId);
     },
     { isolationLevel: "repeatable read" },
   );
@@ -359,30 +362,17 @@ async function change(
   db: AppDb,
   userId: string,
   input: z.infer<typeof target>,
-  action: { kind: "branch"; branch: string } | { kind: "default" | "remove" | "preflight" },
+  action: { kind: "default" | "remove" | "preflight" },
 ) {
   const { accountId, projectId, remoteId, version } = input;
   const blockers = await db.transaction(async (tx) => {
-    const lock = () => lockRemoteActor(tx, accountId, userId);
-    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, lock);
-    else await lock();
+    await lockRemoteActor(tx, accountId, userId);
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);
     if (row?.state !== "attached") stale();
     const ref = { accountId, projectId, id: remoteId };
     if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
-    else if (action.kind === "branch") {
-      const branch = normalizeBranchName(action.branch);
-      if (!branch.ok || !branch.value)
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid default branch." });
-      // Release gate: a pinned branch-existence proof must precede this write.
-      await tx
-        .update(projectGitRemotes)
-        .set({ defaultBranch: branch.value, updatedAt: dbNow() })
-        .where(eq(projectGitRemotes.id, remoteId));
-      const [connection] = await remoteConnections(tx, [{ accountId, projectId, remoteId }]);
-      if (!connection?.ready) stale();
-    } else {
+    else {
       const reasons = await removalBlockers(tx, settings, row);
       if (action.kind === "preflight") return reasons;
       if (reasons.length)
@@ -406,14 +396,42 @@ export const projectRemotesRouter = router({
     if (!view) throw new TRPCError({ code: "NOT_FOUND" });
     return view;
   }),
+  reverify: protectedProcedure
+    .input(owner.extend({ remoteId: id, recoveryVersion: z.string().regex(/^[a-f0-9]{64}$/) }))
+    .mutation(async ({ ctx, input }) => {
+      const status = await recoverRemoteRepository(ctx.db, {
+        ...input,
+        actorUserId: ctx.session.user.id,
+      }).catch(() => "unresolved" as const);
+      switch (status) {
+        case "denied":
+          throw new TRPCError({ code: "FORBIDDEN", message: "You cannot reverify this remote." });
+        case "stale":
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "This conflict changed. Reload the project before verifying again.",
+          });
+        case "unresolved":
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message:
+              "Could not verify the original repository. Check the repository, Integrations and runtime, then reload.",
+          });
+        case "verified":
+          await publishProjectChanged(ctx.db, input.projectId);
+          return { status };
+      }
+    }),
   setDefault: protectedProcedure
     .input(target)
     .mutation(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "default" })),
   updateBranch: protectedProcedure
     .input(target.extend({ defaultBranch: id.max(256) }))
-    .mutation(({ ctx, input }) =>
-      change(ctx.db, ctx.session.user.id, input, { kind: "branch", branch: input.defaultBranch }),
-    ),
+    .mutation(async ({ ctx, input }) => {
+      if (await saveRemoteDefaultBranch(ctx.db, ctx.session.user.id, input))
+        await publishProjectChanged(ctx.db, input.projectId);
+      return { blockers: [] };
+    }),
   removalPreflight: protectedProcedure
     .input(target)
     .query(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "preflight" })),
@@ -486,7 +504,9 @@ export const projectRemotesRouter = router({
         preview,
       );
       const remoteId = await ctx.db.transaction(async (tx) => {
-        const proof = await confirm(tx, prepared, () => lockRemoteActor(tx, accountId, userId));
+        const proof = await confirm(tx, prepared, async () => {
+          await lockRemoteActor(tx, accountId, userId);
+        });
         const settings = await lockRemoteSettings(tx, input, version);
         const { rows, history } = settings;
         const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);

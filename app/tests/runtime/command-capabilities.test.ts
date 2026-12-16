@@ -9,6 +9,7 @@ import { inspect } from "node:util";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { createGitProviderForSnapshot } from "@/server/git/provider";
+import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
 import { gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,9 +25,13 @@ import {
   authorityForRuntime,
   markRuntimeDraining,
   markRuntimeReady,
+  sendCommandWithAckLocal,
 } from "@/server/runtime/connection";
 import {
   MCP_STDIO_CAPABILITY,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+  providerOperationCapability,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   WORKSPACE_CLEAN_TIMEOUT_SECS,
@@ -37,7 +42,9 @@ import {
   configureToolchainsAckResultSchema,
   OPENCODE_AUTH_CAPABILITY,
   opencodeAuthListResultSchema,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
 } from "@/server/runtime/protocol";
+import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   activeAgentsSignal,
@@ -47,6 +54,7 @@ import {
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { socketOwnerTestReplicas } from "../helpers/replica";
 
 describe("runtime command dispatch", () => {
   beforeEach(() => {
@@ -823,6 +831,209 @@ describe("runtime command dispatch", () => {
     } finally {
       capable?.close();
       replacement?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("requires the matching v36 capability for bound branches and editor trees at the relay socket", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
+    try {
+      const accountId = crypto.randomUUID();
+      const old = await createTestRuntime(db, { accountId });
+      const capable = await createTestRuntime(db, { accountId });
+      const oldSocket = await connect(port, old.runtimeId, old.apiKey, [
+        "repository-bound-reads-v1",
+      ]);
+      const oldAuthority = authorityForRuntime(old.runtimeId);
+      if (!oldAuthority) throw new Error("Missing runtime authority");
+      markRuntimeReady(old.runtimeId, oldAuthority.connectionId, oldAuthority.activeConnectionSeq);
+      const repoUrl = "https://github.com/o/r";
+      const { envelope } = await sealTestSecret(
+        db,
+        accountId,
+        "branch-token",
+        gitTransportTokenBinding(repoUrl),
+      );
+      const base = {
+        type: "ProviderOp",
+        provider: "github",
+        repoUrl,
+        token: envelope,
+        authScheme: "github_token",
+        deadlineMs: 2000,
+      } as const;
+      const ops = [
+        { type: "checkBranch", branch: "topic" },
+        { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
+        { type: "listRepoFiles", ref: "topic" },
+      ] as const;
+      function recordAndAck(socket: WebSocket) {
+        const received: ControlPlaneToRuntimeMessage["command"][] = [];
+        socket.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          socket.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+            }),
+          );
+        });
+        return received;
+      }
+      const oldReceived = recordAndAck(oldSocket);
+      const pair = await socketOwnerTestReplicas(db, old.runtimeId);
+      replicas = pair;
+      await vi.waitFor(() => {
+        expect(pair.caller.remote(old.runtimeId)).toBeDefined();
+      });
+      for (const op of ops) {
+        const bound = { ...op, expectedRepositoryId: "7" };
+        const capability =
+          op.type === "listRepoFiles"
+            ? REPOSITORY_EDITOR_READS_CAPABILITY
+            : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+        const denial = {
+          name: "CommandNotDispatchedError",
+          missingCapabilities: [capability],
+        };
+        await expect(
+          selectRuntimeForProviderOp(db, {
+            accountId,
+            requiredCapability: capability,
+          }),
+        ).rejects.toThrow("Connect a runtime to reach the repository");
+        const command = { ...base, op: bound };
+        await expect(sendRuntimeCommand(old.runtimeId, command)).rejects.toMatchObject(denial);
+        // Even when the relaying caller omits its capability hint, the
+        // socket owner derives the requirement from the operation.
+        await expect(
+          pair.caller.send({
+            runtimeId: old.runtimeId,
+            timeoutMs: 2000,
+            requiredCapabilities: [],
+            message: {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "command",
+              commandId: newWireCommandId(),
+              command,
+            },
+          }),
+        ).rejects.toMatchObject(denial);
+        await expect(sendRuntimeCommand(old.runtimeId, { ...base, op })).resolves.toMatchObject({
+          accepted: true,
+        });
+      }
+      expect(oldReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
+        ops,
+      );
+
+      const socket = await connect(port, capable.runtimeId, capable.apiKey, [
+        REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+        REPOSITORY_EDITOR_READS_CAPABILITY,
+      ]);
+      const current = authorityForRuntime(capable.runtimeId);
+      if (!current) throw new Error("Missing runtime authority");
+      markRuntimeReady(capable.runtimeId, current.connectionId, current.activeConnectionSeq);
+      const capableReceived = recordAndAck(socket);
+      const boundOps = ops.map((op) => ({ ...op, expectedRepositoryId: "7" }));
+      for (const op of boundOps) {
+        await expect(
+          selectRuntimeForProviderOp(db, {
+            accountId,
+            requiredCapability: providerOperationCapability(op),
+          }),
+        ).resolves.toMatchObject({ id: capable.runtimeId });
+        await expect(sendRuntimeCommand(capable.runtimeId, { ...base, op })).resolves.toMatchObject(
+          {
+            accepted: true,
+          },
+        );
+      }
+      expect(capableReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
+        boundOps,
+      );
+    } finally {
+      await replicas?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("derives the bound webhook requirement from the command on the physical socket owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const command = {
+        type: "ProviderOp",
+        provider: "github",
+        repoUrl: "https://github.com/o/r",
+        token: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        deadlineMs: 10000,
+        op: {
+          type: "deleteWebhook",
+          webhookId: "17",
+          expectedRepositoryId: "7",
+          url: "https://unc.example.test/api/webhooks/project/remote",
+        },
+      } as const;
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      const attachAck = (ws: WebSocket) => {
+        ws.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+              result: { ok: true, value: null },
+            }),
+          );
+        });
+      };
+      attachAck(await connect(port, runtimeId, apiKey, ["repository-bound-reads-v1"]));
+      const beforeDispatch = vi.fn(() => Promise.resolve());
+      // The relay can omit requiredCapabilities; operation semantics still gate the owner.
+      await expect(
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+          undefined,
+          beforeDispatch,
+        ),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      });
+      expect(beforeDispatch).not.toHaveBeenCalled();
+
+      const legacy = { ...command, op: { type: "deleteWebhook", webhookId: "17" } } as const;
+      await expect(sendRuntimeCommand(runtimeId, legacy, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy]);
+
+      attachAck(await connect(port, runtimeId, apiKey, [REPOSITORY_BOUND_HOOKS_CAPABILITY]));
+      await expect(sendRuntimeCommand(runtimeId, command, 5_000)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(received).toEqual([legacy, command]);
+    } finally {
       await close();
       await destroyTestDatabase(pglite);
     }

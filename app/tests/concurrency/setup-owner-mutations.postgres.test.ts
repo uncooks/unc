@@ -16,16 +16,24 @@ import { claimEffects } from "@/server/task-state/effects/claim";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { InvalidTaskStateProjectionError } from "@/lib/task-state/dashboard";
-import { count, eq } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import {
+  accountIntegrations,
   agents,
   appRelations,
+  externalFailureBlockedWork,
+  externalFailureCauses,
+  pendingAgentInputs,
   projects,
+  projectGitRemotes,
   projectTaskCardCounters,
+  runtimes,
+  secrets,
   taskCardChanges,
+  taskEffects,
   taskStates,
   tasks,
   workflows,
@@ -46,8 +54,34 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
+import {
+  scaffoldVerifiedGitTask,
+  seedPinnedGithubCredential,
+} from "../helpers/verified-git-execution";
+import { expectRowLockWait } from "../helpers/postgres-lock-probes";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import {
+  HOST_RUNTIME_CAPABILITIES,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
+import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { ensureExternalEffectsRegistered } from "@/server/task-state/effects/external";
+import {
+  externalCauseGate,
+  externalFailureReport,
+  recordExternalFailure,
+  repositoryScopeKey,
+} from "@/server/external-failure";
+import { GitProviderError } from "@/server/git/errors";
 
 interface RaceFixture {
   task: typeof tasks.$inferSelect;
@@ -56,6 +90,14 @@ interface RaceFixture {
   coordinatorRoleId: string;
   runtimeId: string;
 }
+
+// Signing rules and branch lookup have separate immutable-identity capabilities.
+const legacyBranchHostCapabilities = [...HOST_RUNTIME_CAPABILITIES];
+const boundBranchHostCapabilities = [
+  ...legacyBranchHostCapabilities,
+  "repository-bound-reads-v1",
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+];
 
 describePostgres("setup task owner mutation authority", () => {
   let env: PostgresTestEnv;
@@ -71,8 +113,11 @@ describePostgres("setup task owner mutation authority", () => {
     await env.destroy();
   });
 
-  async function seedRaceFixture(label: string): Promise<RaceFixture> {
-    const scaffold = await scaffoldTask(seeder.db, {
+  async function seedRaceFixture(
+    label: string,
+    workspace: "code" | "answer" = "code",
+  ): Promise<RaceFixture> {
+    const scaffold = await scaffoldVerifiedGitTask(seeder.db, {
       withWorker: false,
       taskStatus: "created",
       coordinatorState: "unknown",
@@ -81,6 +126,11 @@ describePostgres("setup task owner mutation authority", () => {
     const runtime = await createTestRuntime(seeder.db, {
       accountId: scaffold.accountId,
     });
+    if (workspace === "answer")
+      await seeder.db
+        .update(agents)
+        .set({ executionRepo: { kind: "scratch", projectId: scaffold.projectId, readOnly: false } })
+        .where(eq(agents.id, scaffold.coordinator.id));
     // Keep queue ownership in the first-start fixture.
 
     const [task] = await seeder.db.select().from(tasks).where(eq(tasks.id, scaffold.taskId));
@@ -376,7 +426,12 @@ describePostgres("setup task owner mutation authority", () => {
       await seeder.query("COMMIT");
     }
     await expect(pending).rejects.toThrow("fixed");
-    await seeder.query("UPDATE tasks SET source='schedule' WHERE id=$1", [row.id]);
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: fixture.accountId });
+    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
+    await seeder.query("UPDATE tasks SET source='schedule', runtime_id=$2 WHERE id=$1", [
+      row.id,
+      runtimeId,
+    ]);
     await seeder.db.transaction((tx) => setDefaultProjectRemote(tx, second));
     await expect(caller.update({ ...(await edit()), remoteId: second.id })).rejects.toThrow(
       "fixed",
@@ -411,7 +466,7 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["code", "answer", "branch"] as const)(
     "rejects a stale start after a %s edit",
     async (change) => {
-      const f = await seedRaceFixture("stale");
+      const f = await seedRaceFixture("stale", change === "code" ? "answer" : "code");
       if (change === "code")
         await updateTaskPolicy(seeder.db, f.task.id, { deliveryCode: "not_required" });
       const starter = await env.session("stale " + change);
@@ -435,6 +490,582 @@ describePostgres("setup task owner mutation authority", () => {
         ),
       ).rejects.toThrow("repository or product changed");
       expect((await resolveTaskState(seeder.db, task.id))?.phase).toBe("setup");
+    },
+  );
+
+  async function seedConvertedStart(secondBase = "other/main", kind?: "goal") {
+    const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
+    const f = await scaffoldTask(seeder.db, { taskStatus: "created", withWorker: false });
+    const a = await attachTestRemote(seeder, f, "origin", "main");
+    const b = await attachTestRemote(seeder, f, "other", secondBase);
+    const credential = await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: f.accountId });
+    await seeder.db
+      .update(runtimes)
+      .set({ capabilities: boundBranchHostCapabilities })
+      .where(eq(runtimes.id, runtimeId));
+    const session = registerStubRuntimeSocket(runtimeId, boundBranchHostCapabilities);
+    await connectTestRuntime(seeder.db, runtimeId, { session });
+    if (kind === "goal")
+      await seeder.db
+        .update(workflows)
+        .set({ isGoalWorkflow: true })
+        .where(eq(workflows.id, f.workflowId));
+    const caller = taskRouter.createCaller({
+      db: seeder.db,
+      session: { user: { id: f.userId }, session: {} },
+    } as never);
+    const created = await caller.createQuick({
+      projectId: f.projectId,
+      workflowId: f.workflowId,
+      brief: "Pin this work",
+      deliverable: "code",
+      kind,
+    });
+    const task = await saved(created.id);
+    expect(task).toMatchObject({ remoteId: a.id, baseBranch: "main" });
+    return { f, a, b, task, runtimeId, credential };
+  }
+
+  it("holds bound branch work for a capable host and records only the selected remote's failure", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { registerStubRuntimeSocket, resetRuntimeConnectionsForTests } =
+      await import("@/server/runtime/connection");
+    const commands = await import("@/server/runtime/commands");
+    const sent = vi.fn<(runtimeId: string, command: RuntimeCommandBody) => void>();
+    const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+      async (...args) => {
+        const [runtimeId, command] = args;
+        if (command.type !== "ProviderOp") return acceptRuntimeCommand(...args);
+        await runSendBoundary(args, () => {
+          sent(runtimeId, command);
+        });
+        const ack = await acceptRuntimeCommand(runtimeId, command);
+        if (command.op.type === "branch_rules")
+          return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+        if (command.op.type === "checkBranch")
+          return {
+            ...ack,
+            result: {
+              ok: false,
+              error: { class: "forbidden", message: "Selected repository denied", httpStatus: 403 },
+            },
+          };
+        throw new Error(`Unexpected branch operation: ${command.op.type}`);
+      },
+    );
+    try {
+      const fixture = await seedConvertedStart("main", "goal");
+      const { f, a, b, task, runtimeId, credential } = fixture;
+      if (!b.forgeRepoId) throw new Error("Missing selected repository identity");
+      const selectedOwner = {
+        provider: "github",
+        forgeOrigin: b.origin,
+        repositoryId: b.forgeRepoId,
+      } as const;
+      // Keep the legacy project coordinates and active default on A.
+      await seeder.db
+        .update(projects)
+        .set({
+          repoUrl: a.repoUrl,
+          defaultBranch: "main",
+          gitProvider: "github",
+          forgeRepoId: a.forgeRepoId,
+        })
+        .where(eq(projects.id, f.projectId));
+      const setup = {
+        projectId: f.projectId,
+        taskId: task.id,
+        projectSupportsDeliverable: () => true,
+      };
+      const branch = "goal/delivery";
+      await commitSetupTaskEdit(seeder.db, {
+        ...setup,
+        remoteId: b.id,
+        baseBranch: branch,
+        expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
+      });
+      const goal = await saved(task.id);
+      await commitSetupTaskEdit(seeder.db, setup, {
+        goalBaseProvision: {
+          actor: { userId: f.userId },
+          request: {
+            kind: "create_if_missing",
+            expectedCardChangeSeq: goal.cardChangeSeq,
+            branch,
+            repositoryOwner: selectedOwner,
+            sourceRef: "main",
+          },
+        },
+      });
+      const committed = new Error("test stopped after committed first start");
+      await expect(
+        startConverted(
+          seeder,
+          { ...fixture, task: goal },
+          {
+            onCommittedFirstStart: () => {
+              throw committed;
+            },
+          },
+        ),
+      ).rejects.toBe(committed);
+      const [effect] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "base_branch_provision")),
+        );
+      if (!effect) throw new Error("Missing authorized branch effect");
+      expect(effect.payload).toMatchObject({
+        branch,
+        repoUrl: b.repoUrl,
+        defaultBranch: "main",
+        bound: { remoteId: b.id, repositoryOwner: selectedOwner },
+      });
+
+      const [pat] = await seeder.db
+        .select({ id: secrets.id })
+        .from(secrets)
+        .where(eq(secrets.scopeId, credential));
+      if (!pat) throw new Error("Missing fixture PAT");
+      const credentialKey = `pat:${pat.id}`;
+      const scopeFor = (remote: typeof a) =>
+        repositoryScopeKey({
+          provider: "github",
+          repoUrl: remote.repoUrl,
+          repoId: remote.forgeRepoId,
+        });
+      const workKind = "forge_branch_write:checkBranch";
+      ensureExternalEffectsRegistered();
+      const gate = await externalCauseGate(seeder.db, {
+        accountId: f.accountId,
+        system: "github",
+        scopeKey: scopeFor(a),
+        credentialKey,
+        workKind,
+      });
+      const unrelated = await recordExternalFailure(
+        seeder.db,
+        externalFailureReport(
+          gate,
+          new GitProviderError("Default repository denied", 403, "forbidden"),
+        ),
+      );
+      expect(unrelated?.blockedAt).toBeInstanceOf(Date);
+
+      await seeder.db
+        .update(runtimes)
+        .set({ capabilities: legacyBranchHostCapabilities })
+        .where(eq(runtimes.id, runtimeId));
+      await connectTestRuntime(seeder.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, legacyBranchHostCapabilities),
+      });
+      const { runtimeId: capableId } = await createTestRuntime(seeder.db, {
+        accountId: f.accountId,
+      });
+      await seeder.db
+        .update(runtimes)
+        .set({ status: "idle", capabilities: boundBranchHostCapabilities })
+        .where(eq(runtimes.id, capableId));
+      const due = async (id: string) =>
+        (
+          await seeder.db.execute<{ due: boolean }>(
+            sql`SELECT ${runtimeRepositoryDemandSql(id, undefined, "exact")} AS due`,
+          )
+        ).rows[0]?.due;
+      expect(await due(runtimeId)).toBe(false);
+      expect(await due(capableId)).toBe(true);
+      const sweep = {
+        lane: "db",
+        effectIds: [effect.id],
+        kinds: ["base_branch_provision"],
+        limit: 1,
+      } as const;
+      expect(await claimEffects(seeder.db, sweep)).toEqual([]);
+      expect(
+        await seeder.db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)),
+      ).toMatchObject([{ state: "pending", attempts: 0 }]);
+      expect(sent).not.toHaveBeenCalled();
+
+      await connectTestRuntime(seeder.db, capableId, {
+        session: registerStubRuntimeSocket(capableId, boundBranchHostCapabilities),
+      });
+      expect(await runEffectSweep(seeder.db, sweep)).toMatchObject({ claimed: 1 });
+      expect(sent.mock.calls).toMatchObject(
+        ["branch_rules", "checkBranch"].map((type) => [
+          capableId,
+          {
+            type: "ProviderOp",
+            repoUrl: b.repoUrl,
+            op: { type, branch, expectedRepositoryId: b.forgeRepoId },
+          },
+        ]),
+      );
+      const [selectedCause] = await seeder.db
+        .select()
+        .from(externalFailureCauses)
+        .where(
+          and(
+            eq(externalFailureCauses.accountId, f.accountId),
+            eq(externalFailureCauses.scopeKey, scopeFor(b)),
+            eq(externalFailureCauses.workKind, workKind),
+          ),
+        );
+      expect(selectedCause).toMatchObject({
+        disposition: "access",
+        credentialKey,
+        httpStatus: 403,
+      });
+      expect(
+        await seeder.db
+          .select({ causeId: externalFailureBlockedWork.causeId })
+          .from(externalFailureBlockedWork)
+          .where(eq(externalFailureBlockedWork.workId, effect.id)),
+      ).toEqual([{ causeId: selectedCause?.id }]);
+    } finally {
+      await flushBackgroundWork();
+      send.mockRestore();
+      resetRuntimeConnectionsForTests();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  type ConvertedStart = Awaited<ReturnType<typeof seedConvertedStart>>;
+  function startConverted(
+    starter: PostgresSession,
+    fixture: ConvertedStart,
+    overrides: Pick<
+      Parameters<typeof executeCanonicalFirstStart>[1],
+      "onCommittedFirstStart" | "hooks"
+    > = {},
+  ) {
+    return executeCanonicalFirstStart(starter.db, {
+      task: fixture.task,
+      runtimeId: fixture.runtimeId,
+      coordinatorRoleId: fixture.f.coordinatorRoleId,
+      spawnConfig: { type: "claude", model: "opus" },
+      action: { commandId: crypto.randomUUID() },
+      ingress: "browser",
+      autoResumeOnQuota: false,
+      ...overrides,
+    });
+  }
+
+  it.each(["edit first", "start first"] as const)(
+    "serializes a converted setup pair edit against first-start admission: %s",
+    async (order) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
+      const commands = await import("@/server/runtime/commands");
+      const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+        async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          const command = args[1];
+          if (command.type === "ProviderOp" && command.op.type === "checkBranch")
+            return { ...ack, result: { ok: true, value: { exists: true } } };
+          if (command.type === "ProviderOp" && command.op.type === "branch_rules")
+            return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+          return ack;
+        },
+      );
+      const entered = barrier();
+      const release = barrier();
+      let drained: Promise<void> | undefined;
+      let edited: Promise<void> | undefined;
+      try {
+        const fixture = await seedConvertedStart();
+        const { f, a, b, task } = fixture;
+        const starter = await env.session("converted setup starter");
+        const editor = await env.session("converted setup editor");
+        const patch = {
+          projectId: f.projectId,
+          taskId: task.id,
+          expectedCardChangeSeq: task.cardChangeSeq ?? 0,
+          remoteId: b.id,
+          baseBranch: "other/main",
+          projectSupportsDeliverable: () => true,
+        };
+        // Stop at the durable first-start boundary, before postlude sends.
+        const committed = new Error("test stopped after committed first start");
+        type Hooks = NonNullable<Parameters<typeof executeCanonicalFirstStart>[1]["hooks"]>;
+        const start = (row: typeof task, hooks?: Hooks) =>
+          startConverted(
+            starter,
+            { ...fixture, task: row },
+            {
+              onCommittedFirstStart: () => {
+                throw committed;
+              },
+              hooks,
+            },
+          );
+        const pause = async () => {
+          entered.release();
+          await release.wait;
+        };
+        const launch = start(
+          task,
+          order === "start first" ? { afterStateLock: pause } : { afterPromptPreparation: pause },
+        );
+        drained = Promise.allSettled([launch]).then(() => undefined);
+        await Promise.race([
+          entered.wait,
+          launch.then(() => {
+            throw new Error("Start finished without reaching the race seam");
+          }),
+        ]);
+        if (order === "edit first") {
+          await commitSetupTaskEdit(editor.db, patch);
+          release.release();
+          await expect(launch).rejects.toThrow(/repository.*changed/i);
+          expect((await resolveTaskState(seeder.db, task.id))?.phase).toBe("setup");
+          expect(await seeder.db.select().from(agents).where(eq(agents.taskId, task.id))).toEqual(
+            [],
+          );
+          expect(
+            await seeder.db
+              .select()
+              .from(taskEffects)
+              .where(
+                and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+              ),
+          ).toEqual([]);
+          expect(
+            await seeder.db
+              .select()
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.taskId, task.id)),
+          ).toEqual([]);
+          await expect(start(await saved(task.id))).rejects.toBe(committed);
+        } else {
+          const mutation = commitSetupTaskEdit(editor.db, patch);
+          edited = Promise.allSettled([mutation]).then(() => undefined);
+          await expectRowLockWait(
+            env,
+            editor,
+            starter,
+            { table: "tasks", ids: [task.id] },
+            { operation: mutation },
+          );
+          expect(await saved(task.id)).toMatchObject({ remoteId: a.id, baseBranch: "main" });
+          release.release();
+          await expect(launch).rejects.toBe(committed);
+          await expect(mutation).rejects.toMatchObject({ reason: "not_setup" });
+        }
+        const winner = order === "edit first" ? b : a;
+        expect(await saved(task.id)).toMatchObject({
+          remoteId: winner.id,
+          baseBranch: winner.defaultBranch,
+        });
+        const owners = await seeder.db
+          .select()
+          .from(agents)
+          .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")));
+        expect(owners).toHaveLength(1);
+        expect(owners[0]?.executionRepo).toMatchObject({
+          repoUrl: winner.repoUrl,
+          verifiedOwner: { repositoryId: winner.forgeRepoId },
+        });
+        expect(
+          await seeder.db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+            ),
+        ).toHaveLength(1);
+        expect(
+          await seeder.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(
+              and(
+                eq(pendingAgentInputs.taskId, task.id),
+                eq(pendingAgentInputs.kind, "task_assignment"),
+              ),
+            ),
+        ).toHaveLength(1);
+      } finally {
+        release.release();
+        await Promise.all([drained, edited]);
+        await flushBackgroundWork();
+        send.mockRestore();
+        resetRuntimeConnectionsForTests();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each(["new default", "credential revoked", "send before default switch"] as const)(
+    "rechecks the original pin and credential at the physical spawn boundary: %s",
+    async (change) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
+      const commands = await import("@/server/runtime/commands");
+      const readyToSend = barrier();
+      const allowSend = barrier();
+      const wrote = barrier();
+      const allowCommit = barrier();
+      const sent = vi.fn<(command: RuntimeCommandBody) => void>();
+      const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+        async (...args) => {
+          const command = args[1];
+          if (command.type === "SpawnAgent") {
+            if (!args[6]) throw new Error("Missing physical spawn fence");
+            await runSendBoundary(args, () => {
+              sent(command);
+            });
+            return acceptRuntimeCommand(args[0], command);
+          }
+          const ack = await acceptRuntimeCommand(...args);
+          if (command.type === "ProviderOp" && command.op.type === "checkBranch")
+            return { ...ack, result: { ok: true, value: { exists: true } } };
+          if (command.type === "ProviderOp" && command.op.type === "branch_rules")
+            return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+          return ack;
+        },
+      );
+      let background: Promise<void> | undefined;
+      let written: Promise<void> | undefined;
+      let heldAgent: PostgresSession | undefined;
+      try {
+        const fixture = await seedConvertedStart("main");
+        const { f, a, b, task, credential } = fixture;
+        const starter = await env.session("marked pinned spawn");
+        const writer = await env.session("repository writer at physical spawn");
+        const committed = new Error("test stopped after committed first start");
+        await expect(
+          startConverted(starter, fixture, {
+            onCommittedFirstStart: () => {
+              throw committed;
+            },
+          }),
+        ).rejects.toBe(committed);
+        const [effect] = await seeder.db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+        if (!effect) throw new Error("Missing first-start spawn effect");
+        background = runEffectSweep(starter.db, {
+          effectIds: [effect.id],
+          kinds: ["runtime_spawn"],
+          limit: 1,
+          afterRuntimeDispatchMarked: async (marked) => {
+            expect(marked).toMatchObject({ id: effect.id, attemptState: "dispatched" });
+            readyToSend.release();
+            await allowSend.wait;
+          },
+        }).then((sweep) => {
+          expect(sweep.claimed).toBe(1);
+        });
+        await Promise.race([
+          readyToSend.wait,
+          background.then(() => {
+            throw new Error("No spawn reached the physical fence");
+          }),
+        ]);
+        if (change === "send before default switch") {
+          const [coordinator] = await seeder.db
+            .select({ id: agents.id })
+            .from(agents)
+            .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")));
+          if (!coordinator) throw new Error("Missing first-start owner");
+          heldAgent = await env.session("hold the final agent owner read");
+          await heldAgent.query("BEGIN");
+          await heldAgent.query("SELECT id FROM agents WHERE id=$1 FOR UPDATE", [coordinator.id]);
+          allowSend.release();
+          await expectRowLockWait(
+            env,
+            starter,
+            heldAgent,
+            { table: "agents", ids: [coordinator.id] },
+            {
+              operation: background,
+            },
+          );
+          const write = writer.db.transaction((tx) => setDefaultProjectRemote(tx, b));
+          written = Promise.allSettled([write]).then(() => undefined);
+          await expectRowLockWait(
+            env,
+            writer,
+            starter,
+            { table: "projects", ids: [f.projectId] },
+            {
+              operation: write,
+            },
+          );
+          expect(sent).not.toHaveBeenCalled();
+          await heldAgent.query("COMMIT");
+          heldAgent = undefined;
+          await write;
+        } else {
+          const write = writer.db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, f.accountId, "update");
+            if (change === "new default") await setDefaultProjectRemote(tx, b);
+            else {
+              await tx
+                .update(accountIntegrations)
+                .set({
+                  disabledAt: new Date(),
+                  disabledReason: "revoked",
+                  accessRevision: sql`${accountIntegrations.accessRevision} + 1`,
+                })
+                .where(eq(accountIntegrations.id, credential));
+            }
+            wrote.release();
+            await allowCommit.wait;
+          });
+          written = Promise.allSettled([write]).then(() => undefined);
+          await Promise.race([
+            wrote.wait,
+            write.then(() => {
+              throw new Error("Writer settled before the commit barrier");
+            }),
+          ]);
+          allowSend.release();
+          await expectRowLockWait(
+            env,
+            starter,
+            writer,
+            { table: "accounts", ids: [f.accountId] },
+            {
+              operation: background,
+            },
+          );
+          expect(sent).not.toHaveBeenCalled();
+          allowCommit.release();
+          await write;
+        }
+        await background;
+        if (change !== "credential revoked") {
+          const [current] = await seeder.db
+            .select()
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.id, b.id));
+          expect(current?.isDefault).toBe(true);
+          expect(sent).toHaveBeenCalledTimes(1);
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              repoUrl: a.repoUrl,
+              verifiedOwner: { repositoryId: a.forgeRepoId },
+              worktree: { parentBranch: "main" },
+            },
+          });
+        } else expect(sent).not.toHaveBeenCalled();
+        expect(await saved(task.id)).toMatchObject({ remoteId: a.id, baseBranch: "main" });
+      } finally {
+        allowSend.release();
+        allowCommit.release();
+        await heldAgent?.query("ROLLBACK");
+        await written;
+        await background;
+        await flushBackgroundWork();
+        send.mockRestore();
+        resetRuntimeConnectionsForTests();
+        vi.unstubAllEnvs();
+      }
     },
   );
 
@@ -479,7 +1110,7 @@ describePostgres("setup task owner mutation authority", () => {
     const draft = await browser.createQuick(input);
     const before = await repositoryPreflight(seeder);
     await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [draft.id]);
-    expect((await repositoryPreflight(seeder)).missing_bases).toBe((before.missing_bases ?? 0) + 1);
+    expect((await repositoryPreflight(seeder)).missing_bases).toBe(before.missing_bases + 1);
     await seeder.query("UPDATE project_git_remotes SET default_branch='changed' WHERE id=$1", [
       remote.id,
     ]);
@@ -508,7 +1139,7 @@ describePostgres("setup task owner mutation authority", () => {
       baseBranch: null,
       deliveryCode: "not_required",
     });
-    const linked = await scaffoldTask(seeder.db, {
+    const linked = await scaffoldVerifiedGitTask(seeder.db, {
       accountId: fixture.accountId,
       userId,
       taskStatus: "created",
@@ -639,7 +1270,7 @@ describePostgres("setup task owner mutation authority", () => {
   }, 60_000);
 
   it("refuses a collab start whose prompt predates a plan-approval opt-in, then starts in plan", async () => {
-    const fixture = await seedRaceFixture("collab-start-mode");
+    const fixture = await seedRaceFixture("collab-start-mode", "answer");
     const [direct] = await updateTaskPolicy(seeder.db, fixture.task.id, {
       kind: "collab",
       deliveryCode: "not_required",

@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { z } from "zod";
+import type { GithubAppSettingValue } from "@/server/db/json-types";
 import type { JsonValue } from "@/lib/json-value";
 import { InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { GithubAppCredentials } from "@/server/git/github-app/config";
@@ -17,6 +18,26 @@ export const FAKE_GITHUB_APP_CREDENTIALS: GithubAppCredentials = {
   privateKey: privateKey.export({ type: "pkcs1", format: "pem" }),
   webhookSecret: "webhook-secret",
 };
+
+/** Issuer identity fixture only; the placeholder ciphertext cannot mint tokens. */
+export function fakeStoredGithubApp(createdByUserId: string): GithubAppSettingValue {
+  return {
+    appId: 4242,
+    slug: "unc-test",
+    name: "unc",
+    clientId: "Iv1.test",
+    ownerLogin: "acme",
+    ownerType: "Organization",
+    htmlUrl: "https://github.com/apps/unc-test",
+    permissions: {},
+    events: [],
+    createdByUserId,
+    createdAt: new Date().toISOString(),
+    clientSecretCiphertext: "as1.fake",
+    privateKeyCiphertext: "as1.fake",
+    webhookSecretCiphertext: null,
+  };
+}
 
 export interface FakeInstallation {
   login: string;

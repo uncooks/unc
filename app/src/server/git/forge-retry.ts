@@ -5,6 +5,8 @@ import {
 } from "@/server/engine/chat-failure-copy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry } from "@/server/db/retry";
+import type { Tx } from "@/server/task-state/tx";
 import { describeLockContention } from "@/server/db/error";
 import { forgeHeldCredentialCurrentSql } from "./forge-due-sql";
 import { withProviderSendBinder, type ProviderSendBinder } from "./provider-send-binder";
@@ -35,6 +37,13 @@ import {
 } from "@/server/external-failure";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { registerExternalWorkKind } from "@/server/external-failure/registry";
+import {
+  isRemoteHookFailureCause,
+  isRemoteHookFailureLink,
+  lockRemoteHookFailureOwners,
+  settleOutstandingRemoteHookFailure,
+  unblockRemoteHookFailureOwners,
+} from "./remote-hook-failure-owners";
 import type { RepoProject } from "@/server/engine/repo";
 import { loadProjectHookMode } from "./github-app/project-hook-mode";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
@@ -348,20 +357,18 @@ async function operationAdmission(
   context.pending.set(request, preparing);
   return preparing;
 }
-/**
- * Marks the unit's recorded failure before an optional provider retry; `drop`
- * restores it when the unit commits a result that did not use the retry, so
- * the retry's failure never settles the unit.
- */
-export function forgeDueFailureMark(): { drop(): void } {
+/** Restore the exact provider evidence belonging to a selected fetch. */
+export function captureForgeDueEvidence() {
   const context = scope.getStore();
-  const before = context?.failure;
-  return {
-    drop() {
-      if (!context) return;
-      if (before) context.failure = before;
-      else delete context.failure;
-    },
+  const admission = context?.admission ?? null;
+  const failure = context?.failure;
+  const successes = new Map(context?.successes);
+  return () => {
+    if (!context) return;
+    context.admission = admission;
+    context.successes = new Map(successes);
+    if (failure) context.failure = failure;
+    else delete context.failure;
   };
 }
 
@@ -797,6 +804,7 @@ async function park(
 for (const kind of [...new Set(descriptors.map((d) => d.kind))])
   registerExternalWorkKind(kind, {
     settleOutstanding: async (tx, cause) => {
+      if (isRemoteHookFailureCause(cause)) return settleOutstandingRemoteHookFailure(tx, cause);
       for (const d of descriptors.filter(
         (d) =>
           d.kind === kind &&
@@ -852,9 +860,23 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
         }
       }
     },
-    lockUnblockOwners: lockLinks,
+    lockUnblockOwners: async (tx, links) => {
+      const scalar = await lockLinks(
+        tx,
+        links.filter((link) => !isRemoteHookFailureLink(link)),
+      );
+      const remote = await lockRemoteHookFailureOwners(tx, links.filter(isRemoteHookFailureLink));
+      return {
+        locked: [...scalar.locked, ...remote.locked],
+        skipped: [...scalar.skipped, ...remote.skipped],
+      };
+    },
     unblock: async (tx, links) => {
-      const { locked, skipped } = await lockLinks(tx, links);
+      await unblockRemoteHookFailureOwners(tx, links.filter(isRemoteHookFailureLink));
+      const { locked, skipped } = await lockLinks(
+        tx,
+        links.filter((link) => !isRemoteHookFailureLink(link)),
+      );
       await markUnblockPending(tx, skipped);
       for (const link of locked) {
         const d = descriptor(link.workKind),
@@ -1024,6 +1046,8 @@ type OptionalForgeRead<T> =
 
 interface OptionalForgeReadOptions {
   projectId?: string;
+  /** Retain the caller's authority until the independent cause write or clear commits. */
+  lockCurrent?: (tx: Tx) => Promise<void>;
 }
 
 /**
@@ -1055,14 +1079,31 @@ export async function forgeOptionalReadDetailed<T>(
         : null,
   });
   if (admission.blocked) return { status: "blocked" };
+  const { lockCurrent } = options;
+  // Retry only the database work. A healthy read with no prior cause skips settlement.
+  const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
+    lockCurrent
+      ? withDbRetry(() =>
+          db.transaction(async (tx) => {
+            await lockCurrent(tx);
+            return write(tx);
+          }),
+        )
+      : write(db);
+  let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
-    if (admission.observedFailure) await clearExternalFailureCause(db, admission);
+    if (admission.observedFailure) {
+      guardedSettlement = !!lockCurrent;
+      await settle((tx) => clearExternalFailureCause(tx, admission));
+    }
     return { status: "ok", data: result };
   } catch (error) {
-    if (error instanceof UnsentDispatchContentionError) throw error;
-    if (error instanceof Error)
-      await recordExternalFailure(db, externalFailureReport(admission, error));
+    // A local settlement refusal must propagate without becoming a provider failure.
+    if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
+    if (error instanceof Error) {
+      await settle((tx) => recordExternalFailure(tx, externalFailureReport(admission, error)));
+    }
     if (
       error instanceof ExternalCauseBlockedError ||
       error instanceof ExternalAdmissionSupersededError

@@ -42,19 +42,22 @@ fn set_hook_secret(body: &mut Value, secret: &str) {
     body[field] = json!(secret);
 }
 
-async fn delete_registration_hook(t: &Transport, hook_id: &str) -> Result<()> {
+async fn delete_registration_hook(
+    t: &Transport,
+    hook_id: &str,
+    bound_callback: Option<&str>,
+) -> Result<()> {
+    let path = format!("/hooks/{}", segment(hook_id)?);
+    if let Some(callback) = bound_callback {
+        super::assert_hook_callback(t, &path, callback).await?;
+    }
     let reply = t
-        .request(
-            Method::DELETE,
-            &format!("/hooks/{}", segment(hook_id)?),
-            &[],
-            None,
-            false,
-            None,
-            false,
-        )
+        .request(Method::DELETE, &path, &[], None, false, None, false)
         .await?;
     if reply.status.as_u16() == 404 {
+        if bound_callback.is_some() {
+            return Err(reply.error("ambiguous", "Hook deletion is unconfirmed".into()));
+        }
         return Ok(());
     }
     reply.check()
@@ -62,13 +65,13 @@ async fn delete_registration_hook(t: &Transport, hook_id: &str) -> Result<()> {
 
 async fn cleanup_registration(
     t: &Transport,
-    _webhook_url: &str,
+    bound_callback: Option<&str>,
     hook_id: Option<&str>,
     mut error: ProviderError,
 ) -> ProviderError {
     let cleanup = t.webhook_cleanup();
     let result = match hook_id {
-        Some(id) => delete_registration_hook(&cleanup, id).await,
+        Some(id) => delete_registration_hook(&cleanup, id, bound_callback).await,
         None => {
             tracing::warn!(
                 "webhook create outcome unknown; no owned hook id available for cleanup"
@@ -80,11 +83,20 @@ async fn cleanup_registration(
         }
     };
     if let Err(cleanup_error) = result {
+        if cleanup_error.class == super::HOOK_CALLBACK_MISMATCH {
+            return cleanup_error;
+        }
         let identity = hook_id.unwrap_or("unknown");
         tracing::warn!(
             hook_id = identity,
             "webhook registration cleanup unconfirmed; owned hook requires reconciliation"
         );
+        if bound_callback.is_some() {
+            return ProviderError::class(
+                "ambiguous",
+                "Webhook registration cleanup is unconfirmed",
+            );
+        }
         error.message = format!(
             "{}; webhook cleanup unconfirmed for hook {identity}: {}",
             error.message, cleanup_error.message
@@ -167,6 +179,17 @@ async fn branch_head(t: &Transport, branch: &str) -> Option<String> {
         .as_str()
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
+}
+async fn resolve_branch(t: &Transport, branch: &str) -> Result<String> {
+    let data = t
+        .get(&format!("/repository/branches/{}", segment(branch)?), &[])
+        .await?;
+    if string(&data, "name")? != branch {
+        return Err(ProviderError::invalid(
+            "provider returned a different source branch",
+        ));
+    }
+    super::branch_source_commit(&data["commit"], "id")
 }
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(
@@ -413,6 +436,7 @@ async fn root_listing(
     query: &[(&str, &str)],
     cap: usize,
     over_cap: &str,
+    mut observe: impl FnMut(&Value) -> Result<()>,
 ) -> Result<Vec<Value>> {
     let mut page = 1;
     let mut out = Vec::new();
@@ -427,12 +451,20 @@ async fn root_listing(
         let reply = t
             .request(Method::GET, path, &query, None, true, None, false)
             .await?;
-        let next = reply.next_page()?;
-        out.extend(array(&reply.json()?)?.iter().cloned());
-        if out.len() > cap {
-            return Err(ProviderError::invalid(over_cap));
+        if reply.status.as_u16() != 200 {
+            reply.check()?;
+            return Err(ProviderError::invalid("invalid GitLab listing status"));
         }
-        let Some(next) = next else { return Ok(out) };
+        let next = reply.next_page();
+        let data = reply.json()?;
+        for entry in array(&data)? {
+            if out.len() == cap {
+                return Err(ProviderError::invalid(over_cap));
+            }
+            observe(entry)?;
+            out.push(entry.clone());
+        }
+        let Some(next) = next? else { return Ok(out) };
         page = next;
     }
     Err(ProviderError::invalid(over_cap))
@@ -471,7 +503,71 @@ fn evidenced_member(member: &Value, user_id: &str, mut entry: Value) -> Result<O
     Ok(Some(entry))
 }
 
+const BOT_PROJECT_SCAN_CAP: usize = 10_000;
+const BOT_OBSERVATION_BYTES_CAP: usize = 4 * 1024 * 1024;
+
+struct BotObservations {
+    entries: Vec<Value>,
+    bytes: usize,
+    incomplete: bool,
+}
+
+impl BotObservations {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 2,
+            incomplete: false,
+        }
+    }
+
+    fn observe(&mut self, t: &Transport, project: &Value) -> Result<()> {
+        let observation = match super::pat::direct_gitlab_observation(t, project) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                self.incomplete = true;
+                return Ok(());
+            }
+        };
+        let value = json!(observation);
+        let bytes = value.to_string().len() + usize::from(!self.entries.is_empty());
+        if self.entries.len() >= BOT_PROJECT_SCAN_CAP
+            || self.bytes + bytes > BOT_OBSERVATION_BYTES_CAP
+        {
+            return Err(ProviderError::invalid(
+                "GitLab repository observation limit exceeded",
+            ));
+        }
+        self.bytes += bytes;
+        self.entries.push(value);
+        Ok(())
+    }
+}
+
 async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
+    let mut observations = BotObservations::new();
+    let result = collect_bot_coverage(t, user_id, evidence, &mut observations).await;
+    if observations.entries.is_empty() {
+        return result;
+    }
+    let mut value = result.unwrap_or_else(|error| {
+        let denial = match super::pat::Denial::transport(error) {
+            super::pat::Denial::Transient => super::pat::Denial::Transient,
+            _ => super::pat::Denial::Unverified,
+        };
+        denial.value()
+    });
+    value["repositoryObservations"] = json!(observations.entries);
+    Ok(value)
+}
+
+async fn collect_bot_coverage(
+    t: &Transport,
+    user_id: &str,
+    evidence: bool,
+    observations: &mut BotObservations,
+) -> Result<Value> {
     let user = numeric(user_id)?;
     let proof = if evidence {
         let (expiry, can_push) = super::pat::gitlab_token(t, user_id)
@@ -497,6 +593,7 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
         ],
         2000,
         "the bot can see more than 2000 groups",
+        |_| Ok(()),
     )
     .await?;
     let groups = groups
@@ -543,10 +640,22 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
             ("order_by", "id"),
             ("sort", "asc"),
         ],
-        10000,
+        BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
+        |project| {
+            if evidence {
+                observations.observe(t, project)
+            } else {
+                Ok(())
+            }
+        },
     )
     .await?;
+    if observations.incomplete {
+        return Err(ProviderError::invalid(
+            "cannot verify direct bot repository routes",
+        ));
+    }
     let projects = projects
         .into_iter()
         .filter(|p| !p["permissions"]["project_access"].is_null());
@@ -846,11 +955,17 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
-        } => Ok(
-            super::pat::gitlab(t, expected_repository_id.as_deref(), bot.as_ref())
-                .await
-                .unwrap_or_else(super::pat::Denial::value),
-        ),
+        } => {
+            let mut observed = None;
+            let result = super::pat::gitlab(
+                t,
+                expected_repository_id.as_deref(),
+                bot.as_ref(),
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
             expected_repository_id: Some(_),
         } => Err(ProviderError::invalid("unsupported probe")),
@@ -890,28 +1005,36 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            // Project metadata can be visible even when the Repository feature is hidden.
-            if res.status.as_u16() == 404
-                && (bound.is_none()
-                    || (!res.truncated
-                        && serde_json::from_slice::<Value>(&res.bytes)
-                            .is_ok_and(|body| body["message"] == "404 Branch Not Found")))
-            {
+            if super::branch_is_missing(&res, bound.is_some(), "404 Branch Not Found") {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
+            if bound.is_some() {
+                super::verify_branch(res, &branch, "id")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
+            // Resolve an explicit source by literal branch name, not GitLab's
+            // generic create ref, which can also name a commit or tag.
+            let source = if let Some(branch) = base_sha_or_ref
+                .strip_prefix("refs/heads/")
+                .filter(|_| bound.is_some())
+            {
+                resolve_branch(t, branch).await?
+            } else {
+                base_sha_or_ref
+            };
             let data = t
                 .json(
                     Method::POST,
                     "/repository/branches",
                     &[],
-                    Some(json!({"branch":branch_name,"ref":base_sha_or_ref})),
+                    Some(json!({"branch":branch_name,"ref":source})),
                 )
                 .await?;
             Ok(json!({"branchName":string(&data,"name")?,"tipSha":string(&data["commit"],"id")?}))
@@ -922,6 +1045,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             signing_secret,
             defer_activation,
             registration_id,
+            ..
         } => {
             register_hook_secret(&secret)?;
             if let Some(signing) = &signing_secret {
@@ -934,6 +1058,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Ok(json!({"id":id(&data, "id")?}));
             };
             let mut body = hook_body(webhook_url.clone());
+            let bound_callback = bound.is_some().then_some(webhook_url.as_str());
             for event in HOOK_EVENTS {
                 body[*event] = json!(false);
             }
@@ -944,11 +1069,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             let created = t.json(Method::POST, "/hooks", &[], Some(body)).await;
             let data = match created {
                 Ok(data) => data,
-                Err(error) => return Err(cleanup_registration(t, &webhook_url, None, error).await),
+                Err(error) => {
+                    return Err(cleanup_registration(t, bound_callback, None, error).await)
+                }
             };
             let hook_id = match id(&data, "id") {
                 Ok(id) => id,
-                Err(error) => return Err(cleanup_registration(t, &webhook_url, None, error).await),
+                Err(error) => {
+                    return Err(cleanup_registration(t, bound_callback, None, error).await)
+                }
             };
             // A disabled candidate cannot emit events when a feature flag discards its key.
             let signed = data["signing_token_present"].as_bool() == Some(true);
@@ -956,7 +1085,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 return Ok(json!({"id":hook_id,"signed":signed,"pendingActivation":true}));
             }
             let selected_secret = if signed { &signing_secret } else { &secret };
-            let registration = async {
+            let registration: Result<Value> = async {
                 let path = format!("/hooks/{}", segment(&hook_id)?);
                 if !signed {
                     let mut body = hook_body(webhook_url.clone());
@@ -964,32 +1093,44 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                         body[*event] = json!(false);
                     }
                     set_hook_secret(&mut body, selected_secret);
+                    if let Some(callback) = bound_callback {
+                        super::assert_hook_callback(t, &path, callback).await?;
+                    }
                     t.json(Method::PUT, &path, &[], Some(body)).await?;
                 }
                 let mut body = hook_body(webhook_url.clone());
                 set_hook_secret(&mut body, selected_secret);
+                if let Some(callback) = bound_callback {
+                    super::assert_hook_callback(t, &path, callback).await?;
+                }
                 t.json(Method::PUT, &path, &[], Some(body)).await?;
                 Ok(json!({"id":hook_id,"signed":signed}))
             }
             .await;
             match registration {
                 Ok(value) => Ok(value),
+                Err(error) if error.class == super::HOOK_CALLBACK_MISMATCH => Err(error),
                 Err(error) => {
-                    Err(cleanup_registration(t, &webhook_url, Some(&hook_id), error).await)
+                    Err(cleanup_registration(t, bound_callback, Some(&hook_id), error).await)
                 }
             }
         }
         FindWebhookRegistration {
             registration_id,
             webhook_url,
+            ..
         } => {
             let marker = format!("unc-registration:{registration_id}");
             let hooks = paged(t, "/hooks", &[("per_page", "100")], None, MAX_PAGES).await?;
             let mut owned = None;
             for hook in hooks {
-                if hook["name"].as_str() != Some(&marker)
-                    || hook["url"].as_str() != Some(&webhook_url)
-                {
+                if hook["name"].as_str() != Some(&marker) {
+                    continue;
+                }
+                if hook["url"].as_str() != Some(&webhook_url) {
+                    if bound.is_some() {
+                        return Err(super::hook_callback_mismatch());
+                    }
                     continue;
                 }
                 if owned.is_some() {
@@ -1003,6 +1144,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         UpdateWebhookEvents {
             webhook_id,
+            webhook_url,
             secret,
             disabled,
             ..
@@ -1012,8 +1154,13 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             }
             register_hook_secret(&secret)?;
             let path = format!("/hooks/{}", segment(&webhook_id)?);
-            let hook = t.get(&path, &[]).await?;
-            let mut body = hook_body(string(&hook, "url")?);
+            let mut body = if bound.is_some() {
+                super::assert_hook_callback(t, &path, &webhook_url).await?;
+                hook_body(webhook_url)
+            } else {
+                let hook = t.get(&path, &[]).await?;
+                hook_body(string(&hook, "url")?)
+            };
             if disabled == Some(true) {
                 for event in HOOK_EVENTS {
                     body[*event] = json!(false);
@@ -1023,17 +1170,15 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             t.json(Method::PUT, &path, &[], Some(body)).await?;
             Ok(Value::Null)
         }
-        DeleteWebhook { webhook_id } => {
+        DeleteWebhook {
+            webhook_id, url, ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, url.as_deref().unwrap_or_default()).await?;
+            }
             let res = t
-                .request(
-                    Method::DELETE,
-                    &format!("/hooks/{}", segment(&webhook_id)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
+                .request(Method::DELETE, &path, &[], None, false, None, false)
                 .await?;
             if res.status.as_u16() == 404 {
                 return Err(res.error(
@@ -1046,10 +1191,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         ListRepoFiles { r#ref, .. } => {
             let r#ref = if bound.is_some() {
-                let branch = t
-                    .get(&format!("/repository/branches/{}", segment(&r#ref)?), &[])
-                    .await?;
-                super::routing::sha(&branch["commit"]["id"])?
+                resolve_branch(t, &r#ref).await?
             } else {
                 r#ref
             };

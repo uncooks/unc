@@ -9,6 +9,11 @@ import {
   providerOperationSchema,
   providerOpErrorSchema,
   providerOpResultSchemas,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  HOOK_CALLBACK_MISMATCH,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -541,6 +546,89 @@ describe("secret-consuming runtime operation schemas", () => {
       expect(result.safeParse({ ok: true, value: invalid }).success).toBe(false);
   });
 
+  it("preserves exact repository observations on PAT denials without granting write access", () => {
+    const schema = providerOpResultSchemas.verifyGitPatRepository;
+    const repositoryObservation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example:8443/Team/Nested/Repo",
+    };
+    for (const denial of [
+      { denied: "write_denied" },
+      { denied: "repository_identity_mismatch" },
+      { denied: "transient" },
+      { denied: "membership_expired", repoId: "18", membershipExpiresAt: "2020-12-01T00:00:00Z" },
+    ]) {
+      const value = { ...denial, repositoryObservation };
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    }
+    for (const malformed of [
+      { ...repositoryObservation, token: "unexpected" },
+      { ...repositoryObservation, gitProvider: "other" },
+      { ...repositoryObservation, repoId: "0" },
+      { ...repositoryObservation, repoUrl: "é".repeat(2049) },
+      { ...repositoryObservation, repoUrl: undefined },
+    ]) {
+      expect(
+        schema.safeParse({
+          ok: true,
+          value: { denied: "repository_identity_mismatch", repositoryObservation: malformed },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("distinguishes an attested probe, a denied probe and a bare provider error", () => {
+    const schema = providerOpResultSchemas.probe;
+    const route = { gitProvider: "github", repoUrl: "https://github.com/Owner/Repo", repoId: "18" };
+    const allowed = { ...route, repoId: "17", defaultBranch: "main" };
+    const denied = { denied: "repository_identity_mismatch", repositoryObservation: route };
+    for (const value of [allowed, denied, { denied: "transient" }, { denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    expect(schema.safeParse({ ok: true, value: { ...allowed, repoId: null } }).success).toBe(false);
+    expect(schema.safeParse({ ok: true, value: { ...allowed, ...denied } }).success).toBe(false);
+    expect(
+      schema.safeParse({
+        ok: false,
+        error: {
+          class: "repository_identity_mismatch",
+          message: "Repository identity mismatch",
+          repositoryObservation: route,
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps denied bot inventories separate from complete coverage", () => {
+    const schema = providerOpResultSchemas.gitlabBotCoverage;
+    const observation = {
+      gitProvider: "gitlab",
+      repoId: "18",
+      repoUrl: "https://gitlab.example/Team/Repo",
+    };
+    const repositoryObservations = [observation];
+    const allowed = { ...samples.gitlabBotCoverage[1], repositoryObservations };
+    const denied = { denied: "transient", repositoryObservations };
+    for (const value of [allowed, denied, { ...denied, denied: "unverified" }])
+      expect(schema.parse({ ok: true, value })).toEqual({ ok: true, value });
+    for (const value of [
+      { ...denied, memberships: [] },
+      { ...denied, writeEvidence: { canPush: true, tokenExpiresAt: null } },
+      { ...denied, repositoryObservations: [] },
+      { ...denied, repositoryObservations: undefined },
+      { ...denied, repositoryObservations: [{ ...observation, gitProvider: "github" }] },
+      { ...denied, repositoryObservations: Array.from({ length: 10_001 }, () => observation) },
+      {
+        ...denied,
+        repositoryObservations: Array.from({ length: 1050 }, () => ({
+          ...observation,
+          repoUrl: observation.repoUrl.padEnd(4096, "a"),
+        })),
+      },
+    ])
+      expect(schema.safeParse({ ok: true, value }).success).toBe(false);
+  });
+
   it("requires an immutable repository id for publication operations", () => {
     for (const type of ["findPullRequests", "createPullRequest", "updatePullRequest"] as const) {
       const [op] = samples[type];
@@ -659,6 +747,51 @@ describe("secret-consuming runtime operation schemas", () => {
         .success,
     ).toBe(false);
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
+  });
+
+  it.each([
+    [samples.checkBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.pushBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.listRepoFiles[0], REPOSITORY_EDITOR_READS_CAPABILITY],
+  ] as const)(
+    "keeps %j legacy omission distinct from an explicit repository ID",
+    (op, capability) => {
+      const command = providerCommand(op);
+      expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+      expect(providerOperationCapability(op)).toBeUndefined();
+
+      const bound = { ...op, expectedRepositoryId: "12345678901234567890" };
+      expect(runtimeCommandBodySchema.parse({ ...command, op: bound })).toEqual({
+        ...command,
+        op: bound,
+      });
+      expect(providerOperationCapability(bound)).toBe(capability);
+
+      for (const id of [null, 1, "", "0", "01", "-1", "1\n", "1".repeat(21)]) {
+        expect(
+          runtimeCommandBodySchema.safeParse({
+            ...command,
+            op: { ...op, expectedRepositoryId: id },
+          }).success,
+        ).toBe(false);
+      }
+    },
+  );
+
+  it("admits a full-length literal branch ref only with an immutable repository ID", () => {
+    const source = `refs/heads/${"a".repeat(256)}`;
+    const op = { ...samples.pushBranch[0], baseShaOrRef: source };
+    expect(providerOperationSchema.safeParse(op).success).toBe(false);
+    expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: "7" }).success).toBe(
+      true,
+    );
+    expect(
+      providerOperationSchema.safeParse({
+        ...op,
+        expectedRepositoryId: "7",
+        baseShaOrRef: "b".repeat(267),
+      }).success,
+    ).toBe(false);
   });
 
   it("validates OAuth refresh envelopes and bounded result classes", () => {
@@ -978,7 +1111,65 @@ describe("credential failure and fork capture protocol", () => {
   });
 });
 
-describe("webhook deletion protocol", () => {
+describe("repository-bound webhook protocol", () => {
+  const url = "https://unc.example.test/api/webhooks/project/remote";
+
+  it.each([
+    samples.registerWebhook[0],
+    samples.findWebhookRegistration[0],
+    samples.updateWebhookEvents[0],
+    samples.deleteWebhook[0],
+  ])("validates the repository ID and gates only the bound $type", (legacy) => {
+    const op = {
+      ...legacy,
+      expectedRepositoryId: "12345678901234567890",
+      ...(legacy.type === "deleteWebhook" ? { url } : {}),
+    };
+    expect(providerOperationSchema.parse(op)).toEqual(op);
+    expect(providerOperationCapability(providerOperationSchema.parse(op))).toBe(
+      REPOSITORY_BOUND_HOOKS_CAPABILITY,
+    );
+    expect(providerOperationSchema.parse(legacy)).toEqual(legacy);
+    expect(providerOperationCapability(legacy)).toBeUndefined();
+    for (const id of ["", "0", "01", "-1", "1/path", "1\n", "1".repeat(21), 1, null])
+      expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
+        false,
+      );
+  });
+
+  it("requires the frozen callback for bound deletes", () => {
+    for (const callback of [undefined, null, "", "not a URL"])
+      expect(
+        runtimeCommandBodySchema.safeParse({
+          type: "ProviderOp",
+          provider: "github",
+          repoUrl: "https://github.com/o/r",
+          token: TEST_SEALED_ENVELOPE,
+          authScheme: "github_token",
+          deadlineMs: 10000,
+          op: {
+            ...samples.deleteWebhook[0],
+            expectedRepositoryId: "7",
+            url: callback,
+          },
+        }).success,
+      ).toBe(false);
+  });
+
+  it("preserves stable manual outcomes and distinguishes pre-mutation timeouts", () => {
+    for (const error of [
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
+      { class: "invalid", message: HOOK_CALLBACK_MISMATCH },
+      { class: "deadline", message: "Repository binding deadline elapsed", unsent: true },
+      { class: "ambiguous", message: "Hook mutation outcome is unconfirmed" },
+    ]) {
+      const result = { ok: false, error };
+      expect(providerOpResultSchemas.registerWebhook.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.updateWebhookEvents.parse(result)).toEqual(result);
+      expect(providerOpResultSchemas.deleteWebhook.parse(result)).toEqual(result);
+    }
+  });
+
   it("accepts legacy null and the provider's missing-hook marker", () => {
     for (const value of [null, {}, { notFound: true }, { notFound: false }])
       expect(providerOpResultSchemas.deleteWebhook.parse({ ok: true, value })).toEqual({

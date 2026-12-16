@@ -71,18 +71,27 @@ impl SessionHints {
         Ok(Self { repo, cwd, route })
     }
 
+    pub(super) fn check_live(
+        &self,
+        binding: Option<&repo::RepoBinding>,
+        cwd: Option<&Path>,
+    ) -> Result<()> {
+        self.check_address(
+            binding.map(session_repo).as_ref(),
+            cwd.and_then(Path::to_str),
+        )
+    }
+
     pub(super) fn check(&self, execution: &SessionExecution) -> Result<()> {
-        if self.matches(execution) {
-            Ok(())
-        } else {
-            Err(RuntimeError::Other(
-                "session address does not match execution".into(),
-            ))
-        }
+        self.check_address(execution.repo.as_ref(), execution.cwd.as_deref())
     }
 
     fn matches(&self, execution: &SessionExecution) -> bool {
-        let repo_matches = match (&self.repo, &self.route, &execution.repo) {
+        self.check(execution).is_ok()
+    }
+
+    fn check_address(&self, repo: Option<&SessionRepo>, cwd: Option<&str>) -> Result<()> {
+        let repo_matches = match (&self.repo, &self.route, repo) {
             (Some(expected), _, Some(actual)) => expected == actual,
             (None, Some(route), Some(actual)) => {
                 let owner = VerifiedRepoOwner {
@@ -95,11 +104,13 @@ impl SessionHints {
             (None, None, _) => true,
             (_, _, None) => false,
         };
-        repo_matches
-            && self
-                .cwd
-                .as_ref()
-                .is_none_or(|p| execution.cwd.as_ref() == Some(p))
+        if repo_matches && self.cwd.as_deref().is_none_or(|p| cwd == Some(p)) {
+            Ok(())
+        } else {
+            Err(RuntimeError::Other(
+                "session address does not match execution".into(),
+            ))
+        }
     }
 }
 
@@ -378,6 +389,42 @@ impl RuntimeEngine {
         Err(ambiguous_cwd())
     }
 
+    /// Legacy removals may use the original session journal as independent
+    /// proof. Never backfill repository identity from the caller or current origin.
+    pub(super) async fn cleanup_session_repo(
+        &self,
+        key: &CleanupExecutionKey,
+        cwd: &Path,
+    ) -> Result<SessionRepo> {
+        let store = self.signal_tx.durable_store().ok_or_else(ambiguous_cwd)?;
+        let mut repo = None;
+        for execution in [
+            store
+                .session_locator(key.agent_id.0.clone())
+                .await?
+                .and_then(|l| l.execution),
+            store.session_execution(key.agent_id.0.clone()).await?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if Some(execution.key.generation) != key.execution_generation
+                || Some(execution.key.incarnation) != key.spawn_incarnation_id
+            {
+                continue;
+            }
+            if execution.cwd.as_deref() != cwd.to_str() {
+                return Err(ambiguous_cwd());
+            }
+            let candidate = execution.repo.ok_or_else(ambiguous_cwd)?;
+            if repo.as_ref().is_some_and(|prior| prior != &candidate) {
+                return Err(ambiguous_cwd());
+            }
+            repo = Some(candidate);
+        }
+        repo.ok_or_else(ambiguous_cwd)
+    }
+
     /// Return the exact prior execution that witnesses a replacement. The
     /// caller holds the workspace reservation and physical store lock.
     pub(super) async fn persist_owned_session_before_replacement(
@@ -449,19 +496,19 @@ impl RuntimeEngine {
             if let Some(binding) = binding {
                 let stores = engine.repo_store()?;
                 let resolved = stores.lookup(&binding)?.ok_or_else(ambiguous_cwd)?;
-                if resolved.layout().worktree_path(&agent)? != cwd {
+                if resolved.layout().worktree_path(&agent)?.as_os_str() != cwd.as_os_str() {
                     return Err(ambiguous_cwd());
                 }
                 stores.verify_workspace(&resolved, &cwd)?;
             } else {
                 let relative = Path::new(&agent).join("scratch");
-                if roots.agents.path().join(&relative) != cwd
+                if roots.agents.path().join(&relative).as_os_str() != cwd.as_os_str()
                     || !roots.agents.is_directory(&relative)?
                 {
                     return Err(ambiguous_cwd());
                 }
             }
-            if cwd.canonicalize().ok().as_ref() != Some(&cwd) {
+            if cwd.canonicalize().ok().as_deref().map(Path::as_os_str) != Some(cwd.as_os_str()) {
                 return Err(ambiguous_cwd());
             }
             Ok(cwd)
@@ -850,7 +897,7 @@ mod tests {
             .exited_export_metadata(&f.agent, engine.cleanup_roots.as_ref().unwrap())
             .await
             .unwrap();
-        assert_eq!(metadata.worktree, Some(cwd));
+        assert_eq!(metadata.execution.unwrap().cwd.as_deref(), cwd.to_str());
         engine
             .handle_command_with_id(f.command("task"), Some("invalidation"))
             .await

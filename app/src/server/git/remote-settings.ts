@@ -1,3 +1,4 @@
+import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { TRPCError } from "@trpc/server";
@@ -14,72 +15,23 @@ import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-l
 import type { Tx } from "@/server/task-state/tx";
 import { outstandingTaskWork } from "./backfill-evidence";
 import { pendingWork } from "./backfill-fence";
-import { digest, matchesClone } from "./legacy-authority";
+import { matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
 import { effectiveGitRepoUrl } from "./repo-url";
 import { remoteConnections } from "./remote-connection";
+import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
 
-export function stale(): never {
-  throw new TRPCError({
-    code: "CONFLICT",
-    message: "Repository setup changed. Reload and verify again.",
-  });
-}
-
-export async function lockRemoteSettings(
-  tx: Tx,
-  owner: { accountId: string; projectId: string },
-  expected?: string,
-) {
-  const [project] = await tx
-    .select()
-    .from(projects)
-    .where(
-      and(
-        eq(projects.id, owner.projectId),
-        eq(projects.accountId, owner.accountId),
-        isNull(projects.canvasDeletionStartedAt),
-      ),
-    )
-    .for("update");
-  if (!project) throw new TRPCError({ code: "NOT_FOUND" });
-  const rows = await tx
-    .select()
-    .from(remotes)
-    .where(and(eq(remotes.accountId, owner.accountId), eq(remotes.projectId, owner.projectId)))
-    .orderBy(remotes.id)
-    .for("update");
-  const version = settingsVersion(owner.projectId, rows);
-  if (expected !== undefined && version !== expected) stale();
-  return {
-    project,
-    rows: rows.filter((r) => r.state !== "retired"),
-    history: rows.filter((r) => r.state === "retired"),
-    version,
-  };
-}
+export { lockRemoteSettings, stale } from "./remote-settings-lock";
 
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
 
-// Tombstones advance the version even on an empty → attached → empty round trip.
-function settingsVersion(projectId: string, rows: Remote[]) {
-  return digest([
-    projectId,
-    rows.map((r) => [
-      r.id,
-      r.name,
-      r.state,
-      r.isDefault,
-      r.defaultBranch,
-      r.repoUrl,
-      r.forgeRepoId,
-      r.updatedAt,
-    ]),
-  ]);
-}
-
-export async function remoteViews(tx: Tx, accountId: string, projectId?: string) {
+export async function remoteViews(
+  tx: Tx,
+  accountId: string,
+  allowRecovery: boolean,
+  projectId?: string,
+) {
   const owners = await tx
     .select({ id: projects.id, slug: projects.slug })
     .from(projects)
@@ -120,8 +72,8 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
       slug: project.slug,
       version: settingsVersion(project.id, all),
       defaultRemoteId: active.find((r) => r.isDefault)?.id ?? null,
-      remotes: active.map(
-        ({
+      remotes: active.map((remote) => {
+        const {
           id,
           name,
           repoUrl,
@@ -131,7 +83,10 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
           defaultBranch,
           state,
           isDefault,
-        }) => ({
+        } = remote;
+        const conflicted = remote.repositoryConflictRevision !== null;
+        const connection = byId.get(id) ?? null;
+        return {
           id,
           name,
           repoUrl,
@@ -141,9 +96,14 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
           defaultBranch,
           state,
           isDefault,
-          connection: byId.get(id) ?? null,
-        }),
-      ),
+          conflicted,
+          recoveryVersion: allowRecovery ? recoveryVersion(remote) : null,
+          connection:
+            conflicted && connection
+              ? { ...connection, ready: false, sshReady: false }
+              : connection,
+        };
+      }),
     };
   });
 }

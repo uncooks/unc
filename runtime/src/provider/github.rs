@@ -105,7 +105,7 @@ fn base_branch_moved(res: &Reply) -> bool {
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(&t.get(&format!("/pulls/{number}"), &[]).await?, false)
 }
-async fn resolve(t: &Transport, value: &str) -> Result<String> {
+async fn resolve(t: &Transport, value: &str, exact_branch: bool) -> Result<String> {
     if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(value.to_ascii_lowercase());
     }
@@ -121,6 +121,14 @@ async fn resolve(t: &Transport, value: &str) -> Result<String> {
         return Err(ProviderError::invalid(
             "reference does not point to a commit",
         ));
+    }
+    if exact_branch {
+        if string(&data, "ref")? != value {
+            return Err(ProviderError::invalid(
+                "provider returned a different source branch",
+            ));
+        }
+        return super::branch_source_commit(&data["object"], "sha");
     }
     string(&data["object"], "sha")
 }
@@ -301,32 +309,56 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             bot: None,
             expected_repository_id,
-        } => Ok(super::pat::github(
-            t,
-            expected_repository_id.as_deref(),
-            super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
-        )
-        .await
-        .unwrap_or_else(super::pat::Denial::value)),
+        } => {
+            let mut observed = None;
+            let result = super::pat::github(
+                t,
+                expected_repository_id.as_deref(),
+                super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
-            expected_repository_id,
+            expected_repository_id: Some(expected),
+        } => {
+            use super::pat::{denied_value, verified_repository, Denial};
+            let reply = t
+                .request(Method::GET, "", &[], None, false, None, false)
+                .await?;
+            if reply.status.as_u16() != 200 {
+                reply.check()?;
+                return Ok(Denial::Unverified.value());
+            }
+            let data = reply.json()?;
+            let mut observed = None;
+            let (repo_id, repo_url) = match verified_repository(
+                t,
+                &data,
+                Some(&expected),
+                "html_url",
+                "full_name",
+                &mut observed,
+            ) {
+                Ok(route) => route,
+                Err(denial) => return Ok(denied_value(denial, observed)),
+            };
+            let Ok(default_branch) = string(&data, "default_branch") else {
+                return Ok(denied_value(Denial::Unverified, observed));
+            };
+            if data["archived"] != false || data["disabled"] != false {
+                return Ok(denied_value(Denial::Unverified, observed));
+            }
+            Ok(json!({
+                "gitProvider":"github", "defaultBranch":default_branch, "repoId":repo_id,
+                "repoUrl":repo_url
+            }))
+        }
+        Probe {
+            expected_repository_id: None,
         } => {
             let data = t.get("", &[]).await?;
-            if let Some(expected) = expected_repository_id {
-                if data["archived"] != false
-                    || data["disabled"] != false
-                    || super::pat::verified_repository(
-                        t,
-                        &data,
-                        Some(&expected),
-                        "html_url",
-                        "full_name",
-                    )
-                    .is_err()
-                {
-                    return Err(ProviderError::invalid("repository write access unverified"));
-                }
-            }
             Ok(
                 json!({"gitProvider":"github","defaultBranch":string(&data,"default_branch")?,"repoId":repository_id(&data)?}),
             )
@@ -357,17 +389,26 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if response.status.as_u16() == 404 {
+            if super::branch_is_missing(&response, bound.is_some(), "Branch not found") {
+                // Private repository access loss can also produce a 404.
+                if bound.is_some() {
+                    array(&t.get("/branches", &[("per_page", "1")]).await?)?;
+                }
                 return Ok(json!({"exists":false}));
             }
             response.check()?;
+            if bound.is_some() {
+                super::verify_branch(response, &branch, "sha")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
-            let sha = resolve(t, &base_sha_or_ref).await?;
+            let exact_branch = bound.is_some() && base_sha_or_ref.starts_with("refs/heads/");
+            let sha = resolve(t, &base_sha_or_ref, exact_branch).await?;
             t.json(
                 Method::POST,
                 "/git/refs",
@@ -385,41 +426,49 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             let data=t.json(Method::POST,"/hooks",&[],Some(json!({"config":{"url":webhook_url,"content_type":"json","secret":secret},"events":HOOK_EVENTS,"active":true}))).await?;
             Ok(json!({"id":id(&data,"id")?}))
         }
-        UpdateWebhookEvents { webhook_id, .. } => {
+        UpdateWebhookEvents {
+            webhook_id,
+            webhook_url,
+            ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, &webhook_url).await?;
+            }
             t.json(
                 Method::PATCH,
-                &format!("/hooks/{}", segment(&webhook_id)?),
+                &path,
                 &[],
                 Some(json!({"add_events":HOOK_EVENTS})),
             )
             .await?;
             Ok(Value::Null)
         }
-        DeleteWebhook { webhook_id } => {
+        DeleteWebhook {
+            webhook_id, url, ..
+        } => {
+            let path = format!("/hooks/{}", segment(&webhook_id)?);
+            if bound.is_some() {
+                super::assert_hook_callback(t, &path, url.as_deref().unwrap_or_default()).await?;
+            }
             let res = t
-                .request(
-                    Method::DELETE,
-                    &format!("/hooks/{}", segment(&webhook_id)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
+                .request(Method::DELETE, &path, &[], None, false, None, false)
                 .await?;
             if res.status.as_u16() == 404 {
+                if bound.is_some() {
+                    return Err(res.error("ambiguous", "Hook deletion is unconfirmed".into()));
+                }
                 return Ok(json!({"notFound":true}));
             }
             res.check()?;
             Ok(Value::Null)
         }
         ListRepoFiles { r#ref, .. } => {
-            let r#ref = if bound.is_some() {
-                format!("refs/heads/{}", r#ref)
+            let sha = if bound.is_some() {
+                resolve(t, &format!("refs/heads/{}", r#ref), true).await?
             } else {
-                r#ref
+                resolve(t, &r#ref, false).await?
             };
-            let sha = resolve(t, &r#ref).await?;
             let data = t
                 .get(
                     &format!("/git/trees/{}", segment(&sha)?),

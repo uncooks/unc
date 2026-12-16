@@ -1,4 +1,14 @@
 import { refreshBranchRules, refreshProjectBranchRules } from "@/server/git/branch-rules";
+import {
+  assertRemoteBranchRules,
+  refreshRemoteBranchRules,
+  refreshRemoteSettingsBranchRules,
+} from "@/server/git/remote-branch-rules";
+import { remoteConnections, requireRemoteSelection } from "@/server/git/remote-connection";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { checkBranchExists } from "@/server/git/validate-project-credentials";
 import { ensureBaseBranchAvailable } from "@/server/engine/runtime-pinning";
@@ -21,7 +31,14 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { formatConnectionLabel, NOT_CONNECTED_LABEL } from "@/lib/connection-label";
 import { canCreateCodeDeliverable } from "@/lib/task-ui-capabilities";
-import { accountIntegrations, projects, projectBranchRules } from "@/server/db/schema";
+import {
+  accountIntegrations,
+  projects,
+  projectBranchRules,
+  projectGitRemotes,
+  remoteBranchRules,
+  secrets,
+} from "@/server/db/schema";
 import { projectRepoSelection } from "@/server/engine/repo";
 import {
   connectionReadySql,
@@ -85,7 +102,10 @@ import { GithubAppApiError } from "@/server/git/github-app/client";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { GITHUB_APP_DEFAULT_PERMISSIONS } from "@/server/git/github-app/manifest";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
-import { GITHUB_APP_ADMINISTRATION_READ_MESSAGE } from "@/lib/connection-label";
+import {
+  GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
+  GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
+} from "@/lib/connection-label";
 
 const ACCOUNT = "conn-account";
 const PROJECT = "conn-project";
@@ -1254,5 +1274,363 @@ describe("signed-commit readiness", () => {
       requiresSignedCommits: null,
     });
     expect((await outcome()).ready).toBe(true);
+  });
+});
+
+describe("remote signed-commit readiness", () => {
+  const first = { accountId: ACCOUNT, projectId: PROJECT, remoteId: "branch-r1" };
+  const second = { accountId: ACCOUNT, projectId: PROJECT, remoteId: "branch-r2" };
+  const installation = "remote-branch-app";
+  const sibling = "https://github.com/acme/sibling";
+
+  beforeEach(async () => {
+    uninstallFakeCoverage();
+    await db.insert(projectGitRemotes).values([
+      {
+        id: first.remoteId,
+        accountId: ACCOUNT,
+        projectId: PROJECT,
+        ...repositoryCoordinates(REPO),
+        name: "origin",
+        forgeRepoId: "7",
+        defaultBranch: "main",
+        state: "attached",
+        isDefault: true,
+      },
+      {
+        id: second.remoteId,
+        accountId: ACCOUNT,
+        projectId: PROJECT,
+        ...repositoryCoordinates(sibling),
+        name: "sibling",
+        forgeRepoId: "8",
+        defaultBranch: "main",
+        state: "attached",
+      },
+    ]);
+    await db.insert(accountIntegrations).values({
+      id: installation,
+      accountId: ACCOUNT,
+      provider: "github_app",
+      externalId: "42",
+      displayName: "Branch App",
+      accessMode: "all_projects",
+      coverage: [
+        { repoId: "7", fullName: "acme/platform", key: "acme/platform" },
+        { repoId: "8", fullName: "acme/sibling", key: "acme/sibling" },
+      ],
+      config: {
+        targetLogin: "acme",
+        targetType: "Organization",
+        repositorySelection: "all",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+        },
+      },
+    });
+  });
+
+  it("isolates identical branch names, follows explicit remotes through a default switch, and refreshes slash bases", async () => {
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockImplementation(function (this: RuntimeGitProvider) {
+        return Promise.resolve({ requiresSignedCommits: this.repository.forgeRepoId === "7" });
+      });
+    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+    expect(await refreshRemoteBranchRules(db, second)).toBe(false);
+    await db.transaction((tx) => setDefaultProjectRemote(tx, { ...second, id: second.remoteId }));
+
+    expect(await remoteConnections(db, [first, second])).toMatchObject([
+      { ready: false, sshReady: false, branchRules: true },
+      { ready: true, sshReady: true, branchRules: false },
+    ]);
+    expect((await requireRemoteSelection(db, first)).anchor.forgeRepoId).toBe("7");
+
+    await expect(assertRemoteBranchRules(db, first, " release/v2 ")).rejects.toThrow(
+      'Branch "release/v2" requires signed commits',
+    );
+    await expect(assertRemoteBranchRules(db, second, "release/other")).resolves.toBeUndefined();
+    rules.mockClear();
+    await refreshRemoteSettingsBranchRules(db, first);
+    expect(rules.mock.calls).toEqual([["main"], ["release/v2"]]);
+
+    rules.mockResolvedValue({ requiresSignedCommits: false });
+    await refreshRemoteSettingsBranchRules(db, first);
+    expect(await remoteConnections(db, [first])).toMatchObject([{ ready: true, warnings: [] }]);
+    expect(await db.select().from(projectBranchRules)).toEqual([]);
+  });
+
+  it("keeps GitLab repository-wide push rules separate for two repositories with the same base", async () => {
+    await db
+      .update(projectGitRemotes)
+      .set(repositoryCoordinates("https://gitlab.com/team/api"))
+      .where(eq(projectGitRemotes.id, first.remoteId));
+    await db
+      .update(projectGitRemotes)
+      .set(repositoryCoordinates("https://gitlab.com/team/web"))
+      .where(eq(projectGitRemotes.id, second.remoteId));
+    const bot = await seedGitlabBot(db, {
+      accountId: ACCOUNT,
+      host: "gitlab.com",
+      memberships: [
+        {
+          kind: "project",
+          path: "team/api",
+          projectId: "7",
+          accessLevel: 40,
+          membershipExpiresAt: null,
+        },
+        {
+          kind: "project",
+          path: "team/web",
+          projectId: "8",
+          accessLevel: 40,
+          membershipExpiresAt: null,
+        },
+      ],
+    });
+    const [witness] = await db
+      .select({ secretId: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, bot));
+    if (!witness) throw new Error("Missing GitLab bot slot");
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: sql`jsonb_set(${accountIntegrations.config}, '{writeEvidence}',
+        ${JSON.stringify({ ...witness, canPush: true })}::jsonb)`,
+      })
+      .where(eq(accountIntegrations.id, bot));
+
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockImplementation(function (this: RuntimeGitProvider) {
+        expect(this.repository.provider).toBe("gitlab");
+        return Promise.resolve({ requiresSignedCommits: this.repository.forgeRepoId === "8" });
+      });
+    await refreshRemoteBranchRules(db, first);
+    await refreshRemoteBranchRules(db, second);
+    expect(rules.mock.calls).toEqual([["main"], ["main"]]);
+    expect(await remoteConnections(db, [first, second])).toMatchObject([
+      { ready: true, branchRules: false },
+      { ready: false, branchRules: true },
+    ]);
+  });
+
+  it("projects Administration-read only for the exact default and clears it on a later read", async () => {
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
+      .mockResolvedValueOnce({ requiresSignedCommits: null })
+      .mockResolvedValueOnce({ requiresSignedCommits: false });
+    await expect(refreshRemoteBranchRules(db, first)).resolves.toBeNull();
+    expect(await remoteConnections(db, [first, second])).toMatchObject([
+      {
+        ready: true,
+        branchRules: "unchecked",
+        warnings: [
+          { code: "branch_rules_unchecked", message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE },
+        ],
+      },
+      { ready: true, branchRules: "unchecked", warnings: [] },
+    ]);
+    await expect(assertRemoteBranchRules(db, first, "main")).resolves.toBeUndefined();
+    expect((await remoteConnections(db, [first]))[0]?.warnings[0]?.message).toContain(
+      "Couldn't read branch rules for main",
+    );
+    await refreshRemoteBranchRules(db, first);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { ready: true, branchRules: false, warnings: [] },
+    ]);
+    expect(rules).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not apply an older read or use it for admission after a later reservation", async () => {
+    const started = Promise.withResolvers<true>();
+    const resumed = Promise.withResolvers<{ requiresSignedCommits: boolean }>();
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockImplementationOnce(() => {
+        started.resolve(true);
+        return resumed.promise;
+      })
+      .mockResolvedValueOnce({ requiresSignedCommits: true });
+
+    const stale = assertRemoteBranchRules(db, first, "main");
+    try {
+      await started.promise;
+      expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+    } finally {
+      resumed.resolve({ requiresSignedCommits: false });
+    }
+    await expect(stale).rejects.toThrow(CoverageChangedError);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { branchRules: true, ready: false },
+    ]);
+  });
+
+  it("keeps a confirmed unsigned default while projecting and clearing Administration-read warnings", async () => {
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValueOnce({ requiresSignedCommits: false })
+      .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
+      .mockResolvedValueOnce({ requiresSignedCommits: false });
+
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      {
+        branch: "main",
+        requiresSignedCommits: false,
+        readError: GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
+      },
+    ]);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      {
+        branchRules: false,
+        ready: true,
+        warnings: [
+          { code: "branch_rules_unchecked", message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE },
+        ],
+      },
+    ]);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      { branch: "main", requiresSignedCommits: false, readError: null },
+    ]);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { branchRules: false, ready: true, warnings: [] },
+    ]);
+  });
+
+  it("keeps a confirmed remote signing requirement until a definitive refresh clears it", async () => {
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValueOnce({ requiresSignedCommits: true })
+      .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
+      .mockResolvedValueOnce({ requiresSignedCommits: null })
+      .mockResolvedValueOnce({ requiresSignedCommits: false });
+
+    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      {
+        branch: "main",
+        requiresSignedCommits: true,
+        readError: GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
+      },
+    ]);
+    await expect(assertRemoteBranchRules(db, first, "main")).rejects.toThrow(
+      'Branch "main" requires signed commits',
+    );
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { ready: false, branchRules: true },
+    ]);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { ready: true, branchRules: false },
+    ]);
+  });
+
+  it.each(["default branch", "repository identity", "credential revision"] as const)(
+    "fails closed if %s changes after dispatch",
+    async (change) => {
+      vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockImplementationOnce(async () => {
+        if (change === "credential revision") {
+          await db
+            .update(accountIntegrations)
+            .set({ lifecycleRevision: 42 })
+            .where(eq(accountIntegrations.id, installation));
+        } else {
+          await db
+            .update(projectGitRemotes)
+            .set(
+              change === "default branch"
+                ? { defaultBranch: "release/main" }
+                : { forgeRepoId: "99" },
+            )
+            .where(eq(projectGitRemotes.id, first.remoteId));
+        }
+        return { requiresSignedCommits: true };
+      });
+      await expect(refreshRemoteBranchRules(db, first)).rejects.toThrow(CoverageChangedError);
+      expect(await db.select().from(remoteBranchRules)).toMatchObject([
+        { remoteId: first.remoteId, forgeRepoId: "7", branch: "main", requiresSignedCommits: null },
+      ]);
+      expect(await remoteConnections(db, [first])).toMatchObject([{ branchRules: "unchecked" }]);
+    },
+  );
+
+  it("allows only initially credential-less SSH against the exact attached remote, and still enforces a cached rule", async () => {
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValueOnce({ requiresSignedCommits: true });
+    await refreshRemoteBranchRules(db, first, "release/cached");
+    await db
+      .update(accountIntegrations)
+      .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
+      .where(eq(accountIntegrations.id, installation));
+    const ssh = { transport: "ssh" } as const;
+
+    await expect(assertRemoteBranchRules(db, first, "release/cached", ssh)).rejects.toThrow(
+      'Branch "release/cached" requires signed commits',
+    );
+    await expect(
+      assertRemoteBranchRules(db, second, "release/cached", ssh),
+    ).resolves.toBeUndefined();
+    await expect(assertRemoteBranchRules(db, second, "main")).rejects.toThrow(CoverageChangedError);
+    await seedAccount(db, { id: "foreign", slug: "foreign" });
+    await expect(
+      assertRemoteBranchRules(db, { ...second, accountId: "foreign" }, "main", ssh),
+    ).rejects.toThrow(CoverageChangedError);
+    await db
+      .update(projectGitRemotes)
+      .set({ state: "retiring" })
+      .where(eq(projectGitRemotes.id, second.remoteId));
+    await expect(assertRemoteBranchRules(db, second, "main", ssh)).rejects.toThrow(
+      CoverageChangedError,
+    );
+    expect(rules).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects ambiguous credentials even for SSH", async () => {
+    const [existing] = await db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, installation));
+    if (!existing) throw new Error("Missing GitHub App fixture");
+    await db
+      .insert(accountIntegrations)
+      .values({ ...existing, id: "remote-tie", externalId: "43" });
+    await expect(assertRemoteBranchRules(db, first, "main", { transport: "ssh" })).rejects.toThrow(
+      CoverageChangedError,
+    );
+    expect(await db.select().from(remoteBranchRules)).toEqual([]);
+  });
+
+  it("does not fall back to SSH's missing-credential path after selecting a winner", async () => {
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockImplementationOnce(async () => {
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
+        .where(eq(accountIntegrations.id, installation));
+      return { requiresSignedCommits: null };
+    });
+    await expect(assertRemoteBranchRules(db, first, "main", { transport: "ssh" })).rejects.toThrow(
+      CoverageChangedError,
+    );
+  });
+
+  it("does not turn a provider-bound repository mismatch into an advisory result", async () => {
+    const error = new GitProviderError(
+      "Repository ID differs",
+      null,
+      "repository_identity_mismatch",
+    );
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockRejectedValueOnce(error);
+    await expect(assertRemoteBranchRules(db, first, "main")).rejects.toBe(error);
   });
 });

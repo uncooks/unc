@@ -272,7 +272,7 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
       const [owner] = await tx
         .select({
           agentId: agents.id,
-          taskBase: tasks.baseBranch,
+          task: tasks,
           defaultBranch: projects.defaultBranch,
           repoUrl: projects.repoUrl,
         })
@@ -287,16 +287,20 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
           ),
         )
         .limit(1);
-      if (!owner?.repoUrl) return null;
-      const currentBase = owner.taskBase ?? owner.defaultBranch;
+      if (!owner) return null;
+      const { newerCompleteReconcile, pinnedReconcileFailureBase } =
+        await import("@/server/task-state/effects/commit-artifact-reconcile");
+      const pinned = owner.task.remoteId !== null || payload.pinned !== undefined;
+      const currentBase = pinned
+        ? await pinnedReconcileFailureBase(tx, owner.task, payload)
+        : (owner.task.baseBranch ?? owner.defaultBranch);
+      if (pinned ? currentBase === null : !owner.repoUrl) return null;
       if (
         notice.baseBranch !== undefined
           ? notice.baseBranch !== currentBase
-          : payload.baseBranch !== currentBase && payload.baseBranch !== owner.taskBase
+          : payload.baseBranch !== currentBase && payload.baseBranch !== owner.task.baseBranch
       )
         return null;
-      const { newerCompleteReconcile } =
-        await import("@/server/task-state/effects/commit-artifact-reconcile");
       return (await newerCompleteReconcile(tx, effect)) ? null : { taskId, agentId: owner.agentId };
     }
     default:

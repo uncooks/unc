@@ -1,3 +1,13 @@
+import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
+import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { resolveProjectRepositoryId } from "@/server/git/connection";
+import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { resolveFollowupBase } from "@/server/engine/followup-base";
+import { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
+export { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
 import { maxRecordKeys } from "@/lib/record-key-count";
 import { forgeItemIntentSchema } from "@/server/integrations/forge/contracts";
 import { documentRefsInputSchema, MAX_AGENT_OVERRIDES } from "@/server/trpc/input-bounds";
@@ -9,15 +19,11 @@ import {
 } from "@/server/integrations/routing/manual-attachment";
 import { announceChannelAttached } from "@/server/integrations/routing/channels";
 import type { ForgeItemIntent } from "@/server/db/json-types";
-import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import {
   forgeFailureDetail,
   forgeFailureReason,
   providerErrorCause,
-  publicFailureReason,
-  type PublicFailureCause,
 } from "@/server/engine/chat-failure-copy";
-import { lockProjectRow } from "@/server/engine/project-row-lock";
 import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { assertTrpcMarkdownDiagrams, commentBodyFields } from "@/server/trpc/markdown-diagrams";
@@ -29,7 +35,7 @@ import {
   TaskResumeCapacityError,
   TaskExecutionCommandError,
 } from "@/server/engine/task-pause";
-import { uploads } from "@/server/db/schema";
+import { forgeSelfOperations, uploads } from "@/server/db/schema";
 import { extractUploadIds } from "@/lib/upload-refs";
 import { deleteUploads } from "@/server/storage/uploads";
 
@@ -62,11 +68,6 @@ import { withNotificationPublicationTransaction } from "@/server/notifications/n
 
 import { reportPublicFailure } from "@/server/public-error";
 
-import {
-  resolveGitCredential,
-  type GitActor,
-  type ResolvedGitCredential,
-} from "@/server/git/credentials";
 import { sshKeyBinding, sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { requireSecretBinding } from "@/server/kbs/bindings";
@@ -91,16 +92,6 @@ import {
 import { browserCommandMetadata } from "@/server/task-state/browser-command-context";
 import { armFollowupRepair } from "@/server/scheduler/due-work-producers";
 import { runtimeUnavailableMessage } from "@/server/runtime/presence";
-import {
-  RepoRuntimeTargetError,
-  resolveRepoRuntimeTarget,
-  type RepoRuntimeTarget,
-} from "@/server/engine/repo-runtime";
-import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
-import {
-  executionGitRepository,
-  type VerifiedGitRepository,
-} from "@/server/git/verified-repository-owner";
 import { dispatchValidationCancellationNotices } from "@/server/engine/validation-cancellation-notice";
 import {
   MEMBER_VALIDATION_CANCEL_REASONS,
@@ -141,7 +132,6 @@ import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import {
   McpToolError,
   isMcpToolError,
-  deliverOrQueueToAgent,
   requestPendingInputDrain,
   type DeliveryResult,
 } from "@/server/engine/delivery";
@@ -194,7 +184,6 @@ import {
   dispatchRunDevServerNudge,
 } from "@/server/engine/quiescence-nudges";
 import { executeStopAgent } from "@/server/engine/lifecycle";
-import { formatBrowserGitSyncInstruction } from "@/server/engine/messages";
 import {
   isTaskKindCompatibleWithWorkflow,
   lockWorkflowForKind,
@@ -265,16 +254,12 @@ import { preferredValidationEffort } from "@/server/engine/preferred-validation-
 import { taskSupportsValidation } from "@/lib/validation-effort";
 
 import { pushCoordinator, pushCoordinatorWithSshKey } from "@/server/engine/push";
-import { resolveTaskRuntime, taskBaseBranch } from "@/server/engine/runtime-pinning";
-import {
-  hasRepo,
-  isSameProjectRepository,
-  requireRepo,
-  RepoRequiredError,
-  type RepoConfig,
-} from "@/server/engine/repo";
+import { readSshPushRoute } from "@/server/engine/git-push-requests";
+import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
+import { hasRepo, projectRepoSelection, requireRepo } from "@/server/engine/repo";
 import { createGitProviderForProject } from "@/server/git/provider";
-import { GithubAppTokenRefusedError, GitProviderError } from "@/server/git/errors";
+import { GitProviderError } from "@/server/git/errors";
+import type { GitActor } from "@/server/git/credentials";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import {
   ingestProviderTerminalEvent,
@@ -289,9 +274,7 @@ import {
   ExecutionRepoUnavailableError,
   TaskRuntimePinChangedError,
 } from "@/server/engine/agent-execution-repo";
-import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
 
-import { ADVISORY_WRITE_REFUSAL } from "@/server/engine/push";
 import {
   resumeTaskFromFailed,
   resumeTaskFromFailedAndReadCoordinator,
@@ -318,6 +301,7 @@ import {
   isRuntimeStillConnected,
   runtimeSocketOnAnotherReplica,
 } from "@/server/runtime/connection";
+import { SessionSupersededError } from "@/server/runtime/session-superseded-error";
 import { registerSessionExport, rejectSessionExport } from "@/server/runtime/session-export-waiter";
 import {
   registerExport,
@@ -326,11 +310,14 @@ import {
   getDownloadableExport,
 } from "@/server/engine/session-export-store";
 import { runtimeSessionExportUrls } from "@/server/engine/session-export";
+import {
+  sessionExportCheckout,
+  sessionExportDispatchPolicy,
+} from "@/server/engine/session-export-dispatch";
 import { buildEventsOnlyExport } from "@/server/engine/session-export-fallback";
 import {
   agentConfigSchema,
   compactAgentOutcomeSchema,
-  fetchRepoResultSchema,
   runtimeAdapterTypeSchema,
 } from "@/server/runtime/protocol";
 import {
@@ -490,43 +477,150 @@ function gitProviderFailureSummary(error: GitProviderError): string {
   return error.statusCode === null ? kind : `${kind}, HTTP ${String(error.statusCode)}`;
 }
 
-/**
- * The live provider status of the task's pull request when its merge can still
- * complete the current cycle, or `null` when the task has no pull request, it
- * is open or closed, or an earlier cycle already consumed the merge. A provider
- * read failure refuses the archive: a merged task must complete, never quietly
- * cancel.
- */
+/** Capture immutable pull-request coordinates. */
+async function readArchivePullRequestReference(
+  db: AppDbOrTx,
+  task: Pick<typeof tasks.$inferSelect, "id" | "projectId">,
+  accountId: string,
+) {
+  const [artifact] = await db
+    .select({
+      id: artifacts.id,
+      prNumber: artifacts.prNumber,
+      prUrl: artifacts.prUrl,
+      refData: artifacts.refData,
+    })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, task.id), eq(artifacts.type, "pr")))
+    .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
+    .limit(1);
+  if (artifact) {
+    return {
+      kind: "artifact" as const,
+      number: artifact.prNumber,
+      providerId:
+        typeof artifact.refData.providerId === "string" ? artifact.refData.providerId : null,
+      artifact: {
+        ...artifact,
+        refData: {
+          providerId: artifact.refData.providerId ?? null,
+          repository: artifact.refData.repository ?? null,
+        },
+      },
+    };
+  }
+  const [publication] = await db
+    .select({
+      id: resultAttemptPublications.id,
+      provider: resultAttemptPublications.provider,
+      number: resultAttemptPublications.providerPullRequestNumber,
+      providerId: resultAttemptPublications.providerPullRequestId,
+      url: resultAttemptPublications.providerPullRequestUrl,
+    })
+    .from(resultAttemptPublications)
+    .where(
+      and(
+        eq(resultAttemptPublications.taskId, task.id),
+        eq(resultAttemptPublications.projectId, task.projectId),
+      ),
+    )
+    .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id))
+    .limit(1);
+  if (!publication) return null;
+  // A publication URL alone cannot prove the identity of a repository replaced at the same path.
+  const [repository, ambiguous] = await db
+    .selectDistinct({
+      host: forgeSelfOperations.host,
+      forgeRepoId: forgeSelfOperations.repoId,
+    })
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        eq(forgeSelfOperations.accountId, accountId),
+        eq(forgeSelfOperations.taskId, task.id),
+        eq(forgeSelfOperations.provider, publication.provider),
+        inArray(forgeSelfOperations.kind, ["pr_open", "pr_adopt"]),
+        sql`${forgeSelfOperations.prEvidence}->>'projectId' = ${task.projectId}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'id' = ${publication.providerId}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'number' = ${String(publication.number)}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'url' = ${publication.url}`,
+        sql`${forgeSelfOperations.prEvidence}->'request'->>'targetRepositoryId' = ${forgeSelfOperations.repoId}`,
+        sql`${forgeSelfOperations.prEvidence}->>'knownUnsent' IS DISTINCT FROM 'true'`,
+      ),
+    )
+    .limit(2);
+  return {
+    kind: "publication" as const,
+    ...publication,
+    repository: ambiguous ? null : (repository ?? null),
+  };
+}
+
+type ArchivePullRequestReference = NonNullable<
+  Awaited<ReturnType<typeof readArchivePullRequestReference>>
+>;
+
+function archiveRepositoryChanged() {
+  return new TRPCError({
+    code: "PRECONDITION_FAILED",
+    message: "Could not verify the pull request in its original repository; retry",
+  });
+}
+
+/** Read status from the verified original repository. */
 async function readArchivePullRequestMerge(
   db: AppDb,
   project: typeof projects.$inferSelect,
   task: typeof tasks.$inferSelect,
   cycle: number,
   actor: GitActor,
-): Promise<(Omit<PullRequestStatus, "mergedAt"> & { mergedAt: Date }) | null> {
-  if (!hasRepo(project)) return null;
-  const [pullRequest] = await db
-    .select({ prNumber: artifacts.prNumber })
-    .from(artifacts)
-    .where(and(eq(artifacts.taskId, task.id), eq(artifacts.type, "pr")))
-    .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
-    .limit(1);
-  let number = pullRequest?.prNumber ?? null;
-  if (number === null) {
-    const [publication] = await db
-      .select({ number: resultAttemptPublications.providerPullRequestNumber })
-      .from(resultAttemptPublications)
-      .where(eq(resultAttemptPublications.taskId, task.id))
-      .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id))
-      .limit(1);
-    number = publication?.number ?? null;
-  }
-  if (number === null) return null;
+  reference: ArchivePullRequestReference,
+) {
+  const { number } = reference;
+  const selected = await readTaskExecutionRepository(db, task, project);
+  if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project)))
+    throw archiveRepositoryChanged();
+  const providerName =
+    selected.kind === "pinned" ? selected.verifiedOwner.provider : requireRepo(project).gitProvider;
+  const repoUrl = selected.kind === "pinned" ? selected.repoUrl : requireRepo(project).repoUrl;
+  const repository =
+    selected.kind === "pinned"
+      ? {
+          host: new URL(selected.verifiedOwner.forgeOrigin).host,
+          forgeRepoId: selected.verifiedOwner.repositoryId,
+        }
+      : await db.transaction((tx) => freezeProviderTerminalRepository(tx, project.id, project));
+  if (!repository || !reference.providerId || number === null) throw archiveRepositoryChanged();
+  const source = { ...repository, provider: providerName, repoUrl };
+  if (
+    reference.kind === "artifact"
+      ? !authorizesPrArtifactRepository(reference.artifact, source)
+      : reference.provider !== providerName ||
+        !isDeepStrictEqual(reference.repository, repository) ||
+        !pullRequestBelongsToRepository(reference.url, repoUrl, providerName) ||
+        Number(/\/(\d+)\/?$/.exec(new URL(reference.url).pathname)?.[1]) !== number
+  )
+    throw archiveRepositoryChanged();
+
   let status: PullRequestStatus;
   try {
-    status = await (
-      await createGitProviderForProject(db, { projectId: project.id, taskId: task.id, actor })
-    ).getPullRequestStatus({ number });
+    const provider =
+      selected.kind === "pinned"
+        ? await createRemoteProvider(db, selected.ref)
+        : await createGitProviderForProject(db, {
+            projectId: project.id,
+            taskId: task.id,
+            actor,
+            expectedRepository: source,
+          });
+    if (
+      selected.kind === "pinned" &&
+      (provider.repository.provider !== providerName ||
+        provider.repository.forgeRepoId !== repository.forgeRepoId ||
+        effectiveGitRepoUrl(provider.repository.repoUrl) !== repoUrl)
+    )
+      throw archiveRepositoryChanged();
+    status = await provider.getPullRequestStatus({ number });
   } catch (error) {
     console.warn(`[archive] PR #${String(number)} status read failed:`, error);
     const detail = forgeFailureDetail(error instanceof Error ? error : null);
@@ -542,20 +636,69 @@ async function readArchivePullRequestMerge(
       code: "PRECONDITION_FAILED",
       message:
         reason ??
-        `Could not verify pull request #${String(number)} status from ${project.gitProvider ?? "the git provider"} (${error instanceof GitProviderError ? gitProviderFailureSummary(error) : "unexpected error"}); retry`,
+        `Could not verify pull request #${String(number)} status from ${providerName} (${error instanceof GitProviderError ? gitProviderFailureSummary(error) : "unexpected error"}); retry`,
       cause: error,
     });
   }
-  if (status.state !== "merged") return null;
+  if (
+    status.number !== number ||
+    status.id !== reference.providerId ||
+    (status.targetRepositoryId != null && status.targetRepositoryId !== repository.forgeRepoId)
+  )
+    throw archiveRepositoryChanged();
+  const verification = { selected, source };
+  if (status.state !== "merged") return { verification, merge: null };
   if (status.mergedAt === null) {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
-      message: `Pull request #${String(number)} is merged but ${project.gitProvider ?? "the git provider"} reports no merge time; retry`,
+      message: `Pull request #${String(number)} is merged but ${providerName} reports no merge time; retry`,
     });
   }
   const mergedAt = new Date(status.mergedAt);
-  if (await isArchiveMergeConsumed(db, project, task.id, cycle, status.id, mergedAt)) return null;
-  return { ...status, mergedAt };
+  if (
+    await isArchiveMergeConsumed(
+      db,
+      { ...project, gitProvider: providerName },
+      task.id,
+      cycle,
+      status.id,
+      mergedAt,
+    )
+  )
+    return { verification, merge: null };
+  return { verification, merge: { ...status, mergedAt } };
+}
+
+async function archiveEvidenceStillCurrent(
+  tx: AppDbOrTx,
+  task: typeof tasks.$inferSelect,
+  project: typeof projects.$inferSelect,
+  reference: ArchivePullRequestReference | null,
+  verification: Awaited<ReturnType<typeof readArchivePullRequestMerge>>["verification"] | undefined,
+) {
+  if (
+    task.projectId !== project.id ||
+    !isDeepStrictEqual(
+      await readArchivePullRequestReference(tx, task, project.accountId),
+      reference,
+    )
+  )
+    return false;
+  if (!verification) return true;
+  const [currentProject] = await tx
+    .select(projectRepoSelection())
+    .from(projects)
+    .where(eq(projects.id, project.id));
+  if (!currentProject || currentProject.accountId !== project.accountId) return false;
+  const selection = await readTaskExecutionRepository(tx, task, currentProject);
+  if (!isDeepStrictEqual(selection, verification.selected)) return false;
+  if (selection.kind !== "legacy") return true;
+  const { source } = verification;
+  return (
+    currentProject.repoUrl === source.repoUrl &&
+    currentProject.gitProvider === source.provider &&
+    (await resolveProjectRepositoryId(tx, currentProject)) === source.forgeRepoId
+  );
 }
 
 /**
@@ -715,275 +858,6 @@ function exactPlanActionOwner(
     });
   }
   return action.ownerId;
-}
-
-/** Capture the repository and coordinator before runtime or credential admission. */
-async function resolveGitActionTarget(
-  db: AppDb,
-  project: typeof projects.$inferSelect,
-  task: typeof tasks.$inferSelect,
-) {
-  const coord = await getCoordinatorAgentForTask(db, task.id);
-  if (!coord) throw new TRPCError({ code: "NOT_FOUND", message: "No coordinator for this task" });
-  if (executionRepoIsReadOnly(coord)) {
-    throw new TRPCError({ code: "PRECONDITION_FAILED", message: ADVISORY_WRITE_REFUSAL });
-  }
-  // Repo-required, and surfaced as a precondition rather than a 500: a
-  // repo-less project has nothing to fetch from and no branch to rebase onto.
-  let repo: RepoConfig;
-  try {
-    repo = requireRepo(project);
-  } catch (err) {
-    if (err instanceof RepoRequiredError) {
-      throw new TRPCError({ code: "PRECONDITION_FAILED", message: err.message });
-    }
-    throw err;
-  }
-  return { coord, repo };
-}
-
-async function fetchGitActionRepo(
-  db: AppDb,
-  target: RepoRuntimeTarget,
-  agentId: number,
-  repository: VerifiedGitRepository,
-  credential: ResolvedGitCredential,
-) {
-  return sendTaskFetchRepo(db, target, {
-    agentId: String(agentId),
-    repository,
-    credential,
-  });
-}
-
-async function recordFetchNotice(
-  db: AppDb,
-  project: typeof projects.$inferSelect,
-  task: typeof tasks.$inferSelect,
-  requestId: string,
-  operation: "fetch" | "git_setup",
-  cause: PublicFailureCause,
-  owner: Awaited<ReturnType<typeof resolveGitActionTarget>>["coord"],
-): Promise<void> {
-  const result = await db.transaction(async (tx) => {
-    if (!(await lockProjectRow(tx, project.id, "share"))) return null;
-    const [currentProject] = await tx
-      .select({
-        repoUrl: projects.repoUrl,
-        gitProvider: projects.gitProvider,
-        forgeRepoId: projects.forgeRepoId,
-      })
-      .from(projects)
-      .where(eq(projects.id, project.id));
-    // The project row changes before the coordinator generation is invalidated.
-    if (
-      !currentProject ||
-      currentProject.repoUrl !== project.repoUrl ||
-      !isSameProjectRepository(project, currentProject)
-    )
-      return null;
-    const [current] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for(TASK_ROW_LOCK);
-    if (!current || current.projectId !== project.id || current.runtimeId !== task.runtimeId)
-      return null;
-    const coord = await getCoordinatorAgentForTask(tx, task.id);
-    if (
-      !coord ||
-      executionRepoIsReadOnly(coord) ||
-      coord.id !== owner.id ||
-      coord.executionGeneration !== owner.executionGeneration ||
-      (current.runtimeId === null && coord.runtimeId !== owner.runtimeId)
-    )
-      return null;
-    return insertChatFailureEvent(tx, {
-      taskId: task.id,
-      agentId: coord.id,
-      payload: { type: "SystemExternalFailed", operation, reason: publicFailureReason(cause) },
-      dedupeKey: `fetch-${operation === "fetch" ? "failed" : "warning"}:${task.id}:${requestId}`,
-      publication: "caller",
-    });
-  });
-  if (!result) {
-    console.info("[git-fetch] Ignored notice for a stale target", {
-      taskId: task.id,
-      operation,
-      cause,
-    });
-    return;
-  }
-  if (result.inserted) await publishInsertedTaskEvent(db, result.row);
-}
-
-/** Only repository admission and FetchRepo belong to this failure stage. */
-async function runGitFetchStage(
-  db: AppDb,
-  project: typeof projects.$inferSelect,
-  task: typeof tasks.$inferSelect,
-  actor: GitActor,
-  requestId = crypto.randomUUID(),
-): Promise<Awaited<ReturnType<typeof resolveGitActionTarget>>> {
-  let admission: Awaited<ReturnType<typeof resolveGitActionTarget>> | undefined;
-  let ack;
-  try {
-    admission = await resolveGitActionTarget(db, project, task);
-    const { coord } = admission;
-    const repository = executionGitRepository(coord.executionRepo);
-    if (!repository)
-      throw new RepoRuntimeTargetError("unavailable", "Repository execution identity unavailable");
-    const resolution = await resolveRepoRuntimeTarget(db, task, coord);
-    if (resolution.outcome !== "available") {
-      throw new RepoRuntimeTargetError(resolution.outcome, resolution.reason);
-    }
-    const credential = await resolveGitCredential(db, {
-      projectId: project.id,
-      op: "fetch",
-      actor,
-    });
-    ack = await fetchGitActionRepo(db, resolution.target, coord.id, repository, credential);
-  } catch (error) {
-    let cause: PublicFailureCause | null = null;
-    if (error instanceof RepoRuntimeTargetError) cause = "runtime_unavailable";
-    else if (error instanceof GithubAppTokenRefusedError) cause = "permission_denied";
-    else if (error instanceof Error && isRepoNotReadyError(error)) cause = "access_missing";
-    else if (error instanceof CommandAckRejectedError)
-      cause = error.errorClass === "auth_rejected" ? "access_missing" : "git_command_failed";
-    if (cause && admission)
-      await recordFetchNotice(db, project, task, requestId, "fetch", cause, admission.coord);
-    if (error instanceof RepoRuntimeTargetError) {
-      throw new TRPCError({
-        code: error.outcome === "unreachable" ? "FORBIDDEN" : "PRECONDITION_FAILED",
-        message: error.message,
-      });
-    }
-    throw error;
-  }
-  const result = fetchRepoResultSchema.safeParse(ack.result);
-  const warning = result.data?.warnings?.[0];
-  if (warning)
-    await recordFetchNotice(
-      db,
-      project,
-      task,
-      requestId,
-      "git_setup",
-      warning.cause,
-      admission.coord,
-    );
-  return admission;
-}
-
-async function recordAcceptedRuntimeHumanAction(db: AppDb, taskId: string, userId: string) {
-  await commitTaskCardMutation(
-    db,
-    { taskId, writerKind: "task", entitySources: [], signals: [] },
-    (tx) => recordHumanTaskAction(tx, { taskId, userId }),
-  );
-}
-
-/**
- * Fetch `origin` into the task's pinned bare repository. Nothing else: no
- * prompt, no interrupt, the agent is not told anything. The supervisor
- * recomputes ahead/behind from local refs every couple of seconds, so the GIT
- * header's counts catch up on their own. Callers must have done the
- * ownership/project check.
- */
-export async function requestGitFetch(
-  db: AppDb,
-  opts: {
-    project: typeof projects.$inferSelect;
-    task: typeof tasks.$inferSelect;
-    userId?: string;
-    requestId?: string;
-  },
-): Promise<void> {
-  await runGitFetchStage(
-    db,
-    opts.project,
-    opts.task,
-    opts.userId ? { userId: opts.userId } : null,
-    opts.requestId,
-  );
-  if (opts.userId) await recordAcceptedRuntimeHumanAction(db, opts.task.id, opts.userId);
-}
-
-/**
- * Ask a task's coordinator to bring `origin/<base>` into its branch — by rebase
- * (default) or by merge. The shared core of the `gitRebase` / `gitMerge`
- * procedures — also reused by `amendGoalBase` (task.ts), which can provide a
- * proposed goal base before persisting it. Fetches origin first
- * (agents have no git credentials), then delivers the prompt exactly
- * like a user chat message sent with interrupt. Assumes the caller has already
- * done the ownership/project check; requires a reachable, connected repository host.
- */
-export async function requestGitRebase(
-  db: AppDb,
-  opts: {
-    project: typeof projects.$inferSelect;
-    task: typeof tasks.$inferSelect;
-    userId: string;
-    /** Proposed override for an amend. `null` means project default; omitted
-     * uses the task's currently persisted override. */
-    proposedBaseBranch?: string | null;
-    requestId?: string;
-    /** Which verb the coordinator is asked for. Everything else — the
-     * pre-fetch, the delivery, the interrupt — is identical. */
-    mode?: "rebase" | "merge";
-  },
-): Promise<{ baseBranch: string }> {
-  const { project, task, userId, proposedBaseBranch, mode = "rebase" } = opts;
-  const { coord, repo } = await runGitFetchStage(db, project, task, { userId }, opts.requestId);
-
-  const baseBranch =
-    proposedBaseBranch === undefined
-      ? taskBaseBranch(task, repo)
-      : (proposedBaseBranch ?? repo.defaultBranch);
-
-  // "local", never "current": the fetch above is the freshness, and an agent
-  // reading "current" goes looking for a fetch it has no credentials to run.
-  const text = formatBrowserGitSyncInstruction(mode, baseBranch);
-
-  const chatEvent = await commitTaskCardMutation(
-    db,
-    {
-      taskId: task.id,
-      writerKind: "task",
-      entitySources: [],
-      signals: [],
-    },
-    async (tx) => {
-      await recordHumanTaskAction(tx, { taskId: task.id, userId });
-      return insertTaskEventRow(tx, {
-        taskId: task.id,
-        agentId: coord.id,
-        eventType: "UserChat",
-        source: "user",
-        payload: {
-          type: "UserChat",
-          userId,
-          text,
-        },
-      });
-    },
-  );
-  if (chatEvent) await publishInsertedTaskEvent(db, chatEvent);
-
-  await resetCounterForUserAction(db, coord.id);
-  const delivery = await deliverOrQueueToAgent(db, {
-    kind: "git_sync_request",
-    taskId: task.id,
-    targetAgentId: coord.id,
-    payload: text,
-    interruptAfterInput: true,
-    recordSystemInput: false,
-    triggeringEventId: chatEvent?.id ?? null,
-  });
-  if (delivery.outcome === "dropped") {
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: `Coordinator input refused: ${delivery.cause}`,
-    });
-  }
-
-  return { baseBranch };
 }
 
 /** Effort-dial input, shared by `setValidationEffort` / `setGoalChildValidationEffort`. */
@@ -1830,17 +1704,24 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
             .limit(1);
           const coord = await getCoordinatorAgentForTask(db, input.taskId);
           if (!task || !coord) return;
-          const followup = await maybeReopenCoordinatorForFollowup(db, task, project, coord, {
-            userId: ctx.session.user.id,
-            source: "user",
-            pendingUserChat: {
-              id: pendingInputId,
-              notificationId: committed.notificationId,
-              triggeringEventId: committed.event.id,
-              userText: agentPayload,
-              defaultBranch: hasRepo(project) ? taskBaseBranch(task, requireRepo(project)) : null,
+          const base = await resolveFollowupBase(db, task, project);
+          const followup = await maybeReopenCoordinatorForFollowup(
+            db,
+            task,
+            { ...project, gitProvider: base.gitProvider },
+            coord,
+            {
+              userId: ctx.session.user.id,
+              source: "user",
+              pendingUserChat: {
+                id: pendingInputId,
+                notificationId: committed.notificationId,
+                triggeringEventId: committed.event.id,
+                userText: agentPayload,
+                ...base,
+              },
             },
-          });
+          );
           if (followup.outcome !== "reopened" && followup.outcome !== "already_open") {
             return;
           }
@@ -1856,9 +1737,7 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
                   prRef: followup.prRef,
                   prUrl: followup.prUrl,
                   newBranch: followup.newBranch,
-                  defaultBranch: hasRepo(project)
-                    ? taskBaseBranch(task, requireRepo(project))
-                    : null,
+                  ...base,
                   userText: agentPayload,
                 });
           return prepareAndDeliverPayloadWithUploads(db, {
@@ -2201,43 +2080,65 @@ export const taskOrchestrationRouter = router({
       // is asked live; an unreadable status refuses the archive rather than
       // guessing. A setup-only cancel has no pull request and never takes
       // this path: its guard lives on the abandon close below.
-      const merge =
+      const reference =
         expectedPhase === undefined
-          ? {
-              repository: await ctx.db.transaction((tx) =>
-                freezeProviderTerminalRepository(tx, project.id, project),
-              ),
-              status: await readArchivePullRequestMerge(ctx.db, project, task, state.cycle, {
-                userId: ctx.session.user.id,
-              }),
-            }
+          ? await readArchivePullRequestReference(ctx.db, task, project.accountId)
           : null;
-      if (merge !== null && merge.status !== null) {
-        const { repository, status: mergedStatus } = merge;
-        const gitProvider = project.gitProvider;
-        if (gitProvider === null) {
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: "Project has no git provider",
-          });
-        }
-        const ingested = await ingestProviderTerminalEvent(ctx.db, {
-          ...providerStatusTerminalInput({
-            repository,
-            projectId: project.id,
-            provider: gitProvider,
-            commandRowId: input.commandId,
-            taskId: task.id,
-            providerPullRequestId: mergedStatus.id,
-            number: mergedStatus.number,
-            headBranch: mergedStatus.headBranch,
-            terminalHeadSha: mergedStatus.headSha,
-            mergeCommitSha: mergedStatus.mergeCommitSha,
-            occurredAt: mergedStatus.mergedAt,
-            deliveryId: archiveDeliveryId,
-          }),
-          participantUserId: ctx.session.user.id,
-        });
+      const archive = reference
+        ? await readArchivePullRequestMerge(
+            ctx.db,
+            project,
+            task,
+            state.cycle,
+            { userId: ctx.session.user.id },
+            reference,
+          )
+        : null;
+      if (archive?.merge) {
+        const { merge: mergedStatus, verification } = archive;
+        const {
+          selected,
+          source: { provider: gitProvider, host, forgeRepoId },
+        } = verification;
+        const assertRequestEvidence = async (
+          tx: Tx,
+          current: typeof tasks.$inferSelect | undefined,
+        ) => {
+          if (
+            !current ||
+            !(await archiveEvidenceStillCurrent(
+              tx,
+              current,
+              project,
+              reference,
+              selected.kind === "pinned" ? undefined : verification,
+            ))
+          )
+            throw archiveRepositoryChanged();
+        };
+        const ingested = await ingestProviderTerminalEvent(
+          ctx.db,
+          {
+            ...providerStatusTerminalInput({
+              repository: { host, forgeRepoId },
+              projectId: project.id,
+              provider: gitProvider,
+              commandRowId: input.commandId,
+              taskId: task.id,
+              providerPullRequestId: mergedStatus.id,
+              number: mergedStatus.number,
+              headBranch: mergedStatus.headBranch,
+              terminalHeadSha: mergedStatus.headSha,
+              mergeCommitSha: mergedStatus.mergeCommitSha,
+              occurredAt: mergedStatus.mergedAt,
+              deliveryId: archiveDeliveryId,
+            }),
+            participantUserId: ctx.session.user.id,
+          },
+          selected.kind === "pinned"
+            ? { archiveTaskPin: { repository: selected, assertRequestEvidence } }
+            : { assertLockedTask: assertRequestEvidence },
+        );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion
         // this archive can claim.
@@ -2260,6 +2161,8 @@ export const taskOrchestrationRouter = router({
         await runGuardedTerminalCommand(ctx.db, {
           participantUserId: ctx.session.user.id,
           beforeTaskLock: async (tx) => {
+            if (archive && !(await lockProjectRow(tx, project.id, "share")))
+              throw archiveRepositoryChanged();
             if (task.parentTaskId !== null) {
               await acquireGoalChildEntry(tx, task.id, task.parentTaskId);
             }
@@ -2273,14 +2176,18 @@ export const taskOrchestrationRouter = router({
             fromPhase: state.phase,
             closure: { outcome: "abandoned", cause: "user" },
           },
-          ...(expectedPhase !== undefined
-            ? {
-                precondition: (_tx, locked) =>
-                  Promise.resolve(
-                    locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
-                  ),
-              }
-            : {}),
+          precondition: (tx, locked) =>
+            expectedPhase !== undefined
+              ? Promise.resolve(
+                  locked.state.phase === expectedPhase && sourceUnchanged(locked.task),
+                )
+              : archiveEvidenceStillCurrent(
+                  tx,
+                  locked.task,
+                  project,
+                  reference,
+                  archive?.verification,
+                ),
         });
       } catch (error) {
         if (
@@ -5011,7 +4918,11 @@ export const taskOrchestrationRouter = router({
         // applied/queued nuance comes from `result`. Treat a missing or
         // unreadable result as `applied` rather than reporting a success as a
         // failure.
-        await recordAcceptedRuntimeHumanAction(ctx.db, input.taskId, ctx.session.user.id);
+        await commitTaskCardMutation(
+          ctx.db,
+          { taskId: input.taskId, writerKind: "task", entitySources: [], signals: [] },
+          (tx) => recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id }),
+        );
         const outcome = compactAgentOutcomeSchema.safeParse(ack.result);
         return outcome.success ? outcome.data : { status: "applied" as const };
       } catch (err) {
@@ -5078,17 +4989,6 @@ export const taskOrchestrationRouter = router({
         createdAt: Date.now(),
       };
 
-      // Same derivation `PurgeAgentSession` uses. The agent's own immutable
-      // execution target wins over the project's current repo, and a `scratch`
-      // target means repo-less — which the runtime reads as "scratch workspace
-      // layout", not "fall back to the project repo".
-      const repoUrl =
-        agent.executionRepo?.kind === "git"
-          ? agent.executionRepo.repoUrl
-          : agent.executionRepo?.kind === "scratch"
-            ? null
-            : project.repoUrl;
-
       const manifestBase = {
         exportId,
         taskId: input.taskId,
@@ -5098,6 +4998,12 @@ export const taskOrchestrationRouter = router({
         sessionId: agent.sessionId,
         exportedAt: new Date().toISOString(),
       };
+
+      const checkout = sessionExportCheckout(agent);
+      if (!checkout)
+        return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+          "The agent's original checkout cannot be verified — this export contains the event feed only.",
+        ]);
 
       if (agent.runtimeId && isRuntimeConnected(agent.runtimeId)) {
         const { eventsUrl, uploadUrl } = await runtimeSessionExportUrls(exportId);
@@ -5109,6 +5015,8 @@ export const taskOrchestrationRouter = router({
         completion.catch(() => undefined);
         const runtimeId = agent.runtimeId;
         try {
+          const authority = authorityForRuntime(runtimeId);
+          if (!authority) throw new SessionSupersededError();
           const relayed = runtimeSocketOnAnotherReplica(runtimeId);
           await sendRuntimeCommand(
             runtimeId,
@@ -5116,12 +5024,33 @@ export const taskOrchestrationRouter = router({
               agentId: String(agent.id),
               adapter,
               sessionId: agent.sessionId,
-              repoUrl,
+              repoUrl: checkout.repository?.repoUrl ?? null,
+              ...(checkout.repository ? { verifiedOwner: checkout.repository.verifiedOwner } : {}),
+              ...(agent.worktreePath ? { worktreePath: agent.worktreePath } : {}),
               exportId,
               eventsUrl,
               uploadUrl,
               manifest: JSON.stringify(manifestBase),
             }),
+            undefined,
+            authority,
+            undefined,
+            undefined,
+            sessionExportDispatchPolicy.fence(
+              { db: ctx.db, authority },
+              {
+                ...checkout,
+                agentId: agent.id,
+                taskId: input.taskId,
+                projectId: project.id,
+                runtimeId,
+                sessionId: agent.sessionId,
+                adapter,
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId: agent.turnIncarnationId,
+                worktreePath: agent.worktreePath,
+              },
+            ),
           );
           if (
             !(await waitForExport(ctx.db, exportId, completion, () =>
@@ -5330,7 +5259,15 @@ export const taskOrchestrationRouter = router({
             goalStartWitness,
           });
         } catch (err) {
-          if (err instanceof TRPCError && err.code === "FORBIDDEN") throw err;
+          if (
+            err instanceof TRPCError &&
+            (err.code === "FORBIDDEN" ||
+              err.code === "PRECONDITION_FAILED" ||
+              err.code === "CONFLICT")
+          )
+            throw err;
+          if (err instanceof Error && isRepoNotReadyError(err))
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: err.message, cause: err });
           if (
             err instanceof Error &&
             (err instanceof CodeTargetRepositoryMismatchError ||
@@ -5527,7 +5464,19 @@ export const taskOrchestrationRouter = router({
             });
             return result;
           } catch (err) {
-            if (err instanceof TRPCError && err.code === "FORBIDDEN") throw err;
+            if (
+              err instanceof TRPCError &&
+              (err.code === "FORBIDDEN" ||
+                err.code === "PRECONDITION_FAILED" ||
+                err.code === "CONFLICT")
+            )
+              throw err;
+            if (err instanceof Error && isRepoNotReadyError(err))
+              throw new TRPCError({
+                code: "PRECONDITION_FAILED",
+                message: err.message,
+                cause: err,
+              });
             if (
               err instanceof Error &&
               (err instanceof CodeTargetRepositoryMismatchError ||
@@ -5838,13 +5787,6 @@ export const taskOrchestrationRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      requireSecretBinding(input.sshPrivateKey, sshKeyBinding(project.repoUrl ?? ""));
-      const key = await (await brokerFor(ctx.db, project.accountId)).publicKey(project.accountId);
-      if (input.sshPrivateKey.kid !== key.kid)
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "SSH key envelope must use the project's active account key",
-        });
       const trows = await ctx.db
         .select()
         .from(tasks)
@@ -5854,6 +5796,20 @@ export const taskOrchestrationRouter = router({
       if (task?.projectId !== input.projectId) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
+      const route = await readSshPushRoute(ctx.db, project, task);
+      if (!route) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Task repository is unavailable",
+        });
+      }
+      requireSecretBinding(input.sshPrivateKey, sshKeyBinding(effectiveGitRepoUrl(route.repoUrl)));
+      const key = await (await brokerFor(ctx.db, project.accountId)).publicKey(project.accountId);
+      if (input.sshPrivateKey.kid !== key.kid)
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "SSH key envelope must use the project's active account key",
+        });
       try {
         await pushCoordinatorWithSshKey(
           ctx.db,
@@ -5861,6 +5817,7 @@ export const taskOrchestrationRouter = router({
           input.sshPrivateKey,
           ctx.session.user.id,
           input.requestId,
+          { remoteId: route.remoteId, repoUrl: route.repoUrl },
         );
       } catch (err) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Push failed", cause: err });

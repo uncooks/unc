@@ -20,6 +20,7 @@ import {
   secrets,
   type GitProvider,
 } from "@/server/db/schema";
+import { emitIntegrationChange } from "@/server/integrations/change-events";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { SECRET_NAMES, putSealedSecret } from "@/server/kbs/secrets-store";
@@ -27,6 +28,7 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
 import { patSecretTimestamp } from "./pat-storage";
+import { recordRepositoryObservationsInTransaction } from "./repository-conflict";
 import {
   GIT_PAT_PROOF_TTL_MS,
   earliestPatExpiry,
@@ -75,6 +77,7 @@ interface NewPatAuthority {
   membership: ActorMembership;
   activeKid: string;
   start: number;
+  verifiedAt: Date;
 }
 interface PreparedPat extends NewPatAuthority {
   proof: PatProof;
@@ -140,14 +143,36 @@ function invalidGrants() {
   return new TRPCError({ code: "BAD_REQUEST", message: "git_pat_invalid_grants" });
 }
 
+class StalePatObservationError extends TRPCError {
+  constructor() {
+    super({ code: "CONFLICT", message: "git_pat_changed" });
+  }
+}
+
+function proofTimedOut(start: number) {
+  return performance.now() - start >= GIT_PAT_PROOF_TTL_MS;
+}
+
 function requireFreshProof(start: number, expiresAt: string | null, now: Date) {
-  if (performance.now() - start >= GIT_PAT_PROOF_TTL_MS) throw changed();
+  if (proofTimedOut(start)) throw changed();
   if (patExpired(expiresAt, now)) throw refused("git_pat_expired");
 }
 
 function requirePublishableProof(start: number, proof: PatProof, now: Date) {
   requireFreshProof(start, proof.expiresAt, now);
   if (patMembershipExpired(proof.coverage, now)) throw refused("git_pat_membership_expired");
+}
+
+function assertObservationFresh(start: number, verifiedAt: Date) {
+  return async (tx: Tx) => {
+    const now = await wallClock(tx);
+    if (
+      now.getTime() < verifiedAt.getTime() ||
+      now.getTime() - verifiedAt.getTime() >= GIT_PAT_PROOF_TTL_MS ||
+      proofTimedOut(start)
+    )
+      throw new StalePatObservationError();
+  };
 }
 
 async function wallClock(db: AppDbOrTx): Promise<Date> {
@@ -245,7 +270,18 @@ async function preparePat(db: AppDb, input: NewPatInput, admit?: () => Promise<v
     start,
     verifiedAt,
   });
-  return { actor, token, activeKid, membership, start, outcome };
+  const prepared = { actor, token, activeKid, membership, start, verifiedAt };
+  if (outcome.repositoryObservations.length)
+    await db.transaction(async (tx) => {
+      await lockPreparedActor(tx, prepared);
+      await recordRepositoryObservationsInTransaction(
+        tx,
+        actor.accountId,
+        outcome.repositoryObservations,
+        assertObservationFresh(start, verifiedAt),
+      );
+    });
+  return { ...prepared, outcome };
 }
 
 /** Root-only verification. The opaque handle is bound to the exact actor, account and envelope. */
@@ -434,6 +470,14 @@ export async function insertVerifiedPat(
       updatedAt: now,
     })
     .where(integrationOwner(actor.accountId, integrationId));
+  await emitIntegrationChange(tx, {
+    accountId: actor.accountId,
+    integrationId,
+    provider: "git_pat",
+    kind: "bound",
+    lifecycleRevision: 0,
+    accessRevision: 0,
+  });
   if (input.requireOwner) requirePublishableProof(prepared.start, proof, await wallClock(tx));
   return { integrationId };
 }
@@ -592,6 +636,34 @@ async function lockStoredPat(tx: Tx, input: StoredPatInput, snapshot: StoredSnap
   return { row, slot, config: config.data };
 }
 
+/** Grant and coverage changes cannot invalidate an authenticated route observation. */
+async function lockStoredPatObservation(
+  tx: Tx,
+  input: StoredPatInput,
+  snapshot: StoredSnapshot,
+  submitted: boolean,
+) {
+  await lockPatActor(tx, input, snapshot.membership);
+  await lockAccountKeyGenerations(tx, input.accountId);
+  if ((await readActiveKid(tx, input.accountId)) !== snapshot.activeKid) throw changed();
+  const [row] = await tx
+    .select({ config: integrations.config })
+    .from(integrations)
+    .where(integrationOwner(input.accountId, input.integrationId))
+    .for("share");
+  const config = gitPatConfigSchema.safeParse(row?.config);
+  if (
+    !config.success ||
+    config.data.provider !== snapshot.config.provider ||
+    config.data.origin !== snapshot.config.origin
+  )
+    throw changed();
+  if (submitted) return;
+  const slot = await readSlot(tx, input.accountId, input.integrationId, true);
+  if (!slot || !sameSlot(slot, snapshot.slot) || !(await usableKid(tx, input.accountId, slot.kid)))
+    throw changed();
+}
+
 async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredChange) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const target: StoredPatInput = { ...input };
@@ -623,6 +695,23 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
     start,
     verifiedAt: snapshot.verifiedAt,
   });
+
+  if (outcome.repositoryObservations.length) {
+    try {
+      await db.transaction(async (tx) => {
+        await lockStoredPatObservation(tx, target, snapshot, change.kind === "replace");
+        await recordRepositoryObservationsInTransaction(
+          tx,
+          target.accountId,
+          outcome.repositoryObservations,
+          assertObservationFresh(start, snapshot.verifiedAt),
+        );
+      });
+    } catch (error) {
+      // Refusing a stale route write cannot suppress expiry settlement for this PAT.
+      if (!(error instanceof StalePatObservationError)) throw error;
+    }
+  }
 
   const failure = await db.transaction(async (tx) => {
     const current = await lockStoredPat(tx, target, snapshot);
@@ -657,7 +746,7 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
           ? narrowPatMembershipDeadlines(coverage, observedCoverage)
           : null;
         const healthLoss = patVerificationAffectsHealth(denied);
-        if (healthLoss || narrowed)
+        if (healthLoss || narrowed) {
           await tx
             .update(integrations)
             .set({
@@ -672,6 +761,15 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
               updatedAt: now,
             })
             .where(owner);
+          await emitIntegrationChange(tx, {
+            accountId: target.accountId,
+            integrationId: target.integrationId,
+            provider: "git_pat",
+            kind: "sync_failed",
+            lifecycleRevision,
+            accessRevision: current.row.accessRevision,
+          });
+        }
       }
       return denied;
     }
@@ -697,6 +795,14 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
         updatedAt: now,
       })
       .where(owner);
+    await emitIntegrationChange(tx, {
+      accountId: target.accountId,
+      integrationId: target.integrationId,
+      provider: "git_pat",
+      kind: change.kind === "replace" ? "lifecycle" : "synced",
+      lifecycleRevision,
+      accessRevision: current.row.accessRevision,
+    });
     return null;
   });
   if (failure) throw refused(failure);
@@ -746,6 +852,14 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
         updatedAt: await wallClock(tx),
       })
       .where(integrationOwner(accountId, integrationId));
+    await emitIntegrationChange(tx, {
+      accountId,
+      integrationId,
+      provider: "git_pat",
+      kind: "access_changed",
+      lifecycleRevision: row.lifecycleRevision,
+      accessRevision: row.accessRevision + 1,
+    });
   });
   return { integrationId };
 }
@@ -756,9 +870,17 @@ export async function removeGitPat(db: AppDb, input: StoredPatInput) {
   await db.transaction(async (tx) => {
     await lockPatActor(tx, input);
     await lockAccountKeyGenerations(tx, accountId);
-    await readIntegration(tx, input, { lock: true });
+    const row = await readIntegration(tx, input, { lock: true });
     await tx.delete(secrets).where(slotOwner(accountId, integrationId));
     await tx.delete(integrations).where(integrationOwner(accountId, integrationId));
+    await emitIntegrationChange(tx, {
+      accountId,
+      integrationId,
+      provider: "git_pat",
+      kind: "removed",
+      lifecycleRevision: row.lifecycleRevision + 1,
+      accessRevision: row.accessRevision,
+    });
   });
   return { integrationId };
 }

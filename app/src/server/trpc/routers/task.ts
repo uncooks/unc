@@ -1,13 +1,17 @@
+import { commitGitSync } from "@/server/engine/git-sync-action";
 import { repositorySetup, repositorySetupInput } from "@/server/trpc/task-repository-read";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
-import { taskRepositoryMode, setupRepositoryPatch } from "@/server/git/task-repository";
+import {
+  readPinnedRepositoryReadiness,
+  readTaskExecutionRepository,
+  taskRepositoryExecutionEnabled,
+  taskRepositoryMode,
+  setupRepositoryPatch,
+  type TaskExecutionRepositoryInput,
+} from "@/server/git/task-repository";
+import { revokeGoalBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
-import {
-  forgeFailureDetail,
-  forgeFailureReason,
-  providerErrorCause,
-} from "@/server/engine/chat-failure-copy";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
@@ -16,6 +20,8 @@ import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import { managerKindSql } from "@/lib/manager-task";
 import { not } from "drizzle-orm";
+import { branchUrlFor } from "@/lib/git-urls";
+import { currentHistoricalBranchArtifactSource } from "@/server/git/source-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
@@ -30,9 +36,7 @@ import { buildTaskPath } from "@/server/routing/task-url";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
 import { projectHandoffArtifact } from "@/server/engine/handoff-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { GitProviderError } from "@/server/git/errors";
 import { deleteUploads } from "@/server/storage/uploads";
-import { assertBranchRules } from "@/server/git/branch-rules";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import { TRPCError } from "@trpc/server";
@@ -94,6 +98,7 @@ import {
   taskUpdateContentSchema,
 } from "@/lib/task-schemas";
 import {
+  getTaskForUser,
   getProjectForDeliverable,
   getProjectForUser,
   withProjectReadSnapshot,
@@ -124,11 +129,7 @@ import {
   taskDetailSelect,
   taskAcceptsFindingOwnerActions,
 } from "@/server/engine/task-views";
-import {
-  requestGitRebase,
-  taskMutationResponse,
-  taskOrchestrationRouter,
-} from "./task-orchestration";
+import { taskMutationResponse, taskOrchestrationRouter } from "./task-orchestration";
 import { taskHeavySlicesRouter } from "./task-heavy-slices";
 import { taskLabelingRouter } from "./task-labeling";
 import { markTaskSeen } from "./task-seen";
@@ -139,14 +140,7 @@ import {
   type CreateTaskWithLifecycleInput,
 } from "@/server/task-state/create";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import {
-  commitTaskCardMutation,
-  commitOptionalTaskCardMutation,
-} from "@/server/task-state/card-publication";
-import {
-  armCommitArtifactReconcileForBaseChange,
-  reconcileBaseBranch,
-} from "@/server/task-state/effects/commit-artifact-reconcile";
+import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import {
   compositeTaskEntitySelect,
   materializeSelectedTaskEntity,
@@ -188,6 +182,18 @@ import {
 
 const taskDeliverableSchema = z.enum(taskDeliverableEnum);
 const taskSlugSchema = slugFieldSchema(31);
+
+async function assertTaskSetupRepositoryReady(tx: Tx, task: TaskExecutionRepositoryInput) {
+  if (!taskRepositoryExecutionEnabled() || task.remoteId === null) return;
+  const selected = await readTaskExecutionRepository(tx, task);
+  if (selected.kind !== "pinned") throw new Error("Missing pinned setup repository");
+  if (!(await readPinnedRepositoryReadiness(tx, selected))?.ready) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
+  }
+}
 
 async function taskRowWithCompositeState(
   db: AppDb,
@@ -904,7 +910,8 @@ const taskCrudRouter = router({
           commandId,
           ingress: "browser",
           receipt: { scope: "project", scopeId: input.projectId },
-          beforeLifecycleEvent: async (ownerTx) => {
+          beforeLifecycleEvent: async (ownerTx, task) => {
+            await assertTaskSetupRepositoryReady(ownerTx, task);
             await associateWireframeReferencesInTransaction(ownerTx, {
               kind: "author_controlled_wireframe_text",
               markdown: normalizeMarkdown(input.content),
@@ -1102,6 +1109,7 @@ const taskCrudRouter = router({
             commandId,
             ingress: "browser",
             receipt: { scope: "project", scopeId: input.projectId },
+            beforeLifecycleEvent: assertTaskSetupRepositoryReady,
             resultInvalidationPostcommit,
           };
           const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
@@ -1322,6 +1330,8 @@ const taskCrudRouter = router({
               }
             },
             beforeCommit: async (tx, finalTask, previousTask) => {
+              if (finalTask.remoteId !== previousTask.remoteId)
+                await assertTaskSetupRepositoryReady(tx, finalTask);
               await recordHumanTaskAction(tx, {
                 taskId: input.taskId,
                 userId: ctx.session.user.id,
@@ -1566,6 +1576,12 @@ const taskCrudRouter = router({
             input,
             deliverable === "code" ? "required" : "not_required",
           );
+          if (pair && pair.remoteId !== task.remoteId)
+            await assertTaskSetupRepositoryReady(tx, {
+              ...task,
+              ...pair,
+              deliveryCode: deliverable === "code" ? "required" : "not_required",
+            });
           if (!pair && deliverable === "code" && currentDeliverable !== "code") {
             const notReady = await codeDeliverableNotReady(tx, project, deliverable);
             if (notReady)
@@ -1639,6 +1655,11 @@ const taskCrudRouter = router({
           // so only the code-only options are cleared.
           const answerFields =
             deliverable === "answer" ? { baseBranch: null, runDevServer: false } : {};
+          const repositoryPatch =
+            pair ??
+            (deliverable === "code" && input.baseBranch !== undefined
+              ? { baseBranch: input.baseBranch.trim() || null }
+              : {});
           // The preference applies to a new kind or workflow; a product
           // toggle on the same workflow keeps the task's chosen effort.
           const preferredEffort =
@@ -1679,10 +1700,7 @@ const taskCrudRouter = router({
               ...childPolicyReset,
               ...policy,
               ...answerFields,
-              ...(pair ??
-                (deliverable === "code" && input.baseBranch !== undefined
-                  ? { baseBranch: input.baseBranch.trim() || null }
-                  : {})),
+              ...repositoryPatch,
               ...(preferredEffort !== null
                 ? {
                     validationEffort: preferredEffort,
@@ -1691,6 +1709,14 @@ const taskCrudRouter = router({
                 : {}),
             })
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)));
+          if (
+            task.kind === "goal" &&
+            (input.kind !== task.kind ||
+              (pair && pair.remoteId !== task.remoteId) ||
+              (repositoryPatch.baseBranch !== undefined &&
+                repositoryPatch.baseBranch !== task.baseBranch))
+          )
+            await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
           const updatedRows = await tx
             .select()
@@ -1737,11 +1763,6 @@ const taskCrudRouter = router({
       if (!task) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       }
-      if (task.remoteId !== null)
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Pinned task repositories require upgraded Git consumers",
-        });
       if (task.codeTarget !== null)
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
@@ -1753,99 +1774,13 @@ const taskCrudRouter = router({
           message: `This is a ${task.kind} task; only goal tasks can amend their base branch`,
         });
       }
-      // Blank input clears the override (falls back to project.defaultBranch).
-      const trimmedBase = input.baseBranch.trim();
-      const nextBase = trimmedBase.length > 0 ? trimmedBase : null;
-      const effectiveBase = nextBase ?? project.defaultBranch;
-      if (effectiveBase) {
-        try {
-          await assertBranchRules(ctx.db, project.id, effectiveBase, {
-            userId: ctx.session.user.id,
-          });
-        } catch (error) {
-          if (!(error instanceof GitProviderError)) throw error;
-          throw new TRPCError({
-            code: "PRECONDITION_FAILED",
-            message: error.wireDetail
-              ? forgeFailureReason({
-                  ...forgeFailureDetail(error),
-                  cause: providerErrorCause(error),
-                  operation: "check branch rules",
-                })
-              : error.message,
-            cause: error,
-          });
-        }
-      }
-      // Runtime I/O intentionally happens outside a transaction and before the
-      // mutation. The proposed target requires a successful fetch and a
-      // durably sent or queued coordinator input.
-      const { baseBranch } = await requestGitRebase(ctx.db, {
+      const { task: updatedTask, baseBranch } = await commitGitSync(ctx.db, {
         project,
         task,
         userId: ctx.session.user.id,
-        proposedBaseBranch: nextBase,
+        proposedBaseBranch: input.baseBranch.trim() || null,
         requestId: input.requestId,
       });
-      // Do not let an older, slower runtime request overwrite a base accepted
-      // and persisted by a newer request. Runtime I/O stays outside a DB
-      // transaction; the originally-read base is the optimistic revision.
-      const originalBaseCondition =
-        task.baseBranch === null ? isNull(tasks.baseBranch) : eq(tasks.baseBranch, task.baseBranch);
-      const updatedTask = await commitTaskCardMutation(
-        ctx.db,
-        {
-          taskId: input.taskId,
-          projectId: input.projectId,
-          writerKind: "task",
-          entitySources: ["tasks", "task_effects"],
-          signals: [{ tag: "taskChanged" }],
-        },
-        async (tx) => {
-          const updatedRows = await tx
-            .update(tasks)
-            .set({ baseBranch: nextBase })
-            .where(
-              and(
-                eq(tasks.id, input.taskId),
-                eq(tasks.projectId, input.projectId),
-                originalBaseCondition,
-              ),
-            )
-            .returning();
-          const persisted = updatedRows[0];
-          if (!persisted) {
-            const currentRows = await tx
-              .select({ baseBranch: tasks.baseBranch })
-              .from(tasks)
-              .where(
-                and(
-                  taskVisibleToUserSql(ctx.session.user.id),
-                  eq(tasks.id, input.taskId),
-                  eq(tasks.projectId, input.projectId),
-                ),
-              )
-              .limit(1);
-            const describe = (branch: string | null | undefined) =>
-              branch ?? `the project default (${project.defaultBranch ?? "none"})`;
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: `Goal base branch changed while the rebase was requested: it is now ${describe(currentRows[0]?.baseBranch)}, not ${describe(task.baseBranch)}; reload and retry`,
-            });
-          }
-          // The rebase can leave the head where it was, and then nothing
-          // re-walks the commit artifacts against the new base.
-          await armCommitArtifactReconcileForBaseChange(tx, {
-            taskId: input.taskId,
-            baseBranch: reconcileBaseBranch({
-              baseBranch: nextBase,
-              defaultBranch: project.defaultBranch,
-            }),
-          });
-          await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
-          return persisted;
-        },
-      );
       return { ...taskMutationResponse(updatedTask), rebaseRequested: true as const, baseBranch };
     }),
 
@@ -1930,6 +1865,38 @@ const taskCrudRouter = router({
       return typeof taskId === "string" && typeof projectId === "string"
         ? { taskId, projectId, title: projected.title, href: await buildTaskPath(ctx.db, taskId) }
         : null;
+    }),
+
+  // POST only: current proof is for this explicit open, never a cacheable task field.
+  resolveHistoricalBranchLink: protectedProcedure
+    .input(
+      z.union([
+        z.strictObject({ taskId: z.string().min(1), artifactId: z.string().min(1) }),
+        z.strictObject({ taskId: z.string().min(1), eventId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if ((ctx.requestCallCount ?? 1) !== 1) return null;
+      const userId = ctx.session.user.id;
+      const { taskId } = input;
+      const { accountId, task, membershipId } = await getTaskForUser(ctx.db, userId, taskId);
+      const source = await currentHistoricalBranchArtifactSource(
+        ctx.db,
+        { accountId, projectId: task.projectId, taskId, userId, membershipId },
+        input,
+      );
+      // The proof supplies a web base. Never strip a second clone suffix
+      // and accidentally route a literal repository name to its sibling.
+      if (!source || /\.git$/i.test(source.repoUrl)) return null;
+      const current = await getTaskForUser(ctx.db, userId, taskId);
+      if (
+        current.accountId !== accountId ||
+        current.membershipId !== membershipId ||
+        current.task.projectId !== task.projectId ||
+        current.task.remoteId !== task.remoteId
+      )
+        return null;
+      return branchUrlFor(source.gitProvider, source.repoUrl, source.branch);
     }),
 
   listArtifacts: protectedProcedure

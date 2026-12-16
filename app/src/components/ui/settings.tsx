@@ -384,6 +384,7 @@ export function SettingsFormActions({
   onCancel,
   pending,
   disabled,
+  cancelDisabled,
   cancelLabel = "Cancel",
   submitTestId,
   className,
@@ -393,6 +394,8 @@ export function SettingsFormActions({
   onCancel: () => void;
   pending?: boolean;
   disabled?: boolean;
+  /** For a write that is already on its way: leaving no longer cancels it. */
+  cancelDisabled?: boolean;
   cancelLabel?: string;
   submitTestId?: string;
   className?: string;
@@ -404,7 +407,12 @@ export function SettingsFormActions({
     >
       <div className="flex flex-row flex-wrap gap-4">{children}</div>
       <div className="flex flex-row flex-wrap gap-4">
-        <button type="button" className="btn btn-ghost" onClick={onCancel}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={onCancel}
+          disabled={cancelDisabled === true}
+        >
           {cancelLabel}
         </button>
         <button
@@ -976,15 +984,18 @@ export function SettingsAttentionCallout({
   children,
   className,
   role = "alert",
+  ref,
   "data-testid": testId,
 }: {
   children: React.ReactNode;
   className?: string;
   role?: "alert" | "note";
+  ref?: React.Ref<HTMLSpanElement>;
   "data-testid"?: string;
 }) {
   return (
     <span
+      ref={ref}
       className={cn(
         "block rounded-8 bg-[var(--tone-attention-soft)] p-3 text-[var(--tone-attention)]",
         className,

@@ -106,7 +106,19 @@ export const MCP_STDIO_CAPABILITY = "mcp-stdio-v1" as const;
  */
 export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as const;
 
+/** Provider branch lookup and create-only provisioning can bind an immutable repository ID. */
+export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
+export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
+const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
+/** Provision checks signing rules before checking or creating the branch. */
+export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_BOUND_READS_CAPABILITY,
+] as const;
+
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
+
+export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
 
 /** Feature availability varies by runtime host. */
 export const HOST_RUNTIME_CAPABILITIES: readonly string[] = [
@@ -846,17 +858,31 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
       .optional(),
     expectedRepositoryId: forgeWireIdSchema.optional(),
   }),
-  z
-    .object({
-      type: z.literal("checkBranch"),
+  z.strictObject({
+    type: z.literal("checkBranch"),
+    branch: z.string().min(1).max(256),
+    expectedRepositoryId: forgeWireIdSchema.optional(),
+  }),
+  pushBranchInputSchema
+    .extend({
+      type: z.literal("pushBranch"),
       expectedRepositoryId: forgeWireIdSchema.optional(),
-      branch: z.string().min(1).max(256),
+      baseShaOrRef: z.string().min(1).max(267),
     })
-    .strict(),
-  pushBranchInputSchema.extend({ type: z.literal("pushBranch") }).strict(),
+    .strict()
+    .refine(
+      ({ baseShaOrRef, expectedRepositoryId }) =>
+        baseShaOrRef.length <= 256 ||
+        (expectedRepositoryId !== undefined && baseShaOrRef.startsWith("refs/heads/")),
+      {
+        path: ["baseShaOrRef"],
+        message: "Expected a branch name, commit SHA, or bound branch ref",
+      },
+    ),
   z
     .object({
       type: z.literal("registerWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookUrl: z.url(),
       secret: z.string(),
       signingSecret: z.string().optional(),
@@ -867,6 +893,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("findWebhookRegistration"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       registrationId: z.uuid(),
       webhookUrl: z.url(),
     })
@@ -874,13 +901,24 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("updateWebhookEvents"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       webhookId: z.string(),
       webhookUrl: z.url(),
       secret: z.string(),
       disabled: z.boolean().optional(),
     })
     .strict(),
-  z.object({ type: z.literal("deleteWebhook"), webhookId: z.string() }).strict(),
+  z
+    .strictObject({
+      type: z.literal("deleteWebhook"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
+      webhookId: z.string(),
+      url: z.url().optional(),
+    })
+    .refine((op) => op.expectedRepositoryId === undefined || op.url !== undefined, {
+      path: ["url"],
+      message: "Repository-bound webhook deletion requires the frozen callback URL",
+    }),
   z
     .object({
       type: z.literal("listRepoFiles"),
@@ -1009,13 +1047,33 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
 ]);
 export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 
+/** A known hook ID now points at a different callback and requires manual resolution. */
+export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
+
 /** Shared by runtime preference and the last physical-socket check. */
-export function repositoryReadCapability(op: ProviderOperation) {
+export function repositoryHookCapability(op: ProviderOperation) {
   if (
-    (op.type === "checkBranch" || op.type === "listRepoFiles") &&
+    (op.type === "registerWebhook" ||
+      op.type === "findWebhookRegistration" ||
+      op.type === "updateWebhookEvents" ||
+      op.type === "deleteWebhook") &&
     op.expectedRepositoryId !== undefined
-  )
-    return "repository-editor-reads-v1";
+  ) {
+    return REPOSITORY_BOUND_HOOKS_CAPABILITY;
+  }
+  return undefined;
+}
+
+/** Shared by runtime preference and the last physical-socket check. */
+export function providerOperationCapability(op: ProviderOperation) {
+  const hook = repositoryHookCapability(op);
+  if (hook) return hook;
+  if (op.type === "checkBranch" || op.type === "pushBranch") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_BOUND_BRANCHES_CAPABILITY;
+  }
+  if (op.type === "listRepoFiles") {
+    return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_EDITOR_READS_CAPABILITY;
+  }
   const required =
     op.type === "gitlabBotCoverage"
       ? op.includeEvidence
@@ -1025,7 +1083,7 @@ export function repositoryReadCapability(op: ProviderOperation) {
             op.type === "branch_rules" ||
             op.type === "checkUserPushAccess") &&
           op.expectedRepositoryId !== undefined;
-  return required ? "repository-bound-reads-v1" : undefined;
+  return required ? REPOSITORY_BOUND_READS_CAPABILITY : undefined;
 }
 /** Provider operations that run against a bare GitLab origin. */
 export const GITLAB_HOST_OPERATION_TYPES = [
@@ -1076,7 +1134,7 @@ export const providerOpErrorSchema = z
     httpStatus: z.number().int().min(100).max(599).optional(),
     publicCode: z.enum(providerPublicFailureCodes).optional(),
     diagnostic: utf8Text(1, 2048).optional(),
-    /** A merge that failed before any mutating request was sent. */
+    /** The runtime certifies that this operation sent no mutating request. */
     unsent: z.literal(true).optional(),
   })
   .strict();
@@ -1206,6 +1264,19 @@ const providerFailedJobDetailsSchema = z
       .optional(),
   })
   .strict();
+const observedRepositoryUrlSchema = utf8Text(1, 4096);
+const repositoryObservationSchema = z.strictObject({
+  gitProvider: z.enum(["github", "gitlab"]),
+  repoUrl: observedRepositoryUrlSchema,
+  repoId: forgeWireIdSchema,
+});
+export type RepositoryObservation = z.infer<typeof repositoryObservationSchema>;
+
+const botRepositoryObservationsSchema = z
+  .array(repositoryObservationSchema.extend({ gitProvider: z.literal("gitlab") }))
+  .max(10_000)
+  .refine((value) => Buffer.byteLength(JSON.stringify(value), "utf8") <= 4 * 1024 * 1024);
+
 const providerOperationValueSchemas = {
   ...forgeOperationValueSchemas,
   resolveUser: z
@@ -1221,17 +1292,26 @@ const providerOperationValueSchemas = {
         ),
     })
     .strict(),
-  probe: z
-    .object({
-      gitProvider: z.enum(["github", "gitlab"]),
-      defaultBranch: z.string().min(1),
-      repoId: z
-        .string()
-        .regex(/^[1-9][0-9]*$/)
-        .nullable()
-        .optional(),
-    })
-    .strict(),
+  probe: z.union([
+    z
+      .strictObject({
+        gitProvider: z.enum(["github", "gitlab"]),
+        defaultBranch: z.string().min(1),
+        repoId: z
+          .string()
+          .regex(/^[1-9][0-9]*$/)
+          .nullable()
+          .optional(),
+        repoUrl: observedRepositoryUrlSchema.optional(),
+      })
+      .refine(
+        (value) => value.repoUrl === undefined || forgeWireIdSchema.safeParse(value.repoId).success,
+      ),
+    z.strictObject({
+      denied: z.enum(["repository_identity_mismatch", "unverified", "transient"]),
+      repositoryObservation: repositoryObservationSchema.optional(),
+    }),
+  ]),
   validateCredentials: z
     .object({
       login: z.string().nullable(),
@@ -1270,11 +1350,13 @@ const providerOperationValueSchemas = {
         "unverified",
         "transient",
       ]),
+      repositoryObservation: repositoryObservationSchema.optional(),
     }),
     z.strictObject({
       denied: z.literal("membership_expired"),
       repoId: forgeWireIdSchema,
       membershipExpiresAt: z.iso.datetime(),
+      repositoryObservation: repositoryObservationSchema.optional(),
     }),
   ]),
   branch_rules: z.object({ requiresSignedCommits: z.boolean().nullable() }).strict(),
@@ -1363,8 +1445,8 @@ const providerOperationValueSchemas = {
       tokenExpiresAt: z.string().nullable(),
     })
     .strict(),
-  gitlabBotCoverage: z
-    .object({
+  gitlabBotCoverage: z.union([
+    z.strictObject({
       writeEvidence: z
         .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
         .optional(),
@@ -1384,8 +1466,13 @@ const providerOperationValueSchemas = {
             .strict(),
         )
         .max(2000),
-    })
-    .strict(),
+      repositoryObservations: botRepositoryObservationsSchema.optional(),
+    }),
+    z.strictObject({
+      denied: z.enum(["unverified", "transient"]),
+      repositoryObservations: botRepositoryObservationsSchema.min(1),
+    }),
+  ]),
   gitlabBotProjects: z
     .object({
       projects: z.array(
@@ -1662,6 +1749,12 @@ export const retainedPageSchema = z
 export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   rewrapAccountSecretsCommandSchema,
   configureToolchainsCommandSchema,
+  z.strictObject({
+    type: z.literal("SetGitPushSshPermission"),
+    pushId: gitPushIdSchema,
+    permissionId: z.uuid(),
+    allowed: z.boolean(),
+  }),
   z
     .object({
       type: z.literal("GetGitPushStatus"),
@@ -3540,6 +3633,13 @@ const runtimeSignalOptionsExceptSpawnFailed = [
     .strict(),
   z
     .object({
+      type: z.literal("GitPushSshPermissionRequested"),
+      pushId: gitPushIdSchema,
+      permissionId: z.uuid(),
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal("GitPushCredentialRenewalRequested"),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
@@ -4070,6 +4170,7 @@ export const RUNTIME_SIGNAL_PROJECTION_STREAM = {
   PrePushHookStarted: "signal_id_only",
   GitPushFinished: "signal_id_only",
   GitPushCredentialRenewalRequested: "signal_id_only",
+  GitPushSshPermissionRequested: "signal_id_only",
   RepoFetchDue: "signal_id_only",
   InputSent: "signal_id_only",
   AgentExited: "ordered_state",
@@ -4159,6 +4260,7 @@ export const RUNTIME_SIGNAL_EXECUTION_IDENTITY = {
   PrePushHookStarted: "none",
   GitPushFinished: "none",
   GitPushCredentialRenewalRequested: "none",
+  GitPushSshPermissionRequested: "none",
   RepoFetchDue: "process",
   InputSent: "turn",
   AgentExited: "process",

@@ -10,6 +10,7 @@ import type { RuntimeAdapterType, RuntimeModelTier } from "@/lib/adapter-types";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
 import type { PendingAgentInputKind, GitProvider } from "@/server/db/schema";
 import type { LegacyTaskStatus, TaskStateTransitionEvent } from "@/lib/task-state/events";
+import type { GoalBaseProvisionIntent } from "@/lib/task-state/first-start-provision";
 import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
 import { z } from "zod";
 /** Typed JSON payloads stored in jsonb columns (no `unknown`). */
@@ -597,6 +598,8 @@ export type ControlEvent =
       command?: Readonly<{ actorId: string; requestHash: string }>;
       userId: string;
       text: string;
+      /** Durable replay receipt for an atomic browser Git sync. */
+      gitSync?: Readonly<{ requestHash: string; baseBranch: string }>;
       followupIntent?: Readonly<{ kind: "closed_success_followup"; cycle: number }>;
       attachedChannelIds?: string[];
       channelAttachmentNotice?: string;
@@ -1057,6 +1060,7 @@ export type InternalDocumentEventPayload =
 
 /** Strict JSON payload stored in `events.payload`. */
 export type InternalBrowserCommandEventPayload =
+  | GoalBaseProvisionIntent
   | Readonly<{
       type: "TaskExecutionCommandAccepted";
       paused: boolean;
@@ -1524,7 +1528,8 @@ export interface WebhookSetupFailure {
   at: string;
 }
 
-export type WebhookDeliveryScope = "installation" | "project" | "app";
+export type LegacyWebhookDeliveryScope = "installation" | "project" | "app";
+export type WebhookDeliveryScope = LegacyWebhookDeliveryScope | "remote";
 export type WebhookDeliveryStatus = "claimed" | "done" | "failed";
 export type WebhookRetryRoute = "project" | "app";
 
@@ -1603,10 +1608,11 @@ export type InstanceSettingValue =
   | UncCloudSettingValue
   | PrivateForgeHostsSettingValue;
 
-/** Credential-free expiry evidence, frozen for one dispatched command. */
+/** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
   repoUrl: string;
   expiresAt: string | null;
+  remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;
 }
 
 /** Persisted policy axes; task provenance never selects lifecycle behavior. */
@@ -1787,6 +1793,11 @@ export type TaskCodeTarget = z.infer<typeof taskCodeTargetSchema>;
 const codeTargetLaunchIdentity = {
   branch: z.string().min(1).max(256),
   repositoryUrl: z.string().min(1),
+  repositoryProvider: z.enum(["github", "gitlab"]).optional(),
+  expectedRepositoryId: z
+    .string()
+    .regex(/^[1-9][0-9]{0,19}$/)
+    .optional(),
   epoch: z.number().int().nonnegative(),
 };
 const codeTargetLaunchShaSchema = z

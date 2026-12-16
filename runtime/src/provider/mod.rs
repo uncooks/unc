@@ -21,6 +21,65 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
 
+pub(crate) const HOOK_CALLBACK_MISMATCH: &str = "HOOK_CALLBACK_MISMATCH";
+
+fn verify_branch(reply: transport::Reply, branch: &str, commit_key: &str) -> transport::Result<()> {
+    if reply.truncated {
+        return Err(ProviderError::invalid("incomplete branch response"));
+    }
+    let data = reply.json()?;
+    if data["name"] != branch {
+        return Err(ProviderError::invalid("unexpected branch name"));
+    }
+    branch_source_commit(&data["commit"], commit_key)?;
+    Ok(())
+}
+
+fn hook_callback_mismatch() -> ProviderError {
+    // Keep an internal discriminator so a provider error body cannot forge the marker.
+    ProviderError::class(HOOK_CALLBACK_MISMATCH, HOOK_CALLBACK_MISMATCH)
+}
+
+async fn assert_hook_callback(t: &Transport, path: &str, expected: &str) -> transport::Result<()> {
+    let hook = t.get(path, &[]).await.map_err(|mut error| {
+        if error.http_status == Some(404) {
+            error.class = "ambiguous";
+            error.message = "Hook visibility is unknown".into();
+        }
+        error
+    })?;
+    let actual = match t.provider {
+        GitProviderKind::Github => hook["config"]["url"].as_str(),
+        GitProviderKind::Gitlab => hook["url"].as_str(),
+    };
+    if actual != Some(expected) {
+        return Err(hook_callback_mismatch());
+    }
+    Ok(())
+}
+
+fn branch_is_missing(reply: &transport::Reply, bound: bool, message: &str) -> bool {
+    // Repository metadata may be visible even when the branch endpoint is not.
+    reply.status.as_u16() == 404
+        && (!bound
+            || (!reply.truncated
+                && serde_json::from_slice::<Value>(&reply.bytes)
+                    .is_ok_and(|body| body["message"] == message)))
+}
+
+fn branch_source_commit(value: &Value, field: &str) -> transport::Result<String> {
+    let sha = transport::string(value, field)?;
+    if !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha.bytes().all(|b| b == b'0')
+    {
+        return Err(ProviderError::invalid(
+            "branch source has no full commit SHA",
+        ));
+    }
+    Ok(sha)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "This boundary accepts the admitted provider command and its runtime transport policy."
@@ -37,25 +96,58 @@ pub async fn execute(
     ca_bundle: Option<&std::path::Path>,
 ) -> Value {
     let merge = matches!(op, ProviderOperation::MergePullRequest { .. });
-    let verifies_pat = matches!(op, ProviderOperation::VerifyGitPatRepository { .. });
+    let (verifies_pat, pinned_probe, observes_bot) = (
+        matches!(op, ProviderOperation::VerifyGitPatRepository { .. }),
+        provider == GitProviderKind::Github
+            && matches!(
+                op,
+                ProviderOperation::Probe {
+                    expected_repository_id: Some(_)
+                }
+            ),
+        matches!(
+            op,
+            ProviderOperation::GitlabBotCoverage {
+                include_evidence: Some(true),
+                ..
+            }
+        ),
+    );
     let pr_mutation = matches!(
         op,
         ProviderOperation::CreatePullRequest { .. }
             | ProviderOperation::UpdatePullRequest { state: Some(_), .. }
     );
+    let bound_hook_operation = matches!(
+        op,
+        ProviderOperation::RegisterWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::UpdateWebhookEvents {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::DeleteWebhook {
+            expected_repository_id: Some(_),
+            ..
+        } | ProviderOperation::FindWebhookRegistration {
+            expected_repository_id: Some(_),
+            ..
+        }
+    );
     let mut mutation_started = false;
     let result = async {
-        if let ProviderOperation::VerifyGitPatRepository {
-            expected_repository_id,
-            ..
-        } = &op
-        {
-            if let Err(denial) = pat::validate_target(
-                repo_url,
-                provider,
-                auth_scheme,
-                expected_repository_id.as_deref(),
-            ) {
+        let proof_target = match &op {
+            ProviderOperation::VerifyGitPatRepository {
+                expected_repository_id,
+                ..
+            } => Some(expected_repository_id.as_deref()),
+            ProviderOperation::Probe {
+                expected_repository_id: Some(expected),
+            } if pinned_probe => Some(Some(expected.as_str())),
+            _ => None,
+        };
+        if let Some(expected) = proof_target {
+            if let Err(denial) = pat::validate_target(repo_url, provider, auth_scheme, expected) {
                 return Ok(denial.value());
             }
         }
@@ -78,10 +170,13 @@ pub async fn execute(
             GitProviderKind::Gitlab => gitlab::execute(&transport, op).await,
         };
         mutation_started = transport.mutation_started();
-        if result.is_ok() {
+        if let Ok(value) = result.as_ref() {
             if let Err(error) = transport.remaining() {
-                if verifies_pat {
-                    return Ok(pat::Denial::transport(error).value());
+                if verifies_pat
+                    || pinned_probe
+                    || (observes_bot && value.get("repositoryObservations").is_some())
+                {
+                    return Ok(observation_deadline(value, observes_bot));
                 }
                 return Err(error);
             }
@@ -101,10 +196,14 @@ pub async fn execute(
             {
                 error.class = "ambiguous";
             }
+            if error.class == HOOK_CALLBACK_MISMATCH {
+                error = ProviderError::invalid(HOOK_CALLBACK_MISMATCH);
+            } else if error.message == HOOK_CALLBACK_MISMATCH {
+                error.message = "Provider operation failed".into();
+            }
             let mut value = error_result(error);
-            // A PR operation that failed before any mutating HTTP request is
-            // certified unsent, so the control plane can release its admission.
-            if (merge || pr_mutation) && !mutation_started {
+            // Only a failure before any mutating request can release admission as unsent.
+            if (merge || pr_mutation || bound_hook_operation) && !mutation_started {
                 value["error"]["unsent"] = json!(true);
             }
             value
@@ -112,6 +211,26 @@ pub async fn execute(
     };
     crate::redaction_policy::redact_provider_result(crate::redaction::global(), &mut value);
     value
+}
+
+/// A completed observation can fence the route, but an overdue operation cannot
+/// publish eligibility or renew coverage.
+fn observation_deadline(value: &Value, bot_inventory: bool) -> Value {
+    let mut denied = pat::Denial::Transient.value();
+    if bot_inventory {
+        denied["repositoryObservations"] = value["repositoryObservations"]
+            .as_array()
+            .map_or_else(|| json!([]), |observations| json!(observations));
+    } else if let Some(observation) = value.get("repositoryObservation") {
+        denied["repositoryObservation"] = observation.clone();
+    } else if let (Some(provider), Some(url), Some(id)) = (
+        value.get("gitProvider"),
+        value.get("repoUrl"),
+        value.get("repoId"),
+    ) {
+        denied["repositoryObservation"] = json!({"gitProvider":provider,"repoUrl":url,"repoId":id});
+    }
+    denied
 }
 
 fn error_result(error: ProviderError) -> Value {
@@ -151,7 +270,7 @@ pub(crate) fn enforce_forge_item_result_caps(result: &mut Value) {
     }
 }
 
-/// Publication and CI operations require immutable repository authority.
+/// Verify repository authority for operations that carry an expected ID.
 async fn bind_operation(
     t: &Transport,
     op: &ProviderOperation,
@@ -173,7 +292,38 @@ async fn bind_operation(
         | BranchRules {
             expected_repository_id: Some(expected),
             ..
+        }
+        | PushBranch {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | RegisterWebhook {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | FindWebhookRegistration {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | UpdateWebhookEvents {
+            expected_repository_id: Some(expected),
+            ..
         } => expected,
+        DeleteWebhook {
+            expected_repository_id: Some(expected),
+            url,
+            ..
+        } => {
+            if !url
+                .as_deref()
+                .is_some_and(|url| url::Url::parse(url).is_ok())
+            {
+                return Err(ProviderError::invalid(
+                    "invalid or missing bound hook callback",
+                ));
+            }
+            expected
+        }
         FindPullRequests {
             expected_repository_id,
             ..

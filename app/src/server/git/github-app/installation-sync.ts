@@ -1,5 +1,5 @@
 import { forgeDueSuppressedSql } from "../forge-due-sql";
-import { forgeDueCall, forgeDueFailureMark, forgeOptionalRead } from "../forge-retry";
+import { forgeDueCall, captureForgeDueEvidence, forgeOptionalRead } from "../forge-retry";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { getForgeTokenMinter } from "../forge-token-minter";
@@ -14,7 +14,7 @@ import type {
   GithubAppCapabilities,
   IntegrationChangeKind,
 } from "@/server/db/json-types";
-import { accountIntegrations, githubAppInstallationReconciles } from "@/server/db/schema";
+import { accounts, accountIntegrations, githubAppInstallationReconciles } from "@/server/db/schema";
 import { emitIntegrationChange } from "@/server/integrations/change-events";
 import type { GithubAppInstallation, GithubAppMetadata } from "./client";
 import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
@@ -22,15 +22,27 @@ import { isDeepStrictEqual } from "node:util";
 import type { JsonValue } from "@/lib/json-value";
 import {
   GithubOperationFailedError,
+  GithubPartialRepositoryListError,
   getGithubInstallation,
   githubOperationSignal,
   listInstallationRepositories,
   type GithubInstallationsDeps,
 } from "./installations";
 import {
+  githubAppEnvOverrideActive,
+  lockGithubAppCredentialGeneration,
+  readGithubAppCredentialGeneration,
+} from "./config";
+import {
+  recordRepositoryObservationsInTransaction,
+  repositoryObservationCandidatesSql,
+  type RepositoryObservation,
+} from "../repository-conflict";
+import {
   bumpInstallationReconcile,
   keepInstallationReconcilePending,
   lockInstallationReconcile,
+  lockReconcileUnlessCandidates,
   recordInstallationReconciled,
   type ReconcileState,
 } from "./reconcile-pending";
@@ -51,6 +63,18 @@ export class InstallationSyncError extends Error {
     super(`GitHub App installation sync failed: ${reason}`, options);
     this.name = "InstallationSyncError";
   }
+}
+
+export class InstallationIssuerConflict extends InstallationSyncError {
+  constructor() {
+    super("conflict");
+  }
+}
+
+export interface InstallationFetchAuthority {
+  accountId: string;
+  integrationId: string;
+  generation: string;
 }
 
 /**
@@ -83,9 +107,15 @@ export interface SyncInstallationInput {
   expect?: { integrationId: string; accountId: string };
   github: Omit<GithubInstallationsDeps, "signal">;
   receipt?: SyncReceiptHooks;
+  /** Identifies the fetch whose provider evidence can reach delayed settlement. */
+  onEvidence?: (authority: InstallationFetchAuthority) => void;
   deadlineMs?: number;
-  /** Test seams around the GitHub requests of one attempt. */
-  hooks?: { afterSnapshot?: () => Promise<void>; afterFetch?: () => Promise<void> };
+  /** Test seams around the fetch and independent candidate settlement. */
+  hooks?: {
+    afterSnapshot?: () => Promise<void>;
+    afterFetch?: () => Promise<void>;
+    afterSettlement?: () => Promise<void>;
+  };
 }
 
 export type SyncOutcome =
@@ -138,6 +168,7 @@ type Fetched =
       installation: GithubAppInstallation;
       capabilities: GithubAppCapabilities;
       coverage: GithubAppCoverageEntry[] | null;
+      repositoryObservations: RepositoryObservation[];
     };
 
 class StaleSnapshot extends Error {}
@@ -151,9 +182,53 @@ function isExpectedRow(
   return row?.id === expected.integrationId && row.accountId === expected.accountId;
 }
 
+function installationLockSql(installationId: number) {
+  return sql`pg_advisory_xact_lock(hashtextextended(${`github_app_installation|${String(installationId)}`}, 0))`;
+}
+
 export async function installationAdvisoryLock(tx: SyncTx, installationId: number): Promise<void> {
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`github_app_installation|${String(installationId)}`}, 0))`,
+  await tx.execute(sql`SELECT ${installationLockSql(installationId)}`);
+}
+
+/** Account → stored issuer (if any) → installation. Read the binding in a fresh
+ * statement after the advisory wait. */
+async function lockBoundInstallation(
+  tx: SyncTx,
+  accountId: string,
+  installationId: number,
+  generation: string | null,
+) {
+  const env = githubAppEnvOverrideActive();
+  const {
+    rows: [account],
+  } = await tx.execute<{ deleting: boolean }>(sql`
+    SELECT deleting${env ? sql`, ${installationLockSql(installationId)}` : sql``}
+    FROM (
+      SELECT deletion_started_at IS NOT NULL AS deleting
+      FROM ${accounts} WHERE id = ${accountId} FOR SHARE
+    ) AS owner
+  `);
+  if (!account) return "missing";
+  if (account.deleting) return "deleting";
+  if (
+    !generation ||
+    env !== githubAppEnvOverrideActive() ||
+    (await lockGithubAppCredentialGeneration(tx)) !== generation
+  )
+    return "refused";
+  if (!env) await installationAdvisoryLock(tx, installationId);
+  return "locked";
+}
+
+/** Lock the binding before the reconcile owner and any cause mutation. */
+export async function lockInstallationEvidence(
+  tx: SyncTx,
+  installationId: number,
+  authority: InstallationFetchAuthority,
+) {
+  return (
+    (await lockBoundInstallation(tx, authority.accountId, installationId, authority.generation)) ===
+      "locked" && isExpectedRow(await lockRow(tx, installationId), authority)
   );
 }
 
@@ -214,6 +289,7 @@ async function fetchState(
   installationId: number,
   deps: GithubInstallationsDeps,
   integration: Snapshot["row"],
+  credentialGeneration: string,
 ): Promise<Fetched> {
   const installation = await forgeDueCall(
     () => getGithubInstallation(installationId, deps),
@@ -240,9 +316,16 @@ async function fetchState(
               workKind: "github_app_installation:getApp",
             },
             read,
+            {
+              lockCurrent: async (tx) => {
+                if ((await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration)
+                  throw new InstallationIssuerConflict();
+              },
+            },
           )
         : await read();
-  } catch {
+  } catch (error) {
+    if (error instanceof InstallationSyncError) throw error;
     app = null;
   }
   const capabilities: GithubAppCapabilities = {
@@ -252,17 +335,20 @@ async function fetchState(
     app: githubAppIdentity(app),
     checkedAt: new Date().toISOString(),
   };
-  if (installation.suspendedAt) return { gone: false, installation, capabilities, coverage: null };
+  const repositoryObservations: RepositoryObservation[] = [];
+  if (installation.suspendedAt)
+    return { gone: false, installation, capabilities, coverage: null, repositoryObservations };
   return {
     gone: false,
     installation,
     capabilities,
     coverage: await forgeDueCall(
-      () => listInstallationRepositories(installationId, deps),
+      () => listInstallationRepositories(installationId, deps, repositoryObservations),
       () => true,
       undefined,
       "listRepositories",
     ),
+    repositoryObservations,
   };
 }
 
@@ -336,6 +422,36 @@ function sameCoverage(
   );
 }
 
+async function settleInstallationObservations(
+  db: AppDb,
+  input: SyncInstallationInput,
+  binding: Snapshot["row"],
+  credentialGeneration: string | null,
+  observations: readonly RepositoryObservation[],
+) {
+  if (
+    !binding ||
+    (input.bind && input.bind.accountId !== binding.accountId) ||
+    !observations.length
+  )
+    return;
+  await db.transaction(async (tx) => {
+    if (
+      (await lockBoundInstallation(
+        tx,
+        binding.accountId,
+        input.installationId,
+        credentialGeneration,
+      )) !== "locked"
+    )
+      return;
+    const current = await lockRow(tx, input.installationId);
+    if (!isExpectedRow(current, { integrationId: binding.id, accountId: binding.accountId }))
+      return;
+    await recordRepositoryObservationsInTransaction(tx, binding.accountId, observations);
+  });
+}
+
 async function bumpAndEmit(
   tx: SyncTx,
   row: { id: string; accountId: string; accessRevision: number },
@@ -377,7 +493,21 @@ export async function syncInstallation(
 ): Promise<SyncOutcome> {
   const signal = githubOperationSignal(input.deadlineMs);
   const deps: GithubInstallationsDeps = { ...input.github, signal };
-  let held: { snapshot: Snapshot; fetched: Fetched | null } | null = null;
+  const discard = captureForgeDueEvidence();
+  function select(snapshot: Snapshot, generation: string | null) {
+    if (snapshot.row && generation)
+      input.onEvidence?.({
+        accountId: snapshot.row.accountId,
+        integrationId: snapshot.row.id,
+        generation,
+      });
+  }
+  let held: {
+    restore: () => void;
+    snapshot: Snapshot;
+    fetched: Fetched | null;
+    credentialGeneration: string | null;
+  } | null = null;
   for (let attempt = 0; attempt < INSTALLATION_SYNC_ATTEMPTS; attempt += 1) {
     const snapshot = await takeSnapshot(db, input.installationId);
     if (input.bind && snapshot.row && snapshot.row.accountId !== input.bind.accountId) {
@@ -402,11 +532,36 @@ export async function syncInstallation(
       input.bind !== undefined || (snapshot.row !== null && !snapshot.row.disabled);
     await input.hooks?.afterSnapshot?.();
     let fetched: Fetched | null = null;
+    let credentialGeneration: string | null = null;
     if (needsFetch) {
-      const optionalRetry = held ? forgeDueFailureMark() : null;
+      credentialGeneration = await readGithubAppCredentialGeneration(db);
+      if (!credentialGeneration) throw new InstallationIssuerConflict();
       try {
-        fetched = await fetchState(db, input.installationId, deps, snapshot.row);
+        fetched = await fetchState(
+          db,
+          input.installationId,
+          deps,
+          snapshot.row,
+          credentialGeneration,
+        );
       } catch (error) {
+        if (error instanceof GithubPartialRepositoryListError)
+          await settleInstallationObservations(
+            db,
+            input,
+            snapshot.row,
+            credentialGeneration,
+            error.repositoryObservations,
+          );
+        // Credential loading can fail before any provider I/O. Attribute a failed
+        // attempt to GitHub only while the issuer that authorized it is still live.
+        if (
+          (error instanceof InstallationSyncError && error.reason === "conflict") ||
+          (await readGithubAppCredentialGeneration(db)) !== credentialGeneration
+        ) {
+          discard();
+          throw new InstallationIssuerConflict();
+        }
         const failure = new InstallationSyncError(
           signal.aborted ||
             (error instanceof GithubOperationFailedError && error.reason === "deadline")
@@ -414,30 +569,65 @@ export async function syncInstallation(
             : "github",
           { cause: error },
         );
-        // A refetch only for diagnostics never costs the sync the fetch it already has.
-        if (held) {
-          const outcome = await commitHeld(db, input, held, failure);
-          optionalRetry?.drop();
-          return outcome;
+        if (!held) {
+          select(snapshot, credentialGeneration);
+          throw failure;
         }
-        throw failure;
+        // Only a stale held snapshot makes the refetch failure authoritative.
+        try {
+          const outcome = await commitFetched(
+            db,
+            input,
+            held.snapshot,
+            held.fetched,
+            held.credentialGeneration,
+            false,
+          );
+          if (outcome.kind === "synced" || outcome.kind === "uninstalled") {
+            held.restore();
+            select(held.snapshot, held.credentialGeneration);
+          } else discard();
+          return outcome;
+        } catch (commitError) {
+          if (commitError instanceof StaleSnapshot) {
+            select(snapshot, credentialGeneration);
+            throw failure;
+          }
+          discard();
+          throw commitError;
+        }
       }
     }
     await input.hooks?.afterFetch?.();
+    if ((input.bind || input.receipt) && fetched && !fetched.gone)
+      await settleInstallationObservations(
+        db,
+        input,
+        snapshot.row,
+        credentialGeneration,
+        fetched.repositoryObservations,
+      );
     try {
-      return await commitFetched(
+      const outcome = await commitFetched(
         db,
         input,
         snapshot,
         fetched,
+        credentialGeneration,
         attempt < INSTALLATION_SYNC_ATTEMPTS - 1,
+        !input.bind && !input.receipt && fetched && !fetched.gone
+          ? fetched.repositoryObservations
+          : [],
       );
+      if (outcome.kind === "synced" || outcome.kind === "uninstalled")
+        select(snapshot, credentialGeneration);
+      else discard();
+      return outcome;
     } catch (error) {
-      if (error instanceof CapabilityContention) {
-        held = { snapshot, fetched };
-        continue;
-      }
-      if (error instanceof StaleSnapshot) continue;
+      if (error instanceof CapabilityContention)
+        held = { snapshot, fetched, credentialGeneration, restore: captureForgeDueEvidence() };
+      discard();
+      if (error instanceof CapabilityContention || error instanceof StaleSnapshot) continue;
       throw error;
     }
   }
@@ -454,14 +644,52 @@ async function commitFetched(
   input: SyncInstallationInput,
   snapshot: Snapshot,
   fetched: Fetched | null,
+  credentialGeneration: string | null,
   retryContention: boolean,
+  observations: readonly RepositoryObservation[] = [],
 ): Promise<SyncOutcome> {
-  return db.transaction(async (tx) => {
-    if (input.bind) await lockAccountNotDeleting(tx, input.bind.accountId);
-    await installationAdvisoryLock(tx, input.installationId);
+  const result = await db.transaction(async (tx) => {
+    if (input.bind) {
+      await lockAccountNotDeleting(tx, input.bind.accountId);
+      if (
+        !credentialGeneration ||
+        (await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration
+      )
+        throw new InstallationIssuerConflict();
+      await installationAdvisoryLock(tx, input.installationId);
+    } else if (fetched && snapshot.row) {
+      const admission = await lockBoundInstallation(
+        tx,
+        snapshot.row.accountId,
+        input.installationId,
+        credentialGeneration,
+      );
+      if (admission === "missing") throw new StaleSnapshot();
+      if (admission === "deleting") throw new InstallationSyncError("conflict");
+      if (admission === "refused") throw new InstallationIssuerConflict();
+    } else {
+      await installationAdvisoryLock(tx, input.installationId);
+    }
     if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
     const row = await lockRow(tx, input.installationId);
-    const reconcile = await lockInstallationReconcile(tx, String(input.installationId));
+    const reconcile =
+      observations.length &&
+      snapshot.row &&
+      row?.id === snapshot.row.id &&
+      row.accountId === snapshot.row.accountId
+        ? await lockReconcileUnlessCandidates(
+            tx,
+            String(input.installationId),
+            repositoryObservationCandidatesSql(row.accountId, observations),
+          )
+        : await lockInstallationReconcile(tx, String(input.installationId));
+    if (reconcile === "settle") {
+      // Even a concurrent detach filtered out by the locking recheck can
+      // leave a remote locked. Always commit before publication in this case.
+      if (!row) throw new StaleSnapshot();
+      await recordRepositoryObservationsInTransaction(tx, row.accountId, observations);
+      return null;
+    }
     if (isStale(snapshot, row, reconcile)) {
       if (
         input.trigger === "lifecycle" &&
@@ -490,21 +718,9 @@ async function commitFetched(
     await input.receipt?.complete(tx);
     return outcome;
   });
-}
-
-/** The held fetch commits unless something besides capabilities changed since its snapshot. */
-async function commitHeld(
-  db: AppDb,
-  input: SyncInstallationInput,
-  held: { snapshot: Snapshot; fetched: Fetched | null },
-  failure: InstallationSyncError,
-): Promise<SyncOutcome> {
-  try {
-    return await commitFetched(db, input, held.snapshot, held.fetched, false);
-  } catch (error) {
-    if (error instanceof StaleSnapshot) throw failure;
-    throw error;
-  }
+  if (result) return result;
+  await input.hooks?.afterSettlement?.();
+  return commitFetched(db, input, snapshot, fetched, credentialGeneration, retryContention);
 }
 
 async function applyFetched(
@@ -542,8 +758,16 @@ async function applyFetched(
   };
   const suspended = installation.suspendedAt !== null;
   if (input.bind) {
+    if (row && row.accountId !== input.bind.accountId) return { kind: "bound_elsewhere" };
     await input.bind.authorize?.(tx);
     if (!row) {
+      // The first observation cannot precede authorization of its account.
+      // An existing binding already settled its observations independently.
+      await recordRepositoryObservationsInTransaction(
+        tx,
+        input.bind.accountId,
+        fetched.repositoryObservations,
+      );
       const id = ulid();
       await tx.insert(accountIntegrations).values({
         id,
@@ -640,13 +864,25 @@ export async function recordInstallationSyncFailure(
   db: AppDb,
   input: {
     installationId: number;
-    receipt?: SyncReceiptHooks;
+    authority?: InstallationFetchAuthority;
+    receipt?: Omit<SyncReceiptHooks, "complete"> & {
+      complete(tx: SyncTx, current: boolean): Promise<void>;
+    };
     /** Writes only when the locked row is still this authorized binding. */
     expect?: { integrationId: string; accountId: string };
   },
 ): Promise<{ lostClaim: boolean; integrationId: string | null }> {
   return db.transaction(async (tx) => {
-    await installationAdvisoryLock(tx, input.installationId);
+    const authority = input.authority;
+    const admitted =
+      authority &&
+      (await lockBoundInstallation(
+        tx,
+        authority.accountId,
+        input.installationId,
+        authority.generation,
+      )) === "locked";
+    if (!admitted) await installationAdvisoryLock(tx, input.installationId);
     if (input.receipt && !(await input.receipt.lock(tx))) {
       return { lostClaim: true, integrationId: null };
     }
@@ -659,7 +895,7 @@ export async function recordInstallationSyncFailure(
       });
     }
     await keepInstallationReconcilePending(tx, String(input.installationId));
-    await input.receipt?.complete(tx);
+    await input.receipt?.complete(tx, !!admitted && isExpectedRow(locked, authority));
     return { lostClaim: false, integrationId: row?.id ?? null };
   });
 }

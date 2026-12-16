@@ -24,6 +24,10 @@ const NON_PERSISTED_QUERY_PATHS = new Set<string>([
   "notifications.list",
   // Admin rows carry invitation redeem tokens; keep them out of IndexedDB.
   "invitation.list",
+  // Admin-only PAT detail and impact (owner, host, suffix, coverage, grants):
+  // a demoted admin must not reopen them from disk before authorization runs.
+  "accountGitPat.get",
+  "accountGitPat.previewImpact",
   // The query input is the unsent bug report draft.
   "uncover.search",
   // unc.sh content read with the viewer's own link; never kept past the session.

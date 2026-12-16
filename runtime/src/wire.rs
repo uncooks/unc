@@ -658,6 +658,7 @@ pub fn validate_signal_envelope(env: &SignalEnvelope) -> Result<(), String> {
         | WireSignal::AuthComplete { .. }
         | WireSignal::AuthFailed { .. }
         | WireSignal::PrePushHookStarted { .. }
+        | WireSignal::GitPushSshPermissionRequested(_)
         | WireSignal::GitPushCredentialRenewalRequested { .. }
         | WireSignal::ToolchainsInstallStarted(_)
         | WireSignal::ToolchainsInstallFinished(_)
@@ -940,6 +941,16 @@ impl WireRepoProbeCredential {
     }
 }
 
+/// A short-lived decision for an already admitted SSH push job.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireGitPushSshPermission {
+    push_id: String,
+    #[serde(deserialize_with = "canonical_uuid")]
+    permission_id: uuid::Uuid,
+    allowed: bool,
+}
+
 // SpawnAgent carries substantially more data than other variants by design.
 #[allow(clippy::large_enum_variant)]
 #[derive(Deserialize)]
@@ -1044,6 +1055,7 @@ pub enum WireCommand {
         #[serde(rename = "pushId")]
         push_id: String,
     },
+    SetGitPushSshPermission(WireGitPushSshPermission),
     RefuseGitPushCredentialRenewal {
         #[serde(rename = "pushId")]
         push_id: String,
@@ -2143,6 +2155,14 @@ pub struct WireTokenUsage {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireGitPushSshPermissionRequest {
+    push_id: String,
+    #[serde(deserialize_with = "canonical_uuid")]
+    permission_id: uuid::Uuid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WireSignal {
     ToolchainsInstallStarted(crate::types::ToolchainsInstallStarted),
@@ -2644,6 +2664,7 @@ pub enum WireSignal {
         adapter_type: String,
         error: String,
     },
+    GitPushSshPermissionRequested(WireGitPushSshPermissionRequest),
     GitPushCredentialRenewalRequested {
         #[serde(rename = "pushId")]
         push_id: String,
@@ -3752,6 +3773,13 @@ pub fn signal_to_wire(signal: &Signal, state_order: Option<StateStreamOrder>) ->
             adapter_type: adapter_type.clone(),
             error: error.clone(),
         },
+        Signal::GitPushSshPermissionRequested {
+            push_id,
+            permission_id,
+        } => WireSignal::GitPushSshPermissionRequested(WireGitPushSshPermissionRequest {
+            push_id: push_id.clone(),
+            permission_id: *permission_id,
+        }),
         Signal::GitPushCredentialRenewalRequested {
             push_id,
             renewal_id,
@@ -4698,6 +4726,7 @@ impl WireCommand {
             | Self::StopPreviewTunnel { .. }
             | Self::PurgeAgentSession { .. }
             | Self::GetGitPushStatus { .. }
+            | Self::SetGitPushSshPermission(_)
             | Self::RefuseGitPushCredentialRenewal { .. }
             | Self::RewrapAccountSecrets { .. } => {}
         }
@@ -5099,6 +5128,11 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         WireCommand::GetGitPushStatus { agent_id, push_id } => Ok(Command::GetGitPushStatus {
             agent_id: AgentId::new(agent_id),
             push_id: validate_push_id(push_id)?,
+        }),
+        WireCommand::SetGitPushSshPermission(reply) => Ok(Command::SetGitPushSshPermission {
+            push_id: validate_push_id(reply.push_id)?,
+            permission_id: reply.permission_id,
+            allowed: reply.allowed,
         }),
         WireCommand::RefuseGitPushCredentialRenewal {
             push_id,
@@ -6134,6 +6168,30 @@ mod tests {
         assert!(frame.len() < limits.max_frame_size.unwrap());
         assert!(frame.len() < limits.max_message_size.unwrap());
     }
+    #[test]
+    fn ssh_permission_wire_accepts_only_the_job_identity_and_decision() {
+        let reply = serde_json::json!({
+            "type": "SetGitPushSshPermission", "pushId": "push",
+            "permissionId": "00000000-0000-4000-8000-00000000c006", "allowed": false,
+        });
+        assert!(matches!(
+            wire_command_to_command(decode_command(reply.clone()).unwrap()).unwrap(),
+            Command::SetGitPushSshPermission { allowed: false, .. }
+        ));
+        for (field, value) in [
+            (
+                "permissionId",
+                serde_json::json!("00000000-0000-4000-8000-00000000C006"),
+            ),
+            ("allowed", serde_json::json!("false")),
+            ("token", serde_json::json!("extra")),
+        ] {
+            let mut mutated = reply.clone();
+            mutated[field] = value;
+            assert!(decode_command(mutated).is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn push_renewal_refusal_wire_contains_only_the_job_identity() {
         let renewal_id = uuid::Uuid::new_v4();
