@@ -4110,11 +4110,17 @@ describe("onboarding repository choice", () => {
       if (revision === undefined) throw new Error("Missing mounted revision");
       mocks.cachedRevision = 5;
       await expect(projectStep(tree()).saveDraft({ slug: "old" }, revision)).resolves.toBeNull();
+      expect(revision).toBe(1);
+      expect(mounted.onboarding?.revision()).toBe(5);
+      // The queue adopted the external draft but this mounted form still shows revision 1.
       mounted.onCancel?.(revision);
       await vi.waitFor(() => {
-        expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
+        expect(
+          mocks.invalidateBootstrap.mock.calls.length + mocks.saveProgress.mock.calls.length,
+        ).toBeGreaterThan(0);
       });
       expect(mocks.saveProgress).not.toHaveBeenCalled();
+      expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
       expect(mocks.push).not.toHaveBeenCalled();
     });
 

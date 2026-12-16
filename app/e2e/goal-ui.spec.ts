@@ -1181,6 +1181,7 @@ test.describe("Goals B5 — goal UI", () => {
     const own = page.getByTestId("task-setup-child-workflows-trigger");
     const linkedTrigger = page.getByTestId(`task-setup-child-workflows-trigger-${linked.slug}`);
     await arrived.promise;
+    await expect(page.getByText(`Subtasks · ${linked.slug}`)).toBeVisible();
     await expect(linkedTrigger).toHaveCount(0);
     membership.resolve(undefined);
     await expect(own).toBeVisible({ timeout: UI_TIMEOUT });

@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import { refreshDefaultChecks } from "@/lib/project-remote-writes";
+import { refreshDefaultChecks, refreshProjectDefault } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -948,7 +948,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.projectRemotes.get.invalidate({ projectId }));
         add(refreshDefaultChecks(utils, projectId));
         add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
-        add(utils.project.get.invalidate({ id: projectId }));
+        add(refreshProjectDefault(utils, projectId));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(utils.playbook.listForProject.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));

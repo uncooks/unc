@@ -539,11 +539,14 @@ export function CollabChildWorkflowGroup({
   value,
   onChange,
   render,
+  row = (content) => content,
   fallback = null,
 }: {
   groupProjectId: string;
   /** Shown instead while the project lists no workflows. */
   fallback?: ReactNode;
+  /** Keep the project label around the picker and its non-editable states. */
+  row?: (content: ReactNode) => ReactNode;
   value: Record<string, AgentConfig>;
   onChange: (
     next: Record<string, AgentConfig>,
@@ -564,7 +567,7 @@ export function CollabChildWorkflowGroup({
     { retry: false },
   );
   if (membership.isError || eligible.isError)
-    return (
+    return row(
       <button
         type="button"
         className="btn btn-ghost"
@@ -574,10 +577,10 @@ export function CollabChildWorkflowGroup({
         }}
       >
         Retry loading workflows
-      </button>
+      </button>,
     );
   if (!membership.data || !eligible.data)
-    return <span className="text-13 text-t3">Loading workflows…</span>;
+    return row(<span className="text-13 text-t3">Loading workflows…</span>);
   const workflows = eligible.data;
   const ids = new Set(
     membership.data
@@ -591,27 +594,29 @@ export function CollabChildWorkflowGroup({
       .map((wf) => wf.id),
   );
   if (workflows.some((wf) => !ids.has(wf.id)))
-    return <span className="text-13 text-t3">Workflow choices changed. Reload to review.</span>;
+    return row(
+      <span className="text-13 text-t3">Workflow choices changed. Reload to review.</span>,
+    );
   const inGroup = (key: string) => {
     const workflowId = parseChildConfigKey(key)?.workflowId;
     return workflowId !== undefined && ids.has(workflowId);
   };
   const groupValue = Object.fromEntries(Object.entries(value).filter(([key]) => inGroup(key)));
   if (workflows.length === 0)
-    return Object.keys(groupValue).length ? (
-      <span className="text-13 text-t3">Restricted · no allowed workflows available</span>
-    ) : (
-      fallback
-    );
-  return render({
-    workflows,
-    value: groupValue,
-    onChange: (next, role) => {
-      const kept = Object.entries(value).filter(([key]) => !inGroup(key));
-      onChange({ ...Object.fromEntries(kept), ...next }, role, {
-        projectId: groupProjectId,
-        workflowIds: [...ids],
-      });
-    },
-  });
+    return Object.keys(groupValue).length
+      ? row(<span className="text-13 text-t3">Restricted · no allowed workflows available</span>)
+      : fallback;
+  return row(
+    render({
+      workflows,
+      value: groupValue,
+      onChange: (next, role) => {
+        const kept = Object.entries(value).filter(([key]) => !inGroup(key));
+        onChange({ ...Object.fromEntries(kept), ...next }, role, {
+          projectId: groupProjectId,
+          workflowIds: [...ids],
+        });
+      },
+    }),
+  );
 }

@@ -352,7 +352,7 @@ vi.mock("@/components/providers", () => {
             fetch: mocks.projectsFetch,
             setData: mocks.projectsSetData,
           },
-          get: invalidate,
+          get: { ...invalidate, cancel: vi.fn() },
           getWebhookStatus: invalidate,
           forgeAutomation: invalidate,
         },
@@ -3023,7 +3023,7 @@ describe("project remotes contract", () => {
             checkBranchExists: { cancel: vi.fn(), invalidate: vi.fn() },
             list: { invalidate: vi.fn() },
             listForAccount: { invalidate: vi.fn() },
-            get: { invalidate: vi.fn(() => Promise.resolve()) },
+            get: { invalidate: vi.fn(() => Promise.resolve()), cancel: vi.fn() },
           },
           playbook: { listForProject: { invalidate: vi.fn(() => Promise.resolve()) } },
           remoteCutover: { surfaces: { invalidate: vi.fn(() => Promise.resolve()) } },
@@ -3044,6 +3044,7 @@ describe("project remotes contract", () => {
           [{ projectId: owner.projectId }],
         ]);
         expect(fake.projectRemotes.get.invalidate).toHaveBeenCalledWith(owner);
+        expect(fake.project.get.cancel).toHaveBeenCalledWith({ id: owner.projectId });
         expect(fake.project.get.invalidate).toHaveBeenCalledWith({ id: owner.projectId });
       },
     );

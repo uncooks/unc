@@ -29,6 +29,13 @@ export type RemoteWriteResult =
 export const UNCONFIRMED_REMOTE_CHANGE =
   "Couldn't confirm the change. Current settings are shown — check before trying again.";
 
+/** Invalidation alone joins a cold read, whose old default could then look fresh.
+ * Cancel synchronously before starting the replacement, even without cached data. */
+export function refreshProjectDefault(utils: TrpcUtils, projectId: string) {
+  const key = { id: projectId };
+  return Promise.all([utils.project.get.cancel(key), utils.project.get.invalidate(key)]);
+}
+
 /** Partial query keys match every branch but exclude task/remote-pinned checks.
  * Cancel even a first pending lookup so the new default cannot join its answer. */
 export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
@@ -51,7 +58,7 @@ export async function refreshRemoteReads(utils: TrpcUtils, owner: RemoteOwner): 
   await Promise.all([
     utils.projectRemotes.get.invalidate({ accountId: owner.accountId, projectId: owner.projectId }),
     utils.projectRemotes.list.invalidate({ accountId: owner.accountId }),
-    utils.project.get.invalidate({ id: owner.projectId }),
+    refreshProjectDefault(utils, owner.projectId),
   ]);
 }
 
@@ -118,7 +125,7 @@ async function settle(
     owned
       ? Promise.all([
           utils.projectRemotes.list.invalidate({ accountId: owner.accountId }),
-          utils.project.get.invalidate({ id: owner.projectId }),
+          refreshProjectDefault(utils, owner.projectId),
         ])
       : refreshRemoteReads(utils, owner),
     utils.project.list.invalidate(),

@@ -9,6 +9,7 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
+import { setDefaultRemote } from "@/lib/project-remote-writes";
 import { UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -308,6 +309,11 @@ describe("connection edge during visibility catch-up", () => {
         () =>
           ({ op }) =>
             observable((observer) => {
+              if (op.path === "projectRemotes.setDefault") {
+                observer.next({ result: { data: { blockers: [], retirement: null } } });
+                observer.complete();
+                return;
+              }
               if (op.path !== "task.entity") {
                 observer.error(new TRPCClientError<AppRouter>(`Unexpected RPC: ${op.path}`));
                 return;
@@ -362,6 +368,7 @@ describe("connection edge during visibility catch-up", () => {
     }
     return {
       holdRead,
+      queryClient,
       fetchedEntity,
       version: () => cache.effectiveVersion(scope.taskId),
       send: (frame: UserSignal) => {
@@ -456,6 +463,45 @@ describe("connection edge during visibility catch-up", () => {
       await vi.advanceTimersByTimeAsync(200);
       expectEdge("live");
       expect(read).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["projectChanged", "local settlement"])(
+    "cannot publish ready A from a cold project.get after %s while B is held",
+    async (source) => {
+      const f = providerHarness();
+      const key = getQueryKey(trpc.project.get, { id: scope.projectId }, "query");
+      const a = Promise.withResolvers<{ ready: boolean }>();
+      const b = Promise.withResolvers<{ ready: boolean }>();
+      const read = vi.fn(() => b.promise).mockReturnValueOnce(a.promise);
+      const observer = new QueryObserver(f.queryClient, { queryKey: key, queryFn: read });
+      const seen: boolean[] = [];
+      cleanups.push(
+        observer.subscribe((result) => {
+          if (result.data) seen.push(result.data.ready);
+        }),
+      );
+      expect(read).toHaveBeenCalledOnce();
+      if (source === "projectChanged")
+        f.send({ type: "projectChanged", projectId: scope.projectId, slug: "changed" });
+      const write =
+        source === "local settlement"
+          ? setDefaultRemote(trpc.useUtils(), {
+              accountId: "account",
+              projectId: scope.projectId,
+              remoteId: "B",
+              version: "reviewed",
+            })
+          : null;
+      await vi.advanceTimersByTimeAsync(200);
+      a.resolve({ ready: true });
+      await settle();
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(2);
+      b.resolve({ ready: false });
+      await settle();
+      if (write) await expect(write).resolves.toEqual({ kind: "done" });
+      expect(seen).toEqual([false]);
     },
   );
 
