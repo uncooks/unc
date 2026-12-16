@@ -5591,39 +5591,55 @@ describe("staged repository-scoped Forge seed recovery", () => {
     expect(await demandKeys()).toEqual([]);
 
     const patId = randomUUID();
+    const patConfig = {
+      provider: "github" as const,
+      origin: a.origin,
+      owner: { login: "test-owner", email: null },
+      expiresAt: null,
+      refreshSeq: 0,
+      verifiedSecret: null,
+    };
     await db.insert(accountIntegrations).values({
       ...app,
       id: patId,
       provider: "git_pat",
       externalId: null,
-      config: {
-        provider: "github",
-        origin: a.origin,
-        owner: { login: "test-owner", email: null },
-        expiresAt: null,
-        refreshSeq: 0,
-        verifiedSecret: null,
-      },
-      coverage: [
-        {
-          forgeRepoId: required(a.forgeRepoId),
-          repoUrl: a.repoUrl,
-          repoUrlKey: a.repoUrlKey,
-          verifiedAt: now,
-        },
-      ],
+      config: patConfig,
+      coverage: [],
     });
+    const { sealTestSecret } = await import("../helpers/secrets");
+    const { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } =
+      await import("@/server/kbs/secrets-store");
+    const slot = { scope: "account" as const, scopeId: patId, name: SECRET_NAMES.gitPatToken };
+    const writeSlot = async (value: string) =>
+      putSealedSecret(db, {
+        accountId: s.accountId,
+        ...slot,
+        ...(await sealTestSecret(db, s.accountId, value)),
+      });
+    await writeSlot("initial-synthetic-pat");
+    expect(await demandKeys()).toEqual([]);
+    const stored = required(await getEnvelopeWithIdentity(db, slot));
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...patConfig,
+          verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+        },
+        coverage: [
+          {
+            forgeRepoId: required(a.forgeRepoId),
+            repoUrl: a.repoUrl,
+            repoUrlKey: a.repoUrlKey,
+            verifiedAt: now,
+          },
+        ],
+      })
+      .where(eq(accountIntegrations.id, patId));
     expect(await demandKeys()).toEqual([aKey]);
     await db.delete(integrationLoopSeedDemands);
-    const { sealTestSecret } = await import("../helpers/secrets");
-    const { putSealedSecret, SECRET_NAMES } = await import("@/server/kbs/secrets-store");
-    await putSealedSecret(db, {
-      accountId: s.accountId,
-      scope: "account",
-      scopeId: patId,
-      name: SECRET_NAMES.gitPatToken,
-      ...(await sealTestSecret(db, s.accountId, "synthetic-pat")),
-    });
+    await writeSlot("replacement-synthetic-pat");
     expect(await demandKeys()).toEqual([aKey]);
     await db.delete(integrationLoopSeedDemands);
 
