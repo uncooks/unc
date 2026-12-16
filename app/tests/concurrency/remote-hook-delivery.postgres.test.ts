@@ -1,12 +1,87 @@
-import { eq } from "drizzle-orm";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { and, eq, like, ne } from "drizzle-orm";
+import { gitTokenBinding } from "@/lib/sealed-secret";
+import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
+import { ulid } from "ulid";
+import type { JsonObject } from "@/lib/json-value";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { setTestDb, type AppDb } from "@/server/db/client";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
+import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
+import { createGitPat } from "@/server/git/pat-lifecycle";
+import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { lockRemoteCoverage, requireRemoteSelection } from "@/server/git/remote-connection";
+import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import {
+  connectRemoteForgeAutomation,
+  disconnectRemoteForgeAutomation,
+  getRemoteForgeAutomationStatus,
+} from "@/server/integrations/forge/automation";
+import {
+  forgeOccurrenceKey,
+  forgeConnectionKey,
+  forgeSeedSystemKey,
+} from "@/server/integrations/forge/contracts";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
+import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
+import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/admission";
+import { createLoop, publishLoopRevision } from "@/server/integrations/routing/loop-publication";
+import {
+  prepareLoopCreation,
+  prepareLoopRevision,
+  prepareLoopSeed,
+} from "@/server/integrations/routing/metadata-authority";
+import {
+  createIntegrationDeliveryJob,
+  planRouting,
+  processIntegrationDelivery,
+  processStagedForgeDelivery,
+} from "@/server/integrations/routing/processor";
+import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
+import { RoutingDeferred } from "@/server/integrations/routing/settlement-errors";
+import type { Tx } from "@/server/task-state/tx";
+import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-state/create";
+import { startRoutedTaskBatch } from "@/server/engine/routed-task-start";
+import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
+import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import {
+  controlPlaneToRuntimeMessageSchema,
+  RUNTIME_PROTOCOL_VERSION,
+  type ProviderOperation,
+} from "@/server/runtime/protocol";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  accountIntegrationProjects,
   accountIntegrations,
   accounts,
+  agents,
+  artifacts,
+  credentialAccounts,
+  gitPushRequests,
+  integrationInbox,
+  integrationInboxDeliveries,
+  integrationReceipts,
+  integrationSubjects,
+  members,
   projects,
   projectGitRemotes,
+  projectLoops,
+  roles,
+  taskChannels,
+  taskEffects,
+  taskInputMailbox,
+  taskStates,
+  taskSubscriptions,
+  tasks,
+  users,
   webhookDeliveries,
   webhookInstallationTargets,
+  workflows,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
@@ -14,7 +89,9 @@ import {
   recoverRemoteHookDeliveries,
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
-import { legacyOriginId } from "@/server/git/legacy-authority";
+import { canonicalJson } from "@/server/task-state/effective-launch";
+import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
+import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import type {
   RemoteHookConsumer,
   RemoteHookInstallationEnvelope,
@@ -31,6 +108,20 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { must } from "../helpers/assert";
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { syncInstallation } from "@/server/git/github-app/installation-sync";
+import {
+  createFakeGithubApp,
+  FAKE_GITHUB_APP_CREDENTIALS,
+  stubFakeGithubAppEnv,
+} from "../helpers/fake-github-app";
+import { installTriggerGate } from "../helpers/postgres-lock-probes";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { signalEnvelope } from "../helpers/runtime-signal";
+import WebSocket from "../helpers/runtime-test-websocket";
+import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { sealTestSecret } from "../helpers/secrets";
+import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 const accountId = "hook-account";
 const now = () => new Date();
@@ -660,5 +751,3111 @@ describePostgres("remote webhook transport", () => {
     expect(await first.db.transaction((tx) => remoteHookDelivery.hasPending(tx, b.target))).toBe(
       true,
     );
+  });
+
+  describePostgres("composed Forge routing", () => {
+    const userId = "forge-writer";
+    const actor = { id: 77, login: userId, type: "User" };
+    const repoUrl = "https://github.com/org/shared";
+    const origin = new URL(repoUrl).origin;
+    const repoId = "100";
+    const gitlabSecret = "whsec_" + Buffer.alloc(32, 9).toString("base64");
+    const directSecret = "signed-direct-test-secret";
+    const headSha = "f".repeat(40);
+    const baseBranch = "release/pr-base";
+    const headBranch = "contributor/patch";
+    const itemRepo = { id: Number(repoId), html_url: repoUrl, full_name: "org/shared" };
+    const revisionTime = "2026-10-20T10:00:00.000Z";
+    type Remote = Awaited<ReturnType<typeof remote>>;
+    let consumer: ReturnType<typeof createForgeRemoteIngress>;
+    let runtimeId: string;
+    let closeRuntime: (() => Promise<void>) | undefined;
+    let runtimeCommands: string[];
+    let operations: { repoUrl: string; op: ProviderOperation }[];
+
+    beforeEach(async () => {
+      ensureRoutingProviders();
+      stubFakeGithubAppEnv(vi.stubEnv);
+      consumer = createForgeRemoteIngress();
+      operations = [];
+      runtimeCommands = [];
+      await first.db.insert(users).values({
+        id: userId,
+        name: "Forge Writer",
+        email: "forge-writer@example.test",
+      });
+      await first.db.insert(members).values({
+        id: "forge-writer-member",
+        organizationId: accountId,
+        userId,
+        role: "owner",
+        createdAt: now(),
+      });
+      await first.db.insert(credentialAccounts).values({
+        id: "forge-writer-linked",
+        userId,
+        accountId: String(actor.id),
+        providerId: "github",
+        forgeLogin: actor.login,
+      });
+      const runtime = await createTestRuntime(first.db, { accountId });
+      runtimeId = runtime.runtimeId;
+      setTestDb((await env.session("owning runtime")).db);
+      vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(
+        (_installation, options) =>
+          Promise.resolve({
+            token: "fake-installation-token",
+            expiresAt: new Date(Date.now() + 60_000),
+            permissions: {
+              contents: "write",
+              metadata: "read",
+              pull_requests: "write",
+              issues: "write",
+            },
+            repositorySelection: "selected",
+            repositoryIds: [...(options?.repositoryIds ?? [Number(repoId)])],
+          }),
+      );
+      const server = await startRuntimeWsTestServer();
+      closeRuntime = server.close;
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      ws.on("message", (data) => {
+        const bytes = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data);
+        const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+          JSON.parse(bytes.toString("utf8")),
+        );
+        if (!frame.success) return;
+        const { command, commandId } = frame.data;
+        runtimeCommands.push(command.type);
+        if (command.type !== "ProviderOp") return;
+        operations.push({ repoUrl: command.repoUrl, op: command.op });
+        const op = command.op;
+        const readRepoId = command.repoUrl === repoUrl ? repoId : "101";
+        const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
+        const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
+        const value =
+          op.type === "checkBranch"
+            ? { exists: true }
+            : op.type === "verifyGitPatRepository"
+              ? {
+                  gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                    ? "gitlab"
+                    : "github",
+                  repoId,
+                  repoUrl: command.repoUrl,
+                  owner: { userId: String(actor.id), login: actor.login, email: null },
+                  expiresAt: null,
+                  membershipExpiresAt: null,
+                }
+              : op.type === "getMemberAccessLevel"
+                ? { accessLevel: 40 }
+                : op.type === "getCollaboratorPermission"
+                  ? {
+                      permission: "write",
+                      userId: String(actor.id),
+                    }
+                  : op.type === "getPullRequestTarget"
+                    ? {
+                        id: "987",
+                        number: op.number,
+                        state: "open",
+                        webUrl: `${command.repoUrl}/pull/${op.number}`,
+                        mergeable: true,
+                        targetBranch: baseBranch,
+                        headBranch,
+                        headSha: readHeadSha,
+                        headRepository: { id: readRepoId, fullPath },
+                        mergeCommitSha: null,
+                        mergedAt: null,
+                      }
+                    : null;
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId,
+            accepted: true,
+            result: value
+              ? { ok: true, value }
+              : {
+                  ok: false,
+                  error: { class: "invalid", message: "unexpected fixture operation" },
+                },
+          }),
+        );
+      });
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "Handshake",
+            store: { encrypted: false, tokenKid: null },
+            connectionId: randomUUID(),
+            ...runtime,
+            version: "test",
+            availableAdapters: [
+              { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+            ],
+            capabilities: [
+              "repository-bound-reads-v1",
+              "repository-bound-branches-v1",
+              "settings-branch-proof-v1",
+            ],
+          }),
+        ),
+      );
+      await ws.waitForAdmission();
+      const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
+      markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+    });
+
+    afterEach(async () => {
+      try {
+        await closeRuntime?.();
+      } finally {
+        closeRuntime = undefined;
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        setTestDb(null);
+      }
+    });
+
+    async function installApp(projectIds: string[], id = "installation", externalId = "42") {
+      await app(id, externalId);
+      await first.query(
+        `UPDATE account_integrations SET access_mode='selected_projects',
+            config=jsonb_set(config,'{capabilities,events}','["push","issue_comment","pull_request"]')
+          WHERE id=$1`,
+        [id],
+      );
+      await grantApp(projectIds, id);
+    }
+
+    async function grantApp(projectIds: string[], id = "installation") {
+      await first.db
+        .insert(accountIntegrationProjects)
+        .values(
+          projectIds.map((projectId) => ({ projectId, accountId, accountIntegrationId: id })),
+        );
+    }
+
+    async function installPat(row: Remote) {
+      const { projectId, remoteId } = row.target;
+      const { integrationId } = await createGitPat(first.db, {
+        accountId,
+        actorUserId: userId,
+        gitProvider: row.target.provider,
+        repoUrls: [row.target.repoUrl],
+        token: await sealTestSecret(
+          first.db,
+          accountId,
+          "direct-test-pat",
+          gitTokenBinding(row.target.origin),
+        ),
+        access: { mode: "selected_projects", projectIds: [projectId] },
+      });
+      const { anchor } = await requireRemoteSelection(first.db, { accountId, projectId, remoteId });
+      expect(anchor.integrationId).toBe(integrationId);
+      await first.db
+        .update(projectGitRemotes)
+        .set({
+          webhookIntegrationId: integrationId,
+          webhookCredentialWitness: {
+            kind: "git_pat",
+            integrationId,
+            accessRevision: anchor.accessRevision,
+            lifecycleRevision: anchor.lifecycleRevision,
+            slot: must(anchor.slot, "verified PAT slot"),
+          },
+        })
+        .where(eq(projectGitRemotes.id, remoteId));
+      return integrationId;
+    }
+
+    async function activate(
+      row: Remote,
+      event: "comment.created" | "pr.updated" = "comment.created",
+      options: { reopen?: boolean } = {},
+    ) {
+      const { projectId, remoteId } = row.target;
+      const ref = { projectId, accountId, remoteId };
+      const roleId = `${projectId}-coordinator`;
+      const workflowId = `${projectId}-code`;
+      const converseWorkflowId = `${projectId}-converse`;
+      await first.db
+        .insert(roles)
+        .values({
+          id: roleId,
+          projectId,
+          name: "Coordinator",
+          description: "",
+          systemPrompt: "",
+          agent: { type: "claude", model: "sonnet" },
+        })
+        .onConflictDoNothing();
+      await first.db
+        .insert(workflows)
+        .values([
+          { id: workflowId, projectId, name: "Implement", coordinatorRoleId: roleId },
+          {
+            id: converseWorkflowId,
+            projectId,
+            name: "Converse",
+            coordinatorRoleId: roleId,
+            isCollabWorkflow: true,
+          },
+        ])
+        .onConflictDoNothing();
+      const [currentDefault] = await first.db
+        .select({ id: projectGitRemotes.id })
+        .from(projectGitRemotes)
+        .where(
+          and(eq(projectGitRemotes.projectId, projectId), eq(projectGitRemotes.isDefault, true)),
+        );
+      await first.db
+        .update(projectGitRemotes)
+        .set({
+          isDefault: !currentDefault || currentDefault.id === remoteId,
+          defaultBranch: `trunk-${projectId}`,
+          webhookSecret: encryptAppSecret(
+            { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
+            row.target.provider === "github" ? directSecret : gitlabSecret,
+          ),
+          webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+        })
+        .where(eq(projectGitRemotes.id, remoteId));
+      const choices = {
+        runtimeId,
+        implementWorkflowId: workflowId,
+        converseWorkflowId,
+        runAsUserId: userId,
+      };
+      await connect(ref, choices);
+      const published = await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const frozen = must(await prepareForgeRemoteAuthority(tx, ref), "activated remote");
+        const connection = {
+          accountId,
+          provider: frozen.provider,
+          connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+        };
+        await prepareLoopSeed(tx, {
+          projectId,
+          createdBy: userId,
+          connection,
+          remoteAuthority: frozen,
+        });
+        const key = forgeSeedSystemKey(
+          frozen.provider,
+          connection.connectionKey,
+          frozen.repository,
+          `command:${event}:implement`,
+        );
+        const [seed] = await tx
+          .select()
+          .from(projectLoops)
+          .where(and(eq(projectLoops.projectId, projectId), eq(projectLoops.systemKey, key)));
+        const loopId = must(seed, "Connect-published Forge loop").id;
+        const loop = await withForgeRemotePublication(tx, frozen, () =>
+          publishLoopRevision(
+            tx,
+            {
+              loopId,
+              name: `Signed ${event} test loop`,
+              action: "create",
+              runAsUserId: userId,
+              workflowId,
+              runtimeId,
+              runtimeRouting: "runtime",
+              trigger: {
+                provider: frozen.provider,
+                eventTypes: [`${frozen.provider}.${event}`],
+                authorityConfig: {
+                  ...frozen.config,
+                  repository: { host: new URL(row.target.origin).host, id: row.target.forgeRepoId },
+                },
+                conditions: [{ path: "event.command.intent", op: "eq", value: "implement" }],
+              },
+              config: {
+                title: "{payload.title}",
+                content: "{payload.body}",
+                product: "code",
+                ...(options.reopen ? { afterClose: { mode: "reopen" as const, ttlDays: 7 } } : {}),
+                ...(event === "pr.updated" ? { workOn: "trigger_pr_head" as const } : {}),
+                followups: {
+                  repeats: { enabled: false, message: "" },
+                  replies: { enabled: true, message: "{event.text}" },
+                },
+                channels: [{ triggerOrigin: true, result: true }],
+              },
+            },
+            userId,
+          ),
+        );
+        return { connection, revisionId: loop.revisionId };
+      });
+      return { ...row, ...published, workflowId, choices, ref };
+    }
+
+    async function connect(
+      ref: Pick<RemoteHookTarget, "projectId" | "accountId" | "remoteId">,
+      choices: {
+        runtimeId: string;
+        implementWorkflowId: string;
+        converseWorkflowId: string;
+        runAsUserId: string;
+      },
+    ) {
+      const { status } = await getRemoteForgeAutomationStatus(first.db, ref, userId);
+      return connectRemoteForgeAutomation(
+        first.db,
+        {
+          ...ref,
+          ...choices,
+          expectedEpoch: status.epoch,
+          expectedAuthorityVersion: must(status.authorityVersion, "remote Forge grant"),
+        },
+        userId,
+      );
+    }
+
+    async function disconnect(ref: Pick<RemoteHookTarget, "projectId" | "accountId" | "remoteId">) {
+      const { status } = await getRemoteForgeAutomationStatus(first.db, ref, userId);
+      return disconnectRemoteForgeAutomation(
+        first.db,
+        { ...ref, expectedEpoch: status.epoch },
+        userId,
+      );
+    }
+
+    function comment(number: number, id: number, body: string): JsonObject {
+      return {
+        action: "created",
+        sender: actor,
+        repository: itemRepo,
+        issue: { number, title: `Issue ${number}`, html_url: `${repoUrl}/issues/${number}` },
+        comment: { id, body, updated_at: revisionTime, user: actor },
+      };
+    }
+
+    function pullRequest(
+      target = itemRepo,
+      sha = headSha,
+      body = "@unc implement this PR",
+    ): JsonObject {
+      return {
+        action: "synchronize",
+        repository: target,
+        sender: actor,
+        pull_request: {
+          id: 987,
+          number: 39,
+          state: "open",
+          user: actor,
+          body,
+          title: "PR source must stay bound",
+          html_url: `${target.html_url}/pull/39`,
+          updated_at: revisionTime,
+          base: { ref: baseBranch, repo: target },
+          head: { ref: headBranch, sha, repo: target },
+        },
+      };
+    }
+
+    function signed(url: string, key: string, id: string, event: string, payload: JsonObject) {
+      const body = JSON.stringify(payload);
+      return new Request(url, {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-event": event,
+          "x-github-delivery": id,
+          "x-hub-signature-256": `sha256=${createHmac("sha256", key).update(body).digest("hex")}`,
+        },
+      });
+    }
+
+    function signedGitlab(url: string, id: string, event: string, payload: JsonObject) {
+      const body = JSON.stringify(payload);
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", Buffer.from(gitlabSecret.slice(6), "base64"))
+        .update(`${id}.${timestamp}.${body}`)
+        .digest("base64");
+      return new Request(url, {
+        method: "POST",
+        body,
+        headers: {
+          "x-gitlab-event": event,
+          "webhook-id": id,
+          "webhook-timestamp": timestamp,
+          "webhook-signature": `v1,${signature}`,
+        },
+      });
+    }
+
+    it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
+      const row = await remote("a", "ra", "shared", "gitlab");
+      await first.db.insert(credentialAccounts).values({
+        id: "gitlab-writer",
+        userId,
+        accountId: String(actor.id),
+        providerId: "gitlab",
+        forgeLogin: actor.login,
+      });
+      await installPat(row);
+      await activate(row);
+      const note = (id: number) =>
+        signedDirect(
+          row,
+          String(id),
+          {
+            object_kind: "note",
+            project: { id: 100, web_url: row.target.repoUrl },
+            user: { id: actor.id, username: actor.login },
+            issue: { iid: 10, title: "Issue" },
+            object_attributes: {
+              action: "create",
+              noteable_type: "Issue",
+              author_id: actor.id,
+              id,
+              note: "@unc implement note " + String(id),
+              created_at: revisionTime,
+            },
+          },
+          "Note Hook",
+        );
+      await failAfterInboxInsert(async () => {
+        expect((await note(91)).status).toBe(500);
+      });
+      expect(await deliveries()).toEqual([]);
+      await recover("91");
+      await processPending();
+      expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
+      expect((await note(92)).status).toBe(200);
+      await processPending();
+      expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
+      expect(await first.db.$count(tasks)).toBe(1);
+    });
+
+    function signedDirect(row: Remote, id: string, payload: JsonObject, event = "issue_comment") {
+      const { projectId, remoteId } = row.target;
+      return receiveRemoteWebhook(
+        row.target.provider === "github"
+          ? signed(row.url, directSecret, id, event, payload)
+          : signedGitlab(row.url, id, event, payload),
+        { kind: "remote", projectId, remoteId },
+        {
+          db: first.db,
+          delivery: remoteHookDelivery,
+          consumer,
+          upgrade: () => {
+            throw new Error("Fixture webhook already has current events");
+          },
+        },
+      );
+    }
+
+    function signedNative(
+      id: string,
+      payload: JsonObject,
+      installationId = 42,
+      event = "issue_comment",
+    ) {
+      return handleGithubAppWebhook(
+        signed(
+          "https://unc.example/api/webhooks/github-app",
+          must(FAKE_GITHUB_APP_CREDENTIALS.webhookSecret, "fixture App webhook secret"),
+          id,
+          event,
+          { ...payload, installation: { id: installationId } },
+        ),
+        {
+          db: first.db,
+          loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
+          receiveInstallation: createRemoteGithubAppInstallationReceiver({
+            fanout: remoteHookDelivery.fanout,
+            consumer,
+          }),
+        },
+      );
+    }
+
+    async function receipt(id: string) {
+      const [row] = await first.db
+        .select()
+        .from(webhookDeliveries)
+        .where(and(eq(webhookDeliveries.deliveryId, id), ne(webhookDeliveries.scope, "project")));
+      return must(row, id);
+    }
+
+    async function recover(id: string) {
+      const row = await receipt(id);
+      expect(row.status).toBe("failed");
+      const at = must(row.nextAttemptAt, "persisted transport backoff");
+      expect(await recoverRemoteHookDeliveries(first.db, consumer, { now: at })).toEqual({
+        retried: 1,
+        failed: 0,
+      });
+      expect(await receipt(id)).toMatchObject({ status: "done", id: row.id });
+    }
+
+    async function failAfterInboxInsert(body: () => Promise<void>, onlyRemote?: "rb") {
+      // Throw after the actual prepared inbox insert, inside the transport target's transaction.
+      await second.query(`
+        CREATE FUNCTION forge_fail_admission() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF TG_ARGV[0] = '' OR
+              new.access_target->'frozen'->'authority'->'anchor'->>'remoteId' = TG_ARGV[0] THEN
+            RAISE EXCEPTION 'fixture admission rollback';
+          END IF;
+          RETURN NEW;
+        END $$;
+      `);
+      await second.query(
+        `CREATE TRIGGER forge_fail_admission AFTER INSERT ON integration_inbox
+         FOR EACH ROW EXECUTE FUNCTION forge_fail_admission('${onlyRemote ?? ""}')`,
+      );
+      try {
+        await body();
+      } finally {
+        await second.query("DROP TRIGGER forge_fail_admission ON integration_inbox");
+        await second.query("DROP FUNCTION forge_fail_admission()");
+      }
+    }
+
+    function deliveries() {
+      return first.db.select().from(integrationInboxDeliveries);
+    }
+
+    async function processPending(db: AppDb = first.db) {
+      for (const delivery of await deliveries())
+        if (!delivery.decision) await processStagedForgeDelivery(db, delivery.id);
+    }
+
+    function aliases() {
+      return first.db
+        .select()
+        .from(integrationReceipts)
+        .where(like(integrationReceipts.connectionKey, "forge-routing-repo-v1:%"));
+    }
+
+    async function reportDeliveries(db = first.db) {
+      return JSON.stringify(
+        await db
+          .select({
+            id: integrationInboxDeliveries.id,
+            projectId: integrationInboxDeliveries.createProjectId,
+            status: integrationInboxDeliveries.status,
+            decision: integrationInboxDeliveries.decision,
+            reason: integrationInboxDeliveries.reason,
+            retryLastError: integrationInboxDeliveries.retryLastError,
+            trace: integrationInboxDeliveries.routingTrace,
+          })
+          .from(integrationInboxDeliveries),
+      );
+    }
+
+    async function assertCreated(binding: Awaited<ReturnType<typeof activate>>) {
+      const { target, revisionId, workflowId, choices } = binding;
+      const [task] = await first.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.projectId, target.projectId));
+      if (!task)
+        throw new Error(`missing routed task for ${target.projectId}: ${await reportDeliveries()}`);
+      expect(task).toMatchObject({
+        projectId: target.projectId,
+        remoteId: target.remoteId,
+        loopRevisionId: revisionId,
+        workflowId,
+        runtimeId: choices.runtimeId,
+        createdBy: choices.runAsUserId,
+        deliveryCode: "required",
+      });
+      return task;
+    }
+
+    function publishPinnedPrFollowup(
+      b: Awaited<ReturnType<typeof activate>>,
+      event: "comment.created" | "pr.updated",
+    ) {
+      const eventType = `github.${event}`;
+      return first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const frozen = must(await prepareForgeRemoteAuthority(tx, b.ref), "active B authority");
+        return withForgeRemotePublication(tx, frozen, async () => {
+          const definition = {
+            name: `Attach B ${eventType}`,
+            action: "follow_up" as const,
+            runAsUserId: userId,
+            trigger: {
+              provider: "github",
+              eventTypes: [eventType],
+              authorityConfig: { ...frozen.config, repository: { host: "github.com", id: repoId } },
+            },
+            config: {
+              ownerResolver: "task_code",
+              messages: { [eventType]: "B follow-up: {event.text}" },
+              channelReplies: "{event.text}",
+              attachAsChannel: true,
+              afterClose: { mode: "stop" as const, ttlDays: 0 },
+            },
+          };
+          if (event === "pr.updated") {
+            const authored = { ...definition, projectId: b.target.projectId };
+            await prepareLoopCreation(tx, authored);
+            return createLoop(tx, authored, userId);
+          }
+          const key = forgeSeedSystemKey(
+            frozen.provider,
+            b.connection.connectionKey,
+            frozen.repository,
+            `follow-up:${event}`,
+          );
+          const [seed] = await tx
+            .select({ id: projectLoops.id })
+            .from(projectLoops)
+            .where(
+              and(eq(projectLoops.projectId, b.target.projectId), eq(projectLoops.systemKey, key)),
+            );
+          const loopId = must(seed, "Connect-published B comment follow-up").id;
+          const authored = { ...definition, loopId };
+          await prepareLoopRevision(tx, loopId, authored);
+          return publishLoopRevision(tx, authored, userId);
+        });
+      });
+    }
+
+    async function insertPrProof(
+      ownerTx: Tx,
+      taskId: string,
+      projectId: string,
+      artifactId: string,
+      artifactSha: string,
+    ) {
+      const [agent] = await ownerTx
+        .insert(agents)
+        .values({
+          taskId,
+          runtimeId,
+          roleId: `${projectId}-coordinator`,
+          state: "unknown",
+          agentConfig: { type: "claude", model: "sonnet" },
+          worktreePath: "",
+          branchName: headBranch,
+          wireName: "coordinator",
+        })
+        .returning();
+      const agentId = must(agent, "B coordinator").id;
+      await ownerTx.insert(artifacts).values({
+        id: artifactId,
+        taskId,
+        agentId,
+        type: "pr",
+        prNumber: 39,
+        prUrl: `${repoUrl}/pull/39`,
+        refData: { headSha: artifactSha, headBranch },
+      });
+      await ownerTx.insert(gitPushRequests).values({
+        id: ulid(),
+        taskId,
+        projectId,
+        runtimeId,
+        coordinatorAgentId: agentId,
+        repoUrl,
+        forgeRepoId: repoId,
+        gitProvider: "github",
+        defaultBranch: baseBranch,
+        branch: headBranch,
+        headSha,
+        origin: "manual",
+        state: "succeeded",
+        timeoutSeconds: 60,
+        deadlineAt: now(),
+        completedAt: now(),
+      });
+    }
+
+    async function preparePinnedPrOwner(
+      event: "comment.created" | "pr.updated",
+      artifactSha: string,
+    ) {
+      const row = await remote("project", "b", "shared");
+      await installPat(row);
+      const b = await activate(row, event);
+      const a = await remote("project", "a", "scalar", "github", "101");
+      const [aRemote] = await first.db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, a.target.remoteId));
+      await first.db.transaction((tx) =>
+        setDefaultProjectRemote(tx, must(aRemote, "scalar default")),
+      );
+      await first.db
+        .update(projects)
+        .set({
+          repoUrl: a.target.repoUrl,
+          forgeRepoId: a.target.forgeRepoId,
+          gitProvider: "github",
+          defaultBranch: "main",
+        })
+        .where(eq(projects.id, b.target.projectId));
+      const revision = await publishPinnedPrFollowup(b, event);
+      const taskId = ulid();
+      const artifactId = randomUUID();
+      await first.db.transaction((tx) =>
+        createTaskWithLifecycle(tx, {
+          task: withTaskExecutionPolicy({
+            id: taskId,
+            projectId: b.target.projectId,
+            number: 1,
+            slug: "pinned-b-pr-owner",
+            title: "Existing ordinary B task",
+            content: "Pinned repository owner fixture",
+            kind: "regular",
+            workflowId: b.workflowId,
+            runtimeId,
+            remoteId: b.target.remoteId,
+            baseBranch,
+            createdBy: userId,
+            ...taskCreationPolicy({ product: "code" }),
+          }),
+          commandId: `fixture:b-owner:${taskId}`,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: b.target.projectId },
+          beforeLifecycleEvent: (ownerTx, task) =>
+            insertPrProof(ownerTx, taskId, task.projectId, artifactId, artifactSha),
+        }),
+      );
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { id: taskId, remoteId: b.target.remoteId, codeTarget: null, deliveryCode: "required" },
+      ]);
+      expect(await first.db.select().from(taskChannels)).toEqual([]);
+      expect(await first.db.select().from(taskSubscriptions)).toEqual([]);
+      return { b, taskId, artifactId, revisionId: revision.revisionId };
+    }
+
+    async function assertPinnedPrFollowUp(taskId: string, revisionId: string, text: string) {
+      expect(await deliveries()).toMatchObject([
+        { taskId, status: "settled", decision: "followup", selectedRevisionId: revisionId },
+      ]);
+      expect(await first.db.select().from(tasks)).toMatchObject([{ id: taskId, remoteId: "b" }]);
+      const inputs = await first.db.select().from(taskInputMailbox);
+      expect(inputs).toMatchObject([{ taskId }]);
+      expect(inputs[0]?.payload).toContain(text);
+    }
+
+    function prComment(id: number, body: string): JsonObject {
+      return {
+        ...comment(39, id, body),
+        issue: {
+          number: 39,
+          title: "B pull request",
+          html_url: `${repoUrl}/pull/39`,
+          pull_request: { html_url: `${repoUrl}/pull/39` },
+        },
+      };
+    }
+
+    it("attaches a number-only signed B PR comment to an ordinary pinned B owner", async () => {
+      const { b, taskId, revisionId } = await preparePinnedPrOwner("comment.created", headSha);
+      const payload = prComment(700, "@unc implement this follow-up");
+      expect((await signedDirect(b, "b-number-only-comment", payload)).status).toBe(200);
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+      expect(await first.db.select().from(taskChannels)).toMatchObject([
+        {
+          taskId,
+          kind: "pr_comment",
+          status: "active",
+          coordinates: {
+            repoId,
+            number: 39,
+            authority: { anchor: { remoteId: b.target.remoteId } },
+          },
+        },
+      ]);
+    });
+
+    it("freezes an ordinary B owner while awaiting live H2 without an earlier H1 push", async () => {
+      const h1 = "e".repeat(40);
+      const { b, taskId, artifactId, revisionId } = await preparePinnedPrOwner("pr.updated", h1);
+      expect(await first.db.select().from(gitPushRequests)).toMatchObject([{ taskId, headSha }]);
+      expect((await signedDirect(b, "b-live-h2", pullRequest(), "pull_request")).status).toBe(200);
+      const [inbox] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.eventType, "github.pr.updated"));
+      expect(
+        forgeRoutingEvidenceSchema.parse(must(inbox, "staged PR").accessTarget.frozen),
+      ).toMatchObject({
+        routing: { owner: { taskId, remoteId: b.target.remoteId, headPending: true } },
+      });
+      expect(await first.db.select().from(artifacts)).toMatchObject([
+        { id: artifactId, refData: { headSha: h1 } },
+      ]);
+      const before = operations.length;
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this PR");
+      expect(operations.slice(before)).toContainEqual({
+        repoUrl,
+        op: { type: "getPullRequestTarget", expectedRepositoryId: repoId, number: 39 },
+      });
+    });
+
+    it("uses a late B PR owner for bound reads after disconnecting frozen create default A", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      const c = await remote("c", "rc", "shared");
+      await installApp(["a", "b", "c"]);
+      const a = await activate(ra, "pr.updated");
+      const b = await activate(rb);
+      await publishPinnedPrFollowup(b, "pr.updated");
+      await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        await setForgeRepositoryDefaultProject(
+          tx,
+          a.connection,
+          { origin, id: repoId },
+          a.target.projectId,
+        );
+      });
+      // The unactivated intake C stays authorized by the same installation.
+      await first.db
+        .update(projectGitRemotes)
+        .set({
+          webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+          webhookSecret: encryptAppSecret(
+            {
+              table: "project_git_remotes",
+              column: "webhook_secret_ciphertext",
+              rowId: c.target.remoteId,
+            },
+            directSecret,
+          ),
+        })
+        .where(eq(projectGitRemotes.id, c.target.remoteId));
+      expect((await signedDirect(c, "before-b-owner", pullRequest(), "pull_request")).status).toBe(
+        200,
+      );
+      const pr = must((await deliveries())[0], "PR bound before an owner");
+      const [inbox] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, pr.inboxId));
+      expect(
+        forgeRoutingEvidenceSchema.parse(must(inbox, "staged PR").accessTarget.frozen),
+      ).toMatchObject({
+        authority: { anchor: { remoteId: c.target.remoteId } },
+        routing: { owner: null, createProjectId: a.target.projectId },
+      });
+
+      expect(
+        (await signedDirect(b, "seed-b-owner", prComment(701, "@unc b implement owner"))).status,
+      ).toBe(200);
+      const ownerDelivery = must(
+        (await deliveries()).find(({ id }) => id !== pr.id),
+        "signed PR owner input",
+      );
+      await processStagedForgeDelivery(second.db, ownerDelivery.id);
+      const task = await assertCreated(b);
+      expect(await first.db.select().from(taskSubscriptions)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            taskId: task.id,
+            purpose: "continuation",
+            key: "github.com:100:pr:39",
+          }),
+        ]),
+      );
+      await first.db.transaction((tx) =>
+        insertPrProof(tx, task.id, task.projectId, randomUUID(), "e".repeat(40)),
+      );
+      await disconnect(a.ref);
+      const before = operations.length;
+      await processStagedForgeDelivery(first.db, pr.id);
+      expect((await deliveries()).find(({ id }) => id === pr.id)).toMatchObject({
+        status: "settled",
+        decision: "followup",
+        taskId: task.id,
+        destinationProjectId: b.target.projectId,
+        selectedRevisionId: b.revisionId,
+      });
+      expect(operations.slice(before)).toContainEqual({
+        repoUrl,
+        op: { type: "getPullRequestTarget", expectedRepositoryId: repoId, number: 39 },
+      });
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { id: task.id, remoteId: b.target.remoteId },
+      ]);
+      expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+        { taskId: task.id, deliveryId: pr.id },
+      ]);
+      expect(await aliases()).toMatchObject([{ taskId: task.id }, { taskId: task.id }]);
+      expect(await first.db.select().from(taskEffects)).toEqual([]);
+    });
+
+    it.each([true, false])(
+      "settles the actual late owner after create planning (eligible=%s)",
+      async (eligible) => {
+        const { a, b } = eligible
+          ? await (async () => {
+              const row = await remote("a", "ra", "shared");
+              await installApp(["a"]);
+              const a = await activate(row);
+              return { a, b: a };
+            })()
+          : await splitCredentials();
+
+        const laterPayload = comment(49, 502, "@unc implement the later comment");
+        expect((await signedNative("planned-first", laterPayload)).status).toBe(200);
+        const [later] = await deliveries();
+        const plannedDelivery = must(later, "already admitted delivery");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, plannedDelivery.inboxId));
+        const frozen = forgeRoutingEvidenceSchema.parse(
+          must(inbox, "planned inbox").accessTarget.frozen,
+        );
+        expect(frozen.routing.owner).toBeNull();
+
+        const ownerPayload = comment(49, 501, "@unc implement the owner");
+        const response = eligible
+          ? await signedNative("owner-won", ownerPayload)
+          : await signedDirect(b, "owner-won", ownerPayload);
+        expect(response.status).toBe(200);
+        const created = must(
+          (await deliveries()).find(({ id }) => id !== plannedDelivery.id),
+          "competing owner delivery",
+        );
+        expect((await deliveries()).map(({ status }) => status)).toEqual(["pending", "pending"]);
+
+        const entered = barrier();
+        const resume = barrier();
+        const processing = processStagedForgeDelivery(second.db, plannedDelivery.id, {
+          beforeCreateApplication: async () => {
+            entered.release();
+            await resume.wait;
+          },
+        });
+        const observed = Promise.allSettled([processing]);
+        let taskId = "";
+        try {
+          await Promise.race([
+            entered.wait,
+            processing.then(() => {
+              throw new Error("create application gate not reached");
+            }),
+          ]);
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          await processStagedForgeDelivery(first.db, created.id);
+          taskId = (await assertCreated(b)).id;
+          expect(await aliases()).toMatchObject([{ taskId }]);
+          expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        } finally {
+          resume.release();
+          expect(await observed).toEqual([{ status: "fulfilled", value: undefined }]);
+        }
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { id: taskId, remoteId: b.target.remoteId },
+        ]);
+        const settled = must(
+          (await deliveries()).find(({ id }) => id === plannedDelivery.id),
+          "late application settlement",
+        );
+        const inputs = await first.db.select().from(taskInputMailbox);
+        if (eligible) {
+          expect(settled).toMatchObject({ taskId, status: "settled", decision: "followup" });
+          expect(settled.routingTrace).toContainEqual(
+            expect.objectContaining({ step: "authority", reason: "late_forge_owner" }),
+          );
+          expect(inputs).toMatchObject([{ taskId, deliveryId: plannedDelivery.id }]);
+          expect(inputs[0]?.payload).toContain("the later comment");
+          expect(await aliases()).toMatchObject([{ taskId }, { taskId }]);
+        } else {
+          expect(frozen.routing.destinations.map(({ anchor }) => anchor.projectId)).toEqual([
+            a.target.projectId,
+          ]);
+          expect(settled).toMatchObject({
+            status: "settled",
+            decision: "refused",
+            reason: "owner_unauthorized",
+          });
+          expect(inputs).toEqual([]);
+          expect(await aliases()).toMatchObject([{ taskId }]);
+        }
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["during the pause", "after the refusal"] as const)(
+      "lets an eligible signed copy win %s",
+      async (when) => {
+        const { a, b } = await splitCredentials();
+        const payload = comment(75, 601, "@unc implement through either eligible transport");
+        expect((await signedNative("app-refused-copy", payload)).status).toBe(200);
+        const refusing = must((await deliveries())[0], "App attempt");
+        expect((await signedDirect(b, "pat-eligible-copy", payload)).status).toBe(200);
+        const competing = must(
+          (await deliveries()).find(({ id }) => id !== refusing.id),
+          "PAT attempt",
+        );
+        expect([refusing.createProjectId, competing.createProjectId]).toEqual(["a", "b"]);
+
+        const entered = barrier();
+        const resume = barrier();
+        const processing = processStagedForgeDelivery(second.db, refusing.id, {
+          beforeCreateApplication: async () => {
+            entered.release();
+            await resume.wait;
+          },
+        });
+        const observed = Promise.allSettled([processing]);
+        try {
+          await Promise.race([
+            entered.wait,
+            processing.then(() => {
+              throw new Error("App attempt did not reach the live create barrier");
+            }),
+          ]);
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await disconnect(a.ref);
+          if (when === "during the pause") {
+            await processStagedForgeDelivery(first.db, competing.id);
+            expect((await deliveries()).find(({ id }) => id === refusing.id)?.status).toBe(
+              "pending",
+            );
+            expect((await deliveries()).find(({ id }) => id === competing.id)).toMatchObject({
+              status: "settled",
+              decision: "created",
+            });
+          }
+        } finally {
+          resume.release();
+          expect(await observed).toEqual([{ status: "fulfilled", value: undefined }]);
+        }
+        const refused = must(
+          (await deliveries()).find(({ id }) => id === refusing.id),
+          "App settlement",
+        );
+        expect(refused).toMatchObject({ status: "settled", taskId: null });
+        if (when === "after the refusal") {
+          expect(refused).toMatchObject({ reason: "forge_automation_not_configured" });
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await processStagedForgeDelivery(first.db, competing.id);
+        } else {
+          expect([
+            "owner_unauthorized",
+            "forge_semantic_duplicate",
+            "forge_automation_not_configured",
+            "destination_access_revoked",
+          ]).toContain(refused.reason);
+        }
+
+        const winner = await assertCreated(b);
+        expect((await deliveries()).find(({ id }) => id === competing.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          taskId: winner.id,
+          selectedRevisionId: b.revisionId,
+        });
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { id: winner.id, projectId: "b" },
+        ]);
+        expect(await aliases()).toMatchObject([
+          { taskId: winner.id, actionResult: { receiptId: competing.receiptId } },
+        ]);
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: winner.id, canonicalDeliveryId: competing.id },
+        ]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it("leaves pending staged work to the staged processor and stages no first-start demand", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row);
+      expect(
+        (await signedNative("staged-worker", comment(63, 354, "@unc implement staged only")))
+          .status,
+      ).toBe(200);
+      const pending = must((await deliveries())[0], "staged delivery");
+      const scalarWorker = createIntegrationDeliveryJob(first.db);
+      expect(await scalarWorker.claim(first.db, { limit: 10 })).toEqual([]);
+      await processIntegrationDelivery(first.db, pending.id);
+      expect(await deliveries()).toEqual([pending]);
+      await processStagedForgeDelivery(first.db, pending.id);
+      const task = await assertCreated(a);
+      expect(task.autoStartRequestedAt).toBeNull();
+      expect(await first.db.select().from(agents)).toEqual([]);
+      expect(await first.db.select().from(taskEffects)).toEqual([]);
+      expect(runtimeCommands.every((type) => type === "ProviderOp")).toBe(true);
+
+      const scalarId = ulid();
+      await first.db.transaction(async (tx) => {
+        await createTaskWithLifecycle(tx, {
+          task: withTaskExecutionPolicy({
+            id: scalarId,
+            projectId: a.target.projectId,
+            number: task.number + 1,
+            slug: "scalar-start-control",
+            title: "Scalar start control",
+            content: "Eligible for the normal routed start scan",
+            kind: "regular",
+            workflowId: a.choices.converseWorkflowId,
+            createdBy: userId,
+            ...taskCreationPolicy({ product: "other" }),
+          }),
+          commandId: `fixture:scalar-start:${scalarId}`,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: a.target.projectId },
+        });
+        await setCreatedTaskRouting(tx, scalarId, runtimeId, { autoStart: true });
+      });
+      const swept = await startRoutedTaskBatch(
+        first.db,
+        { afterTaskId: null },
+        10,
+        new Date(Date.now() + 60_000),
+      );
+      expect(swept.outcomes).toEqual(["started"]);
+      expect(await first.db.select().from(agents).where(eq(agents.taskId, scalarId))).toHaveLength(
+        1,
+      );
+      expect(
+        await first.db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(eq(taskEffects.taskId, scalarId), eq(taskEffects.effectKind, "runtime_spawn")),
+          ),
+      ).toHaveLength(1);
+      expect(await first.db.select().from(agents).where(eq(agents.taskId, task.id))).toEqual([]);
+      expect(
+        await first.db.select().from(taskEffects).where(eq(taskEffects.taskId, task.id)),
+      ).toEqual([]);
+    });
+
+    it("retains an aged staged inbox and receipt until its destination drains", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      expect(
+        (await signedDirect(a, "staged-expiry", comment(64, 355, "@unc b implement pending work")))
+          .status,
+      ).toBe(200);
+      const pending = must((await deliveries())[0], "pending staged work");
+      expect(pending.createProjectId).toBe("b");
+      const old = new Date(Date.now() - 3 * 24 * 60 * 60_000);
+      const [inbox] = await first.db
+        .update(integrationInbox)
+        .set({ createdAt: old })
+        .where(eq(integrationInbox.id, pending.inboxId))
+        .returning();
+      const scalarInboxId = randomUUID();
+      await first.db.insert(integrationInbox).values({
+        ...must(inbox, "staged inbox"),
+        id: scalarInboxId,
+        occurrenceId: "old-owner-free-scalar-control",
+        accessTarget: { kind: "fixture", frozen: {} },
+      });
+      const receiptId = must(pending.receiptId, "attempt receipt");
+      await first.db
+        .update(integrationReceipts)
+        .set({ createdAt: old })
+        .where(eq(integrationReceipts.id, receiptId));
+      await disconnect(b.ref);
+      const blockers = () =>
+        first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          const settings = await lockRemoteSettings(tx, b.ref);
+          return removalBlockers(
+            tx,
+            settings,
+            must(
+              settings.rows.find(({ id }) => id === b.target.remoteId),
+              "destination row",
+            ),
+          );
+        });
+      const before = await blockers();
+      expect(before).toContainEqual(expect.stringContaining("forge delivery"));
+      const expiry = () =>
+        runTasklessExpiry(first.db, { tables: ["integration_inbox", "integration_receipts"] });
+      await expiry();
+      expect(
+        await first.db
+          .select({ id: integrationInbox.id })
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, scalarInboxId)),
+      ).toEqual([]);
+      expect(await deliveries()).toEqual([pending]);
+      expect(
+        await first.db
+          .select({ id: integrationReceipts.id })
+          .from(integrationReceipts)
+          .where(eq(integrationReceipts.id, receiptId)),
+      ).toEqual([{ id: receiptId }]);
+      expect(await blockers()).toEqual(before);
+
+      await processStagedForgeDelivery(first.db, pending.id);
+      expect(await deliveries()).toMatchObject([{ id: pending.id, status: "settled" }]);
+      expect(await blockers()).toEqual([]);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+      await expiry();
+      expect(
+        await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, pending.inboxId)),
+      ).toEqual([]);
+    });
+
+    it.each(["edited", "deleted"] as const)(
+      "preserves an aged %s subject until its open staged original settles",
+      async (action) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        const a = await activate(row);
+        const originalBody = "@unc implement obsolete text";
+        const editedBody = "@unc implement amended text";
+        const original = comment(76, 602, originalBody);
+        expect((await signedNative("expiry-original", original)).status).toBe(200);
+        const pending = must((await deliveries())[0], "original delivery");
+        await processStagedForgeDelivery(first.db, pending.id, {
+          beforeCreateApplication: () => Promise.reject(new RoutingDeferred("runtime_offline")),
+        });
+        expect((await deliveries())[0]).toMatchObject({
+          status: "pending",
+          claimToken: null,
+          retryLastError: "deferred:runtime_offline",
+        });
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const changed = {
+          ...original,
+          action,
+          comment: {
+            id: 602,
+            body: action === "edited" ? editedBody : originalBody,
+            updated_at: "2026-10-20T10:01:00.000Z",
+            user: actor,
+          },
+          ...(action === "edited" ? { changes: { body: { from: originalBody } } } : {}),
+        };
+        expect((await signedDirect(a, "expiry-mutation", changed)).status).toBe(200);
+        const mutation = must(
+          (await deliveries()).find(({ id }) => id !== pending.id),
+          "mutation delivery",
+        );
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)?.status).toBe("settled");
+
+        const old = new Date(Date.now() - 3 * 24 * 60 * 60_000);
+        const [inbox] = await first.db
+          .update(integrationInbox)
+          .set({ createdAt: old })
+          .where(eq(integrationInbox.id, pending.inboxId))
+          .returning();
+        const subjectKey = must(inbox?.subjectKey, "signed original subject");
+        const receiptId = must(pending.receiptId, "original attempt receipt");
+        await first.db
+          .update(integrationReceipts)
+          .set({ createdAt: old })
+          .where(eq(integrationReceipts.id, receiptId));
+        const aged = await first.db
+          .update(integrationSubjects)
+          .set({ createdAt: old })
+          .where(eq(integrationSubjects.subjectKey, subjectKey))
+          .returning();
+        expect(aged).toMatchObject([{ taskId: null, tombstone: action === "deleted" }]);
+        const slot = must(aged[0], "winning staged subject");
+        if (action === "edited") expect(slot.winningContent?.text).toContain("amended text");
+
+        // An equally old slot with no related open delivery is still eligible for expiry.
+        await first.db.insert(integrationSubjects).values({
+          accountId,
+          provider: slot.provider,
+          connectionKey: slot.connectionKey,
+          subjectKey: "unrelated-expired-subject",
+          createdAt: old,
+        });
+        const expire = () =>
+          runTasklessExpiry(first.db, {
+            tables: ["integration_subjects", "integration_inbox", "integration_receipts"],
+          });
+        const sweep = await expire();
+        expect(sweep.byTable.integration_subjects).toBe(1);
+        expect(await first.db.select().from(integrationSubjects)).toEqual([slot]);
+        expect((await deliveries()).find(({ id }) => id === pending.id)).toMatchObject({
+          status: "pending",
+          receiptId,
+          claimToken: null,
+        });
+
+        await first.db
+          .update(integrationInboxDeliveries)
+          .set({ dueAt: new Date(0), retryNotBefore: null })
+          .where(eq(integrationInboxDeliveries.id, pending.id));
+        await processStagedForgeDelivery(first.db, pending.id);
+        expect((await deliveries()).find(({ id }) => id === pending.id)?.status).toBe("settled");
+        if (action === "edited") {
+          const task = await assertCreated(a);
+          expect(task.content).toContain("amended text");
+          expect(task.content).not.toContain("obsolete text");
+          expect(await first.db.select().from(tasks)).toHaveLength(1);
+          expect(await aliases()).toMatchObject([{ taskId: task.id, actionResult: { receiptId } }]);
+        } else {
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await expire();
+          expect(await first.db.select().from(integrationSubjects)).toEqual([]);
+        }
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it("does not reopen, wake, or replace a terminal staged conversation owner", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row, "comment.created", { reopen: true });
+      expect(
+        (await signedNative("reopen-owner", comment(65, 356, "@unc implement owner"))).status,
+      ).toBe(200);
+      await processPending();
+      const task = await assertCreated(a);
+      await installLegacyTaskStatusPreset(first.db, task.id, "completed");
+      const reopenedClaims = await first.db
+        .update(taskSubscriptions)
+        .set({
+          status: "reopenable",
+          closedAt: now(),
+          expiresAt: new Date(Date.now() + 60 * 60_000),
+        })
+        .where(
+          and(eq(taskSubscriptions.taskId, task.id), eq(taskSubscriptions.purpose, "continuation")),
+        )
+        .returning();
+      expect(reopenedClaims.length).toBeGreaterThan(0);
+      const [closed] = await first.db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, task.id));
+      expect(closed?.phase).toBe("closed");
+      const effects = await first.db.select().from(taskEffects);
+      const before = runtimeCommands.length;
+      expect(
+        (await signedNative("do-not-reopen", comment(65, 357, "@unc implement again"))).status,
+      ).toBe(200);
+      await processPending();
+      expect((await deliveries()).filter((row) => row.decision !== "created")).toMatchObject([
+        { status: "settled", reason: "remote_forge_reopen_unsupported" },
+      ]);
+      expect(
+        await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)),
+      ).toEqual([closed]);
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { id: task.id, autoStartRequestedAt: null },
+      ]);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      expect(await first.db.select().from(taskEffects)).toEqual(effects);
+      expect(runtimeCommands.slice(before).every((type) => type === "ProviderOp")).toBe(true);
+      expect(await aliases()).toMatchObject([{ taskId: task.id }]);
+    });
+
+    function settingsCaller() {
+      const createdAt = now();
+      return projectRemotesRouter.createCaller({
+        db: first.db,
+        session: {
+          session: {
+            id: "settings",
+            userId,
+            expiresAt: new Date(createdAt.getTime() + 86400000),
+            token: "test",
+            createdAt,
+            updatedAt: createdAt,
+            activeOrganizationId: accountId,
+          },
+          user: {
+            id: userId,
+            name: userId,
+            email: "forge-writer@example.test",
+            emailVerified: true,
+            image: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        },
+      });
+    }
+
+    async function saveBranch({ projectId, remoteId }: Remote["target"], defaultBranch: string) {
+      const admin = settingsCaller();
+      const { version } = await admin.get({ accountId, projectId });
+      await admin.updateBranch({ accountId, projectId, remoteId, version, defaultBranch });
+      expect(
+        operations.some(
+          ({ op }) =>
+            op.type === "checkBranch" &&
+            op.branch === defaultBranch &&
+            op.expectedRepositoryId === repoId,
+        ),
+      ).toBe(true);
+      const { anchor } = await requireRemoteSelection(first.db, { accountId, projectId, remoteId });
+      expect(anchor.defaultBranch).toBe(defaultBranch);
+    }
+
+    it.each(["receipt", "inbox"] as const)(
+      "keeps a signed PR's frozen destination and base across verified branch saves after %s binding",
+      async (boundary) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const source = await activate(ra, "pr.updated");
+        const destination = await activate(rb, "pr.updated");
+        await first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          await setForgeRepositoryDefaultProject(
+            tx,
+            source.connection,
+            { origin, id: repoId },
+            "b",
+          );
+        });
+        const id = "pr-branch";
+        const payload = pullRequest();
+        const send = () => signedDirect(source, id, payload, "pull_request");
+        if (boundary === "receipt") {
+          await failAfterInboxInsert(async () => {
+            expect((await send()).status).toBe(500);
+          });
+          expect(await deliveries()).toEqual([]);
+        } else {
+          expect((await send()).status).toBe(200);
+          expect(await deliveries()).toMatchObject([{ status: "pending", createProjectId: "b" }]);
+        }
+        await saveBranch(source.target, "next-a");
+        await saveBranch(destination.target, "next-b");
+        if (boundary === "receipt") await recover(id);
+        const attempt = must((await deliveries())[0], "admitted PR");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, attempt.inboxId));
+        const frozen = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+        expect(frozen.authority.anchor.defaultBranch).toBe("trunk-a");
+        expect(
+          frozen.routing.destinations.find((d) => d.anchor.projectId === "b")?.anchor.defaultBranch,
+        ).toBe("trunk-b");
+        await processPending();
+        const task = await assertCreated(destination);
+        expect(task).toMatchObject({
+          baseBranch,
+          codeTarget: { branch: headBranch, baseBranch, initialHeadSha: headSha },
+        });
+        expect(await (await send()).json()).toEqual({ status: "duplicate" });
+        await processPending();
+        expect(await deliveries()).toMatchObject([{ decision: "created", taskId: task.id }]);
+        expect(await first.db.$count(tasks)).toBe(1);
+        expect(await first.db.$count(taskInputMailbox)).toBe(0);
+      },
+    );
+
+    it("keeps a pinned PAT comment on its task across verified branch saves and replay", async () => {
+      const { b, taskId, revisionId } = await preparePinnedPrOwner("comment.created", headSha);
+      const payload = prComment(700, "@unc implement this follow-up");
+      const send = () => signedDirect(b, "pinned-comment", payload);
+      expect((await send()).status).toBe(200);
+      await saveBranch(b.target, "next-b");
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+    });
+
+    it("preserves the launch base and staged text for an accepted comment across verified branch saves", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      const body = "@unc b implement original";
+      const raw = comment(52, 501, body);
+      const original = await directAttempt(a, "second", raw);
+      const change = {
+        ...raw,
+        action: "edited",
+        changes: { body: { from: body } },
+        comment: {
+          id: 501,
+          body: "@unc b implement revised",
+          updated_at: "2026-10-20T10:01:00.000Z",
+          user: actor,
+        },
+      };
+      const edit = await directAttempt(a, "edit", change);
+      await saveBranch(a.target, "next-a");
+      await saveBranch(b.target, "next-b");
+      await settleDestinationCopy(edit.id, first.db, "followup", "staged_awaiting_original");
+      await settleDestinationCopy(original.id, first.db, "created", null);
+      expect(await assertCreated(b)).toMatchObject({
+        baseBranch: "trunk-b",
+        content: change.comment.body,
+      });
+      expect((await signedDirect(a, "edit", change)).status).toBe(200);
+      expect((await signedDirect(a, "second", raw)).status).toBe(200);
+      await processPending();
+      expect(await deliveries()).toHaveLength(2);
+      expect(await first.db.$count(tasks)).toBe(1);
+      expect(await first.db.$count(taskInputMailbox)).toBe(0);
+    });
+
+    it("retries a rolled-back signed PR against the frozen revision and head after switching Git default", async () => {
+      const row = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const source = await activate(row, "pr.updated");
+      const alternate = await activate(rb, "pr.updated");
+      const choose = (projectId: string) =>
+        first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          await setForgeRepositoryDefaultProject(
+            tx,
+            source.connection,
+            { origin, id: repoId },
+            projectId,
+          );
+        });
+      await choose(source.target.projectId);
+      const sibling = await remote("a", "r-sibling", "other", "github", "101");
+      const payload = pullRequest();
+      const id = "pr-retry";
+      await first.db.insert(webhookDeliveries).values({
+        id: "bare-project-receipt",
+        scope: "project",
+        projectId: source.target.projectId,
+        deliveryId: id,
+        event: "pull_request",
+        bodySha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+        status: "done",
+        completedAt: now(),
+      });
+
+      await failAfterInboxInsert(async () => {
+        expect((await signedDirect(source, id, payload, "pull_request")).status).toBe(500);
+      });
+      const bound = await receipt(id);
+      expect(bound).toMatchObject({
+        scope: "remote",
+        remoteId: source.target.remoteId,
+        status: "failed",
+      });
+      const snapshots = must(bound.remoteRetry?.forgeRouting, "frozen direct snapshot").occurrences;
+      expect(snapshots.find(({ envelope }) => envelope.type === "github.pr.updated")).toMatchObject(
+        {
+          routing: { createProjectId: source.target.projectId },
+        },
+      );
+      expect(await first.db.select().from(integrationInbox)).toEqual([]);
+      expect(await deliveries()).toEqual([]);
+      expect(await aliases()).toEqual([]);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+
+      await first.db.transaction((tx) =>
+        setDefaultProjectRemote(tx, {
+          accountId,
+          projectId: sibling.target.projectId,
+          id: sibling.target.remoteId,
+        }),
+      );
+      await choose(alternate.target.projectId);
+      await recover(id);
+      await processPending();
+      const task = await assertCreated(source);
+      expect(task).toMatchObject({
+        baseBranch,
+        codeTarget: {
+          branch: headBranch,
+          initialHeadSha: headSha,
+          baseBranch,
+          repository: { forgeRepoId: repoId },
+        },
+      });
+      expect(
+        operations.some(
+          ({ repoUrl: url, op }) =>
+            url === repoUrl &&
+            op.type === "getPullRequestTarget" &&
+            op.expectedRepositoryId === repoId &&
+            op.number === 39,
+        ),
+      ).toBe(true);
+      expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect(await (await signedDirect(source, id, payload, "pull_request")).json()).toEqual({
+        status: "duplicate",
+      });
+      await processPending();
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+    });
+
+    it("retries only the failed native target and preserves its first routing default", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      const repository = { origin, id: repoId };
+      async function setDefault(projectId: string) {
+        await first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          await setForgeRepositoryDefaultProject(tx, a.connection, repository, projectId);
+        });
+      }
+      await setDefault("a");
+      const id = "fanout-retry";
+      const payload = comment(40, 100, "@unc implement native retry");
+      await failAfterInboxInsert(async () => {
+        expect((await signedNative(id, payload)).status).toBe(500);
+      }, "rb");
+      const before = await receipt(id);
+      const targets = () =>
+        first.db
+          .select()
+          .from(webhookInstallationTargets)
+          .where(eq(webhookInstallationTargets.receiptId, before.id))
+          .orderBy(webhookInstallationTargets.remoteId);
+      const originalTargets = await targets();
+      expect(originalTargets).toMatchObject([
+        { remoteId: "ra", outcome: "admitted" },
+        { remoteId: "rb", outcome: null },
+      ]);
+      for (const recipient of originalTargets) expect(recipient.source.forgeRouting).toBeDefined();
+      const [alreadyAdmitted] = await deliveries();
+      const settledSibling = must(alreadyAdmitted, "settled sibling's sole admitted inbox");
+      expect(settledSibling.createProjectId).toBe("a");
+      expect(await deliveries()).toHaveLength(1);
+      expect(await aliases()).toEqual([]);
+
+      const rc = await remote("c", "rc", "shared");
+      await grantApp(["c"]);
+      await activate(rc);
+      await setDefault(b.target.projectId);
+      await recover(id);
+      expect(await targets()).toMatchObject([
+        { ...must(originalTargets[0], "settled first target"), outcome: "admitted" },
+        {
+          remoteId: "rb",
+          outcome: "admitted",
+          source: must(originalTargets[1], "frozen second target").source,
+        },
+      ]);
+      const pending = await deliveries();
+      expect(pending).toHaveLength(2);
+      const resumed = must(
+        pending.find((row) => row.id !== settledSibling.id),
+        "recovered target inbox",
+      );
+      expect(resumed.createProjectId).toBe("a");
+      await processStagedForgeDelivery(first.db, resumed.id);
+      await processStagedForgeDelivery(first.db, settledSibling.id);
+      const task = await assertCreated(a);
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);
+      expect(await (await signedNative(id, payload)).json()).toEqual({ status: "duplicate" });
+      expect(await deliveries()).toHaveLength(2);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+    });
+
+    async function splitCredentials(event: "comment.created" | "pr.updated" = "comment.created") {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a"]);
+      await installPat(rb);
+      const a = await activate(ra, event);
+      const b = await activate(rb, event);
+      expect(a.connection.connectionKey).not.toBe(b.connection.connectionKey);
+      return { a, b };
+    }
+
+    it("does not reserve a designated PAT occurrence from the App key in either arrival order", async () => {
+      const { b } = await splitCredentials();
+      const mailbox = () => first.db.select().from(taskInputMailbox);
+      for (const [index, [owner, nativeFirst]] of [
+        [false, true],
+        [false, false],
+        [true, true],
+        [true, false],
+      ].entries()) {
+        const number = 50 + index;
+        const id = `matrix-${index}`;
+        if (owner) {
+          expect(
+            (
+              await signedDirect(
+                b,
+                `owner-${index}`,
+                comment(number, 200 + index, "@unc b implement owner seed"),
+              )
+            ).status,
+          ).toBe(200);
+          await processPending();
+        }
+        const previousTasks = await first.db.select().from(tasks);
+        const existingOwner = owner
+          ? must(
+              previousTasks.find((row) => row.title === `Issue ${number}`),
+              "canonical B issue owner",
+            )
+          : null;
+        const baseline = (await aliases()).length;
+        const inputs = (await mailbox()).length;
+        const payload = comment(number, 300 + index, "@unc b implement designated work");
+        const native = async () => {
+          expect((await signedNative(`app-${id}`, payload)).status).toBe(200);
+          await processPending();
+        };
+        const directB = async () => {
+          expect((await signedDirect(b, `pat-${id}`, payload)).status).toBe(200);
+          await processPending();
+        };
+        if (nativeFirst) {
+          await native();
+          expect(await first.db.select().from(tasks)).toHaveLength(previousTasks.length);
+          expect(await aliases()).toHaveLength(baseline);
+          expect(await mailbox()).toHaveLength(inputs);
+          await directB();
+        } else {
+          await directB();
+          await native();
+        }
+        const allTasks = await first.db.select().from(tasks);
+        const winningTask = allTasks.find((row) => row.title === `Issue ${number}`);
+        if (!winningTask) throw new Error(`missing authorized B task: ${await reportDeliveries()}`);
+        expect(allTasks).toHaveLength(previousTasks.length + (owner ? 0 : 1));
+        expect(winningTask).toMatchObject({
+          projectId: "b",
+          remoteId: "rb",
+          loopRevisionId: b.revisionId,
+          workflowId: b.workflowId,
+          ...(existingOwner ? { id: existingOwner.id } : {}),
+        });
+        expect(allTasks.every((row) => row.projectId === "b")).toBe(true);
+        expect(await aliases()).toHaveLength(baseline + 1);
+        const newInputs = (await mailbox()).filter((row) => row.taskId === winningTask.id);
+        expect(newInputs).toHaveLength(owner ? 1 : 0);
+        if (existingOwner) expect(newInputs[0]?.payload).toContain("designated work");
+        expect(await mailbox()).toHaveLength(inputs + (owner ? 1 : 0));
+      }
+    });
+
+    it("does not bypass an existing PAT owner for a new undesignated App comment", async () => {
+      const { b } = await splitCredentials();
+      const issue = 61;
+      expect(
+        (await signedDirect(b, "pat-owner", comment(issue, 351, "@unc implement owner"))).status,
+      ).toBe(200);
+      await processPending();
+      const task = await assertCreated(b);
+      expect(
+        (await signedNative("app-new-comment", comment(issue, 352, "@unc implement not mine")))
+          .status,
+      ).toBe(200);
+      await processPending();
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { id: task.id, remoteId: b.target.remoteId },
+      ]);
+      expect((await deliveries()).filter((row) => row.decision !== "created")).toMatchObject([
+        { status: "settled", reason: "owner_unauthorized" },
+      ]);
+      expect(await aliases()).toMatchObject([{ taskId: task.id }]);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+    });
+
+    it("matches retained tag revisions across signed direct and native copies", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const { target } = await activate(row);
+      const tag = (pushed_at: number) => ({
+        repository: { ...itemRepo, pushed_at },
+        sender: actor,
+        ref: "refs/tags/v1",
+        after: headSha,
+        before: "0".repeat(40),
+      });
+      const facts = () =>
+        first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.eventType, "github.tag.state"));
+      const original = tag(1792490400);
+      expect((await signedDirect(row, "initial", original, "push")).status).toBe(200);
+      const fact = must((await facts())[0], "direct tag");
+      // Seed the retained SHA-only identity using the exact authenticated body.
+      const key = forgeOccurrenceKey(
+        { host: "github.com", id: repoId },
+        "refs/tags/v1:state",
+        "pushed",
+        headSha,
+      );
+      const semanticKey = digest([accountId, "github", origin, repoId, key]);
+      const frozen = fact.accessTarget.frozen;
+      if (!frozen || typeof frozen !== "object" || Array.isArray(frozen))
+        throw new Error("Missing tag evidence");
+      await first.db
+        .update(integrationInbox)
+        .set({
+          occurrenceId: digest([target.projectId, target.remoteId, semanticKey]),
+          payloadHash: digest([key, canonicalJson(fact.payload)]),
+          accessTarget: {
+            ...fact.accessTarget,
+            frozen: { ...frozen, occurrence: key, semanticKey },
+          },
+        })
+        .where(eq(integrationInbox.id, fact.id));
+      for (const stage of ["pending", "completed"]) {
+        if (stage === "completed")
+          expect(
+            await first.db.transaction((tx) =>
+              handoffStagedForgeRepositoryFact(tx, target, fact.id, async () => {
+                await Promise.resolve();
+              }),
+            ),
+          ).toBe(true);
+        expect((await signedNative(stage, original, 42, "push")).status).toBe(200);
+        expect(await facts()).toMatchObject([{ id: fact.id }]);
+      }
+      expect(
+        (
+          await signedDirect(
+            row,
+            "delete",
+            { ...original, before: headSha, after: "0".repeat(40), deleted: true },
+            "push",
+          )
+        ).status,
+      ).toBe(200);
+      const next = tag(1792490500);
+      expect((await signedNative("new", next, 42, "push")).status).toBe(200);
+      expect(await facts()).toHaveLength(2);
+      expect((await signedDirect(row, "new-copy", next, "push")).status).toBe(200);
+      expect(await facts()).toHaveLength(2);
+    });
+
+    it("tracks direct and native attempts independently on the same App key across an activation change", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row);
+      const id = "shared-provider-delivery";
+      const payload = comment(62, 353, "@unc implement after reactivation");
+      expect((await signedDirect(a, id, payload)).status).toBe(200);
+      const [old] = await deliveries();
+      const stale = must(old, "direct attempt");
+      await disconnect(a.ref);
+      await connect(a.ref, a.choices);
+      await processStagedForgeDelivery(first.db, stale.id);
+      expect(await deliveries()).toMatchObject([
+        { id: stale.id, status: "settled", reason: "forge_automation_not_configured" },
+      ]);
+      expect(await aliases()).toEqual([]);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+
+      expect((await signedNative(id, payload)).status).toBe(200);
+      await processPending();
+      const settled = await deliveries();
+      const winner = must(
+        settled.find(({ id }) => id !== stale.id),
+        "native attempt",
+      );
+      const [task] = await first.db.select().from(tasks);
+      expect(settled).toHaveLength(2);
+      expect(winner.receiptId).not.toBe(stale.receiptId);
+      expect(
+        (
+          await first.db
+            .select()
+            .from(webhookDeliveries)
+            .where(eq(webhookDeliveries.deliveryId, id))
+        )
+          .map(({ scope }) => scope)
+          .sort(),
+      ).toEqual(["installation", "remote"]);
+      expect(winner).toMatchObject({
+        taskId: task?.id,
+        decision: "created",
+        selectedRevisionId: a.revisionId,
+        status: "settled",
+      });
+      expect(task).toMatchObject({ projectId: a.target.projectId, remoteId: a.target.remoteId });
+      expect(await aliases()).toMatchObject([
+        { taskId: task?.id, actionResult: { receiptId: winner.receiptId } },
+      ]);
+      expect(await (await signedDirect(a, id, payload)).json()).toEqual({ status: "duplicate" });
+      expect(await (await signedNative(id, payload)).json()).toEqual({ status: "duplicate" });
+      await processPending();
+      expect(await deliveries()).toEqual(settled);
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      expect(await first.db.select().from(taskEffects)).toEqual([]);
+    });
+
+    it("isolates equal signed direct PRs on two attached sibling repositories across a Git default switch", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("a", "rb", "sibling", "github", "101");
+      await installApp(["a"]);
+      await first.db
+        .update(accountIntegrations)
+        .set({
+          coverage: [
+            { fullName: "org/shared", key: "org/shared", repoId },
+            { fullName: "org/sibling", key: "org/sibling", repoId: "101" },
+          ],
+        })
+        .where(eq(accountIntegrations.id, "installation"));
+      const a = await activate(ra, "pr.updated");
+      const b = await activate(rb, "pr.updated");
+      const sibling = { id: 101, html_url: b.target.repoUrl, full_name: "org/sibling" };
+      const siblingHead = "c".repeat(40);
+      const id = "same-both-remotes";
+      expect((await signedDirect(a, id, pullRequest(), "pull_request")).status).toBe(200);
+      expect(
+        (await signedDirect(b, id, pullRequest(sibling, siblingHead), "pull_request")).status,
+      ).toBe(200);
+      expect(await deliveries()).toHaveLength(2);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+      await first.db.transaction((tx) =>
+        setDefaultProjectRemote(tx, { ...b.ref, id: b.target.remoteId }),
+      );
+      await processPending();
+      const all = await first.db.select().from(tasks);
+      expect(all).toHaveLength(2);
+      for (const [binding, sha] of [
+        [a, headSha],
+        [b, siblingHead],
+      ] as const) {
+        expect(all.find(({ remoteId }) => remoteId === binding.target.remoteId)).toMatchObject({
+          baseBranch,
+          loopRevisionId: binding.revisionId,
+          codeTarget: {
+            branch: headBranch,
+            initialHeadSha: sha,
+            baseBranch,
+            repository: { forgeRepoId: binding.target.forgeRepoId },
+          },
+        });
+        expect(operations).toContainEqual({
+          repoUrl: binding.target.repoUrl,
+          op: {
+            type: "getPullRequestTarget",
+            expectedRepositoryId: binding.target.forgeRepoId,
+            number: 39,
+          },
+        });
+      }
+      expect(await aliases()).toHaveLength(2);
+      expect(await (await signedDirect(a, id, pullRequest(), "pull_request")).json()).toEqual({
+        status: "duplicate",
+      });
+      expect(
+        await (await signedDirect(b, id, pullRequest(sibling, siblingHead), "pull_request")).json(),
+      ).toEqual({ status: "duplicate" });
+      expect(await deliveries()).toHaveLength(2);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      expect(await first.db.select().from(taskEffects)).toEqual([]);
+    });
+
+    it("dedupes a signed copy even when the recipient interprets the project token differently", async () => {
+      const { b } = await splitCredentials();
+      const payload = comment(66, 358, "@unc a discuss the same payload");
+      expect((await signedNative("interpreted-app", payload)).status).toBe(200);
+      const native = must((await deliveries())[0], "App attempt");
+      expect((await signedDirect(b, "interpreted-pat", payload)).status).toBe(200);
+      const pat = must(
+        (await deliveries()).find(({ id }) => id !== native.id),
+        "PAT attempt",
+      );
+      const inboxes = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.eventType, "github.comment.created"));
+      expect(inboxes.find(({ id }) => id === native.inboxId)?.payload).toMatchObject({
+        command: { intent: "converse", projectSlug: "a" },
+      });
+      const patPayload = inboxes.find(({ id }) => id === pat.inboxId)?.payload;
+      expect(patPayload).toMatchObject({ command: { intent: "converse" } });
+      expect(patPayload).not.toMatchObject({ command: { projectSlug: "a" } });
+      await processStagedForgeDelivery(first.db, native.id);
+      await processStagedForgeDelivery(second.db, pat.id);
+      expect(await first.db.select().from(tasks)).toMatchObject([
+        { projectId: "a", remoteId: null },
+      ]);
+      const settled = await deliveries();
+      expect(settled.find(({ id }) => id === native.id)).toMatchObject({ decision: "created" });
+      expect(settled.find(({ id }) => id === pat.id)).toMatchObject({
+        decision: "deduped",
+        reason: "forge_semantic_duplicate",
+      });
+      expect(await aliases()).toMatchObject([{ actionResult: { receiptId: native.receiptId } }]);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+    });
+
+    it.each(["before projection", "after projection"] as const)(
+      "routes the eligible original when a signed edit loses authority %s",
+      async (when) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const originalText = "@unc a implement the original checklist";
+        const editText = "@unc a implement the amended checklist";
+        const raw = comment(991, 990, originalText);
+        expect((await signedDirect(a, "revoked-edit-original", raw)).status).toBe(200);
+        const original = must((await deliveries())[0], "original attempt");
+        expect(original.createProjectId).toBe("a");
+        expect(
+          (
+            await signedDirect(b, "revoked-edit-mutation", {
+              ...raw,
+              action: "edited",
+              comment: {
+                id: 990,
+                body: editText,
+                updated_at: "2026-10-20T10:01:00.000Z",
+                user: actor,
+              },
+              changes: { body: { from: originalText } },
+            })
+          ).status,
+        ).toBe(200);
+        const mutation = must(
+          (await deliveries()).find(({ id }) => id !== original.id),
+          "edit",
+        );
+        expect(mutation.createProjectId).toBe("a");
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)).toMatchObject({
+          status: "settled",
+          decision: "followup",
+        });
+        const stagedSlots = await first.db.select().from(integrationSubjects);
+        expect(stagedSlots).toMatchObject([{ taskId: null }]);
+        expect(stagedSlots[0]?.winningContent?.text).toContain("amended checklist");
+
+        if (when === "before projection") await disconnect(b.ref);
+        let applications = 0;
+        await processStagedForgeDelivery(second.db, original.id, {
+          beforeCreateApplication: async () => {
+            applications++;
+            if (when === "after projection" && applications === 1) await disconnect(b.ref);
+          },
+        });
+        expect((await deliveries()).find(({ id }) => id === original.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          reason: null,
+        });
+        expect(applications).toBe(when === "after projection" ? 2 : 1);
+        const task = await assertCreated(a);
+        expect(task.content).toContain("original checklist");
+        expect([task.title, task.brief, task.content].join("\n")).not.toContain(
+          "amended checklist",
+        );
+        const [slot] = await first.db.select().from(integrationSubjects);
+        expect(slot).toMatchObject({
+          taskId: task.id,
+          canonicalDeliveryId: original.id,
+        });
+        expect(slot?.winningContent?.text).toContain("original checklist");
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
+
+        expect((await signedDirect(a, "revoked-edit-copy", raw)).status).toBe(200);
+        const copy = must(
+          (await deliveries()).find(({ id }) => id !== original.id && id !== mutation.id),
+          "semantic copy",
+        );
+        await processStagedForgeDelivery(first.db, copy.id);
+        expect((await deliveries()).find(({ id }) => id === copy.id)).toMatchObject({
+          status: "settled",
+          decision: "deduped",
+          reason: "forge_semantic_duplicate",
+        });
+        expect(await first.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: task.id }]);
+        expect(await aliases()).toHaveLength(1);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["edited", "a"],
+      ["deleted", "a"],
+      ["edited", "b"],
+    ] as const)(
+      "projects an out-of-order B %s mutation only for its frozen destination (original %s)",
+      async (action, projectId) => {
+        const { a, b } = await splitCredentials();
+        const originalText = "@unc implement the original checklist";
+        const editText = "@unc implement the amended checklist";
+        const raw = comment(991, 990, originalText);
+        expect(
+          (
+            await signedDirect(b, "destination-mutation-first", {
+              ...raw,
+              action,
+              comment: {
+                id: 990,
+                body: action === "edited" ? editText : originalText,
+                updated_at: "2026-10-20T10:01:00.000Z",
+                user: actor,
+              },
+              ...(action === "edited" ? { changes: { body: { from: originalText } } } : {}),
+            })
+          ).status,
+        ).toBe(200);
+        const mutation = must((await deliveries())[0], "B-only mutation");
+        expect(mutation.createProjectId).toBe("b");
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)).toMatchObject({
+          status: "settled",
+          decision: "followup",
+        });
+        const slots = await first.db.select().from(integrationSubjects);
+        expect(slots).toMatchObject([{ taskId: null, tombstone: action === "deleted" }]);
+        if (action === "edited")
+          expect(slots[0]?.winningContent?.text).toContain("amended checklist");
+
+        const signed =
+          projectId === "a"
+            ? signedNative("destination-original-second", raw)
+            : signedDirect(b, "destination-original-second", raw);
+        expect((await signed).status).toBe(200);
+        const original = must(
+          (await deliveries()).find(({ id }) => id !== mutation.id),
+          "original",
+        );
+        expect(original.createProjectId).toBe(projectId);
+        const kept = projectId === "a" ? "original checklist" : "amended checklist";
+        const ignored = projectId === "a" ? "amended checklist" : "original checklist";
+        const preview = await first.db.transaction((tx) =>
+          planRouting(tx, original, { dryRun: true }),
+        );
+        expect(preview).toMatchObject({ decision: "created", candidate: { projectId } });
+        expect(preview.renderedIntent?.content?.text).toContain(kept);
+        expect(preview.renderedIntent?.content?.text).not.toContain(ignored);
+
+        let applications = 0;
+        await processStagedForgeDelivery(second.db, original.id, {
+          beforeCreateApplication: async () => {
+            applications++;
+            expect(await first.db.select().from(integrationSubjects)).toEqual(slots);
+          },
+        });
+        expect((await deliveries()).find(({ id }) => id === original.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          reason: null,
+        });
+        expect(applications).toBe(1);
+        const task = await assertCreated(projectId === "a" ? a : b);
+        expect(task.content).toContain(kept);
+        expect([task.title, task.brief, task.content].join("\n")).not.toContain(ignored);
+        expect(await first.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: task.id }]);
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
+      },
+    );
+
+    function blockersFor({ target }: Remote) {
+      return first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const settings = await lockRemoteSettings(tx, target);
+        return removalBlockers(
+          tx,
+          settings,
+          must(
+            settings.rows.find((row) => row.id === target.remoteId),
+            "attached remote",
+          ),
+        );
+      });
+    }
+
+    async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
+      await first.db
+        .update(projectGitRemotes)
+        .set({
+          webhookId: null,
+          webhookSecret: null,
+          webhookCallbackUrl: null,
+          webhookIntegrationId: null,
+          webhookRegistrarKind: null,
+          webhookCredentialWitness: null,
+          webhookInstalledGeneration: null,
+          webhookEventsVersion: 0,
+        })
+        .where(eq(projectGitRemotes.id, remoteId));
+      const admin = settingsCaller();
+      const { version } = await admin.get({ accountId, projectId });
+      expect(
+        (await admin.remove({ accountId, projectId, remoteId, version })).retirement,
+      ).toMatchObject({ kind: "settled" });
+    }
+
+    it("keeps native refresh and its unconsumed App change independent of GitLab retirement", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const gitlab = await remote("a", "gl", "other", "gitlab", "101");
+      await installApp(["a"]);
+      await activate(ra);
+      expect((await signedNative("refresh", comment(31, 300, "@unc implement"))).status).toBe(200);
+      expect(await blockersFor(ra)).toContainEqual(
+        expect.stringContaining("installation reconcile"),
+      );
+      expect(await blockersFor(gitlab)).toEqual([]);
+      const github = createFakeGithubApp();
+      github.install(42, {
+        login: "org",
+        repos: [
+          { id: 100, fullName: "org/shared" },
+          { id: 102, fullName: "org/added" },
+        ],
+      });
+      expect(
+        await syncInstallation(first.db, {
+          installationId: 42,
+          trigger: "refresh",
+          github: github.deps,
+        }),
+      ).toMatchObject({ kind: "synced" });
+      expect(
+        await first.query(
+          "select kind from integration_change_events where provider='github_app' and consumed_at is null",
+        ),
+      ).toContainEqual({ kind: "synced" });
+      expect(await blockersFor(ra)).toContainEqual(
+        expect.stringContaining("hook eligibility change"),
+      );
+      await removeUnhooked(gitlab);
+    });
+
+    it.each(["early", "replacement"] as const)(
+      "holds all accepted mailbox sources and only the actual destination (%s edit)",
+      async (timing) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        const rc = await remote("c", "rc", "shared");
+        const rd = await remote("d", "rd", "shared");
+        await installApp(["a", "b", "c", "d"]);
+        const a = await activate(ra),
+          b = await activate(rb),
+          c = await activate(rc),
+          d = await activate(rd);
+        const body = "@unc d implement followup";
+        const raw = comment(52, 502, body);
+        const queued = await directAttempt(a, "second", raw);
+        expect(queued.createProjectId).toBe("d");
+        const root = await directAttempt(
+          b,
+          "root",
+          comment(52, 501, timing === "early" ? "@unc b discuss" : "@unc b implement root"),
+        );
+        await settleDestinationCopy(root.id, first.db, "created", null);
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { projectId: "b", remoteId: timing === "early" ? null : "rb" },
+        ]);
+        const edit = async () => {
+          const changed = await directAttempt(c, "edit", {
+            ...raw,
+            action: "edited",
+            changes: { body: { from: body } },
+            comment: {
+              id: 502,
+              body: "@unc d implement updated text",
+              updated_at: "2026-10-20T10:01:00.000Z",
+              user: actor,
+            },
+          });
+          await settleDestinationCopy(
+            changed.id,
+            first.db,
+            "followup",
+            timing === "early" ? "staged_awaiting_original" : "edited",
+          );
+          return changed;
+        };
+        const early = timing === "early" ? await edit() : null;
+        await processStagedForgeDelivery(first.db, queued.id);
+        expect(
+          (await deliveries()).find((x) => x.id === queued.id),
+          await reportDeliveries(),
+        ).toMatchObject({
+          status: "settled",
+          destinationProjectId: "b",
+          decision: "followup",
+        });
+        const change = early ?? (await edit());
+        const [mail] = await first.db.select().from(taskInputMailbox);
+        expect(mail).toMatchObject({ deliveryId: early ? queued.id : change.id, drainedAt: null });
+        expect(mail?.payload).toContain("updated text");
+        await disconnect(d.ref);
+        await removeUnhooked(d);
+        if (early) await disconnect(a.ref);
+        const blocker = "Drain or cancel queued Forge mailbox input before removal.";
+        for (const row of [a, b, c])
+          expect(await blockersFor(row), row.target.projectId).toContainEqual(blocker);
+        if (early) {
+          // Simulate the unmounted consumer's terminal write.
+          await first.db
+            .update(taskInputMailbox)
+            .set({ drainedAt: now(), dueAt: null })
+            .where(eq(taskInputMailbox.deliveryId, queued.id));
+        } else {
+          const deletion = await directAttempt(c, "cancel", {
+            ...raw,
+            action: "deleted",
+            comment: { id: 502, body, updated_at: "2026-10-20T10:02:00.000Z", user: actor },
+          });
+          await settleDestinationCopy(deletion.id, first.db, "followup", "deleted");
+          expect(await first.db.$count(taskInputMailbox)).toBe(0);
+        }
+        for (const row of [a, b, c]) expect(await blockersFor(row)).not.toContainEqual(blocker);
+      },
+    );
+
+    async function directAttempt(row: Remote, id: string, raw: JsonObject) {
+      const known = new Set((await deliveries()).map((d) => d.id));
+      expect((await signedDirect(row, id, raw)).status).toBe(200);
+      const added = (await deliveries()).filter((d) => !known.has(d.id));
+      expect(added).toHaveLength(1);
+      return must(added[0], id);
+    }
+
+    it.each([
+      ["existing owner", "deleted"],
+      ["existing owner", "edited"],
+      ["before mutation admission", "deleted"],
+      ["before mutation admission", "edited"],
+      ["before mutation processing", "deleted"],
+      ["before mutation processing", "edited"],
+      ["after mutation processing", "deleted"],
+      ["after mutation processing", "edited"],
+      ["before mutation admission", "control"],
+      ["separate grant", "deleted"],
+      ["separate grant", "edited"],
+    ] as const)("projects signed changes when B wins (%s, %s)", async (timing, action) => {
+      const separate = timing === "separate grant";
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(separate ? ["a"] : ["a", "b"]);
+      if (separate) await installPat(rb);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      const create = async () => {
+        const root = await directAttempt(b, "root", comment(55, 500, "@unc b implement root"));
+        await settleDestinationCopy(root.id, first.db, "created", null);
+      };
+      if (timing === "existing owner") await create();
+      const raw = comment(55, 501, "@unc a implement followup");
+      const original = await directAttempt(a, "second", raw);
+      const [inbox] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, original.inboxId));
+      const evidence = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+      expect(evidence.routing.destinations.some((d) => d.anchor.projectId === "b")).toBe(!separate);
+      if (timing !== "existing owner") expect(original.createProjectId).toBe("a");
+      if (timing === "before mutation admission") await create();
+      const edited = action === "edited";
+      const change = {
+        ...raw,
+        action,
+        ...(edited ? { changes: { body: { from: "@unc a implement followup" } } } : {}),
+        comment: {
+          id: 501,
+          body: edited ? "@unc a implement revised" : "@unc a implement followup",
+          updated_at: "2026-10-20T10:01:00.000Z",
+          user: actor,
+        },
+      };
+      if (action !== "control") {
+        const mutation = await directAttempt(a, "mutation", change);
+        const alreadyOwned = timing === "existing owner" || timing === "before mutation admission";
+        const projectId = alreadyOwned ? "b" : "a";
+        expect(mutation.createProjectId).toBe(projectId);
+        if (timing === "before mutation processing" || separate) await create();
+        if (separate) {
+          await settleDestinationCopy(mutation.id, first.db, "refused", "owner_unauthorized");
+          expect(
+            (await first.db.select().from(integrationSubjects)).filter((s) => !s.taskId),
+          ).toEqual([]);
+        } else {
+          await settleDestinationCopy(
+            mutation.id,
+            first.db,
+            "followup",
+            "staged_awaiting_original",
+          );
+          expect(
+            (await first.db.select().from(integrationSubjects)).find((s) => !s.taskId),
+          ).toMatchObject({
+            tombstone: !edited,
+            winningContent: { stagingAuthority: { projectId } },
+          });
+        }
+        if (timing === "after mutation processing") await create();
+      }
+      if (separate)
+        await settleDestinationCopy(original.id, first.db, "refused", "owner_unauthorized");
+      else if (action === "deleted")
+        await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
+      else await settleDestinationCopy(original.id, first.db, "followup", null);
+      if (action !== "control")
+        expect((await signedDirect(a, "mutation", change)).status).toBe(200);
+      expect((await signedDirect(a, "second", raw)).status).toBe(200);
+      await processPending();
+      expect(await deliveries()).toHaveLength(action === "control" ? 2 : 3);
+      const mail = await first.db.select().from(taskInputMailbox);
+      if (!separate && action !== "deleted") {
+        expect(mail).toMatchObject([{ deliveryId: original.id }]);
+        expect(mail[0]?.payload).toContain(edited ? "implement revised" : "implement followup");
+      } else expect(mail).toEqual([]);
+      expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
+    });
+
+    it.each([
+      ["queued", "deleted"],
+      ["queued", "edited"],
+      ["consumed", "deleted"],
+      ["consumed", "edited"],
+      ["different task", "deleted"],
+      ["staged before replacement", "edited"],
+      ["staged before replacement", "deleted"],
+      ["different grant", "edited"],
+    ] as const)(
+      "checks signed changes against B's committed comment (%s, %s)",
+      async (mode, action) => {
+        const separate = mode === "different grant";
+        const staged = mode === "staged before replacement";
+        const replaced = staged || mode === "different task";
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(separate ? ["a"] : ["a", "b"]);
+        if (separate) await installPat(rb);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const root = async (id: number) => {
+          const admitted = await directAttempt(
+            b,
+            "root-" + id,
+            comment(55, id, "@unc b implement root"),
+          );
+          const created = await settleDestinationCopy(admitted.id, first.db, "created", null);
+          return must(created.taskId, "owner");
+        };
+        const body = separate ? "@unc implement followup" : "@unc a implement followup";
+        const raw = comment(55, 501, body);
+        const original = await directAttempt(a, "second", raw);
+        expect(original.createProjectId).toBe("a");
+        const initialOwner = replaced ? await root(500) : null;
+        const edited = action === "edited";
+        const change = {
+          ...raw,
+          action,
+          ...(edited ? { changes: { body: { from: body } } } : {}),
+          comment: {
+            id: 501,
+            body: edited ? "@unc implement revised" : body,
+            updated_at: "2026-10-20T10:01:00.000Z",
+            user: actor,
+          },
+        };
+        const mutation = await directAttempt(a, "mutation", change);
+        expect(mutation.createProjectId).toBe(replaced ? "b" : "a");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, mutation.inboxId));
+        const frozen = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+        expect(frozen.routing.destinations.some((d) => d.anchor.projectId === "b")).toBe(!separate);
+        expect(frozen.routing.owner?.taskId ?? null).toBe(initialOwner);
+        if (staged) {
+          await settleDestinationCopy(
+            mutation.id,
+            first.db,
+            "followup",
+            "staged_awaiting_original",
+          );
+          expect(
+            (await first.db.select().from(integrationSubjects)).find((s) => !s.taskId),
+          ).toMatchObject({
+            tombstone: !edited,
+            winningContent: { stagingAuthority: { projectId: "b" } },
+          });
+        }
+        if (initialOwner) {
+          // Release the conversation so a different task on the same attachment can win.
+          await first.db
+            .update(taskSubscriptions)
+            .set({ status: "closed", closedAt: now() })
+            .where(eq(taskSubscriptions.taskId, initialOwner));
+        }
+        const taskId = await root(502);
+        expect(taskId).not.toBe(initialOwner);
+        const accepted = separate ? await directAttempt(b, "pat-copy", raw) : original;
+        await settleDestinationCopy(accepted.id, first.db, "followup", null);
+        const queued = must((await first.db.select().from(taskInputMailbox))[0], "undrained input");
+        expect(queued).toMatchObject({ deliveryId: accepted.id, taskId, drainedAt: null });
+        const subject = async () =>
+          must(
+            (
+              await first.db
+                .select()
+                .from(integrationSubjects)
+                .where(eq(integrationSubjects.canonicalDeliveryId, accepted.id))
+            )[0],
+            "committed subject",
+          );
+        expect(await subject()).toMatchObject({ taskId, mailboxEntryId: queued.id });
+        if (mode === "consumed") {
+          // Model the unmounted consumer after the original has been delivered.
+          await first.db
+            .update(taskInputMailbox)
+            .set({ drainedAt: now(), dueAt: null })
+            .where(eq(taskInputMailbox.id, queued.id));
+          await first.db
+            .update(integrationSubjects)
+            .set({ mailboxEntryId: null, handoff: "routed" })
+            .where(eq(integrationSubjects.mailboxEntryId, queued.id));
+        }
+        if (staged) {
+          expect(queued.payload).toContain(body);
+          expect(queued.payload).not.toContain("implement revised");
+          expect((await subject()).tombstone).toBe(false);
+        } else if (separate || replaced) {
+          await settleDestinationCopy(
+            mutation.id,
+            first.db,
+            "refused",
+            separate ? "owner_unauthorized" : "owner_changed",
+          );
+        } else {
+          const result = await settleDestinationCopy(mutation.id, first.db, "followup", action);
+          expect(result).toMatchObject({
+            taskId,
+            createProjectId: "a",
+            destinationProjectId: "b",
+            canonicalDeliveryId: accepted.id,
+          });
+          expect(await subject()).toMatchObject({ taskId, tombstone: !edited });
+        }
+        const count = (await deliveries()).length;
+        expect((await signedDirect(a, "mutation", change)).status).toBe(200);
+        expect((await signedDirect(a, "second", raw)).status).toBe(200);
+        await processPending();
+        expect(await deliveries()).toHaveLength(count);
+        const mail = await first.db.select().from(taskInputMailbox);
+        const pending = mail.filter((row) => !row.drainedAt);
+        if (separate || replaced) expect(mail).toEqual([queued]);
+        else if (mode === "consumed") {
+          expect(mail).toHaveLength(2);
+          expect(mail.find((row) => row.id === queued.id)?.payload).toBe(queued.payload);
+          expect(pending).toMatchObject([{ taskId, deliveryId: mutation.id }]);
+          expect(pending[0]?.payload).toContain(
+            edited ? "source message edited:" : "source message deleted",
+          );
+          if (edited) expect(pending[0]?.payload).toContain("implement revised");
+        } else if (edited) {
+          expect(mail).toMatchObject([
+            { taskId, id: queued.id, deliveryId: mutation.id, drainedAt: null },
+          ]);
+          expect(mail[0]?.payload).toContain("implement revised");
+          expect(mail[0]?.payload).not.toContain("implement followup");
+        } else {
+          expect(mail).toEqual([]);
+          expect((await subject()).mailboxEntryId).toBeNull();
+        }
+        expect(await first.db.$count(tasks)).toBe(replaced ? 2 : 1);
+      },
+    );
+
+    function destinationCopies(b: Remote) {
+      return async (projectId: "a" | "b", key: string, payload: JsonObject) => {
+        const existing = new Set((await deliveries()).map(({ id }) => id));
+        const id = `${key}-${projectId}`;
+        const signed = projectId === "a" ? signedNative(id, payload) : signedDirect(b, id, payload);
+        expect((await signed).status).toBe(200);
+        const admitted = (await deliveries()).filter((row) => !existing.has(row.id));
+        expect(admitted).toMatchObject([{ status: "pending", createProjectId: projectId }]);
+        return must(admitted[0], id);
+      };
+    }
+
+    async function settleDestinationCopy(
+      id: string,
+      db: AppDb,
+      decision: "followup" | "ignored" | "created" | "deduped" | "refused",
+      reason: string | null,
+    ) {
+      await processStagedForgeDelivery(db, id);
+      const result = must(
+        (await deliveries()).find((row) => row.id === id),
+        "processed delivery",
+      );
+      expect(result).toMatchObject({ status: "settled", decision, reason });
+      return result;
+    }
+
+    it.each([
+      ["a", false],
+      ["b", false],
+      ["a", true],
+      ["b", true],
+    ] as const)(
+      "stages each signed retraction before routing (%s retracts first, other queued: %s)",
+      async (firstDestination, queued) => {
+        const { b } = await splitCredentials();
+        const send = destinationCopies(b);
+        const secondDestination = firstDestination === "a" ? "b" : "a";
+        const body = "@unc implement before retraction";
+        const raw = comment(991, 990, body);
+        const retraction = {
+          ...raw,
+          action: "deleted",
+          comment: { id: 990, body, updated_at: "2026-10-20T10:01:00.000Z", user: actor },
+        };
+        const early = queued ? await send(secondDestination, "delayed-original", raw) : null;
+        const firstDelete = await send(firstDestination, "retraction", retraction);
+        await settleDestinationCopy(
+          firstDelete.id,
+          first.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const secondDelete = await send(secondDestination, "retraction", retraction);
+        await settleDestinationCopy(
+          secondDelete.id,
+          second.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: true },
+        ]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const secondOriginal = early ?? (await send(secondDestination, "delayed-original", raw));
+        const firstOriginal = await send(firstDestination, "delayed-original", raw);
+        await settleDestinationCopy(firstOriginal.id, first.db, "ignored", "tombstoned");
+        await settleDestinationCopy(secondOriginal.id, second.db, "ignored", "tombstoned");
+        expect(await deliveries()).toHaveLength(4);
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: true },
+        ]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["a", "b"] as const)(
+      "applies only the latest signed edit for the destination that wins the original (%s)",
+      async (winner) => {
+        const { a, b } = await splitCredentials();
+        const send = destinationCopies(b);
+        const other = winner === "a" ? "b" : "a";
+        const originalBody = "@unc implement the original checklist";
+        const winnerBody = "@unc implement the winning destination's checklist";
+        const otherBody = "@unc implement the other destination's newer checklist";
+        const staleBody = "@unc implement the winning destination's superseded checklist";
+        const raw = comment(991, 990, originalBody);
+        function edit(body: string, minute: number, previous: string): JsonObject {
+          return {
+            ...raw,
+            action: "edited",
+            comment: { id: 990, body, updated_at: `2026-10-20T10:0${minute}:00.000Z`, user: actor },
+            changes: { body: { from: previous } },
+          };
+        }
+
+        const copy = await send(other, "original", raw);
+        const foreignEdit = await send(
+          other,
+          "newest-foreign-edit",
+          edit(otherBody, 3, winnerBody),
+        );
+        await settleDestinationCopy(
+          foreignEdit.id,
+          first.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const ownEdit = await send(winner, "latest-local-edit", edit(winnerBody, 2, staleBody));
+        const accepted = await settleDestinationCopy(
+          ownEdit.id,
+          second.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const acceptedRevision = must(accepted.appliedRevision, "staged local revision");
+        const staleEdit = await send(winner, "stale-local-edit", edit(staleBody, 1, originalBody));
+        await settleDestinationCopy(staleEdit.id, first.db, "ignored", "stale_revision");
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: false },
+        ]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const original = await send(winner, "original", raw);
+        const created = await settleDestinationCopy(original.id, first.db, "created", null);
+        const task = await assertCreated(winner === "a" ? a : b);
+        expect(created.taskId).toBe(task.id);
+        expect(task.content).toBe(winnerBody);
+        await settleDestinationCopy(copy.id, second.db, "deduped", "forge_semantic_duplicate");
+        expect(await deliveries()).toHaveLength(5);
+        expect(await first.db.select({ id: tasks.id, content: tasks.content }).from(tasks)).toEqual(
+          [{ id: task.id, content: winnerBody }],
+        );
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          {
+            taskId: task.id,
+            canonicalDeliveryId: original.id,
+            winningRevision: acceptedRevision,
+            tombstone: false,
+          },
+        ]);
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    function arbitrationKey(kind: "conversation" | "subject" | "occurrence", value: string) {
+      return JSON.stringify(["forge-routing-v1", accountId, "github", origin, repoId, kind, value]);
+    }
+
+    it("locks the mutable subject before the occurrence while a signed edit races the original", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row);
+      const raw = comment(67, 359, "@unc implement original text");
+      expect((await signedNative("original-inbound", raw)).status).toBe(200);
+      const original = must((await deliveries())[0], "original attempt");
+      const edit = {
+        ...raw,
+        action: "edited",
+        comment: {
+          id: 359,
+          user: actor,
+          body: "@unc implement amended text",
+          updated_at: "2026-10-20T10:01:00.000Z",
+        },
+        changes: { body: { from: "@unc implement original text" } },
+      };
+      expect((await signedDirect(a, "edited-inbound", edit)).status).toBe(200);
+      const edited = must(
+        (await deliveries()).find(({ id }) => id !== original.id),
+        "edit attempt",
+      );
+      const [rowEvidence] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, edited.inboxId));
+      const inbox = must(rowEvidence, "edit inbox");
+      const editedEvidence = forgeRoutingEvidenceSchema.parse(inbox.accessTarget.frozen);
+      const [originalEvidence] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, original.inboxId));
+      expect(originalEvidence).toMatchObject({
+        subjectKey: inbox.subjectKey,
+        conversationKey: inbox.conversationKey,
+      });
+      const subject = arbitrationKey("subject", must(inbox.subjectKey, "stable mutable subject"));
+      const conversation = arbitrationKey(
+        "conversation",
+        must(inbox.conversationKey, "repository conversation"),
+      );
+      const occurrence = arbitrationKey("occurrence", editedEvidence.routing.semanticId);
+      const keeper = await env.session("mutable subject gate");
+      await keeper.query("select pg_advisory_lock(hashtextextended($1, 0))", [subject]);
+      const processingEdit = processStagedForgeDelivery(first.db, edited.id);
+      const editResult = Promise.allSettled([processingEdit]);
+      const finishEdit = barrier();
+      let originalResult: Promise<PromiseSettledResult<void>[]> | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: processingEdit })).toContain(
+          keeper.pid,
+        );
+        const [proof] = await env.readCommitted<{
+          advisory: boolean;
+          conversation_free: boolean;
+          occurrence_free: boolean;
+        }>(
+          `select wait_event='advisory' and query ilike '%pg_advisory_xact_lock%' as advisory,
+            pg_try_advisory_xact_lock(hashtextextended($2, 0)) as conversation_free,
+            pg_try_advisory_xact_lock(hashtextextended($3, 0)) as occurrence_free
+            from pg_stat_activity where pid=$1`,
+          [first.pid, conversation, occurrence],
+        );
+        expect(proof).toEqual({ advisory: true, conversation_free: false, occurrence_free: true });
+        const processingOriginal = processStagedForgeDelivery(second.db, original.id, {
+          beforeCreateApplication: () => finishEdit.wait,
+        });
+        originalResult = Promise.allSettled([processingOriginal]);
+        expect(await env.waitUntilBlocked(second, { operation: processingOriginal })).toContain(
+          first.pid,
+        );
+      } finally {
+        await keeper.query("select pg_advisory_unlock(hashtextextended($1, 0))", [subject]);
+        const results = await editResult;
+        finishEdit.release();
+        if (originalResult)
+          expect(await originalResult).toEqual([{ status: "fulfilled", value: undefined }]);
+        expect(results).toEqual([{ status: "fulfilled", value: undefined }]);
+      }
+      const task = await assertCreated(a);
+      expect(task.content).toContain("amended text");
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+        { taskId: task.id, tombstone: false },
+      ]);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      expect(await first.db.select().from(taskEffects)).toEqual([]);
+      expect(await aliases()).toMatchObject([{ taskId: task.id }]);
+    });
+
+    it.each(["comment.created", "pr.updated"] as const)(
+      "serializes two eligible keys into one repository occurrence (%s)",
+      async (event) => {
+        const { a, b } = await splitCredentials(event);
+        const payload =
+          event === "pr.updated"
+            ? pullRequest(itemRepo, headSha, "@unc implement exactly once")
+            : comment(70, 401, "@unc implement exactly once");
+        const transportEvent = event === "pr.updated" ? "pull_request" : "issue_comment";
+        expect((await signedNative("race-app", payload, 42, transportEvent)).status).toBe(200);
+        expect((await signedDirect(b, "race-pat", payload, transportEvent)).status).toBe(200);
+        const admitted = await deliveries();
+        expect(admitted).toHaveLength(2);
+        const native = must(
+          admitted.find((row) => row.createProjectId === "a"),
+          "eligible App attempt",
+        );
+        const directPat = must(
+          admitted.find((row) => row.createProjectId === "b"),
+          "eligible PAT attempt",
+        );
+        const winnerInbox = must(
+          (
+            await first.db
+              .select()
+              .from(integrationInbox)
+              .where(eq(integrationInbox.id, native.inboxId))
+          )[0],
+          "winner inbox",
+        );
+        const evidence = forgeRoutingEvidenceSchema.parse(winnerInbox.accessTarget.frozen);
+        const locks = [
+          arbitrationKey("conversation", must(winnerInbox.conversationKey, "conversation")),
+          ...(winnerInbox.subjectKey ? [arbitrationKey("subject", winnerInbox.subjectKey)] : []),
+          arbitrationKey("occurrence", evidence.routing.semanticId),
+        ];
+        const keeper = await env.session("alias gate");
+        const gate = await installTriggerGate(
+          keeper,
+          "integration_receipts",
+          "INSERT",
+          "new.connection_key LIKE 'forge-routing-repo-v1:%'",
+        );
+        await gate.close();
+        const winner = processStagedForgeDelivery(first.db, native.id);
+        const running = [Promise.allSettled([winner])];
+        try {
+          expect(await env.waitUntilBlocked(first, { operation: winner })).toContain(keeper.pid);
+          // The account row cannot explain holders on these advisory keys.
+          expect(
+            await keeper.query<{ acquired: boolean }>(
+              "select pg_try_advisory_xact_lock(hashtextextended(key, 0)) as acquired from jsonb_array_elements_text($1::jsonb) as k(key)",
+              [JSON.stringify(locks)],
+            ),
+          ).toEqual(locks.map(() => ({ acquired: false })));
+          const contender = processStagedForgeDelivery(second.db, directPat.id);
+          running.push(Promise.allSettled([contender]));
+          expect(await env.waitUntilBlocked(second, { operation: contender })).toContain(first.pid);
+          expect(await keeper.db.select().from(tasks)).toEqual([]);
+          expect(
+            await keeper.db
+              .select()
+              .from(integrationReceipts)
+              .where(like(integrationReceipts.connectionKey, "forge-routing-repo-v1:%")),
+          ).toEqual([]);
+        } catch (error) {
+          throw new Error(`expected alias contention: ${await reportDeliveries(keeper.db)}`, {
+            cause: error,
+          });
+        } finally {
+          await gate.open();
+          const results = (await Promise.all(running)).flat();
+          await gate.drop();
+          expect(results).toEqual(running.map(() => ({ status: "fulfilled", value: undefined })));
+        }
+
+        const task = await assertCreated(a);
+        expect(task.content).toContain("exactly once");
+        expect(await first.db.select().from(tasks)).toHaveLength(1);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await aliases()).toMatchObject([
+          {
+            ownerTaskId: task.id,
+            decision: "deduped",
+            actionResult: {
+              version: 2,
+              receiptId: native.receiptId,
+              projectId: "a",
+              remoteId: "ra",
+            },
+          },
+        ]);
+        const settled = await deliveries();
+        expect(settled.find((row) => row.id === native.id)).toMatchObject({
+          decision: "created",
+          taskId: task.id,
+          selectedRevisionId: a.revisionId,
+        });
+        expect(settled.find((row) => row.id === directPat.id)).toMatchObject({
+          decision: "deduped",
+          reason: "forge_semantic_duplicate",
+        });
+        const effects = await first.db
+          .select({
+            id: taskEffects.id,
+            taskId: taskEffects.taskId,
+            effectKind: taskEffects.effectKind,
+          })
+          .from(taskEffects)
+          .orderBy(taskEffects.id);
+        expect(effects).toEqual([]);
+        expect(await (await signedNative("race-app", payload, 42, transportEvent)).json()).toEqual({
+          status: "duplicate",
+        });
+        expect(await (await signedDirect(b, "race-pat", payload, transportEvent)).json()).toEqual({
+          status: "duplicate",
+        });
+        await processPending();
+        expect(await deliveries()).toHaveLength(2);
+        expect(
+          await first.db
+            .select({
+              id: taskEffects.id,
+              taskId: taskEffects.taskId,
+              effectKind: taskEffects.effectKind,
+            })
+            .from(taskEffects)
+            .orderBy(taskEffects.id),
+        ).toEqual(effects);
+      },
+    );
+
+    it("renews only the transport witness and never replaces or upgrades a frozen Forge grant", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const a = await activate(row);
+      const renewal = comment(80, 501, "@unc implement do not upgrade this grant");
+      const removed = comment(81, 502, "@unc implement do not replace this source");
+      await failAfterInboxInsert(async () => {
+        expect((await signedNative("renewal", renewal)).status).toBe(500);
+        expect((await signedNative("replacement", removed)).status).toBe(500);
+      });
+      const renewed = await receipt("renewal");
+      const replaced = await receipt("replacement");
+      const renewalDue = must(renewed.nextAttemptAt, "renewal retry due");
+      await first.db
+        .update(webhookDeliveries)
+        .set({ nextAttemptAt: new Date(renewalDue.getTime() + 1_000) })
+        .where(eq(webhookDeliveries.id, replaced.id));
+      await first.db
+        .update(accountIntegrations)
+        .set({ lifecycleRevision: 1, accessRevision: 1 })
+        .where(eq(accountIntegrations.id, "installation"));
+      await recover("renewal");
+      const [sameSource] = await first.db
+        .select()
+        .from(webhookInstallationTargets)
+        .where(eq(webhookInstallationTargets.receiptId, renewed.id));
+      expect(sameSource).toMatchObject({
+        source: { integrationId: "installation", lifecycleRevision: 0, accessRevision: 0 },
+        sourceWitness: { integrationId: "installation", lifecycleRevision: 1, accessRevision: 1 },
+      });
+      await processPending();
+      expect(await aliases()).toEqual([]);
+      expect(await first.db.select().from(tasks)).toEqual([]);
+
+      // A new signed attempt can bind the new revision. The refusal did not reserve the occurrence.
+      expect((await signedNative("fresh-proof", renewal)).status).toBe(200);
+      await processPending();
+      const task = await assertCreated(a);
+
+      const other = await remote("b", "rb", "shared");
+      await first.db
+        .update(accountIntegrations)
+        .set({ disabledAt: now(), disabledReason: "uninstalled" })
+        .where(eq(accountIntegrations.id, "installation"));
+      await installApp(["a", "b"], "other-installation", "43");
+      const b = await activate(other);
+      // Select B for the replacement source without changing the signed occurrence.
+      await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        await setForgeRepositoryDefaultProject(
+          tx,
+          b.connection,
+          { origin, id: repoId },
+          b.target.projectId,
+        );
+      });
+      await recover("replacement");
+      const [original] = await first.db
+        .select()
+        .from(webhookInstallationTargets)
+        .where(eq(webhookInstallationTargets.receiptId, replaced.id));
+      expect(original).toMatchObject({
+        remoteId: "ra",
+        outcome: "rejected",
+        source: { integrationId: "installation", installationId: "42" },
+      });
+      await processPending();
+      expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);
+      expect(await first.db.select().from(tasks)).toHaveLength(1);
+      expect((await signedNative("fresh-installation", removed, 43)).status).toBe(200);
+      await processPending();
+      await assertCreated(b);
+      expect(await first.db.select().from(tasks)).toHaveLength(2);
+      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+    });
   });
 });

@@ -10,6 +10,7 @@ import {
   projectGitRemotes,
   projects,
   webhookDeliveries,
+  webhookInstallationTargets,
 } from "@/server/db/schema";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
@@ -19,6 +20,7 @@ import {
   type RemoteHookConsumer,
   type RemoteHookRetryEnvelope,
 } from "@/server/git/remote-hook-contracts";
+import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
 import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -367,7 +369,11 @@ const appBody = JSON.stringify({
   repository: { id: 70, html_url: "https://github.com/acme/a" },
 });
 
-function receive(event: string, fanout: RemoteGithubAppFanoutDeps["fanout"]) {
+function receive(
+  event: string,
+  fanout: RemoteGithubAppFanoutDeps["fanout"],
+  admit: RemoteHookConsumer = consumer,
+) {
   return handleGithubAppWebhook(request(appUrl, appBody, appSecret, event), {
     db,
     loadCredentials: () =>
@@ -380,7 +386,7 @@ function receive(event: string, fanout: RemoteGithubAppFanoutDeps["fanout"]) {
         privateKey: "key",
         webhookSecret: appSecret,
       }),
-    receiveInstallation: createRemoteGithubAppInstallationReceiver({ fanout, consumer }),
+    receiveInstallation: createRemoteGithubAppInstallationReceiver({ fanout, consumer: admit }),
   });
 }
 
@@ -405,6 +411,42 @@ describe("verified GitHub installation adapter", () => {
     });
     expect((await receive("push", fanout)).status).toBe(200);
     expect(fanout).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an unfinished historical installation receipt without rebinding recipients", async () => {
+    await seedNative();
+    const historical = vi.fn<RemoteGithubAppFanoutDeps["fanout"]>(async (db, input) => {
+      await db.insert(webhookDeliveries).values({
+        scope: "installation",
+        id: receiptId,
+        installationId: input.installationId,
+        deliveryId: input.deliveryId,
+        event: input.event,
+        bodySha256: input.bodySha256,
+        status: "failed",
+      });
+      return "in_progress";
+    });
+    expect((await receive("push", historical)).status).toBe(202);
+    const admit = vi.fn(consumer);
+    const rediscover = vi.fn(() => {
+      throw new Error("Historical receipt cannot discover a new target set");
+    });
+    const resume: RemoteGithubAppFanoutDeps["fanout"] = (db, input, _candidates, consume) =>
+      remoteHookDelivery.fanout(db, input, rediscover, consume);
+    expect((await receive("push", resume, admit)).status).toBe(404);
+    expect((await receive("push", resume, admit)).status).toBe(404);
+    expect(rediscover).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+    const [parent] = await db.select().from(webhookDeliveries);
+    expect(parent).toMatchObject({
+      id: receiptId,
+      status: "done",
+      remoteOutcome: null,
+      lastError: "native_snapshot_missing",
+      installationFanout: null,
+    });
+    expect(await db.select().from(webhookInstallationTargets)).toEqual([]);
   });
 
   it("re-enters a failed bound parent on a changed header and still bumps lifecycle", async () => {
@@ -438,5 +480,128 @@ describe("verified GitHub installation adapter", () => {
       .from(githubAppInstallationReconciles)
       .where(eq(githubAppInstallationReconciles.installationId, "100"));
     expect(lifecycle?.generation).toBe(2);
+  });
+});
+
+describe("first-bound Forge routing snapshots", () => {
+  it("keeps a direct snapshot after rollback and retries authenticated facts without the revoked winner", async () => {
+    await seedNative();
+    const remoteId = "selected";
+    const url = `${originUrl}/${remoteId}`;
+    await db
+      .update(projectGitRemotes)
+      .set({
+        isDefault: true,
+        webhookSecret: secret(remoteId, "direct-secret"),
+        webhookId: "10",
+        webhookCallbackUrl: url,
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: "pat",
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId: "pat",
+          lifecycleRevision: 1,
+          accessRevision: 2,
+          slot: { secretId: "slot", updatedAt: new Date().toISOString(), kid: "kid" },
+        },
+        webhookInstalledGeneration: hookGeneration,
+      })
+      .where(eq(projectGitRemotes.id, remoteId));
+    const snapshot = { version: 1 as const, authority: null, occurrences: [] };
+    const firstBind = vi.fn<NonNullable<RemoteHookConsumer["firstBind"]>>((_tx, delivery) => {
+      expect(delivery.automation?.integrationId).toBe("github-installation");
+      return Promise.resolve(snapshot);
+    });
+    const consume = vi
+      .fn<RemoteHookConsumer>()
+      .mockImplementationOnce(async (tx) => {
+        await tx
+          .update(projects)
+          .set({ description: "uncommitted" })
+          .where(eq(projects.id, owner.projectId));
+        throw new Error("simulate transaction rollback");
+      })
+      .mockImplementationOnce((_tx, delivery) => {
+        expect(delivery.automation).toBeNull();
+        expect(delivery.input.target.remoteId).toBe(remoteId);
+        expect(delivery.input.forgeRouting).toEqual(snapshot);
+        return Promise.resolve("admitted");
+      });
+    const bound = Object.assign(consume, { firstBind });
+    const res = await receiveRemoteWebhook(
+      request(url, push(70, "https://github.com/acme/a"), "direct-secret"),
+      { kind: "remote", projectId: owner.projectId, remoteId },
+      { db, delivery: remoteHookDelivery, consumer: bound, upgrade: () => Promise.resolve() },
+    );
+    expect(res.status).toBe(500);
+    const [row] = await db.select().from(webhookDeliveries);
+    expect(row?.remoteRetry).toMatchObject({
+      forgeRouting: snapshot,
+      automationWitness: { integrationId: "github-installation", slot: null },
+    });
+    const [project] = await db.select().from(projects).where(eq(projects.id, owner.projectId));
+    expect(project?.description).not.toBe("uncommitted");
+    await db.transaction(async (tx) => {
+      await tx
+        .update(projectGitRemotes)
+        .set({ isDefault: false })
+        .where(eq(projectGitRemotes.id, remoteId));
+      await tx
+        .update(projectGitRemotes)
+        .set({ isDefault: true })
+        .where(eq(projectGitRemotes.id, "sibling"));
+      await tx
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
+        .where(eq(accountIntegrations.id, "github-installation"));
+    });
+    await recoverRemoteHookDeliveries(db, bound, { now: new Date(Date.now() + 60 * 60_000) });
+    expect(firstBind).toHaveBeenCalledOnce();
+    expect(consume).toHaveBeenCalledTimes(2);
+    expect((await db.select().from(webhookDeliveries))[0]?.remoteOutcome).toBe("admitted");
+  });
+
+  it("keeps a native failed target's first-bind snapshot without repeating a completed sibling", async () => {
+    await seedNative();
+    await db.insert(accountIntegrationProjects).values({
+      ...owner,
+      projectId: "ungranted-project",
+      accountIntegrationId: "github-installation",
+    });
+    const snapshot = { version: 1 as const, authority: null, occurrences: [] };
+    const firstBind = vi
+      .fn<NonNullable<RemoteHookConsumer["firstBind"]>>()
+      .mockResolvedValue(snapshot);
+    let failed = false;
+    const consume = vi.fn<RemoteHookConsumer>((_tx, delivery) => {
+      expect(delivery.input.forgeRouting).toEqual(snapshot);
+      if (!failed && delivery.input.target.remoteId === "selected") {
+        failed = true;
+        return Promise.reject(new Error("simulate failed target admission"));
+      }
+      return Promise.resolve("admitted");
+    });
+    const bound = Object.assign(consume, { firstBind });
+    await receive("push", remoteHookDelivery.fanout, bound);
+    expect(
+      (await db.select().from(webhookInstallationTargets))
+        .map((row) => [row.remoteId, row.source.forgeRouting, row.outcome])
+        .sort(),
+    ).toEqual([
+      ["selected", snapshot, null],
+      ["ungranted", snapshot, "admitted"],
+    ]);
+    await recoverRemoteHookDeliveries(db, bound, { now: new Date(Date.now() + 60 * 60_000) });
+    expect(firstBind).toHaveBeenCalledTimes(2);
+    expect(consume.mock.calls.map(([, delivery]) => delivery.input.target.remoteId)).toEqual([
+      "selected",
+      "ungranted",
+      "selected",
+    ]);
+    expect(
+      (await db.select().from(webhookInstallationTargets)).every(
+        (row) => row.outcome === "admitted",
+      ),
+    ).toBe(true);
   });
 });

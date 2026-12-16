@@ -514,12 +514,17 @@ async function readDrain(tx: Tx, remote: Remote, now: Date): Promise<RemoteHookR
 }
 
 /** Resume hook transfer on a retiring remote; attached status cannot start retirement. */
-async function retirementStatus(tx: Tx, ref: RemoteRef): Promise<RemoteHookRetirementStatus> {
+async function retirementStatus(
+  tx: Tx,
+  ref: RemoteRef,
+  { resume = true }: { resume?: boolean } = {},
+): Promise<RemoteHookRetirementStatus> {
   const account = await lockAccountDeletionAuthority(tx, ref.accountId);
   const owner = await lockRemote(tx, ref);
   if (!owner) throw new Error("Remote not found");
   const now = await dueWorkTime(tx);
   if (
+    resume &&
     owner.remote.state === "retiring" &&
     !owner.projectDeleting &&
     account.deletionStartedAt === null

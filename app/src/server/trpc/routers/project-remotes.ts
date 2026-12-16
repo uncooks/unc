@@ -10,6 +10,7 @@ import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
 import {
   publishProjectChanged,
   publishProjectListChanged,
+  publishLoopChanged,
   publishNoticesToConnectedMembers,
 } from "@/server/engine/user-signals";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
@@ -44,7 +45,30 @@ import {
   stale,
 } from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import {
+  createRemoteHookCleanup,
+  type RemoteHookRetirementStatus,
+} from "@/server/git/remote-hook-cleanup";
+import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
+import {
+  isForgeRemoteActivated,
+  lockForgeRemoteMember,
+  prepareForgeRemoteAuthority,
+  readForgeRemote,
+} from "@/server/integrations/forge/remote-authority";
+import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/forge-defaults";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import {
+  connectRemoteForgeAutomation,
+  connectRemoteForgeAutomationInput,
+  disconnectRemoteForgeAutomation,
+  disconnectRemoteForgeAutomationInput,
+  getRemoteForgeAutomationStatus,
+  remoteForgeAutomationRefInput,
+  remoteForgeAuthorityVersion,
+} from "@/server/integrations/forge/automation";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
 import type { Tx } from "@/server/task-state/tx";
 import { getProjectForAccount } from "@/server/trpc/access";
@@ -358,6 +382,14 @@ async function readViews(db: AppDb, userId: string, accountId: string, projectId
   );
 }
 
+const remoteRemovalCleanup = createRemoteHookCleanup({
+  dispatch: remoteHookDispatch,
+  admission: {
+    hasPending: remoteHookDelivery.hasPending,
+    cancelForDeletion: remoteHookDelivery.cancelForDeletion,
+  },
+});
+
 async function change(
   db: AppDb,
   userId: string,
@@ -365,29 +397,109 @@ async function change(
   action: { kind: "default" | "remove" | "preflight" },
 ) {
   const { accountId, projectId, remoteId, version } = input;
-  const blockers = await db.transaction(async (tx) => {
-    await lockRemoteActor(tx, accountId, userId);
+  const result = await db.transaction(async (tx) => {
+    const removal = action.kind === "remove" || action.kind === "preflight";
+    const lock = async () => {
+      if (!removal) await lockRemoteActor(tx, accountId, userId);
+      else if (!(await lockForgeRemoteMember(tx, accountId, userId, true)))
+        throw new TRPCError({ code: "FORBIDDEN" });
+    };
+    if (removal) await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
+    else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);
-    if (row?.state !== "attached") stale();
+    if (!row || (row.state !== "attached" && !(removal && row.state === "retiring"))) stale();
+    let retirement: RemoteHookRetirementStatus | null = null;
     const ref = { accountId, projectId, id: remoteId };
     if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
     else {
       const reasons = await removalBlockers(tx, settings, row);
-      if (action.kind === "preflight") return reasons;
+      if (action.kind === "preflight") {
+        const status =
+          row.state === "retiring"
+            ? await remoteRemovalCleanup.retirementStatus(tx, input, { resume: false })
+            : null;
+        return { blockers: reasons, retirement: status };
+      }
       if (reasons.length)
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
-      await retireProjectRemote(tx, ref, "retiring");
-      await retireProjectRemote(tx, ref, "retired");
+      retirement =
+        row.state === "retiring"
+          ? await remoteRemovalCleanup.retirementStatus(tx, input)
+          : await remoteRemovalCleanup.beginRetirement(tx, input);
+      if (retirement.kind === "settled") await retireProjectRemote(tx, ref, "retired");
     }
-    return [];
+    return { blockers: [], retirement };
   });
   if (action.kind !== "preflight") await publishProjectChanged(db, projectId);
-  return { blockers };
+  return result;
 }
 
 /** @public Offline cutover only. See remote-coverage.md before mounting. */
 export const projectRemotesRouter = router({
+  forgeAutomation: protectedProcedure
+    .input(remoteForgeAutomationRefInput)
+    .query(({ ctx, input }) => getRemoteForgeAutomationStatus(ctx.db, input, ctx.session.user.id)),
+  connectForgeAutomation: protectedProcedure
+    .input(connectRemoteForgeAutomationInput)
+    .mutation(async ({ ctx, input }) => {
+      const result = await connectRemoteForgeAutomation(ctx.db, input, ctx.session.user.id);
+      await publishLoopChanged(ctx.db, input.projectId);
+      await publishProjectChanged(ctx.db, input.projectId);
+      return result;
+    }),
+  disconnectForgeAutomation: protectedProcedure
+    .input(disconnectRemoteForgeAutomationInput)
+    .mutation(async ({ ctx, input }) => {
+      const result = await disconnectRemoteForgeAutomation(ctx.db, input, ctx.session.user.id);
+      await publishProjectChanged(ctx.db, input.projectId);
+      return result;
+    }),
+  setForgeRoutingDefault: protectedProcedure
+    .input(
+      disconnectRemoteForgeAutomationInput.extend({
+        expectedAuthorityVersion: connectRemoteForgeAutomationInput.shape.expectedAuthorityVersion,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { accountId, projectId } = input;
+      await ctx.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId, {
+          sessionGate: async () => {
+            if (!(await lockForgeRemoteMember(tx, accountId, ctx.session.user.id, true)))
+              throw new TRPCError({ code: "FORBIDDEN" });
+          },
+        });
+        const row = await readForgeRemote(tx, input);
+        const frozen = await prepareForgeRemoteAuthority(tx, input);
+        if (
+          !row ||
+          !frozen ||
+          frozen.activationEpoch !== input.expectedEpoch ||
+          remoteForgeAuthorityVersion(frozen) !== input.expectedAuthorityVersion ||
+          !isForgeRemoteActivated(row, frozen)
+        )
+          stale();
+
+        const connection = {
+          accountId,
+          provider: frozen.provider,
+          connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+        };
+        await setForgeRepositoryDefaultProject(
+          tx,
+          connection,
+          {
+            origin: row.origin,
+            id: frozen.repository.id,
+          },
+          projectId,
+          frozen,
+        );
+      });
+      await publishProjectChanged(ctx.db, projectId);
+      return { updated: true as const };
+    }),
   list: protectedProcedure
     .input(z.strictObject({ accountId: id }))
     .query(({ ctx, input }) => readViews(ctx.db, ctx.session.user.id, input.accountId)),

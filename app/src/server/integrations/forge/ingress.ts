@@ -6,7 +6,6 @@ import type { ProjectWebhookIngestInput } from "@/server/git/webhook-ingest";
 import { assertCoverageFence, selectProjectConnections } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { isSameProjectRepository, connectionProjectSelection } from "@/server/engine/repo";
-import { parseGitLabRepoUrl, canonicalRepoUrl } from "@/server/git/repo-url";
 import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
 import { readMutationOrigin } from "../routing/mutation-origin";
 import type { AdmissionProjectFence, NormalizedOccurrence } from "../routing/registry";
@@ -15,8 +14,8 @@ import {
   forgeIngressProjectCandidates,
   revalidateForgeConnection,
 } from "./authority";
-import { forgeRepositorySchema, type ForgeFrozenAuthority } from "./contracts";
-import { object, id, text } from "./normalize";
+import type { ForgeFrozenAuthority } from "./contracts";
+import { forgeObservedRepository } from "./normalize";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
 import {
@@ -41,30 +40,17 @@ export async function prepareForgeIngress(
 ): Promise<PreparedForgeIngress> {
   const empty: PreparedForgeIngress = { authority: null, occurrences: [] };
   if (!input.project.repoUrl) return empty;
-  const repoId =
-    input.project.gitProvider === "github"
-      ? id(object(input.payload.repository).id)
-      : id(object(input.payload.project).id) || id(input.payload.project_id);
-  if (!repoId) return empty;
-  const rawRepository = object(
-    input.project.gitProvider === "github" ? input.payload.repository : input.payload.project,
+  const repository = forgeObservedRepository(
+    input.project.gitProvider,
+    input.payload,
+    input.project.repoUrl,
   );
-  const providerUrl = text(
-    input.project.gitProvider === "github" ? rawRepository.html_url : rawRepository.web_url,
-  );
-  const url = canonicalRepoUrl(providerUrl || input.project.repoUrl);
-  const repository = forgeRepositorySchema.safeParse({
-    host: new URL(url).host,
-    id: repoId,
-    fullPath: parseGitLabRepoUrl(url).projectPath,
-    url,
-  });
-  if (!repository.success) return empty;
+  if (!repository) return empty;
   const authority = await freezeForgeConnection(db, {
     accountId: input.project.accountId,
     projectId: input.project.id,
     provider: input.project.gitProvider,
-    repository: repository.data,
+    repository,
   });
   if (!authority) return empty;
   const bots =
