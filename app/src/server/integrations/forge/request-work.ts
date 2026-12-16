@@ -7,6 +7,7 @@ import {
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
   projects,
+  taskStates,
   tasks,
 } from "@/server/db/schema";
 import { mergeabilityEpisode } from "@/server/engine/mergeability-state";
@@ -44,7 +45,7 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     )
   )
     return false;
-  const { delivery, created, advanced } = await insertMachineWork(tx, {
+  const { delivery, created } = await insertMachineWork(tx, {
     connectionKey: REQUEST_KEY,
     taskId: r.taskId,
     accountId: owner.pin.accountId,
@@ -53,10 +54,9 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     payload: r,
     evidence: { status: "checking" },
   });
-  if (
-    !created &&
-    ((urgent && delivery.status === "pending") || (advanced && delivery.status === "settled"))
-  ) {
+  // Exact live ownership above permits the same request to return after
+  // either a head change or a task reopen.
+  if (!created && ((urgent && delivery.status === "pending") || delivery.status === "settled")) {
     await tx
       .update(work)
       .set({ status: "pending", settledAt: null, decision: null, dueAt: await dueWorkTime(tx) })
@@ -255,7 +255,15 @@ export async function pollRequest(db: AppDb, id: string) {
       await armTaskDueWork(tx, r.taskId);
       await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
       await finishRemoteFence(tx, owner.pin);
-      const done = (advanced && !!artifact && !owner.linked) || !!terminal;
+      // Terminal ingress can ignore a close while Result settlement is active.
+      // Keep the recurring poll until the locked task actually closes.
+      const [after] = terminal
+        ? await tx
+            .select({ phase: taskStates.phase })
+            .from(taskStates)
+            .where(eq(taskStates.taskId, r.taskId))
+        : [];
+      const done = (advanced && !!artifact && !owner.linked) || after?.phase === "closed";
       const [released] = await tx
         .update(work)
         .set({

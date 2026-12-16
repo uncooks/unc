@@ -3963,6 +3963,56 @@ describePostgres("account Git PAT authority races", () => {
     ).toEqual([{ sha }]);
   });
 
+  it("pinned CI machine repolls after an ignored close, same-head reopen and merge", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    const { attemptId } = await f.attempt();
+    const { providerEventReceipts } = await import("@/server/db/schema");
+    const id = randomUUID();
+    await f.db.insert(taskEffects).values({
+      id,
+      taskId: f.taskId,
+      originCycle: 1,
+      effectKind: "result_document_apply",
+      target: attemptId,
+    });
+    f.hooks.closed = true;
+    await machine().committed(f.taskId);
+    await machine().drain();
+    expect(await f.db.select().from(providerEventReceipts)).toMatchObject([
+      { eventKind: "pull_request_closed", resolution: "ignored" },
+    ]);
+    expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+      { status: "pending", dueAt: expect.any(Date) },
+    ]);
+    await f.db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, id));
+    const repoll = async () => {
+      await writer.query(
+        "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",
+      );
+      await machine().drain();
+    };
+    f.hooks.closed = false;
+    f.hooks.mergeable = true;
+    await repoll();
+    expect(await f.db.select().from(integrationInbox)).toMatchObject([
+      { accessTarget: { frozen: { status: "mergeable" } } },
+    ]);
+    f.hooks.merged = true;
+    await repoll();
+    expect(
+      await f.db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.eventKind, "pull_request_merged")),
+    ).toMatchObject([{ taskId: f.taskId, eventPayload: { terminalHeadSha: sha } }]);
+    expect(
+      await f.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.effectKind, "provider_merge_reconcile")),
+    ).toMatchObject([{ state: "succeeded" }]);
+  });
   it("pinned CI machine rearms an owned request merged at an advanced head", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();
@@ -4647,6 +4697,7 @@ describePostgres("account Git PAT authority races", () => {
       before?: () => Promise<void>;
       after?: () => Promise<void>;
       merged?: boolean;
+      closed?: boolean;
       advance?: string;
       readSha?: string;
       movedMr?: number;
@@ -4682,7 +4733,8 @@ describePostgres("account Git PAT authority races", () => {
         value = {
           id: providerId,
           number,
-          state: hooks.merged ? "merged" : "open",
+          state: hooks.merged ? "merged" : hooks.closed ? "closed" : "open",
+          closedAt: hooks.closed ? new Date().toISOString() : null,
           webUrl: prUrl,
           mergeable: hooks.mergeable ?? null,
           mergeabilityState: hooks.mergeable === true ? "settled" : "checking",
