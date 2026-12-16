@@ -166,6 +166,7 @@ import {
   connectResultProbeRuntime,
   resultProbeConnected,
 } from "../helpers/result-probe-runtime";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 import { acceptRuntimeCommand, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
 import type {
@@ -233,6 +234,9 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
 });
 vi.mock("@/server/git/provider", async () => ({
   RuntimeGitProvider: class {
+    probe() {
+      return Promise.resolve({ gitProvider: "github", repoId: "7" });
+    }
     checkUserPushAccess() {
       throw new Error("Unexpected linked-user probe");
     }
@@ -2058,6 +2062,14 @@ describe("exact Result publication outbox", () => {
     async (reason) => {
       const { db, pglite, seeded, headSha } = await fixture(2210, "light");
       try {
+        await seedVerifiedGitCoordinator(db, seeded, {
+          repoUrl: "https://github.com/o/r",
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: "7",
+          },
+        });
         await attachRuntime(db, seeded);
         const [coordinator] = await db
           .select()
@@ -2286,13 +2298,24 @@ describe("exact Result publication outbox", () => {
     },
   );
 
-  it.each(["late", "lost", "delayed", "match", "different", "displaced"])(
+  it.each([
+    "late",
+    "lost",
+    "delayed",
+    "match",
+    "different",
+    "displaced",
+    "before",
+    "ssh",
+    "refund",
+    "resume",
+  ])(
     "pinned Result (%s) claims and retries the B code target independently of retained PR blocks",
     async (mode) => {
       const { db, pglite, seeded, headSha } = await fixture(9988);
       const { insertProjectRemote } = await import("@/server/git/project-remotes");
       const { createGitPat } = await import("@/server/git/pat-lifecycle");
-      const { gitTokenBinding } = await import("@/lib/sealed-secret");
+      const { gitTokenBinding, sshKeyBinding } = await import("@/lib/sealed-secret");
       try {
         await attachRuntime(db, seeded);
         await installTestCodeTarget(db, seeded.taskId);
@@ -2420,7 +2443,8 @@ describe("exact Result publication outbox", () => {
             entered.resolve(true);
             await release.promise;
             if (mode === "lost") throw new Error("ACK lost");
-          } else if (command.type !== "GitPush") throw new Error(command.type);
+          } else if (command.type !== "GitPush" && command.type !== "GitPushSsh")
+            throw new Error(command.type);
           return {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck",
@@ -2429,14 +2453,53 @@ describe("exact Result publication outbox", () => {
             result: { pushId: command.pushId, started: true },
           };
         });
-        await runPublication(db, taskId);
+        const incarnation = crypto.randomUUID();
+        if (mode === "resume")
+          await db
+            .update(agents)
+            .set({ turnIncarnationId: incarnation })
+            .where(eq(agents.id, seeded.coordinator.id));
+        if (mode === "refund") {
+          vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(
+            new UnsentDispatchContentionError("repository runtime dispatch fence", "55P03"),
+          );
+          expect(await runPublication(db, taskId)).toMatchObject({
+            outcome: "contention_deferred",
+          });
+          const [frozen] = await db.select().from(gitPushRequests);
+          expect(frozen).toMatchObject({
+            sendAttempts: 0,
+            credentialFence: { episode: { failureRevision: 0 } },
+          });
+          await db
+            .update(externalFailureCauses)
+            .set({ failureRevision: 1 })
+            .where(
+              and(
+                eq(externalFailureCauses.scopeKey, "repo:github:github.com:7"),
+                eq(externalFailureCauses.workKind, "forge_publish:push"),
+              ),
+            );
+          vi.mocked(sendRuntimeCommand).mockClear();
+          await runPublication(db, taskId);
+          const [sent] = await db.select().from(gitPushRequests);
+          expect(sent?.command).toEqual(frozen?.command);
+          expect(sent).toMatchObject({
+            sendAttempts: 1,
+            credentialFence: { episode: { failureRevision: 1 } },
+          });
+        } else await runPublication(db, taskId);
         const [request] = await db
           .select()
           .from(gitPushRequests)
           .where(eq(gitPushRequests.ownerEffectId, pending.id));
         const row = must(request, "push");
         expect(row).toMatchObject({ state: "running", credentialIdentity: { key } });
-        if (mode === "match" || mode === "different" || mode === "displaced") {
+        if (mode === "resume")
+          expect(row.command).toMatchObject({
+            pinned: { expectedSpawnIncarnationId: incarnation },
+          });
+        if (["match", "different", "displaced", "before", "ssh"].includes(mode)) {
           const { driveGitPush, startCoordinatorPush } =
             await import("@/server/engine/git-push-requests");
           await db
@@ -2470,12 +2533,22 @@ describe("exact Result publication outbox", () => {
           }
           const recovery = await startCoordinatorPush(db, {
             taskId,
-            origin: "manual",
+            origin: mode === "ssh" ? "ssh" : "manual",
             actorUserId: seeded.userId,
           });
           if (!recovery.started) throw new Error(recovery.reason);
-          await driveGitPush(db, recovery.pushId, { credential: { kind: "token" } });
-          const manualSha = mode === "match" ? headSha : "e".repeat(40);
+          await driveGitPush(db, recovery.pushId, {
+            credential:
+              mode === "ssh"
+                ? {
+                    kind: "ssh",
+                    privateKey: (
+                      await sealTestSecret(db, accountId, "test-ssh", sshKeyBinding(repoUrl))
+                    ).envelope,
+                  }
+                : { kind: "token" },
+          });
+          const manualSha = mode === "different" ? "e".repeat(40) : headSha;
           expect(
             (
               await settleGitPush(db, {
@@ -2485,10 +2558,20 @@ describe("exact Result publication outbox", () => {
               })
             ).settled,
           ).toBe(true);
+          if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
           await runPublication(db, taskId);
           expect((await effect(db, taskId)).resultPublishPushSequence).toBe(
-            mode === "match" ? 0 : 1,
+            mode === "different" ? 1 : 0,
           );
+          const landings = await db
+            .select()
+            .from(artifacts)
+            .where(eq(artifacts.type, "branch-pushed"));
+          if (mode === "different") expect(landings).toHaveLength(0);
+          else
+            expect(landings).toMatchObject([
+              { refData: { sha: headSha, repository: { forgeRepoId: "7" } } },
+            ]);
           const input = {
             taskId,
             projectId,
@@ -2505,7 +2588,7 @@ describe("exact Result publication outbox", () => {
             .set({ executionGeneration: sql`execution_generation+1` })
             .where(eq(agents.id, seeded.coordinator.id));
           await runPublication(db, taskId);
-          expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+          expect((await settleGitPush(db, oldReport)).settled).toBe(mode !== "before");
           expect((await settleGitPush(db, oldReport)).settled).toBe(false);
           expect(
             (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.codeTargetRemoteHeadSha,
@@ -4934,6 +5017,8 @@ describe("exact Result publication outbox", () => {
       const snapshot: AgentExecutionRepo = {
         kind: "git",
         projectId: project.id,
+        effectiveRepoUrl: project.repoUrl,
+        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
         repoUrl: project.repoUrl,
         defaultBranch: project.defaultBranch,
         gitProvider: project.gitProvider,

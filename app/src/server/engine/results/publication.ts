@@ -292,7 +292,6 @@ async function loadExactPublishOwners(
       checkout?.kind !== "git" ||
       checkout.verifiedOwner?.repositoryId !== repo.forgeRepoId ||
       checkout.repoUrl !== repo.repoUrl ||
-      owner.coordinator.turnIncarnationId !== payload.spawnIncarnationId ||
       owner.task.baseBranch !== payload.baseBranch
     )
       return null;
@@ -1242,11 +1241,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         manual.codeTargetEpoch !== row.codeTargetEpoch ||
         manual.runtimeId !== row.runtimeId ||
         manual.expectedRemoteHeadSha !== row.expectedRemoteHeadSha ||
-        pinnedFence(manual)?.checkout.expectedSpawnIncarnationId !==
-          pin.checkout.expectedSpawnIncarnationId ||
-        pinnedFence(manual)?.checkout.expectedExecutionGeneration !==
-          pin.checkout.expectedExecutionGeneration ||
-        pinnedFence(manual)?.checkout.worktreePath !== pin.checkout.worktreePath
+        !recovery.sameCheckout
       )
         return {
           outcome: await settlePublicationFailure(

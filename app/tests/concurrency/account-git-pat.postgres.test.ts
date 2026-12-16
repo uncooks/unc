@@ -1272,7 +1272,7 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it.each([false, true])(
+  it.each([false, true, "displaced"])(
     "pinned token deadline keeps one reservation and late history (manual %s)",
     async (manual) => {
       const f = await pinnedFixture();
@@ -1299,12 +1299,37 @@ describePostgres("SSH final permission against repository replacement and signed
         });
         if (!recovery.started) throw new Error(recovery.reason);
         await driveGitPush(seed.db, recovery.pushId, { credential: { kind: "token" } });
+        if (manual === "displaced")
+          await writer.db
+            .update(agents)
+            .set({ turnIncarnationId: randomUUID() })
+            .where(eq(agents.id, f.coordinator.id));
         await signal(f, {
           type: "GitPushFinished",
           branch: "b1",
           pushId: recovery.pushId,
           headSha: "b".repeat(40),
         });
+        if (manual === "displaced") {
+          expect(await loadGitPushRequest(seed.db, recovery.pushId)).toMatchObject({
+            state: "succeeded",
+          });
+          await seed.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
+          expect(
+            await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" }),
+          ).toMatchObject({ started: false, reason: "push-in-progress" });
+          await seed.db
+            .update(taskEffects)
+            .set({ availableAt: new Date(0) })
+            .where(eq(taskEffects.id, start.effectId));
+          await runOwnerEffects(seed.db, [start.effectId]);
+          expect(
+            (await seed.db.select().from(taskEffects).where(eq(taskEffects.id, start.effectId)))[0]
+              ?.state,
+          ).toBe("pending");
+          expect(sent).toHaveLength(2);
+          return;
+        }
         await runOwnerEffects(seed.db, [recovery.effectId, start.effectId]);
       }
       const report = {

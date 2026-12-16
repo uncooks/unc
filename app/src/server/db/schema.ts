@@ -8090,6 +8090,7 @@ export interface PinnedPushFence {
   sourceSha?: string;
   actorId: string | null;
   generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
+  recoveredByPushId?: string;
   episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
 }
 type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;

@@ -704,6 +704,19 @@ export interface GitPushRequestInsert {
   sourceSha?: string;
 }
 
+function unresolvedPinnedWait(
+  owner: Pick<GitPushRequestRow, "taskId" | "branch" | "repoUrl" | "forgeRepoId">,
+) {
+  return and(
+    eq(gitPushRequests.taskId, owner.taskId),
+    eq(gitPushRequests.branch, owner.branch),
+    eq(gitPushRequests.repoUrl, owner.repoUrl),
+    sql`${gitPushRequests.forgeRepoId} = ${owner.forgeRepoId}`,
+    eq(gitPushRequests.failureCause, "runtime_no_report"),
+    sql`${gitPushRequests.credentialFence} ? 'checkout' AND NOT (${gitPushRequests.credentialFence} ? 'recoveredByPushId')`,
+  );
+}
+
 /**
  * Insert a push row. `push-in-progress` when the task already has an active
  * push (one per task); `exists` when this id was inserted before.
@@ -784,19 +797,7 @@ export async function insertGitPushRequest(
     const [unresolved] = await tx
       .select({ id: gitPushRequests.id })
       .from(gitPushRequests)
-      .where(
-        and(
-          eq(gitPushRequests.taskId, task.id),
-          eq(gitPushRequests.branch, owner.branch),
-          eq(gitPushRequests.repoUrl, owner.repoUrl),
-          eq(gitPushRequests.failureCause, "runtime_no_report"),
-          sql`credential_fence ? 'checkout' AND NOT EXISTS (SELECT 1 FROM git_push_requests recovery
-       WHERE recovery.task_id = git_push_requests.task_id AND recovery.branch = git_push_requests.branch
-       AND recovery.repo_url = git_push_requests.repo_url AND recovery.forge_repo_id = git_push_requests.forge_repo_id
-       AND recovery.origin IN ('manual','ssh') AND recovery.state='succeeded'
-       AND (recovery.created_at,recovery.id) > (git_push_requests.created_at,git_push_requests.id))`,
-        ),
-      )
+      .where(unresolvedPinnedWait(owner))
       .limit(1);
     if (unresolved) return "push-in-progress";
   }
@@ -1697,6 +1698,22 @@ async function driveGitPushInner(
         .update(gitPushRequests)
         .set({
           sendAttempts: current.sendAttempts + 1,
+          // A refunded command keeps its bytes, not the abandoned dispatch admission.
+          credentialFence: pin
+            ? {
+                ...pin,
+                episode: externalAdmission?.causeId
+                  ? {
+                      causeId: externalAdmission.causeId,
+                      episode: externalAdmission.episode,
+                      failureRevision: externalAdmission.failureRevision,
+                      credentialEpoch: externalAdmission.credentialEpoch,
+                    }
+                  : undefined,
+              }
+            : current.command === null && command.type === "GitPush"
+              ? (candidateCredential?.coverageFence ?? null)
+              : current.credentialFence,
           ...(command.type === "GitPush" && writeCommand
             ? {
                 command: { ...command, ...(probeAuthority ? { probeAuthority } : {}) },
@@ -1707,19 +1724,6 @@ async function driveGitPushInner(
             ? {
                 credentialPrincipal: candidateCredential?.principal ?? null,
                 credentialExpiresAt: candidateCredential?.expiresAt ?? null,
-                credentialFence: pin
-                  ? {
-                      ...pin,
-                      episode: externalAdmission?.causeId
-                        ? {
-                            causeId: externalAdmission.causeId,
-                            episode: externalAdmission.episode,
-                            failureRevision: externalAdmission.failureRevision,
-                            credentialEpoch: externalAdmission.credentialEpoch,
-                          }
-                        : undefined,
-                    }
-                  : (candidateCredential?.coverageFence ?? null),
                 credentialUserFence: candidateCredential?.userFence ?? null,
                 credentialIdentity: resolvedCredentialIdentity(candidateCredential),
               }
@@ -2305,25 +2309,26 @@ export async function settleGitPush(
           ((currentPinned && terminal.origin === "manual") ||
             (terminal.origin === "ssh" &&
               currentTask?.remoteId &&
+              currentLease &&
+              fullGitShaSchema.safeParse(terminal.headSha).success &&
               (await isCurrentOwner(ownerTx, terminal, { sshCheckoutOnly: true }))))
         ) {
+          // Record supersession under the task lock. Historical reports can change the
+          // wait's outcome but cannot establish or erase this recovery decision.
           const waits = await ownerTx
-            .select()
-            .from(gitPushRequests)
+            .update(gitPushRequests)
+            .set({
+              credentialFence: sql`credential_fence || jsonb_build_object('recoveredByPushId', ${terminal.id}::text)`,
+            })
             .where(
               and(
-                eq(gitPushRequests.taskId, terminal.taskId),
-                eq(gitPushRequests.branch, terminal.branch),
-                eq(gitPushRequests.repoUrl, terminal.repoUrl),
-                eq(gitPushRequests.failureCause, "runtime_no_report"),
+                unresolvedPinnedWait(terminal),
+                sql`(created_at,id) < (select created_at,id from git_push_requests where id=${terminal.id})`,
               ),
-            );
-          for (const wait of waits)
-            if (
-              wait.ownerEffectId &&
-              pinnedFence(wait) &&
-              wait.forgeRepoId === terminal.forgeRepoId
             )
+            .returning({ ownerEffectId: gitPushRequests.ownerEffectId });
+          for (const wait of waits)
+            if (wait.ownerEffectId)
               await rearmEffect(ownerTx, wait.ownerEffectId, {
                 predicate: eq(taskEffects.state, "pending"),
               });
@@ -2619,17 +2624,10 @@ export async function runOwnerEffects(db: AppDb, effectIds: readonly string[]): 
   });
 }
 
-/**
- * Put a leased owner effect back until its push settles, without charging an
- * attempt. Locks the push row first, the order settlement uses, so a
- * settlement that commits first is seen here (`settled`) and one that commits
- * after finds the effect pending and wakes it.
- */
 export async function manualLandingCurrent(tx: AppDbOrTx, row: GitPushRequestRow) {
   if (
-    row.origin !== "manual" ||
+    (row.origin !== "ssh" && (row.origin !== "manual" || !pinnedFence(row))) ||
     row.state !== "succeeded" ||
-    !pinnedFence(row) ||
     !(await isCurrentOwner(tx, row, { sshCheckoutOnly: true }))
   )
     return false;
@@ -2655,13 +2653,14 @@ export async function pinnedLandingOwned(tx: AppDbOrTx, row: GitPushRequestRow) 
   );
 }
 
-/** Wait on the original reservation. A later manual success releases the wait, never rewrites it. */
+/** Wait on the original reservation. Supersession survives a late report on the original row. */
 export async function reconcileMissingReport(
   db: AppDb,
   effect: TaskEffectRow,
   row: GitPushRequestRow,
 ) {
-  if (!pinnedFence(row) || row.failureCause !== "runtime_no_report") return null;
+  const pin = pinnedFence(row);
+  if (!pin || (row.failureCause !== "runtime_no_report" && !pin.recoveredByPushId)) return null;
   return db.transaction(async (tx) => {
     await lockProjectRow(tx, row.projectId, "share");
     await tx
@@ -2675,23 +2674,20 @@ export async function reconcileMissingReport(
       leaseToken: effect.leaseToken ?? "",
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" } as const;
-    const [manual] = await tx
-      .select()
-      .from(gitPushRequests)
-      .where(
-        and(
-          eq(gitPushRequests.taskId, row.taskId),
-          eq(gitPushRequests.branch, row.branch),
-          eq(gitPushRequests.repoUrl, row.repoUrl),
-          inArray(gitPushRequests.origin, ["manual", "ssh"]),
-          eq(gitPushRequests.state, "succeeded"),
-          sql`(created_at,id) > (select created_at,id from git_push_requests where id=${row.id})`,
-        ),
-      )
-      .orderBy(desc(gitPushRequests.createdAt))
-      .limit(1);
-    if (manual && manual.forgeRepoId === row.forgeRepoId)
-      return { outcome: "recovered", manual } as const;
+    const recoveryId = current && pinnedFence(current)?.recoveredByPushId;
+    if (recoveryId) {
+      const manual = await loadGitPushRequest(tx, recoveryId);
+      if (manual?.state !== "succeeded") throw new Error("Missing manual recovery proof");
+      const checkout =
+        manual.origin === "ssh"
+          ? await frozenSshExecution(tx, manual)
+          : pinnedFence(manual)?.checkout;
+      return {
+        outcome: "recovered",
+        manual,
+        sameCheckout: !!checkout && sameSshExecution(pin.checkout, checkout),
+      } as const;
+    }
     const wait = current?.failureCause === "runtime_no_report";
     await rearmEffect(tx, effect.id, {
       predicate: heldLease(effect),
@@ -2701,6 +2697,12 @@ export async function reconcileMissingReport(
   });
 }
 
+/**
+ * Put a leased owner effect back until its push settles, without charging an
+ * attempt. Locks the push row first, the order settlement uses, so a
+ * settlement that commits first is seen here (`settled`) and one that commits
+ * after finds the effect pending and wakes it.
+ */
 export async function deferUntilGitPushSettles(
   db: AppDb,
   effect: TaskEffectRow,
