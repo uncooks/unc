@@ -461,14 +461,14 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
   };
 }
 
-export function createReviewReadyNotificationJob(db: AppDb) {
+export function createReviewReadyNotificationJob(db: AppDb, machine = false) {
   return rowJob(db, {
     name: "review-ready-notification",
     columns: reviewNotifyColumns,
     id: (r) => r.id,
     token: (r) => r.reviewNotifyClaimToken,
     completionOwnerLock: "skip",
-    run: (r, now) => reviewNotifyModule.runReviewNotificationJob(db, r, now),
+    run: (r, now) => reviewNotifyModule.runReviewNotificationJob(db, r, now, machine),
   });
 }
 

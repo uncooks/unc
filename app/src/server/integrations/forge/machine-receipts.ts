@@ -361,7 +361,20 @@ async function serve(db: AppDb, id: string, taskId: string) {
           )
           .for("update")
       : [];
+    // Only undecided work remains tied to the current loop. A revision
+    // replacement cannot win again; disabled access alone is reversible.
+    const [policy] = r.mailboxId
+      ? []
+      : await tx
+          .select({ current: projectLoops.currentRevisionId, deleted: projectLoops.deletedAt })
+          .from(projectLoopRevisions)
+          .innerJoin(projectLoops, eq(projectLoops.id, projectLoopRevisions.loopId))
+          .where(
+            and(eq(projectLoopRevisions.id, r.revisionId), eq(projectLoops.projectId, r.projectId)),
+          )
+          .for("share", { noWait: true });
     const stale =
+      (!r.mailboxId && (!policy || !!policy.deleted || policy.current !== r.revisionId)) ||
       (!!remote && remote.activationEpoch !== r.activation) ||
       !!mail?.drainedAt ||
       state?.phase === "closed" ||

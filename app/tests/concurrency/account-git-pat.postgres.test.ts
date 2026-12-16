@@ -3853,6 +3853,77 @@ describePostgres("account Git PAT authority races", () => {
       expect(f.sends).toHaveLength(sends);
     },
   );
+  it("pinned CI machine wakes an idle compatible peer for request work while CI is blocked", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await f.attempt();
+    f.hooks.denyMr = true;
+    expect(await f.run()).toMatchObject({ retryLastError: "external_cause_blocked", dueAt: null });
+    const runtime = f.compatible;
+    if (!runtime) throw Error("missing peer");
+    const wake = async (id: string, mode: "exact" | "candidate" = "exact") =>
+      (await f.db.execute(sql`select ${machine().demand(id, clock, mode)} as demand`)).rows[0]
+        ?.demand;
+    const other = await createTestRuntime(f.db, { accountId });
+    await f.db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.accountId, accountId));
+    expect(await wake(runtime)).toBe(false);
+    await machine().committed(f.taskId);
+    expect(await wake(runtime, "candidate")).toBe(true);
+    expect(await wake(runtime)).toBe(true);
+    expect(await wake(other.runtimeId)).toBe(false);
+    await f.db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtime));
+    f.hooks.denyMr = false;
+    f.hooks.merged = true;
+    await machine().drain();
+    expect(
+      await writer.query("select id from provider_event_receipts where task_id=$1", [f.taskId]),
+    ).toHaveLength(1);
+  });
+  it("pinned CI machine retires a replaced revision before same-episode catch-up", async () => {
+    const f = await pinnedFixture();
+    const loop = await f.activate();
+    const [box] = await f.db
+      .insert(taskInputMailbox)
+      .values({
+        taskId: f.taskId,
+        deliveryId: randomUUID(),
+        payload: "older",
+        sender: { userId: actorUserId },
+      })
+      .returning();
+    if (!box) throw Error("missing backlog");
+    const fail = async () => {
+      const claim = await f.claim();
+      const { ci } = machine();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+    };
+    await fail();
+    await machine().drain();
+    await f.revise(loop.id);
+    await f.attempt();
+    await fail();
+    await f.db
+      .update(taskInputMailbox)
+      .set({ drainedAt: new Date() })
+      .where(eq(taskInputMailbox.id, box.id));
+    await machine().drain();
+    await machine().drain();
+    const inputs = (await f.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    expect(inputs).toMatchObject([{ payload: "Changed message" }]);
+    expect(await f.db.select().from(resultAttempts)).toMatchObject([
+      { state: "changes_requested" },
+    ]);
+    expect((await f.db.select().from(integrationInbox)).map((i) => i.accessTarget.frozen)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          recipients: [expect.objectContaining({ disposition: "stale" })],
+        }),
+      ]),
+    );
+  });
   it("pinned CI machine retires a superseded push before delivering the next failure", async () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     await f.activate();
@@ -7272,7 +7343,7 @@ describePostgres("account Git PAT authority races", () => {
                 headRepository: { id: "41", fullPath: "team/subgroup/app" },
               });
             if (op.type === "readCommitChecks") {
-              if (gh) return ack(inventory());
+              if (gh) return ack(scenario === "linked-result" ? empty : inventory());
               expect(op).toMatchObject({
                 expectedPullRequestId: "500",
                 pullRequestNumber: 3,
@@ -9396,7 +9467,18 @@ describePostgres("account Git PAT authority races", () => {
                 await import("../helpers/task-review-state");
               const { recomputeTaskEntityFields } =
                 await import("@/server/task-state/entity-recompute");
-              const { maybeNotifyTaskReview } = await import("@/server/engine/review-notify");
+              const { createReviewReadyNotificationJob } =
+                await import("@/server/scheduler/due-work-jobs");
+              const tick = async (now: Date) => {
+                const job = createReviewReadyNotificationJob(db, true);
+                const item = (await job.claim(db, { now, limit: 10 })).find(
+                  (t) => t.row.id === taskId,
+                );
+                if (!item) throw Error("missing reviewer claim");
+                const outcome = await job.run(item);
+                await job.complete(item, outcome);
+                return outcome;
+              };
               machineRead = true;
               const future = new Date(Date.now() + 900000);
               const pending = () =>
@@ -9419,6 +9501,18 @@ describePostgres("account Git PAT authority races", () => {
               await machine().restart();
               expect(await ready()).toBe(false);
               expect(await pending()).toBe(true);
+              const tomorrow = new Date(future.getTime() + 2 * 86400000);
+              for (const now of [future, tomorrow]) {
+                const outcome = await tick(now);
+                expect(outcome).toHaveProperty("next");
+                const [held] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+                expect(held?.reviewNotifyDueAt?.getTime()).toBeGreaterThan(now.getTime());
+                expect(held).toMatchObject({
+                  ciGreenNotifiedAt: null,
+                  reviewNotifyRetryAttempts: 0,
+                  reviewNotifyRetryGaveUpAt: null,
+                });
+              }
               if (!gh)
                 expect((await db.select().from(forgeCiHeadStates))[0]?.prWitnesses).toMatchObject([
                   { prNumber: 3, status: "failed" },
@@ -9429,6 +9523,29 @@ describePostgres("account Git PAT authority races", () => {
               );
               await machine().drain();
               expect(await ready()).toBe(gh);
+              if (gh) {
+                const [anchor] = await db
+                  .select({ at: resultAttemptPublications.createdAt })
+                  .from(resultAttemptPublications)
+                  .where(eq(resultAttemptPublications.taskId, taskId));
+                if (!anchor) throw Error("missing publication");
+                const { REVIEW_RELEASE_GRACE_MS } =
+                  await import("@/server/task-state/review-release-grace");
+                const [phase] = await db
+                  .select()
+                  .from(taskStates)
+                  .where(eq(taskStates.taskId, taskId));
+                if (!phase) throw Error("missing phase");
+                const dwell = new Date(
+                  Math.max(anchor.at.getTime(), phase.phaseChangedAt.getTime()) +
+                    REVIEW_RELEASE_GRACE_MS,
+                );
+                await db
+                  .update(tasks)
+                  .set({ reviewNotifyDueAt: anchor.at })
+                  .where(eq(tasks.id, taskId));
+                expect(await tick(new Date(dwell.getTime() - 1))).toEqual({ next: dwell });
+              }
               red = false;
               await machine().refresh();
               await machine().drain();
@@ -9449,10 +9566,14 @@ describePostgres("account Git PAT authority races", () => {
               status.headSha = source.headSha;
               await pollAgain();
               expect(await ready()).toBe(true);
-              expect(await maybeNotifyTaskReview(db, taskId, future, { machine: true })).toBe(true);
-              expect(await maybeNotifyTaskReview(db, taskId, future, { machine: true })).toBe(
-                false,
-              );
+              await tick(tomorrow);
+              await db.update(tasks).set({ reviewNotifyDueAt: future }).where(eq(tasks.id, taskId));
+              await tick(tomorrow);
+              expect(
+                await writer.query("select id from user_notifications where subject_ref=$1", [
+                  "review:" + taskId,
+                ]),
+              ).toHaveLength(1);
               machineRead = false;
             }
             await archive();

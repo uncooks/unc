@@ -288,7 +288,9 @@ export async function runReviewNotificationJob(
     });
   } catch (error) {
     if (error instanceof ReviewNotificationTaskBusy) return { retryable: "task_owner_busy" };
-    throw error;
+    // A locked readiness hold rolls back the notification, not the scheduler's
+    // retry budget. Settlement may bring the next check forward.
+    if (!machine || !(error instanceof ReviewNotReadyError)) throw error;
   }
   const [current] = await db
     .select({
@@ -323,11 +325,8 @@ export async function runReviewNotificationJob(
   const anchor = Math.max(current.changedAt.getTime(), publication?.createdAt.getTime() ?? 0);
   const dwell = new Date(anchor + REVIEW_RELEASE_GRACE_MS);
   if (dwell > now) return dwell;
-  return (
-    machine
-      ? await db.transaction((tx) => machineReviewReady(tx, task.id, current.changedAt, now))
-      : await readReviewReadiness(db, task.id, current.changedAt, now)
-  )
+  if (machine) return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
+  return (await readReviewReadiness(db, task.id, current.changedAt, now))
     ? { retryable: "review_notification_no_progress" }
     : null;
 }

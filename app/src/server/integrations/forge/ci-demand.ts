@@ -134,6 +134,10 @@ export async function mergeCiHeadDemand(
     input.projectIds.every((id) => current.projectIds.includes(id)) &&
     (!input.prNumber || witness) &&
     (!incoming ||
+      // Verified empty has no outcome receipt. A restart must not replace
+      // its covered dwell with a new trailing-edge demand on every sweep.
+      (current.coveredDemandRevision === current.demandRevision &&
+        (current.provider === "gitlab" ? witness?.status : current.inventoryStatus) === "empty") ||
       pending.some(
         (a) =>
           a.attemptId === incoming.attemptId &&

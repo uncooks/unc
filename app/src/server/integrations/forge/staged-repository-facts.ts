@@ -1,6 +1,6 @@
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
-import { ciReaderAuthority, lockedCiTask } from "./ci-pinned-owners";
+import { ciReaderAuthority, lockedCiOwners, lockedCiTask } from "./ci-pinned-owners";
 import { requestSchema, requestsFor } from "./request-fence";
 import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
@@ -570,10 +570,30 @@ export async function recoverMachineFacts(db: AppDb) {
         return;
       }
       if (m?.state !== "admitted") return;
+      // Resolve the entire frozen set before any enqueue. Reader loss does
+      // not revoke ownership; keep the admitted fact for a later scan.
+      const ready = [];
+      for (const r of m.recipients) {
+        const {
+          owners: [owner],
+          liveWitness,
+          deferred,
+        } = await lockedCiOwners(tx, {
+          accountId: ref.accountId,
+          taskId: r.taskId,
+          headSha: r.sha,
+        });
+        if (!owner && (liveWitness || deferred.length)) {
+          const [same] = await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(and(eq(tasks.id, r.taskId), eq(tasks.remoteId, ref.remoteId)));
+          if (same) return;
+        }
+        if (owner?.pin.remoteId === ref.remoteId) ready.push({ r, owner });
+      }
       await handoffStagedForgeRepositoryFact(tx, ref, row.id, async () => {
-        for (const r of m.recipients) {
-          const owner = await lockedCiTask(tx, r.taskId, r.sha);
-          if (!owner || owner.pin.remoteId !== ref.remoteId) continue;
+        for (const { r, owner } of ready) {
           let live = !!r.pushId && r.pushId === owner.pushId;
           for (const request of r.requests) if (await armRequest(tx, request, true)) live = true;
           if (live)

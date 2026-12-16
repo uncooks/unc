@@ -2145,6 +2145,14 @@ describePostgres("remote webhook transport", () => {
             "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
           );
         await first.query(
+          "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,checks}','\"none\"') where id='installation'",
+        );
+        await recoverMachineFacts(first.db);
+        expect(await work()).toEqual([]);
+        await first.query(
+          "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,checks}','\"read\"') where id='installation'",
+        );
+        await first.query(
           "alter table integration_inbox add constraint no_second check (connection_key<>'forge_machine:request:v1' or task_id<>'" +
             owners[1] +
             "')",

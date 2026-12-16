@@ -748,6 +748,17 @@ export function runtimeRepositoryDemandSql(
         ? sql`(CASE WHEN forge_ci_head_states.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`
         : undefined,
     )}
+    ${
+      pinnedCi
+        ? sql`OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d
+      JOIN integration_inbox i ON i.id=d.inbox_id
+      JOIN task_states st ON st.task_id=i.task_id
+      WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
+        AND st.phase<>'closed' AND d.status='pending'
+        AND ((d.claim_token IS NULL AND d.due_at<=${clock}) OR d.claim_until<=${clock})
+        AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})`
+        : sql``
+    }
     OR ${rowArm("forge_tag_confirmations", STANDARD_DUE, accounts.forgeTagConfirmation, null)}
     OR EXISTS (SELECT 1 FROM ${cleanupRows}
       WHERE ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("project_hook_cleanups", "retry_first_failed_at", "id", now, "demand")}`}
