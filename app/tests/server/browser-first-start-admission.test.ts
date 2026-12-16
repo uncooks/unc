@@ -1,6 +1,9 @@
-import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
+import {
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
-import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import * as commands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
@@ -368,10 +371,44 @@ describe("first-start durable admission", () => {
           }),
         );
         expect(admitted).toMatchObject({ spawned: true, replayed: false });
-        await expect(
-          deferredPostCommitWork.run([], () => executeCanonicalFirstStart(db, pinnedStart)),
-        ).resolves.toMatchObject({ agentId: admitted.agentId, replayed: true });
         expect(send).toHaveBeenCalledOnce();
+        const spawns = () =>
+          db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, pinnedId), eq(taskEffects.effectKind, "runtime_spawn")),
+            );
+        const [spawn] = await spawns();
+        if (!spawn) throw new Error("Missing first start");
+        const lifecycle = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
+          "@/server/engine/lifecycle",
+        );
+        vi.mocked(respawnAgent).mockImplementation(lifecycle.respawnAgent);
+        const sentSpawns: RuntimeCommandBody[] = [];
+        send.mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          if (args[1].type === "SpawnAgent") sentSpawns.push(args[1]);
+          return ack;
+        });
+        await runEffectSweep(db, { effectIds: [spawn.id] });
+        expect(sentSpawns).toMatchObject([
+          {
+            agentId: String(admitted.agentId),
+            gitConfig: {
+              repoUrl: b.repoUrl,
+              verifiedOwner: { repositoryId: "19" },
+              worktree: { parentBranch: "main" },
+            },
+          },
+        ]);
+        await expect(executeCanonicalFirstStart(db, pinnedStart)).resolves.toMatchObject({
+          agentId: admitted.agentId,
+          replayed: true,
+        });
+        await flushBackgroundWork();
+        await runEffectSweep(db, { effectIds: [spawn.id] });
+        expect(sentSpawns).toHaveLength(1);
         expect(await db.select().from(agents).where(eq(agents.id, admitted.agentId))).toMatchObject(
           [
             {
@@ -383,14 +420,7 @@ describe("first-start durable admission", () => {
             },
           ],
         );
-        expect(
-          await db
-            .select()
-            .from(taskEffects)
-            .where(
-              and(eq(taskEffects.taskId, pinnedId), eq(taskEffects.effectKind, "runtime_spawn")),
-            ),
-        ).toHaveLength(1);
+        expect(await spawns()).toHaveLength(1);
       } finally {
         send.mockRestore();
       }

@@ -199,7 +199,7 @@ function ownerForRemote(row: Remote) {
   return { accountId: row.accountId, projectId: row.projectId };
 }
 
-/** Existing work owns its saved base, not the default offered for new selections. */
+/** Pinned execution identity excludes the configured default branch. */
 export function taskRepositoryIdentity(selected: TaskExecutionRepository) {
   if (selected.kind !== "pinned") return selected;
   return { ...selected, remoteDefaultBranch: undefined };
