@@ -82,7 +82,7 @@ export function isTaskExecutionPausedError(error: object): boolean {
  */
 export class RuntimeDrainingError extends CommandNotDispatchedError {
   constructor(readonly runtimeId: string) {
-    super(`Runtime is draining: ${runtimeId}`);
+    super(`Runtime is draining: ${runtimeId}`, { sessionUnavailable: true });
     this.name = "RuntimeDrainingError";
   }
 }

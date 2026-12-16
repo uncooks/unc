@@ -168,7 +168,12 @@ import {
 } from "../helpers/result-probe-runtime";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
-import { acceptRuntimeCommand, wireEnvelopeOf } from "../helpers/runtime-command-mocks";
+import {
+  capturePushWithoutAck,
+  expectFrozenPush,
+  acceptRuntimeCommand,
+  wireEnvelopeOf,
+} from "../helpers/runtime-command-mocks";
 import type {
   CreatePullRequestInput,
   CreatePullRequestResult,
@@ -2314,6 +2319,7 @@ describe("exact Result publication outbox", () => {
     "ssh",
     "refund",
     "takeover",
+    "takeover-lost",
     "resume",
   ])(
     "pinned Result (%s) claims and retries the B code target independently of retained PR blocks",
@@ -2465,8 +2471,8 @@ describe("exact Result publication outbox", () => {
             .update(agents)
             .set({ turnIncarnationId: incarnation })
             .where(eq(agents.id, seeded.coordinator.id));
-        if (mode === "refund" || mode === "takeover") {
-          if (mode === "takeover") {
+        if (mode === "refund" || mode.startsWith("takeover")) {
+          if (mode.startsWith("takeover")) {
             const write = vi.fn();
             vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
               const [counted] = await db.select().from(gitPushRequests);
@@ -2503,10 +2509,26 @@ describe("exact Result publication outbox", () => {
               ),
             );
           vi.mocked(sendRuntimeCommand).mockClear();
+          if (!frozen) throw new Error("Missing frozen Result push");
+          if (mode === "takeover-lost") {
+            const capture = await capturePushWithoutAck(runtimeId);
+            vi.mocked(sendRuntimeCommand).mockImplementation(capture.send);
+            await runPublication(db, taskId);
+            await runPublication(db, taskId);
+            expect(await db.select().from(gitPushRequests)).toMatchObject([
+              { id: frozen.id, state: "awaiting_result", sendAttempts: 1 },
+            ]);
+            expect(capture.frames).toHaveLength(1);
+            expectFrozenPush(capture.frames[0], frozen);
+            return;
+          }
           await runPublication(db, taskId);
+          const retry = vi.mocked(sendRuntimeCommand).mock.calls[0];
+          if (!retry) throw new Error("Missing Result retry");
+          expectFrozenPush(wireEnvelopeOf(retry), frozen);
           const [sent] = await db.select().from(gitPushRequests);
-          expect(sent?.id).toBe(frozen?.id);
-          expect(sent?.command).toEqual(frozen?.command);
+          expect(sent?.id).toBe(frozen.id);
+          expect(sent?.command).toEqual(frozen.command);
           expect(sent).toMatchObject({
             sendAttempts: 1,
             credentialFence: { episode: { failureRevision: 1 } },

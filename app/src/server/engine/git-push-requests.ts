@@ -1751,7 +1751,7 @@ async function driveGitPushInner(
         .update(gitPushRequests)
         .set({
           sendAttempts: current.sendAttempts + 1,
-          // A refunded command keeps its bytes, not the abandoned dispatch admission.
+          // Refunds preserve the command and require fresh dispatch admission.
           credentialFence: pin
             ? {
                 ...pin,
@@ -2274,7 +2274,7 @@ export async function settleGitPush(
           .update(gitPushRequests)
           .set({
             state: outcome.state,
-            // A displaced success changes history, not the owner's need for recovery.
+            // Displaced success preserves the recovery requirement.
             ...(candidatePin && (failureCause === "runtime_no_report" || lateReport)
               ? {
                   credentialFence: {

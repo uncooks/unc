@@ -2378,6 +2378,10 @@ export async function sendCommandWithAckLocal(
       // and ws.send(). This executor is synchronous, so replacement cannot
       // interleave between the server-issued sequence check and dispatch.
       const dispatchAuthority = authorityBySocket.get(ws);
+      if (!isSocketOpen(ws))
+        throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+          sessionUnavailable: true,
+        });
       if (
         isSocketInvalidated(ws) ||
         socketsByRuntimeId.get(runtimeId) !== ws ||

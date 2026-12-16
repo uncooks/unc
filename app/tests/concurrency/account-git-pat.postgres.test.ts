@@ -115,7 +115,13 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  capturePushWithoutAck,
+  expectFrozenPush,
+  wireEnvelopeOf,
+  acceptRuntimeCommand,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { scaffoldTask } from "../helpers/fixtures";
 import { testSignalContext } from "../helpers/runtime-signal";
@@ -1201,7 +1207,19 @@ describePostgres("SSH final permission against repository replacement and signed
     await connectTestRuntime(writer.db, f.runtimeId, { session: f.authority });
   }
 
-  it.each(["local", "relay", "no socket", "no route", "lost ACK"])(
+  const sessionLossModes = [
+    "local",
+    "relay",
+    "no socket",
+    "no route",
+    "lost ACK",
+    "closing",
+    "draining",
+    "relay closing",
+    "relay draining",
+  ];
+
+  it.each(sessionLossModes)(
     "pinned token counts only the automatic send after session loss (%s)",
     async (mode) => {
       const f = await pinnedFixture();
@@ -1209,11 +1227,25 @@ describePostgres("SSH final permission against repository replacement and signed
       const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
       const { effectRetryClock } = await import("../helpers/effect-retry-clock");
       const { socketOwnerTestReplicas } = await import("../helpers/replica");
-      const { sendCommandWithAckLocal, CommandAckLostError } =
-        await import("@/server/runtime/connection");
+      const {
+        sendCommandWithAckLocal,
+        CommandAckLostError,
+        markRuntimeDraining,
+        isRuntimeSocketDraining,
+        stubRuntimeSocketForTests,
+      } = await import("@/server/runtime/connection");
+      const { WebSocket } = await import("ws");
+      const withdraw = mode.endsWith("closing") || mode.endsWith("draining");
+      const socket = stubRuntimeSocketForTests(f.runtimeId);
+      if (!socket) throw new Error("Missing selected socket");
+      const writes = vi.spyOn(socket, "send");
+      const beforeWrite = () => {
+        if (mode.endsWith("closing")) Object.assign(socket, { readyState: WebSocket.CLOSING });
+        if (mode.endsWith("draining")) markRuntimeDraining(f.runtimeId, f.authority.connectionId);
+      };
       const pair =
-        mode === "relay" || mode === "no route"
-          ? await socketOwnerTestReplicas(request.db, f.runtimeId)
+        mode.startsWith("relay") || mode === "no route"
+          ? await socketOwnerTestReplicas(request.db, f.runtimeId, beforeWrite)
           : undefined;
       try {
         if (pair)
@@ -1245,14 +1277,15 @@ describePostgres("SSH final permission against repository replacement and signed
           } as const;
           if (pair) {
             // Keep the advertised socket while another replica wins the durable session.
-            await writer.db
-              .update(runtimes)
-              .set({
-                activeConnectionId: randomUUID(),
-                activeConnectionSeq: f.authority.activeConnectionSeq + 1,
-              })
-              .where(eq(runtimes.id, runtimeId));
-            const router = mode === "relay" ? pair.caller : pair.owner;
+            if (!withdraw)
+              await writer.db
+                .update(runtimes)
+                .set({
+                  activeConnectionId: randomUUID(),
+                  activeConnectionSeq: f.authority.activeConnectionSeq + 1,
+                })
+                .where(eq(runtimes.id, runtimeId));
+            const router = mode === "no route" ? pair.owner : pair.caller;
             await router.send({
               runtimeId,
               message,
@@ -1261,6 +1294,20 @@ describePostgres("SSH final permission against repository replacement and signed
               timeoutMs: 10000,
               requiredCapabilities: ["pinned_push_v1"],
             });
+          } else if (withdraw && dispatchFence) {
+            await sendCommandWithAckLocal(
+              runtimeId,
+              message,
+              10000,
+              [],
+              authority,
+              undefined,
+              (send) =>
+                dispatchFence(() => {
+                  beforeWrite();
+                  send();
+                }),
+            );
           } else if (mode === "no socket") {
             resetRuntimeConnectionsForTests();
             await sendCommandWithAckLocal(
@@ -1290,8 +1337,16 @@ describePostgres("SSH final permission against repository replacement and signed
         });
         expect(sent).toHaveLength(lost ? 1 : 0);
         if (pair) expect(pair.admitted).toHaveLength(0);
-        if (pair || mode === "no socket") await replaceSession(f);
-        atStartBoundary = undefined;
+        expect(writes).not.toHaveBeenCalled();
+        if (mode.endsWith("closing")) expect(socket.readyState).toBe(WebSocket.CLOSING);
+        if (mode.endsWith("draining")) expect(isRuntimeSocketDraining(socket)).toBe(true);
+        if (withdraw || pair || mode === "no socket") await replaceSession(f);
+        const capture = withdraw ? await capturePushWithoutAck(f.runtimeId) : undefined;
+        atStartBoundary = capture
+          ? async (args) => {
+              await capture.send(...args);
+            }
+          : undefined;
         const effectIds = [row.ownerEffectId];
         await runEffectSweep(seed.db, {
           effectIds,
@@ -1300,18 +1355,30 @@ describePostgres("SSH final permission against repository replacement and signed
           now: await effectRetryClock(seed.db, { effectIds }),
         });
         expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
-          state: lost ? "awaiting_result" : "running",
+          state: lost || withdraw ? "awaiting_result" : "running",
           sendAttempts: 1,
           command: row.command,
         });
-        expect(sent).toMatchObject([{ type: "GitPush", pushId: row.id }]);
+        if (capture) {
+          expect(capture.frames).toHaveLength(1);
+          expectFrozenPush(capture.frames[0], row);
+        } else {
+          expect(sent).toMatchObject([{ type: "GitPush", pushId: row.id }]);
+          const calls = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.filter(([, cmd]) => cmd.type === "GitPush");
+          expect(calls).toHaveLength(lost ? 1 : 2);
+          const last = calls.at(-1);
+          if (!last) throw new Error("Missing automatic send");
+          expectFrozenPush(wireEnvelopeOf(last), row);
+        }
       } finally {
         await pair?.close();
       }
     },
   );
 
-  it.each(["current", "displaced", "manual", "takeover"])(
+  it.each(["current", "displaced", "manual", "takeover", "takeover-lost"])(
     "pinned token reached goal holds the same no-report reservation (%s)",
     async (mode) => {
       const f = await pinnedFixture();
@@ -1329,7 +1396,7 @@ describePostgres("SSH final permission against repository replacement and signed
       });
       const current = await resolveTaskState(seed.db, f.taskId);
       if (!current) throw new Error("Missing lifecycle state");
-      if (mode === "takeover") {
+      if (mode.startsWith("takeover")) {
         atStartBoundary = async (args) => {
           await replaceSession(f);
           await physicalBoundary(args, request.db, false);
@@ -1372,11 +1439,29 @@ describePostgres("SSH final permission against repository replacement and signed
         .from(gitPushRequests)
         .where(eq(gitPushRequests.ownerEffectId, effect.id));
       if (!row) throw new Error("Missing goal push");
-      if (mode === "takeover") {
+      if (mode.startsWith("takeover")) {
         expect(row).toMatchObject({ state: "dispatching", sendAttempts: 0 });
         expect(sent).toEqual([]);
+        if (mode === "takeover-lost") {
+          const capture = await capturePushWithoutAck(f.runtimeId);
+          atStartBoundary = async (args) => {
+            await capture.send(...args);
+          };
+          await sweep();
+          await sweep();
+          expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
+            state: "awaiting_result",
+            sendAttempts: 1,
+          });
+          expect(capture.frames).toHaveLength(1);
+          expectFrozenPush(capture.frames[0], row);
+          return;
+        }
         atStartBoundary = undefined;
         await sweep();
+        const retry = vi.mocked(sendRuntimeCommand).mock.calls.at(-1);
+        if (!retry) throw new Error("Missing goal retry");
+        expectFrozenPush(wireEnvelopeOf(retry), row);
         expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
           state: "running",
           sendAttempts: 1,
