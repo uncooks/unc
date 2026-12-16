@@ -5,7 +5,8 @@ import { resolveAgentCommandAttempts } from "@/server/engine/agent-command-attem
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { dispatchManualAgentSpawn } from "@/server/engine/spawn-repair";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -58,6 +59,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
 
 afterEach(() => {
   resetRuntimeConnectionsForTests();
+  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -122,6 +124,7 @@ async function fixture(db: TestDb, withWorker = false) {
     connect,
     input,
     worker: s.worker,
+    accountId: s.accountId,
   };
 }
 
@@ -339,7 +342,15 @@ it.each(["resume", "incarnation", "checkout"])(
           executionGeneration: 5,
           spawnIncarnationId: child.spawnIncarnationId,
         });
+        await db
+          .update(projects)
+          .set({ defaultBranch: "changed-after-conversion" })
+          .where(eq(projects.id, f.input.projectId));
         await sweep(child.id);
+        expect(commands().at(-1)).toMatchObject({
+          type: "SpawnAgent",
+          gitConfig: { worktree: { parentBranch: "replacement" } },
+        });
       }
       await f.start();
       expect(commands().map((c) => c.type)).toEqual([
@@ -384,7 +395,7 @@ it("settles Start with a manual cleanup reason on lost stop ACK even when the ru
     );
     const attempts = await resolveAgentCommandAttempts(db, f.input.taskId, [parent.id]);
     expect(attempts).toMatchObject([{ state: "dead" }]);
-    expect(attempts[0]?.reason).toContain("manually");
+    expect(attempts[0]?.reason).toContain("new task");
     expect(rows.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(0);
     expect(await f.owner()).toMatchObject({
       turnIncarnationId: f.incarnation,
@@ -467,3 +478,47 @@ it.each(["coordinator", "worker", "code target"])(
     }
   },
 );
+
+it("a bound Start waiting for stop ACK does not reserve the last slot ahead of a ready spawn", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const f = await fixture(db);
+    await f.invalidate();
+    await f.connect();
+    await db.update(runtimes).set({ maxAgents: 1 }).where(eq(runtimes.id, f.runtimeId));
+    const later = await scaffoldVerifiedGitTask(db, {
+      accountId: f.accountId,
+      userId: f.input.userId,
+      taskNumber: 2,
+      taskSlug: "ready",
+      withWorker: false,
+      coordinatorState: "unknown",
+    });
+    await db.update(tasks).set({ runtimeId: f.runtimeId }).where(eq(tasks.id, later.taskId));
+    await db
+      .update(agents)
+      .set({ runtimeId: f.runtimeId })
+      .where(eq(agents.id, later.coordinator.id));
+    const sent: ReturnType<typeof commands> = [];
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      sent.push(args[1]);
+      if (args[1].type !== "StopAgent") return ack;
+      await dispatchManualAgentSpawn(db, {
+        taskId: later.taskId,
+        agentId: later.coordinator.id,
+        executionGeneration: 0,
+      });
+      return ack;
+    });
+    await f.start();
+    expect(sent).toMatchObject([
+      { type: "StopAgent", agentId: String(f.agentId) },
+      { type: "SpawnAgent", agentId: String(later.coordinator.id) },
+      { type: "RemoveWorktree" },
+      { type: "PurgeAgentSession" },
+    ]);
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});
