@@ -1334,6 +1334,10 @@ pub const PRUNE_BRANCHES_CHUNK: usize = 1000;
 /// How long a branch stays out of pruning after the last spawn that used it
 /// finished its git phase.
 pub const PRUNE_SPAWN_QUARANTINE: Duration = Duration::from_secs(60 * 60);
+/// Bound on re-reading a chunk's refs after its deletion transaction. With the
+/// budget and one full deletion phase it keeps the command's worst case at
+/// 130 s, inside the control plane's 150 s acknowledgement timeout.
+pub const PRUNE_REREAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct SpawnedBranch {
@@ -1912,7 +1916,7 @@ pub fn prune_branches_chunk(
     }
     // Whatever the child reported, the refs say what happened. An unreadable
     // result counts every deletion of the chunk as failed.
-    let present = present_heads(bare, LOCAL_GIT_TIMEOUT)
+    let present = present_heads(bare, PRUNE_REREAD_TIMEOUT)
         .inspect_err(|error| {
             tracing::warn!(bare = %bare.display(), %error, "branch prune result unreadable")
         })
