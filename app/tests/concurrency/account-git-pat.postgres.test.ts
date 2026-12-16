@@ -1978,7 +1978,7 @@ describePostgres("account Git PAT authority races", () => {
             attempts: expect.arrayContaining([
               { taskId: first.taskId, attemptId: a.attemptId },
               { taskId: other.taskId, attemptId: b.attemptId },
-            ]),
+            ]) as { taskId: string; attemptId: string }[],
           },
         }),
       );
