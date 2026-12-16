@@ -18,6 +18,7 @@ import {
   lockRuntimeEligibilityForTask,
   readTaskRuntimeCandidates,
   type TaskOwnership,
+  taskBaseBranch,
 } from "@/server/engine/runtime-pinning";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import {
@@ -1705,7 +1706,7 @@ async function settleSpawnRequestWithoutChild(
 }
 
 const manualCleanup =
-  "Stop the invalidated execution, remove its worktree and purge its session manually before retrying Start.";
+  "Execution cleanup could not be verified. Create a new task to continue and ask your runtime administrator to check the old process, worktree and session.";
 
 async function invalidationBlock(tx: Tx, agent: typeof agents.$inferSelect) {
   const stop = await invalidatedStartCleanup(tx, agent);
@@ -2070,6 +2071,11 @@ async function convertLeasedSpawnRequest(
                         requestId,
                         restartBudget,
                         recoveryRequestId: effect.id,
+                        // The replacement starts a fresh checkout. Freeze its parent across
+                        // the gap between conversion and the child's first wire dispatch.
+                        ...(replacement?.kind === "git" && !replacement.readOnly
+                          ? { firstStartParentBranch: taskBaseBranch(task, replacement) }
+                          : {}),
                         ...(continueInput === null ? {} : { continueInput }),
                       },
                       runtimeOwner: {
