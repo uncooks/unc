@@ -87,7 +87,7 @@ import {
   setGitPatAccess,
 } from "@/server/git/pat-lifecycle";
 import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-projections";
-import { digest, originalPatAuthority } from "@/server/git/legacy-authority";
+import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { offlineBackfill } from "@/server/git/offline-backfill";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
 import {
@@ -126,8 +126,12 @@ import {
 } from "../helpers/runtime-command-mocks";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { scaffoldTask } from "../helpers/fixtures";
-import { testSignalContext } from "../helpers/runtime-signal";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { TEST_STREAM_EPOCH, testSignalContext } from "../helpers/runtime-signal";
+import {
+  connectTestRuntime,
+  createTestRuntime,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
 import { openTestSecret, sealTestSecret, seedAccount } from "../helpers/secrets";
 
 vi.mock("@/server/runtime/commands", async (original) => {
@@ -325,7 +329,7 @@ describePostgres("SSH final permission against repository replacement and signed
         command.type === "RefuseGitPushCredentialRenewal"
       )
         return ack;
-      if (command.type === "SetGitPushSshPermission") return ack;
+      if (command.type === "SetGitPushSshPermission" || command.type === "SpawnAgent") return ack;
       if (command.type !== "ProviderOp")
         throw new Error(`Unexpected SSH fixture command: ${command.type}`);
       if (command.op.type === "checkUserPushAccess") {
@@ -339,6 +343,10 @@ describePostgres("SSH final permission against repository replacement and signed
       }
       if (command.op.type === "branch_rules") {
         expect(command.repoUrl).toBe(REPO);
+        if (command.op.branch === "maintenance/v1") {
+          expect(command.op.expectedRepositoryId).toBe("41");
+          return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
+        }
         expect(command.op).toMatchObject({ branch: "main", expectedRepositoryId: "41" });
         await atRuleAck?.();
         return { ...ack, result: { ok: true, value: { requiresSignedCommits: true } } };
@@ -392,9 +400,14 @@ describePostgres("SSH final permission against repository replacement and signed
     await env.destroy();
   });
 
-  async function sshFixture(options: { pinUrl?: string; gitProvider?: "github" | "gitlab" } = {}) {
+  async function sshFixture(
+    options: { pinUrl?: string; gitProvider?: "github" | "gitlab"; convert?: true } = {},
+  ) {
     const gitProvider = options.gitProvider ?? "github";
-    const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
+    const s = await scaffoldTask(seed.db, {
+      withWorker: false,
+      coordinatorState: options.convert ? "unknown" : "idle",
+    });
     const instanceId = crypto.randomUUID();
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
     const authority = registerStubRuntimeSocket(runtimeId, [
@@ -414,22 +427,6 @@ describePostgres("SSH final permission against repository replacement and signed
       .where(eq(projects.id, s.projectId));
     await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
     const repoUrl = options.pinUrl ?? REPO;
-    const remote = await seed.db.transaction((tx) =>
-      insertProjectRemote(tx, {
-        accountId: s.accountId,
-        projectId: s.projectId,
-        repoUrl,
-        origin: new URL(repoUrl).origin,
-        gitProvider,
-        forgeRepoId: "41",
-        state: "attached",
-        defaultBranch: "main",
-      }),
-    );
-    await seed.db
-      .update(tasks)
-      .set({ runtimeId, remoteId: remote.id, baseBranch: "main", dirty: true })
-      .where(eq(tasks.id, s.taskId));
     await seed.db
       .update(agents)
       .set({
@@ -452,6 +449,18 @@ describePostgres("SSH final permission against repository replacement and signed
         },
       })
       .where(eq(agents.id, s.coordinator.id));
+    const owner = { accountId: s.accountId, projectId: s.projectId };
+    const repo = { repoUrl, origin: new URL(repoUrl).origin, gitProvider, forgeRepoId: "41" };
+    const remote = options.convert
+      ? await convertCheckout(owner, s.taskId, runtimeId, repo)
+      : await seed.db.transaction((tx) =>
+          insertProjectRemote(tx, { ...owner, ...repo, state: "attached", defaultBranch: "main" }),
+        );
+    if (!options.convert)
+      await seed.db
+        .update(tasks)
+        .set({ runtimeId, remoteId: remote.id, baseBranch: "main", dirty: true })
+        .where(eq(tasks.id, s.taskId));
     const key = await sealTestSecret(
       seed.db,
       s.accountId,
@@ -459,6 +468,39 @@ describePostgres("SSH final permission against repository replacement and signed
       sshKeyBinding(repoUrl),
     );
     return { ...s, runtimeId, authority, instanceId, remote, key };
+  }
+
+  async function convertCheckout(
+    owner: { accountId: string; projectId: string },
+    taskId: string,
+    runtimeId: string,
+    repo: { repoUrl: string; origin: string; gitProvider: string; forgeRepoId: string },
+  ) {
+    await seed.db
+      .update(tasks)
+      .set({ runtimeId, baseBranch: "maintenance/v1", dirty: true })
+      .where(eq(tasks.id, taskId));
+    await seed.db
+      .delete(projectHookReconciles)
+      .where(eq(projectHookReconciles.projectId, owner.projectId));
+    const verifiedAt = new Date().toISOString();
+    const manifest = {
+      snapshotId: "retained",
+      snapshotAt: verifiedAt,
+      projects: [
+        {
+          ...owner,
+          current: { ...repo, verifiedAt, webhookId: null, pat: null },
+          code: [{ ...repo, taskId, defaultBranch: "main", settled: false }],
+        },
+      ],
+    };
+    const { baseline } = await offlineBackfill(seed.db, manifest, { mode: "preflight" });
+    await offlineBackfill(seed.db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    await offlineBackfill(seed.db, manifest, { mode: "verify", baseline });
+    const remote = await originalWebhookRemote(seed.db, owner);
+    if (!remote) throw new Error("Missing converted repository");
+    return remote;
   }
 
   type SshFixture = Awaited<ReturnType<typeof sshFixture>>;
@@ -1427,6 +1469,11 @@ describePostgres("SSH final permission against repository replacement and signed
     "pinned token reached goal holds the same no-report reservation (%s)",
     async (mode) => {
       const f = await pinnedFixture();
+      if (mode === "current")
+        await seed.db
+          .update(tasks)
+          .set({ baseBranch: "maintenance/v1" })
+          .where(eq(tasks.id, f.taskId));
       const { mcpSetTaskProgress } = await import("@/server/engine/goal-tools");
       const { buildMcpSession, mcpTaskState, updateTaskPolicy } =
         await import("../helpers/fixtures");
@@ -1484,6 +1531,7 @@ describePostgres("SSH final permission against repository replacement and signed
         .from(gitPushRequests)
         .where(eq(gitPushRequests.ownerEffectId, effect.id));
       if (!row) throw new Error("Missing goal push");
+      if (mode === "current") expect(row.defaultBranch).toBe("maintenance/v1");
       if (mode.startsWith("takeover")) {
         expect(row).toMatchObject({ state: "dispatching", sendAttempts: 0 });
         expect(sent).toEqual([]);
@@ -1728,6 +1776,126 @@ describePostgres("SSH final permission against repository replacement and signed
     });
     return { ...f, observer };
   }
+
+  it("pinned token resumes a converted custom-base checkout through renewal and landing", async () => {
+    const f = await sshFixture({ convert: true });
+    await createObserver(f, true);
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { respawnAgent } = await import("@/server/engine/lifecycle");
+    const { pushCoordinator } = await import("@/server/engine/push");
+    const { flushBackgroundWork } = await import("@/server/engine/background");
+    await respawnAgent(seed.db, f.coordinator.id);
+    await flushBackgroundWork();
+    const spawn = vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.map(([, cmd]) => cmd)
+      .find((cmd) => cmd.type === "SpawnAgent");
+    expect(spawn?.gitConfig?.worktree).toMatchObject({
+      type: "Branch",
+      branch: "b1",
+      parentBranch: "maintenance/v1",
+    });
+    if (!spawn) throw new Error("Missing resumed coordinator");
+    await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+    await signal(
+      f,
+      runtimeSignalSchema.parse({
+        type: "AgentSpawned",
+        agentId: spawn.agentId,
+        executionGeneration: spawn.executionGeneration,
+        streamEpoch: TEST_STREAM_EPOCH,
+        stateSequence: 1,
+        spawnIncarnationId: spawn.spawnIncarnationId,
+        pid: 1234,
+        turnEpoch: 0,
+        worktreePath: "/w1",
+      }),
+    );
+    const [agent] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
+    expect(agent).toMatchObject({
+      pid: 1234,
+      executionRepo: { defaultBranch: "main" },
+      worktreePath: "/w1",
+      turnIncarnationId: spawn.spawnIncarnationId,
+    });
+    await pushCoordinator(seed.db, f.taskId, f.userId);
+    expect(sent).toHaveLength(1);
+    const command = sent[0];
+    if (command?.type !== "GitPush") throw new Error("Missing manual push");
+    const { pushId } = command;
+    expect(command).toMatchObject({
+      branch: "b1",
+      repoUrl: REPO,
+      pinned: { expectedSpawnIncarnationId: spawn.spawnIncarnationId },
+    });
+    const input = { pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
+    expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
+      true,
+    );
+    await sendGitPushCredentialRenewal(seed.db, input);
+    const row = await loadGitPushRequest(seed.db, pushId);
+    expect(row).toMatchObject({
+      defaultBranch: "maintenance/v1",
+      credentialFence: { generation: { defaultBranch: "maintenance/v1" } },
+      state: "running",
+      renewalCommand: { body: { gitToken: command.gitToken } },
+    });
+    expect(row?.renewalDeliveredAt).toBeInstanceOf(Date);
+    const headSha = "c".repeat(40);
+    await signal(f, { type: "GitPushFinished", branch: "b1", pushId, headSha });
+    const landed = await loadGitPushRequest(seed.db, pushId);
+    if (!landed) throw new Error("Missing push");
+    expect(landed).toMatchObject({ state: "succeeded", defaultBranch: "maintenance/v1", headSha });
+    await applyGitPushOutcome(seed.db, landed);
+    expect(
+      await env.readCommitted(
+        "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
+        [f.taskId],
+      ),
+    ).toMatchObject([
+      { ref_data: { branch: "b1", sha: headSha, repository: { forgeRepoId: "41" } } },
+    ]);
+  });
+
+  it("pinned SSH uses the custom task base through one-shot permission without a grant", async () => {
+    const f = await sshFixture();
+    await seed.db.update(tasks).set({ baseBranch: "maintenance/v1" }).where(eq(tasks.id, f.taskId));
+    const { pushId } = await admit(f);
+    expect(await drive(f, pushId)).toMatchObject({
+      state: "running",
+      defaultBranch: "maintenance/v1",
+    });
+    await startPermission(f, pushId).send();
+    expect(physicalPermissions()).toMatchObject([{ pushId, allowed: true }]);
+  });
+
+  it.each([null, " maintenance/v1", "bad..ref"])(
+    "pinned token rejects an invalid saved task base (%s)",
+    async (baseBranch) => {
+      const f = await pinnedFixture();
+      await seed.db.update(tasks).set({ baseBranch }).where(eq(tasks.id, f.taskId));
+      expect(await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" })).toEqual({
+        started: false,
+        reason: "code_target_repository_mismatch",
+      });
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it("pinned token refuses a task base change after reserving a retained checkout", async () => {
+    const f = await pinnedFixture();
+    await seed.db.update(tasks).set({ baseBranch: "maintenance/v1" }).where(eq(tasks.id, f.taskId));
+    const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
+    if (!start.started) throw new Error(start.reason);
+    expect(await loadGitPushRequest(seed.db, start.pushId)).toMatchObject({
+      defaultBranch: "maintenance/v1",
+    });
+    await writer.db.update(tasks).set({ baseBranch: "main" }).where(eq(tasks.id, f.taskId));
+    expect(
+      await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } }),
+    ).toMatchObject({ state: "failed" });
+    expect(sent).toEqual([]);
+  });
 
   async function savePinnedDefault(f: SshFixture) {
     const api = settingsCaller(writer.db, f.userId);

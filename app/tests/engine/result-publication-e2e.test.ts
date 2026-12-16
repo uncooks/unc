@@ -2362,7 +2362,7 @@ describe("exact Result publication outbox", () => {
               gitProvider: "github",
               repoUrl,
               effectiveRepoUrl: repoUrl,
-              defaultBranch: "main",
+              defaultBranch: mode === "resume" ? "legacy-default" : "main",
               readOnly: false,
               verifiedOwner: { provider: "github", forgeOrigin: origin, repositoryId: "7" },
             },
@@ -2546,7 +2546,11 @@ describe("exact Result publication outbox", () => {
           .from(gitPushRequests)
           .where(eq(gitPushRequests.ownerEffectId, pending.id));
         const row = must(request, "push");
-        expect(row).toMatchObject({ state: "running", credentialIdentity: { key } });
+        expect(row).toMatchObject({
+          state: "running",
+          defaultBranch: "main",
+          credentialIdentity: { key },
+        });
         if (mode === "resume")
           expect(row.command).toMatchObject({
             pinned: { expectedSpawnIncarnationId: incarnation },

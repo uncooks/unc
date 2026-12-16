@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
 import { credentialAccounts, users } from "@/server/db/schema";
 import {
@@ -419,6 +420,16 @@ async function frozenSshExecution(
   return parsed.success ? parsed.data : null;
 }
 
+// A retained writable checkout can record the project default at launch while
+// the task pin names the custom base actually used for its worktree.
+function checkoutBase(task: TaskRow, snapshotDefault: string): string | null {
+  if (task.remoteId === null) return snapshotDefault;
+  const base = normalizeBranchName(task.baseBranch);
+  if (!base.ok || !base.value || base.value !== task.baseBranch) return null;
+  if (task.codeTarget && task.codeTarget.baseBranch !== base.value) return null;
+  return base.value;
+}
+
 async function checkoutOwnerMatches(
   db: AppDbOrTx,
   row: SshPushRow,
@@ -459,7 +470,7 @@ async function checkoutOwnerMatches(
     !current ||
     current.snapshot.repoUrl !== row.repoUrl ||
     current.snapshot.gitProvider !== row.gitProvider ||
-    current.snapshot.defaultBranch !== row.defaultBranch ||
+    checkoutBase(task, current.snapshot.defaultBranch) !== row.defaultBranch ||
     current.execution.verifiedOwner.repositoryId !== row.forgeRepoId ||
     !sameSshExecution(frozen, current.execution) ||
     (options.sentExecution && !sameSshExecution(frozen, options.sentExecution))
@@ -495,10 +506,7 @@ async function checkoutOwnerMatches(
   );
   if (
     !route ||
-    (options.tokenCheckout &&
-      (!route.remoteId ||
-        route.repoUrl !== row.repoUrl ||
-        task.baseBranch !== row.defaultBranch)) ||
+    (options.tokenCheckout && (!route.remoteId || route.repoUrl !== row.repoUrl)) ||
     route.gitProvider !== row.gitProvider ||
     (!options.sshCheckoutOnly && route.conflicted)
   )
@@ -529,7 +537,7 @@ async function checkoutOwnerMatches(
   const policy = { ...route, projectId: row.projectId };
   const problem =
     (await readSshSignedCommitProblem(db, policy)) ??
-    (options.tokenCheckout && route.defaultBranch !== row.defaultBranch
+    (route.remoteId !== null && route.defaultBranch !== row.defaultBranch
       ? await readSshSignedCommitProblem(db, { ...policy, defaultBranch: row.defaultBranch })
       : undefined);
   if (problem) {
@@ -794,6 +802,8 @@ export async function insertGitPushRequest(
   )
     return "code_target_repository_mismatch";
   const repo = ssh?.snapshot ?? requireRepo(input.project);
+  const defaultBranch = checkoutBase(task, repo.defaultBranch);
+  if (defaultBranch === null) return "code_target_repository_mismatch";
   const owner = {
     id: input.pushId,
     ownerEffectId: input.ownerEffectId,
@@ -803,7 +813,7 @@ export async function insertGitPushRequest(
     coordinatorAgentId: input.coordinator.id,
     repoUrl: repo.repoUrl,
     gitProvider: repo.gitProvider,
-    defaultBranch: repo.defaultBranch,
+    defaultBranch,
     branch: input.coordinator.branchName,
     codeTargetEpoch: task.codeTarget ? task.codeTargetEpoch : null,
     forgeRepoId:
