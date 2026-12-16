@@ -3582,9 +3582,11 @@ describePostgres("account Git PAT authority races", () => {
                 });
                 expect(await failures()).toEqual(before);
                 if (!control) goal = await installReachedOwner();
-              } finally {
-                clock.restore();
                 retry.release();
+                await Promise.allSettled([attempt]);
+              } finally {
+                retry.release();
+                clock.restore();
               }
             } else if (!control) goal = await installReachedOwner();
             if (goal && settled)
