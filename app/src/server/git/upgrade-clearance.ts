@@ -66,7 +66,7 @@ async function evidence(tx: Tx, input?: BootInput) {
         proof.until <= proof.at + GIT_PAT_PROOF_TTL_MS,
     );
     for (const u of c.inventory.uses.filter((u) => u.id === scan.id))
-      ensure(u.valid && (u.kind !== null || proof.seen.includes(u.route)));
+      ensure(u.valid && proof.seen.includes(u.route));
     until = Math.min(until, proof.until);
   }
   ensure(live.attachments.every((r) => !r.marker));

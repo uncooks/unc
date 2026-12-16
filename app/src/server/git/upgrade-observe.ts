@@ -18,6 +18,7 @@ import {
   checkpoint,
   checkCustody,
   saveCheckpoint,
+  UPGRADE_CONCURRENCY,
   type Clearance,
   type ScanAttempt,
 } from "./upgrade-checkpoint";
@@ -177,9 +178,8 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
     await saveCheckpoint(tx, c);
     return;
   }
-  // A replacement may recover a pending route only with a positive match.
-  // Keep the older waiter itself until its authenticated drain settles.
-  for (const old of c.pending.filter((p) => p.id === id)) lose(c, old);
+  // The pending waiter blocks handoff, but replacement alone is not loss.
+  for (const old of c.pending) if (old.id === id) old.replaced = true;
   requireEvidence(o.provider !== "github_app" || base.issuer, "missing App issuer", id);
   const auth = await credential(tx, o);
   const uses = c.inventory.uses.filter((u) => u.id === id);
@@ -208,6 +208,23 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
 }
 
 type Reservation = NonNullable<Awaited<ReturnType<typeof reserve>>>;
+
+// Native scans issue sequential reads. PATs share these same slots per
+// repository, not per batch. A caller timeout does not free an active slot.
+let available = UPGRADE_CONCURRENCY;
+const waiting: (() => void)[] = [];
+async function admit<T>(read: () => Promise<T>): Promise<T> {
+  if (available) available--;
+  else await new Promise<void>((resolve) => waiting.push(resolve));
+  try {
+    return await read();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else available++;
+  }
+}
+
 async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
   let accounted = true;
   let complete = false;
@@ -267,13 +284,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
       });
       rows = observations;
       accounted = true;
-      complete = uses.every((u) =>
-        o.candidates.some(
-          (r) =>
-            r.id === u.route &&
-            rows.some((v) => matchesRepositoryRoute(r, v) && r.forgeRepoId === v.repoId),
-        ),
-      );
+      complete = true;
     } else {
       limit(o.expires === null ? null : new Date(o.expires).toISOString());
       await withMaintenanceRead(
@@ -345,6 +356,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
             );
             enumerate();
             const result = await verifyPatRepositories(db, {
+              admit,
               accountId,
               token,
               gitProvider: config.provider,
@@ -387,7 +399,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
 // may earn credit; replaced replies can still add a veto before handoff.
 async function settle(
   tx: Tx,
-  { p, o, run }: Reservation,
+  { p, o, run, uses }: Reservation,
   result: Awaited<ReturnType<typeof collect>>,
 ) {
   await serializeUpgrade(tx);
@@ -426,6 +438,7 @@ async function settle(
     !pending.replaced &&
     result.accounted &&
     result.complete &&
+    uses.every((u) => seen.includes(u.route)) &&
     !scan.conflicts.length &&
     at >= p.at &&
     at < p.until &&
@@ -447,7 +460,10 @@ async function settle(
 export async function scanObserver(db: AppDb, id: string, renew: boolean) {
   const job = await db.transaction((tx) => reserve(tx, id, renew));
   if (!job) return;
-  const result = collect(db, job).then((r) => db.transaction((tx) => settle(tx, job, r)));
+  const read = () => collect(db, job);
+  const result = (job.auth.provider === "git_pat" ? read() : admit(read)).then((r) =>
+    db.transaction((tx) => settle(tx, job, r)),
+  );
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([

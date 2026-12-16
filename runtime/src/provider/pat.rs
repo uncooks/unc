@@ -204,15 +204,20 @@ fn observed_repository(
     })
 }
 
-pub(super) fn direct_gitlab_observation(
+pub(super) fn gitlab_observation(
     t: &Transport,
     project: &Value,
+    strict: bool,
 ) -> Proof<Option<RepositoryObservation>> {
-    let access = &project["permissions"]["project_access"];
-    if access.is_null() || access["access_level"] == 0 {
-        return Ok(None);
+    // Held inventories also attest routes reached via group membership.
+    // The held page checks direct membership classification independently.
+    if !strict {
+        let access = &project["permissions"]["project_access"];
+        if access.is_null() || access["access_level"] == 0 {
+            return Ok(None);
+        }
+        access["access_level"].as_u64().ok_or(Denial::Unverified)?;
     }
-    access["access_level"].as_u64().ok_or(Denial::Unverified)?;
     observed_repository(t, project, "web_url", "path_with_namespace", true).map(Some)
 }
 

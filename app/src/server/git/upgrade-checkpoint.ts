@@ -298,6 +298,8 @@ export async function serializeUpgrade(tx: Tx) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('git_upgrade_clearance',0))`);
 }
 
+export const UPGRADE_CONCURRENCY = 4;
+
 export async function boundedReads<T>(work: T[], read: (input: T) => Promise<void>) {
   let next = 0;
   const lane = async () => {
@@ -306,5 +308,5 @@ export async function boundedReads<T>(work: T[], read: (input: T) => Promise<voi
       if (item !== undefined) await read(item);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(work.length, 4) }, lane));
+  await Promise.all(Array.from({ length: Math.min(work.length, UPGRADE_CONCURRENCY) }, lane));
 }

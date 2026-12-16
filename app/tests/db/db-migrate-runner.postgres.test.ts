@@ -7,9 +7,11 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import type { AppDb } from "@/server/db/client";
 import * as clock from "@/server/git/observer-inventory";
-import { sealTestSecret } from "../helpers/secrets";
+import { sealTestSecret, unverifiedPat } from "../helpers/secrets";
+import * as patVerification from "@/server/git/pat-verification";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import { gitTokenBinding, gitTransportTokenBinding } from "@/lib/sealed-secret";
-import { putSealedSecret } from "@/server/kbs/secrets-store";
+import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import * as minters from "@/server/git/forge-token-minter";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
@@ -567,6 +569,94 @@ describePostgres("migration runner", () => {
     setTestDb(null);
   }
 
+  it("shares four runtime reads across concurrent account PAT inventories", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "pat-batches" });
+    for (let i = 1; i <= 4; i++) {
+      const pat = unverifiedPat(accountId);
+      const config = { ...pat.config, provider: "github" as const, origin: "https://github.com" };
+      await db.insert(accountIntegrations).values({ ...pat, config, displayName: "PAT " + i });
+      const slot = {
+        accountId,
+        scope: "account" as const,
+        scopeId: pat.id,
+        name: SECRET_NAMES.gitPatToken,
+      };
+      await putSealedSecret(db, {
+        ...slot,
+        ...(await sealTestSecret(db, accountId, "github-token-" + i)),
+      });
+      const stored = await getEnvelopeWithIdentity(db, slot, { exactTimestamp: true });
+      if (!stored) throw new Error("Missing PAT");
+      const coverage = Array.from({ length: 4 }, (_, n) => {
+        const forgeRepoId = String(10 * i + n);
+        const { repoUrl, repoUrlKey } = repositoryCoordinates(
+          "https://github.com/o/r" + forgeRepoId,
+        );
+        return { repoUrl, repoUrlKey, forgeRepoId, verifiedAt: new Date().toISOString() };
+      });
+      await db
+        .update(accountIntegrations)
+        .set({
+          config: {
+            ...config,
+            verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+          },
+          coverage,
+        })
+        .where(eq(accountIntegrations.id, pat.id));
+    }
+    await runMigrations({ databaseUrl });
+    const baseline = await checkUpgrade(db);
+    boot(baseline.run);
+    const start = await db.transaction(observerClock);
+    let at = start;
+    vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
+    // Let all four inventories request their first batch together.
+    const ready = Promise.withResolvers<boolean>();
+    let jobs = 0;
+    const verify = patVerification.verifyPatRepositories;
+    vi.spyOn(patVerification, "verifyPatRepositories").mockImplementation(async (...args) => {
+      if (++jobs === 4) ready.resolve(true);
+      await ready.promise;
+      return verify(...args);
+    });
+    let active = 0;
+    let peak = 0;
+    let wave = Promise.withResolvers<boolean>();
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+      .mockImplementation(async function (this: RuntimeGitProvider, id) {
+        peak = Math.max(peak, ++active);
+        const wait = wave.promise;
+        if (active % 4 === 0) {
+          at += 17000;
+          wave.resolve(true);
+          wave = Promise.withResolvers<boolean>();
+        }
+        await wait;
+        active--;
+        return {
+          repoId: id ?? "",
+          repoUrl: this.repository.repoUrl,
+          gitProvider: this.repository.provider,
+          owner: { login: "private-owner", userId: "1", email: null },
+          expiresAt: null,
+          membershipExpiresAt: null,
+        };
+      });
+    try {
+      await mounted(db);
+      expect(probe).toHaveBeenCalledTimes(16);
+      expect(peak).toBe(4);
+      expect(at - start).toBe(68000);
+      expect((await participant(db))?.until).toBe(start + 120000);
+    } finally {
+      resetBoot();
+    }
+  }, 120000);
+
   it.each(["pat", "shared bot"])(
     "overlaps 13 colliding %s reads and 25 signing probes through the startup renewal point",
     async (mode) => {
@@ -670,7 +760,11 @@ describePostgres("migration runner", () => {
           memberships,
           paginationComplete: true,
           writeEvidence: { canPush: true, tokenExpiresAt: null },
-          repositoryObservations: [],
+          repositoryObservations: ["900", ...(native ? ids : [])].map((repoId) => ({
+            repoId,
+            gitProvider: "gitlab" as const,
+            repoUrl: "https://forge.example/o/" + (repoId === "900" ? "policy" : "r" + repoId),
+          })),
         });
       let required: boolean | null = false;
       const rules = vi
@@ -773,8 +867,15 @@ describePostgres("migration runner", () => {
     120000,
   );
 
-  it.each(["conflict first", "conflict last", "lost", "stale success"])(
-    "accounts for ungranted routes across replacement: %s",
+  it.each([
+    "conflict first",
+    "conflict last",
+    "lost",
+    "stale success",
+    "accounted refusal",
+    "group grant",
+  ])(
+    "accounts for attached routes across replacement: %s",
     async (order) => {
       await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
       const db = drizzle({ client: appPool, relations: appRelations });
@@ -793,7 +894,11 @@ describePostgres("migration runner", () => {
           defaultBranch: "main",
         }),
       );
-      await seedGitlabBot(db, { accountId, memberships: [], grants: [] });
+      const granted = order === "group grant";
+      const memberships = granted
+        ? [{ kind: "group" as const, path: "o", accessLevel: 40, membershipExpiresAt: null }]
+        : [];
+      await seedGitlabBot(db, { accountId, memberships, grants: granted ? ["ungranted"] : [] });
       await runMigrations({ databaseUrl });
       const baseline = await checkUpgrade(db);
       boot(baseline.run);
@@ -806,7 +911,7 @@ describePostgres("migration runner", () => {
         tokenExpiresAt: null,
       });
       const list = (id?: string) => ({
-        memberships: [],
+        memberships,
         paginationComplete: true as const,
         writeEvidence: { canPush: true, tokenExpiresAt: null },
         repositoryObservations: id ? [{ repoId: id, repoUrl, gitProvider: "gitlab" as const }] : [],
@@ -817,6 +922,15 @@ describePostgres("migration runner", () => {
       const journal = () => db.transaction((tx) => checkpoint(tx, baseline));
       try {
         await mounted(db);
+        if (granted) {
+          expect((await journal()).scans[0]?.proof).toBeNull();
+          expect(await participant(db)).toBeNull();
+          read.mockResolvedValueOnce(list("42"));
+          await mounted(db);
+          expect((await journal()).scans[0]?.proof?.seen).toEqual([route.id]);
+          expect(await participant(db)).not.toBeNull();
+          return;
+        }
         expect(await participant(db)).not.toBeNull();
         at += 120000;
         const sent = Promise.withResolvers<boolean>();
@@ -831,6 +945,22 @@ describePostgres("migration runner", () => {
         const old = mounted(db);
         await sent.promise;
         at += 121000;
+        if (order === "accounted refusal") {
+          await mounted(db);
+          expect(await participant(db)).toBeNull();
+          expect((await journal()).scans[0]?.unknown).toEqual([]);
+          original.resolve({
+            denied: "transient",
+            observationsAccounted: true,
+            repositoryObservations: [],
+          });
+          await old;
+          expect(await participant(db)).not.toBeNull();
+          at += 120000;
+          await mounted(db);
+          expect(await participant(db)).not.toBeNull();
+          return;
+        }
         if (order === "conflict first") {
           const started = Promise.withResolvers<boolean>();
           const retry = Promise.withResolvers<ReturnType<typeof list>>();

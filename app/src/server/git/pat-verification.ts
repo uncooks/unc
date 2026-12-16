@@ -217,6 +217,7 @@ export async function verifyPatRepositories(
     origin: string;
     repositories: readonly Repository[];
     held?: HeldPath[];
+    admit?: <T>(read: () => Promise<T>) => Promise<T>;
     retained?: Coverage;
     expected?: { repoUrlKey: string; forgeRepoId: string };
     refresh?: { knownTokenExpiry: string | null };
@@ -249,10 +250,10 @@ export async function verifyPatRepositories(
       break;
     }
     const batch = await Promise.all(
-      input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => ({
-        repo,
-        result: await verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey)),
-      })),
+      input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => {
+        const read = () => verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey));
+        return { repo, result: await (input.admit ? input.admit(read) : read()) };
+      }),
     );
     for (const { repo, result } of batch) {
       const expectedId = expectedIds.get(repo.repoUrlKey);
