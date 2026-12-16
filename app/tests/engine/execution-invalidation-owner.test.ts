@@ -13,6 +13,8 @@ import {
   agents,
   events,
   projects,
+  roles,
+  projectLinks,
   runtimes,
   taskEffects,
   tasks,
@@ -64,9 +66,52 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function fixture(db: TestDb, withWorker = false) {
-  const s = await scaffoldVerifiedGitTask(db, { withWorker, workerState: "unknown" });
-  const agentId = s.coordinator.id;
+async function fixture(db: TestDb, options: { withWorker?: boolean; scoped?: boolean } = {}) {
+  const { withWorker = false, scoped = false } = options;
+  const s = await scaffoldVerifiedGitTask(db, {
+    withWorker: withWorker || scoped,
+    workerState: "unknown",
+  });
+  const agentId = scoped ? must(s.worker, "scoped worker").id : s.coordinator.id;
+  const executionProjectId = scoped ? crypto.randomUUID() : s.projectId;
+  if (scoped) {
+    await db.insert(projects).values({
+      id: executionProjectId,
+      accountId: s.accountId,
+      slug: "scope",
+      repoUrl: "https://github.com/o/scope",
+      gitProvider: "github",
+      defaultBranch: "main",
+      forgeRepoId: "432",
+    });
+    await db.insert(projectLinks).values({
+      id: crypto.randomUUID(),
+      accountId: s.accountId,
+      sourceProjectId: s.projectId,
+      targetProjectId: executionProjectId,
+    });
+    await db
+      .update(roles)
+      .set({ scopeProjectId: executionProjectId })
+      .where(eq(roles.id, s.workerRoleId));
+    const task = must((await db.select().from(tasks).where(eq(tasks.id, s.taskId)))[0], "task");
+    const { snapshot } = await resolveNewAgentExecutionTarget(
+      db,
+      s.projectId,
+      s.workerRoleId,
+      task.deliveryCode,
+      task,
+    );
+    expect(snapshot).toMatchObject({
+      kind: "git",
+      readOnly: true,
+      verifiedOwner: { repositoryId: "432" },
+    });
+    await db
+      .update(agents)
+      .set({ executionProjectId, executionRepo: snapshot })
+      .where(eq(agents.id, agentId));
+  }
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   const connect = async () => {
     const session = registerStubRuntimeSocket(runtimeId);
@@ -94,8 +139,8 @@ async function fixture(db: TestDb, withWorker = false) {
     await db
       .update(projects)
       .set({ defaultBranch: "replacement" })
-      .where(eq(projects.id, s.projectId));
-    await invalidateAgentExecutionTargets(db, { executionProjectId: s.projectId });
+      .where(eq(projects.id, executionProjectId));
+    await invalidateAgentExecutionTargets(db, { executionProjectId });
   };
   const input = {
     taskId: s.taskId,
@@ -289,12 +334,12 @@ it.each(["pending", "succeeded"])(
   },
 );
 
-it.each(["resume", "incarnation", "checkout"])(
+it.each(["resume", "incarnation", "checkout", "revoked"])(
   "the original deferred browser request checks its cleanup and checkout on sweep: %s",
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await fixture(db);
+      const f = await fixture(db, { scoped: mode === "revoked" });
       await f.invalidate();
       await f.start();
       await f.start();
@@ -309,6 +354,8 @@ it.each(["resume", "incarnation", "checkout"])(
         worktreePath: "/old",
       });
       expect(commands()).toEqual([]);
+      if (mode === "revoked")
+        await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, f.input.projectId));
       await f.connect();
       await requireExecutionInvalidationTeardown(db, await f.owner());
       if (mode === "incarnation")
@@ -332,6 +379,7 @@ it.each(["resume", "incarnation", "checkout"])(
       expect(requests).toMatchObject([{ id: parent.id, state: "succeeded" }]);
       const children = rows.filter((e) => e.effectKind === "runtime_spawn");
       if (mode !== "resume") {
+        if (mode === "revoked") expect(requests[0]?.lastError).toContain("checkout");
         expect(children).toHaveLength(0);
         expect(await f.owner()).toEqual(before);
       } else {
@@ -413,7 +461,7 @@ it.each(["coordinator", "worker", "code target"])(
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await fixture(db, mode === "worker");
+      const f = await fixture(db, { withWorker: mode === "worker" });
       const { taskId } = f.input;
       if (mode === "code target") {
         const { task, target } = await installTestCodeTarget(db, taskId);
