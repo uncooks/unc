@@ -94,6 +94,16 @@ export async function readForgeMutationOrigin(
     : { refused: "ambiguous_owner" };
 }
 
+function scalarStagingProject(subject?: typeof integrationSubjects.$inferSelect) {
+  const marker = subject?.winningContent?.stagingAuthority;
+  return marker &&
+    typeof marker === "object" &&
+    !Array.isArray(marker) &&
+    typeof marker.projectId === "string"
+    ? marker.projectId
+    : null;
+}
+
 /** A mutation's prose cannot re-designate an already selected subject. */
 export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<string | null> {
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
@@ -161,5 +171,5 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
     .limit(1);
   const selected = admittedOriginal?.destination ?? admittedOriginal?.selected;
   if (selected) return selected;
-  return stagingProject(subject);
+  return scalarStagingProject(subject);
 }
