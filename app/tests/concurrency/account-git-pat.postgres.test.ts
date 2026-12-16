@@ -1338,13 +1338,37 @@ describePostgres("account Git PAT authority races", () => {
     const data: Partial<typeof f.data> = { ...f.data };
     delete data.providerId;
     await f.db.update(artifacts).set({ refData: data }).where(eq(artifacts.id, f.artifactId));
-    expect(await f.run()).toMatchObject({
+    expect(await f.job.claim(f.id, clock)).toBeNull();
+    expect(await f.read()).toMatchObject({
       generation: 0,
       inventoryStatus: null,
       coveredDemandRevision: null,
       dueAt: expect.any(Date) as Date,
     });
     expect(f.sends).toHaveLength(0);
+
+    const live = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const attempt = await live.attempt();
+    expect(await live.run()).toMatchObject({ inventoryStatus: "passed", dueAt: null });
+    expect(live.mrReads).toEqual([8]);
+    expect(live.sends).toEqual(["getPullRequestTarget", "readCommitChecks"]);
+    expect(await attempt.ready()).toBe(true);
+    expect(await f.pr()).not.toHaveProperty("ci_build");
+    expect(
+      await f.db.transaction((tx) =>
+        readPinnedArtifactCi(tx, {
+          taskId: f.taskId,
+          artifactId: f.artifactId,
+          sha,
+          anchor: new Date(0),
+          now: clock,
+        }),
+      ),
+    ).toBe(false);
+    await f.db.update(artifacts).set({ refData: f.data }).where(eq(artifacts.id, f.artifactId));
+    await f.job.rearm(f.id);
+    expect(await live.run()).toMatchObject({ inventoryStatus: "passed", dueAt: null });
+    expect(live.mrReads).toEqual([8, 7, 8]);
   });
 
   it("pinned CI retains suppression until verified same-slot replacement and retries only the DB save", async () => {
@@ -1481,6 +1505,121 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.run()).toMatchObject({ generation: 2 });
     expect(await f.db.select().from(integrationInbox)).toHaveLength(2);
   });
+  it.each([
+    ["github", false],
+    ["gitlab", false],
+    ["github", true],
+  ] as const)(
+    "pinned CI resumes only the retained current attempt on covered %s inventory (stale: %s)",
+    async (provider, stale) => {
+      const first = await pinnedFixture(provider);
+      const a = await first.attempt();
+      const other = await pinnedFixture(provider, { otherToken: true });
+      const b = await other.attempt();
+      const { row } = await snapshot(first.baseline.integrationId);
+      await first.db
+        .update(accountIntegrations)
+        .set({
+          config: {
+            ...gitPatConfigSchema.parse(row?.config),
+            expiresAt: new Date(0).toISOString(),
+          },
+        })
+        .where(eq(accountIntegrations.id, first.baseline.integrationId));
+      const pass = await other.run();
+      expect(pass).toMatchObject({ generation: 1, inventoryStatus: "passed", dueAt: null });
+      expect(pass.pendingAttempts.map((p) => p.attemptId)).toEqual([a.attemptId]);
+      expect(await b.ready()).toBe(true);
+      if (stale)
+        await first.db
+          .update(resultAttempts)
+          .set({ state: "changes_requested" })
+          .where(eq(resultAttempts.id, a.attemptId));
+      await replaceGitPat(first.db, {
+        ...first.baseline,
+        token: await sign("fresh-pat", provider === "github" ? ORIGIN : GITLAB_ORIGIN),
+      });
+      await first.job.rearm(first.id);
+      if (stale) {
+        expect(await first.job.claim(first.id, clock)).toBeNull();
+        expect(await first.db.select().from(integrationInbox)).toHaveLength(1);
+        expect(await a.ready()).toBe(false);
+        return;
+      }
+      expect(await first.run()).toMatchObject({
+        generation: 2,
+        inventoryStatus: "passed",
+        pendingAttempts: [],
+        dueAt: null,
+        demandRevision: pass.demandRevision,
+      });
+      expect(await a.ready()).toBe(true);
+      await first.job.rearm(first.id);
+      expect(await first.job.claim(first.id, clock)).toBeNull();
+      const receipts = await first.db.select().from(integrationInbox);
+      expect(receipts).toHaveLength(2);
+      expect(receipts.map((r) => r.payload)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            settlement: {
+              headStateId: first.id,
+              generation: 1,
+              attempts: [{ taskId: other.taskId, attemptId: b.attemptId }],
+            },
+          }),
+          expect.objectContaining({
+            settlement: {
+              headStateId: first.id,
+              generation: 2,
+              attempts: [{ taskId: first.taskId, attemptId: a.attemptId }],
+            },
+          }),
+        ]),
+      );
+      await a.request();
+      await b.request();
+      expect(await other.run()).toMatchObject({ generation: 2, pendingAttempts: [], dueAt: null });
+      expect(await first.db.select().from(integrationInbox)).toHaveLength(2);
+    },
+  );
+
+  it("pinned CI cannot use a sibling MR's pipeline to cover lagging evidence", async () => {
+    const first = await pinnedFixture("gitlab");
+    const a = await first.attempt();
+    const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const b = await other.attempt();
+    const pipeline = (id: string) => {
+      const result = inventory();
+      return { ...result, items: result.items.map((item) => ({ ...item, kind: "pipeline", id })) };
+    };
+    await first.db
+      .update(artifacts)
+      .set({ refData: { ...first.data, ciRun: { pipelineId: 12, jobs: {} } } })
+      .where(eq(artifacts.id, first.artifactId));
+    other.replies.push(pipeline("11"), pipeline("13"), pipeline("12"), pipeline("13"));
+    const lag = await other.run();
+    expect(lag).toMatchObject({
+      coveredDemandRevision: null,
+      inventoryStatus: "unknown",
+      generation: 0,
+      dueAt: expect.any(Date) as Date,
+      prWitnesses: [],
+    });
+    expect(lag.pendingAttempts).toHaveLength(2);
+    expect(await a.ready()).toBe(false);
+    expect(await b.ready()).toBe(false);
+    expect(await first.db.select().from(integrationInbox)).toHaveLength(0);
+    expect(await other.run()).toMatchObject({
+      inventoryStatus: "passed",
+      generation: 1,
+      pendingAttempts: [],
+      dueAt: null,
+    });
+    expect(other.mrReads).toEqual([7, 8, 7, 8]);
+    expect(await a.ready()).toBe(true);
+    expect(await b.ready()).toBe(true);
+  });
+
   it("pinned CI restores missing MR coverage after another project settles the SHA", async () => {
     const first = await pinnedFixture("gitlab");
     const a = await first.attempt();

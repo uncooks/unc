@@ -120,7 +120,7 @@ export async function mergeCiHeadDemand(
   if (
     incoming &&
     !pending.some((attempt) => attempt.attemptId === incoming.attemptId) &&
-    !(await hasSettledAttempt(tx, current, incoming))
+    !(await hasSettledAttempt(tx, current, incoming, lane))
   ) {
     // Never evict an undecided submitted attempt: refusal rolls back the submitting transaction.
     if (pending.length >= CI_PENDING_ATTEMPTS_MAX)
@@ -200,6 +200,7 @@ async function hasSettledAttempt(
   tx: Tx,
   current: typeof forgeCiHeadStates.$inferSelect,
   incoming: NonNullable<ForgeCiDemand["pendingAttempt"]>,
+  lane: "scalar" | "pinned",
 ): Promise<boolean> {
   if (current.generation === 0) return false;
   const rows = await tx
@@ -209,7 +210,16 @@ async function hasSettledAttempt(
       and(
         eq(integrationInbox.accountId, current.accountId),
         eq(integrationInbox.provider, current.provider),
-        ciOutcomeOccurrenceSql(current, current.generation),
+        // A pinned catch-up generation lists only the newly served attempts.
+        lane === "pinned"
+          ? sql`${integrationInbox.payload} @> ${JSON.stringify({
+              kind: "ci",
+              settlement: {
+                headStateId: current.id,
+                attempts: [{ taskId: incoming.taskId, attemptId: incoming.attemptId }],
+              },
+            })}::jsonb`
+          : ciOutcomeOccurrenceSql(current, current.generation),
       ),
     );
   return rows.some(({ payload }) => {

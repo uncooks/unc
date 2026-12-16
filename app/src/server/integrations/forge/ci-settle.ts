@@ -299,7 +299,7 @@ async function readHeadInventory(
     undefined,
     numbers.length ? "getPullRequestTarget" : "readCommitChecks",
   );
-  const inventory = await collectCiInventory(db, row, provider, numbers);
+  const { inventory } = await collectCiInventory(db, row, provider, numbers);
   if (inventory.status === "ok") await recoverChecks(db, row, inventory, witnesses);
   return inventory;
 }
@@ -311,7 +311,8 @@ export async function collectCiInventory(
   provider: Awaited<ReturnType<typeof prepareForgeRuntimeProvider>>,
   numbers: number[],
   pinned?: (typeof artifacts.$inferSelect)[],
-): Promise<CommitChecks> {
+): Promise<{ inventory: CommitChecks; byMr: ReadonlyMap<number, InventoryRead> }> {
+  const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
     run: () => Promise<T>,
     success: (value: T) => boolean,
@@ -393,14 +394,15 @@ export async function collectCiInventory(
           ? new GitProviderError("Commit-check inventory unavailable", 503, "transient")
           : null,
     );
-    if (read.status === "missing_commit") return read;
+    if (read.status === "missing_commit") return { inventory: read, byMr };
     if (read.status !== "ok") {
       unknown = true;
       continue;
     }
+    if (mr && pinned) byMr.set(mr.number, read);
     reads.push(read);
   }
-  if (unknown || !reads.length) return { status: "unknown" };
+  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr };
   const items = new Map<string, InventoryRead["items"][number]>(),
     settlements = new Map<string, InventoryRead["settlements"][number]>(),
     failedJobs = new Map<string, InventoryRead["failedJobs"][number]>();
@@ -418,7 +420,7 @@ export async function collectCiInventory(
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  return inventory;
+  return { inventory, byMr };
 }
 
 /** Lock every owner first; no aggregate lock can precede a task or artifact lock. */

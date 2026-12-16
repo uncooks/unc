@@ -27,6 +27,7 @@ import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
 import { pinnedSource } from "./ci-pinned-owners";
 import {
+  type collectCiInventory,
   CI_PENDING_SAFETY_MS,
   CI_TERMINAL_DEBOUNCE_MS,
   inventoryLagsProgress,
@@ -73,15 +74,24 @@ async function receipt(
         mimeType: log.mimeType,
       });
   }
-  const attempts = owners.flatMap((o) =>
-    o.attempt ? [{ taskId: o.taskId, attemptId: o.attempt.link.attemptId }] : [],
-  );
+  const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
+  const unchanged =
+    row.lastOutcome === outcome &&
+    row.lastFingerprint === ciGenerationFingerprint(outcome, read.items, branch);
+  const attempts = owners.flatMap(({ taskId, attempt }) => {
+    if (
+      !attempt ||
+      (unchanged && !row.pendingAttempts.some((link) => isDeepStrictEqual(link, attempt.link)))
+    )
+      return [];
+    return [{ taskId, attemptId: attempt.link.attemptId }];
+  });
   const payload = forgeCiPayloadSchema.parse({
     kind: "ci",
     repository: row.authority.repository,
     action: outcome,
     headSha: row.headSha,
-    branch: row.observedBranches.length === 1 ? row.observedBranches[0] : null,
+    branch,
     runId: null,
     jobId: null,
     name: "CI",
@@ -164,7 +174,7 @@ async function apply(tx: Tx, claim: Claim, read: Inventory, terminal: boolean) {
 export async function settlePinnedCi(
   db: AppDb,
   claim: Claim,
-  read: CommitChecks,
+  { inventory: read, byMr }: Awaited<ReturnType<typeof collectCiInventory>>,
   client: () => ReturnType<typeof pinnedCiProvider>,
   write: PinnedCiReceiptWriter,
 ): Promise<DueWorkOutcome> {
@@ -182,7 +192,13 @@ export async function settlePinnedCi(
   const changed = generation !== row.generation;
   const lags = (current: Claim["owners"]) =>
     read.status === "ok" &&
-    current.some((o) => o.prs.some((a) => inventoryLagsProgress(a.refData, read, row.provider)));
+    current.some((o) =>
+      o.prs.some((a) => {
+        // A newer synthetic pipeline from a sibling MR cannot satisfy this watermark.
+        const sampled = row.provider === "gitlab" ? byMr.get(a.prNumber ?? 0) : read;
+        return !sampled || inventoryLagsProgress(a.refData, sampled, row.provider);
+      }),
+    );
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
     changed &&
@@ -225,7 +241,7 @@ export async function settlePinnedCi(
         .update(heads)
         .set({
           inventoryStatus: status,
-          coveredDemandRevision: missing ? null : row.demandRevision,
+          coveredDemandRevision: missing || lag ? null : row.demandRevision,
           pendingAttempts: missing
             ? []
             : settled || status === "empty"

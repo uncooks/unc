@@ -115,17 +115,22 @@ async function preflight(
   )
     return null;
   const blocked = row.retryLastError === "external_cause_blocked";
-  // A restored MR owner can have no deadline after another project settled the SHA.
-  const missingMr =
-    row.provider === "gitlab" &&
+  // An eligible attempt can still need a receipt even if another project
+  // covered its SHA and MR while this owner's credential lacked access.
+  const outstanding =
     !row.retryGaveUpAt &&
     row.coveredDemandRevision === row.demandRevision &&
     (row.inventoryStatus === "passed" ||
       row.inventoryStatus === "failed" ||
       row.inventoryStatus === "cancelled" ||
       row.inventoryStatus === "empty") &&
-    owners.some((o) => o.prs.some((a) => !coversPinnedMr(row, a)));
-  if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !missingMr)
+    owners.some(
+      (o) =>
+        (o.attempt !== null &&
+          row.pendingAttempts.some((link) => isDeepStrictEqual(link, o.attempt?.link))) ||
+        (row.provider === "gitlab" && o.prs.some((a) => !coversPinnedMr(row, a))),
+    );
+  if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
   if (!owners.length && liveWitness) {
     // Preserve the existing deadline, expired lease or park for a later reader.
@@ -184,7 +189,7 @@ async function preflight(
     ...(blocked
       ? { retryGaveUpAt: null, retryFirstFailedAt: null, retryLastError: null, retryAttempts: 0 }
       : {}),
-    ...(parked || blocked || (missingMr && !row.dueAt)
+    ...(parked || blocked || (outstanding && !row.dueAt)
       ? { runtimeUnplaceableSince: null, dueAt: at }
       : {}),
   });

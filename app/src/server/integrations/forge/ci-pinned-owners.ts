@@ -14,6 +14,7 @@ import {
   taskStates,
 } from "@/server/db/schema";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import { forgeWireIdSchema } from "@/server/git/schemas";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { missingInstallationPermissions } from "@/server/git/github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
@@ -287,12 +288,18 @@ export async function lockedCiOwners(
         .orderBy(asc(artifacts.id))
         .for("update", { noWait: true })
     ).filter((a) => authorizesPrArtifactRepository(a, source));
-    const prs = evidence.filter(
+    const hints = evidence.filter(
       (a) =>
         a.type === "pr" &&
         a.prNumber &&
         (!a.prUrl || pullRequestBelongsToRepository(a.prUrl, pin.repoUrl, pin.provider)),
     );
+    // Number-only MR hints cannot contribute to reads, badges or exact readiness.
+    const prs =
+      pin.provider === "gitlab"
+        ? hints.filter((a) => forgeWireIdSchema.safeParse(a.refData.providerId).success)
+        : hints;
+    if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
     const target = task.codeTarget;
     const matches = !target || sameForgeSource(source, frozenForgeSource(target.repository));
