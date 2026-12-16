@@ -26,7 +26,7 @@ import {
 } from "@/server/git/github-app/installation-lifecycle";
 import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { insertProjectRemote, readProjectRemote } from "@/server/git/project-remotes";
-import { projects } from "@/server/db/schema";
+import { instanceSettings, projects } from "@/server/db/schema";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
@@ -273,6 +273,9 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   it("records a complete App observation despite an intervening publication and failed retry", async () => {
     const remote = await pinAppRoute();
     await bindSeed();
+    await keeper.query(
+      "UPDATE account_integrations SET access_mode='selected_projects', access_revision=access_revision+1",
+    );
     github.install(42, { repos: [{ ...A, id: 21 }] });
     const fetched = barrier();
     const release = barrier();
@@ -313,18 +316,166 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     const remote = await pinAppRoute();
     await bindSeed();
     github.install(42, { repos: [{ ...A, id: 21 }] });
-    await syncInstallation(db(first), {
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+        hooks: {
+          afterFetch: () => {
+            vi.stubEnv("GITHUB_APP_ID", "41999");
+            return Promise.resolve();
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ reason: "conflict" });
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+  });
+
+  it("publishes a matching pinned route without marking it", async () => {
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [A, C] });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+      }),
+    ).resolves.toMatchObject({ kind: "synced" });
+    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+    expect(await coverageIds()).toEqual([A.id, C.id]);
+  });
+
+  it("releases a candidate filtered by concurrent detach before locking reconcile", async () => {
+    await pinAppRoute();
+    await bindSeed();
+    await second.query("BEGIN");
+    await second.query("UPDATE project_git_remotes SET state='retired', is_default=false");
+    await third.query("BEGIN");
+    await third.query("SELECT * FROM github_app_installation_reconciles FOR UPDATE");
+    const sync = syncInstallation(db(first), {
       installationId: 42,
       trigger: "refresh",
       github: github.deps,
-      hooks: {
-        afterFetch: () => {
-          vi.stubEnv("GITHUB_APP_ID", "41999");
-          return Promise.resolve();
-        },
-      },
     });
-    expect(await remote()).toMatchObject({ repositoryConflictRevision: null });
+    const settled = Promise.allSettled([sync]);
+    try {
+      await env.waitUntilBlockedBy([first], second);
+      await second.query("COMMIT");
+      await env.waitUntilBlockedBy([first], third);
+      expect(
+        await keeper.query("SELECT id FROM project_git_remotes FOR UPDATE NOWAIT"),
+      ).toHaveLength(1);
+    } finally {
+      await second.query("ROLLBACK");
+      await third.query("ROLLBACK");
+      await settled;
+    }
+    expect(await sync).toMatchObject({ kind: "synced" });
+  });
+
+  it("retains the veto but refuses publication after stored issuer removal", async () => {
+    vi.unstubAllEnvs();
+    await db(keeper)
+      .insert(instanceSettings)
+      .values({
+        key: "github_app",
+        value: {
+          appId: 4242,
+          slug: "unc-test",
+          name: "unc",
+          clientId: "Iv1.test",
+          ownerLogin: "acme",
+          ownerType: "Organization",
+          htmlUrl: "https://github.com/apps/unc-test",
+          permissions: {},
+          events: [],
+          createdByUserId: "gh-user",
+          createdAt: new Date().toISOString(),
+          clientSecretCiphertext: "as1.fake",
+          privateKeyCiphertext: "as1.fake",
+          webhookSecretCiphertext: null,
+        },
+      });
+    const remote = await pinAppRoute();
+    await bindSeed();
+    github.install(42, { repos: [{ ...A, id: 21 }] });
+    const before = installationFetches();
+    const sequence = () =>
+      keeper.query("SELECT reconcile_seq FROM github_app_installation_reconciles");
+    const prior = await sequence();
+    const remove = vi.fn(async () => {
+      expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
+      await second.query("DELETE FROM instance_settings WHERE key='github_app'");
+    });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "lifecycle",
+        github: github.deps,
+        hooks: { afterSettlement: remove },
+      }),
+    ).rejects.toMatchObject({ reason: "conflict" });
+    expect(remove).toHaveBeenCalledOnce();
+    expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+    expect(await sequence()).toEqual(prior);
+    expect(installationFetches() - before).toBe(1);
+  });
+
+  it.each([false, true])(
+    "rechecks held coverage after diagnostic refetch fails (revoked=%s)",
+    async (revoked) => {
+      await bindSeed();
+      github.install(42, { repos: [C] });
+      const before = installationFetches();
+      const sync = syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+        hooks: {
+          afterFetch: async () => {
+            await second.query("UPDATE account_integrations SET config = config - 'capabilities'");
+            github.setIntercept((request) => {
+              if (request.path !== "/app/installations/42") return undefined;
+              if (revoked) vi.unstubAllEnvs();
+              return new Response("{}", { status: 503 });
+            });
+          },
+        },
+      });
+      if (revoked) await expect(sync).rejects.toMatchObject({ reason: "conflict" });
+      else await expect(sync).resolves.toMatchObject({ kind: "synced" });
+      expect(installationFetches() - before).toBe(2);
+      expect(await coverageIds()).toEqual(revoked ? [A.id, B.id] : [C.id]);
+    },
+  );
+
+  it("treats a removed account as a stale suspended fetch and reconciles without an issuer", async () => {
+    await bindSeed();
+    github.install(42, { suspendedAt: new Date().toISOString() });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "refresh",
+        github: github.deps,
+        hooks: {
+          afterFetch: async () => {
+            await second.query("DELETE FROM accounts WHERE id='gh-account'");
+            vi.unstubAllEnvs();
+          },
+        },
+      }),
+    ).resolves.toEqual({ kind: "no_row" });
+    await expect(
+      syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "lifecycle",
+        github: github.deps,
+      }),
+    ).resolves.toEqual({ kind: "no_row" });
   });
 
   beforeEach(async () => {

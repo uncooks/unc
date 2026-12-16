@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -53,6 +53,36 @@ function observationCoordinates(observation: RepositoryObservation) {
   return coordinates(observation);
 }
 
+function indexObservations(observations: readonly RepositoryObservation[]) {
+  const byKey = new Map<string, RepositoryObservation[]>();
+  for (const observation of observations) {
+    const repo = observationCoordinates(observation);
+    if (!repo) continue;
+    const matches = byKey.get(repo.repoUrlKey) ?? [];
+    matches.push({ ...observation, repoUrl: repo.repoUrl });
+    byKey.set(repo.repoUrlKey, matches);
+  }
+  return byKey;
+}
+
+function candidatePredicate(accountId: string, keys: string[]) {
+  return and(
+    eq(remotes.accountId, accountId),
+    eq(remotes.state, "attached"),
+    isNotNull(remotes.forgeRepoId),
+    inArray(remotes.repoUrlKey, keys),
+  );
+}
+
+/** Discovery only. A positive snapshot requires independent locking settlement. */
+export function repositoryObservationCandidatesSql(
+  accountId: string,
+  observations: readonly RepositoryObservation[],
+) {
+  const keys = [...indexObservations(observations).keys()];
+  return sql`EXISTS (SELECT 1 FROM ${remotes} WHERE ${candidatePredicate(accountId, keys)})`;
+}
+
 /**
  * Caller supplies already authenticated account-bound observations and holds
  * any actor/credential-generation fences. Locks only candidate remotes, by ID,
@@ -65,14 +95,7 @@ export async function recordRepositoryObservationsInTransaction(
   assertFresh?: (tx: Tx) => Promise<void>,
   options: { noWait?: boolean } = {},
 ): Promise<number> {
-  const byKey = new Map<string, RepositoryObservation[]>();
-  for (const observation of observations) {
-    const repo = observationCoordinates(observation);
-    if (!repo) continue;
-    const matches = byKey.get(repo.repoUrlKey) ?? [];
-    matches.push({ ...observation, repoUrl: repo.repoUrl });
-    byKey.set(repo.repoUrlKey, matches);
-  }
+  const byKey = indexObservations(observations);
   if (!byKey.size) return 0;
   const rows = await tx
     .select({
@@ -84,14 +107,7 @@ export async function recordRepositoryObservationsInTransaction(
       forgeRepoId: remotes.forgeRepoId,
     })
     .from(remotes)
-    .where(
-      and(
-        eq(remotes.accountId, accountId),
-        eq(remotes.state, "attached"),
-        isNotNull(remotes.forgeRepoId),
-        inArray(remotes.repoUrlKey, [...byKey.keys()]),
-      ),
-    )
+    .where(candidatePredicate(accountId, [...byKey.keys()]))
     .orderBy(remotes.id)
     .for("no key update", options.noWait ? { noWait: true } : undefined);
 

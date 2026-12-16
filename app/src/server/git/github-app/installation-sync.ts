@@ -1,10 +1,7 @@
 import { forgeDueSuppressedSql } from "../forge-due-sql";
 import { forgeDueCall, forgeDueFailureMark, forgeOptionalRead } from "../forge-retry";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
-import {
-  lockAccountDeletionAuthority,
-  lockAccountNotDeleting,
-} from "@/server/db/account-deletion-authority";
+import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { getForgeTokenMinter } from "../forge-token-minter";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -17,7 +14,7 @@ import type {
   GithubAppCapabilities,
   IntegrationChangeKind,
 } from "@/server/db/json-types";
-import { accountIntegrations, githubAppInstallationReconciles } from "@/server/db/schema";
+import { accounts, accountIntegrations, githubAppInstallationReconciles } from "@/server/db/schema";
 import { emitIntegrationChange } from "@/server/integrations/change-events";
 import type { GithubAppInstallation, GithubAppMetadata } from "./client";
 import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
@@ -31,15 +28,21 @@ import {
   listInstallationRepositories,
   type GithubInstallationsDeps,
 } from "./installations";
-import { lockGithubAppCredentialGeneration, readGithubAppCredentialGeneration } from "./config";
+import {
+  githubAppEnvOverrideActive,
+  lockGithubAppCredentialGeneration,
+  readGithubAppCredentialGeneration,
+} from "./config";
 import {
   recordRepositoryObservationsInTransaction,
+  repositoryObservationCandidatesSql,
   type RepositoryObservation,
 } from "../repository-conflict";
 import {
   bumpInstallationReconcile,
   keepInstallationReconcilePending,
   lockInstallationReconcile,
+  lockReconcileUnlessCandidates,
   recordInstallationReconciled,
   type ReconcileState,
 } from "./reconcile-pending";
@@ -93,8 +96,12 @@ export interface SyncInstallationInput {
   github: Omit<GithubInstallationsDeps, "signal">;
   receipt?: SyncReceiptHooks;
   deadlineMs?: number;
-  /** Test seams around the GitHub requests of one attempt. */
-  hooks?: { afterSnapshot?: () => Promise<void>; afterFetch?: () => Promise<void> };
+  /** Test seams around the fetch and independent candidate settlement. */
+  hooks?: {
+    afterSnapshot?: () => Promise<void>;
+    afterFetch?: () => Promise<void>;
+    afterSettlement?: () => Promise<void>;
+  };
 }
 
 export type SyncOutcome =
@@ -161,10 +168,42 @@ function isExpectedRow(
   return row?.id === expected.integrationId && row.accountId === expected.accountId;
 }
 
+function installationLockSql(installationId: number) {
+  return sql`pg_advisory_xact_lock(hashtextextended(${`github_app_installation|${String(installationId)}`}, 0))`;
+}
+
 export async function installationAdvisoryLock(tx: SyncTx, installationId: number): Promise<void> {
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`github_app_installation|${String(installationId)}`}, 0))`,
-  );
+  await tx.execute(sql`SELECT ${installationLockSql(installationId)}`);
+}
+
+/** Account → stored issuer (if any) → installation. Read the binding in a fresh
+ * statement after the advisory wait, never from the lock statement's snapshot. */
+async function lockBoundInstallation(
+  tx: SyncTx,
+  accountId: string,
+  installationId: number,
+  generation: string | null,
+) {
+  const env = githubAppEnvOverrideActive();
+  const {
+    rows: [account],
+  } = await tx.execute<{ deleting: boolean }>(sql`
+    SELECT deleting${env ? sql`, ${installationLockSql(installationId)}` : sql``}
+    FROM (
+      SELECT deletion_started_at IS NOT NULL AS deleting
+      FROM ${accounts} WHERE id = ${accountId} FOR SHARE
+    ) AS owner
+  `);
+  if (!account) return "missing";
+  if (
+    account.deleting ||
+    !generation ||
+    env !== githubAppEnvOverrideActive() ||
+    (await lockGithubAppCredentialGeneration(tx)) !== generation
+  )
+    return "refused";
+  if (!env) await installationAdvisoryLock(tx, installationId);
+  return "locked";
 }
 
 async function takeSnapshot(db: AppDb, installationId: number): Promise<Snapshot> {
@@ -363,10 +402,15 @@ async function settleInstallationObservations(
   )
     return;
   await db.transaction(async (tx) => {
-    const account = await lockAccountDeletionAuthority(tx, binding.accountId);
-    if (account.deletionStartedAt) return;
-    if ((await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration) return;
-    await installationAdvisoryLock(tx, input.installationId);
+    if (
+      (await lockBoundInstallation(
+        tx,
+        binding.accountId,
+        input.installationId,
+        credentialGeneration,
+      )) !== "locked"
+    )
+      return;
     const current = await lockRow(tx, input.installationId);
     if (!isExpectedRow(current, { integrationId: binding.id, accountId: binding.accountId }))
       return;
@@ -447,6 +491,7 @@ export async function syncInstallation(
     let credentialGeneration: string | null = null;
     if (needsFetch) {
       credentialGeneration = await readGithubAppCredentialGeneration(db);
+      if (!credentialGeneration) throw new InstallationSyncError("conflict");
       const optionalRetry = held ? forgeDueFailureMark() : null;
       try {
         fetched = await fetchState(db, input.installationId, deps, snapshot.row);
@@ -476,7 +521,7 @@ export async function syncInstallation(
       }
     }
     await input.hooks?.afterFetch?.();
-    if (fetched && !fetched.gone)
+    if ((input.bind || input.receipt) && fetched && !fetched.gone)
       await settleInstallationObservations(
         db,
         input,
@@ -492,6 +537,9 @@ export async function syncInstallation(
         fetched,
         credentialGeneration,
         attempt < INSTALLATION_SYNC_ATTEMPTS - 1,
+        !input.bind && !input.receipt && fetched && !fetched.gone
+          ? fetched.repositoryObservations
+          : [],
       );
     } catch (error) {
       if (error instanceof CapabilityContention) {
@@ -517,17 +565,49 @@ async function commitFetched(
   fetched: Fetched | null,
   credentialGeneration: string | null,
   retryContention: boolean,
+  observations: readonly RepositoryObservation[] = [],
 ): Promise<SyncOutcome> {
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     if (input.bind) {
       await lockAccountNotDeleting(tx, input.bind.accountId);
-      if ((await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration)
-        throw new StaleSnapshot();
+      if (
+        !credentialGeneration ||
+        (await lockGithubAppCredentialGeneration(tx)) !== credentialGeneration
+      )
+        throw new InstallationSyncError("conflict");
+      await installationAdvisoryLock(tx, input.installationId);
+    } else if (fetched && snapshot.row) {
+      const admission = await lockBoundInstallation(
+        tx,
+        snapshot.row.accountId,
+        input.installationId,
+        credentialGeneration,
+      );
+      if (admission === "missing") throw new StaleSnapshot();
+      if (admission === "refused") throw new InstallationSyncError("conflict");
+    } else {
+      await installationAdvisoryLock(tx, input.installationId);
     }
-    await installationAdvisoryLock(tx, input.installationId);
     if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
     const row = await lockRow(tx, input.installationId);
-    const reconcile = await lockInstallationReconcile(tx, String(input.installationId));
+    const reconcile =
+      observations.length &&
+      snapshot.row &&
+      row?.id === snapshot.row.id &&
+      row.accountId === snapshot.row.accountId
+        ? await lockReconcileUnlessCandidates(
+            tx,
+            String(input.installationId),
+            repositoryObservationCandidatesSql(row.accountId, observations),
+          )
+        : await lockInstallationReconcile(tx, String(input.installationId));
+    if (reconcile === "settle") {
+      // Even a concurrent detach filtered out by the locking recheck can
+      // leave a remote locked. Always commit before publication in this case.
+      if (!row) throw new StaleSnapshot();
+      await recordRepositoryObservationsInTransaction(tx, row.accountId, observations);
+      return null;
+    }
     if (isStale(snapshot, row, reconcile)) {
       if (
         input.trigger === "lifecycle" &&
@@ -556,6 +636,9 @@ async function commitFetched(
     await input.receipt?.complete(tx);
     return outcome;
   });
+  if (result) return result;
+  await input.hooks?.afterSettlement?.();
+  return commitFetched(db, input, snapshot, fetched, credentialGeneration, retryContention);
 }
 
 /** The held fetch commits unless something besides capabilities changed since its snapshot. */
