@@ -704,6 +704,14 @@ describe("replacement goal-child first start", () => {
       try {
         const fixture = await seedReplacement(db);
         const started = await startReplacement(db, fixture);
+        const snapshot = started.coordinator.executionRepo;
+        if (snapshot?.kind !== "git" || !snapshot.effectiveRepoUrl || !snapshot.verifiedOwner) {
+          throw new Error("replacement coordinator is missing verified repository evidence");
+        }
+        const repository = {
+          repoUrl: snapshot.effectiveRepoUrl,
+          verifiedOwner: snapshot.verifiedOwner,
+        };
         await updateTaskPolicy(db, fixture.sourceTaskId, { userManaged });
         await updateTaskPolicy(db, fixture.replacementTaskId, { userManaged });
         expect(started.notificationId).not.toBeNull();
@@ -799,6 +807,7 @@ describe("replacement goal-child first start", () => {
               runtimeId: started.coordinator.runtimeId,
               executionGeneration: started.coordinator.executionGeneration,
               spawnIncarnationId: started.coordinator.turnIncarnationId,
+              repository,
             },
           },
         ]);
