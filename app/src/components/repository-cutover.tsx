@@ -20,6 +20,41 @@ export function RemoteSurfacesRetry({ onRetry }: { onRetry: () => void }) {
   );
 }
 
+export const RECONCILE_FAILED = "Couldn't check the current state.";
+
+/**
+ * Shown when the read that settles an unconfirmed write failed. Retry repeats
+ * only that read: the write is never sent again from here.
+ */
+export function ReconcileRetry({
+  onRetry,
+  pending,
+  testId,
+}: {
+  onRetry: () => void;
+  pending?: boolean;
+  testId: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center gap-3 text-13 text-t2"
+      data-testid={testId}
+    >
+      <span>{RECONCILE_FAILED}</span>
+      <button
+        type="button"
+        className="btn btn-ghost"
+        onClick={onRetry}
+        disabled={pending}
+        data-testid={`${testId}-retry`}
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
 /** Replaces a form opened under the other side of the repository cutover. */
 export function StaleRepositoryForm({ onClose }: { onClose?: () => void }) {
   return (

@@ -18,6 +18,7 @@ import { trpc } from "@/components/providers";
 import {
   SettingsModalPanel,
   SettingsModalShell,
+  openOwnSubview,
   useSettingsSubview,
   type SettingsModalTab,
 } from "@/components/settings/settings-modal-shell";
@@ -406,7 +407,8 @@ function ProjectsTab({
           label="New project"
           data-testid="org-add-project"
           onClick={() => {
-            subview?.open({
+            if (!subview) return;
+            openOwnSubview(subview, (dismiss) => ({
               title: "New project",
               content: (
                 <ProjectCreateForm
@@ -414,16 +416,14 @@ function ProjectsTab({
                   onOpenIntegrations={() => {
                     openOrgSettings(accountSlug, "integrations");
                   }}
-                  onCancel={() => {
-                    subview.close();
-                  }}
+                  onCancel={dismiss}
                   onCreated={() => {
                     void onProjectCreated();
-                    subview.close();
+                    dismiss();
                   }}
                 />
               ),
-            });
+            }));
           }}
         />
       }

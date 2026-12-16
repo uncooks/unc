@@ -44,7 +44,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "@/components/ui/settings";
-import { useSettingsSubview } from "@/components/settings/settings-modal-shell";
+import { openOwnSubview, useSettingsSubview } from "@/components/settings/settings-modal-shell";
 import {
   DefaultBranchRow,
   GitTokenRow,
@@ -67,7 +67,9 @@ import { ProjectRemotesSection } from "@/components/project-settings-remotes";
 import { RemoteSurfacesRetry, StaleRepositoryForm } from "@/components/repository-cutover";
 import {
   StaleRepositoryFormError,
+  SupersededActionError,
   useCutoverFence,
+  useFormActions,
   useRemoteSurfaces,
 } from "@/hooks/use-remote-surfaces";
 
@@ -408,6 +410,8 @@ function RepositoryRows({
   // Every scalar write first proves the served contract is still this one; a
   // switch re-renders the section on the project remotes contract.
   const fence = useCutoverFence("remotes", false);
+  // An inline save still waiting on its check sends nothing once the rows are gone.
+  const actions = useFormActions();
 
   const repoSource = useProjectSettingSource(project.id, (row) => row.repoUrl ?? "");
   const updateRepo = trpc.project.update.useMutation();
@@ -421,31 +425,19 @@ function RepositoryRows({
   });
 
   function openTokenForm(): void {
-    subview?.open({
+    if (!subview) return;
+    openOwnSubview(subview, (dismiss) => ({
       title: project.gitToken !== null ? "Replace git token" : "Set git token",
-      content: (
-        <GitTokenForm
-          project={project}
-          onDone={() => {
-            subview.close();
-          }}
-        />
-      ),
-    });
+      content: <GitTokenForm project={project} onDone={dismiss} />,
+    }));
   }
 
   function openAttachForm(): void {
-    subview?.open({
+    if (!subview) return;
+    openOwnSubview(subview, (dismiss) => ({
       title: "Attach repository",
-      content: (
-        <RepoAttachForm
-          project={project}
-          onDone={() => {
-            subview.close();
-          }}
-        />
-      ),
-    });
+      content: <RepoAttachForm project={project} onDone={dismiss} />,
+    }));
   }
 
   /** A change of repository origin needs the URL/branch/token flow. */
@@ -463,24 +455,18 @@ function RepositoryRows({
       }
     }
     if (originChanged) {
-      subview?.open({
-        title: "Change repository",
-        content: (
-          <RepoAttachForm
-            project={{ ...project, repoUrl: value }}
-            onDone={() => {
-              subview.close();
-            }}
-          />
-        ),
-      });
+      if (subview)
+        openOwnSubview(subview, (dismiss) => ({
+          title: "Change repository",
+          content: <RepoAttachForm project={{ ...project, repoUrl: value }} onDone={dismiss} />,
+        }));
       return false;
     }
     return true;
   }
 
   async function saveRepo(value: string): Promise<void> {
-    await fence.ensure();
+    await fence.ensure(actions.alive);
     await updateRepo.mutateAsync({ id: project.id, repoUrl: value });
     void utils.project.forgeAutomation.invalidate({ projectId: project.id });
     void utils.loop.list.invalidate({ projectId: project.id });
@@ -548,7 +534,7 @@ function RepositoryRows({
           value={project.defaultBranch ?? ""}
           save={async (value: string) => {
             if (!value) throw new Error("Enter a default branch.");
-            await fence.ensure();
+            await fence.ensure(actions.alive);
             await updateBranch.mutateAsync({ id: project.id, defaultBranch: value });
           }}
           {...branchSource}
@@ -706,6 +692,13 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
   });
   const [sealing, setSealing] = useState(false);
   const fence = useCutoverFence("remotes", false);
+  const actions = useFormActions();
+  /**
+   * Each opening of the confirmation is a session; closing or reopening it ends
+   * the session, so a confirmation still preparing sends nothing.
+   */
+  const confirmSession = useRef(0);
+  const confirming = useRef(false);
   const pending = sealing || probe.isPending || attach.isPending;
   /** The sealed PAT, or undefined when none was typed (an App or bot may cover the repository). */
   async function sealGitToken() {
@@ -725,24 +718,41 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
       last4: computeLast4(plaintext),
     };
   }
+  function openConfirm(): void {
+    confirmSession.current += 1;
+    setConfirmOpen(true);
+  }
+  function closeConfirm(): void {
+    confirmSession.current += 1;
+    setConfirmOpen(false);
+  }
   async function confirmAttach(): Promise<void> {
     if (runtimeRequired) {
       setErrors([REPOSITORY_RUNTIME_REQUIRED]);
       return;
     }
+    // One confirmation at a time: a second press while it prepares is ignored.
+    if (confirming.current) return;
+    confirming.current = true;
+    const session = confirmSession.current;
+    const current = () => actions.alive() && confirmSession.current === session;
     setSealing(true);
     try {
-      await fence.ensure();
+      // Sealed first, so the capability check is the last await before sending.
+      const gitToken = await sealGitToken();
+      await fence.ensure(current);
       await attach.mutateAsync({
         id: project.id,
         repoUrl: repoUrl.trim(),
         defaultBranch: defaultBranch.trim(),
-        gitToken: await sealGitToken(),
+        gitToken,
       });
     } catch (error) {
-      if (error instanceof StaleRepositoryFormError) setConfirmOpen(false);
+      if (error instanceof SupersededActionError) return;
+      if (error instanceof StaleRepositoryFormError) closeConfirm();
       else setErrors([errorText(error, "Could not seal git token")]);
     } finally {
+      confirming.current = false;
       setSealing(false);
     }
   }
@@ -756,19 +766,21 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     setErrors(local);
     if (local.length > 0) return;
     setSealing(true);
+    const current = actions.begin();
     try {
-      await fence.ensure();
+      const gitToken = await sealGitToken();
+      await fence.ensure(current);
       const result = await probe.mutateAsync({
         accountId: project.accountId,
         repoUrl: repoUrl.trim(),
-        gitToken: await sealGitToken(),
+        gitToken,
         projectId: project.id,
       });
       setDetected(result.gitProvider);
       setDefaultBranch(result.defaultBranch);
       setStep(2);
     } catch (e) {
-      if (e instanceof StaleRepositoryFormError) return;
+      if (e instanceof StaleRepositoryFormError || e instanceof SupersededActionError) return;
       setErrors([
         e instanceof Error
           ? repositorySetupError(e, "Could not reach the repository")
@@ -777,6 +789,13 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     } finally {
       setSealing(false);
     }
+  }
+
+  /** Cancel ends the pending check: an unsent probe stays unsent. */
+  function cancel(): void {
+    actions.abandon();
+    closeConfirm();
+    onDone();
   }
 
   function onSubmit(e: SyntheticEvent): void {
@@ -796,10 +815,10 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
     setErrors([]);
     // Confirm FIRST. Attaching fences every agent session on this project, and
     // the confirmation is what makes that a decision rather than a side effect.
-    setConfirmOpen(true);
+    openConfirm();
   }
 
-  if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
+  if (fence.stale) return <StaleRepositoryForm onClose={cancel} />;
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
   return (
     <>
@@ -862,7 +881,7 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
           submitLabel={
             step === 1 ? "Next" : project.repoUrl ? "Change repository" : "Attach repository"
           }
-          onCancel={onDone}
+          onCancel={cancel}
           pending={pending}
           submitTestId={step === 1 ? "project-repo-attach-next" : "project-repo-attach-submit"}
         >
@@ -890,10 +909,8 @@ function RepoAttachForm({ project, onDone }: { project: ProjectFormData; onDone:
         runtimeRequired={runtimeRequired}
         replacing={project.repoUrl !== null}
         open={confirmOpen}
-        pending={attach.isPending}
-        onClose={() => {
-          setConfirmOpen(false);
-        }}
+        pending={sealing || attach.isPending}
+        onClose={closeConfirm}
         onConfirm={() => {
           void confirmAttach();
         }}
@@ -1009,6 +1026,7 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
     },
   });
   const fence = useCutoverFence("remotes", false);
+  const actions = useFormActions();
 
   if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
@@ -1021,27 +1039,29 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
         const trimmed = token.trim();
         if (!trimmed) return;
         setSealing(true);
+        const current = actions.begin();
         void (async () => {
           try {
-            await fence.ensure();
+            // Sealed first, so the capability check is the last await before sending.
             const key = await getVerifiedSealingKey(
               await utils.account.publicKey.fetch({ accountId: project.accountId }),
               { accountId: project.accountId },
             );
-            await update.mutateAsync({
-              id: project.id,
-              gitToken: {
-                envelope: await sealSecret(
-                  key.publicKey,
-                  key.kid,
-                  trimmed,
-                  gitTransportTokenBinding(project.repoUrl ?? ""),
-                ),
-                last4: computeLast4(trimmed),
-              },
-            });
+            const gitToken = {
+              envelope: await sealSecret(
+                key.publicKey,
+                key.kid,
+                trimmed,
+                gitTransportTokenBinding(project.repoUrl ?? ""),
+              ),
+              last4: computeLast4(trimmed),
+            };
+            await fence.ensure(current);
+            await update.mutateAsync({ id: project.id, gitToken });
           } catch (error) {
-            if (!(error instanceof StaleRepositoryFormError))
+            if (
+              !(error instanceof StaleRepositoryFormError || error instanceof SupersededActionError)
+            )
               toast.error(errorText(error, "Could not seal git token"));
           } finally {
             setSealing(false);
@@ -1059,7 +1079,10 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
       />
       <SettingsFormActions
         submitLabel="Save"
-        onCancel={onDone}
+        onCancel={() => {
+          actions.abandon();
+          onDone();
+        }}
         pending={sealing || update.isPending}
         disabled={token.trim().length === 0}
         submitTestId="settings-git-token-submit"

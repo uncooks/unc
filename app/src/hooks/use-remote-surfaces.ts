@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { trpc } from "@/components/providers";
 import type { RemoteSurfaces } from "@/server/trpc/routers/remote-cutover";
 
@@ -12,6 +12,27 @@ export class StaleRepositoryFormError extends Error {
     super("Repository setup changed. Reopen this form to continue.");
     this.name = "StaleRepositoryFormError";
   }
+}
+
+/**
+ * Thrown before a request when the action that started it no longer stands:
+ * its form closed, the user dismissed it or edited the draft it was sending.
+ * Nothing was sent and nothing is shown.
+ */
+export class SupersededActionError extends Error {
+  constructor() {
+    super("The action was superseded before it was sent.");
+    this.name = "SupersededActionError";
+  }
+}
+
+/**
+ * Carried by a write queued behind others: `check` runs the capability read as
+ * the last await inside the queue, `current` the action's own intent.
+ */
+export interface ActionGuard {
+  current: () => boolean;
+  check?: () => Promise<void>;
 }
 
 export const REMOTE_SURFACES_FAILED = "Couldn't check repository setup.";
@@ -62,24 +83,40 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
   const { surfaces } = useRemoteSurfaces();
   // The path a forced fetch refused, so the form stays stopped even if the read flips back.
   const [refused, setRefused] = useState<boolean | null>(null);
-  const ensure = useCallback(async () => {
-    if (opened === undefined) throw new StaleRepositoryFormError();
-    // A read already in flight may have been answered before this action, and
-    // the cache would hand it over: only a request sent now decides. It then
-    // replaces whatever that older read returns.
-    let fresh: RemoteSurfaces;
-    try {
-      fresh = await utils.client.remoteCutover.surfaces.query();
-    } catch (error) {
-      throw new RemoteSurfacesCheckError(error);
-    }
-    await utils.remoteCutover.surfaces.cancel();
-    utils.remoteCutover.surfaces.setData(undefined, fresh);
-    if (fresh[group] !== opened) {
-      setRefused(opened);
-      throw new StaleRepositoryFormError();
-    }
-  }, [utils, group, opened]);
+  /**
+   * The last await before a request. `current` is the action's own intent
+   * (form present, draft unchanged), checked once the served contract is known.
+   */
+  const ensure = useCallback(
+    async (current?: () => boolean) => {
+      if (opened === undefined) throw new StaleRepositoryFormError();
+      if (current && !current()) throw new SupersededActionError();
+      // A read already in flight may have been answered before this action, and
+      // the cache would hand it over: only a request sent now decides.
+      const before = utils.remoteCutover.surfaces.getData();
+      let fresh: RemoteSurfaces;
+      try {
+        fresh = await utils.client.remoteCutover.surfaces.query();
+      } catch (error) {
+        throw new RemoteSurfacesCheckError(error);
+      }
+      const observed = utils.remoteCutover.surfaces.getData();
+      if (observed === before) {
+        await utils.remoteCutover.surfaces.cancel();
+        utils.remoteCutover.surfaces.setData(undefined, fresh);
+      } else if (observed && observed[group] !== fresh[group]) {
+        // Another read answered while this one was out and disagrees: neither
+        // is known to be newer, so nothing is published and nothing is sent.
+        throw new StaleRepositoryFormError();
+      }
+      if (fresh[group] !== opened) {
+        setRefused(opened);
+        throw new StaleRepositoryFormError();
+      }
+      if (current && !current()) throw new SupersededActionError();
+    },
+    [utils, group, opened],
+  );
   const live = surfaces?.[group];
   const stale =
     opened !== undefined && (refused === opened || (live !== undefined && live !== opened));
@@ -107,4 +144,31 @@ export function isMissingProcedure(error: unknown): boolean {
     "code" in error.data &&
     error.data.code === "NOT_FOUND"
   );
+}
+
+/**
+ * The lifetime of a form's submits. `begin()` starts an action and returns its
+ * `current` check: false once the form unmounts, the action is abandoned
+ * (Cancel, Back, Skip) or a newer action starts. Abandoning ends only the
+ * pending action, so a form that stays open can submit again.
+ */
+export function useFormActions() {
+  const mounted = useRef(true);
+  const epoch = useRef(0);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const begin = useCallback(() => {
+    epoch.current += 1;
+    const started = epoch.current;
+    return () => mounted.current && epoch.current === started;
+  }, []);
+  const abandon = useCallback(() => {
+    epoch.current += 1;
+  }, []);
+  const alive = useCallback(() => mounted.current, []);
+  return { begin, abandon, alive };
 }

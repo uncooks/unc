@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type Request } from "@playwright
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { sealedSecretInputSchema } from "@/lib/sealed-secret";
-import type { ProviderOperationType, repositoryReadCapability } from "@/server/runtime/protocol";
+import type { ProviderOperationType, providerOperationCapability } from "@/server/runtime/protocol";
 import { REMOTE_SCENARIO_ENV } from "./harness/remote-scenarios";
 import {
   connectFakeRuntime,
@@ -59,10 +59,11 @@ const LIVE_REPOSITORIES: ReadonlyMap<string, LiveRepository> = new Map([
   [R3, { gitProvider: "github", repoId: "203", defaultBranch: "main" }],
 ]);
 
-/** Pinned (`expectedRepositoryId`) reads need these; the fake answers both kinds. */
-const READ_CAPABILITIES: NonNullable<ReturnType<typeof repositoryReadCapability>>[] = [
+/** Pinned (`expectedRepositoryId`) reads and branch checks need these; the fake answers each kind. */
+const READ_CAPABILITIES: NonNullable<ReturnType<typeof providerOperationCapability>>[] = [
   "repository-bound-reads-v1",
   "repository-editor-reads-v1",
+  "repository-bound-branches-v1",
 ];
 
 /** Every forge read the fake runtime answered, in arrival order. */

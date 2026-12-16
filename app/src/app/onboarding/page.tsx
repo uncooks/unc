@@ -21,7 +21,7 @@ import {
 import { RuntimeCreateForm, type CreatedRuntimePayload } from "@/components/runtime-create-form";
 import { RuntimeCreatedConnectPanel } from "@/components/runtime-created-connect-panel";
 import { OnboardingGit } from "@/components/onboarding-git";
-import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
+import { type ActionGuard, useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { RemoteSurfacesRetry } from "@/components/repository-cutover";
 import { Input } from "@/components/ui/input";
 import { SettingsLoading, SettingsRow, SettingsSection } from "@/components/ui/settings";
@@ -58,6 +58,7 @@ import {
 } from "@/lib/onboarding";
 
 type Progress = NonNullable<RouterOutputs["bootstrap"]["status"]["progress"]>;
+type BootStatus = RouterOutputs["bootstrap"]["status"];
 function projectRepository(
   progress: Progress,
   stagedToken: OnboardingStagedToken | null,
@@ -252,6 +253,44 @@ function OnboardingContent() {
   const refresh = useCallback(async () => {
     await utils.bootstrap.status.invalidate();
   }, [utils]);
+  /**
+   * Publishes a status read straight from the server unless newer progress is
+   * already known: a progress row older than the one rendered or written, or
+   * any progress once setup completed, is dropped. Resolves to whether it was published.
+   */
+  const publishStatus = useCallback(
+    async (status: BootStatus) => {
+      const newer = () => {
+        if (!status.progress) return true;
+        const cached = utils.bootstrap.status.getData();
+        if (cached && !cached.progress) return false;
+        const known = Math.max(progressRef.current?.revision ?? 0, cached?.progress?.revision ?? 0);
+        return status.progress.revision >= known;
+      };
+      if (!newer()) return false;
+      await utils.bootstrap.status.cancel();
+      if (!newer()) return false;
+      utils.bootstrap.status.setData(undefined, status);
+      return true;
+    },
+    [utils],
+  );
+  /** Settles an unconfirmed Project create from a fresh status read; rejects when the read fails. */
+  const reconcile = useCallback(async () => {
+    const status = await utils.client.bootstrap.status.query();
+    if (!(await publishStatus(status))) return "superseded" as const;
+    return status.progress ? ("unfinished" as const) : ("completed" as const);
+  }, [utils, publishStatus]);
+  // A tab returned to after another one moved setup on reads where it stands.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refresh]);
   useEffect(() => {
     const unsubscribe = browserServerReachability()?.subscribe((reachable) => {
       if (!reachable) void refresh();
@@ -280,18 +319,21 @@ function OnboardingContent() {
       values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
       fence?: { composedRevision: number; step: "git" | "project" },
       exactRevision?: number,
+      guard?: ActionGuard,
     ) => {
-      const fenced = fence !== undefined || exactRevision !== undefined;
+      const fenced = fence !== undefined || exactRevision !== undefined || guard !== undefined;
       const operation = queue.current
         .catch(() => undefined)
         .then(async () => {
-          if (!progressRef.current) throw new Error("Setup is no longer in progress");
-          // A refresh can reach the query cache before the render that remounts
-          // the step's form. Local queued saves may advance the revision; external
-          // advances fence out all drafts composed against an earlier revision.
-          if (fenced) {
+          /** Whether the write may still be sent, from what this tab knows now. */
+          const admitted = () => {
+            if (!progressRef.current) throw new Error("Setup is no longer in progress");
+            if (!fenced) return true;
+            // A refresh can reach the query cache before the render that remounts
+            // the step's form. Local queued saves may advance the revision; external
+            // advances fence out all drafts composed against an earlier revision.
             const observed = utils.bootstrap.status.getData();
-            if (observed && !observed.progress) return undefined;
+            if (observed && !observed.progress) return false;
             if (observed?.progress && observed.progress.revision > progressRef.current.revision) {
               externalRevisionRef.current = observed.progress.revision;
               progressRef.current = observed.progress;
@@ -312,12 +354,22 @@ function OnboardingContent() {
               (fence.composedRevision < externalRevisionRef.current ||
                 progressRef.current.step !== fence.step)
             )
-              return undefined;
+              return false;
             // A transition bound to the revision its own flush saved: any write
             // since, local or external, refuses it rather than moving newer progress.
             if (exactRevision !== undefined && progressRef.current.revision !== exactRevision)
-              return undefined;
+              return false;
+            return true;
+          };
+          if (!admitted()) return undefined;
+          if (guard) {
+            // The action that queued this write may have ended while it waited,
+            // and the served contract is read as the last await before sending.
+            if (!guard.current()) return undefined;
+            await guard.check?.();
+            if (!guard.current() || !admitted()) return undefined;
           }
+          if (!progressRef.current) throw new Error("Setup is no longer in progress");
           if (
             (!values.draft ||
               JSON.stringify({ ...progressRef.current.draft, ...values.draft }) ===
@@ -356,13 +408,17 @@ function OnboardingContent() {
       values: Omit<RouterInputs["bootstrap"]["save"], "revision">,
       composedRevision: number,
       exactRevision?: number,
-    ) => (await save(values, { composedRevision, step: "git" }, exactRevision))?.revision ?? null,
+      guard?: ActionGuard,
+    ) =>
+      (await save(values, { composedRevision, step: "git" }, exactRevision, guard))?.revision ??
+      null,
     [save],
   );
   /** Resolves to the revision the Project step's draft saved, or null when it was refused. */
   const saveDraft = useCallback(
-    async (draft: OnboardingDraftPatch, composedRevision: number) =>
-      (await save({ draft }, { composedRevision, step: "project" }))?.revision ?? null,
+    async (draft: OnboardingDraftPatch, composedRevision: number, guard?: ActionGuard) =>
+      (await save({ draft }, { composedRevision, step: "project" }, undefined, guard))?.revision ??
+      null,
     [save],
   );
   /** Leaves the Project step, only from the progress the Project form's own flush saved. */
@@ -876,6 +932,7 @@ function OnboardingContent() {
                             Math.max(progressRef.current?.revision ?? 0, progress.revision),
                           saveDraft,
                           refresh,
+                          reconcile,
                           onBack: (revision) => {
                             backFromProject("git", revision);
                           },
@@ -886,8 +943,21 @@ function OnboardingContent() {
                         }}
                         cancelLabel="Skip"
                         onCancel={() => {
-                          void save({ complete: true })
-                            .then(() => {
+                          // Skip completes only the setup it was pressed on: a
+                          // newer draft from another tab refuses it.
+                          const skippedAt = Math.max(
+                            progressRef.current?.revision ?? 0,
+                            progress.revision,
+                          );
+                          void save(
+                            { complete: true },
+                            { composedRevision: skippedAt, step: "project" },
+                          )
+                            .then((saved) => {
+                              if (saved === undefined) {
+                                void refresh();
+                                return;
+                              }
                               // No project means no manager chat: open the org's Projects settings.
                               const accountId = progressRef.current?.accountId;
                               const account = orgs.data?.find((a) => a.id === accountId);

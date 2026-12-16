@@ -49,22 +49,27 @@ import {
   useRepositoryCoverage,
 } from "@/components/repository-fields";
 import {
+  ReconcileRetry,
   RemoteFormFailureNotice,
   RemoteSurfacesRetry,
   StaleRepositoryForm,
 } from "@/components/repository-cutover";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
+  type ActionGuard,
   RemoteSurfacesCheckError,
   StaleRepositoryFormError,
+  SupersededActionError,
+  isMissingProcedure,
   useCutoverFence,
+  useFormActions,
   useRemoteSurfaces,
 } from "@/hooks/use-remote-surfaces";
 import {
   UNVERIFIED_REPOSITORY_MESSAGE,
   useRemoteVerification,
 } from "@/hooks/use-remote-verification";
-import { verificationFailure } from "@/lib/write-outcome";
+import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
 
 export interface OnboardingProjectRepository {
   repoUrl: string;
@@ -158,9 +163,22 @@ export function ProjectCreateForm({
   onboarding?: {
     initialDraft: OnboardingDraft;
     revision: () => number;
-    /** Saves the Project step's draft composed at `composedRevision`; resolves to the saved revision or null. */
-    saveDraft: (draft: OnboardingDraftPatch, composedRevision: number) => Promise<number | null>;
+    /**
+     * Saves the Project step's draft composed at `composedRevision`; resolves to
+     * the saved revision or null. A guard binds a submit's flush to that submit.
+     */
+    saveDraft: (
+      draft: OnboardingDraftPatch,
+      composedRevision: number,
+      guard?: ActionGuard,
+    ) => Promise<number | null>;
     refresh: () => Promise<void>;
+    /**
+     * Reads setup status from the server after a create whose outcome is
+     * unknown. Rejects when the read fails; "superseded" when newer progress
+     * already replaced this form's.
+     */
+    reconcile: () => Promise<"completed" | "unfinished" | "superseded">;
     /** Back to Git from the revision the form's own flush saved. */
     onBack: (revision: number) => void;
     /** Back to the runtime step from the revision the form's own flush saved. */
@@ -323,17 +341,29 @@ export function ProjectCreateForm({
       clearTimeout(t);
     };
   }, [draftKey, slugTooLong, composedRevision]);
-  /** Onboarding: resolves to the revision the flush saved, or null when it was refused. */
-  async function persistDraft(): Promise<number | null | undefined> {
+  /**
+   * Onboarding: resolves to the revision the flush saved, or null when it was
+   * refused. A submit's flush carries the submit's `current`, so a Skip or an
+   * unmount while it waits in the queue keeps it from being sent.
+   */
+  async function persistDraft(current?: () => boolean): Promise<number | null | undefined> {
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
     }
     if (!onboarding) return undefined;
     queuedDraft.current = draftKey;
-    return onboarding.saveDraft(draft, composedRevision);
+    return onboarding.saveDraft(
+      draft,
+      composedRevision,
+      current
+        ? {
+            current,
+            check: () => fence.ensure(current),
+          }
+        : undefined,
+    );
   }
-  const intent = () => (onboarding ? { revision: onboarding.revision() } : undefined);
   function changeRepository(url: string) {
     setRepoUrl(url);
     verification.clear();
@@ -344,6 +374,12 @@ export function ProjectCreateForm({
   }
   const submitting = useRef(false);
   const [pending, setPending] = useState(false);
+  const actions = useFormActions();
+  /**
+   * A create whose outcome is unknown is settled by a read before Create is
+   * offered again: pending while it runs, failed until a Retry of the read succeeds.
+   */
+  const [reconciling, setReconciling] = useState<"pending" | "failed" | null>(null);
   // Refusals of one input, shown under it and cleared when it changes. Inputs
   // are disabled while a request is pending, so a refusal always names the
   // value still in the field.
@@ -363,6 +399,8 @@ export function ProjectCreateForm({
   const fail = (error: unknown, format?: (error: unknown) => string) => {
     // The form already shows the switch: it follows the new contract or remounts.
     if (error instanceof StaleRepositoryFormError) return;
+    // The user left or replaced the action before anything was sent.
+    if (error instanceof SupersededActionError) return;
     if (error instanceof RemoteSurfacesCheckError) {
       setCheckFailed(true);
       return;
@@ -391,8 +429,34 @@ export function ProjectCreateForm({
     onCreated?.({ id: p.id, slug: p.slug });
   }
 
+  /**
+   * Reads what an unconfirmed create left behind. Nothing is sent again: the
+   * form keeps its draft and offers Create only once the read has answered.
+   */
+  async function reconcileCreate(): Promise<void> {
+    setReconciling("pending");
+    try {
+      if (onboarding) {
+        // A completed status leaves onboarding and newer progress remounts this
+        // form; an unfinished one keeps the draft with the notice.
+        if ((await onboarding.reconcile()) === "unfinished") setUnconfirmed(true);
+      } else {
+        // The create may have committed: show what the list says, never resend.
+        setUnconfirmed(true);
+        const projects = await utils.client.project.listForAccount.query({ accountId });
+        await utils.project.listForAccount.cancel({ accountId });
+        utils.project.listForAccount.setData({ accountId }, projects);
+        void utils.project.list.invalidate();
+        void utils.projectRemotes.list.invalidate({ accountId });
+      }
+      setReconciling(null);
+    } catch {
+      setReconciling("failed");
+    }
+  }
+
   /** New project on the project remotes contract: probe, then create with its preview. */
-  async function createOnRemotes(): Promise<void> {
+  async function createOnRemotes(current: () => boolean): Promise<void> {
     const slugValue = normalizeSlug(slug);
     if (!slugValue) {
       setFieldErrors({ slug: "Slug is required" });
@@ -413,7 +477,7 @@ export function ProjectCreateForm({
         verification.setFailure({ kind: "runtime" });
         return;
       }
-      await fence.ensure();
+      await fence.ensure(current);
       try {
         preview = await utils.client.projectRemotes.probe.mutate({ accountId, repoUrl: url });
       } catch (error) {
@@ -422,7 +486,7 @@ export function ProjectCreateForm({
         return;
       }
     }
-    await fence.ensure();
+    await fence.ensure(current);
     onCreatingChange?.(true);
     try {
       const created = await utils.client.projectRemotes.createForAccount.mutate({
@@ -438,15 +502,7 @@ export function ProjectCreateForm({
     } catch (error) {
       const slugRefusal = inputErrors(error).slug;
       if (slugRefusal) setFieldErrors({ slug: slugRefusal });
-      else if (!verification.refuse(error, { repoUrl: url })) {
-        // The create may have committed: show what the lists say, never resend.
-        setUnconfirmed(true);
-        void Promise.all([
-          utils.project.list.invalidate(),
-          utils.project.listForAccount.invalidate({ accountId }),
-          utils.projectRemotes.list.invalidate({ accountId }),
-        ]);
-      }
+      else if (!verification.refuse(error, { repoUrl: url })) await reconcileCreate();
     } finally {
       onCreatingChange?.(false);
     }
@@ -460,6 +516,7 @@ export function ProjectCreateForm({
   async function createOnboardingOnRemotes(
     setup: NonNullable<typeof onboarding>,
     revision: number,
+    current: () => boolean,
   ): Promise<void> {
     const slugValue = normalizeSlug(slug);
     if (!slugValue) {
@@ -476,7 +533,7 @@ export function ProjectCreateForm({
     try {
       let preview;
       if (url) {
-        await fence.ensure();
+        await fence.ensure(current);
         preview = await utils.client.projectRemotes.probeOnboarding.mutate({
           accountId,
           repoUrl: url,
@@ -485,7 +542,7 @@ export function ProjectCreateForm({
           ...(gitToken ? { gitToken } : {}),
         });
       }
-      await fence.ensure();
+      await fence.ensure(current);
       createSent = true;
       const p = await utils.client.projectRemotes.createOnboarding.mutate({
         accountId,
@@ -501,9 +558,19 @@ export function ProjectCreateForm({
       await projectCreated(p);
       void utils.projectRemotes.list.invalidate({ accountId });
     } catch (error) {
+      // The user left before anything was sent.
+      if (error instanceof SupersededActionError) return;
       // The check stopped the create before it was sent: nothing is uncertain.
       if (error instanceof RemoteSurfacesCheckError) {
         setCheckFailed(true);
+        return;
+      }
+      if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+      const verdict = verificationFailure(error);
+      if (createSent && verdict.kind === "uncertain") {
+        // Setup may have completed: the create stays pending until a status
+        // read answers, and is never sent again from here.
+        await reconcileCreate();
         return;
       }
       // Only a failed create refreshes progress. After a success the page
@@ -511,26 +578,23 @@ export function ProjectCreateForm({
       // complete would send it home first.
       void setup.refresh();
       if (error instanceof StaleRepositoryFormError) return;
-      const verdict = verificationFailure(error);
       if (verdict.kind === "runtime") verification.setFailure({ kind: "runtime" });
-      else if (verdict.kind === "uncertain") {
-        // Setup may have completed: the refreshed status leaves onboarding or keeps the draft.
-        if (createSent) setUnconfirmed(true);
-        else verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
-      } else fail(error);
+      else if (verdict.kind === "uncertain")
+        verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
+      else fail(error);
     } finally {
       onCreatingChange?.(false);
     }
   }
 
-  async function handleCreate(): Promise<void> {
+  async function handleCreate(current: () => boolean): Promise<void> {
     if (pathUnresolved) return;
     verification.clear();
     setUnconfirmed(false);
     setCheckFailed(false);
     if (!onboarding && remotesPath) {
       if (description.length > PROJECT_DESCRIPTION_MAX || slugTooLong) return;
-      await createOnRemotes();
+      await createOnRemotes(current);
       return;
     }
     if (
@@ -540,35 +604,53 @@ export function ProjectCreateForm({
       slugTooLong
     )
       return;
-    const flushed = await persistDraft();
+    const flushed = await persistDraft(current);
     if (onboarding && (flushed === null || flushed === undefined)) {
       // Newer progress or another step owns the draft now: nothing is sent.
       void onboarding.refresh();
       return;
     }
     if (onboarding && remotesPath && typeof flushed === "number") {
-      await createOnboardingOnRemotes(onboarding, flushed);
+      await createOnboardingOnRemotes(onboarding, flushed, current);
       return;
     }
+    // A first-run create is bound to the revision its own flush saved, never a
+    // later one another tab or step wrote.
+    const intent = typeof flushed === "number" ? { revision: flushed } : undefined;
+    let createSent = false;
+    const send = async (input: Parameters<typeof createProject.mutateAsync>[0]) => {
+      await fence.ensure(current);
+      createSent = true;
+      await create(input);
+    };
+    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- caught values are formatted by requestErrorMessage.
+    const settleFailure = async (error: unknown, format: (failure: unknown) => string) => {
+      if (error instanceof SupersededActionError) return;
+      if (createSent && writeOutcome(error).kind === "uncertain") {
+        // The create may have committed: read before Create is offered again.
+        await reconcileCreate();
+        return;
+      }
+      if (onboarding) void onboarding.refresh();
+      fail(error, format);
+    };
     if (!hasRepository) {
       if (!slug.trim()) {
         setFieldErrors({ slug: "Slug is required" });
         return;
       }
       try {
-        await fence.ensure();
-        await create({
+        await send({
           accountId,
           slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
           description,
           memoryEnabled,
           playbookIds,
           defaultKinds,
-          onboarding: intent(),
+          onboarding: intent,
         });
       } catch (error) {
-        if (onboarding) void onboarding.refresh();
-        fail(error, (failure) => errorText(failure, "Could not create project"));
+        await settleFailure(error, (failure) => errorText(failure, "Could not create project"));
       }
       return;
     }
@@ -606,40 +688,46 @@ export function ProjectCreateForm({
       }
     }
     try {
-      await fence.ensure();
+      // Each request seals its own envelope before the capability check, so the
+      // check is the last await before the request is sent.
+      const probeToken = onboarding
+        ? repository?.gitToken
+        : await sealGitToken(gitToken, safeRepoUrl);
+      await fence.ensure(current);
       // The project starts on the remote's default branch; Settings can change it.
       const result = onboarding
         ? await utils.client.project.probeRepository.mutate({
             accountId,
             repoUrl: safeRepoUrl,
-            gitToken: repository?.gitToken,
+            gitToken: probeToken,
             connection: connection ?? undefined,
           })
         : await probeRepo.mutateAsync({
             accountId,
             repoUrl: safeRepoUrl,
-            gitToken: await sealGitToken(gitToken, safeRepoUrl),
+            gitToken: probeToken,
             connection: undefined,
           });
-      await fence.ensure();
-      await create({
+      const createToken = onboarding
+        ? repository?.gitToken
+        : await sealGitToken(gitToken, safeRepoUrl);
+      await send({
         accountId,
         slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
         repoUrl: safeRepoUrl,
         defaultBranch: result.defaultBranch,
         gitProvider: result.gitProvider,
-        gitToken: onboarding ? repository?.gitToken : await sealGitToken(gitToken, safeRepoUrl),
+        gitToken: createToken,
         description,
         connection: onboarding ? (connection ?? undefined) : undefined,
         memoryEnabled,
         playbookIds,
         defaultKinds,
-        onboarding: intent(),
+        onboarding: intent,
       });
       setGitToken("");
     } catch (error) {
-      if (onboarding) void onboarding.refresh();
-      fail(error, (failure) =>
+      await settleFailure(error, (failure) =>
         failure instanceof Error
           ? repositorySetupError(failure, "Could not seal git token")
           : errorText(failure, "Could not seal git token"),
@@ -653,10 +741,10 @@ export function ProjectCreateForm({
   }
 
   function startCreate(): void {
-    if (submitting.current) return;
+    if (submitting.current || reconciling) return;
     submitting.current = true;
     setPending(true);
-    void handleCreate()
+    void handleCreate(actions.begin())
       .catch((error: Error) => {
         fail(error);
       })
@@ -664,6 +752,23 @@ export function ProjectCreateForm({
         submitting.current = false;
         setPending(false);
       });
+  }
+
+  /** Repeats only the read that settles an unconfirmed create. */
+  function retryReconcile(): void {
+    if (submitting.current) return;
+    submitting.current = true;
+    setPending(true);
+    void reconcileCreate().finally(() => {
+      submitting.current = false;
+      setPending(false);
+    });
+  }
+
+  /** Cancel and Skip end the pending submit only: an unsent request stays unsent. */
+  function cancel(): void {
+    actions.abandon();
+    onCancel?.();
   }
 
   /** Leaves the Project step from the revision its own flush saves. */
@@ -708,6 +813,11 @@ export function ProjectCreateForm({
         onCheckedChange={(checked) => {
           setConnectRepository(checked);
           setPlaybookIds([]);
+          // A repository's refusal says nothing about a project without one.
+          if (!checked) {
+            verification.clear();
+            clearFieldErrors("repoUrl", "gitToken");
+          }
         }}
       />
     </CreateField>
@@ -797,7 +907,8 @@ export function ProjectCreateForm({
   );
 
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
-  if (!onboarding && fence.stale) return <StaleRepositoryForm onClose={onCancel} />;
+  if (!onboarding && fence.stale)
+    return <StaleRepositoryForm onClose={onCancel ? cancel : undefined} />;
   return (
     <form onSubmit={submit} className="settings-col flex flex-col">
       <CreateField label="Slug" htmlFor="proj-slug" description="Lowercase, [a-z0-9-]">
@@ -863,7 +974,7 @@ export function ProjectCreateForm({
       {runtimeRequired && verification.failure?.kind !== "runtime" ? (
         <RepositoryRuntimeRequired onConnect={connectRuntime} />
       ) : null}
-      {verification.failure ? (
+      {verification.failure && (onboarding || connectRepository) ? (
         <RemoteFormFailureNotice
           failure={verification.failure}
           onOpenIntegrations={onOpenIntegrations}
@@ -884,6 +995,15 @@ export function ProjectCreateForm({
           {onboarding ? UNCONFIRMED_ONBOARDING_PROJECT_MESSAGE : UNCONFIRMED_PROJECT_MESSAGE}
         </SettingsAttentionCallout>
       ) : null}
+      {reconciling === "failed" ? (
+        <div className="mt-4">
+          <ReconcileRetry
+            onRetry={retryReconcile}
+            pending={pending}
+            testId="new-project-reconcile-failed"
+          />
+        </div>
+      ) : null}
       {remoteSurfaces.error && pathUnresolved ? (
         <div className="mt-4">
           <RemoteSurfacesRetry onRetry={remoteSurfaces.retry} />
@@ -898,11 +1018,12 @@ export function ProjectCreateForm({
           form. In onboarding it goes back to the Git step. */}
       <SettingsFormActions
         submitLabel="Create"
-        onCancel={onCancel ?? (() => undefined)}
+        onCancel={cancel}
         cancelLabel={cancelLabel}
         pending={pending}
         disabled={
           created ||
+          reconciling !== null ||
           runtimeRequired ||
           !!repositoryAttention ||
           description.length > PROJECT_DESCRIPTION_MAX ||

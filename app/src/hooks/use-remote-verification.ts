@@ -35,16 +35,15 @@ export function useRemoteVerification(accountId: string) {
       if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
       const verdict = verificationFailure(error);
       if (verdict.kind === "uncertain") return false;
-      if (verdict.kind === "runtime") {
-        setFailure({ kind: "runtime" });
-        return true;
-      }
       setFailure(
-        verdict.kind === "access"
-          ? { kind: "access", message: verdict.message }
-          : { kind: "message", message: verdict.message },
+        verdict.kind === "runtime"
+          ? { kind: "runtime" }
+          : verdict.kind === "access"
+            ? { kind: "access", message: verdict.message }
+            : { kind: "message", message: verdict.message },
       );
-      if (verdict.kind === "access" || verdict.kind === "conflict") {
+      if (verdict.kind === "runtime") void utils.runtime.repositoryStatus.invalidate();
+      if (verdict.kind === "access" || verdict.kind === "conflict" || verdict.kind === "runtime") {
         // Any answer cached before this refusal may be the Ready it contradicts.
         setDeniedAt(Date.now());
         if (scope.repoUrl)

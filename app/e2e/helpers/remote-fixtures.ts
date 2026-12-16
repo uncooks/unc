@@ -204,6 +204,7 @@ function remoteProcedure(name: string): RemoteProcedure | null {
     "createForAccount",
     "createOnboarding",
     "add",
+    "reverify",
   ];
   return names.find((candidate) => candidate === name) ?? null;
 }
@@ -538,6 +539,14 @@ export class RemoteFixtures {
     this.requireProject(projectId).serial += 1;
   }
 
+  /** Removes a remote outside the page, as another tab would, bumping the version. */
+  retire(projectId: string, name: string): void {
+    const remote = this.remoteNamed(projectId, name);
+    remote.state = "retired";
+    remote.isDefault = false;
+    this.requireProject(projectId).serial += 1;
+  }
+
   /** A removal blocker on one remote, at the same settings version. */
   block(projectId: string, name: string, blocker: string): void {
     this.remoteNamed(projectId, name).blockers.push(blocker);
@@ -694,6 +703,8 @@ export class RemoteFixtures {
         defaultBranch: remote.defaultBranch,
         state: remote.state,
         isDefault: remote.isDefault,
+        conflicted: false,
+        recoveryVersion: null,
         connection: remote.connection ?? this.connectionFor(remote.repoUrl, project.id, true),
       })),
     };
@@ -956,6 +967,14 @@ export class RemoteFixtures {
         blockers: this.blockers(project, this.attachedTarget(project, remoteId)),
       });
     },
+    // No fixture remote is ever in an identity conflict, so there is nothing to reverify.
+    reverify: ({ accountId }) => {
+      this.assertAccount(accountId);
+      throw new Refusal(
+        "CONFLICT",
+        "This conflict changed. Reload the project before verifying again.",
+      );
+    },
     remove: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
@@ -1005,8 +1024,9 @@ export class RemoteFixtures {
         )
       )
         throw new Refusal("CONFLICT", "Remote name or repository already in use.");
+      // As the server does: a project with no live remote gets `origin`, whatever was sent.
       const remoteId = this.seedRemote(project, {
-        name: normalized ?? "origin",
+        name: rows.length && normalized ? normalized : "origin",
         repoUrl: confirmed.repoUrl,
         defaultBranch: confirmed.defaultBranch,
       });

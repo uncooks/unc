@@ -47,7 +47,9 @@ import {
 } from "@/components/repository-fields";
 import { RemoteSurfacesRetry } from "@/components/repository-cutover";
 import {
+  type ActionGuard,
   StaleRepositoryFormError,
+  isMissingProcedure,
   useCutoverFence,
   useRemoteSurfaces,
 } from "@/hooks/use-remote-surfaces";
@@ -591,11 +593,15 @@ export function OnboardingGit({
   stagedToken: OnboardingStagedToken | null;
   onStageToken: (token: OnboardingStagedToken | null) => void;
   outcome: GithubOutcome | null;
-  /** Resolves to the saved revision, or null when the write was refused. */
+  /**
+   * Resolves to the saved revision, or null when the write was refused. A
+   * guard binds a Continue's writes to that Continue while they wait in the queue.
+   */
   save: (
     values: GitSave,
     composedRevision: number,
     exactRevision?: number,
+    guard?: ActionGuard,
   ) => Promise<number | null>;
   refresh: () => Promise<void>;
   /** The contract the page keyed this form on; undefined until it resolves. */
@@ -818,14 +824,24 @@ export function OnboardingGit({
     timer.current = null;
   }
 
-  /** Flushes the draft; resolves to the revision it saved, or null when refused or superseded. */
-  async function persist(source = activeSource): Promise<number | null> {
+  /**
+   * Flushes the draft; resolves to the revision it saved, or null when refused
+   * or superseded. Continue's flush carries its guard, so an edit made while it
+   * waits behind an earlier save keeps the abandoned draft from being written.
+   */
+  async function persist(source = activeSource, guard?: ActionGuard): Promise<number | null> {
     cancelTimer();
     const started = generation.current;
     const values = { sources: oneSource(source), draft: draftFor(source) };
     attempted.current = JSON.stringify(values);
-    const savedRevision = await save(values, revision);
+    const savedRevision = await save(values, revision, undefined, guard);
     return savedRevision !== null && generation.current === started ? savedRevision : null;
+  }
+
+  /** One Continue: current while the draft it read is unedited and the form is mounted. */
+  function continueGuard(started: number): ActionGuard {
+    const current = () => generation.current === started;
+    return { current, check: () => fence.ensure(current) };
   }
 
   async function flushForRedirect(): Promise<boolean> {
@@ -959,12 +975,13 @@ export function OnboardingGit({
       return;
     }
     const started = generation.current;
+    const guard = continueGuard(started);
     setError(null);
     setProbing(true);
     let probeInFlight = false;
     try {
-      if ((await persist()) === null || generation.current !== started) return;
-      await fence.ensure();
+      const flushed = await persist(activeSource, guard);
+      if (flushed === null || generation.current !== started) return;
       const connection: ConnectionInput =
         activeSource === "pat"
           ? { kind: "pat" }
@@ -979,8 +996,8 @@ export function OnboardingGit({
             : await sealGitToken(token, safeUrl)
           : undefined;
       if (generation.current !== started) return;
+      await fence.ensure(guard.current);
       probeInFlight = true;
-      await fence.ensure();
       await utils.client.project.probeRepository.mutate({
         accountId,
         repoUrl: safeUrl,
@@ -994,7 +1011,7 @@ export function OnboardingGit({
         setToken("");
       }
       setSaving(true);
-      await fence.ensure();
+      // The transition moves only the progress its own flush saved.
       const savedRevision = await save(
         {
           step: "project",
@@ -1006,9 +1023,12 @@ export function OnboardingGit({
           },
         },
         revision,
+        flushed,
+        guard,
       );
       if (savedRevision === null && sealed) onStageToken(null);
     } catch (failure) {
+      if (isMissingProcedure(failure)) void utils.remoteCutover.surfaces.invalidate();
       if (generation.current !== started) return;
       void refresh();
       // The page remounts this form on the contract it switched to.
@@ -1045,12 +1065,13 @@ export function OnboardingGit({
     const canonical = strict?.url;
     if (!canonical) return;
     const started = generation.current;
+    const guard = continueGuard(started);
     setError(null);
     setProbing(true);
     let sealed: Awaited<ReturnType<typeof sealGitToken>> | undefined;
     let flushed: number | null = null;
     try {
-      flushed = await persist();
+      flushed = await persist(source, guard);
       if (flushed === null || generation.current !== started) return;
       sealed =
         source === "pat"
@@ -1059,7 +1080,7 @@ export function OnboardingGit({
             : await sealGitToken(token, safeUrl)
           : undefined;
       if (generation.current !== started) return;
-      await fence.ensure();
+      await fence.ensure(guard.current);
       await utils.client.projectRemotes.probeOnboarding.mutate({
         accountId,
         repoUrl: canonical,
@@ -1073,7 +1094,6 @@ export function OnboardingGit({
         setToken("");
       }
       setSaving(true);
-      await fence.ensure();
       const moved = await save(
         {
           step: "project",
@@ -1086,12 +1106,15 @@ export function OnboardingGit({
         },
         revision,
         flushed,
+        guard,
       );
       if (moved === null) {
         if (sealed) onStageToken(null);
         void refresh();
       }
     } catch (failure) {
+      // A procedure the server no longer serves means the contract changed.
+      if (isMissingProcedure(failure)) void utils.remoteCutover.surfaces.invalidate();
       if (generation.current !== started) return;
       await refresh();
       if (generation.current !== started || failure instanceof StaleRepositoryFormError) return;
@@ -1338,9 +1361,19 @@ export function OnboardingGit({
                       </p>
                     ) : null}
                     {row.key !== "pat" && coverageError ? (
-                      <p role="alert" className="text-13 text-destructive">
-                        {coverageError}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <p role="alert" className="text-13 text-destructive">
+                          {coverageError}
+                        </p>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={coverage.retry}
+                          data-testid="onboarding-coverage-retry"
+                        >
+                          Retry
+                        </button>
+                      </div>
                     ) : null}
                   </div>
                 ) : null}

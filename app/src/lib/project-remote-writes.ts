@@ -38,6 +38,28 @@ export async function refreshRemoteReads(utils: TrpcUtils, owner: RemoteOwner): 
 }
 
 /**
+ * Reads the remotes view straight from the server and publishes it. Rejects
+ * when the read fails, so a caller never mistakes the cached view for an answer.
+ */
+export async function readRemotes(
+  utils: TrpcUtils,
+  owner: RemoteOwner,
+): Promise<ProjectRemotesView> {
+  const key = { accountId: owner.accountId, projectId: owner.projectId };
+  const view = await utils.client.projectRemotes.get.query(key);
+  await utils.projectRemotes.get.cancel(key);
+  utils.projectRemotes.get.setData(key, view);
+  return view;
+}
+
+/**
+ * `ownsRead`: the caller reads the remotes view itself after this result (a
+ * form still open to reconcile or recover), so settlement leaves it out and
+ * only the other reads are refreshed.
+ */
+type OwnsRead = (result: RemoteWriteResult) => boolean;
+
+/**
  * Sends one write and settles it. A plain async function over the utils
  * captured at dispatch, so settlement still runs when the form that sent it
  * has unmounted (the user switched tabs before the response).
@@ -51,6 +73,7 @@ async function settle(
   owner: RemoteOwner,
   write: () => Promise<object>,
   library: boolean,
+  ownsRead?: OwnsRead,
 ): Promise<RemoteWriteResult> {
   let result: RemoteWriteResult;
   try {
@@ -66,18 +89,37 @@ async function settle(
         : { kind: "uncertain" };
   }
   await Promise.all([
-    refreshRemoteReads(utils, owner),
+    ownsRead?.(result)
+      ? Promise.all([
+          utils.projectRemotes.list.invalidate({ accountId: owner.accountId }),
+          utils.project.get.invalidate({ id: owner.projectId }),
+        ])
+      : refreshRemoteReads(utils, owner),
     library ? utils.playbook.listForProject.invalidate({ projectId: owner.projectId }) : null,
   ]);
   return result;
 }
 
-export function addRemote(utils: TrpcUtils, input: Inputs["add"]): Promise<RemoteWriteResult> {
-  return settle(utils, input, () => utils.client.projectRemotes.add.mutate(input), true);
+export function addRemote(
+  utils: TrpcUtils,
+  input: Inputs["add"],
+  ownsRead?: OwnsRead,
+): Promise<RemoteWriteResult> {
+  return settle(utils, input, () => utils.client.projectRemotes.add.mutate(input), true, ownsRead);
 }
 
-export function removeRemote(utils: TrpcUtils, target: RemoteTarget): Promise<RemoteWriteResult> {
-  return settle(utils, target, () => utils.client.projectRemotes.remove.mutate(target), true);
+export function removeRemote(
+  utils: TrpcUtils,
+  target: RemoteTarget,
+  ownsRead?: OwnsRead,
+): Promise<RemoteWriteResult> {
+  return settle(
+    utils,
+    target,
+    () => utils.client.projectRemotes.remove.mutate(target),
+    true,
+    ownsRead,
+  );
 }
 
 export function setDefaultRemote(

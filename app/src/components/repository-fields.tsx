@@ -374,11 +374,24 @@ export function useRepositoryCoverage(input: {
 }): RepositoryCoverageState {
   const remotes = input.path === "remotes";
   const trimmed = input.repoUrl.trim();
-  const debounced = useDebouncedValue(trimmed, 400);
+  // The URL settles together with the path it was typed under, so a value
+  // debounced on one contract is never sent to the other after a switch.
+  const typed = `${remotes ? "remotes" : "legacy"}\n${trimmed}`;
+  const settledTyped = useDebouncedValue(typed, 400);
+  const settledRemotes = settledTyped.startsWith("remotes\n");
+  const debounced = settledTyped.slice(settledTyped.indexOf("\n") + 1);
+  const current = settledTyped === typed;
   const enabled = input.enabled ?? true;
-  const parseable = enabled && (remotes ? debounced !== "" : isHttpRepositoryUrl(debounced));
+  // The scoped lookup only ever sees the canonical value the strict check returns:
+  // a credential URL or any other refused value keys no request.
+  const remoteUrl =
+    settledRemotes && debounced !== "" && strictRepositoryUrl(debounced).url === debounced
+      ? debounced
+      : "";
+  const legacyUrl = !settledRemotes && isHttpRepositoryUrl(debounced) ? debounced : "";
+  const parseable = enabled && current && (remotes ? remoteUrl !== "" : legacyUrl !== "");
   const legacy = trpc.project.repositoryCoverage.useQuery(
-    { accountId: input.accountId, repoUrl: debounced, projectId: input.projectId },
+    { accountId: input.accountId, repoUrl: legacyUrl, projectId: input.projectId },
     {
       enabled: parseable && !remotes,
       placeholderData: keepPreviousData,
@@ -389,7 +402,7 @@ export function useRepositoryCoverage(input: {
   const scoped = trpc.projectRemotes.coverage.useQuery(
     {
       accountId: input.accountId,
-      repoUrl: debounced,
+      repoUrl: remoteUrl,
       ...(input.projectId ? { projectId: input.projectId } : {}),
     },
     {
@@ -413,7 +426,7 @@ export function useRepositoryCoverage(input: {
       kind: null,
       integrationId: null,
       error: null,
-      pending: debounced !== trimmed,
+      pending: !current,
       uncovered: false,
       ready: false,
       problems: [],
@@ -421,19 +434,15 @@ export function useRepositoryCoverage(input: {
       retry,
     };
   if (remotes) {
-    const current = debounced === trimmed;
     const settled =
-      current &&
-      scoped.isSuccess &&
-      !scoped.isPlaceholderData &&
-      scoped.dataUpdatedAt > (input.deniedAt ?? 0);
+      scoped.isSuccess && !scoped.isPlaceholderData && scoped.dataUpdatedAt > (input.deniedAt ?? 0);
     const data = settled ? scoped.data : undefined;
     return {
       coveredBy: data?.ready ? data.label : null,
       kind: data?.ready ? data.kind : null,
       integrationId: data?.ready ? data.integrationId : null,
-      error: current && scoped.isError ? scoped.error : null,
-      pending: !settled && !(current && scoped.isError),
+      error: scoped.isError ? scoped.error : null,
+      pending: !settled && !scoped.isError,
       uncovered: !!data && !data.ready,
       ready: !!data?.ready,
       problems: data?.problems ?? [],
@@ -441,12 +450,12 @@ export function useRepositoryCoverage(input: {
       retry,
     };
   }
-  const pending = debounced !== trimmed || legacy.isFetching || legacy.isPlaceholderData;
+  const pending = legacy.isFetching || legacy.isPlaceholderData;
   return {
     coveredBy: legacy.data?.label ?? null,
     kind: pending || legacy.isError ? null : (legacy.data?.kind ?? null),
     integrationId: pending || legacy.isError ? null : (legacy.data?.integrationId ?? null),
-    error: debounced === trimmed ? (legacy.error ?? null) : null,
+    error: legacy.error ?? null,
     pending: pending || (legacy.data === undefined && !legacy.isError),
     uncovered: !pending && legacy.isSuccess && legacy.data === null,
     ready: false,
