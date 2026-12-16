@@ -10,7 +10,10 @@ import {
 } from "@/server/runtime/protocol";
 import type { RuntimeRelayRequest } from "@/server/replica/runtime-port";
 import { recoverTerminalRequest, pinnedBody } from "@/server/engine/results/pinned-request";
-import { preparePinnedFence } from "@/server/engine/results/pinned-publication-fence";
+import {
+  preparePinnedFence,
+  lockPinnedPublication,
+} from "@/server/engine/results/pinned-publication-fence";
 import { pinnedEvidence, lockPrTask } from "@/server/engine/results/pr-operation-ledger";
 import {
   armPrCleanup,
@@ -22,7 +25,7 @@ import { classifySelfActivity } from "@/server/integrations/routing/self-activit
 import { continuePinnedPublication } from "@/server/engine/push";
 import { insertPendingEffect, loadBaselineLifecycleEvent } from "../helpers/postgres-task-state";
 import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
-import { projectGitRemotes, forgeSelfOperations } from "@/server/db/schema";
+import { projectGitRemotes, forgeSelfOperations, forgeCiHeadStates } from "@/server/db/schema";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
@@ -2556,6 +2559,11 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "terminal"],
     ["gitlab", "terminal"],
     ["github", "goal"],
+    ["gitlab", "goal-lost"],
+    ["github", "ssh-stale"],
+    ["github", "adopt"],
+    ["github", "legacy"],
+    ["gitlab", "http-ack"],
     ["gitlab", "refusal"],
     ["github", "secret_unavailable"],
     ["gitlab", "redaction_capacity_exceeded"],
@@ -2569,8 +2577,17 @@ describePostgres("account Git PAT authority races", () => {
     async (provider, scenario) => {
       const { db } = reader;
       const gh = provider === "github";
-      const repoUrl = gh ? REPO : GITLAB_REPO,
-        origin = gh ? ORIGIN : GITLAB_ORIGIN;
+      const port = scenario === "http-ack" || (!gh && scenario === "terminal");
+      const repoUrl = gh
+        ? REPO
+        : port
+          ? "http://gitlab.example:80/team/subgroup/app"
+          : scenario === "recover"
+            ? "http://gitlab.example/team/subgroup/app"
+            : GITLAB_REPO;
+      const transport = effectiveGitRepoUrl(repoUrl);
+      const { origin } = repositoryCoordinates(repoUrl);
+      const ssh = scenario === "race" || scenario === "ssh-stale" || scenario === "goal-lost";
       const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
       const s = await scaffoldTask(db, {
         accountId,
@@ -2581,6 +2598,7 @@ describePostgres("account Git PAT authority races", () => {
       const { projectId, taskId } = s;
       const coord = s.coordinator.id;
       if (gh) await app("99");
+      else if (port) await seedRecoveryGroupBot(new URL(transport).host);
       else {
         const pat = await create("gitlab");
         await setGitPatAccess(writer.db, {
@@ -2676,7 +2694,7 @@ describePostgres("account Git PAT authority races", () => {
           insertProjectRemote(tx, {
             ...target,
             name: "another",
-            repoUrl: gh ? OTHER_REPO : GITLAB_SIBLING,
+            ...repositoryCoordinates(gh ? OTHER_REPO : GITLAB_SIBLING),
             forgeRepoId: "42",
           }),
         );
@@ -2684,9 +2702,28 @@ describePostgres("account Git PAT authority races", () => {
           .update(tasks)
           .set({ runtimeId, remoteId: b.id, baseBranch: "main", deliveryCode: "required" })
           .where(eq(tasks.id, taskId));
+        const verifiedOwner = {
+          provider,
+          forgeOrigin: new URL(transport).origin,
+          repositoryId: "41",
+        };
         const [agent] = await db
           .update(agents)
-          .set({ branchName: "work" })
+          .set({
+            branchName: "work",
+            turnIncarnationId: randomUUID(),
+            executionProjectId: projectId,
+            executionRepo: {
+              kind: "git",
+              projectId,
+              repoUrl,
+              effectiveRepoUrl: transport,
+              gitProvider: provider,
+              defaultBranch: "main",
+              readOnly: false,
+              verifiedOwner,
+            },
+          })
           .where(eq(agents.id, coord))
           .returning();
         if (!agent) throw new Error("no agent");
@@ -2716,7 +2753,23 @@ describePostgres("account Git PAT authority races", () => {
           leaseToken: effect.leaseToken,
           leaseExpiresAt: new Date(Date.now() + 120000),
         };
-        await db.update(taskEffects).set(lease).where(eq(taskEffects.id, effect.id));
+        const launch = {
+          pushId: source.pushRequestId,
+          ...(ssh
+            ? {
+                sshExecution: {
+                  expectedExecutionGeneration: agent.executionGeneration,
+                  expectedSpawnIncarnationId: agent.turnIncarnationId,
+                  worktreePath: agent.worktreePath,
+                  verifiedOwner,
+                },
+              }
+            : {}),
+        };
+        await db
+          .update(taskEffects)
+          .set({ ...lease, payload: launch })
+          .where(eq(taskEffects.id, effect.id));
         await db.insert(gitPushRequests).values({
           id: source.pushRequestId,
           taskId,
@@ -2728,7 +2781,8 @@ describePostgres("account Git PAT authority races", () => {
           gitProvider: provider,
           forgeRepoId: "41",
           defaultBranch: "main",
-          origin: "auto",
+          origin: ssh ? "ssh" : "auto",
+          sendAttempts: 1,
           ownerEffectId: effect.id,
           timeoutSeconds: 20,
           deadlineAt: new Date(),
@@ -2750,10 +2804,10 @@ describePostgres("account Git PAT authority races", () => {
             .from(forgeSelfOperations)
             .where(eq(forgeSelfOperations.taskId, taskId));
         const repository = {
-          host: new URL(repoUrl).host,
+          host: new URL(transport).host,
           id: "41",
           fullPath: new URL(repoUrl).pathname.slice(1),
-          url: repoUrl,
+          url: transport,
         };
         const human = () =>
           db.transaction((tx) =>
@@ -2782,7 +2836,7 @@ describePostgres("account Git PAT authority races", () => {
         const status = {
           id: "500",
           number: 3,
-          webUrl: repoUrl + (gh ? "/pull/3" : "/-/merge_requests/3"),
+          webUrl: transport + (gh ? "/pull/3" : "/-/merge_requests/3"),
           state: "open",
           headSha: source.headSha,
           headBranch: "work",
@@ -2930,7 +2984,7 @@ describePostgres("account Git PAT authority races", () => {
         function respond({ command, commandId }: ControlPlaneToRuntimeMessage) {
           if (command.type !== "ProviderOp" || !command.pinnedPublication)
             throw new Error("Not pinned");
-          expect(command.repoUrl).toBe(repoUrl);
+          expect(command.repoUrl).toBe(transport);
           const op = command.op;
           expect(op).toMatchObject({ expectedRepositoryId: "41" });
           const ack = {
@@ -2969,8 +3023,8 @@ describePostgres("account Git PAT authority races", () => {
                     error: { class: "unauthorized", message: "unauthorized", httpStatus: 401 },
                   },
                 };
-              if (scenario === "moved") {
-                status.headSha = "b".repeat(40);
+              if (scenario === "moved" || scenario === "http-ack") {
+                if (scenario === "moved") status.headSha = "b".repeat(40);
                 const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } =
                   status;
                 return {
@@ -3077,24 +3131,161 @@ describePostgres("account Git PAT authority races", () => {
               producer: { kind: "result", effect: resultRef },
             }),
           );
-        if (scenario === "goal") {
+        const coverage = (enabled: boolean) =>
+          writer.query(
+            "update account_integrations set disabled_at=case when $2::boolean then null else clock_timestamp() end,disabled_reason=case when $2::boolean then null else 'disconnected'::account_integration_disabled_reason end,access_revision=access_revision+1 where account_id=$1",
+            [accountId, enabled],
+          );
+        async function expectOneArtifact() {
+          const saved = await db
+            .select()
+            .from(artifacts)
+            .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")));
+          expect(saved).toMatchObject([
+            {
+              refData: {
+                providerId: "500",
+                repository: { forgeRepoId: "41", host: new URL(transport).host },
+              },
+              ciNextCheckAt: null,
+              ciClaimToken: null,
+              ciReconcileHead: null,
+              mergeabilityNextCheckAt: null,
+              mergeabilityClaimToken: null,
+            },
+          ]);
+          expect(await db.select().from(forgeCiHeadStates)).toHaveLength(0);
+          const created = await db
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.taskId, taskId),
+                eq(events.eventType, "ArtifactCreated"),
+                sql`${events.payload}->>'artifactType'='pr'`,
+              ),
+            );
+          expect(created).toMatchObject([
+            { payload: { artifactId: saved[0]?.id, url: status.webUrl } },
+          ]);
+        }
+        if (scenario === "http-ack") {
+          expect(transport).toBe("https://gitlab.example:80/team/subgroup/app");
+          expect(await publish()).toMatchObject({ kind: "ready" });
+          expect(await journal()).toMatchObject([
+            { host: "gitlab.example:80", prEvidence: { repoUrl, request: { url: status.webUrl } } },
+          ]);
+          expect(await result()).toMatchObject({ kind: "ready" });
+          expect(posts).toBe(1);
+          await expectOneArtifact();
+          return;
+        }
+        if (scenario === "adopt" || scenario === "legacy") {
+          await db
+            .update(projects)
+            .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
+            .where(eq(projects.id, projectId));
+          await db.insert(artifacts).values({
+            id: ulid(),
+            taskId,
+            projectId,
+            agentId: coord,
+            type: "pr",
+            prNumber: status.number,
+            prUrl: status.webUrl,
+            refData: {
+              providerId: status.id,
+              headBranch: source.headBranch,
+              headSha: source.headSha,
+              repository: { provider, host: new URL(transport).host, forgeRepoId: "41" },
+            },
+          });
+          if (scenario === "adopt") {
+            const ready = await publish();
+            const rows = await journal();
+            expect(rows).toMatchObject([
+              { kind: "pr_adopt", prEvidence: { request: { id: status.id, url: status.webUrl } } },
+            ]);
+            const id = rows[0]?.id;
+            expect(rows[0]?.ownerKey).toBe("pinned-pr-v1:adopt:" + id);
+            expect(ready).toMatchObject({ kind: "ready", operationId: id });
+            expect(await result()).toMatchObject({ kind: "ready", operationId: id });
+            expect(await journal()).toEqual(rows);
+          }
+          await writer.query(
+            "update task_states set phase='closed', outcome='abandoned',closure_cause='user',phase_changed_at=now(),finished_at=now() where task_id=$1",
+            [taskId],
+          );
+          await db.transaction((tx) => armPrCleanup(tx, taskId));
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
+          ).toHaveLength(scenario === "legacy" ? 1 : 0);
+          expect(posts).toBe(0);
+          return;
+        }
+        if (scenario === "ssh-stale") {
+          const generation = agent.executionGeneration + 1;
+          await db
+            .update(agents)
+            .set({ executionGeneration: generation })
+            .where(eq(agents.id, coord));
+          await expect(
+            withProviderEffectDispatch(db, effect, () =>
+              continuePinnedPublication(db, { ...input, executionGeneration: generation }),
+            ),
+          ).rejects.toThrow("Repository connection changed");
+          expect(await journal()).toHaveLength(0);
+          expect(frames).toBe(0);
+          return;
+        }
+        if (scenario === "goal" || scenario === "goal-lost") {
           await writer.query("update tasks set kind='goal' where id=$1", [taskId]);
           await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
+          if (scenario === "goal-lost") {
+            await expect(publish()).rejects.toThrow("outcome is unconfirmed");
+            available = false;
+          }
+          const prior = await journal();
           const goal = await insertPendingEffect(reader, {
             taskId,
             lifecycleEventId,
             kind: "goal_reached_publish",
             target: "goal",
           });
-          await expect(publish()).rejects.toThrow();
+          await coverage(false);
+          const before = frames;
+          await expect(publish()).resolves.toEqual({ kind: "skip_goal_owner" });
           await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
           await writer.query("update task_effects set state='succeeded' where id=$1", [goal]);
           await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
-          expect(await journal()).toHaveLength(0);
-          expect(posts).toBe(0);
+          expect(frames).toBe(before);
+          await coverage(true);
+          await expect(publish()).resolves.toEqual({ kind: "skip_goal_owner" });
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
+          expect(await journal()).toEqual(prior);
+          if (scenario === "goal-lost") {
+            available = true;
+            expect(await result()).toMatchObject({ kind: "ready", operationId: prior[0]?.id });
+          }
+          expect(posts).toBe(scenario === "goal" ? 0 : 1);
           return;
         }
         if (scenario === "race") {
+          const landings = () =>
+            db.select().from(gitPushRequests).where(eq(gitPushRequests.taskId, taskId));
+          const landed = await landings();
+          expect(landed).toMatchObject([
+            { origin: "ssh", state: "succeeded", headSha: source.headSha, sendAttempts: 1 },
+          ]);
+          await coverage(false);
+          await expect(publish()).rejects.toThrow("Repository connection changed");
+          expect(await journal()).toHaveLength(0);
+          expect(await landings()).toEqual(landed);
+          expect(frames).toBe(0);
+          await coverage(true);
+          const f = await preparePinnedFence(db, input);
+          expect((await db.transaction((tx) => lockPinnedPublication(tx, f))).actor).toBeNull();
           const first = publish();
           await awaitGateBeforeSettle(lost, first, "promoted CREATE");
           try {
@@ -3103,7 +3294,21 @@ describePostgres("account Git PAT authority races", () => {
             lost.release();
           }
           await expect(first).rejects.toThrow("outcome is unconfirmed");
-          expect(await publish()).toMatchObject({ kind: "ready" });
+          const rows = await journal();
+          expect(rows).toHaveLength(1);
+          expect(await publish()).toMatchObject({ kind: "ready", operationId: rows[0]?.id });
+          expect(await publish()).toMatchObject({ kind: "ready", operationId: rows[0]?.id });
+          await expectOneArtifact();
+          expect(await landings()).toEqual(landed);
+          expect(
+            await db
+              .select({ payload: taskEffects.payload })
+              .from(taskEffects)
+              .where(eq(taskEffects.id, effect.id)),
+          ).toEqual([{ payload: launch }]);
+          expect(
+            sender.mock.calls.every(([, message]) => message.command.type === "ProviderOp"),
+          ).toBe(true);
           expect(posts).toBe(1);
           return;
         }
@@ -3173,7 +3378,7 @@ describePostgres("account Git PAT authority races", () => {
         ]);
         const held = makeGate();
         const reservation = db.transaction(async (tx) => {
-          const claim = await pinnedEvidence(tx, fence, true);
+          const claim = await pinnedEvidence(tx, fence, "reserve");
           held.arrive();
           await held.released;
           return claim;
@@ -3285,6 +3490,12 @@ describePostgres("account Git PAT authority races", () => {
                 producer: { kind: "cleanup", effect: close },
               }),
             );
+          if (port) {
+            const url = status.webUrl;
+            status.webUrl = item.url = url.replace(":80/", "/");
+            expect(await cleanup()).toBeNull();
+            status.webUrl = item.url = url;
+          }
           await rejectAmbiguousBodies(cleanup, null);
           const marked = body;
           body = "human";
@@ -3322,13 +3533,7 @@ describePostgres("account Git PAT authority races", () => {
         await expect(publish()).resolves.toMatchObject({ kind: "ready" });
         status.state = "merged";
         await expect(publish()).resolves.toEqual({ kind: "terminal" });
-        const saved = await db
-          .select()
-          .from(artifacts)
-          .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")));
-        expect(saved).toMatchObject([
-          { refData: { providerId: "500", repository: { forgeRepoId: "41" } } },
-        ]);
+        await expectOneArtifact();
         expect(posts).toBe(1);
         if (gh) expect(mint).toHaveBeenCalled();
       } finally {

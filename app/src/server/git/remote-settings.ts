@@ -179,8 +179,9 @@ function hookOwned(r: Remote | typeof projects.$inferSelect) {
 // Reuse the offline unresolved-work predicates. A project-scoped journal with
 // no repository key blocks the project. Account-wide work without an owner
 // blocks that account until repository-scoped reconciliation is available.
-function pendingScope({ projectId, accountId, origin, forgeRepoId, gitProvider }: Remote) {
+function pendingScope({ projectId, accountId, origin, repoUrl, forgeRepoId, gitProvider }: Remote) {
   const host = new URL(origin).host;
+  const publicationHost = new URL(effectiveGitRepoUrl(repoUrl)).host;
   return sql`with installations as (select external_id from account_integrations where account_id=${accountId} and provider='github_app'),
     project_hook_cleanups as (select * from project_hook_cleanups where project_id=${projectId}),
     github_app_installation_reconciles as (select * from github_app_installation_reconciles where installation_id in (select * from installations)),
@@ -197,9 +198,9 @@ function pendingScope({ projectId, accountId, origin, forgeRepoId, gitProvider }
     pr_reconciles as (select * from pr_reconciles where project_id=${projectId}),
     provider_event_receipts as (select * from provider_event_receipts where project_id=${projectId}),
     result_member_merge_commands as (select * from result_member_merge_commands where project_id=${projectId}),
-    forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.host=${host} and op.repo_id=${forgeRepoId}
-      and (coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"} or
-        (op.provider=${gitProvider} and not exists (
+    forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.repo_id=${forgeRepoId}
+      and ((op.host=${host} and coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"}) or
+        (op.host=${publicationHost} and op.owner_key like ${PINNED_PR_PREFIX + "%"} and op.provider=${gitProvider} and not exists (
           select 1 from tasks t where t.id=op.task_id and t.project_id=op.pr_evidence->>'projectId'
           and t.project_id<>${projectId}))))`;
 }

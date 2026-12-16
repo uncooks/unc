@@ -9,8 +9,9 @@ an available runtime enables it. Do not mount individual producers separately.
 - After pinned transport commits its succeeded push and repository-stamped
   branch artifact, pass the saved task pair, coordinator generation, cycle,
   exact push ID and SHA to continuePinnedPublication. Use the actual effect
-  lease inside withProviderEffectDispatch. An independent manual/SSH landing
-  has no effect. A coverage failure must not undo landing or resend Git.
+  lease inside withProviderEffectDispatch. SSH requires the original git_push
+  effect and its frozen execution witness. A superseded push returns
+  skip_goal_owner without retry. A coverage failure must not undo landing or resend Git.
   Recheck exact push and branch artifact production in the integrated flow.
 - Only a ready outcome supplies an observed open request. Result publication
   must recheck the exact frozen attempt, source item, validation release,
@@ -53,7 +54,12 @@ current closure and lease at every dispatch and durable settlement.
    current close rules, once. Include retargeted, moved, merged and closed
    requests. Never adopt a markerless human request. Inconclusive evidence
    retains the original attachment blocker. No terminal path can create.
-3. Before activation extend task-retention-gate to preserve unresolved owners
+3. Cancel with CREATE in flight, then deliver a positive ACK. The original
+   UUID now carries completed request evidence. The pinned late-arming
+   consumer must retain B and the task until the current closure has handled
+   that request and cleanup drains. An unresolved-only scan misses this case.
+   Rehearse replay without another CREATE or duplicate close.
+4. Before activation extend task-retention-gate to preserve unresolved owners
    independent of pending cleanup effects. Mature an abandoned task past expiry
    with a reserved or possible-send UUID and no live retry. Prove task, evidence
    and removal blocker survive; run cleanup after maturity. Incomplete proof

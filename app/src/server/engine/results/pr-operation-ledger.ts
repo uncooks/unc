@@ -337,15 +337,20 @@ export async function releasePinnedAttempt(tx: Tx, id: string, phase: "reserved"
 }
 
 type Evidence =
-  | { kind: "empty" | "blocked" | "defer_goal_owner" }
+  | { kind: "empty" | "blocked" | "defer_goal_owner" | "skip_goal_owner" }
   | { kind: "known"; id: string; number: number; url: string; operationId?: string }
   | { kind: "recover" | "create"; operation: PrOperation };
 
 /** Task and physical branch locks span inspection and optional reservation. */
-export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): Promise<Evidence> {
+export async function pinnedEvidence(
+  tx: Tx,
+  f: PinnedFence,
+  intent: "read" | "reserve" | { verified: PullRequestStatus } = "read",
+): Promise<Evidence> {
   const { owner: o, repository: r } = f;
   const live = await lockPinnedPublication(tx, f);
-  if (live.mode === "defer_goal_owner") return { kind: live.mode };
+  if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
+    return { kind: live.mode };
   const blocked = { kind: "blocked" } as const;
   if ("operationId" in o) {
     const row = await operationForCall(tx, f.anchor, o, o.operationId);
@@ -404,7 +409,7 @@ export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): P
       known = {
         kind: "known",
         ...req,
-        operationId: row.kind === "pr_open" ? row.id : known?.operationId,
+        operationId: row.id,
       };
     }
   }
@@ -444,10 +449,24 @@ export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): P
       return { kind: "recover", operation: pending };
     if (pending.ownerKey !== pinnedKey("reserved", pending.id)) return blocked;
   }
-  if (known) return known;
-  if (live.mode === "inspect") return { kind: "defer_goal_owner" };
-  if (!reserve) return { kind: "empty" };
-  if (pending && !(await releasePinnedAttempt(tx, pending.id, "reserved"))) return blocked;
+  // Re-read the artifact and all competing owners under the reservation locks.
+  // Never synthesize an adoption to bypass a possible send.
+  let adoption: RequestIdentity | null = null;
+  if (known) {
+    if (known.operationId || typeof intent !== "object") return known;
+    adoption = prRequestIdentity(intent.verified, r.forgeRepoId);
+    if (
+      !adoption ||
+      adoption.id !== known.id ||
+      adoption.number !== known.number ||
+      adoption.url !== known.url
+    )
+      return blocked;
+  } else {
+    if (live.mode === "inspect") return { kind: "defer_goal_owner" };
+    if (intent !== "reserve") return { kind: "empty" };
+    if (pending && !(await releasePinnedAttempt(tx, pending.id, "reserved"))) return blocked;
+  }
   const id = randomUUID();
   const at = new Date();
   const [operation] = await tx
@@ -461,8 +480,8 @@ export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): P
       repoId: r.forgeRepoId,
       target: o.headBranch,
       sha: o.headSha,
-      kind: "pr_open",
-      ownerKey: pinnedKey("reserved", id),
+      kind: adoption ? "pr_adopt" : "pr_open",
+      ownerKey: pinnedKey(adoption ? "adopt" : "reserved", id),
       dispatchedAt: at,
       prEvidence: {
         projectId: o.projectId,
@@ -471,10 +490,12 @@ export async function pinnedEvidence(tx: Tx, f: PinnedFence, reserve = false): P
         headBranch: o.headBranch,
         baseBranch: o.baseBranch,
         deadlineAt: new Date(at.getTime() + PROVIDER_CALL_MS).toISOString(),
+        ...(adoption ? { request: adoption, completedAt: at.toISOString() } : {}),
       },
     })
     .returning();
   if (!operation) throw new Error("Missing publication reservation");
+  if (known) return { ...known, operationId: id };
   return { kind: "create", operation };
 }
 
@@ -490,8 +511,10 @@ export async function settlePinnedRequest(
   const request = prRequestIdentity(pr, f.repository.forgeRepoId);
   if (!request?.id || !operation.prEvidence) throw new Error("Missing request evidence");
   await db.transaction(async (tx) => {
-    if (recovery) await lockPinnedPublication(tx, f);
-    else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
+    if (recovery) {
+      const live = await lockPinnedPublication(tx, f);
+      if (live.mode !== "publish" && live.mode !== "inspect") return;
+    } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
     const row = await operationForCall(tx, f.anchor, f.owner, operation.id);
     const ev = row.prEvidence;
     if (

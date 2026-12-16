@@ -172,7 +172,7 @@ export async function onPinnedRequestReady(
         {
           id: f.owner.projectId,
           accountId: f.anchor.accountId,
-          repoUrl: f.repository.repoUrl,
+          repoUrl: f.anchor.repoUrl,
           gitProvider: f.repository.provider,
         },
         { userId: live.actor },
@@ -180,7 +180,7 @@ export async function onPinnedRequestReady(
       if (!actor) return null;
       const claim = {
         projectId: f.owner.projectId,
-        repoUrl: f.repository.repoUrl,
+        repoUrl: f.anchor.repoUrl,
         prNumber: number,
         linkId: actor.id,
       };

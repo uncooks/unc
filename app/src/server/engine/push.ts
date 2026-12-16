@@ -1,9 +1,11 @@
 import {
   preparePinnedFence,
+  pinnedGoalMode,
   lockPinnedPublication,
   type PublicationSource,
   type PinnedFence,
 } from "./results/pinned-publication-fence";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { ensurePinnedRequest, type PinnedOutcome } from "./results/pinned-request";
 import { onPinnedRequestReady } from "@/server/git/pr-hooks";
 import { resolveProjectConnections } from "@/server/git/connection";
@@ -1013,13 +1015,24 @@ export async function continuePinnedPublication(
   db: AppDb,
   source: PublicationSource,
 ): Promise<PinnedOutcome> {
-  const f = await preparePinnedFence(db, source);
+  const mode = await pinnedGoalMode(db, source);
+  if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
+  let f: PinnedFence;
+  try {
+    f = await preparePinnedFence(db, source);
+  } catch (error) {
+    if (mode === "inspect" && error instanceof CoverageChangedError)
+      return { kind: "defer_goal_owner" };
+    throw error;
+  }
   const live = await db.transaction((tx) => lockPinnedPublication(tx, f));
-  if (live.mode === "defer_goal_owner") return { kind: live.mode };
+  if (live.mode === "defer_goal_owner" || live.mode === "skip_goal_owner")
+    return { kind: live.mode };
   const title = automaticPullRequestTitle(live.task);
   const outcome = await ensurePinnedRequest(db, f, title, () =>
     composeTaskPullRequestBody(db, live.task),
   );
+  if (outcome.kind === "unresolved" && live.mode === "inspect") return { kind: "defer_goal_owner" };
   if (outcome.kind !== "ready" || source.producer.kind === "result") return outcome;
   const recorded = await recordPullRequestArtifact(db, {
     taskId: source.taskId,
@@ -1032,7 +1045,6 @@ export async function continuePinnedPublication(
     pr: outcome.status,
   });
   if (recorded === "not-owned") return { kind: "blocked" };
-  if (outcome.operationId)
-    await onPinnedRequestReady(db, f, outcome.operationId, outcome.status.number);
+  await onPinnedRequestReady(db, f, outcome.operationId, outcome.status.number);
   return outcome;
 }

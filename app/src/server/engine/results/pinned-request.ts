@@ -71,7 +71,7 @@ function valid(f: PinnedFence, pr: CreatePullRequestResult) {
   return (
     !!pr.id &&
     taskRepositoryPullRequest(pr, r.forgeRepoId) &&
-    pullRequestBelongsToRepository(pr.webUrl, r.repoUrl, r.provider) &&
+    pullRequestBelongsToRepository(pr.webUrl, f.anchor.repoUrl, r.provider) &&
     new URL(pr.webUrl).pathname.replace(/\/$/, "").endsWith("/" + String(pr.number))
   );
 }
@@ -157,8 +157,8 @@ export function pinnedBody(id: string, body: string) {
 }
 
 export type PinnedOutcome =
-  | { kind: "blocked" | "terminal" | "defer_goal_owner" | "unresolved" }
-  | { kind: "ready"; status: PullRequestStatus; operationId?: string };
+  | { kind: "skip_goal_owner" | "blocked" | "terminal" | "defer_goal_owner" | "unresolved" }
+  | { kind: "ready"; status: PullRequestStatus; operationId: string };
 
 export async function ensurePinnedRequest(
   db: AppDb,
@@ -176,7 +176,7 @@ export async function ensurePinnedRequest(
     );
     if (list.some((pr) => pr.state === "open")) return { kind: "blocked" };
     text = await body();
-    e = await db.transaction((tx) => pinnedEvidence(tx, f, true));
+    e = await db.transaction((tx) => pinnedEvidence(tx, f, "reserve"));
   }
   let status: PullRequestStatus | null;
   if (e.kind === "known") {
@@ -209,14 +209,20 @@ export async function ensurePinnedRequest(
       status = await recover(db, f, operationId);
       if (status) await settlePinnedRequest(db, f, row, status, true);
     }
-  } else return { kind: e.kind === "defer_goal_owner" ? e.kind : "blocked" };
+  } else
+    return {
+      kind: e.kind === "defer_goal_owner" || e.kind === "skip_goal_owner" ? e.kind : "blocked",
+    };
   if (!status) return { kind: "unresolved" };
   if (status.state !== "open") return { kind: "terminal" };
   if (status.targetBranch !== o.baseBranch || status.headSha.toLowerCase() !== o.headSha)
     return { kind: "blocked" };
-  const known = await db.transaction((tx) => pinnedEvidence(tx, f));
+  const known = await db.transaction((tx) => pinnedEvidence(tx, f, { verified: status }));
+  if (known.kind === "skip_goal_owner" || known.kind === "defer_goal_owner")
+    return { kind: known.kind };
   if (
     known.kind !== "known" ||
+    !known.operationId ||
     known.id !== status.id ||
     known.number !== status.number ||
     known.url !== status.webUrl
