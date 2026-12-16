@@ -68,6 +68,9 @@ vi.mock("@/components/ui/drawer", async (importOriginal) => {
     DrawerDescription: box,
   };
 });
+vi.mock("@/contexts/route-entities", () => ({
+  useRouteEntities: () => ({}),
+}));
 vi.mock("@/contexts/task-navigation", () => ({
   useTaskNavigation: () => null,
   useInPlaceTaskNavigate: () => null,
