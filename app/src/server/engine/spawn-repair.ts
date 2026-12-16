@@ -1715,9 +1715,24 @@ export const INVALIDATION_CLEANUP_GUIDANCE =
   "Create a new task to continue and ask your runtime administrator to manually check the old process, worktree and session.";
 const manualCleanup = "Execution cleanup could not be verified. " + INVALIDATION_CLEANUP_GUIDANCE;
 
-async function invalidationBlock(tx: Tx, agent: typeof agents.$inferSelect) {
+/** Check before placement to end stale attempts offline, then again at the actual claim. */
+async function checkInvalidatedStart(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  binding: string,
+) {
+  if (
+    agent.errorType !== EXECUTION_REPO_INVALIDATED ||
+    agent.taskId !== task.id ||
+    agent.state !== "errored" ||
+    agent.pid !== null ||
+    (task.runtimeId !== null && task.runtimeId !== agent.runtimeId) ||
+    (task.codeTarget && agent.wireName === "coordinator")
+  )
+    return { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
   const stop = await invalidatedStartCleanup(tx, agent);
-  if (!stop) return { reason: manualCleanup };
+  if (!stop) return { outcome: "refused" as const, reason: manualCleanup };
   if (stop.state === "pending" || stop.state === "leased")
     return { outcome: "retryable" as const, reason: "Waiting for invalidated execution cleanup" };
   if (
@@ -1728,15 +1743,39 @@ async function invalidationBlock(tx: Tx, agent: typeof agents.$inferSelect) {
     agent.promptSnapshot !== null ||
     agent.promptSnapshotFingerprint !== null
   )
-    return { reason: manualCleanup };
-  return null;
+    return { outcome: "refused" as const, reason: manualCleanup };
+  if (
+    (await readLiveSpawnOwner(tx, {
+      taskId: task.id,
+      agentId: agent.id,
+      executionGeneration: agent.executionGeneration + 1,
+    })) !== null
+  )
+    return { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
+  const resolved = await bestEffortInSavepoint(
+    tx,
+    "resolve invalidated Start checkout",
+    (sp) => invalidatedStartTarget(sp, task, agent),
+    {
+      isExpected: (error) =>
+        error instanceof ExecutionRepoUnavailableError ||
+        error instanceof TaskRepositoryUnavailable ||
+        error instanceof TaskRepositoryExecutionHeld,
+    },
+  );
+  if (!resolved.ok || resolved.value.binding !== binding)
+    return {
+      outcome: "refused" as const,
+      reason: "The admitted checkout or owner changed. Check project access and start again.",
+    };
+  return { outcome: "ready" as const, snapshot: resolved.value.snapshot };
 }
 
-/** A terminal teardown must settle Start even when its runtime cannot be placed. */
-async function checkStartCleanup(
+async function preflightInvalidatedStart(
   db: AppDb,
   effect: typeof taskEffects.$inferSelect,
   identity: AgentSpawnRepairIdentity,
+  binding: string,
   fence?: EffectExecutionFence,
 ): Promise<AgentSpawnRecovery | null> {
   return runEffectOwnerTransaction(db, effect, async (tx) => {
@@ -1756,13 +1795,16 @@ async function checkStartCleanup(
         .outcome === "lost_lease"
     )
       return { outcome: "retryable", reason: "spawn request lease changed" };
+    const [task] = await tx.select().from(tasks).where(eq(tasks.id, effect.taskId));
     const block =
+      task &&
       agent &&
       agent.executionGeneration === identity.executionGeneration &&
-      agent.errorType === EXECUTION_REPO_INVALIDATED
-        ? await invalidationBlock(tx, agent)
-        : { reason: "Invalidated execution owner changed" };
-    if (!block || block.outcome === "retryable") return block;
+      (await readCompetingSpawnOwner(tx, { ...identity, taskId: task.id })) === null
+        ? await checkInvalidatedStart(tx, task, agent, binding)
+        : { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
+    if (block.outcome === "ready") return null;
+    if (block.outcome === "retryable") return block;
     if (!fence) return settleSpawnRequestWithoutChild(tx, effect, block.reason);
     await fence.complete(tx, block.reason);
     await wakeSettledSpawnRequest(tx, effect);
@@ -1972,41 +2014,14 @@ async function convertLeasedSpawnRequest(
             !binding ||
             effect.effectKind !== "agent_spawn_request" ||
             restartBudget !== "manual_reset" ||
-            currentAgent.errorType !== EXECUTION_REPO_INVALIDATED ||
-            currentAgent.taskId !== task.id ||
-            currentAgent.state !== "errored" ||
-            currentAgent.pid !== null ||
             currentAgent.runtimeId !== runtimeId ||
-            (task.runtimeId !== null && task.runtimeId !== runtimeId) ||
-            (task.codeTarget && currentAgent.wireName === "coordinator") ||
-            competitor !== null ||
-            (await readLiveSpawnOwner(tx, {
-              taskId: task.id,
-              agentId: agent.id,
-              executionGeneration: currentAgent.executionGeneration + 1,
-            })) !== null
+            competitor !== null
           )
             return settleWithoutChild("Invalidated execution owner changed");
-          const block = await invalidationBlock(tx, currentAgent);
-          if (block)
-            return block.outcome === "retryable" ? block : settleWithoutChild(block.reason);
-          const resolved = await bestEffortInSavepoint(
-            tx,
-            "resolve invalidated Start checkout",
-            (sp) => invalidatedStartTarget(sp, task, currentAgent),
-            {
-              isExpected: (error) =>
-                error instanceof ExecutionRepoUnavailableError ||
-                error instanceof TaskRepositoryUnavailable ||
-                error instanceof TaskRepositoryExecutionHeld,
-            },
-          );
-          if (!resolved.ok)
-            return settleWithoutChild("The admitted checkout is no longer available");
-          const target = resolved.value;
-          if (target.binding !== binding)
-            return settleWithoutChild("Invalidated execution checkout or owner changed");
-          replacement = target.snapshot;
+          const checked = await checkInvalidatedStart(tx, task, currentAgent, binding);
+          if (checked.outcome !== "ready")
+            return checked.outcome === "retryable" ? checked : settleWithoutChild(checked.reason);
+          replacement = checked.snapshot;
         }
         if (competitor === null && effect.effectKind === "agent_spawn_request") {
           const [gate] = (
@@ -2481,8 +2496,15 @@ export async function recoverAgentSpawn(
     fence?: EffectExecutionFence;
   },
 ): Promise<AgentSpawnRecovery> {
-  if (requestMarkers(input.effect).invalidationBinding) {
-    const blocked = await checkStartCleanup(db, input.effect, input.identity, input.fence);
+  const binding = requestMarkers(input.effect).invalidationBinding;
+  if (binding) {
+    const blocked = await preflightInvalidatedStart(
+      db,
+      input.effect,
+      input.identity,
+      binding,
+      input.fence,
+    );
     if (blocked) return blocked;
   }
   const fence = input.fence;
