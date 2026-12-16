@@ -290,8 +290,8 @@ impl RuntimeEngine {
         .await
     }
 
-    /// A legacy terminal can be the sole witness to a parked checkout.
-    /// Check it before making discard or reconciliation durable.
+    /// Check the exit's pinned Git identities before making discard
+    /// or reconciliation durable, including parks before first assignment.
     pub(super) async fn admit_retained_git_cleanup(
         &self,
         record: &crate::ws_client::ExitedAgentRecord,
@@ -316,9 +316,10 @@ impl RuntimeEngine {
             ));
         }
         let legacy = bare.target_inode == 0 && wt.target_inode != 0;
-        if !legacy && proof.is_none() {
+        if wt.target_inode == 0 && proof.is_none() {
             return Ok(());
         }
+        let complete = record.physical_cleanup_complete;
         let roots = self.cleanup_roots.clone().ok_or_else(review::mismatch)?;
         let key = CleanupExecutionKey {
             agent_id: AgentId::new(id),
@@ -341,6 +342,12 @@ impl RuntimeEngine {
                 || current.is_some_and(|inode| inode != target)
             {
                 return Err(review::mismatch());
+            }
+            if complete {
+                return current
+                    .is_none()
+                    .then_some(true)
+                    .ok_or_else(review::mismatch);
             }
             if retained_cleanup_repo(&roots, &path, &key, Some(target))?.is_some() {
                 return Ok(true);
@@ -449,24 +456,16 @@ fn checkout_evidence(
             }
             return Ok(Some(CheckoutEvidence::Legacy(park)));
         }
-        // A cancelled first assignment advances the attempt while the
-        // installed branch retains its original checkout and execution.
+        // A parked installation owns its pinned checkout from the moment
+        // it exits, including across a cancelled first assignment.
         if let Some(address) = runtime.block_on(journal.session_execution(id.to_owned()))? {
-            if runtime
-                .block_on(journal.session_attempt(id.to_owned()))?
-                .as_ref()
-                != Some(&address.key)
-            {
-                if let Some(park) =
-                    runtime.block_on(review::installed_park(&journal, &address.key))?
-                {
-                    matches_checkout(
-                        &address,
-                        park.worktree.as_ref().ok_or_else(review::mismatch)?,
-                        park.bare_repo.as_ref().ok_or_else(review::mismatch)?,
-                    )?;
-                    return Ok(Some(CheckoutEvidence::Installed));
-                }
+            if let Some(park) = runtime.block_on(review::installed_park(&journal, &address.key))? {
+                matches_checkout(
+                    &address,
+                    park.worktree.as_ref().ok_or_else(review::mismatch)?,
+                    park.bare_repo.as_ref().ok_or_else(review::mismatch)?,
+                )?;
+                return Ok(Some(CheckoutEvidence::Installed));
             }
         }
     }
@@ -590,9 +589,7 @@ pub(super) fn unlink_with_checkpoint(
     let mut proof = store.partial_unlink_proof(&abs)?;
     if current_workspace.is_none() && proof.is_none() {
         store.sync_partial_directory()?;
-        if expected_bare.is_some_and(|b| b.target_inode == 0)
-            && expected_workspace.is_some_and(|(_, ino)| ino != 0)
-        {
+        if expected_bare.is_some() && expected_workspace.is_some_and(|(_, ino)| ino != 0) {
             let journal = roots
                 .signals
                 .as_ref()
@@ -625,10 +622,13 @@ pub(super) fn unlink_with_checkpoint(
         }
         return Ok(());
     }
-    if current_workspace.is_some()
-        && expected_workspace.is_some()
-        && current_workspace != expected_workspace
-    {
+    if expected_workspace.is_some_and(|expected| {
+        current_workspace.is_some_and(|current| current != expected)
+            || (expected_bare.is_some()
+                && proof
+                    .as_ref()
+                    .is_some_and(|p| p.workspace_identity != expected))
+    }) {
         return Err(RuntimeError::Other(
             "worktree cleanup target replaced".into(),
         ));
@@ -748,7 +748,7 @@ pub(super) fn unlink_with_checkpoint(
         if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
             // Keep the exit available for its own retirement progress,
             // even if this legacy witness also has an adopted review proof.
-            if checkpoint.is_some() || expected_bare.is_some_and(|b| b.target_inode == 0) {
+            if checkpoint.is_some() || expected_bare.is_some() {
                 let key = (
                     proof.agent_id.clone(),
                     Some(proof.execution_generation),

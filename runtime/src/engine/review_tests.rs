@@ -576,6 +576,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("http-rejection", HttpRejected),
         ("discard-missing", Conflict),
         ("cancel-first-assignment", ParkBeforeAssignment),
+        // Retention inventory requires a positive decimal agent ID.
+        ("4714", ParkBeforeAssignment),
         ("remove-without-repo", Review),
         // Reopen against the same volume only after all other cases.
         ("4713", LaunchFailure),
@@ -595,6 +597,45 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 let inode = fs::metadata(&r.path).unwrap().ino();
                 fs::write(r.path.join("notes"), b"keep").unwrap();
+                if name == "4714" {
+                    let saved = root.path().join("installed");
+                    fs::rename(&r.path, &saved).unwrap();
+                    fs::create_dir(&r.path).unwrap();
+                    fs::copy(saved.join(".git"), r.path.join(".git")).unwrap();
+                    fs::write(r.path.join("other"), b"untouched").unwrap();
+                    let repos = engine.repo_store().unwrap();
+                    let resolved = repos
+                        .lookup(&repo::RepoBinding::local(origin.path()).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    let replacement = repos.verify_workspace(&resolved, &r.path).unwrap();
+                    assert_ne!(replacement.identity().unwrap().1, inode);
+                    let entry = tests::retained_inventory(&engine).await.into_iter()
+                        .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id,..} if agent_id==name))
+                        .unwrap();
+                    let crate::types::RetainedEntry::Workspace { workspace, .. } = &entry else {
+                        unreachable!()
+                    };
+                    let original = fs::metadata(&saved).unwrap();
+                    assert_eq!(
+                        workspace.target.as_deref(),
+                        Some(format!("{}:{inode}", original.dev()).as_str())
+                    );
+                    assert!(engine.review_command(r.remove(1)).await.is_err());
+                    assert!(repos.partial_unlink_proof(&r.path).unwrap().is_none());
+                    assert!(engine
+                        .reconcile_retained(entry.clone(), crate::types::RetainedScope::Workspace)
+                        .await
+                        .is_err());
+                    assert!(!store.retirement_started(entry).await.unwrap());
+                    assert_eq!(fs::read(r.path.join("other")).unwrap(), b"untouched");
+                    fs::remove_dir_all(&r.path).unwrap();
+                    fs::rename(&saved, &r.path).unwrap();
+                    assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                    engine.review_command(r.remove(1)).await.unwrap();
+                    assert!(!r.path.exists());
+                    return;
+                }
                 if name == "cancel-first-assignment" {
                     r.attempt(2, &r.second, KeepDuringToolchains).await;
                     assert_eq!(
@@ -1299,6 +1340,29 @@ async fn legacy_cleanup(
         }
         Attempt::ReconcileLegacy => {
             let entry = tests::retained_inventory(&r.engine).await.pop().unwrap();
+            // Freeze the admitted zero-progress cut before the unlink worker
+            // takes the bucket lock. The parked directory can still move.
+            let scope = crate::types::RetainedScope::Workspace;
+            r.engine.admit_retained_git_cleanup(&park).await.unwrap();
+            assert_eq!(
+                r.store
+                    .advance_retirement(entry.clone(), scope, 0)
+                    .await
+                    .unwrap(),
+                0
+            );
+            fs::rename(&r.path, &saved).unwrap();
+            assert!(r
+                .engine
+                .reconcile_retained(entry.clone(), scope)
+                .await
+                .is_err());
+            assert!(r.store.retirement_started(entry.clone()).await.unwrap());
+            assert_eq!(
+                r.store.legacy_review(r.id.0.clone()).await.unwrap(),
+                Some(park)
+            );
+            fs::rename(&saved, &r.path).unwrap();
             r.engine
                 .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
                 .await

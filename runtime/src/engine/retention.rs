@@ -49,6 +49,17 @@ fn observe(root: &PinnedRoot, path: &Path) -> Result<RetainedDirectory> {
         target: root.directory_identity(path)?.map(identity),
     })
 }
+// A Git exit pins its registered checkout before inventory. Keep that
+// identity stable through replacement, disappearance and partial cleanup.
+fn pinned_git_workspace(r: &ExitedAgentRecord) -> Option<RetainedDirectory> {
+    r.bare_repo.as_ref()?;
+    let w = r.worktree.as_ref().filter(|w| w.target_inode != 0)?;
+    Some(RetainedDirectory {
+        root: identity((w.root_device, w.root_inode)),
+        target: Some(identity((w.target_device, w.target_inode))),
+    })
+}
+
 fn snapshot(
     roots: &CleanupRoots,
     r: &ExitedAgentRecord,
@@ -69,7 +80,10 @@ fn snapshot(
             .to_str()
             .ok_or_else(|| RuntimeError::Other("invalid workspace path".into()))?
             .to_owned(),
-        workspace: observe(&root, &rel)?,
+        workspace: match pinned_git_workspace(r) {
+            Some(witness) => witness,
+            None => observe(&root, &rel)?,
+        },
         agent_dir: observe(&roots.agents, id)?,
         runtime_dir: observe(&roots.runtime_private, id)?,
     })
@@ -193,15 +207,13 @@ impl RuntimeEngine {
                 ));
             }
             if r.bare_repo.is_some() && !store.retirement_started(entry.clone()).await? {
-                self.admit_retained_git_cleanup(&r).await?;
-                if r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
-                    && workspace.target
-                        != r.worktree
-                            .as_ref()
-                            .map(|w| identity((w.target_device, w.target_inode)))
+                if pinned_git_workspace(&r)
+                    .as_ref()
+                    .is_some_and(|pin| pin != workspace)
                 {
                     return Err(review::mismatch());
                 }
+                self.admit_retained_git_cleanup(&r).await?;
             }
             let done = store.advance_retirement(entry.clone(), scope, 0).await?;
             let key = CleanupExecutionKey {
@@ -230,10 +242,14 @@ impl RuntimeEngine {
                     let bucket = workspace_removal::bucket(&path)?;
                     let guard = self.repo_locks.acquire_normalized(bucket).await;
                     let bare = bare.clone();
+                    let recorded = r.worktree.clone().ok_or_else(review::mismatch)?;
                     let key = key.clone();
                     git_blocking_phase(move || {
                         let _guard = guard;
-                        if identity(root.identity()?) != witness.root {
+                        if identity(root.identity()?) != witness.root
+                            || (recorded.target_inode != 0
+                                && !Self::durable_root_matches(&root, &recorded))
+                        {
                             return Err(RuntimeError::Other(
                                 "retained workspace root changed".into(),
                             ));
@@ -249,7 +265,7 @@ impl RuntimeEngine {
                             &path,
                             None,
                             Some(&bare),
-                            target,
+                            Some((recorded.target_device, recorded.target_inode)),
                             Some(&key),
                         )?;
                         Ok(())
