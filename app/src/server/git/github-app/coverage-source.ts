@@ -162,6 +162,7 @@ export const githubAppCoverageSource: CoverageSource = {
       .limit(1);
     if (!integration?.installationId || !Number.isSafeInteger(repoId))
       throw new CoverageChangedError();
+    await input.beforeAppMint?.();
     const token = await mintCoverageInstallationToken(db, {
       installationId: integration.installationId,
       repoId,

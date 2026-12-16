@@ -1,3 +1,5 @@
+import { recoveryVersion } from "./repository-conflict";
+import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
@@ -663,8 +665,19 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
+  expectedRecoveryVersion?: string,
 ) {
   await lockRemoteFenceTarget(tx, anchor, mode);
+  if (expectedRecoveryVersion !== undefined) {
+    if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
+    const remote = await readProjectRemote(tx, {
+      accountId: anchor.accountId,
+      projectId: anchor.projectId,
+      id: anchor.remoteId,
+    });
+    if (!remote || recoveryVersion(remote) !== expectedRecoveryVersion)
+      throw new CoverageChangedError();
+  }
   const current = await currentRemoteSelection(tx, anchor);
   if (pinnedId === undefined) return current.nowMs;
   const { accountId, projectId, repoUrl } = anchor;

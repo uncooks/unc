@@ -54,6 +54,7 @@ export type GitCredentialOperation =
   | "fetch"
   | "push";
 export interface GitCredentialIssueInput {
+  beforeAppMint?: () => Promise<void>;
   targetKind?: "issue" | "pr";
   op: GitCredentialOp;
   actor: GitActor;

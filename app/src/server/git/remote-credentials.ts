@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
 import { describeDbError } from "@/server/db/error";
@@ -9,6 +9,8 @@ import {
 import {
   accountIntegrations,
   accountKeys,
+  accounts,
+  projects,
   members,
   projectGitRemotes,
   secrets,
@@ -46,12 +48,13 @@ import {
 import { repositoryCoordinates } from "./repo-url";
 import {
   historicalRepositoryCoordinates,
+  recoveryVersion,
   matchesRepositoryRoute,
   readTaskPinnedRepository,
   recordRepositoryObservationsInTransaction,
   type RepositoryObservation,
 } from "./repository-conflict";
-import type { SetupActor } from "./setup-actor";
+import { canRecover, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
 
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -169,6 +172,17 @@ function provider(
   setupActor?: SetupActor,
   historicalRead?: true,
 ) {
+  const beforeAppMint = setupActor?.recovery
+    ? async () => {
+        await db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, anchor.accountId, {
+            sessionGate: () => lockSetupDispatch(tx, anchor.accountId, setupActor),
+            nonWaiting: true,
+          });
+          await finishRemoteFence(tx, anchor, undefined, "read", setupActor.recovery?.version);
+        });
+      }
+    : undefined;
   return new RuntimeGitProvider(
     db,
     {
@@ -181,7 +195,13 @@ function provider(
       forgeRepoId: anchor.forgeRepoId,
       resolve: (op, operation, fresh) =>
         operation === "probe" && anchor.kind === "github_app"
-          ? issue(db, anchor, { op: "push", operation: "push", actor: null, fresh: true })
+          ? issue(db, anchor, {
+              op: "push",
+              operation: "push",
+              actor: null,
+              fresh: true,
+              beforeAppMint,
+            })
           : issue(db, anchor, { op, operation, fresh, actor: null }),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
@@ -484,14 +504,20 @@ async function prepareRemoteProbe(
   request: SetupRequest,
   options: {
     historicalRepoId?: string;
-    recoveryRepoId?: string;
+    recovery?: RemoteRef & { forgeRepoId: string };
     admit?: AdmitRemoteSetup;
     setupActor?: SetupActor;
   } = {},
 ) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const started = performance.now();
-  const { anchor, nowMs } = await requireRemoteSelection(db, request);
+  const { recovery } = options;
+  const { anchor, nowMs } = await requireRemoteSelection(db, recovery ?? request);
+  if (
+    recovery &&
+    (anchor.forgeRepoId !== recovery.forgeRepoId || anchor.repoUrl !== request.repoUrl)
+  )
+    throw new CoverageChangedError();
   const appGeneration =
     anchor.kind === "github_app" ? await readGithubAppCredentialGeneration(db) : null;
   const observationDeadline = nowMs + SETUP_PROOF_TTL_MS;
@@ -533,6 +559,7 @@ async function prepareRemoteProbe(
       (await hasContraryAttachedRemote(db, anchor.accountId, observation))
     ) {
       await write();
+      if (recovery && observation.repoId !== recovery.forgeRepoId) throw new ReplacementObserved();
       return;
     }
     try {
@@ -552,7 +579,7 @@ async function prepareRemoteProbe(
   // A group grant can authorize the exact verification without naming a
   // repository ID. Existing-remote callers can supply their immutable pin
   // without trusting branch metadata or changing the selected credential.
-  const expectedRepoId = anchor.forgeRepoId ?? options.recoveryRepoId ?? options.historicalRepoId;
+  const expectedRepoId = anchor.forgeRepoId ?? options.historicalRepoId;
   let metadata: Awaited<ReturnType<RuntimeGitProvider["probeRepositoryIdentity"]>> | undefined;
   let metadataError: Error | undefined;
   try {
@@ -689,39 +716,88 @@ export async function confirmRemoteProbe(
     !key ||
     key.status === "retired" ||
     key.retire ||
-    (await finishRemoteFence(tx, anchor, repoId, options.nonWaiting ? "read" : "attach")) >=
-      deadline ||
+    (await finishRemoteFence(
+      tx,
+      anchor,
+      anchor.remoteId ? undefined : repoId,
+      options.nonWaiting ? "read" : "attach",
+    )) >= deadline ||
     performance.now() - proof.started >= SETUP_PROOF_TTL_MS
   )
     throw new CoverageChangedError();
   return { ...repo, defaultBranch, forgeRepoId: repoId };
 }
 
-async function recoveryMembership(db: AppDb | Tx, accountId: string, userId: string, tx?: Tx) {
-  const query = db
-    .select({ id: members.id, role: members.role })
-    .from(members)
-    .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)));
-  const [row] = tx ? await query.for("share", { noWait: true }) : await query;
-  if (!row || (row.role !== "admin" && row.role !== "owner")) throw new CoverageChangedError();
-  return row.id;
+type RecoveryRequest = RemoteRef & { actorUserId: string; recoveryVersion: string };
+class ReplacementObserved extends Error {}
+
+async function recoveryScope(db: AppDb, ref: RecoveryRequest) {
+  const [scope] = await db
+    .select({ remote: projectGitRemotes, memberId: members.id, role: members.role })
+    .from(projectGitRemotes)
+    .innerJoin(accounts, eq(accounts.id, projectGitRemotes.accountId))
+    .innerJoin(
+      projects,
+      and(eq(projects.id, projectGitRemotes.projectId), eq(projects.accountId, accounts.id)),
+    )
+    .innerJoin(
+      members,
+      and(eq(members.organizationId, accounts.id), eq(members.userId, ref.actorUserId)),
+    )
+    .where(
+      and(
+        eq(accounts.id, ref.accountId),
+        isNull(accounts.deletionStartedAt),
+        eq(projects.id, ref.projectId),
+        isNull(projects.canvasDeletionStartedAt),
+        eq(projectGitRemotes.id, ref.remoteId),
+        eq(projectGitRemotes.state, "attached"),
+      ),
+    );
+  return scope && canRecover(scope.role) ? scope : null;
 }
 
-/** Reverify one exact marked remote; a regular setup proof never clears a conflict. */
-export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { actorUserId: string }) {
+/** Never expose the provider response or distinguish inaccessible owners from missing routes. */
+export async function recoverRemoteRepository(db: AppDb, ref: RecoveryRequest) {
+  const scope = await recoveryScope(db, ref);
+  if (!scope) return "denied";
+  if (recoveryVersion(scope.remote) !== ref.recoveryVersion) return "stale";
+  try {
+    await reverify(db, ref, scope);
+    return "verified";
+  } catch (error) {
+    const current = await recoveryScope(db, ref);
+    if (!current || current.memberId !== scope.memberId) return "denied";
+    // A replacement attested by this attempt itself advances the marker.
+    if (
+      !(error instanceof ReplacementObserved) &&
+      recoveryVersion(current.remote) !== ref.recoveryVersion
+    )
+      return "stale";
+    return "unresolved";
+  }
+}
+
+async function reverify(
+  db: AppDb,
+  ref: RecoveryRequest,
+  { remote: start, memberId }: NonNullable<Awaited<ReturnType<typeof recoveryScope>>>,
+) {
   const { accountId, projectId, remoteId, actorUserId } = ref;
-  const memberId = await recoveryMembership(db, accountId, actorUserId);
+  const setupActor = { userId: actorUserId, recovery: { memberId, version: ref.recoveryVersion } };
   const ownership = and(
     eq(projectGitRemotes.id, remoteId),
     eq(projectGitRemotes.accountId, accountId),
     eq(projectGitRemotes.projectId, projectId),
     eq(projectGitRemotes.state, "attached"),
   );
-  const [start] = await db.select().from(projectGitRemotes).where(ownership);
-  if (!start?.forgeRepoId || !start.repositoryConflictRevision) throw new CoverageChangedError();
+  if (!start.forgeRepoId || !start.repositoryConflictRevision) throw new CoverageChangedError();
   const revision = start.repositoryConflictRevision;
   const request = { accountId, projectId, repoUrl: start.repoUrl };
-  const handle = await prepareRemoteProbe(db, request, { recoveryRepoId: start.forgeRepoId });
+  const handle = await prepareRemoteProbe(db, request, {
+    recovery: { accountId, projectId, remoteId, forgeRepoId: start.forgeRepoId },
+    setupActor,
+  });
   const proof = proofs.get(handle);
   if (
     !proof ||
@@ -734,8 +810,7 @@ export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { acto
     assertAccountNotDeleting(
       await lockAccountDeletionAuthority(tx, accountId, "update", { noWait: true }),
     );
-    if ((await recoveryMembership(tx, accountId, actorUserId, tx)) !== memberId)
-      throw new CoverageChangedError();
+    await lockSetupDispatch(tx, accountId, setupActor);
     await confirmRemoteProbe(tx, request, handle, undefined, { nonWaiting: true });
     const [remote] = await tx
       .select()
@@ -744,7 +819,7 @@ export async function recoverRemoteRepository(db: AppDb, ref: RemoteRef & { acto
       .for("no key update", { noWait: true });
     if (
       !remote ||
-      remote.repositoryConflictRevision !== revision ||
+      recoveryVersion(remote) !== ref.recoveryVersion ||
       remote.forgeRepoId !== proof.repoId ||
       !matchesRepositoryRoute(remote, start) ||
       !matchesRepositoryRoute(remote, proof.observation) ||

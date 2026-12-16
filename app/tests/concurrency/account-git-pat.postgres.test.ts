@@ -1,3 +1,5 @@
+import * as runtimePinning from "@/server/engine/runtime-pinning";
+import * as userSignals from "@/server/engine/user-signals";
 import { randomUUID } from "node:crypto";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
@@ -15,7 +17,6 @@ import {
   checkRemoteBranch,
   confirmRemoteProbe,
   probeRemote,
-  recoverRemoteRepository,
 } from "@/server/git/remote-credentials";
 import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -138,6 +139,44 @@ type Verification =
 
 // The socket is simulated here; the runtime transport suite verifies the actual
 // hook and upload-pack/receive-pack boundary using the same permission messages.
+function settingsCaller(db: AppDb, userId: string) {
+  const now = new Date();
+  return projectRemotesRouter.createCaller({
+    db,
+    session: {
+      session: {
+        id: "remote",
+        userId,
+        expiresAt: new Date(now.getTime() + 3600000),
+        token: "test",
+        createdAt: now,
+        updatedAt: now,
+      },
+      user: {
+        id: userId,
+        email: "pat-admin@fixtures.test",
+        name: "admin",
+        emailVerified: true,
+        image: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+  });
+}
+
+const verified = { status: "verified" };
+const deniedRecovery = { code: "FORBIDDEN", message: "You cannot reverify this remote." };
+const staleRecovery = {
+  code: "CONFLICT",
+  message: "This conflict changed. Reload the project before verifying again.",
+};
+const unresolved = {
+  code: "PRECONDITION_FAILED",
+  message:
+    "Could not verify the original repository. Check the repository, Integrations and runtime, then reload.",
+};
+
 describePostgres("SSH final permission against repository replacement and signed policy", () => {
   type Permission = Extract<RuntimeCommandBody, { type: "SetGitPushSshPermission" }>;
   type SshStart = Extract<RuntimeCommandBody, { type: "GitPushSsh" }>;
@@ -206,6 +245,14 @@ describePostgres("SSH final permission against repository replacement and signed
         await atRuleAck?.();
         return { ...ack, result: { ok: true, value: { requiresSignedCommits: true } } };
       }
+      if (command.op.type === "probe")
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: { gitProvider: command.provider, defaultBranch: "main", repoId: "41" },
+          },
+        };
       if (command.op.type !== "verifyGitPatRepository")
         throw new Error(`Unexpected SSH fixture provider operation: ${command.op.type}`);
       expect(command.repoUrl).toBe(REPO);
@@ -410,6 +457,85 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(published).toEqual([]);
     expect(sent.filter((command) => command.type === "GitPushSsh")).toHaveLength(prior ? 1 : 0);
   }
+
+  it.each([false, true])(
+    "reopens only fresh SSH admission on the reviewed non-default pin (signed=%s)",
+    async (signed) => {
+      const f = await sshFixture();
+      const owner = { accountId: f.accountId, projectId: f.projectId };
+      const sibling = await seed.db.transaction(async (tx) => {
+        const row = await insertProjectRemote(tx, {
+          ...owner,
+          name: "other",
+          repoUrl: OTHER_REPO,
+          origin: ORIGIN,
+          gitProvider: "github",
+          forgeRepoId: "43",
+          state: "attached",
+          defaultBranch: "main",
+        });
+        await setDefaultProjectRemote(tx, { ...owner, id: row.id });
+        return row;
+      });
+      const siblingVersion = randomUUID();
+      await seed.query(
+        "UPDATE project_git_remotes SET repository_conflict_revision=$2 WHERE id=$1",
+        [sibling.id, siblingVersion],
+      );
+      const observer = await createObserver(f, true);
+      patReplacement = true;
+      await expect(
+        refreshGitPat(writer.db, { ...observer, ...(await readObserver(observer.integrationId)) }),
+      ).rejects.toMatchObject({ message: "repository_identity_mismatch" });
+      await expectConflict(f);
+      await expectNoSecondPush(f);
+      const api = settingsCaller(request.db, f.userId);
+      const row = (await api.get(owner)).remotes.find((r) => r.id === f.remote.id);
+      expect(row).toMatchObject({
+        isDefault: false,
+        conflicted: true,
+        connection: { ready: false, sshReady: false },
+      });
+      if (!row?.recoveryVersion) throw new Error("Missing admin action");
+      const input = { ...owner, remoteId: row.id, recoveryVersion: row.recoveryVersion };
+      patReplacement = false;
+      await refreshGitPat(writer.db, {
+        ...observer,
+        ...(await readObserver(observer.integrationId)),
+      });
+      await api.probe({ ...owner, repoUrl: REPO });
+      await expectConflict(f);
+      if (signed) await expect(publishRule(f)).resolves.toBe(true);
+      const signal = vi.spyOn(userSignals, "publishProjectChanged");
+      try {
+        await expect(api.reverify(input)).resolves.toEqual(verified);
+        expect(signal).toHaveBeenCalledWith(request.db, f.projectId);
+      } finally {
+        signal.mockRestore();
+      }
+      const view = await api.get(owner);
+      expect(view.defaultRemoteId).toBe(sibling.id);
+      expect(view.remotes.find((r) => r.id === row.id)).toMatchObject({
+        conflicted: false,
+        recoveryVersion: null,
+        connection: { sshReady: !signed },
+      });
+      expect(
+        (await readProjectRemote(seed.db, { ...owner, id: sibling.id }))
+          ?.repositoryConflictRevision,
+      ).toBe(siblingVersion);
+      expect(sent).toEqual([]);
+      expect(await seed.db.select().from(gitPushRequests)).toEqual([]);
+      expect(
+        await seed.db.select().from(taskEffects).where(eq(taskEffects.effectKind, "git_push")),
+      ).toEqual([]);
+      if (signed)
+        await expect(
+          startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "ssh" }),
+        ).rejects.toMatchObject({ name: "RepoNotReadyError" });
+      else await admit(f);
+    },
+  );
 
   it.each([
     { ownership: "current", failure: "permission refused" },
@@ -1861,29 +1987,15 @@ describePostgres("account Git PAT authority races", () => {
     return { call, ctx: { db: reader.db, authority: call[3] }, descriptor: call[6].policy };
   }
   function remoteApi() {
-    const now = new Date();
-    return projectRemotesRouter.createCaller({
-      db: reader.db,
-      session: {
-        session: {
-          id: "remote",
-          userId: actorUserId,
-          expiresAt: new Date(now.getTime() + 3600000),
-          token: "test",
-          createdAt: now,
-          updatedAt: now,
-        },
-        user: {
-          id: actorUserId,
-          email: "pat-admin@fixtures.test",
-          name: "admin",
-          emailVerified: true,
-          image: null,
-          createdAt: now,
-          updatedAt: now,
-        },
-      },
-    });
+    return settingsCaller(reader.db, actorUserId);
+  }
+  async function reviewed(ref: { accountId: string; projectId: string; remoteId: string }) {
+    const { accountId, projectId, remoteId } = ref;
+    const row = (await remoteApi().get({ accountId, projectId })).remotes.find(
+      (r) => r.id === remoteId,
+    );
+    if (!row?.recoveryVersion) throw new Error("Missing recovery version");
+    return { ...ref, recoveryVersion: row.recoveryVersion };
   }
 
   it("rolls back project and origin when proof expires after initial confirmation during role seeding", async () => {
@@ -3025,26 +3137,213 @@ describePostgres("account Git PAT authority races", () => {
     expect(await conflictRevision(ref.remoteId)).toBeNull();
   });
 
+  it("rejects foreign, missing, non-admin and deleting scopes without dispatch or disclosure", async () => {
+    await create();
+    const ref = await attachRemote();
+    const revision = await setConflict(ref.remoteId);
+    const input = await reviewed(ref);
+    const api = remoteApi();
+    const owner = { accountId, projectId: PROJECT };
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    vi.mocked(sendRuntimeCommand).mockClear();
+    try {
+      await expect(
+        projectRemotesRouter.createCaller({ db: reader.db, session: null }).reverify(input),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+      const forged = { ...input, actorUserId: "owner" };
+      await expect(api.reverify(forged)).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      await seedAccount(writer.db, { id: "foreign", slug: "foreign" });
+      await writer.db.insert(users).values({
+        id: "other-admin",
+        email: "other-admin@fixtures.test",
+        name: "Other administrator",
+      });
+      await writer.db.insert(members).values({
+        id: "other-member",
+        userId: "other-admin",
+        organizationId: "foreign",
+        role: "owner",
+        createdAt: new Date(),
+      });
+      await expect(settingsCaller(reader.db, "other-admin").reverify(input)).rejects.toMatchObject(
+        deniedRecovery,
+      );
+      await expect(api.reverify({ ...input, accountId: "foreign" })).rejects.toMatchObject(
+        deniedRecovery,
+      );
+      await expect(api.reverify({ ...input, projectId: OTHER_PROJECT })).rejects.toMatchObject(
+        deniedRecovery,
+      );
+      await expect(api.reverify({ ...input, remoteId: "missing" })).rejects.toMatchObject(
+        deniedRecovery,
+      );
+      await writer.db.update(members).set({ role: "member" });
+      await expect(api.reverify(input)).rejects.toMatchObject(deniedRecovery);
+      const view = await api.get(owner);
+      expect(view.remotes[0]).toMatchObject({
+        conflicted: true,
+        recoveryVersion: null,
+        connection: { ready: false, sshReady: false },
+      });
+      for (const privateValue of [
+        revision,
+        input.recoveryVersion,
+        TOKEN,
+        "repositoryConflictRevision",
+        "webhookSecret",
+      ])
+        expect(JSON.stringify(view)).not.toContain(privateValue);
+      await writer.db.update(members).set({ role: "admin" });
+      await writer.db.update(projects).set({ canvasDeletionStartedAt: new Date() });
+      await expect(api.reverify(input)).rejects.toMatchObject(deniedRecovery);
+      await writer.db.update(projects).set({ canvasDeletionStartedAt: null });
+      await writer.db.update(accounts).set({ deletionStartedAt: new Date() });
+      await expect(api.reverify(input)).rejects.toMatchObject(deniedRecovery);
+      expect(await conflictRevision(ref.remoteId)).toBe(revision);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+    }
+  });
+
+  it("refuses stale clicks and uncovered recovery without dispatch", async () => {
+    const ref = await attachRemote();
+    await setConflict(ref.remoteId);
+    const old = await reviewed(ref);
+    const revision = await setConflict(ref.remoteId);
+    await expect(remoteApi().reverify(old)).rejects.toMatchObject(staleRecovery);
+    await expect(remoteApi().reverify(await reviewed(ref))).rejects.toMatchObject(unresolved);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    expect(await conflictRevision(ref.remoteId)).toBe(revision);
+  });
+
+  it("excludes App inventory for the replacement before ranking PAT coverage for the original", async () => {
+    await create();
+    await app("90");
+    await writer.db
+      .update(accountIntegrations)
+      .set({ coverage: [{ repoId: "42", key: "team/app", fullName: "team/app" }] })
+      .where(eq(accountIntegrations.id, "90"));
+    const ref = await attachRemote();
+    await setConflict(ref.remoteId);
+    expect((await requireRemoteSelection(reader.db, setup)).anchor).toMatchObject({
+      kind: "github_app",
+      forgeRepoId: "42",
+    });
+    const mint = vi
+      .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+      .mockRejectedValue(new Error("Unexpected mint"));
+    try {
+      await expect(remoteApi().reverify(await reviewed(ref))).resolves.toEqual(verified);
+      expect(mint).not.toHaveBeenCalled();
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+    } finally {
+      mint.mockRestore();
+    }
+  });
+
+  it.each(["demotion", "revision"] as const)(
+    "rechecks %s after runtime selection but before App mint",
+    async (race) => {
+      await app("90");
+      const ref = await attachRemote();
+      await setConflict(ref.remoteId);
+      const input = await reviewed(ref);
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+      });
+      const mint = vi
+        .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+        .mockRejectedValue(new Error("Unexpected mint"));
+      const select = runtimePinning.selectRuntimeForProviderOp;
+      const spy = vi
+        .spyOn(runtimePinning, "selectRuntimeForProviderOp")
+        .mockImplementationOnce(async (...args) => {
+          const runtime = await select(...args);
+          if (race === "revision") await setConflict(ref.remoteId);
+          else await writer.db.update(members).set({ role: "member" });
+          return runtime;
+        });
+      try {
+        await expect(remoteApi().reverify(input)).rejects.toMatchObject(
+          race === "revision" ? staleRecovery : deniedRecovery,
+        );
+        expect(spy).toHaveBeenCalledOnce();
+        expect(mint).not.toHaveBeenCalled();
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+        mint.mockRestore();
+      }
+    },
+  );
+
+  it.each(["current", "demotion", "revision"] as const)(
+    "checks recovery authority at the relay socket (%s)",
+    async (race) => {
+      await create();
+      const ref = await attachRemote();
+      await setConflict(ref.remoteId);
+      const input = await reviewed(ref);
+      const send = vi.mocked(sendRuntimeCommand);
+      const original = send.getMockImplementation();
+      if (!original) throw new Error("Missing runtime mock");
+      const writes = vi.fn();
+      const relay = vi.fn(async (...args: Parameters<typeof sendRuntimeCommand>) => {
+        const authority = args[3];
+        if (!authority || !args[6]?.policy) throw new Error("Missing dispatch fence");
+        const descriptor = structuredClone(args[6].policy);
+        validateDispatchPolicy(descriptor);
+        if (race === "revision") await setConflict(ref.remoteId);
+        if (race === "demotion") await writer.db.update(members).set({ role: "member" });
+        args[6] = async (dispatch) => {
+          await executeDispatchPolicy({ db: reader.db, authority }, descriptor, () => {
+            writes();
+            dispatch();
+          });
+        };
+        return original(...args);
+      });
+      send.mockImplementation(relay);
+      const operation = remoteApi().reverify(input);
+      if (race === "current") await expect(operation).resolves.toEqual(verified);
+      else
+        await expect(operation).rejects.toMatchObject(
+          race === "revision" ? staleRecovery : deniedRecovery,
+        );
+      expect(relay).toHaveBeenCalled();
+      expect(writes).toHaveBeenCalledTimes(race === "current" ? 2 : 0);
+    },
+  );
+
   it("only explicit PAT recovery clears an exact conflict", async () => {
     await create();
     const ref = await attachRemote();
     const revision = await setConflict(ref.remoteId);
     await probeRemote(reader.db, setup);
     expect(await conflictRevision(ref.remoteId)).toBe(revision);
-    await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+    await expect(remoteApi().reverify(await reviewed(ref))).resolves.toEqual(verified);
     expect(await conflictRevision(ref.remoteId)).toBeNull();
   });
 
-  it.each(["demotion", "new conflict", "grant loss"] as const)(
+  it.each(["demotion", "new conflict", "grant loss", "expiry", "deletion"] as const)(
     "refuses otherwise valid repository recovery after %s",
     async (race) => {
       const pat = await create();
       const ref = await attachRemote();
       let revision = await setConflict(ref.remoteId);
+      await writer.db.update(members).set({ role: "owner" });
       nextProof = {
         repoUrl: REPO,
         resolve: async (proof) => {
-          if (race === "demotion")
+          if (race === "expiry") return { ...proof, expiresAt: new Date(0).toISOString() };
+          if (race === "deletion")
+            await writer.db.update(projects).set({ canvasDeletionStartedAt: new Date() });
+          else if (race === "demotion")
             await writer.query("UPDATE members SET role='member' WHERE user_id=$1", [actorUserId]);
           else if (race === "grant loss")
             await writer.query(
@@ -3055,7 +3354,13 @@ describePostgres("account Git PAT authority races", () => {
           return proof;
         },
       };
-      await expect(recoverRemoteRepository(reader.db, { ...ref, actorUserId })).rejects.toThrow();
+      await expect(remoteApi().reverify(await reviewed(ref))).rejects.toMatchObject(
+        race === "new conflict"
+          ? staleRecovery
+          : race === "demotion" || race === "deletion"
+            ? deniedRecovery
+            : unresolved,
+      );
       expect(await conflictRevision(ref.remoteId)).toBe(revision);
     },
   );
@@ -3076,7 +3381,7 @@ describePostgres("account Git PAT authority races", () => {
       repositorySelection: "selected",
     });
     try {
-      await recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+      await expect(remoteApi().reverify(await reviewed(ref))).resolves.toEqual(verified);
       expect(await conflictRevision(ref.remoteId)).toBeNull();
     } finally {
       mint.mockRestore();
@@ -3131,10 +3436,10 @@ describePostgres("account Git PAT authority races", () => {
           },
         });
       const frozen = { gitProvider: "gitlab" as const, repoUrl: GITLAB_REPO, repoId: "41" };
-      const invoke = () =>
+      const invoke = async () =>
         entry === "history"
           ? currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen)
-          : recoverRemoteRepository(reader.db, { ...ref, actorUserId });
+          : remoteApi().reverify(await reviewed(ref));
 
       expect((await requireRemoteSelection(reader.db, { ...setup, repoUrl })).anchor).toMatchObject(
         {
@@ -3191,13 +3496,13 @@ describePostgres("account Git PAT authority races", () => {
 
       if (entry === "recovery") await setConflict(ref.remoteId);
       mockSetup(false);
-      await expect(invoke()).resolves.toEqual(entry === "history" ? frozen : undefined);
+      await expect(invoke()).resolves.toEqual(entry === "history" ? frozen : verified);
       expect(await conflictRevision(ref.remoteId)).toBeNull();
 
       const previous = entry === "recovery" ? await setConflict(ref.remoteId) : null;
       mockSetup(true);
       if (entry === "history") await expect(invoke()).resolves.toBeNull();
-      else await expect(invoke()).rejects.toThrow();
+      else await expect(invoke()).rejects.toMatchObject(unresolved);
       const revision = await conflictRevision(ref.remoteId);
       expect(revision).toEqual(expect.any(String));
       expect(revision).not.toBe(previous);

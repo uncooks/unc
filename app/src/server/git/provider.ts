@@ -359,7 +359,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         (this.snapshot.projectId ?? null) !== remote.projectId
       )
         throw new CoverageChangedError();
-      checkRemoteOperation(remote, op);
+      checkRemoteOperation(remote, op, this.snapshot.setupActor);
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -1743,9 +1743,11 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
   if (!current) throw new RuntimeRequiredError();
 }
 
-function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
+function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor?: SetupActor) {
   if (anchor.purpose !== "automation") throw new CoverageChangedError();
-  if (anchor.remoteId === null) {
+  if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
+    throw new CoverageChangedError();
+  if (anchor.remoteId === null || actor?.recovery) {
     if (
       op.type === "probe" &&
       (anchor.kind === "github_app"
@@ -1803,7 +1805,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op);
+    checkRemoteOperation(anchor, op, setupActor);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     return withUnsentDispatchContentionRetry(
@@ -1832,7 +1834,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             const now = await finishRemoteFence(
               tx,
               anchor,
-              op.type === "verifyGitPatRepository" ? op.expectedRepositoryId : undefined,
+              !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                ? op.expectedRepositoryId
+                : undefined,
+              "read",
+              setupActor?.recovery?.version,
             );
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)
