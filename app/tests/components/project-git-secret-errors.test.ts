@@ -1678,7 +1678,8 @@ describe("project remotes contract", () => {
         expect(sent.gitToken).toBe(carriesToken ? token : undefined);
         // Nothing went through a mutation hook.
         expect(mocks.probe).not.toHaveBeenCalled();
-        expect(form.refresh).toHaveBeenCalled();
+        // The page navigates to the project; a status refresh would send it home first.
+        expect(form.refresh).not.toHaveBeenCalled();
       },
     );
 

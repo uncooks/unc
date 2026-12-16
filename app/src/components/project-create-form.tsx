@@ -482,6 +482,10 @@ export function ProjectCreateForm({
       await projectCreated(p);
       void utils.projectRemotes.list.invalidate({ accountId });
     } catch (error) {
+      // Only a failed create refreshes progress. After a success the page
+      // navigates to the project, and a status read that already shows setup
+      // complete would send it home first.
+      void setup.refresh();
       if (error instanceof StaleRepositoryFormError) return;
       const verdict = verificationFailure(error);
       if (verdict.kind === "runtime") verification.setFailure({ kind: "runtime" });
@@ -490,7 +494,6 @@ export function ProjectCreateForm({
       else fail(error);
     } finally {
       onCreatingChange?.(false);
-      void setup.refresh();
     }
   }
 
