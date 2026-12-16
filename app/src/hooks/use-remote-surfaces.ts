@@ -52,7 +52,12 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
   const [refused, setRefused] = useState<boolean | null>(null);
   const ensure = useCallback(async () => {
     if (opened === undefined) throw new StaleRepositoryFormError();
-    const fresh = await utils.remoteCutover.surfaces.fetch(undefined, { staleTime: 0 });
+    // A read already in flight may have been answered before this action, and
+    // the cache would hand it over: only a request sent now decides. It then
+    // replaces whatever that older read returns.
+    const fresh = await utils.client.remoteCutover.surfaces.query();
+    await utils.remoteCutover.surfaces.cancel();
+    utils.remoteCutover.surfaces.setData(undefined, fresh);
     if (fresh[group] !== opened) {
       setRefused(opened);
       throw new StaleRepositoryFormError();

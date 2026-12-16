@@ -72,6 +72,8 @@ const mocks = vi.hoisted(() => {
     /** Overrides the capability read: pending, failed, or a value other than `surfaces`. */
     surfacesQuery: null as { data?: object; isPending: boolean; error: Error | null } | null,
     surfacesFetch: vi.fn(),
+    surfacesCancel: vi.fn(),
+    surfacesSetData: vi.fn(),
     surfacesRefetch: vi.fn(),
     remotes: {
       probe: vi.fn(),
@@ -183,7 +185,8 @@ vi.mock("@/components/providers", () => {
         account: { publicKey: { fetch: mocks.publicKey } },
         remoteCutover: {
           surfaces: {
-            fetch: mocks.surfacesFetch,
+            cancel: mocks.surfacesCancel,
+            setData: mocks.surfacesSetData,
             invalidate: () => Promise.resolve(),
           },
         },
@@ -198,6 +201,7 @@ vi.mock("@/components/providers", () => {
         playbook: { listForProject: { invalidate: mocks.libraryInvalidate } },
         directory: { listAccountIntegrations: invalidate },
         client: {
+          remoteCutover: { surfaces: { query: mocks.surfacesFetch } },
           project: {
             probeRepository: { mutate: mocks.onboardingProbe },
             createForAccount: { mutate: mocks.onboardingCreate },
@@ -373,6 +377,7 @@ beforeEach(() => {
   mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
   mocks.surfacesQuery = null;
   mocks.surfacesFetch.mockImplementation(() => Promise.resolve(mocks.surfaces));
+  mocks.surfacesCancel.mockImplementation(() => Promise.resolve());
   mocks.remotesCoverage.mockImplementation(() => NO_COVERAGE_ANSWER);
   mocks.remotesView = null;
   mocks.index = 0;
@@ -1595,6 +1600,18 @@ describe("project remotes contract", () => {
       expect(mocks.probe).not.toHaveBeenCalled();
       expect(mocks.remotes.probe).not.toHaveBeenCalled();
       expect(jsxNodes(view()).some((node) => node.type === StaleRepositoryForm)).toBe(true);
+      // The fence sends its own read rather than reusing one in flight, then
+      // cancels older reads so the answer it acted on is the one cached.
+      const [sent] = mocks.surfacesFetch.mock.invocationCallOrder;
+      const [cancelled] = mocks.surfacesCancel.mock.invocationCallOrder;
+      const [cached] = mocks.surfacesSetData.mock.invocationCallOrder;
+      expect(sent).toBeLessThan(cancelled ?? 0);
+      expect(cancelled).toBeLessThan(cached ?? 0);
+      expect(mocks.surfacesSetData).toHaveBeenCalledWith(undefined, {
+        remotes: true,
+        removal: true,
+        branchEditing: false,
+      });
     });
   });
 

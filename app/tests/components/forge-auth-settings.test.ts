@@ -257,6 +257,7 @@ vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
       client: {
+        remoteCutover: { surfaces: { query: () => Promise.resolve(mocks.surfaces) } },
         project: {
           probeRepository: { mutate: mocks.probeRepository },
           createForAccount: { mutate: mocks.onboardingCreate },
@@ -287,7 +288,8 @@ vi.mock("@/components/providers", () => ({
       directory: { listAccountIntegrations: { invalidate: () => Promise.resolve() } },
       remoteCutover: {
         surfaces: {
-          fetch: () => Promise.resolve(mocks.surfaces),
+          cancel: () => Promise.resolve(),
+          setData: () => undefined,
           invalidate: () => Promise.resolve(),
         },
       },
