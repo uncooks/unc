@@ -311,14 +311,14 @@ function pinnedPrCauseSql(publisher: Publisher, retained: boolean) {
       WHEN e.effect_kind='pr_close' THEN c.work_kind IN ('forge_publish:getPullRequest','forge_publish:findPullRequests','forge_publish:updatePullRequest')
       WHEN e.effect_kind <> 'result_publish' THEN false
       WHEN t.code_target IS NOT NULL OR EXISTS (
-        SELECT 1 FROM forge_self_operations op WHERE op.task_id=t.id AND op.kind IN ('pr_open','pr_adopt')
+        SELECT 1 FROM forge_self_operations op WHERE op.task_id=t.id AND op.target=e.payload->>'headBranch' AND op.kind IN ('pr_open','pr_adopt')
           AND op.pr_evidence->'request'->>'id' IS NOT NULL
-      ) OR EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=t.id AND a.type='pr')
+      ) OR EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=t.id AND a.type='pr' AND a.ref_data->>'headBranch'=e.payload->>'headBranch')
       THEN c.work_kind='forge_publish:getPullRequest'
       WHEN c.work_kind='forge_publish:findPullRequests' THEN true
       WHEN NOT ${retained} THEN false
       WHEN EXISTS (SELECT 1 FROM forge_self_operations op WHERE op.task_id=t.id
-        AND op.owner_key LIKE 'pinned-pr-v1:possible:%' AND op.pr_evidence->>'knownUnsent' IS DISTINCT FROM 'true')
+        AND op.target=e.payload->>'headBranch' AND op.owner_key LIKE 'pinned-pr-v1:possible:%' AND op.pr_evidence->>'knownUnsent' IS DISTINCT FROM 'true')
       THEN c.work_kind='forge_publish:getPullRequest'
       ELSE c.work_kind='forge_publish:createPullRequest'
     END`;

@@ -390,6 +390,7 @@ export async function pinnedEvidence(
     );
   let known: Extract<Evidence, { kind: "known" }> | undefined;
   let pending: PrOperation | undefined;
+  const history = new Map<string, RequestIdentity>();
   for (const row of rows) {
     const ev = row.prEvidence;
     if (ev?.knownUnsent) continue;
@@ -403,12 +404,18 @@ export async function pinnedEvidence(
       row.repoId !== r.forgeRepoId ||
       ev.repoUrl !== r.repoUrl ||
       ev.projectId !== o.projectId ||
-      row.target !== o.headBranch ||
-      ev.headBranch !== o.headBranch ||
-      ev.baseBranch !== o.baseBranch
+      row.target !== ev.headBranch
     )
       return blocked;
     const req = ev.request;
+    // Rollover retains the previous request for cleanup. Only completed,
+    // repository-proven history can be separated from this branch's ownership.
+    if (row.target !== o.headBranch) {
+      if (!req || !ev.completedAt || !taskRepositoryPullRequest(req, r.forgeRepoId)) return blocked;
+      history.set(row.target, req);
+      continue;
+    }
+    if (ev.baseBranch !== o.baseBranch) return blocked;
     if (!req) {
       if (pending) return blocked;
       pending = row;
@@ -446,6 +453,18 @@ export async function pinnedEvidence(
     );
   for (const item of existing) {
     const id = item.refData.providerId;
+    const branch = item.refData.headBranch;
+    const previous = typeof branch === "string" ? history.get(branch) : undefined;
+    if (
+      previous &&
+      item.taskId === o.taskId &&
+      item.projectId === o.projectId &&
+      previous.id === id &&
+      previous.number === item.prNumber &&
+      previous.url === item.prUrl &&
+      authorizesPrArtifactRepository(item, r)
+    )
+      continue;
     if (
       item.taskId !== o.taskId ||
       item.projectId !== o.projectId ||
