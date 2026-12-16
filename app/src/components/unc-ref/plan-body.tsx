@@ -174,7 +174,6 @@ export function PlanBody({
         repoUrl={project?.repoUrl}
         defaultBranch={data?.task.baseBranch ?? project?.defaultBranch}
         onOpenValidation={openValidation}
-        onDiscuss={onClose}
         onDecide={onClose}
         onCommentsSent={onClose}
         approveTestIdPrefix="plan-approve-drawer"

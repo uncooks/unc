@@ -378,7 +378,7 @@ export const TaskChatView = memo(function TaskChatView({
   const draftStore = useCommandDraftStore();
   const planOwner = `plan:${pendingPlan?.id ?? "none"}`;
   // The chat panel's own switcher state, kept with the plan's draft because the
-  // panel unmounts the plan on every Discuss. The plan drawer keeps its own.
+  // panel unmounts the plan whenever it collapses. The plan drawer keeps its own.
   const [chatBodyMode, setChatBodyMode] = useCommandDraftState<ContentMode>(
     planOwner,
     "chatBodyMode",
@@ -1779,9 +1779,6 @@ export const TaskChatView = memo(function TaskChatView({
           isGoal={task?.kind === "goal"}
           repoUrl={project?.repoUrl}
           defaultBranch={task?.baseBranch ?? project?.defaultBranch}
-          onDiscuss={() => {
-            setPlanView("closed");
-          }}
           onDecide={() => {
             setPlanView("closed");
           }}

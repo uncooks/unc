@@ -60,19 +60,19 @@ export function CommentBar(props: CommentBarProps) {
   const reasonId = tray?.disabledReasonId ?? generatedReasonId;
   const verb = tray ? trayVerbs[tray.verb] : null;
   const Icon = verb?.icon;
+  // Beside a decision row the action is outlined, not filled, and so is the
+  // comment list chevron joined to it. The group overlaps their borders into
+  // one 1px seam, so the chevron drops its inset divider.
+  const outlined = tray?.decisions != null;
   const action: CommentAction | undefined =
     tray && verb && Icon
       ? {
-          // The label hides below a 360px tray; the name and tooltip keep it.
-          "aria-label": verb.label,
-          tooltip: verb.label,
           ...tray.action,
-          // Icon only: 1 + 6 + 14 + 6 + 1, the 28px of the tray's other controls.
-          className: cn("@max-[360px]:px-1.5", tray.action.className),
-          label: <span className="comment-bar-action-label">{verb.label}</span>,
+          className: cn(outlined && "border-[var(--line)]", tray.action.className),
+          label: verb.label,
           icon: <Icon aria-hidden />,
           size: "sm",
-          variant: tray.decisions != null ? "outline" : "default",
+          variant: outlined ? "outline" : "default",
           disabled: tray.disabledReason ? true : tray.action.disabled,
           "aria-describedby": tray.disabledReason
             ? [tray.action["aria-describedby"], reasonId].filter(Boolean).join(" ")
@@ -91,6 +91,7 @@ export function CommentBar(props: CommentBarProps) {
       count={navigator.count}
       disabled={navigator.disabled}
       uploading={navigator.uploading}
+      className={outlined ? "[&>button]:border-[var(--line)] [&>button]:shadow-none" : undefined}
     />
   );
   const note = surfaceNote ? (
@@ -103,7 +104,6 @@ export function CommentBar(props: CommentBarProps) {
       className={cn("comment-bar", tray && "comment-bar--tray", className)}
       style={keyboardInset > 0 ? { paddingBottom: keyboardInset + 12 } : undefined}
       data-testid="comment-bar"
-      data-tray-decisions={tray?.decisions != null ? true : undefined}
     >
       {tray ? (
         <>

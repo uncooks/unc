@@ -16,7 +16,7 @@ import {
   openCommandDialog,
 } from "./helpers/command-destinations";
 import { blockCommandStorageWrites } from "./helpers/client-storage-block";
-import { addPlanRegionComment } from "./helpers/plan-region-comment";
+import { addPlanRegionComment, collapseChatPlan } from "./helpers/plan-region-comment";
 
 const FEEDBACK = "Please keep the exact plan owner";
 const COMMENT = "Keep this region comment across remounts";
@@ -211,7 +211,7 @@ test.describe("Plan commands at their transcript destination", () => {
   }) => {
     const { task } = await fixture.createTask({ plan: true });
     await fixture.openTask(page, task.id);
-    await page.getByRole("button", { name: "Discuss", exact: true }).click();
+    await collapseChatPlan(page);
     await page.getByTestId("sidebar-plan-open-latest").click();
     const source = () => page.getByTestId("plan-approve-drawer-primary");
     await expect(source()).toBeEnabled();

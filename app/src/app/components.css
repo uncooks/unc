@@ -2650,9 +2650,6 @@
     border-top: 1px solid var(--line);
     padding-top: 8px;
   }
-  .comment-bar--tray[data-tray-decisions] .comment-bar-actions button[data-slot="button"] {
-    border-color: var(--line);
-  }
   .comment-bar-decisions > :last-child {
     margin-inline-start: auto;
   }
@@ -2660,11 +2657,6 @@
     .comment-bar-decisions {
       flex-direction: column;
       align-items: flex-start;
-    }
-    /* The tray action keeps its icon; its label stays the tooltip and
-       accessible name. */
-    .comment-bar--tray .comment-bar-action-label {
-      display: none;
     }
   }
   .comment-bar-hint,

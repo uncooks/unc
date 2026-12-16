@@ -20,7 +20,7 @@ type Step = PlanAttention | "user-open" | "user-close" | { gate: PlanGate };
 /** Drive one Plan through the chat view's loop: each render applies
  *  `nextPlanView` with the real shown-plan record, then the effect marks the
  *  Plan shown while it is open. User clicks set the view directly, as the
- *  "Review plan" and Collapse/Discuss handlers do. Records the view after each
+ *  "Review plan" and Collapse handlers do. Records the view after each
  *  step. */
 function run(planId: string, steps: Step[]) {
   let view: PlanView = "closed";
@@ -127,7 +127,7 @@ describe("nextPlanView", () => {
 
   it("keeps a user-opened plan closed after an explicit close at idle", () => {
     // Opened through Review plan while working, coordinator goes idle, then
-    // Collapse/Discuss: the close must stick.
+    // Collapse: the close must stick.
     expect(run(freshPlan(), ["yield", "user-open", "idle", "user-close", "idle"])).toEqual([
       "closed",
       "user",

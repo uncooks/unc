@@ -1,6 +1,7 @@
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { createWireframeDocument } from "@/lib/wireframe/model";
 import {
+  collapseChatPlan,
   diagramLabelHighlight,
   openDiagramDialog,
   openPlanRegionComment,
@@ -397,7 +398,7 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(page.locator("[data-comment-rail-pin]")).toHaveCount(2);
   });
 
-  test("navigator-only comments keep independent editors after Discuss and reopen", async ({
+  test("navigator-only comments keep independent editors after Collapse and reopen", async ({
     page,
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -420,7 +421,7 @@ test.describe("Plan region comments — select to comment", () => {
       await input.fill(body);
       await input.press("Escape");
     }
-    await page.getByRole("button", { name: "Discuss", exact: true }).click();
+    await collapseChatPlan(page);
     await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
     await page.getByTestId("plan-review-open-primary").click();
     await expect(page.getByTestId("plan-comment-content")).toBeVisible();
@@ -963,7 +964,7 @@ test.describe("Plan region comments — select to comment", () => {
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(listed).toBeHidden();
       await expect.poll(() => gate.calls.length).toBe(1);
-      await expect(page.getByText("Select any part of the plan to comment on it.")).toHaveCount(0);
+      await expect(page.getByText("Select text to comment.", { exact: true })).toHaveCount(0);
       const pending = localCommandRow(page, "commentOnPlan");
       await expect(pending).toBeVisible();
       await expect(pending.locator(".chat-bubble.unsent")).toHaveCount(1);
@@ -974,7 +975,7 @@ test.describe("Plan region comments — select to comment", () => {
     }
 
     // Sending closes the panel onto the transcript, which records the comments.
-    await expect(page.getByText("Select any part of the plan to comment on it.")).toBeHidden();
+    await expect(page.getByText("Select text to comment.", { exact: true })).toBeHidden();
     const commented = page.getByTestId("transcript-user-act-plan-commented");
     await expect(commented).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(commented).toHaveCount(1);
@@ -1046,7 +1047,7 @@ test.describe("Plan region comments — select to comment", () => {
     expect(decisions).toHaveLength(0);
 
     // Collapsed into the chat and reopened, the plan takes the shortcut without a click.
-    await page.getByRole("button", { name: "Discuss", exact: true }).click();
+    await collapseChatPlan(page);
     await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
     await page.getByTestId("plan-review-open-primary").click();
     await expect(page.getByTestId("plan-comment-content")).toBeVisible();
@@ -1079,7 +1080,7 @@ test.describe("Plan region comments — select to comment", () => {
     const footerButtons = page.locator("[data-plan-owner-id] button").filter({
       hasText: /^(Approve|Reject|Discuss|Send)/,
     });
-    await expect(footerButtons).toHaveText([/^Send/, /^Discuss$/, /^Reject/, /^Approve$/]);
+    await expect(footerButtons).toHaveText([/^Send/, /^Reject/, /^Approve$/]);
     const requests: string[] = [];
     page.on("request", (request) => {
       if (request.method() === "POST" && request.url().includes("task.rejectPlan"))
@@ -1100,7 +1101,7 @@ test.describe("Plan region comments — select to comment", () => {
     }
   });
 
-  test("the general comment survives Discuss and can Send immediately from Changes", async ({
+  test("the general comment survives Collapse and can Send immediately from Changes", async ({
     page,
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -1113,7 +1114,7 @@ test.describe("Plan region comments — select to comment", () => {
     try {
       await note.fill("A");
       await expect(approve).toBeDisabled();
-      await page.getByRole("button", { name: "Discuss", exact: true }).click();
+      await collapseChatPlan(page);
       await page.getByTestId("plan-review-open-primary").click();
       await expect(note).toHaveText("A");
       await page.getByTestId("content-mode-changes").click();
@@ -1157,7 +1158,7 @@ test.describe("Plan region comments — select to comment", () => {
     }
   });
 
-  for (const dismiss of ["Discuss", "Escape", "backdrop", "touch X"] as const) {
+  for (const dismiss of ["Collapse", "Escape", "backdrop", "touch X"] as const) {
     test.describe(dismiss, () => {
       if (dismiss === "touch X") test.use({ hasTouch: true });
       test(`an anchored upload survives ${dismiss}, but holds the mode switch`, async ({
@@ -1168,7 +1169,7 @@ test.describe("Plan region comments — select to comment", () => {
         await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
         await suppressToastPointerEvents(page);
         const drawer = page.locator('[data-slot="drawer-content"]').last();
-        const scope = dismiss === "Discuss" ? page : drawer;
+        const scope = dismiss === "Collapse" ? page : drawer;
         const send = scope.getByRole("button", { name: "Send", exact: true });
         const openDrawer = async () => {
           await page.evaluate((id) => {
@@ -1211,8 +1212,8 @@ test.describe("Plan region comments — select to comment", () => {
             );
           }
           switch (dismiss) {
-            case "Discuss":
-              await page.getByRole("button", { name: "Discuss", exact: true }).click();
+            case "Collapse":
+              await collapseChatPlan(page);
               await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
               await page.getByTestId("plan-review-open-primary").click();
               break;
@@ -1254,7 +1255,7 @@ test.describe("Plan region comments — select to comment", () => {
 
   test.describe("touch decision row", () => {
     test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
-    test("Plan decisions fit inside a collapsed 288px drawer", async ({ page }) => {
+    test("Plan decisions and tray fit inside a collapsed 288px drawer", async ({ page }) => {
       await loginViaApi(page, { email: seed.email, password: seed.password });
       await gotoResolved(page, `${projectBaseURL()}/api/go/task/${drawerTaskId}`);
       await page.evaluate((id) => {
@@ -1278,7 +1279,7 @@ test.describe("Plan region comments — select to comment", () => {
       expect(Math.round(bounds.width)).toBe(288);
       for (const control of [
         validate,
-        ...["Discuss", "Reject", "Approve"].map((name) =>
+        ...["Reject", "Approve"].map((name) =>
           decisions.getByRole("button", { name, exact: true }),
         ),
       ]) {
@@ -1296,15 +1297,25 @@ test.describe("Plan region comments — select to comment", () => {
       if (!approve || !row) throw new Error("decision row geometry unavailable");
       expect(Math.abs(approve.x + approve.width - row.x - row.width)).toBeLessThan(2);
 
-      // Below a 360px tray the action shows its icon only, named by its label,
-      // and the general comment prompt keeps to the field's one line.
+      // The tray's action keeps its visible label and the field beside it its
+      // room; the hint and the general comment prompt each keep to one line.
       const tray = drawer.locator(".comment-bar--tray");
       const send = tray.getByRole("button", { name: "Send", exact: true });
-      await expect(send).toBeVisible();
-      await expect(send.locator(".comment-bar-action-label")).toBeHidden();
-      const sendBox = await send.boundingBox();
-      if (!sendBox) throw new Error("tray action geometry unavailable");
-      expect(Math.round(sendBox.width)).toBe(28);
+      await expect(send).toHaveText("Send");
+      const field = tray.getByRole("textbox", { name: "General comment", exact: true });
+      for (const control of [send, field]) {
+        const box = await control.boundingBox();
+        if (!box) throw new Error("tray geometry unavailable");
+        expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1);
+      }
+      const hint = tray.getByText("Select text to comment.", { exact: true });
+      await expect(hint).toBeVisible();
+      const hintLines = await hint.evaluate(
+        (element) =>
+          element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight),
+      );
+      expect(hintLines).toBeLessThan(1.5);
       const prompt = tray.locator(".ProseMirror[data-placeholder][data-empty]");
       await expect(prompt).toHaveAttribute("data-placeholder", "General comment…");
       const measurePrompt = () =>
@@ -1335,7 +1346,7 @@ test.describe("Plan region comments — select to comment", () => {
   }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${projectBaseURL()}/api/go/task/${drawerTaskId}`);
-    await page.getByRole("button", { name: "Discuss", exact: true }).click();
+    await collapseChatPlan(page);
     await page.getByTestId("sidebar-plan-open-latest").click();
     const drawer = page.locator('[data-slot="drawer-content"]').last();
     const reject = drawer.getByRole("button", { name: "Reject", exact: true });
@@ -1367,6 +1378,18 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(drawer.getByTestId("anchored-comment-popover")).toHaveCount(0);
     await expect(drawer).toBeVisible();
     expect(requests).toHaveLength(0);
+    // The outlined Send and the comment list chevron beside it share one outline.
+    const split = drawer.getByTestId("comment-split");
+    await expect(split.getByTestId("comment-list-trigger")).toBeVisible();
+    const outlines = await split.locator(":scope > button").evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const style = getComputedStyle(button);
+        return { border: style.borderTopColor, shadow: style.boxShadow };
+      }),
+    );
+    expect(outlines).toHaveLength(2);
+    expect(outlines[0]).toEqual(outlines[1]);
+    expect(outlines[0]?.border).not.toBe("rgba(0, 0, 0, 0)");
     await expect(reject).toBeEnabled();
     await reject.click();
     await expect(drawer).toBeHidden();
@@ -1398,7 +1421,7 @@ test.describe("Plan region comments — select to comment", () => {
       await expect.poll(() => gate.calls.length).toBe(1);
       expect(gate.calls[0]?.input.comments).toEqual([{ quote, body: "This needs a rethink." }]);
       expect(gate.calls[0]?.input).not.toHaveProperty("feedback");
-      await expect(page.getByText("Select any part of the plan to comment on it.")).toHaveCount(0);
+      await expect(page.getByText("Select text to comment.", { exact: true })).toHaveCount(0);
       const pending = localCommandRow(page, "rejectPlan");
       await expect(pending).toBeVisible();
       await expect(pending.locator(".chat-bubble.unsent")).toHaveCount(1);
@@ -1418,7 +1441,7 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(localCommandRow(page, "rejectPlan")).toHaveCount(0);
     await expectNoCommandNotices(page);
     await expect(rejected.getByText("This needs a rethink.")).toBeVisible();
-    await expect(page.getByText("Select any part of the plan to comment on it.")).toBeHidden();
+    await expect(page.getByText("Select text to comment.", { exact: true })).toBeHidden();
   });
 
   test("an expanded diagram comments through the plan: zoom, drag-select, highlights and source order", async ({

@@ -54,7 +54,15 @@ vi.mock("@/components/providers", () => ({
         useMutation: () => ({ isPending: false, mutate: vi.fn() }),
       },
     },
-    memory: { taskChanges: { useQuery: () => mocks.taskChangesQuery } },
+    memory: {
+      taskChanges: { useQuery: () => mocks.taskChangesQuery },
+      // The shared memory is still there.
+      getBySeq: {
+        useQuery: (input: { seq: number }, opts: { enabled: boolean }) => ({
+          data: opts.enabled ? { seq: input.seq } : undefined,
+        }),
+      },
+    },
   },
 }));
 // The memory review renders drawer header parts outside a Vaul root.

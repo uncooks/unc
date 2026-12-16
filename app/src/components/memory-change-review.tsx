@@ -110,6 +110,17 @@ export function MemoryChangeReview({
     () => changes && groupTaskMemoryChanges(changes).find((candidate) => candidate.seq === seq),
     [changes, seq],
   );
+  // A memory ref carries no project, so it only names a memory that exists in
+  // the shared memory of the project the reader is in. The task's history says
+  // whether its own change left one there; the read the ref resolves through
+  // says whether it is still there, since anyone may have deleted it since.
+  const newest = group?.changes[0];
+  const sharedCandidate =
+    newest !== undefined && memoryChangeLeavesShared(newest) && entry.projectId === routeProjectId;
+  const live = trpc.memory.getBySeq.useQuery(
+    { projectId: entry.projectId, seq },
+    { enabled: sharedCandidate },
+  );
   if (query.isPending)
     return (
       <>
@@ -153,13 +164,7 @@ export function MemoryChangeReview({
   ];
   const oldest = group.changes[group.changes.length - 1];
   const fromDestination = oldest?.source === "stage" && oldest.status === "conflict";
-  // A memory ref carries no project, so it only names a memory that exists in
-  // the shared memory of the project the reader is in.
-  const newest = group.changes[0];
-  const memoryRef =
-    newest && memoryChangeLeavesShared(newest) && entry.projectId === routeProjectId
-      ? `memory://${String(group.seq)}`
-      : null;
+  const memoryRef = sharedCandidate && live.data ? `memory://${String(group.seq)}` : null;
   return (
     <>
       <RefHeader
