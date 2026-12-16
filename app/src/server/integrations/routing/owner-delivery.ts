@@ -947,8 +947,8 @@ async function isTombstonedSubject(tx: Tx, context: RoutingStageContext, project
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return false;
   const slot = await readSubject(tx, inbox);
-  if (!slot?.tombstone) return false;
-  if (!remoteRoutingEvidence(inbox)) return true;
+  if (!slot) return false;
+  if (!remoteRoutingEvidence(inbox)) return slot.tombstone;
   return (await readOriginalSubjectProjection(tx, inbox, delivery.id, slot, projectId)).slot
     .tombstone;
 }

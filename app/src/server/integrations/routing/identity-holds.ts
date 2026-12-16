@@ -24,7 +24,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { enqueueOutboxOp } from "../outbound/enqueue";
 import { lockIntegrationSubject } from "./subject-lock";
-import { subjectWhere } from "./mutations";
+import { readOriginalSubjectProjection, subjectWhere } from "./mutations";
 import { lockRoutingDelivery, settleRoutingDelivery, RoutingRetry } from "./settlement";
 import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
 import { readSenderLinkingUnavailable, senderLinkUnavailableReason } from "./sender-linking";
@@ -483,7 +483,11 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         subjectKey: inbox.subjectKey,
       });
       const [slot] = await tx.select().from(integrationSubjects).where(subjectWhere(inbox));
-      if (slot?.tombstone) {
+      const tombstone =
+        staged && slot && !slot.taskId
+          ? (await readOriginalSubjectProjection(tx, inbox, live.id, slot)).slot.tombstone
+          : slot?.tombstone;
+      if (tombstone) {
         await settleRoutingDelivery(tx, live, "ignored", "tombstoned");
         return null;
       }

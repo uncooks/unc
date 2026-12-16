@@ -1,5 +1,6 @@
 import { forgeFrozenAuthoritySchema, type ForgeRemoteAuthority } from "../forge/contracts";
 import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
+import { checkFrozenForgeDestination } from "../forge/remote-routing";
 import {
   readForgeRoutingSubject,
   sameForgeRoutingRepository,
@@ -28,6 +29,8 @@ export async function readForgeMutationOrigin(
   tx: Tx,
   inbox: Pick<Mutation, "eventClass" | "subjectKey">,
   authority: ForgeRemoteAuthority,
+  preferredProjectId?: string | null,
+  includePending = true,
 ): Promise<string | { refused: string } | null> {
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
   const resolved = await readForgeRoutingSubject(tx, authority, inbox.subjectKey);
@@ -43,15 +46,6 @@ export async function readForgeMutationOrigin(
       .where(eq(tasks.id, subject.taskId));
     return owner?.projectId ?? { refused: "owner_changed" };
   }
-  if (subject?.canonicalDeliveryId) {
-    const [original] = await tx
-      .select()
-      .from(integrationInboxDeliveries)
-      .where(eq(integrationInboxDeliveries.id, subject.canonicalDeliveryId));
-    const selected = original?.destinationProjectId ?? original?.createProjectId;
-    if (selected && original?.status !== "settled") return selected;
-  }
-
   const rows = await tx
     .select({
       accessTarget: integrationInbox.accessTarget,
@@ -71,14 +65,17 @@ export async function readForgeMutationOrigin(
       ),
     );
   const selected = new Set<string>();
-  const marker = stagingProject(subject);
-  if (marker) selected.add(marker);
   for (const row of rows) {
     const projectId = row.destination ?? row.selected;
     if (!projectId) continue;
     const prior = forgeRoutingEvidenceSchema.safeParse(row.accessTarget.frozen);
     if (prior.success) {
-      if (row.status !== "settled" && sameForgeRoutingRepository(prior.data.authority, authority))
+      if (
+        includePending &&
+        row.status !== "settled" &&
+        sameForgeRoutingRepository(prior.data.authority, authority) &&
+        !("refused" in (await checkFrozenForgeDestination(tx, prior.data, { projectId })))
+      )
         selected.add(projectId);
       continue;
     }
@@ -91,17 +88,10 @@ export async function readForgeMutationOrigin(
       };
     }
   }
-  return selected.size > 1 ? { refused: "ambiguous_owner" } : ([...selected][0] ?? null);
-}
-
-function stagingProject(subject?: typeof integrationSubjects.$inferSelect) {
-  const marker = subject?.winningContent?.stagingAuthority;
-  return marker &&
-    typeof marker === "object" &&
-    !Array.isArray(marker) &&
-    typeof marker.projectId === "string"
-    ? marker.projectId
-    : null;
+  if (selected.size <= 1) return [...selected][0] ?? null;
+  return preferredProjectId && selected.has(preferredProjectId)
+    ? preferredProjectId
+    : { refused: "ambiguous_owner" };
 }
 
 /** A mutation's prose cannot re-designate an already selected subject. */
@@ -109,7 +99,14 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
   const remote = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget?.frozen);
   if (remote.success) {
-    const origin = await readForgeMutationOrigin(tx, inbox, remote.data.authority);
+    const origin = await readForgeMutationOrigin(
+      tx,
+      inbox,
+      remote.data.authority,
+      remote.data.routing.createProjectId,
+      // Pending originals inform first bind only; a worker cannot redirect a frozen attempt.
+      false,
+    );
     if (origin && typeof origin !== "string") throw new RoutingRefusal(origin.refused);
     return origin;
   }
