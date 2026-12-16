@@ -778,6 +778,7 @@ export async function handoffOriginalSubject(
     pendingInputId?: string | null;
     mailboxId?: string | null;
     materialized?: boolean;
+    claimId?: string | null;
   },
 ) {
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
@@ -790,9 +791,25 @@ export async function handoffOriginalSubject(
   });
   const basis = {
     revisionId: input.revisionId,
+    ...(prepared
+      ? {
+          originalId: input.delivery.id,
+          reopen: inbox.reopenAuthority,
+          claimId: input.claimId ?? null,
+        }
+      : {}),
     admittedAt: input.delivery.admittedAt.toISOString(),
     sourceChannelId: channel?.id ?? null,
   };
+  if (prepared && input.mailboxId && input.revisionId) {
+    const { retainMailAdmission } = await import("./owed-input");
+    await retainMailAdmission(
+      tx,
+      { ...input, mailboxId: input.mailboxId, revisionId: input.revisionId },
+      inbox,
+      stagedRoutingSource(inbox)?.inbox.accessTarget,
+    );
+  }
   const handoffContent = {
     routingBasis: basis,
     ...(inbox.actor.isBot && !inbox.actor.machine ? { wakeBotInput: true } : {}),
@@ -1410,7 +1427,12 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
             notificationId: null,
           });
         await tx.delete(taskInputMailbox).where(eq(taskInputMailbox.id, mailbox.id));
-        if (!remote) wakeDueWorkJobs(["integration-mailbox-drain"]);
+        wakeDueWorkJobs([
+          "integration-mailbox-drain",
+          "staged-forge-mailbox",
+          "staged-forge-inbox-delivery",
+          "integration-inbox-delivery",
+        ]);
         await tx
           .update(integrationSubjects)
           .set({ mailboxEntryId: null })
@@ -1433,7 +1455,22 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           .set({
             deliveryId: live.id,
             payload,
-            presentation: composed.presentation,
+            presentation: mailbox.presentation?.obligation
+              ? {
+                  ...composed.presentation,
+                  obligation: {
+                    ...mailbox.presentation.obligation,
+                    subjectRevision: inbox.subjectRevision,
+                    stagedSource: inbox.accessTarget,
+                  },
+                }
+              : composed.presentation,
+            claimToken: null,
+            claimUntil: null,
+            retryAttempts: 0,
+            retryNotBefore: null,
+            retryGaveUpAt: null,
+            dueAt: dbNow(),
             sender: { userId },
             sourceChannelIds: routingSourceChannelIds(tx, owner.id, live.id, sourceAuthorization),
           })
@@ -1521,6 +1558,26 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           deliveredText: rendered,
         },
       });
+    }
+    if (remote && input?.mailboxId && slot.canonicalDeliveryId) {
+      const basis = subjectRoutingBasis(slot);
+      if (!basis?.revisionId) throw new RoutingRefusal("owner_unauthorized");
+      const { retainMailAdmission } = await import("./owed-input");
+      input.mailboxId = await retainMailAdmission(
+        tx,
+        {
+          taskId: owner.id,
+          mailboxId: input.mailboxId,
+          revisionId: basis.revisionId,
+          claimId: basis.claimId,
+          delivery: live,
+          originalId: slot.canonicalDeliveryId,
+          reopen: basis.reopen,
+          replace: removed ? pending?.dispatchGuard : null,
+        },
+        inbox,
+        inbox.accessTarget,
+      );
     }
     if (removed && !correctionRequired && slot.canonicalDeliveryId)
       await tx

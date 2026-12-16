@@ -1,0 +1,506 @@
+import { and, eq, isNull, sql } from "drizzle-orm";
+import type { Tx } from "@/server/task-state/tx";
+import type { AppDb } from "@/server/db/client";
+import {
+  integrationInboxDeliveries as deliveries,
+  integrationSubjects as subjects,
+  taskInputMailbox as mail,
+  taskSubscriptions,
+  taskStates,
+  projectLoopRevisions,
+  type PendingInputDispatchGuard,
+  type ForgeMailObligation,
+} from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import type { IntegrationAccessTarget } from "@/server/db/json-types";
+import { getIntegrationProvider, type InboxDelivery, type InboxOccurrence } from "./registry";
+import { loadEffectiveInbox } from "./occurrence-preparation";
+import { RoutingRefusal, RoutingRetry, RoutingDeferred } from "./settlement-errors";
+import {
+  checkFrozenForgeDestination,
+  checkFrozenForgeCandidateRoute,
+  lockRemoteRouting,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
+import { prepareRoutingWitness, authorizeRoutingActor, isEligibleUncUser } from "./eligibility";
+import { routingCloseEligibility } from "./lifecycle-eligibility";
+
+type Slot = typeof mail.$inferSelect;
+export async function retainMailAdmission(
+  tx: Tx,
+  input: {
+    taskId: string;
+    delivery: InboxDelivery;
+    mailboxId: string;
+    revisionId: string;
+    claimId?: string | null;
+    originalId?: string;
+    reopen?: boolean;
+    replace?: PendingInputDispatchGuard | null;
+  },
+  inbox: InboxOccurrence,
+  stagedSource?: IntegrationAccessTarget,
+) {
+  const originalId = input.originalId ?? input.delivery.id;
+  const [original] = input.originalId
+    ? await tx.select().from(deliveries).where(eq(deliveries.id, originalId))
+    : [input.delivery];
+  const [state] = await tx.select().from(taskStates).where(eq(taskStates.taskId, input.taskId));
+  const [entry] = await tx
+    .select()
+    .from(mail)
+    .where(
+      and(
+        eq(mail.id, input.mailboxId),
+        eq(mail.taskId, input.taskId),
+        eq(mail.deliveryId, input.delivery.id),
+      ),
+    )
+    .for("update");
+  if (!state || !original || !entry?.presentation) throw new RoutingRetry("mailbox_changed");
+  const [claim] = input.claimId
+    ? await tx
+        .select()
+        .from(taskSubscriptions)
+        .where(
+          and(eq(taskSubscriptions.id, input.claimId), eq(taskSubscriptions.taskId, input.taskId)),
+        )
+    : [];
+  if (input.claimId && !claim) throw new RoutingRefusal("owner_unauthorized");
+  const [previous] =
+    input.replace?.kind === "integration_input" && input.replace.slotId
+      ? await tx
+          .select()
+          .from(mail)
+          .where(
+            and(
+              eq(mail.id, input.replace.slotId),
+              eq(mail.deliveryId, input.replace.deliveryId),
+              eq(mail.taskId, input.taskId),
+            ),
+          )
+          .for("update")
+      : [];
+  const obligation: ForgeMailObligation = {
+    ...(previous?.presentation?.obligation ?? {
+      originalId,
+      revisionId: input.revisionId,
+      subscriptionId:
+        claim?.projectSubscriptionId ??
+        original.selectedSubscriptionId ??
+        original.candidates.find((c) => c.revisionId === input.revisionId)?.subscriptionId ??
+        null,
+      acceptedAt: (await dueWorkTime(tx)).toISOString(),
+      acceptedCycle: state.cycle,
+      cycle: state.cycle,
+      reopen: input.reopen ?? inbox.reopenAuthority,
+      ...(claim
+        ? {
+            claim: {
+              id: claim.id,
+              generation: claim.generation,
+              key: claim.key,
+              keyScope: claim.keyScope,
+              channelId: claim.channelId,
+            },
+          }
+        : {}),
+    }),
+    subjectRevision: inbox.subjectRevision,
+    stagedSource,
+  };
+  if (previous) {
+    // Transfer the new payload into the existing order slot, not the queue tail.
+    await tx.delete(mail).where(eq(mail.id, entry.id));
+    await tx
+      .update(mail)
+      .set({
+        deliveryId: entry.deliveryId,
+        payload: entry.payload,
+        sender: entry.sender,
+        sourceChannelIds: entry.sourceChannelIds,
+        presentation: { ...entry.presentation, obligation },
+        drainedAt: null,
+        dueAt: entry.dueAt,
+        claimToken: null,
+        claimUntil: null,
+        retryAttempts: 0,
+        retryNotBefore: null,
+        retryGaveUpAt: null,
+      })
+      .where(eq(mail.id, previous.id));
+    const { linkDeliveryAttachments } = await import("./attachments");
+    await linkDeliveryAttachments(tx, entry.deliveryId, { mailboxEntryId: previous.id });
+    return previous.id;
+  }
+  await tx
+    .update(mail)
+    .set({ presentation: { ...entry.presentation, obligation } })
+    .where(eq(mail.id, entry.id));
+  return entry.id;
+}
+
+export async function owedTaskId(tx: Tx, deliveryId: string) {
+  const [entry] = await tx
+    .select({ taskId: mail.taskId })
+    .from(mail)
+    .where(and(eq(mail.deliveryId, deliveryId), isNull(mail.drainedAt)));
+  return entry?.taskId ?? null;
+}
+
+/** Local, under the task fence. A subject pointer can already belong to a newer correction. */
+export async function retireParkedInput(tx: Tx, deliveryId: string) {
+  const [entry] = await tx
+    .update(mail)
+    .set({ drainedAt: dbNow(), dueAt: null, claimToken: null, claimUntil: null })
+    .where(and(eq(mail.deliveryId, deliveryId), isNull(mail.drainedAt)))
+    .returning();
+  if (!entry) return;
+  await tx
+    .update(subjects)
+    .set({ mailboxEntryId: null, updatedAt: dbNow() })
+    .where(and(eq(subjects.taskId, entry.taskId), eq(subjects.mailboxEntryId, entry.id)));
+  await wakeMailHead(tx, entry.taskId);
+}
+
+export async function wakeMailHead(tx: Tx, taskId: string) {
+  await tx.execute(
+    sql`update integration_inbox_deliveries set due_at=${dbNow()} where input_rearmed_at is not null and status='pending' and claim_token is null and id=(select delivery_id from task_input_mailbox where task_id=${taskId} and drained_at is null order by sequence limit 1)`,
+  );
+  wakeDueWorkJobs([
+    "integration-mailbox-drain",
+    "staged-forge-mailbox",
+    "integration-inbox-delivery",
+    "staged-forge-inbox-delivery",
+  ]);
+}
+
+/** Scalar recovery owns legacy or cleared sends until disposition. */
+export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
+  const result = await tx.execute(sql`select 1 from pending_agent_inputs p
+ where p.task_id=${taskId} and p.kind='integration_delivery' and p.integration_delivery_id is not null
+ and (p.dispatch_guard->>'kind' is distinct from 'integration_input' or
+      (p.dispatch_guard->>'staged'='false' and p.dispatch_claimed_at is null and
+       (p.dispatch_guard#>>'{attempt,phase}'='possible_send' or p.dispatch_guard->'prior' is not null)))
+ limit 1`);
+  if (result.rows.length) throw new RoutingDeferred("scalar_predecessor");
+}
+export async function checkMailPosition(tx: Tx, taskId: string, deliveryId: string) {
+  const [head] = await tx
+    .select()
+    .from(mail)
+    .where(and(eq(mail.taskId, taskId), isNull(mail.drainedAt)))
+    .orderBy(mail.sequence)
+    .limit(1);
+  if (head && head.deliveryId !== deliveryId) throw new RoutingDeferred("mailbox_predecessor");
+  return head;
+}
+
+export async function prepareMailAuthority(db: AppDb, entry: Slot) {
+  const basis = entry.presentation?.obligation;
+  if (!basis || (basis.targetProof && basis.targetProof.deliveryId !== entry.deliveryId))
+    throw new RoutingRefusal("owner_unauthorized");
+  const [original] = await db.select().from(deliveries).where(eq(deliveries.id, basis.originalId));
+  const source = original && (await loadEffectiveInbox(db, original));
+  if (!source || original.taskId !== entry.taskId || !original.destinationProjectId)
+    throw new RoutingRefusal("owner_unauthorized");
+  const projectId = original.destinationProjectId;
+  const inputs = [source];
+  if (entry.deliveryId !== original.id) {
+    const [winner] = await db.select().from(deliveries).where(eq(deliveries.id, entry.deliveryId));
+    const edit = winner && (await loadEffectiveInbox(db, winner));
+    if (
+      !edit ||
+      winner.taskId !== entry.taskId ||
+      edit.subjectKey !== source.subjectKey ||
+      edit.subjectRevision !== basis.subjectRevision
+    )
+      throw new RoutingRefusal("subject_changed");
+    inputs.push(edit);
+  } else if (basis.stagedSource) {
+    inputs.push({ ...source, accessTarget: basis.stagedSource });
+  }
+  const actors = await Promise.all(
+    inputs.map(async (inbox) => ({ inbox, witness: await prepareRoutingWitness(db, inbox) })),
+  );
+  return async (tx: Tx) => {
+    for (const actor of actors) await lockRemoteRouting(tx, actor.inbox);
+    const [revision] = await tx
+      .select()
+      .from(projectLoopRevisions)
+      .where(eq(projectLoopRevisions.id, basis.revisionId));
+    if (
+      !revision?.runAsUserId ||
+      revision.projectId !== projectId ||
+      !(await isEligibleUncUser(tx, {
+        accountId: source.accountId,
+        projectId,
+        userId: revision.runAsUserId,
+      }))
+    )
+      throw new RoutingRefusal("run_as_ineligible");
+    const candidate = original.candidates.find(
+      (c) => c.revisionId === basis.revisionId && c.subscriptionId === basis.subscriptionId,
+    );
+    if (
+      candidate &&
+      "refused" in (await checkFrozenForgeCandidateRoute(tx, source, candidate, true))
+    )
+      throw new RoutingRefusal("destination_access_revoked");
+    for (const { inbox, witness } of actors) {
+      const evidence = remoteRoutingEvidence(inbox);
+      if (
+        !evidence ||
+        "refused" in
+          (await checkFrozenForgeDestination(
+            tx,
+            evidence,
+            {
+              projectId,
+              subscriptionId: inbox === source ? (basis.subscriptionId ?? undefined) : undefined,
+            },
+            true,
+          ))
+      )
+        throw new RoutingRefusal("destination_access_revoked");
+      const actor = await authorizeRoutingActor(
+        tx,
+        inbox,
+        projectId,
+        revision.runAsUserId,
+        witness,
+      );
+      if ("refused" in actor || !actor.userId || actor.userId !== entry.sender.userId)
+        throw new RoutingRefusal("context_only");
+    }
+    return { basis, source, revision };
+  };
+}
+
+export async function checkMailOwner(
+  tx: Tx,
+  taskId: string,
+  owner: Awaited<ReturnType<Awaited<ReturnType<typeof prepareMailAuthority>>>>,
+) {
+  const { basis, source, revision } = owner;
+  if (basis.targetProof) {
+    const { taskFollowupCycleOwners } = await import("@/server/db/schema");
+    const [owner] = await tx
+      .select()
+      .from(taskFollowupCycleOwners)
+      .where(
+        and(
+          eq(taskFollowupCycleOwners.taskId, taskId),
+          eq(taskFollowupCycleOwners.cycle, basis.cycle),
+        ),
+      );
+    if (owner?.reopenedEventId !== basis.targetProof.eventId)
+      throw new RoutingRefusal("owner_changed");
+  }
+  const [state] = await tx.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+  if (
+    !state ||
+    state.cycle !== basis.cycle ||
+    (basis.expiresAt && new Date(basis.expiresAt) <= (await dueWorkTime(tx)))
+  )
+    throw new RoutingRefusal("task_terminal");
+  const expected = basis.claim;
+  if (expected) {
+    const [claim] = await tx
+      .select()
+      .from(taskSubscriptions)
+      .where(and(eq(taskSubscriptions.id, expected.id), eq(taskSubscriptions.taskId, taskId)))
+      .for("share");
+    if (
+      claim?.purpose !== "continuation" ||
+      claim.key !== expected.key ||
+      claim.keyScope !== expected.keyScope ||
+      claim.channelId !== expected.channelId ||
+      claim.generation !== expected.generation ||
+      claim.status !== (state.phase === "closed" ? "reopenable" : "open")
+    )
+      throw new RoutingRefusal("owner_changed");
+    return claim;
+  }
+  if (revision.config.action === "follow_up") {
+    const type = getIntegrationProvider(source.provider).eventTypes[source.eventType];
+    const resolved = basis.targetProof
+      ? await (
+          await import("../forge/routing-types")
+        ).resolveRetainedForgeOwner(tx, source, revision.config.ownerResolver, basis.targetProof)
+      : await type?.resolveFollowUpOwner?.(tx, source, revision.config.ownerResolver);
+    if (!resolved || "refused" in resolved || resolved.taskId !== taskId)
+      throw new RoutingRefusal("owner_changed");
+  }
+  return undefined;
+}
+
+export async function checkMailReopen(
+  tx: Tx,
+  taskId: string,
+  delivery: InboxDelivery,
+  owner: Awaited<ReturnType<Awaited<ReturnType<typeof prepareMailAuthority>>>>,
+) {
+  const head = await checkMailPosition(tx, taskId, delivery.id);
+  if (
+    !head?.presentation?.obligation ||
+    !delivery.inputRearmedAt ||
+    head.presentation.obligation.originalId !== owner.basis.originalId
+  )
+    throw new RoutingRefusal("owner_unauthorized");
+  const claim = await checkMailOwner(tx, taskId, owner);
+  const { basis, revision } = owner;
+  return routingCloseEligibility(
+    tx,
+    taskId,
+    { ...delivery, admittedAt: new Date(basis.acceptedAt) },
+    revision.config.afterClose,
+    claim,
+    basis.reopen,
+    basis,
+  );
+}
+
+/** Only an actual claim transition may carry a waiting slot across generations. */
+export async function rotateMailClaim(tx: Tx, taskId: string, claimId: string, generation: number) {
+  await tx.execute(sql`update task_input_mailbox m set presentation=jsonb_set(presentation,'{obligation,claim,generation}',to_jsonb(${generation + 1}::int))
+ where task_id=${taskId} and presentation#>>'{obligation,claim,id}'=${claimId}
+ and presentation#>>'{obligation,claim,generation}'=${String(generation)}
+ and (drained_at is null or exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id))`);
+}
+
+type MailAuthority = Awaited<ReturnType<Awaited<ReturnType<typeof prepareMailAuthority>>>>;
+const fencedMail = new WeakMap<Tx, { entry: Slot; owner: MailAuthority; token: string }>();
+
+export async function fenceParkedMail(
+  tx: Tx,
+  entry: Slot,
+  token: string,
+  prepare: Awaited<ReturnType<typeof prepareMailAuthority>>,
+) {
+  const owner = await prepare(tx);
+  fencedMail.set(tx, { entry, owner, token });
+}
+
+/** Only an attempt that obtained the complete pre-task fence can use the retained owner. */
+export async function validateParkedMail(tx: Tx, taskId: string, live: InboxDelivery) {
+  const proof = fencedMail.get(tx);
+  if (
+    !proof ||
+    proof.token !== live.claimToken ||
+    proof.entry.deliveryId !== live.id ||
+    live.taskId !== taskId ||
+    !live.inputRearmedAt
+  )
+    throw new RoutingRefusal("owner_unauthorized");
+  const slot = await checkMailPosition(tx, taskId, live.id);
+  if (
+    !slot ||
+    slot.id !== proof.entry.id ||
+    slot.payload !== proof.entry.payload ||
+    JSON.stringify(slot.presentation) !== JSON.stringify(proof.entry.presentation)
+  )
+    throw new RoutingRetry("mailbox_changed");
+  return proof.owner;
+}
+
+/** Carry only the exact outstanding rows in the canonical transition; never refresh their clocks. */
+export async function carryMail(tx: Tx, taskId: string, cycle: number) {
+  await tx.execute(sql`update task_input_mailbox m set presentation=jsonb_set(presentation,'{obligation,cycle}',to_jsonb(${cycle + 1}::int))
+ where task_id=${taskId} and presentation#>>'{obligation,cycle}'=${String(cycle)}
+ and (drained_at is null or exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id))`);
+  await wakeMailHead(tx, taskId);
+}
+
+/** The reopen still owns the task at its old epoch. Persist only the exact
+ * push and artifact this slot can prove before that epoch advances. */
+export async function recordMailAdoption(
+  tx: Tx,
+  taskId: string,
+  epoch: number,
+  head: string,
+  eventId: string,
+) {
+  const { tasks, gitPushRequests, artifacts } = await import("@/server/db/schema");
+  const { forgePayloadSchema } = await import("../forge/contracts");
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
+  if (!task?.codeTarget || !task.remoteId || task.codeTargetEpoch + 1 !== epoch) return;
+  const [push] = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.taskId, taskId),
+        eq(gitPushRequests.branch, task.codeTarget.branch),
+        eq(gitPushRequests.state, "succeeded"),
+      ),
+    )
+    .orderBy(sql`${gitPushRequests.createdAt} desc,${gitPushRequests.id} desc`)
+    .limit(1);
+  if (
+    !push ||
+    push.headSha !== head ||
+    push.forgeRepoId !== task.codeTarget.repository.forgeRepoId ||
+    push.codeTargetEpoch === null
+  )
+    return;
+  const rows = await tx
+    .select()
+    .from(mail)
+    .where(
+      and(
+        eq(mail.taskId, taskId),
+        sql`presentation->'obligation' is not null and (drained_at is null or exists(select from pending_agent_inputs p where p.task_id=${taskId} and p.integration_delivery_id=task_input_mailbox.delivery_id))`,
+      ),
+    );
+  for (const row of rows) {
+    const basis = row.presentation?.obligation;
+    if (!basis || basis.claim || !row.presentation) continue;
+    const [original] = await tx
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.id, basis.originalId));
+    const source = original && (await loadEffectiveInbox(tx, original));
+    if (!source) continue;
+    const payload = forgePayloadSchema.safeParse(source.payload).data;
+    if (!payload || !("target" in payload) || payload.target.kind !== "pr") continue;
+    const number = payload.target.number;
+    const [artifact] = await tx
+      .select()
+      .from(artifacts)
+      .where(
+        and(eq(artifacts.taskId, taskId), eq(artifacts.prNumber, number), eq(artifacts.type, "pr")),
+      );
+    if (
+      !artifact ||
+      artifact.refData.headBranch !== push.branch ||
+      artifact.refData.headSha !== head
+    )
+      continue;
+    const prior = basis.targetProof;
+    if (!prior && push.codeTargetEpoch !== task.codeTargetEpoch) continue;
+    const { resolveRetainedForgeOwner } = await import("../forge/routing-types");
+    const resolved = await resolveRetainedForgeOwner(tx, source, undefined, prior);
+    if (!resolved || !("taskId" in resolved) || resolved.taskId !== taskId) continue;
+    const targetProof = {
+      taskId,
+      projectId: task.projectId,
+      remoteId: task.remoteId,
+      deliveryId: row.deliveryId,
+      pushId: push.id,
+      branch: push.branch,
+      head,
+      artifactId: artifact.id,
+      number,
+      epoch: push.codeTargetEpoch,
+      launchEpoch: epoch,
+      eventId,
+    };
+    await tx
+      .update(mail)
+      .set({ presentation: { ...row.presentation, obligation: { ...basis, targetProof } } })
+      .where(eq(mail.id, row.id));
+  }
+}

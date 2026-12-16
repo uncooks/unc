@@ -1,3 +1,4 @@
+import { retireParkedInput } from "./owed-input";
 import { commitForgeRoutingWinner } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { setDeliveryTask } from "./delivery-owner";
@@ -112,8 +113,14 @@ export async function settleRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) throw new RoutingRetry("lost_lease");
+  if (delivery.inputRearmedAt && decision !== "followup") await retireParkedInput(tx, delivery.id);
   const projectId = fields.destinationProjectId ?? delivery.destinationProjectId;
-  if ((decision === "created" || decision === "followup") && taskId && projectId)
+  if (
+    !delivery.inputRearmedAt &&
+    (decision === "created" || decision === "followup") &&
+    taskId &&
+    projectId
+  )
     await commitForgeRoutingWinner(tx, delivery, taskId, projectId);
   if (taskId !== undefined) await setDeliveryTask(tx, delivery.id, taskId);
   await afterRoutingSettlement(tx, settled);
@@ -180,6 +187,7 @@ export async function expireRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) return false;
+  if (delivery.inputRearmedAt) await retireParkedInput(tx, delivery.id);
   await afterRoutingSettlement(tx, settled);
   if (delivery.receiptId)
     await tx

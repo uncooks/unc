@@ -357,7 +357,7 @@ async function taskBlocker(tx: Tx, remote: Remote) {
 
 // Mailbox handoff settles the delivery. Keep the sources that drain reauthorizes:
 // the current input, its canonical original and the winning staged edit.
-async function hasQueuedForgeMail(tx: Tx, row: Remote) {
+async function hasQueuedForgeMail(tx: Tx, row: Remote, pending = false) {
   const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
   const result = await tx.execute(sql`
     select 1 from task_input_mailbox m
@@ -365,14 +365,14 @@ async function hasQueuedForgeMail(tx: Tx, row: Remote) {
     join integration_inbox i on i.id=d.inbox_id
     join tasks t on t.id=m.task_id
     left join integration_subjects s on s.task_id=m.task_id and s.mailbox_entry_id=m.id
-    left join integration_inbox_deliveries original on original.id=s.canonical_delivery_id
+    left join integration_inbox_deliveries original on original.id=coalesce((m.presentation#>>'{obligation,originalId}')::uuid,s.canonical_delivery_id)
     left join integration_inbox oi on oi.id=original.inbox_id
-    where m.drained_at is null and d.account_id=${row.accountId}
+    where ${pending ? sql`exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id)` : sql`m.drained_at is null`} and d.account_id=${row.accountId}
       and i.provider in ('github','gitlab')
       and ((t.project_id=${row.projectId} and t.remote_id=${row.id})
         or exists (
           select from (values (i.access_target), (oi.access_target),
-            (s.winning_content->'stagedAccessTarget')) as source(evidence)
+            (m.presentation#>'{obligation,stagedSource}'),(s.winning_content->'stagedAccessTarget')) as source(evidence)
           where evidence#>'{frozen,authority,anchor}' @> ${ref}::jsonb
             or (d.destination_project_id=${row.projectId} and
               evidence#>'{frozen,routing,destinations}' @> jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))
@@ -426,6 +426,8 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
     blockers.push("Finish or cancel the pending Forge assignment before removal.");
   if (await hasQueuedForgeMail(tx, row))
     blockers.push("Drain or cancel queued Forge mailbox input before removal.");
+  if (await hasQueuedForgeMail(tx, row, true))
+    blockers.push("Settle pending Forge agent input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
   if (
     !pending &&

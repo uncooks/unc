@@ -182,11 +182,18 @@ export async function identifyForgeCodeOwner(
   );
 }
 
-export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollowUpOwner"]> = async (
+export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollowUpOwner"]> = (
   tx,
   inbox,
   resolver,
-) => {
+) => resolveRetainedForgeOwner(tx, inbox, resolver);
+
+export async function resolveRetainedForgeOwner(
+  ...[tx, inbox, resolver, retained]: [
+    ...Parameters<NonNullable<EventTypeSpec["resolveFollowUpOwner"]>>,
+    retained?: import("@/server/db/schema").ForgeMailObligation["targetProof"],
+  ]
+) {
   if (resolver && resolver !== FORGE_OWNER_RESOLVER)
     return { refused: "unsupported_owner_resolver" };
   const payload = forgePayloadSchema.safeParse(inbox.payload),
@@ -212,44 +219,48 @@ export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollow
   if (evidence?.routing.owner?.headPending && !mrReview && !expectedPushOwner)
     return { refused: "stale_head" };
   const owner = codeOwnershipFollowUpOwner(
-    await resolveCodeOwnership(tx, {
-      ...("mode" in frozen ? { remoteMode: true as const } : {}),
-      accountId: inbox.accountId,
-      provider: frozen.provider,
-      host: frozen.repository.host,
-      repoId: frozen.repository.id,
-      repoUrl: frozen.repository.url,
-      ...(!mrReview && (value.kind === "pr" || value.kind === "push")
-        ? {
-            livePullRequestHead: value.livePullRequestHead,
-            expectedPushOwner,
-            requireConfirmedPush: value.kind === "push" || "mode" in frozen,
-          }
-        : {}),
-      ...(headSha ? { headSha } : {}),
-      ...(value.kind === "tag" || value.kind === "release" ? { tagName: value.tag } : {}),
-      ...(value.kind === "pr"
-        ? {
-            ...(mrReview ? {} : { branch: value.headBranch }),
-            pullRequestNumber: value.target.number,
-          }
-        : {}),
-      ...(value.kind === "comment" ? { pullRequestNumber: value.target.number } : {}),
-      ...(value.kind === "push" && value.discoveredPullRequest
-        ? {
-            branch: value.branch ?? undefined,
-            pullRequestNumber: value.discoveredPullRequest.number,
-          }
-        : {}),
-      ...(value.kind === "ci"
-        ? { runId: value.runId ?? undefined, jobId: value.jobId ?? undefined }
-        : {}),
-    }),
+    await resolveCodeOwnership(
+      tx,
+      {
+        ...("mode" in frozen ? { remoteMode: true as const } : {}),
+        accountId: inbox.accountId,
+        provider: frozen.provider,
+        host: frozen.repository.host,
+        repoId: frozen.repository.id,
+        repoUrl: frozen.repository.url,
+        ...(!mrReview && (value.kind === "pr" || value.kind === "push")
+          ? {
+              livePullRequestHead: value.livePullRequestHead,
+              expectedPushOwner,
+              requireConfirmedPush: value.kind === "push" || "mode" in frozen,
+            }
+          : {}),
+        ...(headSha ? { headSha } : {}),
+        ...(value.kind === "tag" || value.kind === "release" ? { tagName: value.tag } : {}),
+        ...(value.kind === "pr"
+          ? {
+              ...(mrReview ? {} : { branch: value.headBranch }),
+              pullRequestNumber: value.target.number,
+            }
+          : {}),
+        ...(value.kind === "comment" ? { pullRequestNumber: value.target.number } : {}),
+        ...(value.kind === "push" && value.discoveredPullRequest
+          ? {
+              branch: value.branch ?? undefined,
+              pullRequestNumber: value.discoveredPullRequest.number,
+            }
+          : {}),
+        ...(value.kind === "ci"
+          ? { runId: value.runId ?? undefined, jobId: value.jobId ?? undefined }
+          : {}),
+      },
+      retained,
+    ),
   );
   if (expectedOwner && (!owner || ("taskId" in owner && owner.taskId !== expectedOwner.taskId)))
     return { refused: "owner_changed" };
   return owner;
-};
+}
 function prepareCodeTarget(
   clientFactory: ForgeRoutingClientFactory,
 ): NonNullable<EventTypeSpec["prepareCodeTarget"]> {

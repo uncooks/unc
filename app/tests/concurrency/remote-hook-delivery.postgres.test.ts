@@ -49,6 +49,17 @@ import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-st
 import * as routed from "@/server/engine/routed-task-start";
 import * as scheduled from "@/server/engine/scheduled-dispatch";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
+import {
+  createIntegrationMailboxJob,
+  createStagedForgeMailboxJob,
+} from "@/server/integrations/routing/mailbox";
+import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
+import {
+  terminallyRemovePendingInput,
+  pendingInputTerminalRemovalIdentity,
+} from "@/server/engine/pending-input-outbox";
 import { loopRouter } from "@/server/trpc/routers/loop";
 import { startRoutedTaskBatch, startRoutedTask } from "@/server/engine/routed-task-start";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
@@ -2313,7 +2324,148 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("does not reopen, wake, or replace a terminal staged conversation owner", async () => {
+    it.each(["github", "gitlab"] as const)(
+      "drains the staged FIFO head once: %s",
+      async (provider) => {
+        await exerciseDrain(provider, "restart");
+      },
+    );
+    it.each(["ready", "revoked"] as const)("drains the staged FIFO head once: %s", async (mode) => {
+      await exerciseDrain("github", mode);
+    });
+    async function exerciseDrain(
+      provider: "github" | "gitlab",
+      mode: "ready" | "revoked" | "restart",
+    ) {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const row = await remote("a", "ra", "shared", provider);
+      if (provider === "github") await installApp(["a"]);
+      else {
+        vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
+        vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
+        await first.db.insert(credentialAccounts).values({
+          id: "gitlab-writer",
+          userId,
+          accountId: String(actor.id),
+          providerId: "gitlab",
+          forgeLogin: actor.login,
+        });
+        await installPat(row);
+      }
+      const a = await activate(row, "comment.created", { reopen: true });
+      const post = async (id: number, text: string) => {
+        const result =
+          provider === "github"
+            ? await signedNative("drain-" + id, comment(65, id, "@unc implement " + text))
+            : await signedDirect(
+                row,
+                String(id),
+                {
+                  object_kind: "note",
+                  project: { id: 100, web_url: row.target.repoUrl },
+                  user: { id: actor.id, username: actor.login },
+                  issue: { iid: 65, title: "Issue" },
+                  object_attributes: {
+                    action: "create",
+                    noteable_type: "Issue",
+                    author_id: actor.id,
+                    id,
+                    note: "@unc implement " + text,
+                    created_at: revisionTime,
+                  },
+                },
+                "Note Hook",
+              );
+        expect(result.status).toBe(200);
+        await deferredPostCommitWork.run([], () => processPending());
+      };
+      await post(356, "owner");
+      const task = await assertCreated(a);
+      const assignment = must((await first.db.select().from(pendingAgentInputs))[0], "assignment");
+      await first.db.transaction((tx) =>
+        terminallyRemovePendingInput(tx, {
+          identity: pendingInputTerminalRemovalIdentity(assignment),
+          reason: "consumed",
+        }),
+      );
+      await post(357, "first");
+      await post(358, "second");
+      const rows = () =>
+        first.db.select().from(taskInputMailbox).orderBy(taskInputMailbox.sequence);
+      const entries = await rows();
+      expect(entries, await reportDeliveries()).toHaveLength(2);
+      expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
+      expect(await createIntegrationMailboxJob(first.db).claim(first.db, { limit: 2 })).toEqual([]);
+      if (mode === "restart") {
+        const [state] = await first.db.select().from(taskStates);
+        await deferredPostCommitWork.run([], () =>
+          runGuardedTerminalCommand(first.db, {
+            taskId: task.id,
+            commandId: randomUUID(),
+            ingress: "browser",
+            actionOwner: { ownerKind: "task", ownerId: null },
+            proposal: {
+              type: "close",
+              fromPhase: state?.phase === "plan" ? "plan" : "execute",
+              closure: { outcome: "success", cause: "user" },
+            },
+          }),
+        );
+        const agent = must((await first.db.select().from(agents))[0], "coordinator");
+        await first.db.transaction((tx) =>
+          appendAndProjectAgentLifecycle(tx, {
+            taskId: task.id,
+            agentId: agent.id,
+            previousLifecycleEventId: agent.lastLifecycleEventId,
+            dedupeKey: "close-exit:" + task.id,
+            source: "runtime",
+            payload: {
+              type: "AgentLifecycleExited",
+              agentId: agent.id,
+              runtimeId,
+              executionGeneration: agent.executionGeneration,
+              spawnIncarnationId: agent.turnIncarnationId,
+              exitCode: 0,
+              signal: null,
+              reason: "stopped",
+            },
+          }),
+        );
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        expect((await rows()).map((x) => x.id)).toEqual(entries.map((x) => x.id));
+      }
+      if (mode === "revoked") await disconnect(a.ref);
+      for (const entry of entries) {
+        if (mode === "restart")
+          await deferredPostCommitWork.run([], () =>
+            processStagedForgeDelivery(second.db, entry.deliveryId),
+          );
+        const job = createStagedForgeMailboxJob(second.db);
+        const claimed = await job.claim(second.db, { limit: 2 });
+        expect(claimed, await reportDeliveries()).toMatchObject([{ id: entry.id }]);
+        const head = must(claimed[0], "head");
+        const result = await deferredPostCommitWork.run([], () => job.run(head));
+        await job.complete(head, result);
+      }
+      const pending = await first.db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.kind, "integration_delivery"))
+        .orderBy(pendingAgentInputs.createdAt);
+      expect(pending, await reportDeliveries()).toHaveLength(mode === "revoked" ? 0 : 2);
+      if (mode !== "revoked") {
+        expect(pending[0]?.payload).toContain("first");
+        expect(pending[1]?.payload).toContain("second");
+      }
+      expect(await createStagedForgeMailboxJob(second.db).claim(second.db, { limit: 2 })).toEqual(
+        [],
+      );
+    }
+
+    it("does not reopen, wake, or replace a staged owner without canonical closure evidence", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const a = await activate(row, "comment.created", { reopen: true });
@@ -2347,7 +2499,7 @@ describePostgres("remote webhook transport", () => {
       ).toBe(200);
       await processPending();
       expect((await deliveries()).filter((row) => row.decision !== "created")).toMatchObject([
-        { status: "settled", reason: "remote_forge_reopen_unsupported" },
+        { status: "settled", reason: "owner_unauthorized" },
       ]);
       expect(
         await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)),

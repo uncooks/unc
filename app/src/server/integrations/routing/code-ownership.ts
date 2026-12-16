@@ -181,6 +181,7 @@ export async function readCodeOwnershipArtifacts(
 export async function resolveCodeOwnership(
   tx: AppDb | Tx,
   input: CodeOwnershipInput,
+  retained?: import("@/server/db/schema").ForgeMailObligation["targetProof"],
 ): Promise<CodeOwnershipResult> {
   const repository = repositoryIdentityKey(input.repoUrl, input.provider);
   if (
@@ -285,10 +286,34 @@ export async function resolveCodeOwnership(
       candidates.set(task.id, { stale: "stale_repository" });
       continue;
     }
+    const adopted =
+      retained &&
+      input.remoteMode &&
+      retained.taskId === task.id &&
+      retained.launchEpoch === task.codeTargetEpoch &&
+      retained.remoteId === task.remoteId &&
+      retained.projectId === task.projectId &&
+      retained.pushId === latest.id &&
+      retained.epoch === latest.codeTargetEpoch &&
+      retained.branch === target?.branch &&
+      retained.head === latest.headSha &&
+      retained.head === task.codeTargetAdoptFromSha &&
+      retained.head === (task.codeTargetRemoteHeadSha ?? target.initialHeadSha) &&
+      retained.number === input.pullRequestNumber &&
+      relevantArtifacts.some(
+        ({ artifact }) =>
+          artifact.id === retained.artifactId &&
+          artifact.taskId === task.id &&
+          artifact.prNumber === retained.number &&
+          artifact.refData.headBranch === retained.branch &&
+          artifact.refData.headSha === retained.head,
+      );
     const staleEpoch =
-      (latest.codeTargetEpoch === null
-        ? input.remoteMode === true && target !== null
-        : latest.codeTargetEpoch !== task.codeTargetEpoch) ||
+      (retained !== undefined && task.id === retained.taskId && !adopted) ||
+      (!adopted &&
+        (latest.codeTargetEpoch === null
+          ? input.remoteMode === true && target !== null
+          : latest.codeTargetEpoch !== task.codeTargetEpoch)) ||
       (input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== task.codeTargetEpoch);
     const staleHead = liveHeadMismatch || Boolean(sha && latest.headSha?.toLowerCase() !== sha);
     candidates.set(task.id, {
@@ -300,7 +325,7 @@ export async function resolveCodeOwnership(
         projectId: task.projectId,
         remoteId: task.remoteId,
         pushId: latest.id,
-        codeTargetEpoch: task.codeTargetEpoch,
+        codeTargetEpoch: adopted ? retained.epoch : task.codeTargetEpoch,
       });
   }
   for (const { artifact, task } of relevantArtifacts) {

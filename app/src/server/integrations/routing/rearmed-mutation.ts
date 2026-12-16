@@ -1,3 +1,15 @@
+import {
+  checkMailPosition,
+  prepareMailAuthority,
+  fenceParkedMail,
+  validateParkedMail,
+  checkMailOwner,
+  checkMailReopen,
+  wakeMailHead,
+} from "./owed-input";
+import { taskInputMailbox } from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
+import { lockRoutingDelivery } from "./settlement";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { isStagedForgeDelivery } from "./delivery-lane";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
@@ -58,7 +70,7 @@ export async function routeRearmedIntegrationInput(
   context: RoutingStageContext,
 ): Promise<boolean> {
   const { inbox, delivery } = context;
-  if (isStagedForgeDelivery(inbox)) throw new RoutingRefusal("remote_forge_rearm_unsupported");
+  if (isStagedForgeDelivery(inbox)) return routeParkedForgeInput(db, context);
   const snapshot = await db.transaction((tx) => readSubject(tx, inbox));
   const [task] = delivery.taskId
     ? await db.select().from(tasks).where(eq(tasks.id, delivery.taskId))
@@ -405,5 +417,79 @@ export async function routeRearmedIntegrationInput(
   }
   await publishHumanTextAttachments(db, documentAttachments);
   await ensurePendingInputsDrainableForTask(db, task.id);
+  return true;
+}
+
+/** Re-admit the retained text in place, never re-render or re-select its task. */
+async function routeParkedForgeInput(db: AppDb, context: RoutingStageContext) {
+  const { delivery } = context;
+  const taskId = delivery.taskId;
+  const token = delivery.claimToken;
+  if (!taskId || !token || !delivery.inputRearmedAt) throw new RoutingRefusal("owner_unauthorized");
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+  const entry = await db.transaction((tx) => checkMailPosition(tx, taskId, delivery.id));
+  if (!task || !entry?.presentation?.obligation) throw new RoutingRefusal("owner_unauthorized");
+  const prepare = await prepareMailAuthority(db, entry);
+  const fence = (tx: Tx) => fenceParkedMail(tx, entry, token, prepare);
+  const inspect = async (tx: Tx) => {
+    const live = await lockRoutingDelivery(tx, delivery);
+    const owner = await validateParkedMail(tx, taskId, live);
+    await checkMailOwner(tx, taskId, owner);
+    return { live, owner };
+  };
+  const restore = async (tx: Tx) => {
+    const { live } = await inspect(tx);
+    await tx
+      .update(taskInputMailbox)
+      .set({ dueAt: dbNow(), claimToken: null, claimUntil: null })
+      .where(eq(taskInputMailbox.id, entry.id));
+    await settleRoutingDelivery(tx, live, "followup", "rearmed_input", {
+      taskId,
+      destinationProjectId: task.projectId,
+    });
+    await wakeMailHead(tx, taskId);
+  };
+  const eligible = await db.transaction(async (tx) => {
+    await fence(tx);
+    await tx.select().from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+    const { live, owner } = await inspect(tx);
+    const state = await readTaskLifecycleState(tx, taskId);
+    if (!state) throw new RoutingRefusal("task_terminal");
+    if (state.phase !== "closed") {
+      await restore(tx);
+      return false;
+    }
+    const close = await checkMailReopen(tx, taskId, live, owner);
+    if (!close.eligible) throw new RoutingRefusal("task_terminal");
+    return true;
+  });
+  if (!eligible) return true;
+  const agent = await getCoordinatorAgentForTask(db, taskId);
+  if (!agent) throw new RoutingDeferred("reopen_owner_unavailable");
+  const opts: IntegrationReopenOptions & { source: "system"; userId: string } = {
+    authenticatedIntegrationDelivery: {
+      deliveryId: delivery.id,
+      claimToken: token,
+      basis: { kind: "rearmed_input" },
+    },
+    beforeTaskLock: fence,
+    integrationSettlement: restore,
+    source: "system",
+    userId: entry.sender.userId ?? task.createdBy,
+  };
+  try {
+    if (hasConversationRetention(task))
+      await reopenConversationalTaskForAgent(db, taskId, agent, opts);
+    else await reopenCompletedTaskForAgent(db, taskId, agent, opts);
+  } catch (error) {
+    if (error instanceof Error && isRuntimeOfflineError(error))
+      throw new RoutingDeferred("runtime_offline");
+    throw error;
+  }
+  const [live] = await db
+    .select()
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.id, delivery.id));
+  if (live?.status !== "settled") throw new RoutingDeferred("blocked_pending_disposition");
   return true;
 }

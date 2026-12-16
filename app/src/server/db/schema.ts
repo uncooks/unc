@@ -6610,6 +6610,13 @@ export interface InputTransportAttempt {
 
 export type PendingInputDispatchGuard =
   | {
+      kind: "integration_input";
+      slotId: string | null;
+      deliveryId: string;
+      staged: boolean;
+      attempt?: InputTransportAttempt;
+    }
+  | {
       kind: "forge_assignment";
       deliveryId: string;
       executionGeneration: number;
@@ -12729,6 +12736,41 @@ export const integrationChannelContext = pgTable(
   ],
 );
 
+/** Private admission evidence; never part of a transcript or client presentation. */
+export interface ForgeMailObligation {
+  originalId: string;
+  revisionId: string;
+  subscriptionId: string | null;
+  subjectRevision: string | null;
+  reopen: boolean;
+  acceptedAt: string;
+  acceptedCycle: number;
+  targetProof?: {
+    taskId: string;
+    deliveryId: string;
+    remoteId: string;
+    projectId: string;
+    pushId: string;
+    branch: string;
+    head: string;
+    artifactId: string;
+    number: number;
+    epoch: number;
+    launchEpoch: number;
+    eventId: string;
+  };
+  cycle: number;
+  expiresAt?: string;
+  claim?: {
+    id: string;
+    generation: number;
+    keyScope: string;
+    key: string;
+    channelId: string | null;
+  };
+  stagedSource?: import("@/server/db/json-types").IntegrationAccessTarget;
+}
+
 export const taskInputMailbox = pgTable(
   "task_input_mailbox",
   {
@@ -12746,6 +12788,7 @@ export const taskInputMailbox = pgTable(
       .$type<import("@/server/engine/system-input-payload").SystemInputSender>()
       .notNull(),
     presentation: jsonb("presentation").$type<{
+      obligation?: ForgeMailObligation;
       body: string;
       integration: IntegrationInputPresentationJson;
     }>(),
