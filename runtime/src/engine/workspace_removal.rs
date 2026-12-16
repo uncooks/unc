@@ -520,6 +520,7 @@ pub(super) fn unlink_with_checkpoint(
     let current_workspace = roots.worktrees.directory_identity(relative)?;
     let mut proof = store.partial_unlink_proof(&abs)?;
     if current_workspace.is_none() && proof.is_none() {
+        store.sync_partial_directory()?;
         if expected_bare.is_some_and(|b| b.target_inode == 0)
             && expected_workspace.is_some_and(|(_, ino)| ino != 0)
         {
@@ -686,13 +687,22 @@ pub(super) fn unlink_with_checkpoint(
                 );
                 if let Some(mut exit) = rt.block_on(journal.exited_agent(key))? {
                     exit.physical_cleanup_complete = true;
+                    // Standalone removal has no later Stop or retention
+                    // progress write to retire the adopted legacy park.
+                    if checkpoint.is_some()
+                        && exit.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
+                    {
+                        exit.keep_worktree = false;
+                        exit.worktree_disposition =
+                            crate::ws_client::ExitedAgentDisposition::Cleaned;
+                    }
                     rt.block_on(journal.update_exited_agent(exit))?;
                 }
             }
             if let Some(CheckoutEvidence::Review(saved)) = evidence {
                 rt.block_on(journal.retire_review(saved))?;
             } else if let Some(CheckoutEvidence::Legacy(mut park)) =
-                evidence.filter(|_| expected_bare.is_none())
+                evidence.filter(|_| expected_bare.is_none() && checkpoint.is_none())
             {
                 park.keep_worktree = false;
                 park.worktree_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;

@@ -59,6 +59,7 @@ enum Attempt {
     InterruptQualified,
     ReconcileLegacy,
     AdoptedRetention,
+    AdoptedRemoval,
     BranchStop,
     StopBeforeCreation,
     DiscardAfterVerification,
@@ -900,6 +901,7 @@ async fn review_legacy_exact_cleanup_and_replay() {
         Attempt::InterruptQualified,
         Attempt::ReconcileLegacy,
         Attempt::AdoptedRetention,
+        Attempt::AdoptedRemoval,
         Attempt::BranchStop,
     ] {
         Box::pin(legacy_review_transition(case)).await;
@@ -1054,7 +1056,10 @@ async fn legacy_review_transition(transition: Attempt) {
             Box::pin(legacy_cleanup(&r, transition, &binding, root.path())).await;
             return;
         }
-        if transition == Attempt::AdoptedRetention {
+        if matches!(
+            transition,
+            Attempt::AdoptedRetention | Attempt::AdoptedRemoval
+        ) {
             r.attempt(2, &r.second, Attempt::LaunchFailure).await;
             let entry = tests::retained_inventory(&r.engine).await.pop().unwrap();
             assert!(matches!(
@@ -1064,6 +1069,15 @@ async fn legacy_review_transition(transition: Attempt) {
                     ..
                 }
             ));
+            if transition == Attempt::AdoptedRemoval {
+                r.engine.review_command(r.remove(1)).await.unwrap();
+                assert!(!tests::retained_inventory(&r.engine).await.contains(&entry));
+                let reopened = Box::pin(r.reopen()).await;
+                assert!(!tests::retained_inventory(&reopened)
+                    .await
+                    .iter()
+                    .any(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. })));
+            }
             r.engine
                 .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
                 .await

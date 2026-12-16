@@ -136,6 +136,8 @@ pub struct PartialUnlinkProof {
     /// Path relative to the admitted volume (begins with worktrees or agents).
     pub workspace_relative: PathBuf,
     pub workspace_identity: Inode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_identity: Option<Inode>,
     pub store: StoreOwnerMarker,
 }
 
@@ -1278,21 +1280,61 @@ impl RepoStore {
                 "workspace reappeared before Git registration cleanup",
             ));
         }
-        let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
-            return store.bare.sync_directory();
+        let regs = optional_dir(&store.bare, Path::new("worktrees"))?;
+        let matched = match &regs {
+            Some(regs) => self.removal_registration(store, regs, &rel)?,
+            None => None,
         };
+        let mut proof = self.partial_unlink_proof(path)?;
+        if let Some(proof) = proof.as_mut() {
+            if proof.store != *store.marker() {
+                return Err(invalid("partial unlink store changed"));
+            }
+            if let Some((_, identity)) = &matched {
+                if proof
+                    .registration_identity
+                    .is_some_and(|id| id != *identity)
+                {
+                    return Err(invalid("registration changed before prune"));
+                }
+                // Bind a pre-upgrade witness before moving its registration.
+                if proof.registration_identity.is_none() {
+                    proof.registration_identity = Some(*identity);
+                    write_json(&self.private, &partial_path(&rel), proof)?;
+                    self.sync_partial_directory()?;
+                }
+            }
+        }
+        Self::stage_prune(
+            store,
+            &rel,
+            regs,
+            matched,
+            proof.and_then(|p| p.registration_identity),
+            "unc-worktree-pruned",
+        )
+    }
+
+    fn removal_registration(
+        &self,
+        store: &ResolvedRepo,
+        regs: &PinnedRoot,
+        rel: &Path,
+    ) -> io::Result<Option<(PathBuf, Inode)>> {
+        let mut matched = None;
         for entry in fs::read_dir(regs.descriptor_path())? {
-            let name = entry?.file_name();
-            let registration = regs.child(Path::new(&name), false)?;
+            let name = PathBuf::from(entry?.file_name());
+            let registration = regs.child(&name, false)?;
             if self.registration_workspace(&store.layout, &registration)? != rel {
                 continue;
             }
+            if matched.is_some() {
+                return Err(invalid("duplicate checkout registration"));
+            }
             Self::require_unlocked(&registration)?;
-            let (device, inode) = registration.identity()?;
-            regs.remove_dir_all_if_identity(Path::new(&name), device, inode)?;
+            matched = Some((name, registration.identity()?));
         }
-        // Replay can observe the deletion before its parent was synced.
-        regs.sync_directory()
+        Ok(matched)
     }
 
     /// Take exact pre-unlink evidence while the original checkout and Git
@@ -1311,8 +1353,10 @@ impl RepoStore {
         if path_owner(&relative) != Some(agent_id) {
             return Err(invalid("pre-unlink owner does not name this workspace"));
         }
-        let pinned = self.verify_removable_workspace(store, workspace)?;
+        let (pinned, registration) = self.verify_registration(store, workspace)?;
+        Self::require_unlocked(&registration)?;
         let proof = PartialUnlinkProof {
+            registration_identity: Some(registration.identity()?),
             version: 1,
             agent_id: agent_id.into(),
             execution_generation,
@@ -1329,6 +1373,8 @@ impl RepoStore {
             ));
         }
         write_json(&self.private, &path, &proof)?;
+        self.sync_partial_directory()?;
+        self.private.sync_directory()?;
         Ok(proof)
     }
 
@@ -1415,6 +1461,15 @@ impl RepoStore {
         if self.read_checkout_pointer(&workspace)?.is_some() {
             self.verify_removable_workspace(store, &expected)?;
         }
+        // The checkout pointer may already be gone. The reciprocal
+        // registration still owns the lock until the tree is absent.
+        let regs = store.bare.child(Path::new("worktrees"), false)?;
+        let (_, identity) = self
+            .removal_registration(store, &regs, &relative)?
+            .ok_or_else(|| invalid("missing partial unlink registration"))?;
+        if proof.registration_identity.is_some_and(|id| id != identity) {
+            return Err(invalid("partial unlink registration changed"));
+        }
         Ok(Some(workspace))
     }
 
@@ -1422,7 +1477,14 @@ impl RepoStore {
         let path = partial_path(&proof.workspace_relative);
         let stored: Option<PartialUnlinkProof> = read_json(&self.private, &path)?;
         match stored {
-            Some(current) if &current == proof => {
+            Some(current)
+                if &current == proof
+                    || (proof.registration_identity.is_none() && {
+                        let mut original = current.clone();
+                        original.registration_identity = None;
+                        &original == proof
+                    }) =>
+            {
                 if self
                     .root
                     .directory_identity(&proof.workspace_relative)?
@@ -1434,7 +1496,15 @@ impl RepoStore {
             }
             None => Ok(()),
             Some(_) => Err(invalid("pre-unlink proof changed before retirement")),
+        }?;
+        self.sync_partial_directory()
+    }
+
+    pub(crate) fn sync_partial_directory(&self) -> io::Result<()> {
+        if let Some(dir) = optional_dir(&self.private, Path::new("partial"))? {
+            dir.sync_directory()?;
         }
+        Ok(())
     }
 
     fn validate_registrations(
@@ -1859,22 +1929,40 @@ impl RepoStore {
                 return Err(invalid("linked registration changed before prune"));
             }
         }
+        Self::stage_prune(
+            store,
+            &relative,
+            regs,
+            matched,
+            proof.map(|p| p.registration_identity),
+            "unc-linked-pruned",
+        )
+    }
+
+    fn stage_prune(
+        store: &ResolvedRepo,
+        relative: &Path,
+        regs: Option<PinnedRoot>,
+        matched: Option<(PathBuf, Inode)>,
+        expected: Option<Inode>,
+        namespace: &str,
+    ) -> io::Result<()> {
         // Move the entire admin directory out of Git's active namespace
         // before clearing it. The exact proof can also finish a staged prune.
-        let staged_name = match &proof {
+        let staged_name = match expected {
             Some(_) => sha256_hex(relative.as_os_str().as_encoded_bytes()),
             None if matched.is_some() => uuid::Uuid::new_v4().to_string(),
             None => return Ok(()),
         };
         let staged_name = Path::new(&staged_name);
-        let staging = store.bare.child(Path::new("unc-linked-pruned"), true)?;
+        let staging = store.bare.child(Path::new(namespace), true)?;
         store.bare.sync_directory()?;
         if let Some((name, identity)) = matched {
             let regs = regs.as_ref().unwrap();
             if regs.directory_identity(&name)? != Some(identity)
                 || staging.directory_identity(staged_name)?.is_some()
             {
-                return Err(invalid("linked registration changed before staging"));
+                return Err(invalid("registration changed before staging"));
             }
             let source = regs.descriptor_path().join(name);
             let destination = staging.descriptor_path().join(staged_name);
@@ -1892,14 +1980,17 @@ impl RepoStore {
             staging.sync_directory()?;
             staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
         } else if let Some(identity) = staging.directory_identity(staged_name)? {
-            if proof.as_ref().map(|proof| proof.registration_identity) != Some(identity) {
-                return Err(invalid("staged linked registration identity changed"));
+            if expected != Some(identity) {
+                return Err(invalid("staged registration identity changed"));
             }
             if let Some(regs) = &regs {
                 regs.sync_directory()?;
             }
             staging.sync_directory()?;
             staging.remove_dir_all_if_identity(staged_name, identity.0, identity.1)?;
+        }
+        if let Some(regs) = regs {
+            regs.sync_directory()?;
         }
         staging.sync_directory()?;
         Ok(())
@@ -2565,6 +2656,12 @@ mod tests {
         let proof = store
             .record_pre_unlink(&resolved, &removing, "17", 1, uuid::Uuid::new_v4())
             .unwrap();
+        let reg = store
+            .verify_registration(&resolved, &removing)
+            .unwrap()
+            .1
+            .path()
+            .to_owned();
         fs::remove_file(removing.join(".git")).unwrap();
         drop(store);
         let store = open(&root);
@@ -2572,6 +2669,12 @@ mod tests {
         store.verify_workspace(&resolved, &parked).unwrap();
         assert_eq!(fs::read_to_string(parked.join("new")).unwrap(), "keep this");
         assert!(store.verify_workspace(&resolved, &removing).is_err());
+        fs::write(reg.join("locked"), "operator").unwrap();
+        fs::write(removing.join("notes"), "untouched").unwrap();
+        let err = store.resume_partial_unlink(&resolved, &proof).unwrap_err();
+        assert!(err.to_string().contains("registration is locked"));
+        assert_eq!(fs::read(removing.join("notes")).unwrap(), b"untouched");
+        fs::remove_file(reg.join("locked")).unwrap();
         assert!(store
             .resume_partial_unlink(&resolved, &proof)
             .unwrap()
@@ -2580,5 +2683,31 @@ mod tests {
         fs::create_dir(&removing).unwrap();
         assert!(store.resume_partial_unlink(&resolved, &proof).is_err());
         assert!(removing.exists());
+        fs::remove_dir(&removing).unwrap();
+        fs::rename(removing.with_extension("displaced"), &removing).unwrap();
+        fs::remove_dir_all(&removing).unwrap();
+
+        // Crash after the rename and a partial admin-directory deletion.
+        let staging = bare.join("unc-worktree-pruned");
+        fs::create_dir(&staging).unwrap();
+        let staged = staging.join(sha256_hex(
+            proof.workspace_relative.as_os_str().as_encoded_bytes(),
+        ));
+        fs::rename(reg, &staged).unwrap();
+        fs::remove_file(staged.join("gitdir")).unwrap();
+        drop(store);
+        let store = open(&root);
+        let resolved = store.lookup(&binding).unwrap().unwrap();
+        store.verify_workspace(&resolved, &parked).unwrap();
+        assert!(store
+            .resume_partial_unlink(&resolved, &proof)
+            .unwrap()
+            .is_none());
+        store.prune_absent_workspace(&resolved, &removing).unwrap();
+        assert!(!staged.exists());
+        store.finish_partial_unlink(&proof).unwrap();
+        store.finish_partial_unlink(&proof).unwrap();
+        assert!(store.partial_unlink_proof(&removing).unwrap().is_none());
+        assert_eq!(fs::read(parked.join("new")).unwrap(), b"keep this");
     }
 }

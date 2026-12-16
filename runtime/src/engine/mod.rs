@@ -11145,6 +11145,8 @@ impl RuntimeEngine {
                                     let key = key.as_ref().ok_or_else(review::mismatch)?;
                                     workspace_removal::retained_cleanup_repo(&roots,&path,key,expected_workspace)?;
                                     roots.repo_store.finish_partial_unlink(&proof)?;
+                                } else {
+                                    roots.repo_store.sync_partial_directory()?;
                                 }
                             }
                             return Ok(());
