@@ -177,7 +177,6 @@ import {
   integrationOutbox,
   integrationReceipts,
   integrationSubjects,
-  pendingAgentInputs,
   projectGitRemotes,
   projectLoops,
   projectLoopRevisions,
