@@ -34,6 +34,8 @@ const frozenRoutingSchema = z.strictObject({
       projectId: id,
       remoteId: id,
       headPending: z.boolean(),
+      pushId: z.string().min(1).optional(),
+      codeTargetEpoch: z.number().int().nonnegative().optional(),
     })
     .nullable(),
   candidates: z.array(candidateSchema).max(2048),

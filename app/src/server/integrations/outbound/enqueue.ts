@@ -1,3 +1,4 @@
+import { remoteRoutingEvidence } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { admitExternalOutboxEnqueue, outboxEnqueueObservationSql } from "./external-failure";
 import { isRegisteredNoticeCleanup, readOutboundNotice } from "./notice-kinds";
@@ -779,11 +780,22 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
     },
   ]);
   await lockRoutingAuthorityFences(tx, prepared.fences);
+  let destination = subject.destination;
   let revisions: { accessRevision: number | null; bindingRevision: number | null };
   try {
     const [proof] = resolveTaskChannelDestinations(tx, prepared);
     if (!proof) throw new OutboxError("destination_unauthorized");
-    revisions = readTaskChannelDestination(tx, projectId, proof).destination;
+    const resolved = readTaskChannelDestination(tx, projectId, proof).destination;
+    revisions = resolved;
+    if (remoteRoutingEvidence(inbox)) {
+      const connectionKey = kind.connectionKey(resolved.coordinates);
+      if (!connectionKey) throw new OutboxError("destination_unauthorized");
+      destination = {
+        ...destination,
+        connection: { ...destination.connection, connectionKey },
+        coordinates: resolved.coordinates,
+      };
+    }
   } catch (error) {
     if (error instanceof RoutingRefusal) throw new OutboxError("destination_unauthorized");
     throw error;
@@ -794,7 +806,7 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       projectId,
       deliveryId: delivery.id,
       subjectKind: "pre_task",
-      destination: subject.destination,
+      destination,
       accessRevision: revisions.accessRevision,
       bindingRevision: revisions.bindingRevision,
       op: input.op,

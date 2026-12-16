@@ -27,6 +27,7 @@ import {
   type ForgeRoutingAuthority,
 } from "./contracts";
 import { revalidateForgeConnection } from "./authority";
+import { hasRemoteCoverageHeld } from "@/server/git/remote-connection";
 import { lockForgeRemoteAuthority } from "./remote-authority";
 import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
 import type { ForgeRoutingClientFactory } from "./client";
@@ -215,6 +216,7 @@ export async function verifyForgeWriteWitness(
   providerUserId: string,
   projectId?: string,
   userId?: string,
+  activation: "enabled" | "epoch" = "epoch",
 ): Promise<boolean> {
   const age = Date.now() - witness.checkedAt;
   if (
@@ -227,7 +229,11 @@ export async function verifyForgeWriteWitness(
     !("mode" in frozen
       ? // The source proves actor permission on this repository. Routing separately
         // fences the chosen destination, which can be a different attachment.
-        await lockForgeRemoteAuthority(tx, frozen, { coverageHeld: true, activation: "epoch" })
+        forgeIdSchema.safeParse(providerUserId).success &&
+        (await lockForgeRemoteAuthority(tx, frozen, {
+          coverageHeld: hasRemoteCoverageHeld(tx, frozen.accountId),
+          activation,
+        }))
       : await revalidateForgeConnection(tx, frozen, projectId))
   )
     return false;

@@ -590,9 +590,13 @@ export async function currentRemoteSelection(db: AppDbOrTx, anchor: RemoteAnchor
 // the account FK for its event; never wait on those rows while holding the account.
 const coverageLocks = new WeakMap<Tx, Set<string>>();
 
+export function hasRemoteCoverageHeld(tx: Tx, accountId: string): boolean {
+  return coverageLocks.get(tx)?.has(accountId) === true;
+}
+
 /** A composed caller can reuse the complete coverage prefix on this exact transaction. */
 export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
-  if (!coverageLocks.get(tx)?.has(accountId)) throw new Error("Remote coverage is not held");
+  if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
 }
 
 export async function lockRemoteCoverage(

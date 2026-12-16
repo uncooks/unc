@@ -55,7 +55,7 @@ import {
   type ForgeRoutingSnapshot,
 } from "./remote-ingress-contracts";
 import { lockForgeCanonicalRouting, readForgeCanonicalOwner } from "./remote-routing-owner";
-import { identifyForgePrOwner } from "./routing-types";
+import { identifyForgeCodeOwner } from "./routing-types";
 import { stageForgeRepositoryFact } from "./state-facts";
 
 type Routing = ForgeRoutingEvidence["routing"];
@@ -305,10 +305,23 @@ async function freezeRouting(
     semanticId,
   });
   const conversationOwner = await readForgeCanonicalOwner(tx, source, occurrence);
-  const discovered = conversationOwner ?? (await identifyForgePrOwner(tx, source, payload));
+  const requiresHead =
+    payload.kind === "push" ||
+    (payload.kind === "pr" && occurrence.envelope.type !== "gitlab.review.submitted");
+  const codeOwner =
+    requiresHead || !conversationOwner
+      ? await identifyForgeCodeOwner(tx, source, payload, occurrence.envelope.type)
+      : null;
+  const discovered = requiresHead ? codeOwner : (conversationOwner ?? codeOwner);
   let owner: Routing["owner"] = null;
   let ownerRefusal = discovered && "refused" in discovered ? discovered.refused : null;
-  if (discovered && "taskId" in discovered) {
+  if (requiresHead && conversationOwner) {
+    if ("refused" in conversationOwner) ownerRefusal = conversationOwner.refused;
+    else if (!discovered) ownerRefusal = "stale_head";
+    else if ("taskId" in discovered && discovered.taskId !== conversationOwner.taskId)
+      ownerRefusal = "ambiguous_owner";
+  }
+  if (!ownerRefusal && discovered && "taskId" in discovered) {
     const [task] = await tx
       .select({
         id: tasks.id,
@@ -333,9 +346,13 @@ async function freezeRouting(
         taskId: task.id,
         projectId: task.projectId,
         remoteId: dest.anchor.remoteId,
-        headPending:
-          ("headPending" in discovered && discovered.headPending === true) ||
-          (payload.kind === "pr" && occurrence.envelope.type !== "gitlab.review.submitted"),
+        headPending: requiresHead,
+        ...(codeOwner && "taskId" in codeOwner && codeOwner.pushOwner
+          ? {
+              pushId: codeOwner.pushOwner.pushId,
+              codeTargetEpoch: codeOwner.pushOwner.codeTargetEpoch,
+            }
+          : {}),
       };
     }
   }

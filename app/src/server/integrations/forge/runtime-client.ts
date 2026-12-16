@@ -32,7 +32,12 @@ export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async 
     const remote = await createRemoteProvider(db, ref, frozen.anchor, options);
     const bound = async <T>(run: () => Promise<T>): Promise<T> => {
       try {
-        return await run();
+        if (!(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" })))
+          throw new CoverageChangedError();
+        const result = await run();
+        if (!(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" })))
+          throw new CoverageChangedError();
+        return result;
       } catch (error) {
         if (error instanceof CoverageChangedError) throw new RoutingRefusal("connection_changed");
         throw error;
