@@ -1,6 +1,5 @@
 "use client";
 
-import { commandOverlay } from "@/lib/command-overlay";
 import { useTaskCommand } from "@/hooks/use-task-command";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import type { ComposerUploadOwnership } from "@/lib/composer-upload-ownership";
@@ -17,9 +16,10 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type RefObject,
   type SetStateAction,
 } from "react";
-import { FileDiff, MessageSquarePlus, Search, X } from "lucide-react";
+import { FileDiff, Search, X } from "lucide-react";
 
 import { trpc } from "@/components/providers";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -28,16 +28,17 @@ import { DiffSkeleton } from "@/components/diff-review/diff-skeleton";
 import {
   CommentProseProvider,
   CommentUploadsProvider,
-  useCommentUploadGate,
   type CommentEditorHandle,
-  type CommentUploadGate,
 } from "@/components/inline-comment";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
 import { CommentBar } from "@/components/comments/comment-bar";
 import { CommentCard } from "@/components/comments/comment-card";
 import { useOutsidePress } from "@/components/comments/use-outside-press";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
+import { useTrayNote } from "@/components/comments/use-tray-note";
+import { useCommandDraftStore } from "@/components/command-draft-provider";
+import { useEventCallback } from "@/hooks/use-event-callback";
+import type { JsonObject } from "@/lib/json-value";
 import {
   newLineLocation,
   getChangeKey,
@@ -57,7 +58,7 @@ import { SnapshotFileView } from "./snapshot-file-view";
 import { DiffLineCounts, kindChipClass, kindLetter } from "@/components/diff-review/file-meta";
 import { useIsNarrow, useViewportResolved } from "@/hooks/use-mobile";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
-import { useCommentActionModEnter, useReviewRoot } from "@/hooks/use-review-root";
+import { useReviewRoot } from "@/hooks/use-review-root";
 import {
   CommentLayerProvider,
   useCommentLayer,
@@ -67,7 +68,6 @@ import { cn } from "@/lib/utils";
 
 /** The review target is derived from the result slice and the action envelope. */
 const DIFF_REVIEW_SLICES = ["results"] as const;
-import { type ResultCommandAttempt } from "@/lib/result-command-attempt";
 
 export type DiffScope = "commit" | "uncommitted" | "task";
 
@@ -103,61 +103,33 @@ export interface DiffComment {
 /** The active review card. Its editor focuses only when the host requests typing. */
 export type DiffCommentEdit = { id: string; where?: "navigator" } | null;
 
-/**
- * Caller-owned draft, so collapsing or unmounting the host does not discard
- * half-written comments — the same reason `PlanApprovalView` lifts its own.
- *
- * `uploads` is the caller's upload gate. A line comment editor that unmounts
- * on Collapse or a scope change saves its text through `setComments`, and a
- * file still uploading into it lands there later. The gate keeps that upload
- * counted meanwhile, so Send stays blocked when the review comes back.
- *
- * `feedback` is the batch's "Anything else" text, one per host across scopes.
- * `DiffReview` hands the editor's live text to it on unmount, and a file
- * landing in it after Collapse is appended there.
- *
- * The command outbox retains submitted payloads and retry identities across
- * Collapse, reload and transport failures.
- *
- * `uploadOwnership` is keyed by the host instance: two open drawers on one
- * task hold two drafts, and a Send settles only its own draft's uploads.
- */
+interface SentDiffBatch {
+  scopeKey: string;
+  comments: readonly DiffComment[];
+  noteSnapshot: JsonObject;
+}
+
+/** One drawer's scoped anchors and command snapshots survive Collapse and scope changes. */
 export interface DiffReviewDraft {
+  owner: string;
   comments: DiffComment[];
   setComments: Dispatch<SetStateAction<DiffComment[]>>;
+  readComments: () => readonly DiffComment[];
   editing: DiffCommentEdit;
   setEditing: Dispatch<SetStateAction<DiffCommentEdit>>;
-  uploads: CommentUploadGate;
-  feedback: string;
-  setFeedback: Dispatch<SetStateAction<string>>;
-  submitAttempt: ResultCommandAttempt | null;
-  setSubmitAttempt: Dispatch<SetStateAction<ResultCommandAttempt | null>>;
+  sent: RefObject<Map<string, SentDiffBatch>>;
   uploadOwnership: ComposerUploadOwnership | null;
 }
 
-/** A drawer host's draft. The host stays mounted across Collapse and scope changes. */
 export function useDiffReviewDraft(taskId: string): DiffReviewDraft {
   const [comments, setComments] = useState<DiffComment[]>([]);
   const [editing, setEditing] = useState<DiffCommentEdit>(null);
-  const uploads = useCommentUploadGate();
-  const [feedback, setFeedback] = useState("");
-  const [submitAttempt, setSubmitAttempt] = useState<ResultCommandAttempt | null>(null);
+  const readComments = useEventCallback(() => comments);
+  const sent = useRef(new Map<string, SentDiffBatch>());
   const instanceId = useId();
-  const uploadOwnership = useComposerUploadOwnership(`diff:${taskId}:${instanceId}`, {
-    storage: "page",
-  });
-  return {
-    comments,
-    setComments,
-    editing,
-    setEditing,
-    uploads,
-    feedback,
-    setFeedback,
-    submitAttempt,
-    setSubmitAttempt,
-    uploadOwnership,
-  };
+  const owner = `diff:${taskId}:${instanceId}`;
+  const uploadOwnership = useComposerUploadOwnership(owner, { storage: "page" });
+  return { owner, comments, setComments, readComments, editing, setEditing, sent, uploadOwnership };
 }
 
 /**
@@ -336,7 +308,6 @@ export function DiffReview({
   initialPath,
   diff,
   draft,
-  onSubmitted,
   className,
 }: {
   projectId: string;
@@ -357,25 +328,16 @@ export function DiffReview({
    * twice.
    */
   diff: ScopeDiffQuery;
-  draft?: DiffReviewDraft;
-  /** The batch reached the coordinator. A drawer host closes itself here. */
-  onSubmitted?: () => void;
+  draft: DiffReviewDraft;
   className?: string;
 }) {
   const isNarrow = useIsNarrow();
   // The focusable root: the keyboard lands here when a line comment closes,
   // and a Cmd/Ctrl+Enter no field consumed submits the batch.
   const { root, rootRef, refocusRoot } = useReviewRoot();
-  const onSubmittedRef = useRef(onSubmitted);
-  useEffect(() => {
-    onSubmittedRef.current = onSubmitted;
-  });
-  // A lifted draft owns its uploads. Without one, this review's state does.
-  const instanceId = useId();
-  const localOwnership = useComposerUploadOwnership(draft ? null : `diff:${taskId}:${instanceId}`, {
-    storage: "page",
-  });
-  const uploadOwnership = draft ? draft.uploadOwnership : localOwnership;
+  const { uploadOwnership, comments, setComments, editing, setEditing } = draft;
+  const drafts = useCommandDraftStore();
+  const holdSwitch = useEventCallback(() => drafts.trayNotes.holdSwitch(draft.owner));
   const proseScope = useMemo(
     () => ({
       projectId,
@@ -461,7 +423,6 @@ export function DiffReview({
       // Storage is a convenience here; a viewer who blocks it still resizes.
     }
   }, []);
-  const feedbackRef = useRef<MilkdownComposerHandle | null>(null);
   const lineEditorRef = useRef<CommentEditorHandle | null>(null);
   const navigatorCardRef = useRef<HTMLDivElement | null>(null);
   const focusNavigatorCard = useCallback((node: HTMLDivElement | null) => {
@@ -469,17 +430,6 @@ export function DiffReview({
     node?.focus({ preventScroll: true });
   }, []);
   const [typingId, setTypingId] = useState<string | null>(null);
-  // Uploads into any line comment or the feedback. Send waits for them.
-  // `holdSwitch` keeps an editor with an upload in flight open until it saves.
-  const localUploads = useCommentUploadGate();
-  const { uploading, report: reportUpload, holdSwitch } = draft?.uploads ?? localUploads;
-
-  // Local fallback when the caller does not lift the draft. Hooks run either
-  // way — `draft` never changes identity for a given mount site.
-  const localComments = useState<DiffComment[]>([]);
-  const localEditing = useState<DiffCommentEdit>(null);
-  const [comments, setComments] = draft ? [draft.comments, draft.setComments] : localComments;
-  const [editing, setEditing] = draft ? [draft.editing, draft.setEditing] : localEditing;
   // An outside press saves through the editor, which then runs the card's
   // onClose. The press places focus itself, so the root does not take it back.
   const pressedAway = useRef(false);
@@ -501,42 +451,6 @@ export function DiffReview({
         }
       : undefined,
   );
-  const localFeedback = useState("");
-  const [feedback, setFeedback] = draft ? [draft.feedback, draft.setFeedback] : localFeedback;
-  const localSubmitAttempt = useState<ResultCommandAttempt | null>(null);
-  const [, setSubmitAttempt] = draft
-    ? [draft.submitAttempt, draft.setSubmitAttempt]
-    : localSubmitAttempt;
-  // `feedback` trails the editor by 200ms. Collapse or a scope change unmounts
-  // this review while the host keeps the draft, so the editor's last keys go
-  // there on the way out. A layout cleanup of this ancestor runs before the
-  // editor below detaches its handle.
-  const feedbackOnUnmount = useRef({ feedback, setFeedback });
-  useLayoutEffect(() => {
-    feedbackOnUnmount.current = { feedback, setFeedback };
-  });
-  useLayoutEffect(() => {
-    const latest = feedbackOnUnmount;
-    const handle = feedbackRef;
-    return () => {
-      const live = handle.current?.getMarkdown();
-      if (live !== undefined && live !== latest.current.feedback) latest.current.setFeedback(live);
-    };
-  }, []);
-
-  // Every comment in every scope and the feedback, read when a send settles.
-  const heldRef = useRef({ comments, feedback, editingId: editing?.id });
-  useEffect(() => {
-    heldRef.current = { comments, feedback, editingId: editing?.id };
-  });
-  const heldReviewText = () =>
-    [
-      ...heldRef.current.comments.map((c) =>
-        c.id === heldRef.current.editingId ? (lineEditorRef.current?.getBody() ?? c.body) : c.body,
-      ),
-      feedbackRef.current?.getMarkdown() ?? heldRef.current.feedback,
-    ].join("\n\n");
-
   const files = useMemo(() => diff.data?.files ?? [], [diff.data]);
 
   // The selection is stored WITH the scope it was made in, and read back only
@@ -744,25 +658,6 @@ export function DiffReview({
   });
   const command = useTaskCommand(projectId, taskId, "result", `diff:${taskId}:${scopeKey}`);
   const submit = { isPending: command.pending };
-  // The inline card waits on the same host gates as the navigator card: while
-  // the batch sends or any upload on the surface is in flight, nothing saves.
-  const paneComments = useMemo(
-    () => lineComments.map((comment) => ({ ...comment, pending: command.pending, uploading })),
-    [lineComments, command.pending, uploading],
-  );
-  useEffect(
-    () =>
-      commandOverlay.onSettled((entry, failure) => {
-        if (failure || entry.ownerRef !== `diff:${taskId}:${scopeKey}`) return;
-        setSubmitAttempt(null);
-        setComments((prev) => prev.filter((c) => c.scopeKey !== scopeKey));
-        setEditing(null);
-        setFeedback("");
-        onSubmittedRef.current?.();
-      }),
-    [taskId, scopeKey, setSubmitAttempt, setComments, setEditing, setFeedback],
-  );
-
   // One flag for both panes, so the tree and the diff never resolve a frame
   // apart. `viewportResolved` is in it because `viewType` decides the whole
   // table structure — painting split and remounting to unified is worse than
@@ -780,34 +675,71 @@ export function DiffReview({
   const loading =
     !viewportResolved || diff.isPending || diff.isPaused || (diff.isFetching && !diff.data);
 
-  /**
-   * Send the scope's written comments and the feedback. `typedFeedback` is
-   * the feedback field's text at Cmd/Ctrl+Enter or Send; without it the
-   * editor is read here, since `feedback` trails it by 200ms. Does nothing
-   * while a send or an upload into any comment field is in flight, or the
-   * batch is empty.
-   */
-  const submitBatch = (typedFeedback?: string) => {
-    if (uploading) return;
-    const feedbackText = (typedFeedback ?? feedbackRef.current?.getMarkdown() ?? feedback).trim();
-    const submittedComments = scopeComments
-      .map((comment) =>
-        comment.id === editing?.id
-          ? { ...comment, body: lineEditorRef.current?.getBody() ?? comment.body }
-          : comment,
-      )
-      .filter((c) => !isBlankMarkdown(c.body))
-      .map(({ file, line, side, body }) => ({ file, line, side, body }));
-    if (submit.isPending) return;
-    if (submittedComments.length === 0 && isBlankMarkdown(feedbackText)) return;
+  function prepareBatch(markdown: string, anchors = scopeComments) {
+    return {
+      feedback: isBlankMarkdown(markdown) ? "" : markdown.trim(),
+      anchors: anchors.filter((comment) => !isBlankMarkdown(comment.body)),
+    };
+  }
+  type Batch = ReturnType<typeof prepareBatch>;
+  function limitReason({ feedback, anchors }: Batch) {
+    if (anchors.length > 200) return "A batch can contain at most 200 comments.";
+    if (anchors.some((comment) => comment.body.length > 8192))
+      return "Each comment must be 8,192 characters or fewer.";
+    return feedback.length > 8192 ? "Feedback must be 8,192 characters or fewer." : null;
+  }
+
+  const layers = useCommentLayerScope();
+  useCommentLayer(isNarrow && treeOpen, layers);
+  const note = useTrayNote<Batch>({
+    owner: draft.owner,
+    field: "feedback",
+    root,
+    layers,
+    blocked: submit.isPending,
+    discardUploads: (ids) => {
+      void uploadOwnership?.discardUploaded(ids);
+    },
+    prepare: (markdown) => {
+      const payload = prepareBatch(markdown);
+      return payload.anchors.length || payload.feedback
+        ? { kind: "submit", payload }
+        : { kind: "empty" };
+    },
+    limits: limitReason,
+    submit: submitBatch,
+  });
+  const { uploading } = note;
+  // The card waits on the same gates as Send, including a general-comment upload.
+  const paneComments = useMemo(
+    () => lineComments.map((comment) => ({ ...comment, pending: command.pending, uploading })),
+    [lineComments, command.pending, uploading],
+  );
+
+  function sendFromButton() {
+    // Include a line editor's live body when the pointer press closes the card.
+    const liveAnchors = scopeComments.map((comment) =>
+      comment.id === editing?.id
+        ? { ...comment, body: lineEditorRef.current?.getBody() ?? comment.body }
+        : comment,
+    );
+    const batch = prepareBatch(note.flush(), liveAnchors);
+    if ((batch.anchors.length || batch.feedback) && !limitReason(batch)) submitBatch(batch);
+  }
+
+  function submitBatch({ feedback, anchors }: Batch) {
+    if (submit.isPending || drafts.trayNotes.isUploading(draft.owner)) return;
     const target = taskSnapshot?.resultReviewTarget;
     const resultReview = target
       ? { resultId: target.resultId, attemptId: target.attemptId, action: target.action }
       : null;
-    setSubmitAttempt(null);
-    const send = async () =>
-      (
-        await command.enqueue(
+    const commandId = crypto.randomUUID();
+    const noteSnapshot = drafts.capture(draft.owner, commandId, {}, feedback ? ["feedback"] : []);
+    draft.sent.current.set(commandId, { scopeKey, comments: anchors, noteSnapshot });
+    const send = async () => {
+      let retained = false;
+      try {
+        const saved = await command.enqueue(
           "submitReviewComments",
           {
             projectId,
@@ -815,25 +747,30 @@ export function DiffReview({
             ...(resultReview ? { resultReview } : {}),
             scope,
             ...(sha ? { sha } : {}),
-            comments: submittedComments,
-            ...(feedbackText ? { feedback: feedbackText } : {}),
+            comments: anchors.map(({ file, line, side, body }) => ({ file, line, side, body })),
+            ...(feedback ? { feedback } : {}),
           },
           "Changes requested",
-        )
-      ).ok;
-    const text = [...submittedComments.map((c) => c.body), feedbackText].join("\n\n");
+          commandId,
+          undefined,
+          { draftFields: [] },
+        );
+        retained = saved.ok && saved.id === commandId;
+        return saved.ok;
+      } finally {
+        if (!retained) draft.sent.current.delete(commandId);
+      }
+    };
+    const text = [...anchors.map((comment) => comment.body), feedback].join("\n\n");
+    const heldReviewText = () =>
+      [
+        ...draft.readComments().map((comment) => comment.body),
+        drafts.trayNotes.readLive(draft.owner, "feedback"),
+      ].join("\n\n");
     void (uploadOwnership ? uploadOwnership.track(text, send, heldReviewText) : send()).catch(
       () => undefined,
     );
-  };
-  // A line comment, the comment list, a picker or the narrow file panel open
-  // holds the batch: the root shortcut and the general note's both wait for it.
-  const layers = useCommentLayerScope();
-  useCommentLayer(isNarrow && treeOpen, layers);
-  const { runPrimary, onRootKeyDown } = useCommentActionModEnter(root, layers.isOpen, {
-    run: submitBatch,
-    blocked: uploading || submit.isPending,
-  });
+  }
 
   const searchRow = (
     <div
@@ -904,7 +841,7 @@ export function DiffReview({
           ) : null}
         </div>
       ) : null}
-      <CommentUploadsProvider value={reportUpload}>
+      <CommentUploadsProvider beginBatch={note.beginBatch}>
         <CommentLayerProvider value={layers}>
           <div
             ref={rootRef}
@@ -914,7 +851,7 @@ export function DiffReview({
               "relative flex min-h-0 flex-1 flex-col border-t border-line outline-none",
               className,
             )}
-            onKeyDown={onRootKeyDown}
+            onKeyDown={note.onRootKeyDown}
           >
             {isNarrow && files.length > 0 && (
               <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5">
@@ -1128,11 +1065,14 @@ export function DiffReview({
             )}
 
             <CommentBar
+              verb="send"
+              hint="Select a line to add a comment."
+              disabledReason={note.disabledReason}
               items={scopeComments.map((comment, index) => ({
                 id: comment.id,
                 number: index + 1,
-                label: `${comment.file}:${String(comment.line)}`,
-                detail: comment.body.trim() || "New comment",
+                anchor: `${comment.file}:${String(comment.line)}`,
+                label: comment.body.trim() || "New comment",
               }))}
               onReveal={(id) => {
                 const comment = scopeComments.find((candidate) => candidate.id === id);
@@ -1147,32 +1087,19 @@ export function DiffReview({
               uploading={uploading}
               keyboardInset={kbInset}
               action={{
-                label: "Send",
                 count: scopeComments.filter((comment) => !isBlankMarkdown(comment.body)).length,
-                size: "sm",
                 "data-testid": "diff-review-submit",
                 disabled:
                   submit.isPending ||
                   uploading ||
-                  (scopeComments.every((comment) => isBlankMarkdown(comment.body)) &&
-                    isBlankMarkdown(feedback)),
+                  (scopeComments.every((comment) => isBlankMarkdown(comment.body)) && note.empty),
                 "aria-busy": submit.isPending || uploading,
                 "data-uploading": uploading ? "true" : undefined,
                 title: uploading ? "Waiting for an upload to finish" : undefined,
                 pending: submit.isPending || uploading,
-                icon: <MessageSquarePlus className="size-3.5" />,
-                onClick: () => {
-                  submitBatch();
-                },
+                onClick: sendFromButton,
               }}
-              surfaceNote={
-                <SurfaceNoteField
-                  value={feedback}
-                  onChange={setFeedback}
-                  composerRef={feedbackRef}
-                  onSubmit={runPrimary}
-                />
-              }
+              surfaceNote={<SurfaceNoteField {...note.fieldProps} />}
             />
           </div>
         </CommentLayerProvider>

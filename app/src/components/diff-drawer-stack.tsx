@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Download } from "lucide-react";
 
 import { trpc } from "@/components/providers";
@@ -17,6 +17,7 @@ import {
   useDiffReviewDraft,
   useScopeDiff,
   type DiffScope,
+  type DiffReviewDraft,
 } from "@/components/diff-review/diff-review";
 import {
   useDiffDrawerContext,
@@ -27,6 +28,71 @@ import { useIsNarrow } from "@/hooks/use-mobile";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import { snapshotPatchUrl, SnapshotEmpty } from "@/components/diff-review/snapshot-presentation";
 import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
+
+import { useCommandDraftStore } from "@/components/command-draft-provider";
+import { useCommandOutbox } from "@/components/command-outbox-provider";
+import { commandOverlay } from "@/lib/command-overlay";
+import { useEventCallback } from "@/hooks/use-event-callback";
+import { isBlankMarkdown } from "@/lib/blank-markdown";
+
+function useDiffReviewSettlement(
+  draft: DiffReviewDraft,
+  scopeKey: string | null,
+  onClose: () => void,
+) {
+  const drafts = useCommandDraftStore();
+  const outbox = useCommandOutbox();
+  const { owner, sent, setComments, setEditing, uploadOwnership } = draft;
+  const closeIfEmpty = useEventCallback((settledScope: string, hasRemaining: boolean) => {
+    if (
+      settledScope === scopeKey &&
+      !hasRemaining &&
+      isBlankMarkdown(drafts.trayNotes.readLive(owner, "feedback")) &&
+      !drafts.trayNotes.isUploading(owner)
+    )
+      onClose();
+  });
+  useEffect(
+    () =>
+      commandOverlay.onSettled((entry, failure) => {
+        const batch = sent.current.get(entry.commandId);
+        if (!batch) return;
+        sent.current.delete(entry.commandId);
+        if (failure) return;
+        const sentBodies = new Map(batch.comments.map(({ id, body }) => [id, body]));
+        const shouldKeep = (comment: DiffReviewDraft["comments"][number]) =>
+          comment.scopeKey !== batch.scopeKey || sentBodies.get(comment.id) !== comment.body;
+        const remaining = draft.readComments().filter(shouldKeep);
+        drafts.settle(entry.commandId, batch.noteSnapshot);
+        setComments((current) => current.filter(shouldKeep));
+        setEditing((current) =>
+          current && sentBodies.has(current.id) && !remaining.some(({ id }) => id === current.id)
+            ? null
+            : current,
+        );
+        closeIfEmpty(batch.scopeKey, remaining.length > 0);
+      }),
+    [sent, drafts, draft.readComments, setComments, setEditing, closeIfEmpty],
+  );
+  useEffect(
+    () =>
+      outbox.onRefused((entry) => {
+        const batch = sent.current.get(entry.commandId);
+        if (!batch) return;
+        sent.current.delete(entry.commandId);
+        drafts.restore(batch.noteSnapshot);
+      }),
+    [outbox, drafts, sent],
+  );
+  useEffect(
+    () => () => {
+      drafts.discard(owner);
+      sent.current.clear();
+      queueMicrotask(() => void uploadOwnership?.discardAll());
+    },
+    [drafts, owner, sent, uploadOwnership],
+  );
+}
 
 const drawerContentClass =
   "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-[var(--line)] bg-[var(--content)] p-0 shadow-lg outline-none";
@@ -157,14 +223,16 @@ function CommitDrawerEntryRenderer({
   // Collapsing the drawer swaps the review surface for the manifest, which
   // unmounts `DiffReview` — and with it, every half-written comment. This
   // component stays mounted across both modes, so the draft does too. Same
-  // reason `PlanApprovalView` lifts its own draft to the chat panel.
-  // The upload gate, the feedback text, the last Send's command identity and
-  // the draft's upload ownership live here too: a file still uploading when
-  // Collapse or a scope tab unmounts its field lands in the draft later, and
-  // Send waits for it after the review comes back. See `DiffReviewDraft`.
+  // The drawer keeps the draft lifetime and confirms sends even while its
+  // review body is collapsed. Its note and uploads use the same owner key.
   const draft = useDiffReviewDraft(entry.taskId);
 
   const commit = identity ? { ...identity, changedFiles: commitSnapshot.data?.files ?? [] } : null;
+  useDiffReviewSettlement(
+    draft,
+    entry.expanded && commit ? `${entry.scope}:${commit.sha}` : null,
+    onClose,
+  );
 
   // Hoisted out of `DiffReview` so the header can name what is on screen —
   // the range, the branch, any quality warning — on the same line as the
@@ -282,7 +350,6 @@ function CommitDrawerEntryRenderer({
                 sha={commit.sha}
                 diff={diff}
                 draft={draft}
-                onSubmitted={onClose}
               />
             ) : commitSnapshot.isPending ? (
               <DiffSkeleton />
@@ -344,6 +411,7 @@ function ScopeDrawerEntryRenderer({
   const isNarrow = useIsNarrow();
   // Outlives a scope change. See `CommitDrawerEntryRenderer`.
   const draft = useDiffReviewDraft(entry.taskId);
+  useDiffReviewSettlement(draft, `${entry.scope}:`, onClose);
 
   // The agent identity belongs to `uncommitted` and to nothing else: scope
   // `task` diffs the COORDINATOR's branch, so carrying a worker id into it
@@ -414,7 +482,6 @@ function ScopeDrawerEntryRenderer({
           {...(entry.path ? { initialPath: entry.path } : {})}
           diff={diff}
           draft={draft}
-          onSubmitted={onClose}
         />
       </RefDrawerContent>
     </Drawer>

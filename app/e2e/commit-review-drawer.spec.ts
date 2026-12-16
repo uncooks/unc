@@ -1168,7 +1168,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     // The note is one row with its paperclip at the end, and grows to a cap.
     const field = page.getByTestId("comment-bar").locator(".comment-surface-note-field");
     const height = async () => (await field.boundingBox())?.height ?? 0;
-    expect(Math.abs((await height()) - 32)).toBeLessThanOrEqual(1);
+    expect(Math.abs((await height()) - 28)).toBeLessThanOrEqual(1);
     const fieldBox = await field.boundingBox();
     const clipBox = await field.getByRole("button", { name: "Attach files" }).boundingBox();
     if (!fieldBox || !clipBox) throw new Error("missing note field or paperclip");
@@ -1184,7 +1184,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       Array.from({ length: 12 }, (_, index) => `Note ${String(index + 1)}`).join("\n"),
     );
     await expect.poll(height).toBeGreaterThan(lines);
-    expect(Math.abs((await height()) - 186)).toBeLessThanOrEqual(1);
+    expect(Math.abs((await height()) - 182)).toBeLessThanOrEqual(1);
     const capped = await feedback.evaluate((element) => ({
       height: element.getBoundingClientRect().height,
       scrolls: element.scrollHeight > element.clientHeight,
@@ -1610,6 +1610,110 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     expect(submits[0]).toContain("Feedback kept across Collapse");
     expect(submits[0]?.match(/upload:\/\/[0-9a-f-]{36}/g)).toHaveLength(1);
     await page.unroute("**/api/upload");
+  });
+
+  test("closing a diff discards the tray and deletes an upload that finishes after reopening", async ({
+    page,
+  }) => {
+    const editor = await openLineComment(page);
+    await editor.press("Escape");
+    const feedback = page.getByRole("textbox", { name: "General comment" });
+    await feedback.fill("Discard this diff comment.");
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    await page.route("**/api/upload", async (route) => {
+      start();
+      await held;
+      await route.continue();
+    });
+    try {
+      await feedback.evaluate((element) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(["discard"], "discard-diff.txt", { type: "text/plain" }));
+        element.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: transfer,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await started;
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("diff-review-root")).toHaveCount(0);
+      await openCommitDrawer(page);
+      await enterReview(page);
+      await expect(feedback).toBeVisible();
+      const removed = page.waitForResponse(
+        (response) => response.ok() && response.url().includes("upload.delete"),
+      );
+      release();
+      await removed;
+      await expect(feedback).not.toContainText("Discard this diff comment.");
+      await expect(feedback).not.toContainText("discard-diff.txt");
+      await expect(page.getByTestId("diff-review-submit")).toBeDisabled();
+    } finally {
+      release();
+    }
+  });
+
+  test("a comment batch settling during Collapse leaves another scope's draft intact", async ({
+    page,
+  }) => {
+    const editor = await openLineComment(page);
+    await editor.fill("Sent only from the commit.");
+    await editor.press("ControlOrMeta+Enter");
+    await page.getByTestId("diff-scope-task").click();
+    await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
+    const line = page.locator('.diff-review-pane [data-diff-side="new"][data-diff-line]').first();
+    await line.click();
+    await editor.fill("Keep the task scope draft.");
+    await editor.press("ControlOrMeta+Enter");
+    await page.getByTestId("diff-scope-commit").click();
+    const feedback = page.getByRole("textbox", { name: "General comment" });
+    await feedback.fill("Sent feedback that should clear.");
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    await page.route("**/api/trpc/**", async (route) => {
+      if (
+        route.request().method() === "POST" &&
+        route.request().url().includes("task.submitReviewComments")
+      ) {
+        start();
+        await held;
+      }
+      await route.continue();
+    });
+    try {
+      await page.getByTestId("diff-review-submit").click();
+      await started;
+      await page.getByRole("button", { name: "Collapse drawer" }).click();
+      await expect(page.getByTestId("diff-review-root")).toHaveCount(0);
+      release();
+      await expect(
+        page.getByText("Sent feedback that should clear.", { exact: false }).first(),
+      ).toBeVisible();
+      await enterReview(page);
+      await expect(feedback).not.toContainText("Sent feedback that should clear.");
+      await expect(page.getByTestId("diff-review-submit")).toBeDisabled();
+      await page.getByTestId("diff-scope-task").click();
+      await revealFromNavigator(page, "Keep the task scope draft.");
+      await expect(editor).toContainText("Keep the task scope draft.");
+    } finally {
+      release();
+    }
   });
 
   test("narrow viewport: the tree is a panel and the diff renders unified", async ({ page }) => {
