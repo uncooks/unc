@@ -1,3 +1,4 @@
+import { useCommandDraftStore } from "@/components/command-draft-provider";
 import type { DiffPaneComment, DiffRevealRequest } from "@/components/diff-review/diff-pane";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -23,6 +24,18 @@ const mocks = vi.hoisted(() => ({
     data?: { changes: TaskMemoryChange[]; managerRepairRequired: boolean };
   },
 }));
+
+vi.mock("@/components/command-draft-provider", async () => {
+  const { CommandDraftStore } = await import("@/lib/command-drafts");
+  const store = new CommandDraftStore();
+  return {
+    useCommandDraftStore: () => store,
+    useCommandDraftState: (owner: string, field: string, initial: string) => [
+      store.get(owner)[field] ?? initial,
+      vi.fn(),
+    ],
+  };
+});
 
 // Render the field without loading the interactive Milkdown editor.
 vi.mock("@/components/comments/surface-note-field", () => ({
@@ -396,7 +409,8 @@ describe("DocumentDiffReview rendering", () => {
       ],
     });
 
-    function renderView(submitter: DocumentDiffReviewSubmitter) {
+    function renderView(submitter: DocumentDiffReviewSubmitter, feedback = "") {
+      useCommandDraftStore().set(submitter.owner, "feedback", feedback);
       return renderToStaticMarkup(
         createElement(DocumentDiffReviewView, { diff: changed, expanded: true, submitter }),
       );
@@ -406,7 +420,8 @@ describe("DocumentDiffReview rendering", () => {
       const html = renderView({
         pending: false,
         note: "Comments go to the coordinator.",
-        feedback: { value: "", onChange: vi.fn(), composerRef: { current: null } },
+        owner: "rendered-document-diff",
+        discardLateUploads: vi.fn(),
         submit: vi.fn(),
       });
       expect(html).not.toContain("Comment on title");
@@ -424,17 +439,18 @@ describe("DocumentDiffReview rendering", () => {
       const submitter = {
         pending: false,
         note: "Comments go to the coordinator.",
-        feedback: { value: "Overall feedback", onChange: vi.fn(), composerRef: { current: null } },
+        owner: "rendered-document-diff",
+        discardLateUploads: vi.fn(),
         submit: vi.fn(),
       };
-      const html = renderView(submitter);
+      const html = renderView(submitter, "Overall feedback");
       expect(html).toContain("Overall feedback");
       const buttonPattern = /<button[^>]*data-testid="document-diff-comments-submit"[^>]*>/;
       const button = buttonPattern.exec(html)?.[0];
       expect(button).toBeDefined();
       expect(button).not.toMatch(/\sdisabled(?:=""|(?=\s|>))/);
       expect(html).not.toContain('data-testid="comment-list-trigger"');
-      const blocked = renderView({ ...submitter, feedback: { ...submitter.feedback, value: "" } });
+      const blocked = renderView(submitter);
       expect(buttonPattern.exec(blocked)?.[0]).toMatch(/\sdisabled(?:=""|(?=\s|>))/);
     });
   });

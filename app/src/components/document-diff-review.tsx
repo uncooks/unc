@@ -12,7 +12,7 @@ import {
 } from "@/components/document-diff-review-view";
 import type { ContentMode } from "@/components/content-mode-switcher";
 import { CommentProseProvider } from "@/components/inline-comment";
-import { useCommandDraftState, useCommandDraftStore } from "@/components/command-draft-provider";
+import { useCommandDraftStore } from "@/components/command-draft-provider";
 import {
   documentDiffCommentsRequest,
   resolveDocumentDiffCommentAttempt,
@@ -21,7 +21,6 @@ import {
 import type { ResultCommandAttempt } from "@/lib/result-command-attempt";
 import { trpc } from "@/components/providers";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 
 export { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/components/document-diff-review-view";
 
@@ -69,20 +68,20 @@ export function DocumentDiffReview({
     (read: () => string) => uploadOwnership?.holdText(read) ?? (() => undefined),
     [uploadOwnership],
   );
-  const [feedback, setFeedback] = useCommandDraftState(owner, "feedback", "");
-  const feedbackRef = useRef<MilkdownComposerHandle | null>(null);
-  const feedbackValue = useRef(feedback);
-  useEffect(() => {
-    feedbackValue.current = feedback;
-  }, [feedback]);
   const liveFeedback = useCallback(
-    () => feedbackRef.current?.getMarkdown() ?? feedbackValue.current,
-    [],
+    () => drafts.trayNotes.readLive(owner, "feedback"),
+    [drafts, owner],
   );
   useEffect(() => holdText(liveFeedback), [holdText, liveFeedback]);
   const discardUploads = useCallback(() => {
     void uploadOwnership?.discardAll();
   }, [uploadOwnership]);
+  const discardLateUploads = useCallback(
+    (ids: string[]) => {
+      void uploadOwnership?.discardUploaded(ids);
+    },
+    [uploadOwnership],
+  );
   // Closing the drawer drops the drafts, so their uploads go too. The microtask
   // runs after every editor in the closing tree has unregistered its held text;
   // a send still in flight keeps its reservation.
@@ -123,7 +122,6 @@ export function DocumentDiffReview({
         feedback,
       );
       const commandId = request.commandId;
-      drafts.set(owner, "feedback", feedback);
       const captured = drafts.capture(
         owner,
         commandId,
@@ -190,7 +188,8 @@ export function DocumentDiffReview({
         submitter={{
           pending: mutation.isPending,
           note,
-          feedback: { value: feedback, onChange: setFeedback, composerRef: feedbackRef },
+          owner,
+          discardLateUploads,
           submit,
         }}
         onSubmitted={onSubmitted}
