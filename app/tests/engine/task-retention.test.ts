@@ -2283,7 +2283,7 @@ describe("drainRetentionJobs", () => {
     const token = cleanupOptions?.retentionClaim?.token;
     expect(beforeCleanup).toBeTypeOf("function");
     expect(token).toMatch(/\S/);
-    // Permanent cleanup uses exact runtime owners, not the project's scalar repository.
+    // Permanent cleanup uses exact runtime owners.
     expect(cleanupTaskWorktrees).toHaveBeenCalledExactlyOnceWith(db, s.taskId, null, {
       deleteAllUploads: true,
       purgeSessions: true,
