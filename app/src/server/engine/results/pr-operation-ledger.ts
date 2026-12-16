@@ -537,7 +537,7 @@ export async function pinnedEvidence(
       prEvidence: {
         projectId: o.projectId,
         repoUrl: r.repoUrl,
-        firstPushId: o.pushRequestId,
+        ...(!adoption ? { firstPushId: o.pushRequestId } : {}),
         cycle: o.cycle,
         headBranch: o.headBranch,
         baseBranch: o.baseBranch,

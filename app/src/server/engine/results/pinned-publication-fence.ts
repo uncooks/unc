@@ -468,10 +468,18 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     .for("share");
   if (signed.some((r) => r.forgeRepoId !== anchor.forgeRepoId || r.requiresSignedCommits))
     return refuse();
+  const review =
+    push.credentialFence && "review" in push.credentialFence ? push.credentialFence.review : null;
   return {
     task,
     mode,
     linkedNumber,
+    review:
+      automation &&
+      review?.pushId === push.id &&
+      review.connectionKey === remote.forgeAutomation?.connectionKey
+        ? review
+        : null,
     automation,
     actor: gitPushActor(push, task)?.userId ?? null,
   };
@@ -507,6 +515,47 @@ export async function operationForCall(tx: Tx, anchor: RemoteAnchor, o: PinnedOw
   )
     return refuse();
   return row;
+}
+
+/** Called under the same landing and operation locks at claim and socket dispatch. */
+export function pinnedReviewClaim(
+  live: Awaited<ReturnType<typeof fencePinnedOwner>>,
+  owner: PinnedOwner,
+  row: Awaited<ReturnType<typeof operationForCall>>,
+  number: number,
+) {
+  const ev = row.prEvidence;
+  const request = ev?.request;
+  if (
+    live.mode !== "publish" ||
+    !live.actor ||
+    !live.review ||
+    !("pushRequestId" in owner) ||
+    row.kind !== "pr_open" ||
+    row.ownerKey !== pinnedKey("possible", row.id) ||
+    row.sha !== owner.headSha ||
+    ev?.cycle !== owner.cycle ||
+    ev.firstPushId !== owner.pushRequestId ||
+    !ev.completedAt ||
+    !request?.id ||
+    request.number !== number ||
+    request.sourceRepositoryId !== row.repoId ||
+    request.targetRepositoryId !== row.repoId
+  )
+    return null;
+  return {
+    projectId: owner.projectId,
+    repoUrl: JSON.stringify([
+      "pinned-review",
+      row.provider,
+      row.host,
+      row.repoId,
+      request.id,
+      row.id,
+    ]),
+    prNumber: number,
+    linkId: live.review.linkId,
+  };
 }
 
 // The socket owner can observe a new reached owner after reservation.
@@ -709,15 +758,14 @@ export async function validatePinnedCall(
       return;
     }
     case "request_reviewers": {
+      const key = row && pinnedReviewClaim(live, o, row, op.number);
       if (
-        live.mode !== "publish" ||
-        !live.automation ||
+        !key ||
         !live.actor ||
-        !("pushRequestId" in o) ||
-        row?.prEvidence?.firstPushId !== o.pushRequestId ||
-        !call.reviewLinkId ||
-        !request ||
-        op.number !== request.number
+        !live.review ||
+        call.number !== op.number ||
+        call.reviewLinkId !== key.linkId ||
+        op.userId !== live.review.accountId
       )
         return refuse();
       const [claim] = await tx
@@ -727,9 +775,10 @@ export async function validatePinnedCall(
         .where(
           and(
             eq(gitReviewRequests.projectId, o.projectId),
-            eq(gitReviewRequests.repoUrl, anchor.repoUrl),
+            eq(gitReviewRequests.repoUrl, key.repoUrl),
             eq(gitReviewRequests.prNumber, op.number),
-            eq(gitReviewRequests.linkId, call.reviewLinkId),
+            eq(gitReviewRequests.linkId, key.linkId),
+            eq(credentialAccounts.providerId, live.review.providerId),
             eq(credentialAccounts.userId, live.actor),
             eq(credentialAccounts.accountId, op.userId),
             eq(credentialAccounts.forgeLogin, op.login),

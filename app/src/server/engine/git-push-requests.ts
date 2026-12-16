@@ -1,3 +1,4 @@
+import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
@@ -276,6 +277,55 @@ async function lockWriterChoice(
 type ProjectRow = RepoProject;
 type TaskRow = typeof tasks.$inferSelect;
 type SshPushExecution = z.infer<typeof sshPushExecutionSchema>;
+
+// Publication can fail before it reserves a request. Capture the actor's link
+// at landing, independently of the transport credential (including SSH).
+async function landingReview(tx: AppDbOrTx, task: TaskRow, push: GitPushRequestRow) {
+  const actor = gitPushActor(push, task);
+  if (!task.remoteId || task.codeTarget || !actor || !push.forgeRepoId) return null;
+  const [remote] = await tx
+    .select()
+    .from(projectGitRemotes)
+    .where(eq(projectGitRemotes.id, task.remoteId));
+  const saved = remote?.forgeAutomation;
+  const repoUrl = effectiveGitRepoUrl(push.repoUrl);
+  if (
+    !remote ||
+    !saved ||
+    remote.state !== "attached" ||
+    remote.repositoryConflictRevision ||
+    remote.projectId !== push.projectId ||
+    remote.repoUrl !== push.repoUrl ||
+    remote.gitProvider !== push.gitProvider ||
+    remote.forgeRepoId !== push.forgeRepoId ||
+    !applicableForgeAutomation(saved, {
+      provider: push.gitProvider,
+      host: new URL(repoUrl).host,
+      repositoryId: push.forgeRepoId,
+      connectionKey: saved.connectionKey,
+    })
+  )
+    return null;
+  const link = await findLinkedForgeActor(
+    tx,
+    {
+      id: push.projectId,
+      accountId: remote.accountId,
+      repoUrl,
+      gitProvider: push.gitProvider,
+    },
+    actor,
+  );
+  return (
+    link && {
+      pushId: push.id,
+      linkId: link.id,
+      accountId: link.accountId,
+      providerId: link.providerId,
+      connectionKey: saved.connectionKey,
+    }
+  );
+}
 
 function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect) {
   const snapshot = coordinator.executionRepo;
@@ -2395,6 +2445,20 @@ export async function settleGitPush(
           )
           .returning();
         const settledPush = settled[0];
+        if (
+          settledPush?.state === "succeeded" &&
+          report &&
+          currentTask?.remoteId &&
+          (pinnedFence(settledPush) || settledPush.origin === "ssh")
+        ) {
+          const review = await landingReview(ownerTx, currentTask, settledPush);
+          await ownerTx
+            .update(gitPushRequests)
+            .set({
+              credentialFence: { ...settledPush.credentialFence, review },
+            })
+            .where(eq(gitPushRequests.id, settledPush.id));
+        }
         if (settledPush?.headSha || settledPush?.attemptedHeadSha) {
           await ownerTx
             .update(forgeSelfOperations)

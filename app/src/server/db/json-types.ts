@@ -416,7 +416,7 @@ export type PendingAnswerJson = SlackModalPendingAnswerJson;
 
 /** Task-bound provider-operation evidence. Times are ISO strings in JSON. */
 export interface PullRequestOperationEvidence {
-  /** Only the landing that opened or adopted this request may initiate reviewer automation. */
+  /** Only the landing that opened this request may initiate reviewer automation. */
   firstPushId?: string;
   projectId: string;
   cycle: number;
