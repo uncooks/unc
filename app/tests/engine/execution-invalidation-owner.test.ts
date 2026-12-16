@@ -7,7 +7,8 @@ import { installTestCodeTarget } from "../helpers/code-target";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { dispatchManualAgentSpawn } from "@/server/engine/spawn-repair";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { eligibleRuntimeStartDemandSql } from "@/server/task-state/runtime-start-demand";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   agents,
@@ -334,12 +335,14 @@ it.each(["pending", "succeeded"])(
   },
 );
 
-it.each(["resume", "incarnation", "checkout", "revoked"])(
+it.each(["resume", "incarnation", "checkout", "revoked", "offline revoked", "reconnect"])(
   "the original deferred browser request checks its cleanup and checkout on sweep: %s",
   async (mode) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await fixture(db, { scoped: mode === "revoked" });
+      const revoked = mode === "revoked" || mode === "offline revoked";
+      const resumes = mode === "resume" || mode === "reconnect";
+      const f = await fixture(db, { scoped: revoked });
       await f.invalidate();
       await f.start();
       await f.start();
@@ -358,6 +361,15 @@ it.each(["resume", "incarnation", "checkout", "revoked"])(
         await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, f.input.projectId));
       await f.connect();
       await requireExecutionInvalidationTeardown(db, await f.owner());
+      if (mode === "offline revoked" || mode === "reconnect") {
+        resetRuntimeConnectionsForTests();
+        await db
+          .update(runtimes)
+          .set({ status: "disconnected" })
+          .where(eq(runtimes.id, f.runtimeId));
+        if (mode === "offline revoked")
+          await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, f.input.projectId));
+      }
       if (mode === "incarnation")
         await db
           .update(agents)
@@ -369,17 +381,36 @@ it.each(["resume", "incarnation", "checkout", "revoked"])(
           .set({ defaultBranch: "unrelated" })
           .where(eq(projects.id, f.input.projectId));
       const before = await f.owner();
-      const sweep = async (id: string) => {
+      const sweep = async (id: string, availableAt?: Date) => {
         const effectIds = [id];
-        await runEffectSweep(db, { effectIds, now: await effectRetryClock(db, { effectIds }) });
+        const retry = await effectRetryClock(db, { effectIds });
+        await runEffectSweep(db, {
+          effectIds,
+          now: availableAt && availableAt > retry ? availableAt : retry,
+        });
       };
       await sweep(parent.id);
+      if (mode === "reconnect") {
+        const waiting = await f.effects();
+        const deferred = must(
+          waiting.find((e) => e.id === parent.id),
+          "waiting for runtime",
+        );
+        expect(deferred).toMatchObject({
+          state: "pending",
+          result: null,
+        });
+        expect(waiting.some((e) => e.effectKind === "runtime_spawn")).toBe(false);
+        expect(await f.owner()).toEqual(before);
+        await f.connect();
+        await sweep(parent.id, deferred.availableAt);
+      }
       const rows = await f.effects();
       const requests = rows.filter((e) => e.effectKind === "agent_spawn_request");
       expect(requests).toMatchObject([{ id: parent.id, state: "succeeded" }]);
       const children = rows.filter((e) => e.effectKind === "runtime_spawn");
-      if (mode !== "resume") {
-        if (mode === "revoked") expect(requests[0]?.lastError).toContain("checkout");
+      if (!resumes) {
+        if (revoked) expect(requests[0]?.lastError).toMatch(/checkout.*check project access/i);
         expect(children).toHaveLength(0);
         expect(await f.owner()).toEqual(before);
       } else {
@@ -401,11 +432,28 @@ it.each(["resume", "incarnation", "checkout", "revoked"])(
         });
       }
       await f.start();
+      if (mode === "offline revoked") {
+        const replayed = await f.effects();
+        expect(replayed.filter((e) => e.effectKind === "agent_spawn_request")).toEqual(requests);
+        expect(replayed.some((e) => e.effectKind === "runtime_spawn")).toBe(false);
+        expect(await resolveAgentCommandAttempts(db, f.input.taskId, [parent.id])).toMatchObject([
+          { state: "dead", reason: requests[0]?.lastError },
+        ]);
+        expect(await f.owner()).toEqual(before);
+        // A disconnected runtime masks demand even for open requests.
+        await f.connect();
+        const demand = eligibleRuntimeStartDemandSql({
+          runtimeId: f.runtimeId,
+          now: new Date(),
+          ready: false,
+        });
+        expect((await db.execute(sql`SELECT * FROM (${demand}) d`)).rows).toHaveLength(0);
+      }
       expect(commands().map((c) => c.type)).toEqual([
         "StopAgent",
         "RemoveWorktree",
         "PurgeAgentSession",
-        ...(mode === "resume" ? ["SpawnAgent"] : []),
+        ...(resumes ? ["SpawnAgent"] : []),
       ]);
     } finally {
       await destroyTestDatabase(pglite);
