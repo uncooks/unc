@@ -1,10 +1,11 @@
+import { coversPinnedMr, lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { ArtifactRefData } from "@/server/db/json-types";
 import { forgeCiHeadStates, projects, tasks } from "@/server/db/schema";
-import { forgeSourceSchema } from "@/server/git/source-authority-schema";
+import { forgeSourceSchema, type ForgeSource } from "@/server/git/source-authority-schema";
 import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
 
 /** Webhook badges are presentation; readiness requires a fresh repository/head API inventory. */
@@ -32,23 +33,68 @@ export async function readAuthoritativeCiReadiness(
   }
   const source = forgeSourceSchema.safeParse(refData.repository);
   if (!source.success || typeof refData.headSha !== "string") return false;
+  return coveredCi(db, project.accountId, source.data, refData.headSha, anchor, now);
+}
+
+async function coveredCi(
+  db: AppDb | Tx,
+  accountId: string,
+  source: ForgeSource,
+  sha: string,
+  anchor: Date,
+  now: Date,
+  mr?: PinnedOwner["prs"][number],
+) {
   const [head] = await db
     .select()
     .from(forgeCiHeadStates)
     .where(
       and(
-        eq(forgeCiHeadStates.accountId, project.accountId),
-        eq(forgeCiHeadStates.provider, source.data.provider),
-        eq(forgeCiHeadStates.host, source.data.host),
-        eq(forgeCiHeadStates.forgeRepoId, source.data.forgeRepoId),
-        eq(forgeCiHeadStates.headSha, refData.headSha.toLowerCase()),
+        eq(forgeCiHeadStates.accountId, accountId),
+        eq(forgeCiHeadStates.provider, source.provider),
+        eq(forgeCiHeadStates.host, source.host),
+        eq(forgeCiHeadStates.forgeRepoId, source.forgeRepoId),
+        eq(forgeCiHeadStates.headSha, sha.toLowerCase()),
       ),
     )
     .for("share");
   if (!head || head.coveredDemandRevision !== head.demandRevision) return false;
+  if (mr && !coversPinnedMr(head, mr)) return false;
   return (
     head.inventoryStatus === "passed" ||
     (head.inventoryStatus === "empty" &&
       now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
+  );
+}
+
+/** @public Exact pinned PR only. No fallback to a newer sibling or grace without coverage. */
+export async function readPinnedArtifactCi(
+  tx: Tx,
+  input: { taskId: string; artifactId: string; sha: string; anchor: Date; now: Date },
+) {
+  const owner = await lockedCiTask(tx, input.taskId, input.sha);
+  const artifact = owner?.prs.find((a) => a.id === input.artifactId);
+  if (!owner || !artifact) return false;
+  return pinnedPrCovered(tx, owner.pin, artifact, input.sha, input.anchor, input.now);
+}
+
+export function pinnedPrCovered(
+  tx: Tx,
+  pin: PinnedOwner["pin"],
+  artifact: PinnedOwner["prs"][number],
+  sha: string,
+  anchor: Date,
+  now: Date,
+) {
+  const ref = artifact.refData;
+  if (ref.merge_conflict === "true" || ref.merge_conflict === "checking") return false;
+  return coveredCi(
+    tx,
+    pin.accountId,
+    pinnedSource(pin),
+    sha,
+    anchor,
+    now,
+    pin.provider === "gitlab" ? artifact : undefined,
   );
 }

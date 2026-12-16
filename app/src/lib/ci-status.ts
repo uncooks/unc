@@ -219,18 +219,18 @@ const STATUS_RANK: Readonly<Record<CiJobUpdate["status"], number>> = {
   cleared: 2,
 };
 
+/** Retry IDs take precedence over status ordering within one attempt. */
+export function ciJobTransition(prev: CiJobProgress, update: CiJobUpdate) {
+  if (update.id !== undefined && prev.id !== undefined && update.id !== prev.id)
+    return update.id < prev.id ? "stale" : "retry";
+  return STATUS_RANK[update.status] < STATUS_RANK[prev.status] ? "stale" : "current";
+}
+
 function applyJobUpdate(jobs: Map<string, CiJobProgress>, update: CiJobUpdate): void {
   const prev = jobs.get(update.key);
-  let base: CiJobProgress | undefined = prev;
-  if (prev) {
-    if (update.id !== undefined && prev.id !== undefined && update.id !== prev.id) {
-      // A late delivery for an older attempt, or a retry that replaces it.
-      if (update.id < prev.id) return;
-      base = undefined;
-    } else if (STATUS_RANK[update.status] < STATUS_RANK[prev.status]) {
-      return;
-    }
-  }
+  const transition = prev && ciJobTransition(prev, update);
+  if (transition === "stale") return;
+  const base = transition === "retry" ? undefined : prev;
   if (update.status === "cleared") {
     jobs.delete(update.key);
     return;

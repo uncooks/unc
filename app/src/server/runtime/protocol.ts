@@ -992,6 +992,8 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("readCommitChecks"),
+      verifyEmptyCommit: z.literal(true).optional(),
+      expectedPullRequestId: forgeWireIdSchema.optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),
@@ -1070,8 +1072,10 @@ export function repositoryHookCapability(op: ProviderOperation) {
   return undefined;
 }
 
+export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
   const hook = repositoryHookCapability(op);
   if (hook) return hook;
   if (op.type === "checkBranch" || op.type === "pushBranch") {
@@ -1201,6 +1205,12 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
+      /** Bound GitLab MR only: null proves that the MR has no head pipeline. */
+      mrPipelineId: z
+        .string()
+        .regex(/^[1-9]\d*$/)
+        .nullable()
+        .optional(),
       items: z.array(
         z
           .object({
