@@ -88,7 +88,7 @@ FROM git_push_requests
 WHERE origin = 'ssh' AND state IN ('dispatching', 'awaiting_result', 'running');
 ```
 
-Before migration, record the complete affirmative source set with
+Before migration, record the complete **legacy scalar** affirmative source set with
 `cutover_sql`:
 
 ```sql
@@ -107,7 +107,15 @@ as a retained verified repository snapshot with that immutable ID and route.
 A fresh path lookup alone cannot prove the original ID: a replacement can reuse
 the path. If original evidence is absent, contradictory or ambiguous, do not
 invent an ID or open SSH. Record who validated the evidence and keep the source
-receipts alongside the protected file. An empty source set uses `[]`.
+receipts alongside the protected file. An empty scalar set uses `[]`, even when attached
+remotes have signing requirements.
+
+Capture also locks the remote routes and rule table when that storage exists.
+It automatically records all attached true rules, including non-default remotes
+and branches, with their stored remote and repository IDs. No manual entries
+for these rules are needed. Keep this capture immutable; preflight rejects
+changes to the attached set. If storage is not yet installed the attached set
+is empty.
 
 Capture under the writer hold **before** applying the schema. For both
 command groups the input redirection is on the host: `/dev/stdin` is read by
@@ -165,7 +173,10 @@ cutover_tsx scripts/git-signed-policy-cutover.ts verify /dev/stdin --writers-sto
 Keep `transfer.json` immutable. Reuse it to resume or verify the exact
 affirmative transfer **before** activation. Do not rerun the legacy verifier
 after transfer; its baseline includes the old remote policy table contents.
-The transfer tools verify each exact tuple, never copy false/unknown, and
+The worklist includes both scalar and already-attached affirmatives. An exact
+remote and branch appearing in both count once, with the later observation
+as the threshold for a superseding false. The transfer tools verify each
+exact tuple, never copy false/unknown, and
 refuse unmatched, ambiguous or changed evidence rather than picking a sibling
 or the current default.
 
@@ -220,9 +231,10 @@ Record successful full-scan responses and re-run the inventory with `cutover_sql
 
 ### Mandatory post-activation policy release check
 
-Complete activation, including the exact branch-rule refreshes in the hook
-switch, while ingress is still held. Choose how to perform the final exact
-refresh for the captured tuples:
+Keep ingress held during the hook switch. Refresh other branches first;
+reserve every tuple in `transfer.json` (including attached-only rules) for
+the final exact refresh below instead of refreshing it twice. Use existing
+credentials only. Choose one activation path:
 
 - **Single native app without Redis.** On the app host, as its service OS
   user, stage the verified transfer before starting the matched app:

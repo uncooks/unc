@@ -20,9 +20,11 @@ const proofSchema = z.strictObject({
   forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
   checkedAt: instant,
 });
+const tupleSchema = proofSchema.extend({ remoteId: id });
 const captureSchema = z.strictObject({
   source: hash,
   originals: z.array(proofSchema),
+  attached: z.array(tupleSchema),
 });
 const entrySchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("attached"), capture: captureSchema }),
@@ -37,7 +39,7 @@ const transferSchema = z.strictObject({
   entry: entrySchema,
   inventory: hash,
   routes: hash,
-  tuples: z.array(proofSchema.extend({ remoteId: id })),
+  tuples: z.array(tupleSchema),
 });
 const receiptSchema = z.strictObject({
   accountId: id,
@@ -77,10 +79,28 @@ async function legacyRules(tx: Tx) {
   ).rows;
 }
 
+async function attachedRules(tx: Tx) {
+  const result = await tx.execute(sql`
+    SELECT m.account_id AS "accountId", r.project_id AS "projectId", m.repo_url AS "repoUrl",
+      m.git_provider AS "gitProvider", r.branch, r.forge_repo_id AS "forgeRepoId",
+      to_char(r.checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "checkedAt",
+      r.remote_id AS "remoteId"
+    FROM remote_branch_rules r JOIN project_git_remotes m
+      ON m.project_id = r.project_id AND m.id = r.remote_id
+    WHERE m.state = 'attached' AND r.requires_signed_commits IS TRUE
+    ORDER BY r.remote_id COLLATE "C", r.branch COLLATE "C"
+  `);
+  return z.array(tupleSchema).parse(result.rows);
+}
+
 type LegacyRule = Awaited<ReturnType<typeof legacyRules>>[number];
 
 function originals(capture: Capture, rules: readonly LegacyRule[]) {
-  requireEvidence(digest(rules) === capture.source, "affirmative baseline changed", "database");
+  requireEvidence(
+    digest([rules, capture.attached]) === capture.source,
+    "affirmative baseline changed",
+    "database",
+  );
   requireEvidence(
     capture.originals.length === rules.length,
     "incomplete original ID evidence",
@@ -244,6 +264,27 @@ async function prepare(
     }
     return { ...rule, remoteId: remote.id };
   });
+  // Activation can replace a true observation with unknown. Always replay the
+  // protected capture, never select the release worklist from refreshed rows.
+  for (const rule of entry.capture.attached) {
+    const remote = view.remotes.find((r) => r.id === rule.remoteId);
+    const branch = normalizeBranchName(rule.branch);
+    requireEvidence(
+      remote?.state === "attached" &&
+        remote.accountId === rule.accountId &&
+        remote.projectId === rule.projectId &&
+        remote.forgeRepoId === rule.forgeRepoId &&
+        remote.repoUrl === rule.repoUrl &&
+        matchesClone(remote, rule.repoUrl, rule.gitProvider) &&
+        branch.ok &&
+        branch.value === rule.branch,
+      "attached rule identity or branch changed",
+      rule.remoteId,
+    );
+    const overlap = tuples.find((t) => t.remoteId === rule.remoteId && t.branch === rule.branch);
+    if (!overlap) tuples.push(rule);
+    else if (overlap.checkedAt < rule.checkedAt) overlap.checkedAt = rule.checkedAt;
+  }
   return { entry, inventory: view.inventory, routes: view.routes, tuples };
 }
 
@@ -282,8 +323,18 @@ export async function offlineSignedPolicy(db: AppDb, input: unknown, run: Run) {
     const proofs = parsed.data;
     return db.transaction(async (tx) => {
       await stop(tx, "capture");
+      // Capture also runs on databases predating remote hook storage.
+      const storage = await tx.execute<{ present: boolean }>(
+        sql`SELECT to_regclass('remote_branch_rules') IS NOT NULL AS present`,
+      );
+      const present = storage.rows[0]?.present;
+      if (present) {
+        await tx.execute(sql`LOCK TABLE project_git_remotes, remote_branch_rules
+          IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
+      }
       const rules = await legacyRules(tx);
-      const capture = { source: digest(rules), originals: proofs };
+      const attached = present ? await attachedRules(tx) : [];
+      const capture = { source: digest([rules, attached]), originals: proofs, attached };
       originals(capture, rules);
       return capture;
     });
@@ -300,6 +351,11 @@ export async function offlineSignedPolicy(db: AppDb, input: unknown, run: Run) {
     }
     return db.transaction(async (tx) => {
       await stop(tx, "transfer");
+      requireEvidence(
+        isDeepStrictEqual(await attachedRules(tx), entry.capture.attached),
+        "attached affirmative baseline changed",
+        "database",
+      );
       const transfer = await prepare(tx, entry, true);
       for (const tuple of transfer.tuples) await installed(tx, tuple);
       return transfer;
