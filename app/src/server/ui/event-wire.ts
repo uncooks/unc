@@ -217,6 +217,11 @@ function projectResultHits(
 type RenderableControlEvent = Exclude<ControlEvent, { type: typeof journalOnlyTaskEvent }>;
 
 function controlEventShortFromPayload(payload: RenderableControlEvent): ControlEventShort {
+  if (payload.type === "ArtifactCreated" && payload.artifactType === "branch-pushed") {
+    const history = { ...payload };
+    delete history.url;
+    return history;
+  }
   if (payload.type === "TaskPullRequestNotAttached") {
     return {
       ...payload,

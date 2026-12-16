@@ -425,6 +425,45 @@ normal configuration, with no activation override:
 base_compose up -d --no-deps --force-recreate app
 ```
 
+### Historical branch links — required before reopening ingress
+
+Keep ingress closed until the matching browser is deployed and the checks below
+pass together. A backend or signed-policy pass alone is not sufficient. Exercise
+replacement and retirement on disposable fixtures, not a production repository.
+
+- In `components/app-sidebar-right.tsx`, replace `ArtifactRow`'s reconstructed
+  `artifactHref` for `branch-pushed` only. Call
+  `task.resolveHistoricalBranchLink.mutate({taskId, artifactId: artifact.id})`
+  with the owning task. Do not require or fall back to project Git settings.
+- For both replay and live rows in `lib/chat-transcript-events.ts` and
+  `components/chat/transcript-event-row.tsx`, ignore any branch event URL
+  **including cached v35 rows**. Branch before the generic URL fallback.
+  Use the owning task and original event ID:
+  `task.resolveHistoricalBranchLink.mutate({taskId, eventId: ev.id})`.
+  Missing IDs or uncorroborated legacy data mean text only. New wire payloads
+  omit branch URLs; stored events are unchanged. Keep PR, commit and other
+  actions separate.
+- Add the exact procedure path to the `httpLink` side of the split in
+  `lib/trpc-links.ts`. Use the imperative client on explicit click, no prefetch,
+  background refresh, automatic retry or persistent href. At most one open
+  in flight per item. Multi-operation HTTP requests get null for these opens.
+  One open permits one proof: PAT/bot metadata plus verification, or App
+  metadata with at most one authorization retry. Each App attempt can issue
+  two installation-token POSTs including one clock-skew retry (four total).
+  This is display policy, not an automation requirement for SSH.
+- Reserve a blank tab during the click, detach its opener, then navigate it
+  only for a still-current successful response. The result is a URL string
+  or null, not a single-use token or protection against later forge changes.
+  Discard on item/task/account/access or remote changes, newer request or
+  unmount. On null, rejection, cancellation or invalidation close the inert
+  tab and retain the text. A new click starts from scratch.
+- Verify a delayed matching A proof actually navigates from the sidebar,
+  persisted v35 transcript and new SSH transcript even with a sibling default.
+  Record A's SSH push, replace A with B at the same path, then check a tab with
+  cached v35 data and reload all three readers. Require retained labels, no
+  navigation to B and no stale href. Repeat with missing coverage and retired
+  or reused names. Confirm no probes on ordinary history loads or SSH push.
+
 Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
 
 ## Project settings and creation handoff
