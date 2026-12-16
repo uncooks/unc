@@ -411,9 +411,18 @@ async function verifyOne(
   report(id, settled);
 }
 
+let reportedRun: string | undefined;
 export async function verifyUpgradeConnections(db: AppDb) {
   const receipt = await checkUpgrade(db);
   if (!receipt.converted || receipt.run !== upgradeRun()) return;
+  if (reportedRun !== receipt.run) {
+    if (receipt.work.length || receipt.observers.length)
+      console.info(
+        "[git-upgrade]",
+        `Release holds: unassigned work=${receipt.work.length}, observer duties (total)=${receipt.observers.length}. Keep dependent operations disabled.`,
+      );
+    reportedRun = receipt.run;
+  }
   const ready = readyRuntimeSessions(receipt.run).length > 0;
   const rows = await db
     .select({ id: projects.id, accountId: projects.accountId, state: projects.gitUpgrade })

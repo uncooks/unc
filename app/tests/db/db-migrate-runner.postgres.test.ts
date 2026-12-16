@@ -4,6 +4,7 @@ import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import * as minters from "@/server/git/forge-token-minter";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
+import { taskRepositoryMode } from "@/server/git/task-repository";
 import { observerClock } from "@/server/git/observer-inventory";
 import { checkUpgrade } from "@/server/git/upgrade-state";
 import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
@@ -321,13 +322,32 @@ describePostgres("migration runner", () => {
       },
       coverage: [],
     });
+    await client.query(
+      "insert into github_app_installation_reconciles(installation_id,generation) values ('52',1)",
+    );
     await expect(checkUpgrade(db)).rejects.toThrow("Stop all writers");
     expect(await cli().done).toMatchObject({ code: 0 });
-    expect(await checkUpgrade(db)).toMatchObject({
+    const receipt = await checkUpgrade(db);
+    expect(receipt).toMatchObject({
       converted: true,
       projects: [],
       observers: [{ id: "installation" }],
     });
+    expect(receipt.work).toContainEqual({ kind: "installation reconcile", id: "52" });
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
+    try {
+      await verifyUpgradeConnections(db);
+      await verifyUpgradeConnections(db);
+      expect(info.mock.calls).toEqual([
+        [
+          "[git-upgrade]",
+          `Release holds: unassigned work=${receipt.work.length}, observer duties (total)=1. Keep dependent operations disabled.`,
+        ],
+      ]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   }, 120_000);
 
   it("atomically converts stopped PATs and renews only exact evidence after authenticated readiness", async () => {
@@ -381,7 +401,9 @@ describePostgres("migration runner", () => {
     });
     setTestDb(db);
     const ready = vi.spyOn(connection, "readyRuntimeSessions").mockReturnValue([]);
-    vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    maintenance.installUpgradeHold(receipt.run);
     const probe = vi
       .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
       .mockResolvedValue({
@@ -417,9 +439,48 @@ describePostgres("migration runner", () => {
       expect(probe).toHaveBeenCalledWith("42", true);
       expect(await state()).toMatchObject({
         status: "verified",
+        signing: [{ requires_signed_commits: true }],
         hook: true,
         observers: [expect.any(String)],
       });
+      expect(await db.transaction((tx) => taskRepositoryMode(tx, projectId))).toBe("history");
+      const dispatch = vi.fn();
+      for (const op of [
+        { type: "listCiJobArtifacts", id: "1", expectedRepositoryId: "42" },
+        {
+          type: "createPullRequest",
+          headBranch: "topic",
+          baseBranch: "main",
+          title: "test",
+          expectedRepositoryId: "42",
+        },
+      ] as const) {
+        expect(() =>
+          maintenance.scopedProviderSend(
+            {
+              kind: "upgrade",
+              accountId,
+              projectId,
+              runId: receipt.run,
+              attempt: randomUUID(),
+              repoUrl,
+              forgeRepoId: "42",
+              source: "project_pat",
+            },
+            { accountId, provider: "github", repoUrl },
+            op,
+            undefined,
+            dispatch,
+          ),
+        ).toThrow("Maintenance scope changed");
+      }
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(() =>
+        maintenance.requireMaintenanceSend(
+          { type: "GetGitPushStatus", agentId: "agent", pushId: randomUUID() },
+          true,
+        ),
+      ).toThrow("Ordinary dispatch held");
       const original = await state();
       expect(await sealed()).toEqual(before);
       const grants = async () =>
@@ -442,6 +503,8 @@ describePostgres("migration runner", () => {
       expect((await state())?.status).toBe("changed");
       expect(probe).toHaveBeenCalledTimes(2);
     } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
       vi.restoreAllMocks();
       setTestDb(null);
     }
@@ -537,8 +600,22 @@ describePostgres("migration runner", () => {
       },
       coverage: [{ repoId: "42", fullName: "team/repo", key: "team/repo" }],
     });
-    await client.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at)
-    values ('receipt','installation','52','delivery',repeat('a',64),'pull_request','done',now())`);
+    await db.insert(projects).values({
+      id: "missing",
+      accountId,
+      slug: "missing",
+      gitProvider: "github",
+      repoUrl: "https://github.com/team/missing",
+      defaultBranch: "main",
+    });
+    await client.query(`insert into account_integrations(id,account_id,provider,display_name,external_id,access_mode,config,coverage)
+    select 'selected',account_id,provider,'Selected','53','selected_projects',config,coverage from account_integrations where id='shared';
+    insert into account_integration_projects(account_id,account_integration_id,project_id)
+    select account_id,id,'missing' from account_integrations where id='selected';
+    insert into github_app_installation_reconciles(installation_id,generation) values ('53',1);
+    insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,installation_fanout)
+    select id,'installation','52',id,repeat('a',64),'pull_request','failed','{"version":1,"installationId":"52"}'::jsonb
+    from (values ('receipt'),('settled-children')) d(id)`);
     for (const [index, id] of ["A", "B", "C"].entries()) {
       await db.insert(projects).values({ id, accountId, slug: id.toLowerCase() });
       await client.query(
@@ -553,15 +630,48 @@ describePostgres("migration runner", () => {
           ["r" + id, accountId, id, { accountId, projectId: id, remoteId: "r" + id }],
         );
     }
+    await client.query(`insert into webhook_installation_targets(receipt_id,installation_id,remote_id,account_id,project_id,target,source,outcome,completed_at)
+      select 'settled-children',installation_id,remote_id,account_id,project_id,target,source,'admitted',now() from webhook_installation_targets`);
     expect(await cli().done).toMatchObject({ code: 0 });
+    const receipt = await checkUpgrade(db);
+    expect(
+      receipt.work.filter((w) =>
+        ["delivery recovery", "installation reconcile", "installation target admission"].includes(
+          w.kind,
+        ),
+      ),
+    ).toEqual([]);
     const states = await db.select().from(projects).orderBy(projects.id);
+    expect(
+      states.map((r) => [
+        r.id,
+        r.gitUpgrade?.work.filter((w) => w.kind === "installation reconcile").map((w) => w.id),
+      ]),
+    ).toEqual([
+      ["A", []],
+      ["B", []],
+      ["C", []],
+      ["missing", ["53"]],
+    ]);
+    expect(
+      (await client.query("select id from project_git_remotes where project_id='missing'")).rows,
+    ).toEqual([]);
+    const parents = ["receipt", "settled-children"];
+    expect(
+      states.map((r) =>
+        r.gitUpgrade?.work
+          .filter((w) => w.kind === "delivery recovery")
+          .map((w) => w.id)
+          .sort(),
+      ),
+    ).toEqual([parents, parents, [], []]);
     expect(
       states.map((r) =>
         r.gitUpgrade?.work
           .filter((w) => w.kind === "installation target admission")
           .map((w) => z.array(z.string()).parse(JSON.parse(w.id))),
       ),
-    ).toEqual([[["receipt", "rA"]], [["receipt", "rB"]], []]);
+    ).toEqual([[["receipt", "rA"]], [["receipt", "rB"]], [], []]);
     await client.query(
       `update projects set git_upgrade=jsonb_set(git_upgrade,'{work}','[]') where id='B'`,
     );
@@ -702,7 +812,8 @@ describePostgres("migration runner", () => {
           .where(sql`id='app'`);
         return row?.gitUpgrade;
       };
-      const source = (await readApp())?.source;
+      const frozen = await readApp();
+      const source = frozen?.source;
       expect(source).toMatchObject({ kind: "github_app", id: "app" });
       const appRead = vi
         .spyOn(RuntimeGitProvider.prototype, "verifySavedApp")
@@ -806,6 +917,13 @@ describePostgres("migration runner", () => {
         ["revoked", "denied"],
       ]);
       expect(states[0]?.gitUpgrade?.source?.kind).toBe("github_app");
+      expect(frozen?.work.length).toBeGreaterThan(0);
+      expect(frozen?.observers.length).toBeGreaterThan(0);
+      expect(states[0]?.gitUpgrade).toMatchObject({
+        work: frozen?.work,
+        observers: frozen?.observers,
+      });
+      expect(await checkUpgrade(db)).toEqual(receipt);
       expect(await slots()).toEqual(fallback);
       expect(states[2]?.gitUpgrade).toMatchObject({ hook: true, source: { kind: "gitlab_bot" } });
       expect(states[2]?.webhookBotDenied).toMatchObject({

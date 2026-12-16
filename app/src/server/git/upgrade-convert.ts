@@ -151,7 +151,49 @@ async function scopedWork(tx: Tx, pendingRows: Awaited<ReturnType<typeof pending
       direct.add(key(work));
     }
   }
+  // A delivery can still be pending after every target has settled. Frozen
+  // owners take precedence over current grants, even for a deleted project.
+  const deliveries = all.filter((r) => r.kind === "delivery recovery").map((r) => r.id);
+  const targets = await tx.execute<{
+    receipt_id: string;
+    project_id: string;
+    id: string;
+    valid: boolean;
+  }>(sql`
+ select t.receipt_id,t.target->>'projectId' project_id,jsonb_build_array(t.receipt_id,t.remote_id)::text id,
+ (t.target->>'remoteId'=t.remote_id and t.target->>'accountId'=t.account_id
+ and (t.project_id is null or t.target->>'projectId'=t.project_id)
+ and d.scope='installation' and d.installation_id=t.installation_id) valid
+ from webhook_installation_targets t join webhook_deliveries d on d.id=t.receipt_id
+ where t.receipt_id=any(${sql.param(deliveries)}::text[])
+ or t.outcome is null or t.claim_token is not null or t.claim_until is not null`);
+  for (const target of targets.rows) {
+    requireEvidence(target.valid && target.project_id, "installation target mismatch", "work");
+    for (const work of [
+      { kind: "delivery recovery", id: target.receipt_id },
+      { kind: fanout, id: target.id },
+    ]) {
+      if (!global.has(key(work))) continue;
+      add(target.project_id, work);
+      direct.add(key(work));
+    }
+  }
+  // An installation grant survives an unrepresentable saved repository.
+  const grants = await tx.execute<{ project_id: string; installation_id: string }>(sql`
+ select p.id project_id,i.external_id installation_id from account_integrations i
+ join github_app_installation_reconciles r on r.installation_id=i.external_id
+ join projects p on p.account_id=i.account_id
+ where i.provider='github_app' and (
+ (i.access_mode='all_projects' and p.git_provider='github') or exists (
+ select from account_integration_projects g where g.account_integration_id=i.id
+ and g.account_id=i.account_id and g.project_id=p.id))`);
   const matched = new Set(direct);
+  for (const grant of grants.rows) {
+    const work = { kind: "installation reconcile", id: grant.installation_id };
+    if (!global.has(key(work))) continue;
+    add(grant.project_id, work);
+    matched.add(key(work));
+  }
   for (const remote of await tx.select().from(remotes)) {
     const pending = await pendingWork(tx, pendingScope(remote), true);
     for (const { kind, id } of pending.rows) {
@@ -162,24 +204,6 @@ async function scopedWork(tx: Tx, pendingRows: Awaited<ReturnType<typeof pending
       add(remote.projectId, r);
       matched.add(key(r));
     }
-  }
-  // The parent delivery is not a target. A deleted project retains its frozen owner.
-  const targets = await tx.execute<{ project_id: string; id: string; valid: boolean }>(sql`
- select t.target->>'projectId' project_id,jsonb_build_array(t.receipt_id,t.remote_id)::text id,
- (t.target->>'remoteId'=t.remote_id and t.target->>'accountId'=t.account_id
- and (t.project_id is null or t.target->>'projectId'=t.project_id)
- and d.installation_id=t.installation_id) valid
- from webhook_installation_targets t join webhook_deliveries d on d.id=t.receipt_id
- where t.outcome is null or t.claim_token is not null or t.claim_until is not null`);
-  for (const target of targets.rows) {
-    const work = { kind: fanout, id: target.id };
-    requireEvidence(
-      target.valid && target.project_id && global.has(key(work)) && !matched.has(key(work)),
-      "installation target mismatch",
-      "work",
-    );
-    add(target.project_id, work);
-    matched.add(key(work));
   }
   const unscoped = all.filter((r) => !matched.has(key(r)));
   requireEvidence(!unscoped.some((r) => r.kind === fanout), "missing target", "work");
@@ -252,6 +276,7 @@ export async function migrateStoppedGit(tx: Tx) {
     const projectIds = new Set(projectRows.map((p) => p.id));
     for (const [owner, keys] of owners)
       if (!projectIds.has(owner)) result.work.push(...keys.values());
+    result.work = [...new Map(result.work.map((r) => [key(r), r])).values()];
     const live = await observerInventory(tx, true);
     result.observers = live.observers.map(
       ({ id, accountId, binding, generation, expires, candidates }) => ({
