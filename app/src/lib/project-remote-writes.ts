@@ -1,3 +1,4 @@
+import { CancelledError, type Query } from "@tanstack/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { TrpcUtils } from "@/components/providers";
 import { type ObservedReads, readAuthoritative } from "@/lib/authoritative-read";
@@ -36,28 +37,53 @@ export function refreshProjectDefault(utils: TrpcUtils, projectId: string) {
   return Promise.all([utils.project.get.cancel(key), utils.project.get.invalidate(key)]);
 }
 
-/** Partial query keys match every branch but exclude task/remote-pinned checks.
- * Cancel even a first pending lookup so the new default cannot join its answer. */
+/** Only the read can be repeated. A default change can cancel a destination
+ * lookup before there's data to revert to. Join the replacement or start it
+ * if this imperative caller is the only reader. */
+export async function readCurrentProject(utils: TrpcUtils, id: string) {
+  for (;;) {
+    try {
+      return await utils.project.get.fetch({ id });
+    } catch (error) {
+      if (!(error instanceof CancelledError) || !error.revert) throw error;
+    }
+  }
+}
+
+/** TanStack replaces warm refetches automatically but joins initial reads.
+ * Cancel a matching cold request before invalidation can join its old answer. */
+export const replaceColdRead = {
+  predicate(query: Pick<Query, "state" | "cancel">) {
+    if (query.state.data === undefined && query.state.fetchStatus !== "idle")
+      void query.cancel({ revert: true });
+    return true;
+  },
+};
+
+export function refreshEligibility(utils: TrpcUtils, projectId: string) {
+  return Promise.all([
+    utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead),
+    utils.playbook.listForProject.invalidate({ projectId }, replaceColdRead),
+  ]);
+}
+
+/** Partial query keys match every branch but exclude task/remote-pinned checks. */
 export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
   const key = { projectId, scope: undefined };
   await Promise.all([
-    utils.project.checkBranchExists.invalidate(key, {
-      predicate: (query) => {
-        // TanStack replaces warm refetches automatically, but joins initial reads.
-        if (query.state.data === undefined && query.state.fetchStatus !== "idle")
-          void query.cancel({ revert: true });
-        return true;
-      },
-    }),
-    utils.projectRemotes.coverage.invalidate({ projectId }),
+    utils.project.checkBranchExists.invalidate(key, replaceColdRead),
+    utils.projectRemotes.coverage.invalidate({ projectId }, replaceColdRead),
   ]);
 }
 
 /** The reads a remote write can change, refetched where observed and marked stale elsewhere. */
 export async function refreshRemoteReads(utils: TrpcUtils, owner: RemoteOwner): Promise<void> {
   await Promise.all([
-    utils.projectRemotes.get.invalidate({ accountId: owner.accountId, projectId: owner.projectId }),
-    utils.projectRemotes.list.invalidate({ accountId: owner.accountId }),
+    utils.projectRemotes.get.invalidate(
+      { accountId: owner.accountId, projectId: owner.projectId },
+      replaceColdRead,
+    ),
+    utils.projectRemotes.list.invalidate({ accountId: owner.accountId }, replaceColdRead),
     refreshProjectDefault(utils, owner.projectId),
   ]);
 }
@@ -124,22 +150,24 @@ async function settle(
   await Promise.all([
     owned
       ? Promise.all([
-          utils.projectRemotes.list.invalidate({ accountId: owner.accountId }),
+          utils.projectRemotes.list.invalidate({ accountId: owner.accountId }, replaceColdRead),
           refreshProjectDefault(utils, owner.projectId),
         ])
       : refreshRemoteReads(utils, owner),
-    utils.project.list.invalidate(),
-    utils.project.listForAccount.invalidate({ accountId: owner.accountId }),
+    utils.project.list.invalidate(undefined, replaceColdRead),
+    utils.project.listForAccount.invalidate({ accountId: owner.accountId }, replaceColdRead),
     refreshDefaultChecks(utils, owner.projectId),
-    library ? utils.workflow.childConfigs.invalidate({ projectId: owner.projectId }) : null,
-    library ? utils.playbook.listForProject.invalidate({ projectId: owner.projectId }) : null,
+    library ? refreshEligibility(utils, owner.projectId) : null,
   ]);
   // The caller left while the other reads settled, so its own read will not run.
   if (owned && !ownsRead(result))
-    await utils.projectRemotes.get.invalidate({
-      accountId: owner.accountId,
-      projectId: owner.projectId,
-    });
+    await utils.projectRemotes.get.invalidate(
+      {
+        accountId: owner.accountId,
+        projectId: owner.projectId,
+      },
+      replaceColdRead,
+    );
   return result;
 }
 

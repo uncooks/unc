@@ -1,4 +1,5 @@
 "use client";
+import { readCurrentProject } from "@/lib/project-remote-writes";
 
 import { isManagerKind } from "@/lib/manager-task";
 import { TaskLink, useTaskNavigate } from "@/components/task-link";
@@ -1458,7 +1459,7 @@ export function ProjectNavBlock({
       loaded = await Promise.all([
         utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 }),
         utils.workflow.list.fetch({ projectId: destinationProjectId }),
-        utils.project.get.fetch({ id: destinationProjectId }),
+        readCurrentProject(utils, destinationProjectId),
       ]);
     } catch (error) {
       failed((error as Error).message);

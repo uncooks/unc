@@ -1079,6 +1079,7 @@ test.describe("Goals B5 — goal UI", () => {
 
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({
     page,
+    browser,
   }) => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -1207,12 +1208,56 @@ test.describe("Goals B5 — goal UI", () => {
       expect(Object.keys(map)).toHaveLength(checked ? 2 : 1);
       await expect(choice).toBeChecked({ checked });
     }
-    await client.e2e.historicalBranchFixture.mutate({
-      kind: "sibling-default",
-      projectId: linked.id,
-      repoUrl: "https://github.com/linked/demo",
-      forgeRepoId: "801",
+    // Keep the warm picker open. A second page has no cached choices when
+    // the same reattachment arrives, and its first no-Git reply is held.
+    // Share authentication, not persisted queries: a hydrated list could
+    // batch the initial child lookup with the very read used as a barrier.
+    const cold = await browser.newPage({
+      storageState: { cookies: await page.context().cookies(), origins: [] },
     });
+    const subscribed = Promise.withResolvers<undefined>();
+    cold.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname === "/ws/user")
+        socket.on("framereceived", ({ payload }) => {
+          if (payload.toString().includes("noticesChanged")) subscribed.resolve(undefined);
+        });
+    });
+    const computed = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let reads = 0;
+    await cold.route("**/api/trpc/**", async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (url.includes("workflow.childConfigs") && url.includes(linked.id) && ++reads === 1) {
+        const response = await route.fetch();
+        expect(await response.text()).toContain("Linked-Only");
+        computed.resolve(undefined);
+        await release.promise;
+        return route.fulfill({ response });
+      }
+      await route.continue();
+    });
+    try {
+      await gotoResolved(cold, `${origin}/api/go/task/${collab.id}`);
+      await computed.promise;
+      await subscribed.promise;
+      const flush = cold.waitForRequest((r) => r.url().includes("project.list"));
+      await client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: linked.id,
+        repoUrl: "https://github.com/linked/demo",
+        forgeRepoId: "801",
+      });
+      await flush;
+      release.resolve(undefined);
+      const restored = cold.getByTestId(`task-setup-child-workflows-trigger-${linked.slug}`);
+      await expect(restored).toContainText("1 of 3");
+      await restored.click();
+      await expect(cold.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
+      expect(reads).toBeGreaterThanOrEqual(2);
+    } finally {
+      release.resolve(undefined);
+      await cold.close();
+    }
     await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
     await expect(linkedTrigger).toContainText("1 of 3");
     await page.keyboard.press("Escape");

@@ -14,7 +14,12 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import { refreshDefaultChecks, refreshProjectDefault } from "@/lib/project-remote-writes";
+import {
+  replaceColdRead,
+  refreshEligibility,
+  refreshDefaultChecks,
+  refreshProjectDefault,
+} from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -936,25 +941,23 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     if (p.projectProjects.size > 0) {
       const projectIds = [...p.projectProjects];
       p.projectProjects.clear();
-      add(utils.project.list.invalidate());
-      add(utils.project.listForAccount.invalidate());
+      add(utils.project.list.invalidate(undefined, replaceColdRead));
+      add(utils.project.listForAccount.invalidate(undefined, replaceColdRead));
       add(utils.project.artifactViewer.invalidate());
       add(utils.loop.get.invalidate());
       // Every source lists its link targets' slugs, and the changed project
       // may be one of them (rename) or a source (link added or removed).
       add(utils.project.listLinks.invalidate());
-      add(utils.projectRemotes.list.invalidate());
+      add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
-        add(utils.projectRemotes.get.invalidate({ projectId }));
+        add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
         add(refreshDefaultChecks(utils, projectId));
         add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
         add(refreshProjectDefault(utils, projectId));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
-        add(utils.playbook.listForProject.invalidate({ projectId }));
+        add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
         add(utils.loop.list.invalidate({ projectId }));
-        // The repository gates a collab's goal-workflow options.
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
         add(utils.task.agentSlice.invalidate({ projectId }));
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));
         add(utils.task.getValidationTarget.invalidate({ projectId }));

@@ -667,17 +667,21 @@ export function QuickCreateForm({
           role="status"
           data-testid="quick-create-code-blocked"
         >
-          {codeBlockedReason}
-          {projectRead.isError && !projectRead.isFetching && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                void projectRead.refetch();
-              }}
-            >
-              Retry
-            </button>
+          {projectRead.isError && !projectRead.isFetching ? (
+            <>
+              {codeBlockedReason}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  void projectRead.refetch();
+                }}
+              >
+                Retry
+              </button>
+            </>
+          ) : (
+            codeBlockedReason
           )}
         </p>
       )}

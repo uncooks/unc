@@ -1,4 +1,5 @@
 "use client";
+import { readCurrentProject } from "@/lib/project-remote-writes";
 
 import { useRef } from "react";
 import { trpc } from "@/components/providers";
@@ -62,7 +63,7 @@ export function useCreateManagerTask(projectId: string) {
   ): Promise<CreateManagerResult> => {
     const { open = false, draftId, documentRefs, start } = options;
     // Resolve an opening destination before creation even while the shared directory loads.
-    const project = open && !slugs ? await utils.project.get.fetch({ id: projectId }) : null;
+    const project = open && !slugs ? await readCurrentProject(utils, projectId) : null;
     const accountSlug = slugs?.accountSlug ?? project?.accountSlug;
     const projectSlug = slugs?.projectSlug ?? project?.slug;
     const key = JSON.stringify([projectId, brief, draftId, documentRefs]);

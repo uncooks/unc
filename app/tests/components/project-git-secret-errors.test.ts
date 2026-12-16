@@ -448,7 +448,7 @@ import {
   SupersededActionError,
 } from "@/hooks/use-remote-surfaces";
 import { ProjectRemotesSection } from "@/components/project-settings-remotes";
-import { addRemote, removeRemote } from "@/lib/project-remote-writes";
+import { addRemote, removeRemote, replaceColdRead } from "@/lib/project-remote-writes";
 import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
 
 function find(node: ReactNode, predicate: (props: ElementProps) => boolean): ElementProps {
@@ -2325,7 +2325,10 @@ describe("project remotes contract", () => {
           });
           // The dialog reads the view itself: settlement refetches nothing more of it.
           expect(mocks.remotesInvalidate).not.toHaveBeenCalled();
-          expect(mocks.libraryInvalidate).toHaveBeenCalledWith({ projectId: owner.projectId });
+          expect(mocks.libraryInvalidate).toHaveBeenCalledWith(
+            { projectId: owner.projectId },
+            replaceColdRead,
+          );
           expect(removal.isOpen()).toBe(true);
 
           submit(removal.dialog());
@@ -2515,9 +2518,12 @@ describe("project remotes contract", () => {
       expect(mocks.libraryInvalidate).not.toHaveBeenCalled();
       release({ remoteId: "remote-origin" });
       await vi.waitFor(() => {
-        expect(mocks.libraryInvalidate).toHaveBeenCalledExactlyOnceWith({
-          projectId: owner.projectId,
-        });
+        expect(mocks.libraryInvalidate).toHaveBeenCalledExactlyOnceWith(
+          {
+            projectId: owner.projectId,
+          },
+          replaceColdRead,
+        );
       });
       expect(mocks.remotes.add).toHaveBeenCalledOnce();
     });
@@ -2876,7 +2882,7 @@ describe("project remotes contract", () => {
         harness.dispose();
         library.resolve(undefined);
         await vi.waitFor(() => {
-          expect(mocks.remotesInvalidate).toHaveBeenCalledExactlyOnceWith(owner);
+          expect(mocks.remotesInvalidate).toHaveBeenCalledExactlyOnceWith(owner, replaceColdRead);
         });
         expect(mocks.remotesRead).not.toHaveBeenCalled();
         expect(mocks.subviewClose).not.toHaveBeenCalled();
@@ -3040,10 +3046,10 @@ describe("project remotes contract", () => {
         expect(fake.client.projectRemotes.add.mutate).toHaveBeenCalledOnce();
         expect(fake.client.projectRemotes.remove.mutate).toHaveBeenCalledOnce();
         expect(fake.playbook.listForProject.invalidate.mock.calls).toEqual([
-          [{ projectId: owner.projectId }],
-          [{ projectId: owner.projectId }],
+          [{ projectId: owner.projectId }, replaceColdRead],
+          [{ projectId: owner.projectId }, replaceColdRead],
         ]);
-        expect(fake.projectRemotes.get.invalidate).toHaveBeenCalledWith(owner);
+        expect(fake.projectRemotes.get.invalidate).toHaveBeenCalledWith(owner, replaceColdRead);
         expect(fake.project.get.cancel).toHaveBeenCalledWith({ id: owner.projectId });
         expect(fake.project.get.invalidate).toHaveBeenCalledWith({ id: owner.projectId });
       },

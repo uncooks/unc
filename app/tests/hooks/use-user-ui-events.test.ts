@@ -9,7 +9,7 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
-import { setDefaultRemote } from "@/lib/project-remote-writes";
+import { addRemote, setDefaultRemote } from "@/lib/project-remote-writes";
 import { UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -309,7 +309,7 @@ describe("connection edge during visibility catch-up", () => {
         () =>
           ({ op }) =>
             observable((observer) => {
-              if (op.path === "projectRemotes.setDefault") {
+              if (op.path === "projectRemotes.setDefault" || op.path === "projectRemotes.add") {
                 observer.next({ result: { data: { blockers: [], retirement: null } } });
                 observer.complete();
                 return;
@@ -502,6 +502,48 @@ describe("connection edge during visibility catch-up", () => {
       await settle();
       if (write) await expect(write).resolves.toEqual({ kind: "done" });
       expect(seen).toEqual([false]);
+    },
+  );
+
+  it.each(["projectChanged", "local settlement"])(
+    "replaces cold child, library and coverage reads on %s",
+    async (source) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const owner = { projectId, accountId: "account" };
+      const before = Promise.withResolvers<string>();
+      const after = Promise.withResolvers<string>();
+      const queries = [
+        getQueryKey(trpc.workflow.childConfigs, { projectId, includeGoal: true }, "query"),
+        getQueryKey(trpc.playbook.listForProject, { projectId }, "query"),
+        getQueryKey(
+          trpc.projectRemotes.coverage,
+          { ...owner, repoUrl: "https://github.com/org/demo" },
+          "query",
+        ),
+        getQueryKey(trpc.projectRemotes.get, owner, "query"),
+        getQueryKey(trpc.project.listForAccount, { accountId: owner.accountId }, "query"),
+      ].map((queryKey) => {
+        const read = vi.fn(() => after.promise).mockReturnValueOnce(before.promise);
+        const observer = new QueryObserver(f.queryClient, { queryKey, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+        expect(read).toHaveBeenCalledOnce();
+        return observer;
+      });
+      if (source === "projectChanged")
+        f.send({ type: "projectChanged", projectId, slug: "changed" });
+      const write =
+        source === "local settlement"
+          ? addRemote(trpc.useUtils(), { ...owner, version: "v1", preview: {} as never })
+          : null;
+      await vi.advanceTimersByTimeAsync(200);
+      before.resolve("no Git");
+      await settle();
+      for (const query of queries) expect(query.getCurrentResult().data).toBeUndefined();
+      after.resolve("attached");
+      await settle();
+      if (write) await expect(write).resolves.toEqual({ kind: "done" });
+      for (const query of queries) expect(query.getCurrentResult().data).toBe("attached");
     },
   );
 

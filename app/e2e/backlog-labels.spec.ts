@@ -1,3 +1,4 @@
+import { publishUserSignal } from "./helpers/remote-fixtures";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { loginViaApi } from "./helpers/login";
@@ -424,7 +425,31 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       "data-drop-target",
       "",
     );
-    await page.mouse.up();
+    const arrived = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let reads = 0;
+    let creates = 0;
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (url.includes("task.createQuick")) creates++;
+      if (url.includes("project.get") && url.includes(other.projectId) && ++reads === 1) {
+        const response = await route.fetch();
+        arrived.resolve(undefined);
+        await release.promise;
+        return route.fulfill({ response });
+      }
+      return route.continue();
+    });
+    try {
+      await page.mouse.up();
+      await arrived.promise;
+      const flush = page.waitForRequest((r) => r.url().includes("project.list"));
+      await publishUserSignal(page, { kind: "projectChanged", projectId: other.projectId });
+      await flush;
+      expect(creates).toBe(0);
+    } finally {
+      release.resolve(undefined);
+    }
 
     await expect(page.getByTestId(`sidebar-task-link-${draft.id}`)).toHaveCount(0, {
       timeout: UI_TIMEOUT,
@@ -442,6 +467,9 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       projectId: other.projectId,
       id: moved?.id ?? "missing",
     });
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(creates).toBe(1);
+    await expect(page.getByText("Could not move task")).toHaveCount(0);
     expect(copy?.workflowId).toBe(other.workflowId);
     expect(copy?.brief).toBe(`${marker} matches a\\.b`);
     expect((await client.task.get.query({ projectId, id: draft.id }))?.brief).toBe(copy?.brief);
