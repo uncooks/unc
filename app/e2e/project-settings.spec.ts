@@ -1869,8 +1869,19 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     if (viewport === "390") await page.setViewportSize(MOBILE);
   }
 
+  /**
+   * Opens project settings through its deep link. This organization collects
+   * every case's projects, and a sidebar hover waits for all of their rows.
+   */
   async function openSettings(page: Page, projectId: string, viewport: Viewport) {
-    await openFromSidebar(page, viewport, () => openProjectSettings(page, projectId));
+    const desktop = test.info().project.use.viewport;
+    if (desktop) await page.setViewportSize(desktop);
+    await page.goto(`/home?projectId=${projectId}&settings=general`);
+    await suppressToastPointerEvents(page);
+    await expect(page.getByTestId("settings-modal-tab-general")).toBeVisible({
+      timeout: UI_TIMEOUT,
+    });
+    if (viewport === "390") await page.setViewportSize(MOBILE);
   }
 
   async function openOrgProjects(page: Page, viewport: Viewport) {
