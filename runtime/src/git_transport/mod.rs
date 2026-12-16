@@ -833,13 +833,14 @@ fn refresh_local_default(
         Err(error) => return Err(error),
     };
 
-    // Read each worktree's symbolic HEAD, including an unborn branch. An
+    // Read each worktree's symbolic HEAD, including an unborn branch, as
+    // bytes: a branch whose name is not UTF-8 is not the default. An
     // unreadable registration prevents maintenance until it can be inspected.
     for name in repo.worktrees()?.iter() {
         let name = name?.ok_or_else(|| git2::Error::from_str("non-UTF-8 worktree name"))?;
         let worktree = repo.find_worktree(name)?;
         let checkout = Repository::open_from_worktree(&worktree)?;
-        if checkout.find_reference("HEAD")?.symbolic_target()? == Some(local_ref) {
+        if checkout.find_reference("HEAD")?.symbolic_target_bytes() == Some(local_ref.as_bytes()) {
             return Ok(());
         }
     }
@@ -877,8 +878,8 @@ fn refresh_origin_head(repo: &Repository, default_branch: Option<&str>) -> Resul
         Err(error) => return Err(error),
     }
     match repo.find_reference(ORIGIN_HEAD) {
-        Ok(current) => match current.symbolic_target()? {
-            Some(current) if current == target => return Ok(()),
+        Ok(current) => match current.symbolic_target_bytes() {
+            Some(current) if current == target.as_bytes() => return Ok(()),
             Some(_) => {}
             None => return Ok(()),
         },
@@ -1083,14 +1084,10 @@ fn bare_fetch_options<'a>(
         may_continue(indexing.get(), deadline, control)
     });
     callbacks.sideband_progress(move |_| may_continue(indexing.get(), deadline, control));
-    callbacks.update_tips(move |_, _, _| {
-        // libgit2 updates refs only after the download returned, so a pack
-        // without deltas also has its refs applied in full.
-        if scope == DeadlineScope::UntilIndexing {
-            indexing.set(true);
-        }
-        may_continue(indexing.get(), deadline, control)
-    });
+    // No `update_tips` callback: git2 converts the name of every ref libgit2
+    // updates to `&str` and panics on one that is not UTF-8. libgit2 updates
+    // refs only after the download returned, so they are applied in full, and
+    // `fetch_once` checks the bounds of a `WholeAttempt` after them.
     let mut proxy_options = ProxyOptions::new();
     if let Some(proxy) = proxy_for(origin.as_ref()) {
         proxy_options.url(&proxy);
@@ -1105,22 +1102,50 @@ fn bare_fetch_options<'a>(
     options
 }
 
-/// A ref the remote advertised.
+/// A ref the remote advertised. Git permits ref names that are not UTF-8,
+/// such as a branch migrated from a Latin-1 repository, so `name` holds the
+/// advertised bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AdvertisedRef {
-    name: String,
+    name: Vec<u8>,
     oid: Oid,
 }
 
+impl AdvertisedRef {
+    /// The name when it is UTF-8. The runtime names refs only through `&str`,
+    /// so it cannot address any other.
+    fn utf8_name(&self) -> Option<&str> {
+        std::str::from_utf8(&self.name).ok()
+    }
+}
+
 /// The advertisement of a remote that connected; it stays readable after the
-/// download or fetch returned.
+/// download or fetch returned. Read from libgit2 itself, since git2's
+/// `RemoteHead::name` panics on a name that is not UTF-8.
 fn advertised_refs(remote: &git2::Remote<'_>) -> Result<Vec<AdvertisedRef>, git2::Error> {
-    Ok(remote
-        .list()?
+    use git2::Binding;
+    let mut heads: *mut *const libgit2_sys::git_remote_head = std::ptr::null_mut();
+    let mut len = 0;
+    // SAFETY: `remote` is a live remote handle; libgit2 sets `heads` to an
+    // array of `len` head pointers that the remote owns.
+    let code = unsafe { libgit2_sys::git_remote_ls(&mut heads, &mut len, remote.raw()) };
+    if code < 0 {
+        return Err(git2::Error::last_error(code));
+    }
+    if heads.is_null() || len == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the array and the heads stay valid while `remote` is borrowed
+    // and unchanged; each head's `name` is a NUL-terminated string. Names and
+    // ids are copied out before the borrow ends.
+    let heads = unsafe { std::slice::from_raw_parts(heads, len) };
+    Ok(heads
         .iter()
-        .map(|head| AdvertisedRef {
-            name: head.name().to_owned(),
-            oid: head.oid(),
+        .map(|&head| unsafe {
+            AdvertisedRef {
+                name: std::ffi::CStr::from_ptr((*head).name).to_bytes().to_vec(),
+                oid: Oid::from_raw(&(*head).oid),
+            }
         })
         .collect())
 }
@@ -1203,7 +1228,8 @@ fn select_seeds(candidates: &[SeedCandidate], default_branch: Option<&str>) -> V
 /// `refs/heads/*` when it has none (the first fetch after a clone). Returns
 /// them with the default branch among them: the `refs/remotes/origin/HEAD`
 /// target, else the local default branch. A ref that does not peel to a
-/// commit is left out, since a candidate only steers negotiation.
+/// commit is left out, since a candidate only steers negotiation, and so is a
+/// ref or `HEAD` target whose name is not UTF-8.
 fn seed_candidates(repo: &Repository) -> Result<(Vec<SeedCandidate>, Option<String>), git2::Error> {
     let mut candidates = direct_commits(repo, "refs/remotes/origin/")?;
     if candidates.is_empty() {
@@ -1227,7 +1253,8 @@ fn seed_candidates(repo: &Repository) -> Result<(Vec<SeedCandidate>, Option<Stri
     Ok((candidates, default_branch))
 }
 
-/// The direct refs under `prefix` that peel to commits.
+/// The direct refs under `prefix` that peel to commits and whose names are
+/// UTF-8.
 fn direct_commits(repo: &Repository, prefix: &str) -> Result<Vec<SeedCandidate>, git2::Error> {
     let mut found = Vec::new();
     for reference in repo.references_glob(&format!("{prefix}*"))? {
@@ -1446,6 +1473,15 @@ impl<'a> TrackingRefspec<'a> {
     fn source_of(&self, name: &str) -> Option<String> {
         map_ref(name, self.destination, self.source, self.glob)
     }
+
+    /// Whether this refspec takes the advertised ref `name`, given as bytes.
+    fn takes(&self, name: &[u8]) -> bool {
+        if self.glob {
+            name.len() > self.source.len() && name.starts_with(self.source.as_bytes())
+        } else {
+            name == self.source.as_bytes()
+        }
+    }
 }
 
 fn map_ref(name: &str, from: &str, to: &str, glob: bool) -> Option<String> {
@@ -1471,6 +1507,10 @@ fn map_ref(name: &str, from: &str, to: &str, glob: bool) -> Option<String> {
 ///   never overwritten and unadvertised tags are never read.
 ///   `AutotagOption::None` applies no tags.
 ///
+/// An advertised name that is not UTF-8 is skipped: it gets no tracking ref
+/// or tag, and one warning per call counts the skipped refs these rules would
+/// have applied. A local ref whose name is not UTF-8 is never pruned.
+///
 /// An existing ref is read through a lookup, which reports an unreadable
 /// loose ref as `corrupted loose reference file: <ref>`.
 fn apply_advertised_refs(
@@ -1494,21 +1534,35 @@ fn apply_advertised_refs(
         }
     };
     let odb = repo.odb()?;
+    let mut skipped = 0usize;
     for head in heads {
-        if !git2::Reference::is_valid_name(&head.name) {
+        let Some(name) = head.utf8_name() else {
+            let tag = head.name.starts_with(b"refs/tags/");
+            if (tag && follow_tags) || (!tag && specs.iter().any(|spec| spec.takes(&head.name))) {
+                skipped += 1;
+            }
+            continue;
+        };
+        if !git2::Reference::is_valid_name(name) {
             continue;
         }
-        if head.name.starts_with("refs/tags/") {
+        if name.starts_with("refs/tags/") {
             if follow_tags && odb.exists(head.oid) {
-                create_tag(repo, head)?;
+                create_tag(repo, name, head.oid)?;
             }
             continue;
         }
         for spec in &specs {
-            if let Some(tracking) = spec.destination_of(&head.name) {
+            if let Some(tracking) = spec.destination_of(name) {
                 update_tracking_ref(repo, &tracking, head.oid)?;
             }
         }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "fetch skipped advertised refs whose names are not UTF-8"
+        );
     }
     prune_tracking_refs(repo, &specs, heads)
 }
@@ -1524,13 +1578,13 @@ fn update_tracking_ref(repo: &Repository, name: &str, oid: Oid) -> Result<(), gi
     Ok(())
 }
 
-fn create_tag(repo: &Repository, head: &AdvertisedRef) -> Result<(), git2::Error> {
-    match repo.find_reference(&head.name) {
+fn create_tag(repo: &Repository, name: &str, oid: Oid) -> Result<(), git2::Error> {
+    match repo.find_reference(name) {
         Ok(_) => return Ok(()),
         Err(error) if error.code() == ErrorCode::NotFound => {}
         Err(error) => return Err(error),
     }
-    match repo.reference(&head.name, head.oid, false, FETCH_REFLOG_MESSAGE) {
+    match repo.reference(name, oid, false, FETCH_REFLOG_MESSAGE) {
         Ok(_) => Ok(()),
         Err(error) if error.code() == ErrorCode::Exists => Ok(()),
         Err(error) => Err(error),
@@ -1543,11 +1597,13 @@ fn prune_tracking_refs(
     heads: &[AdvertisedRef],
 ) -> Result<(), git2::Error> {
     let advertised: std::collections::HashSet<&str> =
-        heads.iter().map(|head| head.name.as_str()).collect();
+        heads.iter().filter_map(AdvertisedRef::utf8_name).collect();
     let mut stale = std::collections::BTreeSet::new();
     for spec in specs.iter().filter(|spec| spec.glob) {
         for reference in repo.references_glob(&format!("{}*", spec.destination))? {
             let reference = reference?;
+            // A name that is not UTF-8 maps to no advertised branch the
+            // runtime can read, so its ref is kept.
             let Ok(name) = reference.name() else {
                 continue;
             };
@@ -1588,7 +1644,7 @@ fn finish_fetch(
         if let Some((source, _)) = refspec.trim_start_matches('+').split_once(':') {
             if source.starts_with("refs/heads/")
                 && !source.contains('*')
-                && !advertised.iter().any(|head| head.name == source)
+                && !advertised.iter().any(|head| head.name == source.as_bytes())
             {
                 return Err(git2::Error::new(
                     ErrorCode::NotFound,
@@ -2308,13 +2364,12 @@ pub fn remote_branch_head(
             proxy_options.url(proxy);
         }
         let mut remote = anonymous_remote(&repo, url)?;
-        let connection =
+        let mut connection =
             remote.connect_auth(git2::Direction::Push, Some(callbacks), Some(proxy_options))?;
-        let head = connection
-            .list()?
-            .iter()
-            .find(|head| head.name() == refname)
-            .map(|head| head.oid());
+        let head = advertised_refs(connection.remote())?
+            .into_iter()
+            .find(|head| head.name == refname.as_bytes())
+            .map(|head| head.oid);
         Ok(head)
     })
 }

@@ -3679,6 +3679,112 @@ fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
     );
 }
 
+/// Runs the git CLI in `dir` with `args`, which may hold ref names that are
+/// not UTF-8. Returns stdout when git succeeded.
+fn git_raw(dir: &Path, args: &[&[u8]]) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Points the ref `name`, given as raw bytes, at `target` in `repo`.
+fn update_raw_ref(repo: &Path, name: &[u8], target: &str) {
+    git_raw(repo, &[b"update-ref", name, target.as_bytes()]).expect("git update-ref");
+}
+
+/// The target of the ref `name`, given as raw bytes, in `repo`.
+fn raw_ref_id(repo: &Path, name: &[u8]) -> Option<String> {
+    git_raw(repo, &[b"rev-parse", b"--verify", b"--quiet", name])
+}
+
+#[test]
+fn a_remote_with_non_utf8_ref_names_clones_and_fetches_its_other_refs() {
+    let forge = TestForge::start(ForgeOptions::default());
+    let feature = seed_repo(&forge, "repo");
+    let url = forge.url("repo");
+    let origin = forge.repo_path("repo");
+    let main = ref_id(&origin, "refs/heads/main");
+    // A branch and a tag migrated from a Latin-1 repository: `café` with
+    // `é` as the single byte 0xE9.
+    update_raw_ref(&origin, b"refs/heads/caf\xe9", &main);
+    update_raw_ref(&origin, b"refs/tags/caf\xe9", &main);
+
+    // A clone transfers directly; libgit2 applies every advertised ref, as
+    // `git clone --bare` does.
+    let (_dir, bare) = runtime_clone(&forge, "repo");
+    let branches = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, oid)| ((*name).to_owned(), (*oid).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        direct_refs(&bare, "refs/heads/"),
+        branches(&[("feature", &feature), ("main", &main)])
+    );
+    assert_eq!(raw_ref_id(&bare, b"refs/heads/caf\xe9"), Some(main.clone()));
+    assert_eq!(raw_ref_id(&bare, b"refs/tags/caf\xe9"), Some(main.clone()));
+
+    // A full negotiated fetch applies the UTF-8 branches and tags, creates no
+    // tracking ref or tag for a non-UTF-8 name, and leaves a local non-UTF-8
+    // tracking ref alone although origin does not advertise its branch.
+    update_raw_ref(&bare, b"refs/remotes/origin/gon\xe9", &feature);
+    let main = commit_on(&origin, "main", "advance");
+    git(&origin, &["branch", "topic", "main"]);
+    git(&origin, &["tag", "fresh", "main"]);
+    update_raw_ref(&origin, b"refs/heads/caf\xe9", &main);
+    update_raw_ref(&origin, b"refs/tags/fr\xe9sh", &main);
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    assert_eq!(
+        direct_refs(&bare, "refs/remotes/origin/"),
+        branches(&[("feature", &feature), ("main", &main), ("topic", &main)])
+    );
+    assert_eq!(ref_id(&bare, "refs/tags/fresh"), main);
+    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
+    assert_eq!(raw_ref_id(&bare, b"refs/tags/fr\xe9sh"), None);
+    assert_eq!(
+        raw_ref_id(&bare, b"refs/remotes/origin/gon\xe9"),
+        Some(feature.clone())
+    );
+    let origin_head = || {
+        Repository::open_bare(&bare)
+            .unwrap()
+            .find_reference("refs/remotes/origin/HEAD")
+            .unwrap()
+            .symbolic_target()
+            .unwrap()
+            .map(str::to_owned)
+    };
+    assert_eq!(origin_head().as_deref(), Some("refs/remotes/origin/main"));
+
+    // An exact fetch of an unrelated UTF-8 branch updates its tracking ref.
+    let feature = commit_on(&origin, "feature", "feature advance");
+    fetch_branch(&bare, &url, &token(), "feature", FAST)
+        .result
+        .unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
+
+    // A remote HEAD at a non-UTF-8 branch names no default branch, so the
+    // fetch keeps `origin/HEAD` and the local default.
+    git_raw(&origin, &[b"symbolic-ref", b"HEAD", b"refs/heads/caf\xe9"]).unwrap();
+    let local_main = ref_id(&bare, "refs/heads/main");
+    let main = commit_on(&origin, "main", "advance again");
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
+    assert_eq!(origin_head().as_deref(), Some("refs/remotes/origin/main"));
+    assert_eq!(ref_id(&bare, "refs/heads/main"), local_main);
+    assert_ne!(local_main, main);
+    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
+}
+
 #[test]
 fn a_refresh_past_its_deadline_at_indexing_checks_against_the_moved_base() {
     let forge = TestForge::start(ForgeOptions::default());
