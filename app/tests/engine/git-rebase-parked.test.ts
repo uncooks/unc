@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
   accountIntegrations,
+  accountIntegrationProjects,
   agents,
   events,
   pendingAgentInputs,
@@ -127,9 +128,12 @@ async function pinRepository(db: AppDb, s: ScaffoldResult) {
     await setDefaultProjectRemote(tx, { accountId, projectId, id: newlyDefault.id });
     return pinned;
   });
-  const pat = { ...unverifiedPat(accountId), accessMode: "all_projects" as const };
+  const pat = unverifiedPat(accountId);
   const config = { ...pat.config, provider: repo.gitProvider, origin: repo.origin };
   await db.insert(accountIntegrations).values({ ...pat, config });
+  await db
+    .insert(accountIntegrationProjects)
+    .values({ accountId, projectId, accountIntegrationId: pat.id });
   const slot = {
     accountId,
     scope: "account" as const,
@@ -163,7 +167,7 @@ async function pinRepository(db: AppDb, s: ScaffoldResult) {
     .where(eq(tasks.id, s.taskId))
     .returning();
   if (!task) throw new Error("Missing pinned task");
-  return { task, remote, gitToken: sealed.envelope };
+  return { task, remote, gitToken: sealed.envelope, patId: pat.id };
 }
 
 function ctx(db: AppDb, s: ScaffoldResult) {
@@ -323,6 +327,67 @@ describe("git actions for a parked coordinator", () => {
         const queued = await inputs();
         expect(queued).toHaveLength(1);
         expect(queued[0]?.payload).toContain("origin/" + baseBranch);
+      } finally {
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["regular", "goal"] as const)(
+    "refuses %s sync if the only grant is revoked after fetch",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      try {
+        const { s, project, runtimeId } = await parked(db, kind);
+        await connectTestRuntime(db, runtimeId);
+        const { task, patId } = await pinRepository(db, s);
+        const blank = kind === "goal";
+        const sent: string[] = [];
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          const command = args[1];
+          if (command.type !== "FetchRepo" || !command.branch)
+            throw new Error("Expected pinned fetch");
+          expect(command).toMatchObject(FIXTURE_GIT_ROUTE);
+          sent.push(command.branch);
+          const removed = await db
+            .delete(accountIntegrationProjects)
+            .where(
+              and(
+                eq(accountIntegrationProjects.accountIntegrationId, patId),
+                eq(accountIntegrationProjects.projectId, s.projectId),
+              ),
+            )
+            .returning();
+          expect(removed).toHaveLength(1);
+          return ack;
+        });
+        await expect(
+          commitGitSync(db, {
+            project,
+            task,
+            userId: s.userId,
+            ...(blank ? { proposedBaseBranch: null } : {}),
+          }),
+        ).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          message: "Repository access changed; retry the request.",
+        });
+        expect(sent).toEqual([blank ? "main" : "old-base"]);
+        expect((await db.select().from(tasks).where(eq(tasks.id, task.id)))[0]?.baseBranch).toBe(
+          "old-base",
+        );
+        expect(
+          await db
+            .select()
+            .from(events)
+            .where(and(eq(events.taskId, task.id), eq(events.eventType, "UserChat"))),
+        ).toHaveLength(0);
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
+        ).toHaveLength(0);
       } finally {
         vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);

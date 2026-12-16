@@ -28,6 +28,11 @@ import {
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
+import {
+  assertExecutionCredentialFences,
+  lockExecutionCredentialCoverage,
+  prepareExecutionFetchCredential,
+} from "@/server/git/remote-credentials";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   GitProviderError,
@@ -276,35 +281,51 @@ async function fetchTarget(
   const { selected, repository, runtime, witness } = target;
   const lockOwners = gitSyncOwnerPolicy.bind(witness);
   try {
-    const ack =
-      selected.kind === "pinned"
-        ? await sendPinnedTaskFetchRepo(
-            db,
-            runtime,
-            {
-              agentId: String(witness.agentId),
-              selected,
-              repository,
-              ...opts,
-            },
-            { lockOwners },
-          )
-        : await sendTaskFetchRepo(
-            db,
-            runtime,
-            {
-              agentId: String(witness.agentId),
-              repository,
-              deferReconcile: opts.deferReconcile,
-              credential: await resolveGitCredential(db, {
-                projectId: witness.projectId,
-                op: "fetch",
-                actor: opts.actor,
-              }),
-            },
-            { lockOwners },
-          );
-    return fetchRepoResultSchema.safeParse(ack.result).data?.warnings?.[0];
+    const request = {
+      agentId: String(witness.agentId),
+      repository,
+      deferReconcile: opts.deferReconcile,
+    };
+    if (selected.kind === "pinned") {
+      const credential = await prepareExecutionFetchCredential(
+        db,
+        selected,
+        opts.actor,
+        repository.repoUrl,
+      );
+      const ack = await sendPinnedTaskFetchRepo(
+        db,
+        runtime,
+        {
+          ...request,
+          selected,
+          credential,
+          branch: opts.branch,
+        },
+        { lockOwners },
+      );
+      return {
+        warning: fetchRepoResultSchema.safeParse(ack.result).data?.warnings?.[0],
+        credential,
+      };
+    }
+    const ack = await sendTaskFetchRepo(
+      db,
+      runtime,
+      {
+        ...request,
+        credential: await resolveGitCredential(db, {
+          projectId: witness.projectId,
+          op: "fetch",
+          actor: opts.actor,
+        }),
+      },
+      { lockOwners },
+    );
+    return {
+      warning: fetchRepoResultSchema.safeParse(ack.result).data?.warnings?.[0],
+      credential: null,
+    };
   } catch (error) {
     if (error instanceof ProjectRepositoryMismatchError) throw conflict(error);
     if (error instanceof CoverageChangedError)
@@ -331,7 +352,7 @@ export async function requestGitFetch(
 ) {
   const requestId = opts.requestId ?? crypto.randomUUID();
   const target = await prepare(db, opts.project, opts.task, opts.userId ?? null, requestId);
-  const warning = await fetchTarget(db, target, {
+  const { warning } = await fetchTarget(db, target, {
     actor: opts.userId ? { userId: opts.userId } : null,
     requestId,
   });
@@ -443,7 +464,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       );
     throw error;
   }
-  const warning = localGoal
+  const fetched = localGoal
     ? undefined
     : await fetchTarget(db, target, {
         actor: { userId },
@@ -451,6 +472,8 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
         branch: normalizedBranch,
         deferReconcile: true,
       });
+  const warning = fetched?.warning;
+  const credentials = fetched?.credential ? [fetched.credential] : [];
   const persistedBase =
     amend && target.selected.kind === "pinned" ? normalizedBranch : opts.proposedBaseBranch;
   const text = formatBrowserGitSyncInstruction(mode, normalizedBranch, localGoal !== null);
@@ -467,7 +490,9 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       entitySources: ["tasks", "agents", "task_effects", "pending_agent_inputs"],
       signals: [{ tag: "taskChanged" }],
       beforeTaskLock: async (tx) => {
-        await target.runtime.authority.assertHeld(tx);
+        await lockExecutionCredentialCoverage(tx, project.accountId, credentials, async () => {
+          await target.runtime.authority.assertHeld(tx);
+        });
         if (!(await lockRuntimeReachabilityForProject(tx, target.runtime.runtimeId, project.id)))
           throw conflict();
         if (!(await lockProjectRow(tx, project.id, "share"))) throw conflict();
@@ -506,8 +531,11 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       let current;
       try {
         current = await readLockedOwner(tx, target.witness, true);
+        await assertExecutionCredentialFences(tx, credentials);
       } catch (error) {
         if (error instanceof ProjectRepositoryMismatchError) throw conflict(error);
+        if (error instanceof CoverageChangedError || error instanceof GitProviderError)
+          throw precondition("Repository access changed; retry the request.", error);
         throw error;
       }
       const { coord } = current;
