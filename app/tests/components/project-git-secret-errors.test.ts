@@ -1796,6 +1796,45 @@ describe("project remotes contract", () => {
       expect(jsxNodes(form.view()).some((node) => node.type === RemoteSurfacesRetry)).toBe(false);
     });
 
+    it("asks to verify again after an uncertain probe, and calls only a sent create unconfirmed", async () => {
+      const repository = {
+        repoUrl: COVERED_URL,
+        connection: { kind: "github_app" as const, integrationId: "int-app" },
+      };
+      mocks.remotes.probeOnboarding.mockRejectedValueOnce(
+        trpcFailure("INTERNAL_SERVER_ERROR", "boom"),
+      );
+      const form = mountOnboarding(repository);
+      submit(form.view());
+      const notice = await vi.waitFor(() => {
+        const found = jsxNodes<{
+          testId?: string;
+          failure?: { message?: string };
+          children?: ReactNode;
+        }>(form.view()).find((node) => node.props.testId === "new-project-verification-error");
+        if (!found) throw new Error("Verification notice missing");
+        return found;
+      });
+      expect(notice.props.failure?.message).toBe("Couldn't verify the repository. Try again.");
+      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
+      expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(false);
+
+      mocks.remotes.probeOnboarding.mockResolvedValueOnce(PREVIEW);
+      mocks.remotes.createOnboarding.mockRejectedValueOnce(
+        trpcFailure("INTERNAL_SERVER_ERROR", "boom"),
+      );
+      submit(form.view());
+      await vi.waitFor(() => {
+        expect(hasTestId(form.view(), "new-project-unconfirmed")).toBe(true);
+      });
+      expect(mocks.remotes.createOnboarding).toHaveBeenCalledOnce();
+      expect(
+        jsxNodes<{ testId?: string; children?: ReactNode }>(form.view()).some(
+          (node) => node.props.testId === "new-project-verification-error",
+        ),
+      ).toBe(false);
+    });
+
     it("stops on a refused flush without probing or creating", async () => {
       const form = mountOnboarding(
         { repoUrl: COVERED_URL, connection: { kind: "pat" }, gitToken: token },

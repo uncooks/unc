@@ -462,6 +462,8 @@ export function ProjectCreateForm({
     }
     const gitToken = repository?.connection?.kind === "pat" ? repository.gitToken : undefined;
     onCreatingChange?.(true);
+    // Only a create that was sent can be unconfirmed; before it, the repository was not verified.
+    let createSent = false;
     try {
       let preview;
       if (url) {
@@ -475,6 +477,7 @@ export function ProjectCreateForm({
         });
       }
       await fence.ensure();
+      createSent = true;
       const p = await utils.client.projectRemotes.createOnboarding.mutate({
         accountId,
         slug: slugValue,
@@ -501,9 +504,11 @@ export function ProjectCreateForm({
       if (error instanceof StaleRepositoryFormError) return;
       const verdict = verificationFailure(error);
       if (verdict.kind === "runtime") verification.setFailure({ kind: "runtime" });
-      // Setup may have completed: the refreshed status leaves onboarding or keeps the draft.
-      else if (verdict.kind === "uncertain") setUnconfirmed(true);
-      else fail(error);
+      else if (verdict.kind === "uncertain") {
+        // Setup may have completed: the refreshed status leaves onboarding or keeps the draft.
+        if (createSent) setUnconfirmed(true);
+        else verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
+      } else fail(error);
     } finally {
       onCreatingChange?.(false);
     }
