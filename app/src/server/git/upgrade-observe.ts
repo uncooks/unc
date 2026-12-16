@@ -8,6 +8,7 @@ import {
   gitPatConfigSchema,
   gitPatCoverageSchema,
 } from "@/server/db/json-types";
+import { isRetryableDbError } from "@/server/db/error";
 import type { AppDb } from "@/server/db/client";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "../kbs/secrets-store";
 import type { RepositoryObservation, RuntimeCommandBody } from "../runtime/protocol";
@@ -106,7 +107,11 @@ async function activeScan(tx: Tx, run: string, attempt: string) {
   const { c, live } = await lockedEvidence(tx);
   const p = c.pending.find((a) => a.attempt === attempt);
   const o = live.observers.find((a) => a.id === p?.id);
-  requireEvidence(c.run === run && p?.admitted && !p.replaced && o, "stale scan", "observer");
+  requireEvidence(
+    c.run === run && p?.admitted && !p.replaced && !p.reply && o,
+    "stale scan",
+    "observer",
+  );
   const auth = await credential(tx, o);
   requireEvidence(p.until > (await observerClock(tx)), "expired scan", "observer");
   return { o, auth, c, p };
@@ -170,6 +175,9 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
   const at = await observerClock(tx);
   if (c.signing && c.signing.until > at && (!c.signing.complete || c.signing.complete + 5000 > at))
     return;
+  // Retry durable replies under the original inventory fence before any
+  // takeover or drain. Only the original start and deadline can earn credit.
+  for (const p of c.pending) if (p.reply) applyReply(c, p, p.reply, at);
   for (const p of c.pending) if (p.armed && p.drain <= at) lose(c, p);
   c.pending = c.pending.filter((p) => (p.armed ? p.drain > at : !p.replaced && p.until > at));
   if (
@@ -415,61 +423,27 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
   return { rows, accounted, complete, deadline };
 }
 
-// Accounting and contradictions commit together. Only the current reservation
-// may earn credit; replaced replies can still add a veto before handoff.
-async function settle(
-  tx: Tx,
-  { p, o, run, uses, watched, base: reservedBase }: Reservation,
-  result: Awaited<ReturnType<typeof collect>>,
-) {
-  await serializeUpgrade(tx);
-  // An accounted refusal has neither observations to merge nor evidence to
-  // credit. Retire only this waiter even while inventory locks are unavailable.
-  if (result.accounted && !result.complete && result.rows.length === 0) {
-    const c = await checkpoint(tx, reservedBase);
-    const pending = c.pending.find((s) => s.id === p.id && s.attempt === p.attempt);
-    if (!pending || c.run !== run) return;
-    c.pending = c.pending.filter((s) => s !== pending);
-    await saveCheckpoint(tx, c);
-    return;
-  }
-  const base = await checkUpgrade(tx);
-  const c = await checkpoint(tx, base);
-  const live = await observerInventory(tx, true);
-  const current = live.observers.find((a) => a.id === p.id);
-  requireEvidence(
-    current &&
-      current.binding === o.binding &&
-      current.generation === o.generation &&
-      hash(current.candidates) === hash(o.candidates),
-    "observer changed",
-    p.id,
-  );
+type Reply = NonNullable<ScanAttempt["reply"]>;
+
+function applyReply(c: Clearance, p: ScanAttempt, result: Reply, at: number) {
   const scan = c.scans.find((s) => s.id === p.id);
-  const pending = c.pending.find((s) => s.attempt === p.attempt);
-  if (!pending || !scan || c.run !== run) return;
-  const at = await observerClock(tx);
-  const seen: string[] = [];
-  for (const route of watched) {
-    for (const row of result.rows) {
-      if (!matchesRepositoryRoute(route, row)) continue;
-      if (route.forgeRepoId !== row.repoId) {
-        if (!scan.conflicts.includes(route.id)) scan.conflicts.push(route.id);
-        scan.proof = null;
-        c.signing = null;
-      } else seen.push(route.id);
-    }
+  requireEvidence(scan, "missing duty", p.id);
+  const { seen, conflicts } = result;
+  if (conflicts.length) {
+    scan.conflicts = [...new Set([...scan.conflicts, ...conflicts])];
+    scan.proof = null;
+    c.signing = null;
   }
-  if (pending.armed && (!result.accounted || at >= p.drain)) lose(c, pending);
+  if (p.armed && !result.accounted) lose(c, p);
   const latest = c.pending.filter((s) => s.id === p.id).at(-1)?.attempt === p.attempt;
   c.pending = c.pending.filter((s) => s.attempt !== p.attempt);
   if (
     latest &&
-    pending.armed &&
-    !pending.replaced &&
+    p.armed &&
+    !p.replaced &&
     result.accounted &&
     result.complete &&
-    uses.every((u) => seen.includes(u.route)) &&
+    c.inventory.uses.every((u) => u.id !== p.id || seen.includes(u.route)) &&
     !scan.conflicts.length &&
     at >= p.at &&
     at < p.until &&
@@ -485,7 +459,64 @@ async function settle(
         seen,
       };
   }
-  await saveCheckpoint(tx, c);
+}
+
+// Store only classifications against the frozen routes, never provider bodies.
+async function settle(db: AppDb, job: Reservation, result: Awaited<ReturnType<typeof collect>>) {
+  const { p, o, run, watched } = job;
+  const seen = new Set<string>();
+  const conflicts = new Set<string>();
+  for (const route of watched) {
+    for (const row of result.rows) {
+      if (!matchesRepositoryRoute(route, row)) continue;
+      if (route.forgeRepoId !== row.repoId) conflicts.add(route.id);
+      else seen.add(route.id);
+    }
+  }
+  const empty = result.accounted && !result.rows.length;
+  const commit = (defer: boolean) =>
+    db.transaction(async (tx) => {
+      await serializeUpgrade(tx);
+      const c = await checkpoint(tx, job.base);
+      const pending = c.pending.find((s) => s.id === p.id && s.attempt === p.attempt);
+      if (!pending || pending.reply || c.run !== run) return;
+      if (empty && (!result.complete || (defer && (await observerClock(tx)) < pending.drain))) {
+        // No rows to merge or proof to publish. A fresh scan can earn credit.
+        c.pending = c.pending.filter((s) => s !== pending);
+        return saveCheckpoint(tx, c);
+      }
+      if (!defer) {
+        const base = await checkUpgrade(tx);
+        const live = await observerInventory(tx, true);
+        const current = live.observers.find((a) => a.id === p.id);
+        requireEvidence(
+          hash(base) === c.baseline &&
+            current &&
+            current.binding === o.binding &&
+            current.generation === o.generation &&
+            hash(current.candidates) === hash(o.candidates),
+          "observer changed",
+          p.id,
+        );
+      }
+      const at = await observerClock(tx);
+      const reply = {
+        seen: [...seen],
+        conflicts: [...conflicts],
+        complete: result.complete,
+        accounted: result.accounted && at < p.drain,
+        deadline: result.deadline,
+      };
+      if (defer) pending.reply = reply;
+      else applyReply(c, pending, reply, at);
+      await saveCheckpoint(tx, c);
+    });
+  try {
+    await commit(false);
+  } catch (error) {
+    if (!isRetryableDbError(error, new Set(["55P03"]))) throw error;
+    await commit(true);
+  }
 }
 
 export async function scanObserver(db: AppDb, id: string, renew: boolean) {
@@ -497,7 +528,7 @@ export async function scanObserver(db: AppDb, id: string, renew: boolean) {
     job.auth.provider === "git_pat"
       ? read()
       : withUpgradeRead(db, job.base, job.p.until, read, job.p)
-  ).then((r) => db.transaction((tx) => settle(tx, job, r)));
+  ).then((r) => settle(db, job, r));
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([

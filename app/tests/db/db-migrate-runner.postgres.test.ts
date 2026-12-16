@@ -1100,6 +1100,7 @@ describePostgres("migration runner", () => {
     "restart lookup",
     "restart mint",
     "restart inventory",
+    "empty settlement",
   ])(
     "accounts for an ungranted App route at transport dispatch: %s",
     async (mode) => {
@@ -1180,6 +1181,12 @@ describePostgres("migration runner", () => {
           interrupted = await journal();
           return { statusCode: 403, data: {} };
         });
+      if (mode === "empty settlement")
+        api.intercept(request).reply(async () => {
+          await client.query("begin");
+          await client.query("lock table project_git_remotes in share update exclusive mode");
+          return { statusCode: 200, data: { repositories: [], total_count: 0 } };
+        });
       if (mode === "lost") api.intercept(request).replyWithError(new Error("lost reply"));
       api.intercept(request).reply(200, { repositories: [], total_count: 0 });
       api
@@ -1246,6 +1253,18 @@ describePostgres("migration runner", () => {
           expect(fake.requests).toHaveLength(0);
           split.mockRestore();
           at += 155000;
+        } else if (mode === "empty settlement") {
+          try {
+            await mounted(db);
+            expect(dispatch).toHaveBeenCalledOnce();
+            const held = await journal();
+            expect(held.pending).toEqual([]);
+            expect(held.scans[0]?.proof).toBeNull();
+            expect(held.scans[0]?.unknown).toEqual([]);
+          } finally {
+            await client.query("rollback");
+          }
+          at += 245000;
         } else if (mode.startsWith("restart ")) {
           await mounted(db);
           // Restore the committed checkpoint captured while the request awaited its reply.

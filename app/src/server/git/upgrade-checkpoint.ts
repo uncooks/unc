@@ -65,6 +65,15 @@ const pending = z.strictObject({
   admitted: z.boolean(),
   armed: z.boolean(),
   replaced: z.boolean(),
+  reply: z
+    .strictObject({
+      seen: ids,
+      conflicts: ids,
+      accounted: z.boolean(),
+      complete: z.boolean(),
+      deadline: z.number(),
+    })
+    .optional(),
   routes: ids,
 });
 const fact = z.strictObject({ key: digest, required: z.boolean(), stamp: z.string() });

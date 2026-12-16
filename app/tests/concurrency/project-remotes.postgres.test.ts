@@ -4388,14 +4388,21 @@ describePostgres("project remote storage", () => {
     120000,
   );
 
-  it.each(["contention", "lost ACK"] as const)(
+  it.each(["contention", "lost ACK", "settlement", "settlement at drain"] as const)(
     "accounts for an automatic GitLab inventory across replica %s",
     (failure) => automaticReconnect(failure),
     120000,
   );
 
   async function automaticReconnect(
-    stall?: "checkpoint" | "gitlabBotCoverage" | "branch_rules" | "contention" | "lost ACK",
+    stall?:
+      | "checkpoint"
+      | "gitlabBotCoverage"
+      | "branch_rules"
+      | "contention"
+      | "lost ACK"
+      | "settlement"
+      | "settlement at drain",
   ) {
     const { db } = first;
     const origin = "http://forge.example:444";
@@ -4474,21 +4481,25 @@ describePostgres("project remote storage", () => {
       const acquired = Promise.withResolvers<boolean>();
       const release = Promise.withResolvers<boolean>();
       let holding: Promise<void> | undefined;
-      const target = stall === "checkpoint" || stall === "contention" ? "gitlabBotCoverage" : stall;
+      const afterSend = stall === "settlement" || stall === "settlement at drain";
+      const target =
+        afterSend || stall === "checkpoint" || stall === "contention" ? "gitlabBotCoverage" : stall;
       const replica = await activationReplica(
         {},
         stall === "lost ACK" ? "dropped reply" : undefined,
         effective,
         async (op, dispatch) => {
           if (blocked || op.type !== target) return dispatch();
-          if (stall === "contention") {
+          if (stall === "contention" || afterSend) {
+            if (afterSend) await dispatch();
             holding = blocker.db.transaction(async (tx) => {
               await tx.execute(sql`lock table project_git_remotes in share update exclusive mode`);
               acquired.resolve(true);
               await release.promise;
             });
             blocked = await Promise.race([acquired.promise, holding.then(() => false)]);
-            return dispatch();
+            if (!afterSend) await dispatch();
+            return;
           }
           const { operation } = await blocker.db.transaction(async (tx) => {
             if (stall === "checkpoint") await serializeUpgrade(tx);
@@ -4507,7 +4518,16 @@ describePostgres("project remote storage", () => {
         replica.setRule(false);
         try {
           await replica.scan(start);
-          if (stall === "contention") {
+          if (afterSend) {
+            const held = await db.transaction((tx) => checkpoint(tx, baseline));
+            expect(held.pending[0]?.reply).toMatchObject({
+              accounted: true,
+              complete: true,
+              seen: [remote.id],
+            });
+            expect(held.scans[0]?.proof).toBeNull();
+            now = startAt + (stall === "settlement at drain" ? 275000 : 15000);
+          } else if (stall === "contention") {
             const held = await db.transaction((tx) => checkpoint(tx, baseline));
             expect(held.pending).toEqual([]);
             now = startAt + 275000;
@@ -4529,7 +4549,7 @@ describePostgres("project remote storage", () => {
         if (stall) {
           expect(blocked).toBe(true);
           expect(replica.ops.map((o) => o.type)).toEqual(
-            target === "gitlabBotCoverage"
+            target === "gitlabBotCoverage" && !afterSend
               ? ["gitlabBotIdentity"]
               : ["gitlabBotIdentity", "gitlabBotCoverage"],
           );
@@ -4537,7 +4557,7 @@ describePostgres("project remote storage", () => {
           const held = await db.transaction((tx) => checkpoint(tx, baseline));
           expect(baseline.observers[0]?.routes).toContain(sibling.id);
           expect(held.scans[0]?.unknown).toEqual([]);
-          replica.ops.length = 0;
+          if (stall !== "settlement") replica.ops.length = 0;
           await replica.scan(start);
         }
         expect(replica.ops.map((o) => o.type)).toEqual([
@@ -4546,6 +4566,10 @@ describePostgres("project remote storage", () => {
           "branch_rules",
         ]);
         expect(replica.signingUrls).toEqual([effective]);
+        if (stall === "settlement") {
+          const settled = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(settled.scans[0]?.proof).toMatchObject({ at: startAt, until: startAt + 120000 });
+        }
         expect(await proof()).not.toBeNull();
         expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", "127.0.0.1")).toBe(false);
         expect(runtimeConnections.readyRuntimeSessions()).toHaveLength(0);
