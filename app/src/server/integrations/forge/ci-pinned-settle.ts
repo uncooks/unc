@@ -1,5 +1,9 @@
-import { readCiRun } from "@/lib/ci-status";
-import { acceptsCiProgress, withWebhookCiRunUpdate } from "./artifact-state";
+import { isCiRefDataKey, readCiRun } from "@/lib/ci-status";
+import {
+  updateWebhookArtifactInTransaction,
+  acceptsCiProgress,
+  withWebhookCiRunUpdate,
+} from "./artifact-state";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
@@ -10,6 +14,8 @@ import type { CommitChecks } from "@/server/git/provider-types";
 import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
 import type { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
+import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { abandonBlob } from "@/server/storage/blobs";
@@ -27,7 +33,7 @@ import { cancelledCiNames, formatCiUploadRefs } from "./ci-diagnostics";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
-import { pinnedSource } from "./ci-pinned-owners";
+import { pinnedSource, pinnedRequests } from "./ci-pinned-owners";
 import {
   type collectCiInventory,
   CI_PENDING_SAFETY_MS,
@@ -51,6 +57,8 @@ export type PinnedCiReceiptWriter = (
     occurrenceId: string;
     payload: z.output<typeof forgeCiPayloadSchema>;
     logOwnerTaskId: string | null;
+    owners: Claim["owners"];
+    mr?: number;
   },
 ) => Promise<boolean>;
 
@@ -63,6 +71,7 @@ async function receipt(
   newEpisode: boolean,
   logs: Logs | null,
   write: PinnedCiReceiptWriter,
+  scope?: { mr: number; start: number },
 ) {
   const { row, owners, reader } = claim;
   const owner = owners.length === 1 ? owners[0] : null;
@@ -103,7 +112,7 @@ async function receipt(
       headStateId: row.id,
       generation,
       attempts,
-      ...(!newEpisode && { episodeStart: await pinnedEpisodeStart(tx, row) }),
+      ...(!newEpisode && { episodeStart: scope?.start ?? (await pinnedEpisodeStart(tx, row)) }),
     },
     failureSummary:
       logs?.summary ??
@@ -113,7 +122,7 @@ async function receipt(
     ...(logs?.summaryFormat ? { failureSummaryFormat: logs.summaryFormat } : {}),
     uploadRefs: formatCiUploadRefs(logs?.staged ?? []),
   });
-  const occurrenceId = ciOutcomeOccurrenceId(row, generation);
+  const occurrenceId = ciOutcomeOccurrenceId(row, generation) + (scope ? ":mr:" + scope.mr : "");
   const { accountId, provider } = row;
   if (
     !(await write(tx, {
@@ -121,6 +130,8 @@ async function receipt(
       provider,
       occurrenceId,
       payload: structuredClone(payload),
+      owners,
+      mr: scope?.mr,
       logOwnerTaskId: logs && owner ? owner.taskId : null,
     }))
   )
@@ -201,6 +212,70 @@ async function apply(
   return result;
 }
 
+/** Zero is the branch-only scope. MR numbers are positive. */
+function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, Inventory>) {
+  const { row, owners } = claim;
+  const groups = new Map<number, Claim["owners"]>();
+  for (const owner of owners) {
+    const d = owner.attempt?.designation;
+    const numbers = d
+      ? [d.providerPullRequestNumber]
+      : pinnedRequests(owner).flatMap((r) => (r.prNumber ? [r.prNumber] : []));
+    for (const number of new Set(numbers.length ? numbers : [0]))
+      groups.set(number, [...(groups.get(number) ?? []), owner]);
+    for (const request of pinnedRequests(owner))
+      if (request.prNumber && !groups.has(request.prNumber)) groups.set(request.prNumber, []);
+  }
+  return [...groups].map(([mr, recipients]) => {
+    const pipelineId = byMr.get(mr)?.mrPipelineId ?? null;
+    const ids = new Set(read.commonPipelineIds);
+    if (pipelineId) ids.add(pipelineId);
+    const items = read.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
+    const sample: Inventory = {
+      ...read,
+      items,
+      settlements: read.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
+      failedJobs: read.failedJobs.filter((j) =>
+        items.some((i) => i.kind === "job" && i.id === j.jobId),
+      ),
+    };
+    const status = items.length ? aggregateCiOutcome(items) : ("empty" as const);
+    const coveredMrId = owners.flatMap(pinnedRequests).find((r) => r.prNumber === mr)
+      ?.refData.providerId;
+    const prev = row.prWitnesses.find((w) => w.prNumber === mr && w.coveredMrId === coveredMrId);
+    const terminal =
+      status === "passed" || status === "failed" || status === "cancelled" ? status : null;
+    const fingerprint = terminal
+      ? ciGenerationFingerprint(terminal, items)
+      : status === "empty"
+        ? "empty"
+        : prev?.fingerprint;
+    const fresh = !prev?.episodeStart || fingerprint !== prev.fingerprint;
+    const start = fresh ? row.generation + 1 : (prev.episodeStart ?? row.generation + 1);
+    const pending = recipients.some((o) =>
+      row.pendingAttempts.some((a) => isDeepStrictEqual(a, o.attempt?.link)),
+    );
+    return {
+      mr,
+      recipients,
+      sample,
+      terminal,
+      fresh,
+      start,
+      pending,
+      witness: {
+        prNumber: mr,
+        pipelineSha: null,
+        pipelineId,
+        coveredMrId: typeof coveredMrId === "string" ? coveredMrId : undefined,
+        status,
+        episodeStart: start,
+        fingerprint,
+      },
+    };
+  });
+}
+
 export async function settlePinnedCi(
   db: AppDb,
   claim: Claim,
@@ -220,28 +295,54 @@ export async function settlePinnedCi(
     read.status === "ok" &&
     (await settledGeneration(db, { ...row, pendingAttempts: [] }, terminal, read)) !==
       row.generation;
-  const changed = newEpisode || pendingAttempts.length > 0;
+  const scopes =
+    row.provider === "gitlab" && read.status === "ok" ? gitlabScopes(claim, read, byMr) : null;
+  const changed =
+    newEpisode || pendingAttempts.length > 0 || !!scopes?.some((s) => s.fresh && s.terminal);
   const generation = row.generation + 1;
+  // Only an exact sibling sample can disprove a retained union watermark.
+  const inherited = (artifact: Claim["owners"][number]["prs"][number]) => {
+    const id = readCiRun(artifact.refData)?.pipelineId;
+    const target = artifact.prNumber;
+    if (
+      !id ||
+      !target ||
+      row.provider !== "gitlab" ||
+      !byMr.has(target) ||
+      row.prWitnesses.some((w) => w.prNumber === target && w.pipelineId === String(id))
+    )
+      return false;
+    return (
+      byMr.get(target)?.mrPipelineId !== String(id) &&
+      [...byMr].some(([n, s]) => n !== target && s.mrPipelineId === String(id))
+    );
+  };
   const lags = (current: Claim["owners"]) =>
     read.status === "ok" &&
-    current.some((o) =>
-      o.prs.some((a) => {
-        if (row.provider === "github") return inventoryLagsProgress(a.refData, read, row.provider);
-        const sample = byMr.get(a.prNumber ?? 0);
-        const observed = readCiRun(a.refData)?.pipelineId;
-        return (
-          !sample ||
-          (observed !== undefined &&
-            (!sample.mrPipelineId || Number(sample.mrPipelineId) < observed)) ||
-          sample.settlements.some((s) => !acceptsCiProgress(a.refData, s.progress, true))
-        );
-      }),
-    );
+    (current.some(
+      (o) => row.provider === "gitlab" && pinnedRequests(o).some((r) => !byMr.has(r.prNumber ?? 0)),
+    ) ||
+      current.some((o) =>
+        o.prs.some((a) => {
+          if (row.provider === "github")
+            return inventoryLagsProgress(a.refData, read, row.provider);
+          if (inherited(a)) return false;
+          const sample = byMr.get(a.prNumber ?? 0);
+          const observed = readCiRun(a.refData)?.pipelineId;
+          return (
+            !sample ||
+            (observed !== undefined &&
+              (!sample.mrPipelineId || Number(sample.mrPipelineId) < observed)) ||
+            sample.settlements.some((s) => !acceptsCiProgress(a.refData, s.progress, true))
+          );
+        }),
+      ));
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
     newEpisode &&
     outcome === "failed" &&
     owners.length === 1 &&
+    (!scopes || (scopes.length === 1 && scopes[0]?.terminal === "failed")) &&
     (await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       return !lags((await assertCiRead(tx, reader, fence)).owners);
@@ -254,6 +355,27 @@ export async function settlePinnedCi(
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence);
       const lag = lags(current.owners);
+      if (!lag && read.status === "ok") {
+        for (const owner of current.owners)
+          for (const artifact of owner.prs) {
+            if (!inherited(artifact)) continue;
+            const previous = artifact.refData;
+            const retained = Object.entries(previous).filter(([k]) => isCiRefDataKey(k));
+            const clean = {
+              ...Object.fromEntries(Object.entries(previous).filter(([k]) => !isCiRefDataKey(k))),
+              displacedCi: { headSha: row.headSha, evidence: Object.fromEntries(retained) },
+            };
+            await updateWebhookArtifactInTransaction(
+              tx,
+              artifact,
+              "scope-mr-progress",
+              () => clean,
+              undefined,
+              pinnedSource(owner.pin),
+            );
+            artifact.refData = clean;
+          }
+      }
       const deferred = row.pendingAttempts.filter((link) =>
         current.deferred.some((other) => isDeepStrictEqual(other, link)),
       );
@@ -271,8 +393,26 @@ export async function settlePinnedCi(
           ? await apply(tx, { ...claim, owners: current.owners }, read, byMr, !!terminal)
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";
-      if (settled && changed)
-        await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write);
+      const scopedSettlement = !lag && scopes?.some((s) => s.terminal && (s.fresh || s.pending));
+      if ((settled || scopedSettlement) && changed) {
+        if (scopes) {
+          for (const scope of scopes) {
+            if (scope.terminal && scope.recipients.length && (scope.fresh || scope.pending))
+              await receipt(
+                tx,
+                { ...claim, owners: scope.recipients },
+                scope.sample,
+                scope.terminal,
+                generation,
+                scope.fresh,
+                logs,
+                write,
+                scope,
+              );
+          }
+        } else if (terminal && read.status === "ok")
+          await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write);
+      }
       const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pinned aggregate, exact artifact changes and terminal receipt share this transaction.
       await tx
@@ -284,26 +424,25 @@ export async function settlePinnedCi(
             ? []
             : settled || status === "empty"
               ? deferred
-              : [...pendingAttempts, ...deferred],
-          // Replace, never accumulate, the exact MR set behind this inventory.
+              : [
+                  ...pendingAttempts.filter(
+                    (link) =>
+                      lag ||
+                      !scopes?.some(
+                        (s) =>
+                          (s.terminal !== null || s.witness.status === "empty") &&
+                          s.recipients.some((o) => isDeepStrictEqual(link, o.attempt?.link)),
+                      ),
+                  ),
+                  ...deferred,
+                ],
+          ...(scopedSettlement ? { generation } : {}),
           ...(row.provider === "gitlab"
             ? {
                 prWitnesses:
-                  read.status === "ok" && !lag
-                    ? current.owners.flatMap((o) =>
-                        o.prs.flatMap((a) =>
-                          a.prNumber && typeof a.refData.providerId === "string"
-                            ? [
-                                {
-                                  prNumber: a.prNumber,
-                                  pipelineSha: null,
-                                  coveredMrId: a.refData.providerId,
-                                },
-                              ]
-                            : [],
-                        ),
-                      )
-                    : [],
+                  scopes && !lag
+                    ? scopes.map((s) => s.witness)
+                    : row.prWitnesses.filter((w) => !!w.episodeStart),
               }
             : {}),
           settledDemand: false,
@@ -317,6 +456,10 @@ export async function settlePinnedCi(
             : {}),
         })
         .where(eq(heads.id, row.id));
+      for (const owner of current.owners) {
+        await declareTaskEntitySources(tx, owner.taskId, ["forge_ci_head_states"]);
+        if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
+      }
       let next: DueWorkOutcome = { next: null };
       if (lag || (empty && row.terminalDemand) || status === "pending") {
         const key = lag

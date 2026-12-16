@@ -310,7 +310,7 @@ export async function collectCiInventory(
   row: ForgeCiHeadState,
   provider: Awaited<ReturnType<typeof prepareForgeRuntimeProvider>>,
   numbers: number[],
-  pinned?: (typeof artifacts.$inferSelect)[],
+  pinned?: ReturnType<typeof import("./ci-pinned-owners").pinnedRequests>,
 ): Promise<{ inventory: CommitChecks; byMr: ReadonlyMap<number, InventoryRead> }> {
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
@@ -399,12 +399,42 @@ export async function collectCiInventory(
       unknown = true;
       continue;
     }
+    if (pinned && row.provider === "gitlab") {
+      const common = read.commonPipelineIds;
+      const parents = new Set(
+        read.items.filter((i) => i.kind === "pipeline" && i.id === i.pipelineId).map((i) => i.id),
+      );
+      const allowed = new Set([
+        ...(common ?? []),
+        ...(mr && read.mrPipelineId ? [read.mrPipelineId] : []),
+      ]);
+      if (
+        !common ||
+        (mr ? read.mrPipelineId === undefined : read.mrPipelineId !== undefined) ||
+        [...allowed].some((id) => !parents.has(id)) ||
+        read.items.some(
+          (i) =>
+            !i.pipelineId ||
+            !allowed.has(i.pipelineId) ||
+            !["pipeline", "job", "bridge"].includes(i.kind),
+        ) ||
+        read.settlements.some((s) => !allowed.has(String(s.progress?.pipelineId))) ||
+        read.failedJobs.some(
+          (job) => !read.items.some((i) => i.kind === "job" && i.id === job.jobId),
+        )
+      ) {
+        return { inventory: { status: "unknown" }, byMr: new Map() };
+      }
+    }
     if (mr && pinned) {
       // Keep the full read for the SHA outcome. Only the bound MR head may
       // advance this artifact; absence of proof leaves the MR unsampled.
       const id = read.mrPipelineId;
-      const items = read.items.filter((item) => item.kind === "pipeline" && item.id === id);
-      if (id === null || (items.length === 1 && Number.isSafeInteger(Number(id)))) {
+      const items = read.items.filter((item) => item.pipelineId === id);
+      if (
+        id === null ||
+        (items.some((i) => i.kind === "pipeline") && Number.isSafeInteger(Number(id)))
+      ) {
         byMr.set(mr.number, {
           status: "ok",
           items,
@@ -413,7 +443,9 @@ export async function collectCiInventory(
             id === null
               ? []
               : read.settlements.filter((s) => s.progress?.pipelineId === Number(id)),
-          failedJobs: [],
+          failedJobs: read.failedJobs.filter((j) =>
+            items.some((i) => i.kind === "job" && i.id === j.jobId),
+          ),
         });
       }
     }
@@ -433,6 +465,7 @@ export async function collectCiInventory(
   }
   const inventory: InventoryRead = {
     status: "ok",
+    commonPipelineIds: [...new Set(reads.flatMap((r) => r.commonPipelineIds ?? []))],
     items: [...items.values()],
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],

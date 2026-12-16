@@ -8,7 +8,12 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
 import { isCurrentCiRead } from "./ci-aggregate";
-import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  pinnedRequests,
+  lockedCiOwners,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import type { ForgeCiHeadState } from "./ci-settle";
 
 export const ciReadFenceSchema = z.strictObject({
@@ -28,7 +33,7 @@ export function ciReadFence(row: ForgeCiHeadState, owners: PinnedOwner[]): CiRea
       taskId,
       pushId,
       attemptId: attempt?.link.attemptId,
-      publicationId: attempt?.designation?.id,
+      publication: attempt?.designation,
       artifacts: [...prs, ...branches].map((a) => [
         a.id,
         a.prNumber,
@@ -77,7 +82,7 @@ export async function assertCiRead(
     !isDeepStrictEqual(fence, ciReadFence(row, owners)) ||
     (mr !== undefined &&
       !owners.some((o) =>
-        o.prs.some(
+        pinnedRequests(o).some(
           (a) =>
             a.prNumber === mr &&
             typeof a.refData.providerId === "string" &&

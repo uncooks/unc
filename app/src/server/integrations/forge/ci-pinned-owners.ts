@@ -219,7 +219,10 @@ export interface PinnedOwner {
 /** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
 export function coversPinnedMr(
   head: Pick<typeof forgeCiHeadStates.$inferSelect, "prWitnesses">,
-  artifact: Artifact,
+  artifact: {
+    prNumber: number | null;
+    refData: { providerId?: import("@/lib/json-value").JsonValue };
+  },
 ) {
   return head.prWitnesses.some(
     (w) =>
@@ -230,9 +233,25 @@ export function coversPinnedMr(
   );
 }
 
+/** Read witnesses only. Linked designations never join the artifact owner list. */
+export function pinnedRequests(owner: PinnedOwner) {
+  const requests = owner.prs.map((a) => ({
+    prNumber: a.prNumber,
+    refData: { providerId: a.refData.providerId },
+  }));
+  const d = owner.attempt?.designation;
+  if (owner.linked && d)
+    requests.push({
+      prNumber: d.providerPullRequestNumber,
+      refData: { providerId: d.providerPullRequestId },
+    });
+  return requests;
+}
 export function pinnedMrs(owners: PinnedOwner[]) {
   const numbers = owners.flatMap((o) =>
-    o.pin.provider === "gitlab" ? o.prs.flatMap((a) => (a.prNumber ? [a.prNumber] : [])) : [],
+    o.pin.provider === "gitlab"
+      ? pinnedRequests(o).flatMap((a) => (a.prNumber ? [a.prNumber] : []))
+      : [],
   );
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
@@ -255,6 +274,7 @@ export async function lockedCiOwners(
           : and(
               inArray(tasks.projectId, scope.projectIds),
               sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
+      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha})
       OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
             ),
       ),

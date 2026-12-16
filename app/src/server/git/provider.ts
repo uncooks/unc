@@ -105,7 +105,8 @@ import {
   providerOperationSchema,
   runtimeCommandBodySchema,
   type RuntimeCommandBody,
-  GITLAB_CI_PROOF,
+  PINNED_GITLAB_CI,
+  SCOPED_GITLAB_CI,
   providerOperationCapability,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
@@ -482,13 +483,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         : leaseSignal;
     }
     const pinnedCapability =
-      this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
+      this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? SCOPED_GITLAB_CI : undefined;
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     const forgeCapability =
       this.snapshot.remote && !this.snapshot.ciRead ? remoteForgeReadCapability(op) : undefined;
     const operationCapability = forgeCapability ?? providerOperationCapability(op);
-    const requiredCapabilities =
-      this.snapshot.publication && op.type === "mergePullRequest"
+    const requiredCapabilities = pinnedCapability
+      ? PINNED_GITLAB_CI
+      : this.snapshot.publication && op.type === "mergePullRequest"
         ? [PINNED_PUBLICATION_CAPABILITY, "pinned-merge-v1"]
         : this.snapshot.baseProvision
           ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
@@ -1232,7 +1234,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         expectedRepositoryId: this.expectedRepositoryId(),
         ...input,
         ...(this.snapshot.ciRead && this.snapshot.provider === "gitlab"
-          ? { verifyEmptyCommit: true as const }
+          ? { verifyEmptyCommit: true as const, separatePipelines: true as const }
           : {}),
       },
       providerOpResultSchemas.readCommitChecks,
@@ -2035,6 +2037,7 @@ function checkRemoteOperation(
         op.sha === ci.sha &&
         (anchor.provider !== "gitlab" ||
           (op.verifyEmptyCommit &&
+            op.separatePipelines &&
             (op.pullRequestNumber === undefined) === (op.expectedPullRequestId === undefined)))) ||
         (op.type === "getPullRequestTarget" && anchor.provider === "gitlab") ||
         op.type === "readFailedJobDetails" ||
@@ -2176,7 +2179,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (
               ciRead &&
               anchor.provider === "gitlab" &&
-              !runtimeHasCapability(runtime.id, GITLAB_CI_PROOF)
+              !PINNED_GITLAB_CI.every((c) => runtimeHasCapability(runtime.id, c))
             )
               throw new RuntimeRequiredError();
             const [key] = await tx

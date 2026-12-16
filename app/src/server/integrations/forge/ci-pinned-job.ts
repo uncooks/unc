@@ -18,9 +18,10 @@ import {
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
-import { GITLAB_CI_PROOF } from "@/server/runtime/protocol";
+import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import {
   repositoryRuntimeWaitableSql,
+  repositoryRuntimeNotHeldSql,
   REPOSITORY_RUNTIME_WAIT_MS,
 } from "@/server/runtime/repository-reach";
 import { claimDueRows, completeDueRow, type DueWorkOutcome } from "@/server/scheduler/due-work";
@@ -32,6 +33,7 @@ import {
   ciReaderAuthority,
   coversPinnedMr,
   pinnedMrs,
+  pinnedRequests,
   lockedCiOwners,
   type PinnedOwner,
 } from "./ci-pinned-owners";
@@ -53,7 +55,7 @@ export interface Claim {
 }
 
 async function placeable(tx: Tx, row: ForgeCiHeadState) {
-  const required = row.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
+  const required = row.provider === "gitlab" ? PINNED_GITLAB_CI : undefined;
   const result = await tx.execute<{ ok: boolean }>(
     sql`SELECT ${repositoryRuntimeWaitableSql(sql`${row.accountId}`, undefined, required)} AS ok`,
   );
@@ -97,6 +99,7 @@ async function preflight(
   id: string,
   rearmOnly: boolean,
   now?: Date,
+  refresh = false,
 ): Promise<Claim | null> {
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
@@ -118,18 +121,19 @@ async function preflight(
   // An eligible attempt can still need a receipt even if another project
   // covered its SHA and MR while this owner's credential lacked access.
   const outstanding =
-    !row.retryGaveUpAt &&
-    row.coveredDemandRevision === row.demandRevision &&
-    (row.inventoryStatus === "passed" ||
-      row.inventoryStatus === "failed" ||
-      row.inventoryStatus === "cancelled" ||
-      row.inventoryStatus === "empty") &&
-    owners.some(
-      (o) =>
-        (o.attempt !== null &&
-          row.pendingAttempts.some((link) => isDeepStrictEqual(link, o.attempt?.link))) ||
-        (row.provider === "gitlab" && o.prs.some((a) => !coversPinnedMr(row, a))),
-    );
+    (refresh && !row.retryGaveUpAt && !row.retryNotBefore && owners.length > 0) ||
+    (!row.retryGaveUpAt &&
+      row.coveredDemandRevision === row.demandRevision &&
+      (row.inventoryStatus === "passed" ||
+        row.inventoryStatus === "failed" ||
+        row.inventoryStatus === "cancelled" ||
+        row.inventoryStatus === "empty") &&
+      owners.some(
+        (o) =>
+          (o.attempt !== null &&
+            row.pendingAttempts.some((link) => isDeepStrictEqual(link, o.attempt?.link))) ||
+          (row.provider === "gitlab" && pinnedRequests(o).some((a) => !coversPinnedMr(row, a))),
+      ));
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
   if (!owners.length && liveWitness) {
@@ -194,6 +198,17 @@ async function preflight(
       : {}),
   });
   await gateForgeDueDemand(tx, table, id, undefined, undefined, undefined, operations);
+  if (row.dueAt || parked || outstanding || blocked) {
+    const account = sql`${row.accountId}`;
+    const required = row.provider === "gitlab" ? PINNED_GITLAB_CI : undefined;
+    const wait = await tx.execute<{ held: boolean }>(
+      sql`SELECT ${repositoryRuntimeWaitableSql(account, undefined, required)} AND NOT ${repositoryRuntimeNotHeldSql(account, undefined, true, required)} held`,
+    );
+    if (wait.rows[0]?.held) {
+      await update(tx, id, { eligibleCheckedAt: at });
+      return null;
+    }
+  }
   if (rearmOnly) return null;
   const state = forgeDueClaimStateSql(table, sql`${heads.id}`, now, operations);
   const [claimed] = await claimDueRows(tx, {
@@ -243,7 +258,7 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
             return placeable(tx, row);
           });
           if (!ready) return await waitForRuntime(db, claim);
-          const prs = owners.flatMap((o) => o.prs);
+          const prs = owners.flatMap(pinnedRequests);
           const numbers = pinnedMrs(owners);
           const read = await collectCiInventory(db, row, await client(), numbers, prs);
           return await settlePinnedCi(db, claim, read, client, write);
@@ -298,6 +313,7 @@ async function complete(tx: Tx, { row }: Claim, outcome: DueWorkOutcome) {
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */
 export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
   return {
+    refresh: (id: string) => db.transaction((tx) => preflight(tx, id, true, undefined, true)),
     rearm: (id: string) => db.transaction((tx) => preflight(tx, id, true)),
     claim: (id: string, now?: Date) => db.transaction((tx) => preflight(tx, id, false, now)),
     run: (claim: Claim) => run(db, claim, write),

@@ -44,7 +44,7 @@ async function coveredCi(
   sha: string,
   anchor: Date,
   now: Date,
-  mr?: PinnedOwner["prs"][number],
+  mr?: Parameters<typeof coversPinnedMr>[1],
 ) {
   const [head] = await db
     .select()
@@ -61,10 +61,14 @@ async function coveredCi(
     .for("share");
   if (!head || head.coveredDemandRevision !== head.demandRevision) return false;
   if (mr && !coversPinnedMr(head, mr)) return false;
+  const status = mr
+    ? head.prWitnesses.find(
+        (w) => w.prNumber === mr.prNumber && w.coveredMrId === mr.refData.providerId,
+      )?.status
+    : head.inventoryStatus;
   return (
-    head.inventoryStatus === "passed" ||
-    (head.inventoryStatus === "empty" &&
-      now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
+    status === "passed" ||
+    (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
   );
 }
 

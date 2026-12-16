@@ -11668,7 +11668,17 @@ export const forgeCiHeadStates = pgTable(
       .default([]),
     projectIds: text("project_ids").array().notNull(),
     prWitnesses: jsonb("pr_witnesses")
-      .$type<{ prNumber: number; pipelineSha: string | null }[]>()
+      .$type<
+        {
+          prNumber: number;
+          pipelineSha: string | null;
+          coveredMrId?: string;
+          pipelineId?: string | null;
+          status?: "empty" | "passed" | "failed" | "cancelled" | "unknown" | "pending";
+          episodeStart?: number;
+          fingerprint?: string;
+        }[]
+      >()
       .notNull()
       .default([]),
     observedBranches: jsonb("observed_branches").$type<string[]>().notNull().default([]),

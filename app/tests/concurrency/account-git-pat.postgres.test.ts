@@ -54,7 +54,7 @@ import type { PinnedCiReceiptWriter } from "@/server/integrations/forge/ci-pinne
 import { demandPinnedCi, reconcilePinnedCiDemand } from "@/server/integrations/forge/ci-demand";
 import { readPinnedArtifactCi } from "@/server/integrations/forge/ci-readiness";
 import { readPinnedReviewReadiness } from "@/server/engine/review-readiness";
-import { GITLAB_CI_PROOF } from "@/server/runtime/protocol";
+import { GITLAB_CI_PROOF, SCOPED_GITLAB_CI, PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
   integrationInbox,
@@ -3052,7 +3052,6 @@ describePostgres("account Git PAT authority races", () => {
         settlement: {
           headStateId: f.id,
           generation: 2,
-          episodeStart: 1,
           attempts: [{ taskId: f.taskId, attemptId: original.attemptId }],
         },
       }),
@@ -3431,6 +3430,7 @@ describePostgres("account Git PAT authority races", () => {
       ci_legacy_test_err: "legacy-test",
     });
     expect(await a.ready()).toBe(false);
+    expect(await b.ready()).toBe(true);
     const sibling = await other.pr();
     expect(sibling).toMatchObject({ ciRun: { pipelineId: 14 }, ci_legacy_test: "success" });
     await first.db.update(artifacts).set({ ciReconcileHead: sha }).where(where);
@@ -3455,7 +3455,27 @@ describePostgres("account Git PAT authority races", () => {
       expect(await a.ready()).toBe(true);
       expect(await b.ready()).toBe(true);
       const receipts = await first.db.select().from(integrationInbox);
-      expect(receipts, replay ? "replay" : "transition").toHaveLength(2);
+      expect(receipts, replay ? "replay" : "transition").toHaveLength(3);
+      expect(receipts.map((r) => r.payload)).toContainEqual(
+        expect.objectContaining({
+          outcome: "failed",
+          settlement: {
+            generation: 1,
+            headStateId: first.id,
+            attempts: [{ taskId: first.taskId, attemptId: a.attemptId }],
+          },
+        }),
+      );
+      expect(receipts.map((r) => r.payload)).toContainEqual(
+        expect.objectContaining({
+          outcome: "passed",
+          settlement: {
+            generation: 1,
+            headStateId: first.id,
+            attempts: [{ taskId: other.taskId, attemptId: b.attemptId }],
+          },
+        }),
+      );
       expect(receipts.map((r) => r.payload)).toContainEqual(
         expect.objectContaining({
           outcome: "passed",
@@ -3464,7 +3484,6 @@ describePostgres("account Git PAT authority races", () => {
             headStateId: first.id,
             attempts: expect.arrayContaining([
               { taskId: first.taskId, attemptId: a.attemptId },
-              { taskId: other.taskId, attemptId: b.attemptId },
             ]) as { taskId: string; attemptId: string }[],
           },
         }),
@@ -3836,11 +3855,11 @@ describePostgres("account Git PAT authority races", () => {
     async function connect() {
       const { runtimeId } = await createTestRuntime(db, { accountId });
       await connectTestRuntime(db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, [GITLAB_CI_PROOF]),
+        session: registerStubRuntimeSocket(runtimeId, [...PINNED_GITLAB_CI]),
       });
       await db
         .update(runtimes)
-        .set({ capabilities: [GITLAB_CI_PROOF] })
+        .set({ capabilities: [...PINNED_GITLAB_CI] })
         .where(eq(runtimes.id, runtimeId));
       return runtimeId;
     }
@@ -3930,7 +3949,7 @@ describePostgres("account Git PAT authority races", () => {
       await hooks.after?.();
       let value: object;
       if (cmd.op.type === "getPullRequestTarget") {
-        expect(args[7]).toBe(GITLAB_CI_PROOF);
+        expect(args[7]).toBe(SCOPED_GITLAB_CI);
         if (hooks.denyMr) return { ...ack, result: denied };
         value = {
           id: String(494 + cmd.op.number),
@@ -3952,6 +3971,7 @@ describePostgres("account Git PAT authority races", () => {
       else {
         expect(cmd.op).toMatchObject({ sha, ...(github ? {} : { verifyEmptyCommit: true }) });
         if (!github) {
+          expect(runtimeHasCapability(args[0], SCOPED_GITLAB_CI)).toBe(true);
           expect(runtimeHasCapability(args[0], GITLAB_CI_PROOF)).toBe(true);
           if (cmd.op.type === "readCommitChecks" && cmd.op.pullRequestNumber) {
             mrReads.push(cmd.op.pullRequestNumber);
@@ -3967,6 +3987,31 @@ describePostgres("account Git PAT authority races", () => {
               (cmd.op.type === "readCommitChecks" && cmd.op.expectedPullRequestId
                 ? pipeline(9)
                 : inventory()));
+      }
+      if (
+        !github &&
+        cmd.op.type === "readCommitChecks" &&
+        "items" in value &&
+        Array.isArray(value.items)
+      ) {
+        expect(cmd.op.separatePipelines).toBe(true);
+        const bound = "mrPipelineId" in value ? value.mrPipelineId : undefined;
+        const items = (value.items as { kind: string; id: string }[]).map((i) => ({
+          ...i,
+          kind: "pipeline",
+          pipelineId: i.id,
+        }));
+        value = {
+          ...value,
+          ...(!cmd.op.pullRequestNumber ? { settlements: [] } : {}),
+          items: items.flatMap((i) => [
+            i,
+            ...("conclusion" in i && i.conclusion === "failure"
+              ? [{ ...i, id: "9", kind: "job" }]
+              : []),
+          ]),
+          commonPipelineIds: items.filter((i) => i.id !== bound).map((i) => i.id),
+        };
       }
       return { ...ack, result: "ok" in value ? value : { ok: true, value } };
     });

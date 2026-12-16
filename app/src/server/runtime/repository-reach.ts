@@ -37,7 +37,10 @@ import {
   taskRepositoryExecutionEnabled,
   taskRepositoryLaunchAllowedSql,
 } from "@/server/git/task-repository";
-import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
+import {
+  PINNED_GITLAB_CI,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+} from "@/server/runtime/protocol";
 
 /**
  * Repository reach: socket-free work that reaches the forge picks its runtime
@@ -596,6 +599,7 @@ export function runtimeRepositoryDemandSql(
   runtimeId: string | SQL,
   now?: Date | SQL,
   mode: "exact" | "candidate" = "exact",
+  pinnedCi = false,
 ): SQL {
   const candidate = mode === "candidate";
   const clock = clockSql(now);
@@ -603,7 +607,7 @@ export function runtimeRepositoryDemandSql(
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
     SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
-      ${provisionCapability ? sql`reach_rt.capabilities,` : sql``}
+      ${pinnedCi || provisionCapability ? sql`reach_rt.capabilities,` : sql``}
       ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
       WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
     WHERE live OR asleep)`;
@@ -620,6 +624,7 @@ export function runtimeRepositoryDemandSql(
     account: SQL,
     pin: SQL | null,
     extra: SQL = sql`true`,
+    required?: SQL,
   ) => {
     const ranges = dueRowRanges(table, due, clock);
     if (candidate) {
@@ -636,7 +641,7 @@ export function runtimeRepositoryDemandSql(
     }
     return sql`EXISTS (SELECT 1 FROM ${sql.raw(table)} WHERE ${extra}
       AND (${ranges[0]} OR ${ranges[1]})
-      AND ${dueRowEligibleSql(table, due.retryNotBefore, now)} AND ${serves(account, pin)})`;
+      AND ${dueRowEligibleSql(table, due.retryNotBefore, now)} AND ${serves(account, pin, required)})`;
   };
   // Inline the common owner policy into each independently indexed EXISTS.
   // This lets the planner cost each ready range together with its owner lookup.
@@ -739,6 +744,9 @@ export function runtimeRepositoryDemandSql(
       accounts.forgeCiHead,
       null,
       forgeCiHeadCheckedSql(now),
+      pinnedCi
+        ? sql`(CASE WHEN forge_ci_head_states.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`
+        : undefined,
     )}
     OR ${rowArm("forge_tag_confirmations", STANDARD_DUE, accounts.forgeTagConfirmation, null)}
     OR EXISTS (SELECT 1 FROM ${cleanupRows}

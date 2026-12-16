@@ -1002,6 +1002,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("readCommitChecks"),
       verifyEmptyCommit: z.literal(true).optional(),
+      separatePipelines: z.literal(true).optional(),
       expectedPullRequestId: forgeWireIdSchema.optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
@@ -1083,9 +1084,12 @@ export function repositoryHookCapability(op: ProviderOperation) {
 }
 
 export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
+export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v3";
+export const PINNED_GITLAB_CI = [GITLAB_CI_PROOF, SCOPED_GITLAB_CI] as const;
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
   if (op.type === "mergePullRequest" && op.expectedRepositoryId) return "pinned-merge-v1";
+  if (op.type === "readCommitChecks" && op.separatePipelines) return SCOPED_GITLAB_CI;
   if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
   const hook = repositoryHookCapability(op);
   if (hook) return hook;
@@ -1217,6 +1221,7 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
+      commonPipelineIds: z.array(forgeWireIdSchema).optional(),
       /** Bound GitLab MR only: null proves that the MR has no head pipeline. */
       mrPipelineId: z
         .string()
@@ -1227,6 +1232,7 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
         z
           .object({
             kind: z.enum(["suite", "run", "workflow_run", "status", "pipeline", "job", "bridge"]),
+            pipelineId: forgeWireIdSchema.optional(),
             id: z.string(),
             attempt: z.number().int().nullable(),
             name: z.string().max(256),

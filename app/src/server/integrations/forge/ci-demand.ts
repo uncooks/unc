@@ -162,7 +162,7 @@ export async function mergeCiHeadDemand(
   const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
   if (input.prNumber)
     witnesses.push(
-      replay && witness
+      (lane === "pinned" || replay) && witness
         ? witness
         : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
     );
@@ -233,7 +233,9 @@ async function hasSettledAttempt(
   lane: "scalar" | "pinned",
 ): Promise<boolean> {
   if (current.generation === 0) return false;
-  const start = lane === "pinned" ? await pinnedEpisodeStart(tx, current) : current.generation;
+  const scoped = lane === "pinned" && current.provider === "gitlab";
+  const start =
+    lane === "pinned" && !scoped ? await pinnedEpisodeStart(tx, current) : current.generation;
   const rows = await tx
     .select({ payload: integrationInbox.payload, occurrenceId: integrationInbox.occurrenceId })
     .from(integrationInbox)
@@ -256,6 +258,17 @@ async function hasSettledAttempt(
   return rows.some(({ payload, occurrenceId }) => {
     const result = forgeCiPayloadSchema.safeParse(payload);
     const mark = result.data?.settlement;
+    if (scoped && mark)
+      return (
+        mark.headStateId === current.id &&
+        mark.generation <= current.generation &&
+        current.prWitnesses.some(
+          (w) =>
+            w.episodeStart &&
+            w.episodeStart <= mark.generation &&
+            occurrenceId === ciOutcomeOccurrenceId(current, mark.generation) + ":mr:" + w.prNumber,
+        )
+      );
     if (
       lane === "pinned" &&
       (!mark ||
@@ -477,6 +490,10 @@ export async function demandPinnedCi(
  * The caller must stop scalar writers, claims, wakes and deliveries for this database. */
 export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
   if (!taskRepositoryExecutionEnabled()) return;
+  const pushes = await db
+    .selectDistinct({ sha: gitPushRequests.headSha })
+    .from(gitPushRequests)
+    .where(and(eq(gitPushRequests.taskId, taskId), eq(gitPushRequests.state, "succeeded")));
   const witnessed = await db
     .select({ artifactId: artifacts.id, sha: artifactHeadShaSql(sql`artifacts`) })
     .from(artifacts)
@@ -489,7 +506,7 @@ export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
     })
     .from(resultAttemptPublications)
     .where(eq(resultAttemptPublications.taskId, taskId));
-  for (const witness of [...witnessed, ...attempts]) {
+  for (const witness of [...witnessed, ...attempts, ...pushes]) {
     const sha = witness.sha;
     if (typeof sha !== "string") continue;
     await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
