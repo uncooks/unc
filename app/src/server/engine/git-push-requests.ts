@@ -209,7 +209,7 @@ export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   return f && "checkout" in f ? f : null;
 }
 
-// A pinned push carries the checkout base through retries and writer comparisons.
+// Each pinned reservation freezes its task base.
 // The remote default selects a base for future work.
 function generationOf(anchor: RemoteAnchor, baseBranch: string) {
   const { remoteId, ...generation } = anchor;
@@ -1734,10 +1734,13 @@ async function driveGitPushInner(
           .where(unpublishedAutoWriters(current, pin.actorId, pin.checkout))
           .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
           .limit(1);
+        // A goal amendment changes the next reservation's base independently of its writer grant.
+        const grant = prior && pinnedFence(prior)?.generation;
         if (
           prior &&
-          (!isDeepStrictEqual(prior.identity, pinnedIdentity) ||
-            !isDeepStrictEqual(pinnedFence(prior)?.generation, pin.generation))
+          (!grant ||
+            !isDeepStrictEqual(prior.identity, pinnedIdentity) ||
+            !isDeepStrictEqual({ ...grant, defaultBranch: current.defaultBranch }, pin.generation))
         )
           throw new CoverageChangedError();
       }

@@ -382,6 +382,10 @@ describePostgres("SSH final permission against repository replacement and signed
         command.type === "RefuseGitPushCredentialRenewal"
       )
         return ack;
+      if (command.type === "FetchRepo") {
+        expect(command).toMatchObject({ repoUrl: REPO, branch: "stable/v2" });
+        return ack;
+      }
       if (command.type === "SetGitPushSshPermission" || command.type === "SpawnAgent") return ack;
       if (command.type !== "ProviderOp")
         throw new Error(`Unexpected SSH fixture command: ${command.type}`);
@@ -396,7 +400,7 @@ describePostgres("SSH final permission against repository replacement and signed
       }
       if (command.op.type === "branch_rules") {
         expect(command.repoUrl).toBe(REPO);
-        if (command.op.branch === "maintenance/v1") {
+        if (command.op.branch === "maintenance/v1" || command.op.branch === "stable/v2") {
           expect(command.op.expectedRepositoryId).toBe("41");
           return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
         }
@@ -1107,11 +1111,101 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
+  async function automaticWake(f: SshFixture) {
+    const { pushCoordinatorIfDirty } = await import("@/server/engine/push");
+    expect(await pushCoordinatorIfDirty(seed.db, f.taskId)).toEqual({ started: true });
+    const [latest] = await writer.db
+      .select()
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.taskId, f.taskId))
+      .orderBy(sql`created_at desc, id desc`)
+      .limit(1);
+    if (!latest) throw new Error("Missing automatic push");
+    return latest;
+  }
+
+  it.each(["same", "unlink", "grant"])(
+    "pinned token keeps the automatic writer through a goal base amendment (%s)",
+    async (mode) => {
+      const f = await pinnedFixture();
+      const { updateTaskPolicy } = await import("../helpers/fixtures");
+      const { taskRouter } = await import("@/server/trpc/routers/task");
+      const spawnRepair = await import("@/server/engine/spawn-repair");
+      const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
+        await import("../helpers/secrets");
+      await updateTaskPolicy(seed.db, f.taskId, { kind: "goal", dirty: true });
+      await seedTestUserCredentialFence(writer.db, f.userId);
+      await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      allowLinked = true;
+      const client = vi
+        .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
+        .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
+      const drain = vi
+        .spyOn(spawnRepair, "dispatchQueuedInputAfterCommit")
+        .mockResolvedValue(undefined);
+      try {
+        const first = await automaticWake(f);
+        expect(first).toMatchObject({
+          state: "running",
+          defaultBranch: "main",
+          credentialPrincipal: "user:link",
+        });
+        await signal(f, {
+          type: "GitPushFinished",
+          pushId: first.id,
+          branch: "b1",
+          error: "pre-push hook rejected the push (exit 1)",
+          errorClass: "permanent",
+        });
+        expect(await loadGitPushRequest(seed.db, first.id)).toMatchObject({ state: "failed" });
+        const caller = taskRouter.createCaller(callerContext(seed.db, f.userId));
+        await caller.amendGoalBase({
+          projectId: f.projectId,
+          taskId: f.taskId,
+          baseBranch: "stable/v2",
+        });
+        if (mode === "unlink")
+          await writer.query("DELETE FROM credential_accounts WHERE id='link'");
+        if (mode === "grant")
+          await writer.db
+            .update(accountIntegrations)
+            .set({ accessRevision: sql`access_revision+1` })
+            .where(eq(accountIntegrations.id, f.observer.integrationId));
+        const next = await automaticWake(f);
+        expect(next.ownerEffectId).not.toBe(first.ownerEffectId);
+        expect(next).toMatchObject({
+          defaultBranch: "stable/v2",
+          credentialFence: { generation: { defaultBranch: "stable/v2" } },
+        });
+        if (mode === "same") {
+          expect(next).toMatchObject({
+            state: "running",
+            credentialIdentity: first.credentialIdentity,
+          });
+          expect(sent).toHaveLength(2);
+          expect(sent[1]).toMatchObject({
+            type: "GitPush",
+            pushId: next.id,
+            branch: "b1",
+            repoUrl: REPO,
+          });
+        } else {
+          expect(next).toMatchObject({ state: "failed", sendAttempts: 0 });
+          expect(sent).toHaveLength(1);
+        }
+      } finally {
+        drain.mockRestore();
+        client.mockRestore();
+      }
+    },
+  );
+
   it.each(["unlink", "link", "sibling", "checkout"])(
     "pinned token keeps the automatic writer across idle wakes (%s)",
     async (mode) => {
       const f = await pinnedFixture();
-      const { pushCoordinatorIfDirty, pushCoordinator } = await import("@/server/engine/push");
+      const { pushCoordinator } = await import("@/server/engine/push");
       const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
         await import("../helpers/secrets");
       const link = async () => {
@@ -1123,16 +1217,7 @@ describePostgres("SSH final permission against repository replacement and signed
       const client = vi
         .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
         .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
-      const wake = async () => {
-        expect(await pushCoordinatorIfDirty(seed.db, f.taskId)).toEqual({ started: true });
-        const [latest] = await writer.db
-          .select()
-          .from(gitPushRequests)
-          .where(eq(gitPushRequests.taskId, f.taskId))
-          .orderBy(sql`created_at desc, id desc`)
-          .limit(1);
-        return latest;
-      };
+      const wake = () => automaticWake(f);
       const observe = async (sha: string) => {
         await writer.query(
           "INSERT INTO events(id,task_id,agent_id,event_type,source,payload) VALUES ($1,$2,$3,'WorktreeChanged','system',$4)",
@@ -1155,7 +1240,6 @@ describePostgres("SSH final permission against repository replacement and signed
           await physicalBoundary(args, request.db, false);
         };
         const failed = await wake();
-        if (!failed) throw new Error("Missing failed push");
         expect(failed).toMatchObject({
           state: "failed",
           repoUrl: f.remote.repoUrl,
@@ -1176,7 +1260,7 @@ describePostgres("SSH final permission against repository replacement and signed
         }
         const retry = await wake();
         expect(retry).toMatchObject({ state: "failed", sendAttempts: 0 });
-        expect(retry?.ownerEffectId).not.toBe(failed.ownerEffectId);
+        expect(retry.ownerEffectId).not.toBe(failed.ownerEffectId);
         expect(sent).toEqual([]);
         if (mode === "link") return;
         // A delayed observation and an append both leave the first commit unpublished.
