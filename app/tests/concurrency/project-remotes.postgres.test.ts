@@ -1152,7 +1152,8 @@ describePostgres("project remote storage", () => {
               pushed_at: new Date(observedAt.getTime() + 2000).toISOString(),
             },
           };
-      const recreate = async () => (await send("recreate", tagEvent, recreated)).json();
+      const recreate = async () =>
+        z.json().parse(await (await send("recreate", tagEvent, recreated)).json());
       expect(await recreate()).toEqual({ status: "admitted" });
       expect(await recreate()).toEqual({ status: "duplicate" });
       await expireTransport();

@@ -2975,7 +2975,10 @@ describePostgres("remote webhook transport", () => {
         };
         const early = timing === "early" ? await edit() : null;
         await processStagedForgeDelivery(first.db, queued.id);
-        expect((await deliveries()).find((x) => x.id === queued.id)).toMatchObject({
+        expect(
+          (await deliveries()).find((x) => x.id === queued.id),
+          await reportDeliveries(),
+        ).toMatchObject({
           status: "settled",
           destinationProjectId: "b",
           decision: "followup",
@@ -2987,7 +2990,7 @@ describePostgres("remote webhook transport", () => {
         await disconnect(d.ref);
         await removeUnhooked(d);
         if (early) await disconnect(a.ref);
-        const blocker = expect.stringContaining("queued Forge mailbox");
+        const blocker = "Drain or cancel queued Forge mailbox input before removal.";
         for (const row of [a, b, c])
           expect(await blockersFor(row), row.target.projectId).toContainEqual(blocker);
         if (early) {
