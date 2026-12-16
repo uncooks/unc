@@ -638,6 +638,9 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await expect.poll(() => tabs.at(-1)?.isClosed()).toBe(true);
     await expect(page.getByText(DENIED).first()).toBeVisible();
     await expect(sidebarBranch(page)).toContainText(BRANCH);
+    // Fetch keeps its menu open; close it so the retry reaches the row.
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
     await expectDenied(page, tabs, () => sidebarBranch(page).click(), calls);
     expect(calls).toHaveLength(2);
     await s.runtime.close();
