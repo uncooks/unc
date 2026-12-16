@@ -182,12 +182,12 @@ export function MentionPopover({
       repositoryResponseMatches(filesData, repoFiles.pair))
       ? (filesData?.files ?? [])
       : [];
-  // An opening on a cached tree that no longer counts reads it again, once:
-  // a read the query starts by itself on opening is that one read, and its
-  // refusal or failure does not ask again until `#` opens anew.
+  // An opening on a cached tree that lists nothing now (refused, failed, or
+  // answered before the pair's latest refusal or repository signal) reads it
+  // again, once: a read the query starts by itself on opening is that one
+  // read, and its refusal or failure does not ask again until `#` opens anew.
   const treeReadThisOpening = useRef(false);
-  const treeOutdated =
-    filesData !== undefined && (treeFreshness === "stale" || treeFreshness === "none");
+  const treeOutdated = filesData !== undefined && (filesError || treeFreshness !== "usable");
   useEffect(() => {
     if (!referenceOpen) {
       treeReadThisOpening.current = false;

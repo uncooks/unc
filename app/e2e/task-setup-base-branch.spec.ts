@@ -646,23 +646,23 @@ interface ScopedRead {
   scope: PairScope;
 }
 
-const TRPC_CODES: Record<string, number> = {
-  BAD_REQUEST: -32600,
-  PRECONDITION_FAILED: -32012,
-  CONFLICT: -32009,
-  FORBIDDEN: -32003,
+/** JSON-RPC code and HTTP status tRPC sends for each error code the fixture answers. */
+const TRPC_CODES: Record<string, { rpc: number; http: number }> = {
+  BAD_REQUEST: { rpc: -32600, http: 400 },
+  PRECONDITION_FAILED: { rpc: -32012, http: 412 },
+  CONFLICT: { rpc: -32009, http: 409 },
+  FORBIDDEN: { rpc: -32003, http: 403 },
+  TIMEOUT: { rpc: -32008, http: 408 },
+  INTERNAL_SERVER_ERROR: { rpc: -32603, http: 500 },
 };
 
 function rpcFailure(procedure: string, code: string, message: string): BatchEntry {
+  const known = TRPC_CODES[code] ?? { rpc: -32603, http: 500 };
   return {
     error: superjson.serialize({
       message,
-      code: TRPC_CODES[code] ?? -32603,
-      data: {
-        code,
-        httpStatus: code === "CONFLICT" ? 409 : code === "FORBIDDEN" ? 403 : 400,
-        path: procedure,
-      },
+      code: known.rpc,
+      data: { code, httpStatus: known.http, path: procedure },
     }),
   };
 }
@@ -691,7 +691,13 @@ async function stubRemoteProviders(
   const order: string[] = [];
   /** Stubbed reads answered or cancelled by the page, in that order. */
   const settled: string[] = [];
-  const held = new Map<string, Promise<void>>();
+  /** Pairs whose next answer is held: the release, and the answer once computed. */
+  const held = new Map<
+    string,
+    { release: Promise<undefined>; answer: PromiseWithResolvers<BatchEntry> }
+  >();
+  /** Scripted one-off failures for a pair's next read. */
+  const failures = new Map<string, { code: string; message: string }>();
   const refusals: { code: string; message: string }[] = [];
   /** Setup reads: how many reached the stub, a barrier they wait on, and whether they fail. */
   const setup = { reads: 0, gate: Promise.resolve(), refused: false };
@@ -713,8 +719,26 @@ async function stubRemoteProviders(
     order.push(`${procedure}:${remoteId}:${baseBranch}`);
     return read;
   };
+  /**
+   * The provider's answer as it stands when the read arrives; a held read
+   * delivers that same answer on release, whatever changed meanwhile.
+   */
   const answer = async (read: ScopedRead): Promise<BatchEntry> => {
-    await held.get(`${read.procedure}:${read.remoteId}:${read.baseBranch}`);
+    const key = `${read.procedure}:${read.remoteId}:${read.baseBranch}`;
+    const entry = answerNow(read);
+    const hold = held.get(key);
+    if (!hold) return entry;
+    held.delete(key);
+    hold.answer.resolve(entry);
+    await hold.release;
+    return entry;
+  };
+  const answerNow = (read: ScopedRead): BatchEntry => {
+    const failure = failures.get(`${read.procedure}:${read.remoteId}:${read.baseBranch}`);
+    if (failure) {
+      failures.delete(`${read.procedure}:${read.remoteId}:${read.baseBranch}`);
+      return rpcFailure(read.procedure, failure.code, failure.message);
+    }
     // The server refuses a read whose assertions do not name the pair it selects.
     if (read.outer.remoteId !== read.remoteId || read.outer.branch?.trim() !== read.baseBranch)
       return rpcFailure(
@@ -844,14 +868,30 @@ async function stubRemoteProviders(
     settled,
     checks: () => reads.filter((read) => read.procedure === "project.checkBranchExists"),
     files: () => reads.filter((read) => read.procedure === "project.listRepoFiles"),
-    /** Hold the answer for one pair until the returned release is called. */
+    /**
+     * Hold the next read of one pair: its answer is computed as it arrives,
+     * resolves `answer`, and is delivered when `release` is called.
+     */
     hold(procedure: ScopedRead["procedure"], remoteId: string, baseBranch: string) {
       const gate = Promise.withResolvers<undefined>();
-      held.set(`${procedure}:${remoteId}:${baseBranch}`, gate.promise);
-      return () => {
-        held.delete(`${procedure}:${remoteId}:${baseBranch}`);
-        gate.resolve(undefined);
+      const answer = Promise.withResolvers<BatchEntry>();
+      held.set(`${procedure}:${remoteId}:${baseBranch}`, { release: gate.promise, answer });
+      return {
+        release: () => {
+          gate.resolve(undefined);
+        },
+        answer: answer.promise,
       };
+    },
+    /** Fail the next read of one pair with `code`, once. */
+    failNext(
+      procedure: ScopedRead["procedure"],
+      remoteId: string,
+      baseBranch: string,
+      code: "TIMEOUT" | "INTERNAL_SERVER_ERROR" | "BAD_REQUEST",
+      message: string,
+    ) {
+      failures.set(`${procedure}:${remoteId}:${baseBranch}`, { code, message });
     },
     refuseNextSave(code: string, message: string) {
       refusals.push({ code, message });
@@ -993,6 +1033,21 @@ test.describe("task setup: base branch with several remotes", () => {
     });
     await client.runtimePref.set.mutate({ projectId: target, runtimeId: runtime.runtimeId });
     return runtime;
+  }
+
+  /** The page area around a Base branch value and the lines and controls under it. */
+  async function rowClip(...parts: Locator[]) {
+    const boxes = await Promise.all(parts.map((part) => part.boundingBox()));
+    if (boxes.some((box) => !box)) throw new Error("Expected every part of the Base branch row");
+    const shown = boxes.filter((box) => box !== null);
+    const x = Math.max(0, Math.min(...shown.map((box) => box.x)) - 24);
+    const y = Math.max(0, Math.min(...shown.map((box) => box.y)) - 16);
+    return {
+      x,
+      y,
+      width: Math.max(...shown.map((box) => box.x + box.width)) + 24 - x,
+      height: Math.max(...shown.map((box) => box.y + box.height)) + 16 - y,
+    };
   }
 
   const openedUrls = (page: Page) =>
@@ -1220,7 +1275,7 @@ test.describe("task setup: base branch with several remotes", () => {
       expect(saves()).toBe(before);
 
       // A stale answer for a pair typed over is dropped; slashes are kept.
-      const release = stub.hold("project.checkBranchExists", anotherId, "missing");
+      const { release } = stub.hold("project.checkBranchExists", anotherId, "missing");
       await rest.click();
       await branch.fill("missing");
       await expect.poll(() => stub.checks().at(-1)?.baseBranch).toBe("missing");
@@ -1598,7 +1653,7 @@ test.describe("task setup: base branch with several remotes", () => {
       const rest = page.getByTestId("task-setup-base-branch");
       await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
       // origin's tree is asked for and held while the pair moves to another/main.
-      const releaseOrigin = stub.hold("project.listRepoFiles", originId, "main");
+      const { release: releaseOrigin } = stub.hold("project.listRepoFiles", originId, "main");
       await searchOnly(page);
       await expect.poll(() => stub.files().some((read) => read.remoteId === originId)).toBe(true);
       await clearOnly(page);
@@ -1744,6 +1799,296 @@ test.describe("task setup: base branch with several remotes", () => {
     }
   });
 
+  test("a refusal and an older listing delivered together still deny the pair", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Together" });
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    // The page's first branch check is held; it finds the branch.
+    const heldCheck = stub.hold("project.checkBranchExists", originId, "main");
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      expect(await heldCheck.answer).toHaveProperty("result");
+      // The provider refuses the tree, asked after the check; it is held too.
+      stub.deny(originId);
+      const heldTree = stub.hold("project.listRepoFiles", originId, "main");
+      await searchOnly(page);
+      expect(await heldTree.answer).toHaveProperty("error");
+      await clearOnly(page);
+      // Both answers are released at once.
+      heldTree.release();
+      heldCheck.release();
+      await expect
+        .poll(() =>
+          ["project.checkBranchExists", "project.listRepoFiles"].every((procedure) =>
+            stub.settled.includes(`${procedure}:${originId}:main`),
+          ),
+        )
+        .toBe(true);
+      await nextFrames(page);
+      const content = page.getByRole("textbox", { name: "Content", exact: true });
+      await expect(content.locator("span.md-ref[data-ref-inert]")).toHaveCount(1);
+      await expect(content.locator('a.md-ref[href="file://README.md"]')).toHaveCount(0);
+      await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
+      await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
+        "The provider refused access to the repository",
+      );
+    } finally {
+      stub.deny(originId, false);
+      await stub.dispose();
+    }
+  });
+
+  test("# reads a tree a refusal outdated once per opening, inside its stale time and after", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Reopened" });
+    const runtime = await startableRuntime(client, projectId);
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    await page.clock.install({ time: new Date() });
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      const listed = page.getByTestId("mention-file-src/origin-only.ts");
+      await searchOnly(page);
+      await expect(listed).toBeVisible();
+      const listedAt = await page.evaluate(() => Date.now());
+      await clearOnly(page);
+
+      // Go's check is refused: the cached tree was listed before the refusal.
+      stub.deny(originId);
+      const primary = page.getByTestId("task-setup-primary");
+      await primary.click();
+      await expect(primary).toBeDisabled();
+      /** Open #, wait for its one tree read to settle, and check nothing more is asked. */
+      const reopen = async () => {
+        const trees = stub.files().length;
+        await searchOnly(page);
+        await expect.poll(() => stub.files().length).toBe(trees + 1);
+        await expect
+          .poll(() => stub.settled.filter((entry) => entry.startsWith("project.listRepoFiles")))
+          .toHaveLength(trees + 1);
+        await nextFrames(page);
+        expect(stub.files()).toHaveLength(trees + 1);
+      };
+      // Inside the tree's stale time: the query would not read it by itself.
+      await reopen();
+      expect((await page.evaluate(() => Date.now())) - listedAt).toBeLessThan(10_000);
+      await expect(listed).toHaveCount(0);
+      await clearOnly(page);
+      // Refused again on the next opening: one read, nothing listed.
+      await reopen();
+      await expect(listed).toHaveCount(0);
+      await clearOnly(page);
+      // Past its stale time the query reads it on opening; that is the one read.
+      await page.clock.fastForward(11_000);
+      await reopen();
+      await expect(listed).toHaveCount(0);
+      await clearOnly(page);
+      stub.deny(originId, false);
+      await reopen();
+      await expect(listed).toBeVisible();
+      await clearOnly(page);
+      expect(gate.calls).toEqual([]);
+    } finally {
+      stub.deny(originId, false);
+      await gate.dispose();
+      await stub.dispose();
+      await runtime.close();
+    }
+  });
+
+  test("one remote: a draft held through a failed setup read is written only on Enter", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, {
+      projectId: singleProjectId,
+      workflowId: workflowFor.get(singleProjectId) ?? "",
+      title: "Held draft",
+    });
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    const saves = countTaskUpdateCalls(page);
+    await page.clock.install({ time: new Date() });
+    try {
+      await openSetup(page, taskId);
+      const field = page.getByTestId("task-setup-base-branch");
+      await expect(field).toHaveText("main", { timeout: 20_000 });
+      const unverified = page.getByTestId("task-setup-base-branch-unverified");
+      const retry = unverified.getByRole("button", { name: "Retry" });
+      /**
+       * Type `value` with the page's timers stopped, then change the project:
+       * its signal holds the setup before the autosave debounce can run, and
+       * the setup read it asks for fails.
+       */
+      const holdDraft = async (value: string) => {
+        await field.click();
+        await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+        await field.fill(value);
+        stub.refuseSetup();
+        await client.project.update.mutate({ id: singleProjectId, description: `Held ${value}` });
+        await expect(field).toHaveAttribute("aria-disabled", "true");
+        await page.clock.resume();
+        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await expect(field).toHaveValue(value);
+        await expect(field).toBeFocused();
+        stub.refuseSetup(false);
+      };
+
+      await holdDraft("develop");
+      // Tab reaches Retry with the input still open; Enter reads again.
+      await page.keyboard.press("Tab");
+      await expect(retry).toBeFocused();
+      await expect(field).toHaveValue("develop");
+      const release = stub.holdSetup();
+      await page.keyboard.press("Enter");
+      await expect(retry).toHaveAttribute("aria-disabled", "true");
+      await expect(retry).toBeFocused();
+      await expect(field).toHaveAttribute("aria-disabled", "true");
+      release();
+      await expect(unverified).toHaveCount(0);
+      await expect(field).toBeFocused();
+      await expect(field).not.toHaveAttribute("aria-disabled");
+      await nextFrames(page);
+      expect(saves.count()).toBe(0);
+      // Escape drops the draft held back during recovery, unwritten.
+      await page.keyboard.press("Escape");
+      await expect(field).toHaveText("main");
+      await nextFrames(page);
+      expect(saves.count()).toBe(0);
+
+      // A second held draft, recovered by a pointer Retry, saves on Enter.
+      await holdDraft("develop");
+      await retry.click();
+      await expect(unverified).toHaveCount(0);
+      await expect(field).toBeFocused();
+      await nextFrames(page);
+      expect(saves.count()).toBe(0);
+      await page.keyboard.press("Enter");
+      await expect
+        .poll(
+          async () =>
+            (await client.task.repositorySetup.query({ projectId: singleProjectId, taskId }))
+              .baseBranch,
+        )
+        .toBe("develop");
+      expect(saves.count()).toBe(1);
+    } finally {
+      saves.dispose();
+      await stub.dispose();
+    }
+  });
+
+  test("a missing-branch answer asked before a refusal blocks nothing once access is back", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Created" });
+    const runtime = await startableRuntime(client, projectId);
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    const origin = remotes.get(originId);
+    if (!origin) throw new Error("Missing origin remote");
+    origin.branches.delete("main");
+    // The page's first check is held; it finds no branch.
+    const heldCheck = stub.hold("project.checkBranchExists", originId, "main");
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      const answer = await heldCheck.answer;
+      expect("result" in answer && superjson.deserialize(answer.result.data)).toMatchObject({
+        exists: false,
+      });
+      stub.deny(originId);
+      await searchOnly(page);
+      await expect
+        .poll(() => stub.settled.includes(`project.listRepoFiles:${originId}:main`))
+        .toBe(true);
+      await clearOnly(page);
+      const error = page.getByTestId("task-setup-base-branch-error");
+      await expect(error).toHaveText("The provider refused access to the repository");
+      heldCheck.release();
+      await expect
+        .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
+        .toBe(true);
+      await nextFrames(page);
+      await expect(error).toHaveText("The provider refused access to the repository");
+      // The branch is created and access restored; # lists the tree again.
+      origin.branches.add("main");
+      stub.deny(originId, false);
+      const checks = stub.checks().length;
+      await searchOnly(page);
+      await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
+      await clearOnly(page);
+      await expect(error).toHaveCount(0);
+      await expect(page.getByTestId("task-setup-primary")).toBeEnabled();
+      await nextFrames(page);
+      expect(stub.checks()).toHaveLength(checks + 1);
+      await expect(rest).not.toHaveAttribute("aria-invalid", "true");
+    } finally {
+      origin.branches.add("main");
+      stub.deny(originId, false);
+      await stub.dispose();
+      await runtime.close();
+    }
+  });
+
+  test("a one-off failure of Go's check is advice: Retry clears it and Go starts", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Transient" });
+    const runtime = await startableRuntime(client, projectId);
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      const live = page
+        .getByRole("textbox", { name: "Content", exact: true })
+        .locator('a.md-ref[href="file://README.md"]');
+      await expect(live).toBeVisible();
+      await expect
+        .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
+        .toBe(true);
+      stub.failNext(
+        "project.checkBranchExists",
+        originId,
+        "main",
+        "INTERNAL_SERVER_ERROR",
+        "The provider failed",
+      );
+      const primary = page.getByTestId("task-setup-primary");
+      await primary.click();
+      const error = page.getByTestId("task-setup-base-branch-error");
+      await expect(error).toHaveText("The provider failed");
+      await expect(primary).toBeEnabled();
+      await expect(live).toBeVisible();
+      expect(gate.calls).toEqual([]);
+      await page.getByTestId("task-setup-base-branch-retry").click();
+      await expect(error).toHaveCount(0);
+      await primary.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      gate.release("refuse");
+    } finally {
+      await gate.dispose();
+      await stub.dispose();
+      await runtime.close();
+    }
+  });
+
   for (const viewport of [
     { name: "desktop", width: 1280, height: 800 },
     { name: "mobile", width: 390, height: 844 },
@@ -1772,11 +2117,12 @@ test.describe("task setup: base branch with several remotes", () => {
         await expect(live).toBeVisible();
         await expect(primary).toBeEnabled();
 
-        // The first # asks for origin's tree; its answer is held.
-        const releaseTree = stub.hold("project.listRepoFiles", originId, "main");
+        // The first # asks for origin's tree; its answer, a listing, is held.
+        const heldTree = stub.hold("project.listRepoFiles", originId, "main");
         const trees = stub.files().length;
         await searchOnly(page);
         await expect.poll(() => stub.files().length).toBe(trees + 1);
+        expect(await heldTree.answer).toHaveProperty("result");
         await clearOnly(page);
         // The provider starts refusing, and Go's fresh check finds out.
         stub.deny(originId);
@@ -1785,7 +2131,7 @@ test.describe("task setup: base branch with several remotes", () => {
         await expect(primary).toBeDisabled();
         await expect(inert).toHaveCount(1);
         // The tree asked for before the refusal lands late and grants nothing.
-        releaseTree();
+        heldTree.release();
         await expect
           .poll(() => stub.settled.includes(`project.listRepoFiles:${originId}:main`))
           .toBe(true);
@@ -1828,12 +2174,14 @@ test.describe("task setup: base branch with several remotes", () => {
       const runtime = await startableRuntime(client, projectId);
       const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
       // The page's first branch check is held.
-      const releaseCheck = stub.hold("project.checkBranchExists", originId, "main");
+      const heldCheck = stub.hold("project.checkBranchExists", originId, "main");
       try {
         await openSetup(page, taskId);
         const rest = page.getByTestId("task-setup-base-branch");
         await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
         await expect.poll(() => stub.checks().length).toBeGreaterThan(0);
+        // The held answer says the branch exists.
+        expect(await heldCheck.answer).toHaveProperty("result");
         const content = page.getByRole("textbox", { name: "Content", exact: true });
         const live = content.locator('a.md-ref[href="file://README.md"]');
         const inert = content.locator("span.md-ref[data-ref-inert]");
@@ -1851,7 +2199,7 @@ test.describe("task setup: base branch with several remotes", () => {
         await expect(primary).toBeDisabled();
         await expect(inert).toHaveCount(1);
         // The check asked for before the refusal lands late and grants nothing.
-        releaseCheck();
+        heldCheck.release();
         await expect
           .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
           .toBe(true);
@@ -1879,7 +2227,7 @@ test.describe("task setup: base branch with several remotes", () => {
 
     test(`a reconnect and a failed setup read keep the open pair, its draft and focus (${viewport.name})`, async ({
       page,
-    }) => {
+    }, info) => {
       test.setTimeout(120_000);
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       const client = await apiClient(page);
@@ -1890,6 +2238,7 @@ test.describe("task setup: base branch with several remotes", () => {
       });
       const socket = await installUserSocketController(page);
       const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const saves = countTaskUpdateCalls(page);
       try {
         await openSetup(page, taskId);
         const rest = page.getByTestId("task-setup-base-branch");
@@ -1923,17 +2272,38 @@ test.describe("task setup: base branch with several remotes", () => {
         stub.refuseSetup();
         await socket.disconnect();
         const unverified = page.getByTestId("task-setup-base-branch-unverified");
+        const retry = unverified.getByRole("button", { name: "Retry" });
         await expect(unverified).toBeVisible({ timeout: 30_000 });
         await unchanged();
         await expect(branch).toHaveAttribute("aria-disabled", "true");
         await page.keyboard.type("x");
         await expect(branch).toHaveValue("release/next");
-        // Retry reads it again; the editor keeps focus and takes edits again.
+        // Tab reaches Retry with the pair still open; Enter reads again, held.
+        await page.keyboard.press("Tab");
+        await expect(retry).toBeFocused();
+        await expect(pair).toBeVisible();
         stub.refuseSetup(false);
-        await unverified.getByRole("button", { name: "Retry" }).click();
+        const releaseRetry = stub.holdSetup();
+        await page.keyboard.press("Enter");
+        await expect(retry).toHaveAttribute("aria-disabled", "true");
+        await expect(retry).toBeFocused();
+        await expect(unverified).toBeVisible();
+        await expect(branch).toHaveAttribute("aria-disabled", "true");
+        await expect(branch).toHaveValue("release/next");
+        const heldShot = info.outputPath(`base-pair-held-retry-${viewport.name}.png`);
+        await page.screenshot({ path: heldShot, clip: await rowClip(pair, unverified, retry) });
+        await info.attach(`base-pair-held-retry-${viewport.name}`, {
+          path: heldShot,
+          contentType: "image/png",
+        });
+        expect(saves.count()).toBe(0);
+        releaseRetry();
+        // The read succeeded: focus goes back to the branch, editable, unwritten.
         await expect(unverified).toHaveCount(0);
         await unchanged();
         await expect(branch).not.toHaveAttribute("aria-disabled");
+        await nextFrames(page);
+        expect(saves.count()).toBe(0);
         await branch.press("Enter");
         await expect(rest).toHaveText("another/release/next");
         await expect
@@ -1942,8 +2312,190 @@ test.describe("task setup: base branch with several remotes", () => {
             return [setup.remoteId, setup.baseBranch];
           })
           .toEqual([anotherId, "release/next"]);
+        expect(saves.count()).toBe(1);
+
+        // A second failure, recovered by a pointer Retry: focus stays in the
+        // editor, and only Enter writes.
+        await rest.click();
+        await branch.fill("main");
+        stub.refuseSetup();
+        await socket.disconnect();
+        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        stub.refuseSetup(false);
+        const releasePointer = stub.holdSetup();
+        await retry.click();
+        await expect(retry).toHaveAttribute("aria-disabled", "true");
+        await expect(unverified).toBeVisible();
+        await expect(branch).toBeFocused();
+        releasePointer();
+        await expect(unverified).toHaveCount(0);
+        await expect(branch).toBeFocused();
+        await expect(branch).toHaveValue("main");
+        await nextFrames(page);
+        expect(saves.count()).toBe(1);
+        await branch.press("Enter");
+        await expect(rest).toHaveText("another/main");
+        await expect
+          .poll(
+            async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
+          )
+          .toBe("main");
+        expect(saves.count()).toBe(2);
       } finally {
+        saves.dispose();
         await stub.dispose();
+      }
+    });
+
+    test(`a refusal during Go's check holds the start back through a timeout (${viewport.name})`, async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const taskId = await createCodeTask(client, {
+        projectId,
+        workflowId,
+        title: `Go refusal ${viewport.name}`,
+      });
+      const runtime = await startableRuntime(client, projectId);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        const primary = page.getByTestId("task-setup-primary");
+        await expect(primary).toBeEnabled();
+        await expect
+          .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
+          .toBe(true);
+        // Go's check is held, and will time out.
+        stub.failNext(
+          "project.checkBranchExists",
+          originId,
+          "main",
+          "TIMEOUT",
+          "The provider did not answer in time",
+        );
+        const goCheck = stub.hold("project.checkBranchExists", originId, "main");
+        await primary.click();
+        expect(await goCheck.answer).toHaveProperty("error");
+        // Meanwhile the tree is refused.
+        stub.deny(originId);
+        await searchOnly(page);
+        await expect
+          .poll(() => stub.settled.includes(`project.listRepoFiles:${originId}:main`))
+          .toBe(true);
+        await clearOnly(page);
+        const error = page.getByTestId("task-setup-base-branch-error");
+        await expect(error).toHaveText("The provider refused access to the repository");
+        goCheck.release();
+        await expect
+          .poll(() => stub.settled.filter((entry) => entry.startsWith("project.checkBranchExists")))
+          .toContain(`project.checkBranchExists:${originId}:main`);
+        await expect(primary).toBeDisabled();
+        await expect(error).toHaveText("The provider refused access to the repository");
+        await nextFrames(page);
+        expect(gate.calls).toEqual([]);
+      } finally {
+        stub.deny(originId, false);
+        await gate.dispose();
+        await stub.dispose();
+        await runtime.close();
+      }
+    });
+
+    test(`a refused check is read again once, then by its Retry (${viewport.name})`, async ({
+      page,
+    }, info) => {
+      test.setTimeout(120_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const taskId = await createCodeTask(client, {
+        projectId,
+        workflowId,
+        title: `Check retry ${viewport.name}`,
+      });
+      const runtime = await startableRuntime(client, projectId);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      stub.deny(originId);
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        const error = page.getByTestId("task-setup-base-branch-error");
+        const checkRetry = page.getByTestId("task-setup-base-branch-retry");
+        const primary = page.getByTestId("task-setup-primary");
+        const content = page.getByRole("textbox", { name: "Content", exact: true });
+        const live = content.locator('a.md-ref[href="file://README.md"]');
+        const listed = page.getByTestId("mention-file-src/origin-only.ts");
+        const refusal = "The provider refused access to the repository";
+        await expect(error).toHaveText(refusal);
+        await expect(checkRetry).toBeVisible();
+        await expect(primary).toBeDisabled();
+        const shot = info.outputPath(`base-branch-check-retry-${viewport.name}.png`);
+        await page.screenshot({ path: shot, clip: await rowClip(rest, error, checkRetry) });
+        await info.attach(`base-branch-check-retry-${viewport.name}`, {
+          path: shot,
+          contentType: "image/png",
+        });
+        const checks = stub.checks().length;
+
+        // The tree grants: the check is read again once, and refused again.
+        stub.deny(originId, false);
+        stub.failNext("project.checkBranchExists", originId, "main", "BAD_REQUEST", refusal);
+        await searchOnly(page);
+        await expect.poll(() => stub.checks().length).toBe(checks + 1);
+        await clearOnly(page);
+        await expect(primary).toBeDisabled();
+        // The tree grants again: no further check.
+        await searchOnly(page);
+        await expect(listed).toBeVisible();
+        await clearOnly(page);
+        await nextFrames(page);
+        expect(stub.checks()).toHaveLength(checks + 1);
+        await expect(error).toHaveText(refusal);
+        await expect(primary).toBeDisabled();
+
+        // Keyboard Retry, its read held: the line stays until it settles.
+        const held = stub.hold("project.checkBranchExists", originId, "main");
+        await checkRetry.focus();
+        await page.keyboard.press("Enter");
+        await expect(checkRetry).toHaveAttribute("aria-disabled", "true");
+        await expect(checkRetry).toBeFocused();
+        await expect(error).toHaveText(refusal);
+        held.release();
+        await expect(checkRetry).toHaveCount(0);
+        await expect(primary).toBeEnabled();
+        await expect(live).toBeVisible();
+        await expect(rest).toBeFocused();
+
+        // Go's check is refused; this time focus moves on while Retry reads.
+        stub.deny(originId);
+        await primary.click();
+        await expect(error).toHaveText(refusal);
+        await expect(primary).toBeDisabled();
+        stub.deny(originId, false);
+        const again = stub.hold("project.checkBranchExists", originId, "main");
+        await checkRetry.focus();
+        await page.keyboard.press("Enter");
+        await expect(checkRetry).toHaveAttribute("aria-disabled", "true");
+        await page.keyboard.press("Tab");
+        await expect(checkRetry).not.toBeFocused();
+        const moved = await page.evaluate(() => document.activeElement?.outerHTML ?? null);
+        again.release();
+        await expect(checkRetry).toHaveCount(0);
+        await expect(primary).toBeEnabled();
+        expect(await page.evaluate(() => document.activeElement?.outerHTML ?? null)).toBe(moved);
+        await expect(rest).not.toBeFocused();
+        expect(gate.calls).toEqual([]);
+      } finally {
+        stub.deny(originId, false);
+        await gate.dispose();
+        await stub.dispose();
+        await runtime.close();
       }
     });
   }
