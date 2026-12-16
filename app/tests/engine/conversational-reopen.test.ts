@@ -22,6 +22,7 @@ import {
   artifacts,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   projectMembers,
   projects,
   runtimes,
@@ -1455,13 +1456,133 @@ import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
-import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
+import {
+  CodeTargetRepositoryMismatchError,
+  readCodeTargetRecoveryClosedOwner,
+} from "@/server/engine/code-target-launch";
+import { legacyOriginId } from "@/server/git/legacy-authority";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import {
   recoverSuccessfulFollowupInput,
   sweepSuccessfulFollowupInputs,
 } from "@/server/engine/followup-repair";
 
 describe("trigger-head recovery Archive and human follow-up", () => {
+  it.each([
+    ["legacy alias", "legacy", "alias", true],
+    ["legacy same-path replacement", "legacy", "different ID", false],
+    ["pinned alias", "pinned", "alias", true],
+    ["pinned same-path replacement", "pinned", "different ID", false],
+    ["migrated target without an ID", "migrated", "missing ID", true],
+    ["migrated target without frozen proof", "migrated", "missing proof", false],
+  ] as const)(
+    "checks repository authority before a closed PR follow-up: %s",
+    async (_case, lane, evidence, accepted) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", lane === "legacy" ? "0" : "1");
+      try {
+        const s = await setupRestedConversation(db, { withGit: true });
+        const target = await installVerifiedCodeTarget(db, s.taskId);
+        const owner = FIXTURE_GIT_ROUTE.verifiedOwner;
+        const coordinator = await loadCoordinator(db, s.coordinator.id);
+        if (!coordinator.runtimeId) throw new Error("Missing conversation runtime");
+        const session = registerStubRuntimeSocket(coordinator.runtimeId, HOST_RUNTIME_CAPABILITIES);
+        await connectTestRuntime(db, coordinator.runtimeId, { session });
+        const remoteId =
+          lane === "legacy" ? null : lane === "migrated" ? legacyOriginId(s) : crypto.randomUUID();
+        if (remoteId !== null) {
+          await db.insert(projectGitRemotes).values({
+            id: remoteId,
+            accountId: s.accountId,
+            projectId: s.projectId,
+            name: "origin",
+            ...repositoryCoordinates(FIXTURE_GIT_ROUTE.repoUrl),
+            forgeRepoId: owner.repositoryId,
+            defaultBranch: "main",
+            state: "attached",
+            isDefault: true,
+          });
+        }
+        if (evidence === "missing proof") {
+          const snapshot = coordinator.executionRepo;
+          if (snapshot?.kind !== "git") throw new Error("Missing fixture checkout");
+          await db
+            .update(agents)
+            .set({ executionRepo: { ...snapshot, verifiedOwner: undefined } })
+            .where(eq(agents.id, coordinator.id));
+        }
+        await db
+          .update(tasks)
+          .set({
+            remoteId,
+            codeTarget: {
+              ...target,
+              repository: {
+                ...target.repository,
+                repoUrl:
+                  evidence === "alias" ? "https://github.com/O/R.git" : target.repository.repoUrl,
+                forgeRepoId:
+                  evidence === "different ID"
+                    ? "456"
+                    : lane === "migrated"
+                      ? null
+                      : owner.repositoryId,
+              },
+            },
+          })
+          .where(eq(tasks.id, s.taskId));
+
+        const closed = await resolveTaskState(db, s.taskId);
+        expect(closed).toMatchObject({ phase: "closed", cycle: 1, outcome: "success" });
+        const before = await loadCoordinator(db, coordinator.id);
+        const followup = async () =>
+          reopenCompletedTaskForAgent(db, s.taskId, await loadCoordinator(db, coordinator.id), {
+            source: "user",
+            userId: s.userId,
+          });
+
+        if (accepted) {
+          await expect(followup()).resolves.toMatchObject({
+            outcome: "reopened",
+            newBranch: target.branch,
+          });
+          await expect(followup()).resolves.toMatchObject({
+            outcome: "already_open",
+            newBranch: target.branch,
+          });
+        } else {
+          await expect(followup()).rejects.toThrow(CodeTargetRepositoryMismatchError);
+          expect(await resolveTaskState(db, s.taskId)).toEqual(closed);
+          expect(await loadCoordinator(db, coordinator.id)).toEqual(before);
+        }
+
+        const wakes = await runtimeWakeEffects(s.taskId);
+        expect(wakes).toHaveLength(accepted ? 1 : 0);
+        if (accepted)
+          expect(wakes[0]?.payload).toMatchObject({
+            reason: "code_target_reopen",
+            codeTargetLaunch: { mode: "adopt", branch: target.branch, epoch: 4 },
+          });
+        const reopened = await db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskReopened")));
+        expect(reopened).toHaveLength(accepted ? 1 : 0);
+        const [after] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        expect(after).toMatchObject({
+          remoteId,
+          codeTargetEpoch: accepted ? 4 : 3,
+          codeTargetAdoptFromSha: accepted ? target.initialHeadSha : null,
+        });
+        if (!accepted) {
+          expect(executeSpawnWorker).not.toHaveBeenCalled();
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it.each([
     "recovery cancellation",
     "initial refusal recovery cancellation",

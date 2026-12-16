@@ -180,6 +180,17 @@ async fn branch_head(t: &Transport, branch: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
+async fn resolve_branch(t: &Transport, branch: &str) -> Result<String> {
+    let data = t
+        .get(&format!("/repository/branches/{}", segment(branch)?), &[])
+        .await?;
+    if string(&data, "name")? != branch {
+        return Err(ProviderError::invalid(
+            "provider returned a different source branch",
+        ));
+    }
+    super::branch_source_commit(&data["commit"], "id")
+}
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(
         &t.get(
@@ -994,13 +1005,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            // Project metadata can be visible even when the Repository feature is hidden.
-            if res.status.as_u16() == 404
-                && (bound.is_none()
-                    || (!res.truncated
-                        && serde_json::from_slice::<Value>(&res.bytes)
-                            .is_ok_and(|body| body["message"] == "404 Branch Not Found")))
-            {
+            if super::branch_is_missing(&res, bound.is_some(), "404 Branch Not Found") {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
@@ -1009,13 +1014,24 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
+            // Resolve an explicit source by literal branch name, not GitLab's
+            // generic create ref, which can also name a commit or tag.
+            let source = if let Some(branch) = base_sha_or_ref
+                .strip_prefix("refs/heads/")
+                .filter(|_| bound.is_some())
+            {
+                resolve_branch(t, branch).await?
+            } else {
+                base_sha_or_ref
+            };
             let data = t
                 .json(
                     Method::POST,
                     "/repository/branches",
                     &[],
-                    Some(json!({"branch":branch_name,"ref":base_sha_or_ref})),
+                    Some(json!({"branch":branch_name,"ref":source})),
                 )
                 .await?;
             Ok(json!({"branchName":string(&data,"name")?,"tipSha":string(&data["commit"],"id")?}))
@@ -1172,10 +1188,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         ListRepoFiles { r#ref, .. } => {
             let r#ref = if bound.is_some() {
-                let branch = t
-                    .get(&format!("/repository/branches/{}", segment(&r#ref)?), &[])
-                    .await?;
-                super::routing::sha(&branch["commit"]["id"])?
+                resolve_branch(t, &r#ref).await?
             } else {
                 r#ref
             };

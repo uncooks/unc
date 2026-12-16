@@ -9,6 +9,10 @@ import {
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
 import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
+import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,
 } from "@/server/engine/spawn-request-eligibility";
@@ -61,6 +65,17 @@ export function eligibleRuntimeStartDemandSql(input: {
     WHERE a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
       AND ${agentOwnTaskUnpausedSql(sql`a`, sql`s`)}
+      AND ${taskRepositoryLaunchAllowedSql(sql`e.task_id`)}
+      ${
+        taskRepositoryExecutionEnabled()
+          ? sql`AND NOT EXISTS (SELECT 1 FROM task_effects provision
+        WHERE provision.id = e.payload->>'firstStartProvisionEffectId'
+          AND provision.task_id = e.task_id
+          AND provision.effect_kind = 'base_branch_provision'
+          AND provision.payload ? 'bound'
+          AND provision.state IN ('pending','leased','ambiguous'))`
+          : sql``
+      }
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
     `,
@@ -69,6 +84,7 @@ export function eligibleRuntimeStartDemandSql(input: {
     JOIN tasks t ON t.id = e.task_id JOIN task_states s ON s.task_id = t.id
     WHERE a.id = ${effectAgentIdIntegerSql(sql`split_part(e.target, ':', 1)`)} AND a.task_id=e.task_id
       AND a.process_unconfirmed_at IS NULL
+      AND ${taskRepositoryLaunchAllowedSql(sql`e.task_id`)}
       AND ${spawnRequestConversionEligibilitySql({ effect: sql`e`, agent: sql`a`, task: sql`t`, state: sql`s`, now: input.now, ownTaskJoined: true })}
       AND ${spawnRequestRuntimeEligibleSql({ effect: sql`e`, agent: sql`a`, task: sql`t`, runtimeId: sql`${input.runtimeId}`, now: input.now })}
       AND NOT EXISTS (SELECT 1 FROM task_effects wire WHERE wire.agent_id = a.id::text
@@ -83,6 +99,7 @@ export function eligibleRuntimeStartDemandSql(input: {
       AND fork_target.runtime_id=f.runtime_id AND fork_target.pid IS NULL AND fork_target.intentional_stop_at IS NULL
     WHERE s.task_id=f.task_id
       AND ${agentOwnTaskUnpausedSql(sql`fork_target`, sql`s`)}
+      AND ${taskRepositoryLaunchAllowedSql(sql`f.task_id`)}
       AND s.phase <> 'closed' AND NOT (s.phase='assess' AND s.assess_mode='dormant')
       ${
         ready

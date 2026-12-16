@@ -19,6 +19,9 @@ import {
   providerOpErrorSchema,
   providerOpResultSchemas,
   providerOperationSchema,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   runtimeSignalSchema,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
@@ -165,6 +168,14 @@ describe("shared secret-operation protocol corpus", () => {
       expect(message.v).toBe(RUNTIME_PROTOCOL_VERSION);
       const command = message.command;
       if (command.type !== "ProviderOp") continue;
+      if (command.op.type === "checkBranch" || command.op.type === "pushBranch") {
+        expect(command.op.expectedRepositoryId).toMatch(/^[1-9][0-9]{0,19}$/);
+        expect(providerOperationCapability(command.op)).toBe(REPOSITORY_BOUND_BRANCHES_CAPABILITY);
+      }
+      if (command.op.type === "listRepoFiles") {
+        expect(command.op.expectedRepositoryId).toBe("17");
+        expect(providerOperationCapability(command.op)).toBe(REPOSITORY_EDITOR_READS_CAPABILITY);
+      }
       const verifiesPat = command.op.type === "verifyGitPatRepository";
       if (command.op.type === "verifyGitPatRepository") {
         patProviders.push(command.provider);

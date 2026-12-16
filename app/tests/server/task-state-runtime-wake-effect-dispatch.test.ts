@@ -1,14 +1,19 @@
+import { accountIntegrations, projects } from "@/server/db/schema";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { gitPushRequests } from "@/server/db/schema";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { spawnCredentialWitnesses } from "@/server/db/schema";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -65,8 +70,10 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
 let db: TestDb;
+let restoreForgeProbe: () => void;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 
 beforeAll(async () => {
@@ -80,10 +87,33 @@ afterAll(async () => {
 beforeEach(() => {
   runtimeMocks.authority = null;
   runtimeMocks.sendCommandWithAck.mockReset();
+  // Keep the forge result independent of the SpawnAgent socket send under test.
+  const forgeProbe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    const { provider, repoUrl } = this.repository;
+    if (
+      provider !== FIXTURE_GIT_ROUTE.verifiedOwner.provider ||
+      repoUrl !== FIXTURE_GIT_ROUTE.repoUrl
+    )
+      throw new Error("Unexpected repository in wake fixture");
+    return Promise.resolve({
+      gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      defaultBranch: "main",
+      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+    });
+  });
+  restoreForgeProbe = () => {
+    forgeProbe.mockRestore();
+  };
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 async function insertWakeEffect(options: { lifecycleOrigin?: boolean } = {}) {
-  const scaffold = await scaffoldTask(db, {
+  const scaffold = await scaffoldVerifiedGitTask(db, {
     withWorker: false,
     taskStatus: "running",
     coordinatorState: "unknown",
@@ -450,12 +480,162 @@ describe("runtime_wake SpawnAgent dispatch", () => {
     expect(sends()).toBe(1);
   });
 
+  it.each(["default", "credential", "base"] as const)(
+    "revalidates a non-default pinned wake after the dispatch marker (%s)",
+    async (change) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "pinned-wake-token",
+        expiresAt: new Date(Date.now() + 3_600_000),
+        permissions: { contents: "read", metadata: "read" },
+        repositoryIds: [17],
+        repositorySelection: "selected",
+      });
+      try {
+        const fixture = await insertWakeEffect();
+        const [scope] = await db
+          .select({ projectId: tasks.projectId, accountId: projects.accountId })
+          .from(tasks)
+          .innerJoin(projects, eq(projects.id, tasks.projectId))
+          .where(eq(tasks.id, fixture.taskId));
+        if (!scope) throw new Error("Missing test task scope");
+        const common = {
+          ...scope,
+          defaultBranch: "main",
+          state: "attached",
+          gitProvider: "github",
+          origin: "https://github.com",
+        } as const;
+        await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "original-default",
+            repoUrl: "https://github.com/o/original-default",
+            forgeRepoId: "16",
+          }),
+        );
+        const pinned = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "work",
+            repoUrl: "https://github.com/o/pinned",
+            forgeRepoId: "17",
+          }),
+        );
+        expect(pinned.isDefault).toBe(false);
+        const other = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            ...common,
+            name: "other",
+            repoUrl: "https://github.com/o/other",
+            forgeRepoId: "18",
+          }),
+        );
+        const integrationId = ulid();
+        await db.insert(accountIntegrations).values({
+          id: integrationId,
+          accountId: scope.accountId,
+          provider: "github_app",
+          externalId: { default: "1717", credential: "1718", base: "1719" }[change],
+          displayName: "Pinned wake installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
+        });
+        await updateTaskPolicy(db, fixture.taskId, {
+          baseBranch: "main",
+          deliveryCode: "required",
+        });
+        await db.update(tasks).set({ remoteId: pinned.id }).where(eq(tasks.id, fixture.taskId));
+        const owner = {
+          provider: "github",
+          forgeOrigin: "https://github.com",
+          repositoryId: "17",
+        } as const;
+        await db
+          .update(agents)
+          .set({
+            executionProjectId: scope.projectId,
+            executionRepo: {
+              kind: "git",
+              projectId: scope.projectId,
+              repoUrl: pinned.repoUrl,
+              effectiveRepoUrl: pinned.repoUrl,
+              defaultBranch: "main",
+              gitProvider: "github",
+              verifiedOwner: owner,
+              readOnly: false,
+            },
+          })
+          .where(eq(agents.id, fixture.agentId));
+        const sent = countSends();
+        const afterRuntimeDispatchMarked = vi.fn(async () => {
+          if (change === "credential") {
+            await db
+              .update(accountIntegrations)
+              .set({ coverage: [] })
+              .where(eq(accountIntegrations.id, integrationId));
+          } else if (change === "base") {
+            await db
+              .update(tasks)
+              .set({ baseBranch: "release" })
+              .where(eq(tasks.id, fixture.taskId));
+          } else {
+            await db.transaction((tx) => setDefaultProjectRemote(tx, other));
+          }
+        });
+        await runEffectSweep(db, { effectIds: [fixture.effect.id], afterRuntimeDispatchMarked });
+        const [settledEffect] = await db
+          .select({ state: taskEffects.state, lastError: taskEffects.lastError })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, fixture.effect.id));
+        expect(afterRuntimeDispatchMarked, JSON.stringify(settledEffect)).toHaveBeenCalledOnce();
+        expect(sent()).toBe(change === "default" ? 1 : 0);
+        const [record] = await db
+          .select()
+          .from(spawnCredentialWitnesses)
+          .where(eq(spawnCredentialWitnesses.effectId, fixture.effect.id));
+        expect(record?.repoExpiries).toMatchObject([
+          {
+            remote: { owner, witness: { transportUrl: pinned.repoUrl } },
+          },
+        ]);
+        const command = runtimeMocks.sendCommandWithAck.mock.calls[0]?.[1].command;
+        expect(command).toMatchObject({
+          type: "SpawnAgent",
+          gitConfig: { repoUrl: pinned.repoUrl, verifiedOwner: owner },
+        });
+        if (command?.type !== "SpawnAgent") throw new Error("Expected SpawnAgent");
+        expect(command.gitConfig).not.toHaveProperty("remoteCredential");
+        expect(
+          runtimeMocks.sendCommandWithAck.mock.calls.every(
+            ([, message]) => message.command.type === "SpawnAgent",
+          ),
+        ).toBe(true);
+      } finally {
+        mint.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("rechecks personal placement at the fenced dispatch boundary", async () => {
     const fixture = await insertWakeEffect();
     const other = await scaffoldTask(db, { withWorker: false });
     const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
     if (!task) throw new Error("missing fixture");
-    const { projects } = await import("@/server/db/schema");
     const [scope] = await db.select().from(projects).where(eq(projects.id, task.projectId));
     if (!scope) throw new Error("missing account");
     await db.insert(members).values({
@@ -465,54 +645,57 @@ describe("runtime_wake SpawnAgent dispatch", () => {
       role: "member",
       createdAt: new Date(),
     });
-    let sends = 0;
-    runtimeMocks.sendCommandWithAck.mockImplementation(
-      async (_id, message, _timeout, _capability, _authority, before, fence) => {
-        await before?.();
-        await db
-          .update(runtimes)
-          .set({ accountId: scope.accountId, assigneeUserId: other.userId })
-          .where(eq(runtimes.id, fixture.runtimeId));
-        await fence?.(() => {
-          sends += 1;
-        });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: message.commandId,
-          accepted: true,
-        };
-      },
-    );
-    await runEffectSweep(db, { effectIds: [fixture.effect.id], kinds: ["runtime_wake"], limit: 1 });
-    expect(sends).toBe(0);
+    const sends = countSends();
+    const changePlacement = vi.fn(async () => {
+      await db
+        .update(runtimes)
+        .set({ assigneeUserId: other.userId })
+        .where(eq(runtimes.id, fixture.runtimeId));
+    });
+    await runEffectSweep(db, {
+      effectIds: [fixture.effect.id],
+      kinds: ["runtime_wake"],
+      limit: 1,
+      afterRuntimeDispatchMarked: changePlacement,
+    });
+    expect(changePlacement).toHaveBeenCalledOnce();
+    const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, fixture.runtimeId));
+    expect(runtime?.assigneeUserId).toBe(other.userId);
+    expect(sends()).toBe(0);
   });
 
   it("sends the effect ULID unchanged in the real protocol envelope across a proven no-send retry", async () => {
+    restoreForgeProbe();
     const fixture = await insertWakeEffect();
     const outbound: ControlPlaneToRuntimeMessage[] = [];
-    runtimeMocks.sendCommandWithAck
-      .mockImplementationOnce(
-        async (_runtimeId, message, _timeout, _capability, _authority, before) => {
-          await before?.();
-          outbound.push(controlPlaneToRuntimeMessageSchema.parse(message));
-          throw new SessionSupersededError("socket replaced before ws.send");
-        },
-      )
-      .mockImplementationOnce(
-        async (_runtimeId, message, _timeout, _capability, _authority, before, fence) => {
-          await before?.();
+    runtimeMocks.sendCommandWithAck.mockImplementation(
+      async (_runtimeId, message, _timeout, _capability, _authority, before, fence) => {
+        await before?.();
+        const parsed = controlPlaneToRuntimeMessageSchema.parse(message);
+        const ack = {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: parsed.commandId,
+          accepted: true,
+        } as const;
+        if (parsed.command.type === "ProviderOp" && parsed.command.op.type === "probe") {
           await fence?.(() => undefined);
-          const parsed = controlPlaneToRuntimeMessageSchema.parse(message);
-          outbound.push(parsed);
           return {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: parsed.commandId,
-            accepted: true,
+            ...ack,
+            result: {
+              ok: true,
+              value: { gitProvider: "github", defaultBranch: "main", repoId: "123" },
+            },
           };
-        },
-      );
+        }
+        expect(parsed.command.type).toBe("SpawnAgent");
+        outbound.push(parsed);
+        if (outbound.length === 1)
+          throw new SessionSupersededError("socket replaced before ws.send");
+        await fence?.(() => undefined);
+        return ack;
+      },
+    );
 
     const first = await runEffectSweep(db, {
       effectIds: [fixture.effect.id],
@@ -524,7 +707,11 @@ describe("runtime_wake SpawnAgent dispatch", () => {
       .select()
       .from(taskEffects)
       .where(eq(taskEffects.id, fixture.effect.id));
-    expect(pending).toMatchObject({ state: "pending", attemptState: "claimed", attempts: 1 });
+    expect(pending, pending?.lastError ?? undefined).toMatchObject({
+      state: "pending",
+      attemptState: "claimed",
+      attempts: 1,
+    });
     expect(pending?.dispatchedAt).toBeNull();
 
     await db
@@ -719,7 +906,7 @@ describe("runtime_wake SpawnAgent dispatch", () => {
   });
 
   it("dispatches the approved-plan wake for a coordinator rested on idle TTL after a completed turn", async () => {
-    const scaffold = await scaffoldTask(db, {
+    const scaffold = await scaffoldVerifiedGitTask(db, {
       withWorker: false,
       taskStatus: "planning",
       coordinatorState: "unknown",
