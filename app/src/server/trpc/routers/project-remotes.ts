@@ -289,7 +289,7 @@ async function confirm(
   lock?: () => Promise<void>,
 ) {
   if (!prepared.handle) {
-    await lockRemoteCoverage(tx, prepared.accountId, lock);
+    await lockRemoteCoverage(tx, prepared.accountId, { sessionGate: lock });
     return prepared.preview;
   }
   try {
@@ -401,7 +401,8 @@ async function change(
       if (!(await lockForgeRemoteMember(tx, accountId, userId, true)))
         throw new TRPCError({ code: "FORBIDDEN" });
     };
-    if (action.kind === "branch" || removal) await lockRemoteCoverage(tx, accountId, lock);
+    if (action.kind === "branch" || removal)
+      await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
     else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);
@@ -472,9 +473,11 @@ export const projectRemotesRouter = router({
     .mutation(async ({ ctx, input }) => {
       const { accountId, projectId } = input;
       await ctx.db.transaction(async (tx) => {
-        await lockRemoteCoverage(tx, accountId, async () => {
-          if (!(await lockForgeRemoteMember(tx, accountId, ctx.session.user.id, true)))
-            throw new TRPCError({ code: "FORBIDDEN" });
+        await lockRemoteCoverage(tx, accountId, {
+          sessionGate: async () => {
+            if (!(await lockForgeRemoteMember(tx, accountId, ctx.session.user.id, true)))
+              throw new TRPCError({ code: "FORBIDDEN" });
+          },
         });
         const row = await readForgeRemote(tx, input);
         const frozen = await prepareForgeRemoteAuthority(tx, input);

@@ -1,8 +1,9 @@
-import { createPrivateKey } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { decryptGithubAppSecret } from "@/server/app-secrets";
 import { githubAppSettingSchema, type GithubAppSettingValue } from "@/server/db/json-types";
 import { instanceSettings } from "@/server/db/schema";
+import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 /**
@@ -102,6 +103,36 @@ export async function readStoredGithubApp(db: AppDbOrTx): Promise<GithubAppSetti
     .where(eq(instanceSettings.key, "github_app"))
     .limit(1);
   return row ? githubAppSettingSchema.parse(row.value) : null;
+}
+
+/** In-memory identity of the installation-token issuer; never expose or store it. */
+async function githubAppCredentialGeneration(
+  db: AppDbOrTx,
+  lock: boolean,
+  options: { noWait?: true } = {},
+) {
+  const env = readGithubAppEnv();
+  const hash = (identity: readonly [GithubAppCredentials["source"], number, string]) =>
+    createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  if (env) return hash(["env", env.appId, env.privateKey]);
+  const query = db
+    .select({ value: instanceSettings.value })
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "github_app"))
+    .limit(1);
+  const [row] = await (lock
+    ? query.for("share", options.noWait ? { noWait: true } : undefined)
+    : query);
+  const app = row ? githubAppSettingSchema.parse(row.value) : null;
+  return app ? hash(["db", app.appId, app.privateKeyCiphertext]) : null;
+}
+
+export function readGithubAppCredentialGeneration(db: AppDbOrTx) {
+  return githubAppCredentialGeneration(db, false);
+}
+
+export function lockGithubAppCredentialGeneration(tx: Tx, options: { noWait?: true } = {}) {
+  return githubAppCredentialGeneration(tx, true, options);
 }
 
 /** Env override wins over the stored App. Null when neither exists. */

@@ -790,6 +790,18 @@
     "v": 36
   },
   {
+    "emittedAt": 1798905600000,
+    "kind": "signal",
+    "ordinal": 42,
+    "signal": {
+      "permissionId": "00000000-0000-4000-8000-00000000c006",
+      "pushId": "push-ssh-permission",
+      "type": "GitPushSshPermissionRequested"
+    },
+    "signalId": "00000000-0000-4000-8000-00000000fa18",
+    "v": 36
+  },
+  {
     "kind": "signal",
     "signal": {
       "branch": "feature/x",

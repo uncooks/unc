@@ -1,9 +1,12 @@
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
-import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
+import {
+  lockAccountDeletionAuthority,
+  lockAccountNotDeleting,
+} from "@/server/db/account-deletion-authority";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { gitlabAccessCanPush } from "@/lib/gitlab-bot";
-import { gitTokenBinding, type SealedSecretInput } from "@/lib/sealed-secret";
+import { gitTokenBinding, type SealedEnvelope, type SealedSecretInput } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
 import { isUniqueViolation } from "@/server/db/errors";
 import {
@@ -15,12 +18,14 @@ import {
 import {
   accountIntegrationProjects,
   accountIntegrations,
+  accountKeys,
   projects,
   secrets,
 } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/connection";
 import { emitIntegrationChange } from "@/server/integrations/change-events";
 import { requireSecretBinding } from "@/server/kbs/bindings";
+import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import {
   deleteSecrets,
   getEnvelopeWithIdentity,
@@ -44,6 +49,11 @@ import {
 import { armProjectWebhookReconciles, armUnresolvedGitlabProjects } from "./webhook-reconcile";
 
 import { patSecretTimestamp } from "../pat-storage";
+import {
+  recordRepositoryObservationsInTransaction,
+  type RepositoryObservation,
+} from "../repository-conflict";
+import { repositoryCoordinates } from "../repo-url";
 import { isDeepStrictEqual } from "node:util";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
@@ -94,6 +104,7 @@ function displayName(login: string): string {
 export async function probeUnsavedGitlabBot(
   db: AppDb,
   input: { accountId: string; host: string; token: SealedSecretInput },
+  observe?: (observations: readonly RepositoryObservation[]) => void,
 ): Promise<GitlabBotProbe> {
   requireSecretBinding(input.token.envelope, gitTokenBinding(`https://${input.host}`));
   return probeGitlabBot(
@@ -102,7 +113,25 @@ export async function probeUnsavedGitlabBot(
       host: input.host,
       credential: unsavedBotCredential(input.token.envelope),
     }),
+    observe,
   );
+}
+
+function hostObservations(host: string, observations: readonly RepositoryObservation[]) {
+  const origin = gitTokenBinding(`https://${host}`).target;
+  return observations.filter((entry) => {
+    try {
+      const repo = repositoryCoordinates(entry.repoUrl);
+      return (
+        entry.gitProvider === "gitlab" &&
+        repo.gitProvider === "gitlab" &&
+        entry.repoUrl.startsWith("https://") &&
+        repo.origin === origin
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
@@ -121,7 +150,10 @@ export async function createGitlabBot(
     requirePush?: boolean;
   },
 ): Promise<{ integrationId: string; probe: GitlabBotProbe }> {
-  const probe = await probeUnsavedGitlabBot(db, input);
+  let observations: readonly RepositoryObservation[] = [];
+  const probe = await probeUnsavedGitlabBot(db, input, (observed) => {
+    observations = observed;
+  });
   if (
     input.requirePush &&
     !probe.namespaces.some((entry) => gitlabAccessCanPush(entry.accessLevel))
@@ -199,6 +231,11 @@ export async function createGitlabBot(
         lifecycleRevision: row.lifecycleRevision,
         accessRevision: row.accessRevision,
       });
+      await recordRepositoryObservationsInTransaction(
+        tx,
+        input.accountId,
+        hostObservations(input.host, observations),
+      );
     });
   } catch (error) {
     if (error instanceof Error && isUniqueViolation(error)) throw new GitlabBotError("exists");
@@ -251,8 +288,10 @@ async function readSnapshot(db: AppDb, integrationId: string): Promise<RefreshSn
   return { ...row, config };
 }
 
-type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false }) & {
+type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false } | { failure: Error }) & {
   slot: { secretId: string; updatedAt: string };
+  envelope: SealedEnvelope;
+  observations: readonly RepositoryObservation[];
 };
 
 async function fetchState(
@@ -280,17 +319,77 @@ async function fetchState(
       },
     },
   });
+  let observations: readonly RepositoryObservation[] = [];
   try {
     const identity = await ops.identity();
     if (identity.userId !== snapshot.config.botUserId || !identity.bot)
       throw new GitlabBotError("bot_identity_changed");
-    const probe = await probeGitlabBot({ ...ops, identity: () => Promise.resolve(identity) });
-    return { ok: true, probe, slot };
+    const probe = await probeGitlabBot(
+      { ...ops, identity: () => Promise.resolve(identity) },
+      (observed) => {
+        observations = observed;
+      },
+    );
+    return { ok: true, probe, slot, envelope, observations };
   } catch (error) {
     if (error instanceof CoverageChangedError) return "stale";
-    if (error instanceof Error && isGitlabTokenRejected(error)) return { ok: false, slot };
+    if (error instanceof Error && isGitlabTokenRejected(error))
+      return { ok: false, slot, envelope, observations };
+    if (observations.length && error instanceof Error)
+      return { failure: error, slot, envelope, observations };
     throw error;
   }
+}
+
+async function settleBotObservations(
+  db: AppDb,
+  integrationId: string,
+  snapshot: RefreshSnapshot,
+  fetched: Fetched,
+) {
+  const observations = hostObservations(snapshot.config.host, fetched.observations);
+  if (!observations.length) return;
+  await db.transaction(async (tx) => {
+    const account = await lockAccountDeletionAuthority(tx, snapshot.accountId);
+    if (account.deletionStartedAt) return;
+    await lockAccountKeyGenerations(tx, snapshot.accountId);
+    const [row] = await tx
+      .select({ config: accountIntegrations.config })
+      .from(accountIntegrations)
+      .where(
+        and(
+          eq(accountIntegrations.id, integrationId),
+          eq(accountIntegrations.accountId, snapshot.accountId),
+          eq(accountIntegrations.provider, "gitlab_bot"),
+        ),
+      )
+      .for("share");
+    const config = parseGitlabBotConfig(row?.config ?? null);
+    if (config?.host !== snapshot.config.host || config.botUserId !== snapshot.config.botUserId)
+      return;
+    const identity = {
+      scope: "account" as const,
+      scopeId: integrationId,
+      name: SECRET_NAMES.gitlabBotToken,
+    };
+    // Lock the physical slot before comparing the full envelope; resealing may
+    // retain its logical update timestamp.
+    if (!isDeepStrictEqual(fetched.slot, await lockBotSlot(tx, snapshot.accountId, integrationId)))
+      return;
+    const stored = await getEnvelopeWithIdentity(tx, identity, { exactTimestamp: true });
+    if (!isDeepStrictEqual(stored?.envelope, fetched.envelope)) return;
+    const [key] = await tx
+      .select({ status: accountKeys.status, retire: accountKeys.retireRequestedAt })
+      .from(accountKeys)
+      .where(
+        and(
+          eq(accountKeys.id, fetched.envelope.kid),
+          eq(accountKeys.accountId, snapshot.accountId),
+        ),
+      );
+    if (!key || key.retire || !["active", "retiring"].includes(key.status)) return;
+    await recordRepositoryObservationsInTransaction(tx, snapshot.accountId, observations);
+  });
 }
 
 /**
@@ -308,6 +407,8 @@ export async function refreshGitlabBot(
     const fetched = await fetchState(db, input.integrationId, snapshot);
     if (fetched === "stale") continue;
     await input.hooks?.afterFetch?.();
+    await settleBotObservations(db, input.integrationId, snapshot, fetched);
+    if ("failure" in fetched) throw fetched.failure;
     const outcome = await db.transaction(async (tx) => {
       const [row] = await tx
         .select()

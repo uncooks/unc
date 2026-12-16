@@ -197,6 +197,16 @@ impl Credential {
         }))
     }
 
+    pub(crate) fn is_pinned_ssh(&self) -> bool {
+        matches!(
+            self,
+            Self::Verified(VerifiedCredential {
+                check: AttemptCheck::Ssh { .. },
+                ..
+            })
+        )
+    }
+
     fn verify_attempt(
         &self,
         endpoint: &str,
@@ -1586,7 +1596,7 @@ pub fn push_branch(
     merge_check_base: Option<&str>,
     policy: RetryPolicy,
 ) -> Attempted<String> {
-    push(
+    push_branch_with_permission(
         bare_path,
         url,
         credential,
@@ -1596,6 +1606,7 @@ pub fn push_branch(
         already_landed_proof_sha,
         merge_check_base,
         policy,
+        None,
     )
 }
 
@@ -1804,8 +1815,13 @@ pub fn remote_branch_head(
         https::run(url, credential, deadline, None, |transport_url| {
             let mut remote = anonymous_remote(&repo, transport_url)?;
             credential.verify_attempt(url, deadline, None)?;
+            let direction = if credential.is_pinned_ssh() {
+                git2::Direction::Fetch
+            } else {
+                git2::Direction::Push
+            };
             let connection =
-                remote.connect_auth(git2::Direction::Push, Some(callbacks), Some(proxy_options))?;
+                remote.connect_auth(direction, Some(callbacks), Some(proxy_options))?;
             let head = connection
                 .list()?
                 .iter()
@@ -1819,7 +1835,7 @@ pub fn remote_branch_head(
 /// Prefetch and push each own an operation budget: the network worst case
 /// for this function is two GIT_NETWORK_OPERATION_TIMEOUT budgets.
 #[allow(clippy::too_many_arguments)]
-fn push(
+pub(crate) fn push_branch_with_permission(
     bare_path: &Path,
     url: &str,
     credential: &Credential,
@@ -1829,8 +1845,34 @@ fn push(
     already_landed_proof_sha: Option<&str>,
     merge_check_base: Option<&str>,
     policy: RetryPolicy,
+    permission: Option<&crate::repo::SshPushPermission<'_>>,
 ) -> Attempted<String> {
     init_tls_roots();
+    let ssh = credential.is_pinned_ssh();
+    if ssh && permission.is_none() {
+        return Attempted {
+            result: Err(WorktreeCliError::PermissionDenied(
+                "pinned SSH push requires a final permission check".into(),
+            )),
+            attempts: 0,
+        };
+    }
+    if permission.is_some() && !ssh {
+        return Attempted {
+            result: Err(WorktreeCliError::CommandFailed(
+                "SSH push permission requires a pinned SSH target".into(),
+            )),
+            attempts: 0,
+        };
+    }
+    if ssh && merge_check_base.is_some() {
+        return Attempted {
+            result: Err(WorktreeCliError::CommandFailed(
+                "SSH push cannot refresh a merge-check base".into(),
+            )),
+            attempts: 0,
+        };
+    }
     let local_ref = format!("refs/heads/{branch}");
     if !crate::wire::valid_branch_name(branch) {
         return Attempted {
@@ -1893,57 +1935,69 @@ fn push(
             };
         }
     }
-    // Refresh tracking refs (and prune deleted branches) so the lease reflects
-    // the remote. Best effort without a merge check: the push surfaces any
-    // real network error. A merge check needs the fresh base, so there a
-    // failed fetch fails the push.
-    let fetched = with_retry("git fetch origin", policy, |deadline| {
-        fetch_attempt(
-            &repo,
-            url,
-            credential,
-            &["+refs/heads/*:refs/remotes/origin/*"],
-            AutotagOption::Auto,
-            deadline,
-            None,
-        )
-    });
-    // A successful fetch is fresh remote evidence, including for a stale hook lease.
-    let already_landed =
-        fetched.result.is_ok() && repo.refname_to_id(&tracking_ref).ok() == Some(head);
-    if already_landed {
-        return Attempted {
-            result: verify_already_landed(
-                branch,
-                expected_remote_head_sha,
-                already_landed_proof_sha,
-                head,
+    // SSH observes only the advertised ref. An unverified path must not
+    // populate or prune refs, tags, or objects in the owned checkout.
+    let observed = if ssh {
+        remote_branch_head(bare_path, url, credential, branch, policy)
+    } else {
+        let fetched = with_retry("git fetch origin", policy, |deadline| {
+            fetch_attempt(
+                &repo,
+                url,
+                credential,
+                &["+refs/heads/*:refs/remotes/origin/*"],
+                AutotagOption::Auto,
+                deadline,
+                None,
             )
-            .map(|()| head.to_string()),
+        });
+        Attempted {
+            result: fetched
+                .result
+                .map(|_| repo.refname_to_id(&tracking_ref).ok()),
             attempts: fetched.attempts,
-        };
-    }
-    if fetched.result.is_ok() {
-        if let Err(error) = verify_expected_remote_head(
-            branch,
-            expected_remote_head_sha,
-            repo.refname_to_id(&tracking_ref).ok(),
-        ) {
+        }
+    };
+    let observed_head = match observed.result {
+        Ok(actual) if actual == Some(head) => {
             return Attempted {
-                result: Err(error),
-                attempts: fetched.attempts,
+                result: verify_already_landed(
+                    branch,
+                    expected_remote_head_sha,
+                    already_landed_proof_sha,
+                    head,
+                )
+                .and_then(|()| {
+                    if let Some(permission) = permission {
+                        permission(GIT_NETWORK_OPERATION_TIMEOUT)?;
+                    }
+                    Ok(head.to_string())
+                }),
+                attempts: observed.attempts,
             };
         }
-    }
-    if let Err(error) = fetched.result {
-        if merge_check_base.is_some() || matches!(credential, Credential::Verified(_)) {
-            return Attempted {
-                result: Err(error),
-                attempts: fetched.attempts,
-            };
+        Ok(actual) => {
+            if let Err(error) =
+                verify_expected_remote_head(branch, expected_remote_head_sha, actual)
+            {
+                return Attempted {
+                    result: Err(error),
+                    attempts: observed.attempts,
+                };
+            }
+            actual
         }
-        tracing::debug!(branch, %error, "pre-push fetch failed; continuing with current tracking refs");
-    }
+        Err(error) => {
+            if merge_check_base.is_some() || matches!(credential, Credential::Verified(_)) {
+                return Attempted {
+                    result: Err(error),
+                    attempts: observed.attempts,
+                };
+            }
+            tracing::debug!(branch, %error, "pre-push fetch failed; continuing with current tracking refs");
+            repo.refname_to_id(&tracking_ref).ok()
+        }
+    };
     // The boundary check: `head` against the base this fetch just brought in.
     // Negotiation below sends `head` and nothing else.
     if let Some(base) = merge_check_base {
@@ -1974,9 +2028,7 @@ fn push(
                 ..
             }) => Lease::At(remote),
             Some(PushPin { remote: None, .. }) => Lease::Absent,
-            None => repo
-                .refname_to_id(&tracking_ref)
-                .map_or(Lease::Any, Lease::At),
+            None => observed_head.map_or(if ssh { Lease::Absent } else { Lease::Any }, Lease::At),
         }
     };
 
@@ -1984,7 +2036,17 @@ fn push(
     let lease_refusal: RefCell<Option<WorktreeCliError>> = RefCell::new(None);
     let authorized_attempt = Cell::new(false);
     let explicit_rejection = Cell::new(false);
-    let attempted = with_retry(&format!("git push origin {branch}"), policy, |deadline| {
+    let permission_refusal = RefCell::new(None);
+    let write_policy = if ssh {
+        RetryPolicy {
+            attempts: 1,
+            ..policy
+        }
+    } else {
+        policy
+    };
+    let label = format!("git push origin {branch}");
+    let attempted = with_retry(&label, write_policy, |deadline| {
         *pushed.borrow_mut() = None;
         *lease_refusal.borrow_mut() = None;
         // Preserve negotiation evidence if a later retry fails before connecting.
@@ -2006,11 +2068,18 @@ fn push(
         callbacks.transfer_progress(move |_| deadline.is_none_or(FetchDeadline::active));
 
         callbacks.push_negotiation(|updates| {
-            if let Some(deadline) = deadline { deadline.check_git()?; }
+            if let Some(deadline) = deadline {
+                deadline.check_git()?;
+            }
             let [update] = updates else {
                 if updates.is_empty() {
                     if !authorized_attempt.get() {
-                        if let Err(error) = verify_already_landed(branch, expected_remote_head_sha, already_landed_proof_sha, head) {
+                        if let Err(error) = verify_already_landed(
+                            branch,
+                            expected_remote_head_sha,
+                            already_landed_proof_sha,
+                            head,
+                        ) {
                             *lease_refusal.borrow_mut() = Some(error);
                             return Err(policy_error("remote head moved before negotiation"));
                         }
@@ -2029,7 +2098,12 @@ fn push(
             }
             if update.src() == head && update.dst() == head {
                 if !authorized_attempt.get() {
-                    if let Err(error) = verify_already_landed(branch, expected_remote_head_sha, already_landed_proof_sha, head) {
+                    if let Err(error) = verify_already_landed(
+                        branch,
+                        expected_remote_head_sha,
+                        already_landed_proof_sha,
+                        head,
+                    ) {
                         *lease_refusal.borrow_mut() = Some(error);
                         return Err(policy_error("remote head moved before negotiation"));
                     }
@@ -2041,10 +2115,13 @@ fn push(
                 Lease::At(expected) => {
                     if update.src() != expected {
                         if explicit_expected.is_some() {
-                            *lease_refusal.borrow_mut() = Some(WorktreeCliError::ExpectedRemoteHeadMoved {
-                                branch: branch.into(), expected: expected.to_string(),
-                                actual: (!update.src().is_zero()).then(|| update.src().to_string()),
-                            });
+                            *lease_refusal.borrow_mut() =
+                                Some(WorktreeCliError::ExpectedRemoteHeadMoved {
+                                    branch: branch.into(),
+                                    expected: expected.to_string(),
+                                    actual: (!update.src().is_zero())
+                                        .then(|| update.src().to_string()),
+                                });
                         }
                         return Err(policy_error(&format!(
                             "stale lease: remote {local_ref} is at {}, expected {expected}",
@@ -2070,9 +2147,9 @@ fn push(
             if let Some(checked) = checked_head {
                 if update.dst() != checked {
                     return Err(policy_error(&format!(
-                        "branch {branch} moved after the merge check: checked {checked}, sending {}",
-                        update.dst()
-                    )));
+                    "branch {branch} moved after the merge check: checked {checked}, sending {}",
+                    update.dst()
+                )));
                 }
             }
             if explicit_expected.is_some() && update.dst() != head {
@@ -2106,6 +2183,16 @@ fn push(
         https::run(url, credential, deadline, None, |transport_url| {
             let mut remote = anonymous_remote(&repo, transport_url)?;
             credential.verify_attempt(url, deadline, None)?;
+            if let Some(permission) = permission {
+                let remaining = deadline.map_or(GIT_NETWORK_OPERATION_TIMEOUT, |d| d.remaining());
+                if let Err(error) = permission(remaining) {
+                    *permission_refusal.borrow_mut() = Some(error);
+                    return Err(policy_error("SSH push permission not granted"));
+                }
+                if let Some(deadline) = deadline {
+                    deadline.check_git()?;
+                }
+            }
             remote.push(&[format!("+{local_ref}:{local_ref}")], Some(&mut options))
         })?;
         drop(options);
@@ -2115,6 +2202,12 @@ fn push(
         Ok(())
     });
 
+    if let Some(refusal) = permission_refusal.into_inner() {
+        return Attempted {
+            result: Err(refusal),
+            attempts: attempted.attempts,
+        };
+    }
     let mut outcome = attempted.result;
     if let Some(refusal) = lease_refusal.borrow_mut().take() {
         outcome = Err(refusal);
