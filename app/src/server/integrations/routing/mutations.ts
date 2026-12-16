@@ -1575,6 +1575,10 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       input = await deliverIntegrationFollowUp(tx, {
         task: owner,
         delivery: live,
+        replacesScalarRequeue:
+          removed &&
+          pending?.dispatchGuard?.kind === "integration_input" &&
+          pending.dispatchGuard.scalarRequeue,
         sourceAuthorization,
         payload: payloadForMutation(correctionRequired, rendered),
         displayBody: message.text,

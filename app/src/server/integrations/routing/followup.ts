@@ -64,6 +64,7 @@ export async function deliverIntegrationFollowUp(
     displayBody: string;
     sender: SystemInputSender;
     origin: IntegrationAdmission["origin"];
+    replacesScalarRequeue?: boolean;
     createdAt?: Date;
     attachmentNotices?: IntegrationAttachmentNotices;
   },
@@ -81,7 +82,7 @@ export async function deliverIntegrationFollowUp(
     deliveryId: input.delivery.id,
     scalarRequeue:
       input.origin.inbox.provider === "slack" &&
-      !!input.delivery.inputRearmedAt &&
+      (!!input.delivery.inputRearmedAt || !!input.replacesScalarRequeue) &&
       !input.delivery.decisionSequence,
     payload: input.payload,
     displayBody: input.displayBody,

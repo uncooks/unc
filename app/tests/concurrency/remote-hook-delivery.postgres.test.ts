@@ -3741,12 +3741,32 @@ describePostgres("remote webhook transport", () => {
               await reportDeliveries(),
             );
             expect(next.dispatchGuard).toMatchObject({ scalarRequeue: true });
-            await first.db
-              .update(integrationInboxDeliveries)
-              .set({ dueAt: now() })
-              .where(eq(integrationInboxDeliveries.id, frozen.id));
-            await processStagedForgeDelivery(second.db, frozen.id);
-            await deferred();
+            const retryForge = async () => {
+              await first.db
+                .update(integrationInboxDeliveries)
+                .set({ dueAt: now() })
+                .where(eq(integrationInboxDeliveries.id, frozen.id));
+              await processStagedForgeDelivery(second.db, frozen.id);
+              await deferred();
+            };
+            await retryForge();
+            const { slackMessageChangedEvent } = await import("../helpers/slack");
+            await sendSlack(
+              slackMessageChangedEvent({
+                channel: SLACK_CORE.channelId,
+                messageTs: "1800000001.000100",
+                threadTs: SLACK_CORE.rootTs,
+                userId: SLACK_CORE.humanUserId,
+                revisionTs: "1800000002.000100",
+                text: "<@UCOREBOT> Edited Slack predecessor",
+              }),
+            );
+            const [replacement] = await first.db.select().from(pendingAgentInputs);
+            const editedReply = must(replacement, await reportDeliveries());
+            expect(editedReply.id).not.toBe(next.id);
+            expect(editedReply.integrationDeliveryId).not.toBe(slackId);
+            expect(editedReply.dispatchGuard).toMatchObject({ scalarRequeue: true });
+            await retryForge();
             const [live] = await first.db
               .update(agents)
               .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
@@ -3761,8 +3781,8 @@ describePostgres("remote webhook transport", () => {
                 throwOnDirectFailure: true,
               }),
             );
-            expect(inputFrames[1]).toContain("Slack predecessor");
-            await verdict(next.id, "started");
+            expect(inputFrames[1]).toContain("Edited Slack predecessor");
+            await verdict(editedReply.id, "started");
           } else
             expect(await lookup(slackId), await reportDeliveries()).toMatchObject({
               status: "settled",
@@ -5139,15 +5159,21 @@ describePostgres("remote webhook transport", () => {
       ).toMatchObject({ kind: "settled" });
     }
 
-    it("keeps native refresh and its unconsumed App change independent of GitLab retirement", async () => {
+    it("keeps native refresh and its unconsumed App change independent of both attachments", async () => {
       const ra = await remote("a", "ra", "shared");
       const gitlab = await remote("a", "gl", "other", "gitlab", "101");
       await installApp(["a"]);
-      await activate(ra);
       expect((await signedNative("refresh", comment(31, 300, "@unc implement"))).status).toBe(200);
-      expect(await blockersFor(ra)).toContainEqual(
-        expect.stringContaining("installation reconcile"),
+      expect(await blockersFor(ra)).toContain(
+        "Finish or reconcile pending forge delivery before removal.",
       );
+      await processPending();
+      expect(
+        await first.query(
+          "select installation_id from github_app_installation_reconciles where generation<>reconciled_generation",
+        ),
+      ).toEqual([{ installation_id: "42" }]);
+      expect(await blockersFor(ra)).toEqual([]);
       expect(await blockersFor(gitlab)).toEqual([]);
       const github = createFakeGithubApp();
       github.install(42, {
@@ -5169,10 +5195,28 @@ describePostgres("remote webhook transport", () => {
           "select kind from integration_change_events where provider='github_app' and consumed_at is null",
         ),
       ).toContainEqual({ kind: "synced" });
-      expect(await blockersFor(ra)).toContainEqual(
-        expect.stringContaining("hook eligibility change"),
-      );
+      expect(await blockersFor(ra)).toEqual([]);
+      expect(await blockersFor(gitlab)).toEqual([]);
       await removeUnhooked(gitlab);
+      await removeUnhooked(ra);
+    });
+
+    it("blocks only the owning attachment while native hook admission awaits recovery", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const gitlab = await remote("a", "gl", "other", "gitlab", "101");
+      await installApp(["a"]);
+      await activate(ra);
+      await failAfterInboxInsert(async () => {
+        expect((await signedNative("owned", comment(31, 300, "@unc implement"))).status).toBe(500);
+      });
+      const admission = "Finish or reconcile pending installation target admission before removal.";
+      expect(await blockersFor(ra)).toContain(admission);
+      expect(await blockersFor(gitlab)).toEqual([]);
+      await recover("owned");
+      const blockers = await blockersFor(ra);
+      expect(blockers).not.toContain(admission);
+      expect(blockers).toContain("Finish or reconcile pending forge delivery before removal.");
+      expect(await blockersFor(gitlab)).toEqual([]);
     });
 
     async function drainEntry(id: string) {
