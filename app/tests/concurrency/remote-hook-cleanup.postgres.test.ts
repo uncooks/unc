@@ -241,6 +241,69 @@ describePostgres("remote hook cleanup and retirement", () => {
   }, 180_000);
   afterEach(async () => env.destroy());
 
+  it.each(["unsent", "unknown", "reclaimed"])(
+    "checks delayed ordinary evidence after deletion adoption: %s",
+    async (mode) => {
+      const db = owner.db;
+      await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
+      await db.transaction((tx) => service.beginRetirement(tx, a.target));
+      const [claimed] = await db
+        .update(projectHookCleanups)
+        .set({ claimToken: randomUUID(), claimUntil: sql`clock_timestamp()+interval '3 minutes'` })
+        .where(cleanupForA())
+        .returning();
+      if (!claimed) throw new Error("Missing ordinary claim");
+      const now = await dueWorkTime(db);
+      deleteError =
+        mode === "unknown"
+          ? new Error("Lost reply")
+          : new GitProviderError("Deletion in progress", null, "conflict", {
+              mutationUnsent: true,
+            });
+      const result = await service.worker.run(db, claimed, now);
+      deleteError = null;
+      const input = { ...(await seedHardDeletion()), deletionClaim: randomUUID() };
+      await db
+        .update(hardDeletionRequests)
+        .set({
+          claimToken: input.deletionClaim,
+          claimUntil: sql`clock_timestamp()+interval '3 minutes'`,
+        })
+        .where(eq(hardDeletionRequests.id, projectId));
+      await db
+        .update(projectHookCleanups)
+        .set({
+          claimUntil: new Date(3),
+          providerDispatchStartedAt: new Date(1),
+          providerDispatchLeaseUntil: new Date(2),
+        })
+        .where(cleanupForA());
+      const pass = () => service.teardownForDeletion(db, input);
+      expect((await pass()).settled).toBe(false);
+      expect(await readCleanupForA()).toMatchObject({
+        deletionRequestId: projectId,
+        claimToken: claimed.claimToken,
+      });
+      if (mode === "reclaimed")
+        await db.update(projectHookCleanups).set({ claimToken: randomUUID() }).where(cleanupForA());
+      const adopted = await readCleanupForA();
+      await service.worker.complete(db, claimed, result, now);
+      if (mode !== "unsent") {
+        expect(await readCleanupForA()).toEqual(adopted);
+        return;
+      }
+      expect(await readCleanupForA()).toMatchObject({
+        deletionRequestId: projectId,
+        claimToken: null,
+        completedAt: null,
+        outcome: null,
+      });
+      await db.update(projectHookCleanups).set({ retryNotBefore: null }).where(cleanupForA());
+      expect((await pass()).settled).toBe(true);
+      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted" });
+    },
+  );
+
   it.each(["takeover", "expiry", "unknown"])(
     "retains in-flight deletion proof across %s",
     async (mode) => {

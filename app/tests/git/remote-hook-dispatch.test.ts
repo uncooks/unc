@@ -616,22 +616,73 @@ describe("remote hook dispatch", () => {
             .update(projectWebhookRegistrations)
             .set({ state: "retired" })
             .where(eq(projectWebhookRegistrations.id, fence.attemptId));
-          const before = [...received];
+          const beforeRetirement = [...received];
           const long = sql`clock_timestamp()+interval '3 minutes'`,
             short = sql`clock_timestamp()+interval '2 seconds'`;
-          await db
-            .update(projects)
-            .set({ canvasDeletionStartedAt: new Date() })
-            .where(eq(projects.id, projectId));
-          await db.insert(hardDeletionRequests).values({
-            id: projectId,
-            kind: "project",
-            accountId,
-            projectId,
-            claimToken: deletionClaim,
-            claimUntil: long,
-          });
+          const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
           const criteria = eq(projectHookCleanups.id, cleanup.cleanupId);
+          const expired = sql`clock_timestamp()-interval '1 second'`;
+          const job = createRemoteHookCleanupJob(db, service.worker, {
+            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+          });
+          const credentialWitness = renewed.witness;
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              callback: cleanup.callback,
+              credentialWitness,
+              hookId: "18",
+              installedGeneration: null,
+            });
+          });
+          const [ordinary] = await job.claim(db, { limit: 1 });
+          if (!ordinary) throw new Error("Missing ordinary retirement claim");
+          expect(ordinary.row.hookId).toBe("18");
+          transport.mockImplementationOnce(async (...args) => {
+            await requestHardDeletion(
+              db,
+              {
+                target: { kind: "project", accountId, projectId },
+                actorUserId: userId,
+                forceAbandonSlackCanvases: false,
+                forceAbandonSlackTokens: false,
+              },
+              deletionClaim,
+            );
+            return originalTransport(...args);
+          });
+          const refusal = await job.run(ordinary);
+          expect(refusal).toMatchObject({ deleteUnsent: true });
+          await job.complete(ordinary, refusal);
+          await socketCheckpoint(ws);
+          expect(received).toEqual(beforeRetirement);
+          const retiring = eq(projectHookCleanups.id, ordinary.row.id);
+          const [released] = await db.select().from(projectHookCleanups).where(retiring);
+          expect(released).toMatchObject({
+            deletionRequestId: null,
+            claimToken: null,
+            claimUntil: null,
+            outcome: null,
+            completedAt: null,
+            retryAttempts: 0,
+            manualBlock: null,
+          });
+          expect(released?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
+          expect(released?.retryNotBefore).toBeInstanceOf(Date);
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: expired, retryNotBefore: null })
+            .where(retiring);
+          reply = { ok: true, value: null };
+          await pass();
+          expect(received).toHaveLength(beforeRetirement.length + 1);
+          expect(received.at(-1)).toMatchObject({ type: "deleteWebhook", webhookId: "18" });
+          expect((await db.select().from(projectHookCleanups).where(retiring))[0]).toMatchObject({
+            deletionRequestId: projectId,
+            outcome: "deleted",
+          });
+          const before = [...received];
           await db
             .update(projectHookCleanups)
             .set({ claimToken: null, claimUntil: null })
@@ -650,7 +701,6 @@ describe("remote hook dispatch", () => {
               })
               .where(criteria);
           };
-          const expired = sql`clock_timestamp()-interval '1 second'`;
           for (const budget of [short, expired])
             for (const parent of [true, false]) {
               await freshBudget();
@@ -690,7 +740,6 @@ describe("remote hook dispatch", () => {
                 expect(request?.claimUntil?.getTime()).toBeLessThan(Date.now());
               expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
             }
-          const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
           await db.update(members).set({ role: "owner" }).where(eq(members.id, userId));
           for (const kind of ["project", "account"] as const) {
             await freshBudget();

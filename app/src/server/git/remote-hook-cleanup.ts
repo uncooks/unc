@@ -878,7 +878,8 @@ export function createRemoteHookCleanup(deps: {
         : null;
       // Each child token owns one operation. After expiry or takeover the
       // sender can still report evidence for that child, never settle the parent.
-      const unsent = deletion && deletionClaim && !row.registrationId && outcome.deleteUnsent;
+      const deleting = owner.projectDeleting || account.deletionStartedAt !== null;
+      const unsent = deleting && !row.registrationId && outcome.deleteUnsent === true;
       const confirmed = !row.registrationId && !("retryable" in outcome) && !outcome.next;
       let evidenceOnly = false;
       if (deletion) {
@@ -887,7 +888,10 @@ export function createRemoteHookCleanup(deps: {
           accountDeleting: account.deletionStartedAt !== null,
         }));
         if (evidenceOnly && (!deletionClaim || (!unsent && !confirmed))) return;
-      } else if ((owner.projectDeleting || account.deletionStartedAt) && !confirmed) return;
+      } else if (deleting && !confirmed) {
+        if (!unsent) return;
+        evidenceOnly = true;
+      }
       const [locked] = await tx
         .select({ row: cleanups, live: sql<boolean>`${cleanups.claimUntil} > clock_timestamp()` })
         .from(cleanups)
@@ -897,7 +901,17 @@ export function createRemoteHookCleanup(deps: {
             eq(cleanups.id, row.id),
             eq(cleanups.claimToken, token),
             isNull(cleanups.completedAt),
-            sql`${cleanups.deletionRequestId} IS NOT DISTINCT FROM ${row.deletionRequestId}::text`,
+            // Adoption can retag an expired reservation before its refusal arrives.
+            // Only a certified non-send follows the unchanged token to a successor.
+            or(
+              sql`${cleanups.deletionRequestId} IS NOT DISTINCT FROM ${row.deletionRequestId}::text`,
+              unsent && evidenceOnly && owner.projectDeleting && !deletion
+                ? eq(cleanups.deletionRequestId, ref.projectId)
+                : undefined,
+              unsent && evidenceOnly && account.deletionStartedAt
+                ? eq(cleanups.deletionRequestId, ref.accountId)
+                : undefined,
+            ),
           ),
         )
         .for("update");
