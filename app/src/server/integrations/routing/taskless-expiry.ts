@@ -336,7 +336,7 @@ function subjectUnreferenced() {
         AND i.event_class IN ('fresh', 'state_fact')
         AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
         AND d.status <> 'settled'
-        AND substring(integration_subjects.connection_key FROM ${FORGE_ROUTING_REPOSITORY_PREFIX.length + 1})::jsonb =
+        AND substring(integration_subjects.connection_key FROM ${FORGE_ROUTING_REPOSITORY_PREFIX.length + 1}::int)::jsonb =
           jsonb_build_array(
             i.account_id, i.provider, ${origin},
             i.access_target#>>'{frozen,authority,repository,id}'
