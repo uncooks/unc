@@ -938,6 +938,33 @@ describe("remote hook jobs", () => {
     },
   );
 
+  it("retiring a never-sent registration leaves fresh demand after reconcile settlement", async () => {
+    const { db, credentialWitness } = await setupVerifiedPat();
+    await db.insert(projectWebhookRegistrations).values({
+      id: crypto.randomUUID(),
+      projectId: a.projectId,
+      remoteId: a.remoteId,
+      provider: a.provider,
+      repoUrl: a.repoUrl,
+      forgeRepoId: a.forgeRepoId,
+      state: "creating",
+      credentialWitness,
+      callbackUrl: "https://unc.example/api/webhooks/project/a",
+      createdAt: past,
+    });
+    const deps = dependencies();
+    const job = createRemoteHookReconcileJob(db, deps);
+    await db.transaction((tx) => armRemoteHookReconcile(tx, a));
+    const first = must((await job.claim(db, { limit: 1 }))[0], "initial claim");
+    await job.complete(first, await job.run(first));
+    expect(deps.registration.register).not.toHaveBeenCalled();
+    const resumed = must((await job.claim(db, { limit: 1 }))[0], "rearmed claim");
+    expect(resumed.row.demandGeneration).toBeGreaterThan(first.row.demandGeneration);
+    await job.complete(resumed, await job.run(resumed));
+    expect(deps.registration.register).toHaveBeenCalledTimes(1);
+    expect(await job.claim(db, { limit: 1 })).toEqual([]);
+  });
+
   it("wakes only the capable idle runtime for a deletion-owned hook", async () => {
     const { db, credentialWitness } = await setupVerifiedPat();
     const { createRemoteAutomation } = await import("@/server/git/remote-automation");
@@ -983,6 +1010,24 @@ describe("remote hook jobs", () => {
     expect(await idle.hasRuntimeDueWork(db, "old", now)).toBe(false);
     expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
     expect(await idle.isRuntimeQuiet(db, "ready", now)).toBe(false);
+    const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
+    await connectTestRuntime(db, "ready", {
+      session: registerStubRuntimeSocket("ready", capabilities),
+    });
+    await db.update(projectHookCleanups).set({
+      providerDispatchStartedAt: now,
+      providerDispatchLeaseUntil: new Date(now.getTime() + 60000),
+    });
+    await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, "old"));
+    await connectTestRuntime(db, "old", {
+      session: registerStubRuntimeSocket("old", capabilities),
+    });
+    const at = new Date();
+    expect(await idle.hasRuntimeDueWork(db, "ready", at)).toBe(false);
+    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(false);
+    expect(await db.transaction((tx) => idle.markRuntimeIdleIfQuiet(tx, "ready", at))).toBe(false);
+    await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: past, dueAt: null });
+    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(true);
   });
 
   it("parks a permanent operation failure without suppressing a sibling or rotated generation", async () => {

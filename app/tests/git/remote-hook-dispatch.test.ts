@@ -601,12 +601,21 @@ describe("remote hook dispatch", () => {
         expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
         if (provider === "gitlab" && renewed?.witness) {
           const deletionClaim = crypto.randomUUID();
-          const fence = {
-            ...cleanup,
-            credentialWitness: renewed.witness,
-            deletionRequestId: projectId,
-            deletionClaim,
-          };
+          const service = createRemoteHookCleanup({
+            dispatch: remoteHookDispatch,
+            admission: remoteHookDelivery,
+          });
+          const pass = () =>
+            service.teardownForDeletion(db, {
+              accountId,
+              projectId,
+              requestId: projectId,
+              deletionClaim,
+            });
+          await db
+            .update(projectWebhookRegistrations)
+            .set({ state: "retired" })
+            .where(eq(projectWebhookRegistrations.id, fence.attemptId));
           const before = [...received];
           const long = sql`clock_timestamp()+interval '3 minutes'`,
             short = sql`clock_timestamp()+interval '2 seconds'`;
@@ -622,7 +631,12 @@ describe("remote hook dispatch", () => {
             claimToken: deletionClaim,
             claimUntil: long,
           });
-          for (const parent of [true, false]) {
+          const criteria = eq(projectHookCleanups.id, cleanup.cleanupId);
+          await db
+            .update(projectHookCleanups)
+            .set({ claimToken: null, claimUntil: null })
+            .where(criteria);
+          const freshBudget = async () => {
             await db
               .update(hardDeletionRequests)
               .set({ claimUntil: long })
@@ -630,11 +644,14 @@ describe("remote hook dispatch", () => {
             await db
               .update(projectHookCleanups)
               .set({
-                deletionRequestId: projectId,
-                claimUntil: long,
+                retryNotBefore: null,
                 providerDispatchLeaseUntil: sql`clock_timestamp()-interval '1 second'`,
               })
-              .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+              .where(criteria);
+          };
+          for (const parent of [true, false]) {
+            await freshBudget();
+            const count = transport.mock.calls.length;
             transport.mockImplementationOnce(async (...args) => {
               if (parent)
                 await db
@@ -648,12 +665,21 @@ describe("remote hook dispatch", () => {
                   .where(eq(projectHookCleanups.id, cleanup.cleanupId));
               return originalTransport(...args);
             });
-            await expect(
-              remoteHookDispatch.send(db, { fence, operation: del }),
-            ).rejects.toMatchObject({ mutationUnsent: true });
+            await expect(pass()).resolves.toMatchObject({ settled: false });
+            expect(transport.mock.calls).toHaveLength(count + 1);
             await socketCheckpoint(ws);
             expect(received).toEqual(before);
+            const [deferred] = await db.select().from(projectHookCleanups).where(criteria);
+            expect(deferred?.claimToken).toBeNull();
+            expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
           }
+          await freshBudget();
+          reply = { ok: true, value: null };
+          await pass();
+          expect(received).toHaveLength(before.length + 1);
+          expect((await db.select().from(projectHookCleanups).where(criteria))[0]?.outcome).toBe(
+            "deleted",
+          );
         }
 
         if (provider === "github") {

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { decryptAppSecret } from "@/server/app-secrets";
 import { planPat } from "./backfill-pat";
 import { evidenceSchema, BackfillBlock, validateRoot } from "./backfill-evidence";
-import { originalWebhookRemote } from "./legacy-authority";
+import { matchesClone, originalWebhookRemote, legacyHookGeneration } from "./legacy-authority";
 import { and, eq, sql } from "drizzle-orm";
 import { bindingMatches, gitTokenBinding } from "@/lib/sealed-secret";
 import { accountIntegrations, accountKeys, projects, secrets } from "@/server/db/schema";
@@ -11,7 +11,6 @@ import { getEnvelopeWithIdentity, SECRET_NAMES } from "@/server/kbs/secrets-stor
 import { requireEvidence, type Evidence, type Root, type Tx } from "./backfill-evidence";
 import { gitlabBotMatchPathsSql } from "./connection-candidates";
 import { coverageIntegrationEligibleSql } from "./connection-target";
-import { digest, legacyOriginId } from "./legacy-authority";
 import {
   type RemoteHookCredentialWitness,
   remoteHookCredentialWitnessSchema,
@@ -19,13 +18,6 @@ import {
 
 type Current = NonNullable<Evidence["current"]>;
 type BotExpiryCheck = (now: number) => string | null;
-
-function generation(parts: readonly string[]) {
-  // A digest-derived UUID keeps independent checkpoints reproducible without storing another mapping.
-  const hash = digest(parts);
-  const variant = ((Number.parseInt(hash.slice(16, 17), 16) & 3) | 8).toString(16);
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-}
 
 async function verifyBotRegistrar(
   tx: Tx,
@@ -210,13 +202,12 @@ export async function planLegacyHook(
       webhookRegistrarKind: witness.kind,
       webhookIntegrationId: witness.integrationId,
       webhookCredentialWitness: remoteHookCredentialWitnessSchema.parse(witness),
-      webhookInstalledGeneration: generation([
-        "legacy-hook-installed-v1",
-        legacyOriginId(owner),
+      webhookInstalledGeneration: legacyHookGeneration(
+        owner,
         root.forgeRepoId,
         project.webhookId,
         proof.callback.url,
-      ]),
+      ),
     },
   };
 }
@@ -255,9 +246,10 @@ async function inspectLockedHook(tx: Tx, evidence: Evidence) {
     current.repoUrl !== remote.repoUrl ||
     current.gitProvider !== remote.gitProvider ||
     current.origin !== remote.origin ||
-    project.repoUrl !== current.repoUrl ||
-    project.gitProvider !== current.gitProvider ||
-    project.forgeRepoId !== current.forgeRepoId ||
+    !project.repoUrl ||
+    !project.gitProvider ||
+    !matchesClone(remote, project.repoUrl, project.gitProvider) ||
+    (project.forgeRepoId !== null && project.forgeRepoId !== current.forgeRepoId) ||
     remote.webhookReplacementPendingAt ||
     project.webhookReplacementPendingAt ||
     remote.webhookBotDenied ||

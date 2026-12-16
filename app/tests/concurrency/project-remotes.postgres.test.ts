@@ -5313,39 +5313,74 @@ describePostgres("project remote storage", () => {
     });
   });
 
-  it("requires independent callback and original registrar evidence after conversion", async () => {
-    const { db } = first;
-    const { proof: rawProof, manifest } = await populated();
-    const { evidenceSchema } = await import("@/server/git/backfill-evidence");
-    const proof = evidenceSchema.shape.projects.element.parse(rawProof);
-    if (!proof.current) throw new Error("Missing current repository");
-    const { baseline } = await offlineBackfill(db, manifest, dry);
-    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
-    const { inspectOriginalHook } = await import("@/server/git/backfill-hook");
-    await db
-      .update(projects)
-      .set({ webhookCutoverIntegrationId: null })
-      .where(eq(projects.id, owner.projectId));
-    await db
-      .update(projectGitRemotes)
-      .set({ webhookCutoverIntegrationId: null })
-      .where(eq(projectGitRemotes.projectId, owner.projectId));
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(verifiedAt) + 3600000);
-    try {
+  it.each(["42", null])(
+    "requires independent callback and original registrar evidence after conversion with scalar ID %s",
+    async (scalarId) => {
+      const { db } = first;
+      const { proof: rawProof, manifest } = await populated();
+      await db
+        .update(projects)
+        .set({ forgeRepoId: scalarId })
+        .where(eq(projects.id, owner.projectId));
+      const { evidenceSchema } = await import("@/server/git/backfill-evidence");
+      const proof = evidenceSchema.shape.projects.element.parse(rawProof);
+      if (!proof.current) throw new Error("Missing current repository");
+      const { baseline } = await offlineBackfill(db, manifest, dry);
+      await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+      const { inspectOriginalHook } = await import("@/server/git/backfill-hook");
+      await db
+        .update(projects)
+        .set({ webhookCutoverIntegrationId: null })
+        .where(eq(projects.id, owner.projectId));
+      await db
+        .update(projectGitRemotes)
+        .set({ webhookCutoverIntegrationId: null })
+        .where(eq(projectGitRemotes.projectId, owner.projectId));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(verifiedAt) + 3600000);
+      try {
+        expect(
+          await inspectOriginalHook(db, {
+            ...proof,
+            current: { ...proof.current, webhook: undefined },
+          }),
+        ).toEqual({ kind: "held" });
+        expect(await inspectOriginalHook(db, proof)).toMatchObject({
+          kind: "proved",
+          hookId: "17",
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      const { cleanup, residualHookCustody } = await import("@/server/git/remote-lifecycle");
+      const { expireRemoteHookCleanup } = await import("@/server/git/remote-hook-cleanup");
+      const residual = () => db.transaction((tx) => residualHookCustody(tx, [owner.projectId]));
+      expect(await residual()).toBe(false);
+      const remoteId = legacyOriginId(owner);
+      await db.transaction((tx) => cleanup.beginRetirement(tx, { ...owner, remoteId }));
+      const [claimed] = await db
+        .update(projectHookCleanups)
+        .set({
+          claimToken: crypto.randomUUID(),
+          claimUntil: sql`clock_timestamp()+interval '3 minutes'`,
+        })
+        .where(eq(projectHookCleanups.remoteId, remoteId))
+        .returning();
+      if (!claimed) throw new Error("Missing original cleanup");
+      await cleanup.worker.complete(db, claimed, { next: null }, new Date());
+      await db.transaction((tx) => retireProjectRemote(tx, { ...owner, id: remoteId }, "retired"));
       expect(
-        await inspectOriginalHook(db, {
-          ...proof,
-          current: { ...proof.current, webhook: undefined },
-        }),
-      ).toEqual({ kind: "held" });
-      expect(await inspectOriginalHook(db, proof)).toMatchObject({
-        kind: "proved",
-        hookId: "17",
-      });
-    } finally {
-      clock.mockRestore();
-    }
-  });
+        await db.transaction((tx) =>
+          expireRemoteHookCleanup(tx, claimed.id, sql`clock_timestamp()+interval '90 days'`),
+        ),
+      ).toBe(false);
+      expect(await residual()).toBe(false);
+      await db
+        .update(projectHookCleanups)
+        .set({ installedGeneration: crypto.randomUUID() })
+        .where(eq(projectHookCleanups.id, claimed.id));
+      expect(await residual()).toBe(true);
+    },
+  );
 
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;

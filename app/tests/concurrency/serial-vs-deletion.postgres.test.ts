@@ -178,6 +178,7 @@ describePostgres("entity serial writers against project deletion", () => {
         providerDispatchStartedAt: new Date(1),
         providerDispatchLeaseUntil: new Date(2),
       });
+      let blocked = true;
       let proof = false,
         ready = false;
       const service = createRemoteDeletion(db, {
@@ -191,6 +192,7 @@ describePostgres("entity serial writers against project deletion", () => {
           )[0]?.state,
         reconcile: () => Promise.resolve(proof),
         async settle(tx, _claim, state, confirmed) {
+          if (blocked) return { kind: "blocked" };
           if (!confirmed) return { kind: "pending", notBefore: new Date(1) };
           if (state === "dispatch_unknown")
             await tx
@@ -209,6 +211,17 @@ describePostgres("entity serial writers against project deletion", () => {
       await expect(service.remove(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
       expect(await read()).toBeUndefined();
       await db.update(members).set({ role: "owner" }).where(eq(members.userId, userId));
+      await expect(service.remove(input)).rejects.toThrow(
+        "Remote deletion requires downstream reconciliation",
+      );
+      expect(await read()).toMatchObject({
+        blockedReason: "failed",
+        dueAt: null,
+        claimToken: null,
+        claimUntil: null,
+      });
+      expect(await service.job.claim(db, { limit: 1 })).toEqual([]);
+      blocked = false;
       expect(await service.remove(input)).toMatchObject({ status: "deleting" });
       expect(await read()).toMatchObject({ claimToken: null, claimUntil: null });
       const [crashed] = await service.job.claim(db, { limit: 1 });

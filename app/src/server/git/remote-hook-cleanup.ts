@@ -818,6 +818,13 @@ export function createRemoteHookCleanup(deps: {
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
+      if (
+        deletionClaim &&
+        error instanceof GitProviderError &&
+        error.mutationUnsent &&
+        error.errorClass === "deadline"
+      )
+        return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
       if (error.name === "ExternalAdmissionSupersededError")
         return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
       if (isRuntimeAbsentError(error) || external?.failure.disposition === "wait") {
@@ -989,9 +996,9 @@ export function createRemoteHookCleanup(deps: {
         !current.registrationId &&
         current.providerDispatchStartedAt &&
         current.providerDispatchStartedAt.getTime() !== row.providerDispatchStartedAt?.getTime() &&
+        !(outcome.error && "mutationUnsent" in outcome.error && outcome.error.mutationUnsent) &&
         (outcome.retryable === "hook_cleanup_unconfirmed" ||
           (outcome.error &&
-            !("mutationUnsent" in outcome.error && outcome.error.mutationUnsent) &&
             !(outcome.error instanceof GitProviderError && outcome.error.statusCode)))
       ) {
         await tx
@@ -1289,6 +1296,13 @@ export async function remoteHooksSettledForDeletion(
   return cleanup === undefined;
 }
 
+// A migrated scalar pointer survives ordinary retirement. Its deletion receipt
+// is the remaining custody proof until project cascade.
+export const freeOfScalarPointer = sql`not exists (select from projects p
+  where p.id=${cleanups.remoteProjectId} and p.account_id=${cleanups.accountId}
+    and p.webhook_id=${cleanups.hookId} and ${cleanups.installedGeneration} is not null
+    and ${cleanups.outcome}='deleted')`;
+
 /** Only settled history expires. Unresolved/manual evidence remains an owner. */
 export async function expireRemoteHookCleanup(
   tx: Tx,
@@ -1301,6 +1315,7 @@ export async function expireRemoteHookCleanup(
       and(
         eq(cleanups.id, id),
         isNotNull(cleanups.remoteId),
+        freeOfScalarPointer,
         lte(cleanups.completedAt, before),
         inArray(cleanups.outcome, ["deleted", "cancelled"]),
         isNull(cleanups.manualResolution),
@@ -1350,7 +1365,12 @@ export async function recoverHookAttempt(
   const uncertain = attempt.state === "unknown" || !!attempt.providerDispatchStartedAt;
   if (!attempt.webhookId && !uncertain && !attempt.providerDispatchLeaseUntil) {
     await retireAttempt(tx, ref, attempt);
-    return true;
+    if (remote.state === "attached") {
+      // A new generation survives completion of the pass retiring the reservation.
+      const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
+      await armRemoteHookReconcile(tx, ref);
+    }
+    return "unsent" as const;
   }
   const frozen = targetForAttempt(remote, attempt);
   const selection = await frozenRemoteHookSelection(

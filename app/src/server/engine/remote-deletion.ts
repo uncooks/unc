@@ -65,16 +65,22 @@ async function current(tx: Tx, claim: Claim) {
   if (!request) throw new HardDeleteCleanupPending();
 }
 
-async function prefix(tx: Tx, claim: Claim) {
+async function checkProject(tx: Tx, target: Extract<HardDeletionTarget, { kind: "project" }>) {
+  const [p] = await tx
+    .select({ clock: projects.canvasDeletionStartedAt })
+    .from(projects)
+    .where(and(eq(projects.id, target.projectId), eq(projects.accountId, target.accountId)))
+    .for("no key update");
+  if (!p?.clock) throw new HardDeleteCleanupPending();
+}
+
+async function prefix(tx: Tx, claim: Claim, final = false) {
   const { target } = claim;
   const account = await lockRemoteCoverage(tx, target.accountId, { deletionOwned: true });
   if (target.kind === "project") {
-    const [p] = await tx
-      .select({ clock: projects.canvasDeletionStartedAt })
-      .from(projects)
-      .where(and(eq(projects.id, target.projectId), eq(projects.accountId, target.accountId)))
-      .for("no key update");
-    if (account.deletionStartedAt || !p?.clock) throw new HardDeleteCleanupPending();
+    if (account.deletionStartedAt) throw new HardDeleteCleanupPending();
+    // In final preparation Canvas must lock provider owners before projects.
+    if (!final) await checkProject(tx, target);
   } else {
     if (!account.deletionStartedAt) throw new HardDeleteCleanupPending();
     const [child] = await tx
@@ -109,7 +115,7 @@ export function createRemoteDeletion<Work, Proof>(
     };
     return {
       deletionClaim: token,
-      prefix: (tx) => prefix(tx, claim),
+      prefix: (tx) => prefix(tx, claim, true),
       async drain() {
         const work = await db.transaction(async (tx) => {
           await prefix(tx, claim);
@@ -120,8 +126,9 @@ export function createRemoteDeletion<Work, Proof>(
           await prefix(tx, claim);
           return owner.settle(tx, claim, work, proof);
         });
-        if (result.kind !== "settled")
-          throw new HookTeardownPending(result.kind === "pending" ? result.notBefore : null);
+        if (result.kind === "blocked")
+          throw new Error("Remote deletion requires downstream reconciliation");
+        if (result.kind === "pending") throw new HookTeardownPending(result.notBefore);
       },
       async teardownForDeletion(db, input) {
         if (
@@ -134,6 +141,7 @@ export function createRemoteDeletion<Work, Proof>(
         return cleanup.teardownForDeletion(db, input);
       },
       async settledForDeletion(tx, ids) {
+        if (target.kind === "project") await checkProject(tx, target);
         if (
           (await residualHookCustody(tx, ids)) ||
           !(await cleanup.settledForDeletion(tx, ids)) ||

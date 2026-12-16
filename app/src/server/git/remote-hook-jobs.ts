@@ -35,6 +35,7 @@ import {
   recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
+  freeOfScalarPointer,
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -1296,7 +1297,7 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   // have no retry authority once both claim and dispatch leases are gone.
   ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
     AND ${cleanups.manualBlock} IS NULL AND ${cleanups.manualResolution} IS NULL
-    AND ${cleanups.deletionRequestId} IS NULL`,
+    AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfScalarPointer}`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],
   async handler(tx, candidate, guards) {
