@@ -69,7 +69,7 @@ vi.mock("@/components/ui/drawer", async (importOriginal) => {
   };
 });
 vi.mock("@/contexts/route-entities", () => ({
-  useRouteEntities: () => ({}),
+  useRouteEntities: () => ({ projectId: "p" }),
 }));
 vi.mock("@/contexts/task-navigation", () => ({
   useTaskNavigation: () => null,
