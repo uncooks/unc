@@ -132,7 +132,7 @@ async function settleSigningObservation(
   // Provider I/O is outside the reservation and settlement transactions.
   const { required, readError } = await read();
   // The stopped transfer release checks an unreadable probe against its protected baseline.
-  // Online checks retain the exact definitive fact rather than losing a signing veto.
+  // An unreadable online probe retains the last definitive observation.
   const effective = options?.stoppedTransfer
     ? required
     : (required ?? reservation.requiresSignedCommits);
