@@ -1,16 +1,21 @@
 // Local branch pruning for runtime bare clones.
 //
-// Every agent cuts its branch in the runtime's bare clone of its repo, and
-// nothing deletes that local branch once the task is done: a busy clone holds
-// thousands of them. `PruneBranches` hands the runtime a KEEP set — the branch
-// names no proven-terminal task owns — and the runtime deletes the rest under
-// further safety rules of its own.
+// Every agent cuts its branch in the runtime's bare clone of its repo.
+// `PruneBranches` deletes stale local branches there, such as those of
+// finished or deleted tasks; the worktree retention sweep sends it to each
+// runtime whose pass completed, after that pass's worktree removals. The
+// control plane hands the runtime a KEEP set per repo: every branch name
+// owned by a task that is not proven terminal, so a name shared by a terminal
+// task and one that is not proven terminal is kept. The runtime deletes
+// another local branch only when its own rules also allow it: the branch is
+// merged into the default branch, no HEAD, worktree or symbolic ref holds it,
+// and no running or recent spawn used it.
 //
-// SAFETY POSTURE. The keep set is the only thing standing between a live task
-// and the loss of its local branch, so it errs towards keeping: a task keeps
-// its branches unless its composite state PROVES it terminal. A missing row, a
-// structurally invalid row, and an unarchived failure all keep. An oversized
-// keep set is never truncated; the runtime is skipped instead.
+// SAFETY POSTURE. The keep set is the control plane's protection for a live
+// task's local branch, so it errs towards keeping: a task keeps its branches
+// unless its composite state PROVES it terminal. A missing row, a structurally
+// invalid row, and an unarchived failure all keep. An oversized keep set is
+// never truncated; the runtime is skipped instead.
 import { and, eq, gte, inArray, isNotNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import {

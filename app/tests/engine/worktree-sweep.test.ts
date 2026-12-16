@@ -35,7 +35,12 @@ import {
   type WorktreeEntry,
 } from "@/server/runtime/protocol";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
-import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import {
+  CommandAckLostError,
+  CommandAckTimeoutError,
+  CommandNotDispatchedError,
+} from "@/server/runtime/command-errors";
+import { WakeupLeaseLostError } from "@/server/scheduler/wakeups";
 import {
   CLOSURE_CAUSES,
   taskClosureSchema,
@@ -2494,6 +2499,72 @@ function pruneCalls() {
   return vi.mocked(sendRuntimeCommand).mock.calls.filter(([, c]) => c.type === "PruneBranches");
 }
 
+/**
+ * Answers one sweep pass per runtime: its retained records and listed
+ * directories, or `"fail"` for a listing that errors. Every worktree action is
+ * ACKed; PruneBranches answers with `prune`.
+ */
+function pruneRuntimes(
+  runtimes: Record<string, { retained: RetainedEntry[]; dirs: WorktreeEntry[] } | "fail">,
+  prune: () => Promise<CommandAckMessage>,
+) {
+  vi.mocked(sendRuntimeCommand).mockImplementation((runtimeId, command) => {
+    const runtime = runtimes[runtimeId];
+    switch (command.type) {
+      case "ListRetainedMetadata":
+        return Promise.resolve(
+          ack({ entries: runtime === "fail" ? [] : (runtime?.retained ?? []), nextCursor: null }),
+        );
+      case "ListWorktrees":
+        if (runtime === undefined || runtime === "fail")
+          return Promise.reject(new Error(`runtime ${runtimeId} unreachable`));
+        return Promise.resolve(
+          command.checkPaths
+            ? ack({
+                entries: [],
+                unparsed: [],
+                nextCursor: null,
+                missingPaths: [],
+                artifactFreePaths: [],
+              })
+            : listWorktreesAck(runtime.dirs),
+        );
+      case "ReconcileRetainedMetadata":
+      case "RemoveWorktree":
+        return Promise.resolve(ack({}));
+      case "PruneBranches":
+        return prune();
+      default:
+        return Promise.reject(new Error(`unexpected command ${command.type}`));
+    }
+  });
+}
+
+/** `<runtime>:<command>` for every non-listing command the sweep sent, in send order. */
+function actionSequence(): string[] {
+  return vi
+    .mocked(sendRuntimeCommand)
+    .mock.calls.filter(([, c]) => c.type !== "ListWorktrees" && c.type !== "ListRetainedMetadata")
+    .map(([runtimeId, c]) => `${runtimeId}:${c.type}`);
+}
+
+/** An aged, proven-terminal task on `runtimeId` whose two agent trees are listed. */
+async function scaffoldAgedTrees(db: TestDb, label: string, runtimeId: string) {
+  const s = await scaffoldBranchTask(db, label, { coordinator: runtimeId, worker: runtimeId });
+  await closeTask(db, s.taskId, { outcome: "success", cause: "user" });
+  await db
+    .update(agents)
+    .set({ turnIncarnationId: TEST_SPAWN_INCARNATION })
+    .where(eq(agents.taskId, s.taskId));
+  return [s.coordinator.id, s.worker.id].map((agentId): WorktreeEntry => ({
+    repo: "r",
+    agentId,
+    sizeBytes: null,
+    hasGitdir: true,
+    path: mkWirePath("r", agentId),
+  }));
+}
+
 /** Answers an empty, complete directory pass and the given PruneBranches ack. */
 function pruneRuntime(prune: () => Promise<CommandAckMessage>) {
   vi.mocked(sendRuntimeCommand).mockImplementation((_runtimeId, command) => {
@@ -2678,14 +2749,19 @@ describe("sweepWorktrees: branch prune", () => {
     }
   });
 
-  it("skips runtimes without the capability, an undispatched send and a failed pass; a failed prune never fails the sweep", async () => {
+  it("skips runtimes without the capability, an undispatched send and a failed pass; a failed prune never fails the sweep, session and lease loss do", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { runtimeId } = await createTestRuntime(db, { accountId: "acct-prune-skip" });
       await scaffoldBranchTask(db, "live", { coordinator: runtimeId });
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
       vi.spyOn(console, "info").mockImplementation(() => undefined);
-      const zero = { branchesPruned: 0, branchPruneFailed: 0, branchPruneReposSkipped: 0 };
+      const zero = {
+        branchesPruned: 0,
+        branchPruneFailed: 0,
+        branchPruneReposSkipped: 0,
+        branchPruneRuntimesFailed: 0,
+      };
 
       // No capability advertised: nothing is sent.
       pruneRuntime(() => Promise.reject(new Error("must not be sent")));
@@ -2719,15 +2795,27 @@ describe("sweepWorktrees: branch prune", () => {
         expect(await sweepWorktrees(db, { runtimeId })).toMatchObject({
           ...zero,
           runtimesQueried: 1,
+          branchPruneRuntimesFailed: 1,
         });
         expect(pruneCalls()).toHaveLength(1);
       }
 
-      // Session loss still aborts the sweep.
-      pruneRuntime(() => Promise.reject(new SessionSupersededError("socket replaced")));
-      await expect(sweepWorktrees(db, { runtimeId })).rejects.toBeInstanceOf(
-        SessionSupersededError,
-      );
+      // Session loss, an ACK lost with its socket, and lease loss still abort
+      // the sweep.
+      for (const loss of [
+        new SessionSupersededError("socket replaced"),
+        new CommandAckLostError({
+          runtimeId,
+          commandId: "prune-lost",
+          commandType: "PruneBranches",
+          dispatchedAt: new Date(),
+          message: "socket invalidated before the ACK",
+        }),
+        new WakeupLeaseLostError(runtimeId),
+      ]) {
+        pruneRuntime(() => Promise.reject(loss));
+        await expect(sweepWorktrees(db, { runtimeId })).rejects.toBe(loss);
+      }
 
       // A failed directory pass prunes nothing.
       vi.mocked(sendRuntimeCommand).mockReset();
@@ -2739,6 +2827,111 @@ describe("sweepWorktrees: branch prune", () => {
         runtimesFailed: 1,
       });
       expect(pruneCalls()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("treats an ACK timeout on a current session as a failed prune: the scanned removals go out and the sweep completes", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createTestRuntime(db, { accountId: "acct-prune-timeout" });
+      const dirs = [...(await scaffoldAgedTrees(db, "aged", runtimeId)), orphanDir(990_001)];
+      vi.mocked(runtimeHasCapability).mockImplementation(
+        (_rt, capability) => capability === PRUNE_BRANCHES_CAPABILITY,
+      );
+      const timeout = new CommandAckTimeoutError({
+        runtimeId,
+        commandId: "prune-timeout",
+        commandType: "PruneBranches",
+        dispatchedAt: new Date(),
+        timeoutMs: PRUNE_BRANCHES_ACK_TIMEOUT_MS,
+      });
+      pruneRuntimes({ [runtimeId]: { retained: [], dirs } }, () => Promise.reject(timeout));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+      const summary = await sweepWorktrees(db, { runtimeId });
+
+      expect(summary).toMatchObject({
+        runtimesQueried: 1,
+        runtimesFailed: 0,
+        deleted: 3,
+        deleteFailed: 0,
+        branchesPruned: 0,
+        branchPruneRuntimesFailed: 1,
+      });
+      const removedPaths = removeWorktreeCalls().map(({ command }) =>
+        command.type === "RemoveWorktree" ? command.worktreePath : command.type,
+      );
+      expect(removedPaths).toHaveLength(dirs.length);
+      expect(removedPaths).toEqual(expect.arrayContaining(dirs.map((dir) => dir.path)));
+      expect(actionSequence()).toEqual([
+        ...dirs.map(() => `${runtimeId}:RemoveWorktree`),
+        `${runtimeId}:PruneBranches`,
+      ]);
+      expect(warn).toHaveBeenCalledWith(
+        `[worktree-sweep] runtime ${runtimeId}: branch prune failed —`,
+        timeout,
+      );
+      expect(info.mock.calls.map(([msg]) => String(msg))).toContainEqual(
+        expect.stringContaining("1 runtime prune(s) failed"),
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("prunes a completed runtime only after every worktree action of the pass; a failed pass gets no prune", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId: completed } = await createTestRuntime(db, {
+        accountId: "acct-prune-order",
+      });
+      const { runtimeId: failed } = await createTestRuntime(db, {
+        accountId: "acct-prune-order-failed",
+      });
+      vi.mocked(getConnectedRuntimeIds).mockReturnValue([completed, failed]);
+      vi.mocked(runtimeHasCapability).mockReturnValue(true);
+      await scaffoldBranchTask(db, "live", { coordinator: completed });
+      await scaffoldBranchTask(db, "elsewhere", { coordinator: failed });
+      const aged = await scaffoldAgedTrees(db, "aged", completed);
+      const retained = retainedWorkspace(990_002, "repo");
+      pruneRuntimes(
+        {
+          [completed]: { retained: [retained], dirs: [...aged, orphanDir(990_002)] },
+          [failed]: "fail",
+        },
+        () => Promise.resolve(ack({ deleted: 2, failed: 0, reposSkipped: 0 })),
+      );
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+
+      const summary = await sweepWorktrees(db);
+
+      expect(summary).toMatchObject({
+        runtimesQueried: 1,
+        runtimesFailed: 1,
+        retainedRecordsRetired: 1,
+        retainedPathsListed: 1,
+        deleted: 2,
+        branchesPruned: 2,
+        branchPruneRuntimesFailed: 0,
+      });
+      // The aged task's branches are absent from the keep set, and the
+      // removals that release them from their worktrees settle first.
+      expect(actionSequence()).toEqual([
+        `${completed}:ReconcileRetainedMetadata`,
+        `${completed}:RemoveWorktree`,
+        `${completed}:RemoveWorktree`,
+        `${completed}:PruneBranches`,
+      ]);
+      expect(pruneCalls().map(([, command]) => command)).toEqual([
+        {
+          type: "PruneBranches",
+          repos: [{ repoUrl: PROJECT_REPO_URL, keepBranches: ["live/coordinator", "live/worker"] }],
+        },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
