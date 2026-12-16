@@ -68,6 +68,7 @@ import {
   outboxBlocksSql,
   receiptBlocksSql,
   reconcileBlocksSql,
+  pendingTaskRequestSql,
   renewThroughCleanupGate,
   timestampAt,
   type CapturedGroup,
@@ -126,7 +127,11 @@ async function providerWorkBlocker(
     .from(taskEffects)
     .where(and(inArray(taskEffects.taskId, taskIds), reconcileBlocksSql()))
     .limit(1);
-  if (reconciliation) return receiptWork;
+  if (
+    reconciliation ||
+    (await tx.execute(sql`select 1 where ${pendingTaskRequestSql(taskIds)}`)).rows.length
+  )
+    return receiptWork;
   if (lockReceipts) {
     const merges = await tx
       .select({ id: resultMemberMergeCommands.id, blocks: sql<boolean>`${mergeBlocksSql()}` })

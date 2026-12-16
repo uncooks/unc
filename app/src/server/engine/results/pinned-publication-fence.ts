@@ -635,10 +635,76 @@ export async function validatePinnedCall(
       if (
         op.number !== call.number ||
         (request && request.number !== op.number) ||
-        (live.mode === "cleanup" && !possible)
+        (live.mode === "cleanup" &&
+          !possible &&
+          (!request || row?.ownerKey !== pinnedKey("adopt", row.id)))
       )
         return refuse();
       return;
+    case "updatePullRequest": {
+      if (
+        !("operationId" in o) ||
+        live.mode !== "cleanup" ||
+        !request ||
+        op.state !== "closed" ||
+        op.title !== undefined ||
+        op.body !== undefined ||
+        op.number !== request.number ||
+        op.number !== call.number ||
+        request.sourceRepositoryId !== anchor.forgeRepoId ||
+        request.targetRepositoryId !== anchor.forgeRepoId ||
+        !row?.prEvidence?.completedAt
+      )
+        return refuse();
+      const effect = o.producer.effect;
+      const [close] = await tx
+        .select()
+        .from(forgeSelfOperations)
+        .where(
+          and(
+            eq(forgeSelfOperations.taskId, o.taskId),
+            eq(forgeSelfOperations.kind, "pr_close"),
+            eq(forgeSelfOperations.ownerKey, effect.id + ":" + effect.leaseToken),
+          ),
+        )
+        .for("share");
+      const ev = close?.prEvidence;
+      if (
+        !close ||
+        !ev ||
+        ev.completedAt ||
+        ev.knownUnsent ||
+        Date.parse(ev.deadlineAt) <= Date.now() ||
+        close.accountId !== row.accountId ||
+        close.provider !== row.provider ||
+        close.repoId !== row.repoId ||
+        close.host !== row.host ||
+        ev.cycle !== o.cycle ||
+        ev.projectId !== o.projectId ||
+        ev.headBranch !== o.headBranch ||
+        ev.request?.id !== request.id ||
+        ev.request.number !== request.number ||
+        ev.request.url !== request.url
+      )
+        return refuse();
+      const { sharedOwner } = await import("./pr-cleanup");
+      if (
+        await sharedOwner(
+          tx,
+          o.taskId,
+          { provider: row.provider, repoUrl: ev.repoUrl, host: row.host, forgeRepoId: row.repoId },
+          {
+            id: request.id,
+            number: request.number,
+            webUrl: request.url,
+            headBranch: ev.headBranch,
+            targetBranch: ev.baseBranch,
+          },
+        )
+      )
+        return refuse();
+      return;
+    }
     case "request_reviewers": {
       if (
         live.mode !== "publish" ||

@@ -335,7 +335,7 @@ export async function sendRepoRuntimeCommand(
       }
     : undefined;
   const lineage =
-    (command.type === "FetchRepo" && command.requestHead) ||
+    (command.type === "FetchRepo" && command.requestHead !== undefined) ||
     (command.type === "InspectGitMerge" && selected);
   const sshPolicyFence =
     command.type === "GitPushSsh" || command.type === "SetGitPushSshPermission" ? true : undefined;

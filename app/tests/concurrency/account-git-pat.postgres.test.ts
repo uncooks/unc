@@ -5425,6 +5425,12 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
   it.each([
+    ["github", "cleanup-unsent"],
+    ["gitlab", "cleanup-unsent"],
+    ["github", "cleanup-possible"],
+    ["gitlab", "cleanup-possible"],
+    ["github", "cleanup-late"],
+    ["gitlab", "cleanup-late"],
     ["github", "archive-absent"],
     ["gitlab", "archive-absent"],
     ["github", "archive-reserved"],
@@ -5973,7 +5979,17 @@ describePostgres("account Git PAT authority races", () => {
               return send(request);
             const first = !captured;
             captured = request;
-            if (scenario === "archive-reserved" || scenario === "archive-wins") {
+            if (scenario === "cleanup-late") {
+              const ack = await send(request);
+              promotion.arrive();
+              await promotion.released;
+              return ack;
+            }
+            if (
+              scenario === "cleanup-unsent" ||
+              scenario === "archive-reserved" ||
+              scenario === "archive-wins"
+            ) {
               promotion.arrive();
               await promotion.released;
             }
@@ -6036,6 +6052,7 @@ describePostgres("account Git PAT authority races", () => {
           },
         );
         let creates = 0,
+          closes = 0,
           merges = 0;
         function merged() {
           Object.assign(status, {
@@ -6100,6 +6117,7 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 };
               if (
+                scenario === "cleanup-late" ||
                 scenario === "member" ||
                 scenario === "reached-release" ||
                 scenario === "result-first" ||
@@ -6147,6 +6165,11 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 },
               };
+            case "updatePullRequest":
+              expect(op).toMatchObject({ number: 3, state: "closed", expectedRepositoryId: "41" });
+              closes++;
+              Object.assign(status, { state: "closed", closedAt: new Date().toISOString() });
+              return { ...ack, result: { ok: true, value: null } };
             case "mergePullRequest":
               expect(op).toMatchObject({
                 expectedRepositoryId: "41",
@@ -6270,6 +6293,154 @@ describePostgres("account Git PAT authority races", () => {
           expect(created).toMatchObject([
             { payload: { artifactId: saved[0]?.id, url: status.webUrl } },
           ]);
+        }
+        if (scenario.startsWith("cleanup-")) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const unsent = scenario === "cleanup-unsent";
+          const pending = publish().catch(() => null);
+          if (scenario === "cleanup-possible") await pending;
+          else await Promise.race([promotion.reached, pending]);
+          const [op] = await journal();
+          if (!op) throw new Error("Reservation missing");
+          const cycle = async (n: number) => {
+            const stamp = new Date(Date.UTC(2025, 0, n));
+            await writer.query(
+              "update task_states set phase='closed',cycle=$2,outcome='abandoned',closure_cause='user',phase_changed_at=$3,finished_at=$3 where task_id=$1",
+              [taskId, n, stamp],
+            );
+            await db.transaction((tx) => armPrCleanup(tx, taskId));
+          };
+          const cleanup = async () =>
+            db
+              .select()
+              .from(taskEffects)
+              .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "pr_close")));
+          const settleEffects = () =>
+            writer.query(
+              "update task_effects set state='succeeded',lease_token=null,lease_expires_at=null where task_id=$1",
+              [taskId],
+            );
+          await writer.query("update tasks set base_branch='stable/v2' where id=$1", [taskId]);
+          await cycle(1);
+          const [stale] = await cleanup();
+          if (!stale) throw new Error("Cleanup not armed");
+          await writer.query(
+            "update task_states set phase='execute',outcome=null,closure_cause=null,finished_at=null,cycle=2 where task_id=$1",
+            [taskId],
+          );
+          await cycle(2);
+          const current = (await cleanup()).find((row) => row.originCycle === 2);
+          if (!current) throw new Error("Current cleanup not armed");
+          const run = async (row: typeof current) => {
+            const [owner] = await db
+              .update(taskEffects)
+              .set({ ...lease, leaseToken: randomUUID() })
+              .where(eq(taskEffects.id, row.id))
+              .returning();
+            if (!owner?.leaseToken) throw new Error("No closure lease");
+            return withProviderEffectDispatch(
+              db,
+              { id: owner.id, leaseToken: owner.leaseToken },
+              () => handlePrCloseEffect(db, owner),
+            );
+          };
+          await settleEffects();
+          await writer.query("update task_results set state='cancelled' where task_id=$1", [
+            taskId,
+          ]);
+          await writer.query("update agents set worktree_path='',pid=null where task_id=$1", [
+            taskId,
+          ]);
+          await db
+            .delete(projectHookReconciles)
+            .where(eq(projectHookReconciles.projectId, projectId));
+          await writer.query("delete from project_webhook_reconciles where project_id=$1", [
+            projectId,
+          ]);
+          const removal = () =>
+            writer.db.transaction(async (tx) => {
+              await lockRemoteCoverage(tx, accountId);
+              const settings = await lockRemoteSettings(tx, { projectId, accountId });
+              const row = settings.rows.find((row) => row.id === b.id);
+              if (!row) throw new Error("Missing attachment");
+              return removalBlockers(tx, settings, row);
+            });
+          const { runTaskDataRetention } =
+            await import("@/server/engine/retention/task-data-retention");
+          const mature = async () => {
+            const token = randomUUID();
+            await db
+              .update(tasks)
+              .set({
+                taskDataRetentionClaimToken: token,
+                taskDataRetentionClaimUntil: new Date(Date.now() + 90000),
+              })
+              .where(eq(tasks.id, taskId));
+            return runTaskDataRetention(db, {
+              id: taskId,
+              projectId,
+              taskDataRetentionClaimToken: token,
+            });
+          };
+          const blocked = async () => {
+            expect((await removal()).join(" ")).toContain("pending PR operation");
+            expect(await mature()).toMatchObject({ retryable: "provider_receipt_work_pending" });
+          };
+          const calls = frames;
+          await blocked();
+          if (scenario === "cleanup-late") {
+            promotion.release();
+            await pending;
+            expect((await journal())[0]?.prEvidence?.request?.id).toBe("500");
+            expect((await cleanup()).filter((row) => row.state === "pending")).toHaveLength(1);
+            await settleEffects();
+            await blocked();
+          }
+          await coverage(false);
+          expect(await run(stale)).toMatchObject({ outcome: "succeeded" });
+          const revoked = await run(current);
+          expect(frames).toBe(calls);
+          promotion.release();
+          await pending;
+          if (unsent) {
+            expect(revoked).toMatchObject({ outcome: "succeeded" });
+            expect((await journal())[0]?.prEvidence?.knownUnsent).toBe(true);
+          } else {
+            expect(revoked).toMatchObject({ outcome: "retryable" });
+            await coverage(true);
+            if (scenario === "cleanup-possible") {
+              available = false;
+              expect(await run(current)).toMatchObject({ outcome: "retryable" });
+              expect(closes).toBe(0);
+              available = true;
+            }
+            expect(await run(current)).toMatchObject({ outcome: "succeeded" });
+            expect((await journal()).find((row) => row.id === op.id)?.prEvidence).toMatchObject({
+              cycle: 1,
+              baseBranch: "main",
+              request: { id: "500" },
+              cleanup: { cycle: 2, disposition: "terminal" },
+            });
+            expect(await run(current)).toMatchObject({ outcome: "succeeded" });
+          }
+          expect(posts).toBe(unsent ? 0 : 1);
+          expect(closes).toBe(unsent ? 0 : 1);
+          await settleEffects();
+          expect(await removal()).toEqual([]);
+          const api = settingsCaller(db, actorUserId);
+          const version = (await api.get({ accountId, projectId })).version;
+          await api.remove({ accountId, projectId, remoteId: b.id, version });
+          await writer.query(
+            "update agents set state='unknown',runtime_id=null,turn_incarnation_id=null,session_id=null where task_id=$1",
+            [taskId],
+          );
+          await writer.query(
+            "update task_effects set provider_dispatch_lease_until=null where task_id=$1",
+            [taskId],
+          );
+          expect(await mature()).toBeNull();
+          expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toHaveLength(0);
+          return;
         }
         if (scenario.startsWith("archive-")) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -6460,7 +6631,11 @@ describePostgres("account Git PAT authority races", () => {
           const pushId = reached
             ? randomUUID()
             : await loadCurrentPushId(db, owner.id, "result_publish");
-          const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
+          const { projectRepoSelection } = await import("@/server/engine/repo");
+          const [project] = await db
+            .select(projectRepoSelection())
+            .from(projects)
+            .where(eq(projects.id, projectId));
           if (!project) throw new Error("Missing project");
           expect(
             await db.transaction((tx) =>
@@ -6571,16 +6746,9 @@ describePostgres("account Git PAT authority races", () => {
                   "select state,last_error,result from task_effects where effect_kind=$1",
                   [kind],
                 );
-                expect({ counts, state }).toMatchObject({
-                  counts: { claimed: 1, lostLease: 0 },
-                  ...(kind === "repository_lineage_probe"
-                    ? {
-                        state: expect.arrayContaining([
-                          expect.objectContaining({ state: "succeeded" }),
-                        ]),
-                      }
-                    : {}),
-                });
+                expect(counts).toMatchObject({ claimed: 1, lostLease: 0 });
+                if (kind === "repository_lineage_probe")
+                  expect(state).toContainEqual(expect.objectContaining({ state: "succeeded" }));
               };
               for (let i = 0; i < (scenario === "negative" ? 2 : 1); i++) {
                 await sweep("repository_lineage_probe");

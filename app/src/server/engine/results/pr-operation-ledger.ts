@@ -540,6 +540,14 @@ export async function settlePinnedRequest(
       if (live.mode === "cleanup") return;
     } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
     await settleJournalProof(tx, f, operation.id, pr);
+    if (!recovery) {
+      const locked = await lockPrTask(tx, f.owner.taskId);
+      const [current] = await tx
+        .select()
+        .from(forgeSelfOperations)
+        .where(eq(forgeSelfOperations.id, operation.id));
+      if (locked && current) await armLatePrCleanup(tx, locked, current);
+    }
   });
 }
 

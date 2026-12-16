@@ -432,6 +432,12 @@ export interface PullRequestOperationEvidence {
     targetRepositoryId: string;
   };
   closure?: { kind: "abandoned" | "error_archived"; stamp: string };
+  cleanup?: {
+    cycle: number;
+    kind: "abandoned" | "error_archived";
+    stamp: string;
+    disposition: "terminal" | "shared";
+  };
   closeOccurredAt?: string;
   observedOpenAt?: string;
 }
