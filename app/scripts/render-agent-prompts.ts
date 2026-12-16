@@ -60,11 +60,11 @@ const SPAN_CONDITIONS: Partial<Record<ConditionId, SpanTag[]>> = {
   "memory.off": ["MEM"],
   "stages.on": ["MEM_STAGE"],
   "stages.off": ["MEM_STAGE"],
-  "delegation.focused": ["FAN_OUT"],
-  "delegation.fan-out": ["FAN_OUT"],
+  "delegation.focused": ["FAN_OUT", "FOCUSED"],
+  "delegation.fan-out": ["FAN_OUT", "FOCUSED"],
   "roster.colleagues": ["ROSTER"],
   "roster.alone": ["ROSTER"],
-  "manager.structural-task": ["TEAM", "NO_TEAM"],
+  "manager.structural-task": ["NOT_MANAGER", "MANAGER"],
 };
 
 const DEFAULT_LABEL = "Default";

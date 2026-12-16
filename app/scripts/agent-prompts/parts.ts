@@ -23,7 +23,7 @@ export const COORDINATOR_PARTS: Record<CoordinatorPromptPartId, PartInfo> = {
   },
   template: {
     label: "Template",
-    when: "always: `goalie.md` for a goal, `collab.md` for a collab, else `coordinator.md`; a Manager task starts directly and omits the team spans",
+    when: "always: `goalie.md` for a goal, `collab.md` for a collab, else `coordinator.md`; a Manager task starts directly and omits the *not a Manager task* spans",
   },
   decisionQuestions: { label: "Decision questions", when: "always" },
   agentDirectory: { label: "Agent directory and refs", when: "always" },
