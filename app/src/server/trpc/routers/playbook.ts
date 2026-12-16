@@ -1,15 +1,34 @@
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
 import { TRPCError } from "@trpc/server";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { projects, workflows } from "@/server/db/schema";
+import { accounts, members, projects, workflows } from "@/server/db/schema";
 import { aggregateAvailableAdapters } from "@/lib/available-adapters";
 import { publishRoleChanged, publishWorkflowChanged } from "@/server/engine/user-signals";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
 import { getProjectForUser } from "@/server/trpc/access";
 import { protectedProcedure, router } from "@/server/trpc/init";
-import { installPlaybooks, resolvePlaybooks } from "@/server/playbooks/install";
-import { hasRepo } from "@/server/engine/repo";
+import {
+  assertPlaybookRepository,
+  installPlaybooks,
+  resolvePlaybooks,
+} from "@/server/playbooks/install";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { playbookSource } from "@/server/playbooks/source";
+
+function unavailable(): never {
+  throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+}
+
+async function repositoryPresent(db: AppDbOrTx, project: { id: string; accountId: string }) {
+  const repos = await projectRepositoryMetadata(db, [project.id], mountedMetadataMode, {
+    accountId: project.accountId,
+  });
+  return repos.get(project.id)?.hasRepository ?? unavailable();
+}
 
 /** Workflow playbooks a project can install, at creation or from Settings. */
 export const playbookRouter = router({
@@ -25,7 +44,7 @@ export const playbookRouter = router({
     .input(z.object({ projectId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
       const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const hasRepository = hasRepo(project);
+      const hasRepository = await repositoryPresent(ctx.db, project);
       const rows = await ctx.db
         .select({ name: workflows.name })
         .from(workflows)
@@ -51,17 +70,36 @@ export const playbookRouter = router({
       const playbooks = await resolvePlaybooks(
         playbookSource(),
         [input.playbookId],
-        hasRepo(project),
+        await repositoryPresent(ctx.db, project),
       );
       const adapters = aggregateAvailableAdapters(
         await listAccountRuntimeCatalogs(ctx.db, project.accountId),
       );
       const result = await ctx.db.transaction(async (tx) => {
-        await tx
-          .select({ id: projects.id })
+        // Hold both access witnesses through role/workflow writes, in account → member → project order.
+        const [account] = await tx
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(and(eq(accounts.id, project.accountId), isNull(accounts.deletionStartedAt)))
+          .for("share");
+        if (!account) unavailable();
+        const [member] = await tx
+          .select({ id: members.id })
+          .from(members)
+          .where(
+            and(eq(members.organizationId, account.id), eq(members.userId, ctx.session.user.id)),
+          )
+          .for("share");
+        if (!member) unavailable();
+        const [locked] = await tx
+          .select({ id: projects.id, accountId: projects.accountId })
           .from(projects)
-          .where(eq(projects.id, input.projectId))
+          .where(and(eq(projects.id, input.projectId), eq(projects.accountId, account.id)))
           .for("no key update");
+        if (!locked) unavailable();
+        // Fresh statement after a potential wait for last removal.
+        const present = await repositoryPresent(tx, locked);
+        for (const playbook of playbooks) assertPlaybookRepository(playbook, present);
         const installed = await installPlaybooks(tx, input.projectId, playbooks, adapters);
         if (installed.skipped.includes(input.playbookId))
           throw new TRPCError({

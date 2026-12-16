@@ -1,4 +1,10 @@
-import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
+import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
+import {
+  setupActorSchema,
+  lockSetupDispatch,
+  lockRemoteSetupDispatch,
+  type SetupActor,
+} from "./setup-actor";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -193,7 +199,7 @@ interface DeadlineOptions {
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
   /** Historical links fall back to text instead of waiting for dispatch admission. */
-  historicalRead?: true;
+  historicalRead?: HistoricalRead;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
   dispatchLease?: ProviderDispatchLease;
   deadlineAt?: number;
@@ -363,7 +369,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         (this.snapshot.projectId ?? null) !== remote.projectId
       )
         throw new CoverageChangedError();
-      checkRemoteOperation(remote, op);
+      checkRemoteOperation(remote, op, this.snapshot.setupActor);
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -1771,9 +1777,12 @@ function remoteCommandDigest(command: RuntimeCommandBody): string {
     .update(JSON.stringify(runtimeCommandBodySchema.parse(command)))
     .digest("hex");
 }
-function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
-  if (anchor.purpose !== "automation") throw new CoverageChangedError();
-  if (anchor.remoteId === null) {
+function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor?: SetupActor) {
+  if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))
+    throw new CoverageChangedError();
+  if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
+    throw new CoverageChangedError();
+  if (anchor.remoteId === null || actor?.recovery) {
     if (
       op.type === "probe" &&
       (anchor.kind === "github_app"
@@ -1828,7 +1837,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
     setupActor: setupActorSchema.optional(),
-    historicalRead: z.literal(true).optional(),
+    historicalRead: historicalReadSchema.optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1856,7 +1865,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op);
+    checkRemoteOperation(anchor, op, setupActor);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand = remoteForgeReadCapability(op)
@@ -1881,11 +1890,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, {
               sessionGate: async () => {
-                if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
+                if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
+                if (setupActor) await lockRemoteSetupDispatch(tx, anchor, setupActor);
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
-              nonWaiting: historicalRead,
+              nonWaiting: historicalRead ? true : undefined,
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             const [key] = await tx
@@ -1900,7 +1910,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             const now = await finishRemoteFence(
               tx,
               anchor,
-              op.type === "verifyGitPatRepository" ? op.expectedRepositoryId : undefined,
+              !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                ? op.expectedRepositoryId
+                : undefined,
+              "read",
+              setupActor?.recovery?.version,
             );
             if (forgeCommand && anchor.kind !== "github_app") {
               const { envelope } = await currentRemoteSelection(tx, anchor);
@@ -1914,7 +1928,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      historicalRead ?? nonWaiting,
+      historicalRead ? true : nonWaiting,
     );
   },
 );

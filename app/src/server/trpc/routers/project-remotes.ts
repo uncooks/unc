@@ -1,4 +1,4 @@
-import { lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
+import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
 import { eq } from "drizzle-orm";
 import { dbNow } from "@/server/db/sql-clock";
 import { TRPCError } from "@trpc/server";
@@ -34,7 +34,11 @@ import {
   remoteConnections,
   type SetupRequest,
 } from "@/server/git/remote-connection";
-import { confirmRemoteProbe, probeRemote } from "@/server/git/remote-credentials";
+import {
+  confirmRemoteProbe,
+  probeRemote,
+  recoverRemoteRepository,
+} from "@/server/git/remote-credentials";
 import {
   remoteViews,
   removalBlockers,
@@ -372,8 +376,8 @@ const target = edit.extend({ remoteId: id });
 async function readViews(db: AppDb, userId: string, accountId: string, projectId?: string) {
   return db.transaction(
     async (tx) => {
-      await lockRemoteActor(tx, accountId, userId);
-      return remoteViews(tx, accountId, projectId);
+      const actor = await lockRemoteActor(tx, accountId, userId);
+      return remoteViews(tx, accountId, canRecover(actor.role), projectId);
     },
     { isolationLevel: "repeatable read" },
   );
@@ -517,6 +521,32 @@ export const projectRemotesRouter = router({
     if (!view) throw new TRPCError({ code: "NOT_FOUND" });
     return view;
   }),
+  reverify: protectedProcedure
+    .input(owner.extend({ remoteId: id, recoveryVersion: z.string().regex(/^[a-f0-9]{64}$/) }))
+    .mutation(async ({ ctx, input }) => {
+      const status = await recoverRemoteRepository(ctx.db, {
+        ...input,
+        actorUserId: ctx.session.user.id,
+      }).catch(() => "unresolved" as const);
+      switch (status) {
+        case "denied":
+          throw new TRPCError({ code: "FORBIDDEN", message: "You cannot reverify this remote." });
+        case "stale":
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "This conflict changed. Reload the project before verifying again.",
+          });
+        case "unresolved":
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message:
+              "Could not verify the original repository. Check the repository, Integrations and runtime, then reload.",
+          });
+        case "verified":
+          await publishProjectChanged(ctx.db, input.projectId);
+          return { status };
+      }
+    }),
   setDefault: protectedProcedure
     .input(target)
     .mutation(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "default" })),
@@ -597,7 +627,9 @@ export const projectRemotesRouter = router({
         preview,
       );
       const remoteId = await ctx.db.transaction(async (tx) => {
-        const proof = await confirm(tx, prepared, () => lockRemoteActor(tx, accountId, userId));
+        const proof = await confirm(tx, prepared, async () => {
+          await lockRemoteActor(tx, accountId, userId);
+        });
         const settings = await lockRemoteSettings(tx, input, version);
         const { rows, history } = settings;
         const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
