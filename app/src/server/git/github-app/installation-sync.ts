@@ -295,7 +295,7 @@ async function fetchState(
   deps: GithubInstallationsDeps,
   integration: Snapshot["row"],
   credentialGeneration: string,
-  single = false,
+  observer?: ObserverHooks,
 ): Promise<Fetched> {
   const installation = await forgeDueCall(
     () => getGithubInstallation(installationId, deps),
@@ -303,15 +303,21 @@ async function fetchState(
     undefined,
     "getInstallation",
   );
-  if (!installation) return { gone: true };
+  if (!installation) {
+    await observer?.observe([]);
+    return { gone: true };
+  }
   if (
-    single &&
+    observer &&
     (installation.id !== installationId ||
       installation.suspensionExplicit === false ||
       installation.suspendedAt !== null ||
       !installation.permissions)
-  )
+  ) {
+    // The refusal precedes any repository enumeration.
+    await observer.observe([]);
     throw new InstallationSyncError("github");
+  }
   // Diagnostic failures never disable otherwise healthy repository coverage.
   let app: GithubAppMetadata | null = null;
   try {
@@ -357,7 +363,7 @@ async function fetchState(
     installation,
     capabilities,
     coverage: await forgeDueCall(
-      () => listInstallationRepositories(installationId, deps, repositoryObservations, single),
+      () => listInstallationRepositories(installationId, deps, repositoryObservations, !!observer),
       () => true,
       undefined,
       "listRepositories",
@@ -561,7 +567,7 @@ export async function syncInstallation(
           deps,
           snapshot.row,
           credentialGeneration,
-          !!input.observer,
+          input.observer,
         );
       } catch (error) {
         if (error instanceof GithubPartialRepositoryListError)

@@ -1,3 +1,4 @@
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
 import { appRouter } from "@/server/trpc/router";
 import * as appSync from "@/server/git/github-app/installation-sync";
@@ -3902,95 +3903,121 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it("holds an interrupted bot scan across restart and omission on the effective port", async () => {
-    const { db } = first;
-    const route = {
-      ...owner,
-      gitProvider: "gitlab" as const,
-      defaultBranch: "main",
-      state: "attached" as const,
-      forgeRepoId: "42",
-      origin: "http://forge.example:444",
-      repoUrl: "http://forge.example:444/Team/Repo.git",
-    };
-    const remote = await db.transaction((tx) => insertProjectRemote(tx, route));
-    await db.transaction((tx) =>
-      insertProjectRemote(tx, {
-        ...route,
-        projectId: "two",
-        origin: "http://forge.example:445",
-        repoUrl: "http://forge.example:445/Team/Repo.git",
-      }),
-    );
-    const integrationId = await seedGitlabBot(db, {
-      ...owner,
-      host: "forge.example:444",
-      memberships: [],
-      grants: [],
-    });
-    const directory = mkdtempSync(join(tmpdir(), "held-bot-"));
-    const transfer = { bot: true };
-    const original = await startObservers(transfer, directory);
-    expect(original.observers[0]?.routes).toEqual([remote.id]);
-    await withObserverJournal(directory, original, "use", async (state, save) => {
-      state.pending = { id: integrationId, attempt: crypto.randomUUID(), routes: [remote.id] };
-      await save();
-    });
-    const pin = await freezeObservers(db, directory, transfer, original);
-    vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
-    let visible = false;
-    let proven = false;
-    setGitlabHostOpsForTests(() => ({
-      identity: () =>
-        Promise.resolve({ userId: "901", bot: true, username: "svc", tokenExpiresAt: null }),
-      coverage: () =>
-        Promise.resolve({
-          memberships: [],
-          writeEvidence: { canPush: true, tokenExpiresAt: null },
-          ...(proven ? { paginationComplete: true as const } : {}),
-          repositoryObservations: visible
-            ? [
-                {
-                  gitProvider: "gitlab" as const,
-                  repoUrl: "https://forge.example:444/Team/Repo",
-                  repoId: "101",
-                },
-              ]
-            : [],
+  it.each(["crash", "dropped reply"])(
+    "holds an interrupted bot scan across restart and omission on the effective port: %s",
+    async (failure) => {
+      const { db } = first;
+      const route = {
+        ...owner,
+        gitProvider: "gitlab" as const,
+        defaultBranch: "main",
+        state: "attached" as const,
+        forgeRepoId: "42",
+        origin: "http://forge.example:444",
+        repoUrl: "http://forge.example:444/Team/Repo.git",
+      };
+      const remote = await db.transaction((tx) => insertProjectRemote(tx, route));
+      await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...route,
+          projectId: "two",
+          origin: "http://forge.example:445",
+          repoUrl: "http://forge.example:445/Team/Repo.git",
         }),
-      lookup: () => Promise.reject(new Error()),
-      projects: () => Promise.reject(new Error()),
-    }));
-    const scan = () =>
-      runObserverAction(db, "observer", {
-        action: "scan",
-        accountId: owner.accountId,
-        integrationId,
-        original: pin.original,
-        runId: pin.runId,
-      });
-    const release = () =>
-      withObserverJournal(directory, pin, "use", (state) =>
-        db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
       );
-    try {
-      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
-      await expect(release()).rejects.toThrow();
-      visible = true;
-      expect(await scan()).toMatchObject({ status: "incomplete" });
-      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
-      proven = true;
-      visible = false;
-      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
-      visible = true;
-      expect(await scan()).toMatchObject({ status: "complete" });
-      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
-      await release();
-    } finally {
-      setGitlabHostOpsForTests(null);
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+      const integrationId = await seedGitlabBot(db, {
+        ...owner,
+        host: "forge.example:444",
+        memberships: [],
+        grants: [],
+      });
+      const directory = mkdtempSync(join(tmpdir(), "held-bot-"));
+      const transfer = { bot: true };
+      const original = await startObservers(transfer, directory);
+      expect(original.observers[0]?.routes).toEqual([remote.id]);
+      if (failure === "dropped reply") {
+        const replica = await activationReplica(transfer, true);
+        try {
+          expect(
+            await replica.scan(() =>
+              runObserverAction(db, "observer", {
+                action: "scan",
+                accountId: owner.accountId,
+                integrationId,
+                original: original.original,
+                runId: original.runId,
+              }),
+            ),
+          ).toMatchObject({ status: "incomplete", unresolved: 1 });
+          expect(replica.ops.some((op) => op.type === "gitlabBotCoverage")).toBe(true);
+        } finally {
+          await replica.close();
+        }
+      } else {
+        await withObserverJournal(directory, original, "use", async (state, save) => {
+          state.pending = { id: integrationId, attempt: crypto.randomUUID(), routes: [remote.id] };
+          await save();
+        });
+        // A kill during the following checkpoint can leave only an unlinked temporary file.
+        writeFileSync(join(directory, crypto.randomUUID()), "partial checkpoint", { mode: 0o600 });
+      }
+      const pin = await freezeObservers(db, directory, transfer, original);
+      vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+      let visible = false;
+      let proven = true;
+      setGitlabHostOpsForTests(() => ({
+        identity: () =>
+          Promise.resolve({ userId: "901", bot: true, username: "svc", tokenExpiresAt: null }),
+        coverage: () =>
+          Promise.resolve({
+            memberships: [],
+            writeEvidence: { canPush: true, tokenExpiresAt: null },
+            ...(proven ? { paginationComplete: true as const } : {}),
+            repositoryObservations: visible
+              ? [
+                  {
+                    gitProvider: "gitlab" as const,
+                    repoUrl: "https://forge.example:444/Team/Repo",
+                    repoId: "101",
+                  },
+                ]
+              : [],
+          }),
+        lookup: () => Promise.reject(new Error()),
+        projects: () => Promise.reject(new Error()),
+      }));
+      const scan = () =>
+        runObserverAction(db, "observer", {
+          action: "scan",
+          accountId: owner.accountId,
+          integrationId,
+          original: pin.original,
+          runId: pin.runId,
+        });
+      const release = () =>
+        withObserverJournal(directory, pin, "use", (state) =>
+          db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
+        );
+      try {
+        expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+        await expect(release()).rejects.toThrow();
+        proven = false;
+        visible = true;
+        expect(await scan()).toMatchObject({ status: "incomplete" });
+        expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+        proven = true;
+        visible = false;
+        expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+        visible = true;
+        expect(await scan()).toMatchObject({ status: "complete" });
+        expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+        await release();
+      } finally {
+        setGitlabHostOpsForTests(null);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects held multi-page and malformed App inventories without dropping valid sibling observations", async () => {
     const { db } = first;
@@ -4196,7 +4223,7 @@ describePostgres("project remote storage", () => {
     }
   }
 
-  async function activationReplica(transfer: Awaited<ReturnType<typeof offlineSignedPolicy>>) {
+  async function activationReplica(transfer: object, dropCoverage = false) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
     const presence = {
@@ -4236,6 +4263,14 @@ describePostgres("project remote storage", () => {
         } finally {
           ready.mockRestore();
         }
+        if (dropCoverage && command.op.type === "gitlabBotCoverage")
+          throw new CommandAckLostError({
+            runtimeId,
+            commandId,
+            commandType: command.type,
+            dispatchedAt: new Date(),
+            message: "Socket closed after dispatch",
+          });
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",

@@ -18,7 +18,7 @@ import { syncInstallation } from "./github-app/installation-sync";
 import { withMaintenanceRead } from "@/server/runtime/maintenance";
 
 export interface ObserverHooks {
-  observe(rows: readonly RepositoryObservation[]): Promise<void>;
+  observe(rows: readonly RepositoryObservation[], accounted?: boolean): Promise<void>;
   before(tx: Tx): Promise<void>;
   after(
     tx: Tx,
@@ -131,7 +131,8 @@ export async function runObserverAction(
     delete duty.first;
     delete duty.last;
     duty.status = "pending";
-    state.pending = { id: integrationId, attempt, routes: source.candidates.map((r) => r.id) };
+    const pending = { id: integrationId, attempt, routes: source.candidates.map((r) => r.id) };
+    state.pending = pending;
     await save();
 
     const seen = new Set<string>();
@@ -143,7 +144,7 @@ export async function runObserverAction(
       deadline?: number | null;
     } = {};
     const hooks: ObserverHooks = {
-      async observe(rows) {
+      async observe(rows, accounted = true) {
         for (const row of rows)
           observations.push(digest([row.gitProvider, row.repoUrl, row.repoId]));
         for (const remote of source.candidates) {
@@ -154,7 +155,7 @@ export async function runObserverAction(
         }
         // The producer has accounted for the whole response, including partial
         // lists. Replace the broad crash veto with the exact marker obligations.
-        if (state.pending) state.pending.routes = [];
+        if (accounted) pending.routes = [];
         await save();
       },
       async before(tx) {
@@ -210,6 +211,9 @@ export async function runObserverAction(
       if (committed && result.row) duty.generation = result.row.generation;
       const settled = await current(tx);
       requireEvidence(membership === settled.membership, "admin changed", integrationId);
+      // A transport failure may hide a positive observation even if no
+      // integration write committed. Only observe can narrow this attempt.
+      duty.unknown = [...new Set([...duty.unknown, ...pending.routes])];
       delete state.pending;
       duty.status = "incomplete";
       const unresolvedMarkers = missingMarkers(settled.source).map((r) => r.id);

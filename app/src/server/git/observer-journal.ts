@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { lstat, open, mkdir, readFile, readdir, rename, unlink } from "node:fs/promises";
+import { link, lstat, open, mkdir, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -160,8 +160,13 @@ export async function withObserverJournal<T>(
     const save = async () => {
       const body = JSON.stringify(state);
       const raw = authenticate(++seq, body).toString("hex") + body;
-      await publish(join(history, String(seq)), raw);
+      // Stage outside the numbered namespace. A crash during write or sync
+      // must leave the preceding authenticated checkpoint as the latest.
+      const staged = join(directory, randomUUID());
+      await publish(staged, raw);
+      await link(staged, join(history, String(seq)));
       await flushDirectory(history);
+      await unlink(staged);
       const temp = join(directory, randomUUID());
       await publish(temp, raw);
       await rename(temp, current);

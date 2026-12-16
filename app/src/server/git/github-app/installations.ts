@@ -244,6 +244,7 @@ async function listInstallationRepositoryObjects(
       error instanceof GithubAppApiError ? error.status : null,
     );
   }
+  const progress = { harvested: false };
   try {
     return await paginate({
       operation: "installation repositories",
@@ -258,6 +259,7 @@ async function listInstallationRepositoryObjects(
             const observation = parsed.success && exactRepositoryObservation(parsed.data);
             if (observation) observations.push(observation);
           }
+          progress.harvested = true;
           const { total_count: count } = z
             .object({ total_count: z.number().int().min(0).max(100) })
             .parse(json);
@@ -282,7 +284,7 @@ async function listInstallationRepositoryObjects(
       signal,
     });
   } catch (error) {
-    if (observations.length === 0) throw error;
+    if (!progress.harvested && observations.length === 0) throw error;
     throw new GithubPartialRepositoryListError(
       error instanceof GithubOperationFailedError
         ? error

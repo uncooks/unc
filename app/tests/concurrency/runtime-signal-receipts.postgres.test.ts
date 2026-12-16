@@ -79,6 +79,7 @@ import {
   TOOLCHAINS_CAPABILITY,
   listWorktreesResultSchema,
   signalAckSchema,
+  signalRejectSchema,
   signalEnvelopeSchema,
   type RuntimeSignal,
   type RuntimeCommandBody,
@@ -2268,6 +2269,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
       spawnIncarnationId,
       turnEpoch,
     };
+    const invalid = { ...signalEnvelope({ type: "SubagentMessage", ...identity }), ordinal: 11 };
     const queued = signalEnvelope({
       type: "AgentStateChanged",
       ...identity,
@@ -2288,6 +2290,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
         const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
         const commands: string[] = [];
         const acks: string[] = [];
+        const rejects: string[] = [];
         ws.on("message", (raw) => {
           const frame = JSON.parse(
             Buffer.isBuffer(raw)
@@ -2296,6 +2299,8 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
           ) as { kind?: string; commandId?: string };
           const ack = signalAckSchema.safeParse(frame);
           if (ack.success) acks.push(ack.data.signalId);
+          const rejected = signalRejectSchema.safeParse(frame);
+          if (rejected.success) rejects.push(rejected.data.signalId);
           const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
           if (command.success) commands.push(command.data.command.type);
           if (frame.kind === "command")
@@ -2345,16 +2350,24 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
           await socketCheckpoint(ws);
           await server.settle();
           ws.send(JSON.stringify(queued));
+          ws.send(JSON.stringify(invalid));
           await socketCheckpoint(ws);
           await server.settle();
           if (!mode) {
             expect(acks).toContain(queued.signalId);
+            expect(rejects).toContain(invalid.signalId);
             expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
             expect((await retained()).cursor[0]?.sequence).toBe(9);
             break;
           }
-          expect(localReadySessions()).toEqual([]);
-          expect(localReadySessions(run)).toHaveLength(mode === "activation" ? 1 : 0);
+          const ready = (runId?: string) =>
+            localReadySessions(runId).filter(
+              (row) => row.runtimeId === runtimeId && row.connectionId === connectionId,
+            );
+          expect(ready()).toEqual([]);
+          expect(ready(run)).toHaveLength(mode === "activation" ? 1 : 0);
+          expect(acks).not.toContain(invalid.signalId);
+          expect(rejects).not.toContain(invalid.signalId);
           expect(acks).not.toContain(queued.signalId);
           expect(commands).toEqual([]);
           if (mode === "fenced") {
@@ -2364,7 +2377,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
           }
           ws.terminate();
           await closed.promise;
-          expect(localReadySessions(run)).toEqual([]);
+          expect(ready(run)).toEqual([]);
           expect(
             (await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0]
               ?.activeConnectionId,

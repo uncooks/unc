@@ -352,7 +352,10 @@ async function settleBotObservations(
   observer?: ObserverHooks,
 ) {
   const observations = hostObservations(snapshot.config.host, fetched.observations);
-  await observer?.observe(observations);
+  await observer?.observe(
+    observations,
+    "ok" in fetched && fetched.ok && observations.length === fetched.observations.length,
+  );
   if (observer && observations.length !== fetched.observations.length)
     throw new GitlabBotError("conflict");
   if (!observations.length) return;

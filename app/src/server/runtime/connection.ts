@@ -1089,7 +1089,7 @@ function wireRuntimeClient(
         `[runtime-ws] Invalid inbound runtime message ${invalid.signalType ?? "(unknown type)"} from runtime ${runtimeId}: ${invalid.issues.join(", ")}`,
       );
       const releasable = invalid.releasable;
-      if (!releasable) return;
+      if (maintenanceMode() || !releasable) return;
       // No resend makes this envelope valid; left unacknowledged it replays on
       // every handshake. Record it and release it like any permanent refusal.
       const frameBytes = rawDataByteLength(data);

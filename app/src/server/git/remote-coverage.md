@@ -243,7 +243,9 @@ Drain App reconciles, ordinary jobs and live agent work, stop all old replicas
 and runtimes. Keep integration, membership, issuer, key and forge access changes
 frozen. After transfer verification, with writers still stopped, capture once.
 Protect the signed journal outside the repo on local durable storage owned by
-the app user. Preserve the same deployment auth secret and keyring; never print
+the app user. Keep its checkpoints on the same filesystem: publishing a synced
+file under its sequence number requires hard links and directory sync.
+Preserve the same deployment auth secret and keyring; never print
 credentials, cookies, responses from the provider or sealed payloads. Independently
 retain the original pin and append-only checkpoints (protected backup on every
 change). Neither the app account nor an operator who can replace **both**

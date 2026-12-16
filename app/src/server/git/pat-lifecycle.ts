@@ -706,7 +706,10 @@ async function verifyStoredPat(
     verifiedAt: snapshot.verifiedAt,
   });
 
-  await observer?.observe(outcome.repositoryObservations);
+  await observer?.observe(
+    outcome.repositoryObservations,
+    outcome.repositoryObservations.length === repositories.length,
+  );
   if (outcome.repositoryObservations.length) {
     try {
       await db.transaction(async (tx) => {
