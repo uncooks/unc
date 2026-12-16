@@ -662,6 +662,90 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
 
   const sentTypes = () => vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c.type);
 
+  it("retries a lost ACK with the same qualified receipt and never purges after a store refusal", async () => {
+    const { db, pglite, s, runtimeId, incarnation } = await reclaimFixture({ agentLive: true });
+    try {
+      const repository = {
+        repoUrl: "https://www.github.com/o/retained",
+        verifiedOwner: {
+          provider: "github" as const,
+          forgeOrigin: "https://github.com",
+          repositoryId: "27",
+        },
+      };
+      const worktreePath = `/repos/worktrees/frozen-store/${String(s.coordinator.id)}`;
+      await db
+        .update(agents)
+        .set({
+          sessionId: "session-S",
+          worktreePath,
+          executionRepo: {
+            kind: "git",
+            projectId: s.projectId,
+            repoUrl: "https://github.com/o/retained",
+            effectiveRepoUrl: repository.repoUrl,
+            verifiedOwner: repository.verifiedOwner,
+            gitProvider: "github",
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .where(eq(agents.id, s.coordinator.id));
+      const input = {
+        ...OWNER,
+        agentId: s.coordinator.id,
+        taskId: s.taskId,
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId: incarnation,
+        worktreePath,
+        repository,
+        purgeSessions: true,
+      };
+      let failure: Error | undefined = new Error("ACK lost after removal");
+      const send = vi.mocked(sendRuntimeCommand);
+      send.mockImplementation(async (...args) => {
+        const [, command, , , , , fence] = args;
+        await fence?.(() => undefined);
+        if (command.type === "RemoveWorktree" && failure) throw failure;
+        return acceptRuntimeCommand(...args);
+      });
+      await expect(cleanupTaskWorktreeEffect(db, input)).rejects.toThrow("ACK lost");
+      expect(sentTypes()).toEqual(["StopAgent", "RemoveWorktree"]);
+      expect(send.mock.calls[0]?.[1]).toMatchObject({ keepWorktree: true });
+      const original = send.mock.calls[1];
+      expect(original?.[1]).toMatchObject({ ...repository, worktreePath });
+
+      send.mockClear();
+      await expect(
+        cleanupTaskWorktreeEffect(db, {
+          ...input,
+          repository: {
+            ...repository,
+            verifiedOwner: { ...repository.verifiedOwner, repositoryId: "28" },
+          },
+        }),
+      ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
+      expect(send).not.toHaveBeenCalled();
+
+      failure = new CommandAckRejectedError("remove", "replacement store");
+      send.mockClear();
+      await expect(cleanupTaskWorktreeEffect(db, input)).rejects.toThrow("replacement store");
+      expect(sentTypes()).toEqual(["StopAgent", "RemoveWorktree"]);
+      expect(send.mock.calls[1]?.[1]).toEqual(original?.[1]);
+      expect(send.mock.calls[1]?.[4]).toEqual(original?.[4]);
+      const [retained] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(retained).toMatchObject({ worktreePath, sessionId: "session-S", state: "working" });
+
+      failure = undefined;
+      send.mockClear();
+      await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
+      expect(sentTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("preserves the future cleanup token when a workspace disappears before closure", async () => {
     const { db, pglite, s, runtimeId } = await reclaimFixture({ agentLive: false });
     try {
@@ -722,7 +806,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
           effectId: effect.id,
           taskId: s.taskId,
           agentId: s.coordinator.id,
-          repoUrl: "https://github.com/o/r",
           originCycle: effect.originCycle,
         }),
       ).resolves.toEqual({ outcome: "removed" });
@@ -747,7 +830,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
         runtimeId,
         executionGeneration: 0,
         spawnIncarnationId: incarnation,
-        repoUrl: "https://github.com/o/r",
         purgeSessions: true,
       };
       await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
@@ -843,7 +925,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
         runtimeId,
         executionGeneration: 0,
         spawnIncarnationId: incarnation,
-        repoUrl: "https://github.com/o/r",
       });
 
       const stop = vi
@@ -869,7 +950,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
           runtimeId,
           executionGeneration: 0,
           spawnIncarnationId: incarnation,
-          repoUrl: "https://github.com/o/r",
           purgeSessions: true,
         }),
       ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
@@ -894,7 +974,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
         runtimeId,
         executionGeneration: 0,
         spawnIncarnationId: incarnation,
-        repoUrl: "https://github.com/o/r",
       };
       await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
 
@@ -936,7 +1015,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
           runtimeId,
           executionGeneration: 0,
           spawnIncarnationId: incarnation,
-          repoUrl: "https://github.com/o/r",
         }),
       ).resolves.toEqual({ outcome: "already_removed" });
       expect(eagerCleanupRan).toBe(true);
@@ -972,7 +1050,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
             runtimeId,
             executionGeneration: 0,
             spawnIncarnationId: incarnation,
-            repoUrl: "https://github.com/o/r",
           }),
         ).resolves.toEqual({ outcome: "unrecoverable", code: "source_cleanup_owner_changed" });
       } finally {
@@ -993,7 +1070,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
         runtimeId,
         executionGeneration: 0,
         spawnIncarnationId: incarnation,
-        repoUrl: "https://github.com/o/r",
       };
 
       await expect(cleanupTaskWorktreeEffect(db, input)).resolves.toEqual({ outcome: "removed" });
@@ -1039,7 +1115,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
             runtimeId,
             executionGeneration: 0,
             spawnIncarnationId: incarnation,
-            repoUrl: "https://github.com/o/r",
           }),
         ).resolves.toEqual({ outcome: "removed" });
 
@@ -1079,7 +1154,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
           runtimeId,
           executionGeneration: 0,
           spawnIncarnationId: incarnation,
-          repoUrl: "https://github.com/o/r",
         }),
       ).rejects.toBeInstanceOf(CommandAckRejectedError);
 
@@ -1116,7 +1190,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
             runtimeId,
             executionGeneration: 0,
             spawnIncarnationId: incarnation,
-            repoUrl: "https://github.com/o/r",
           }),
         ).resolves.toEqual({
           outcome: "unrecoverable",
@@ -1147,7 +1220,6 @@ describe("cleanupTaskWorktreeEffect: reclaims, never cleans in place", () => {
           runtimeId,
           executionGeneration: 0,
           spawnIncarnationId: incarnation,
-          repoUrl: "https://github.com/o/r",
         }),
       ).rejects.toBeInstanceOf(CommandAckRejectedError);
       const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
@@ -1198,7 +1270,6 @@ describe("closed-owner validator recycle successor", () => {
       runtimeId,
       executionGeneration: 0,
       spawnIncarnationId: incarnation,
-      repoUrl: "https://github.com/o/r",
       originCycle: cycle,
     };
     const armDeadCleanup = async (overrides: { lastError?: string } = {}) => {
@@ -1416,7 +1487,6 @@ describe("terminal cleanup keeps the coordinator's stop record", () => {
             runtimeId,
             executionGeneration: 0,
             spawnIncarnationId: incarnation,
-            repoUrl: "https://github.com/o/r",
           }),
         ).resolves.toEqual({ outcome: "removed" });
       } else {

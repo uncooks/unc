@@ -3870,6 +3870,10 @@ async function confirmCodeTargetCheckoutInTransaction(
     !task?.codeTarget ||
     frozen.epoch !== task.codeTargetEpoch ||
     frozen.branch !== task.codeTarget.branch ||
+    (frozen.repositoryProvider !== undefined &&
+      frozen.repositoryProvider !== task.codeTarget.repository.provider) ||
+    (frozen.expectedRepositoryId !== undefined &&
+      frozen.expectedRepositoryId !== task.codeTarget.repository.forgeRepoId) ||
     frozen.repositoryUrl !== task.codeTarget.repository.repoUrl
   )
     return false;

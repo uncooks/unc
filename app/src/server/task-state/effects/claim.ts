@@ -48,6 +48,7 @@ import { effectiveEffectDueSql } from "./eligibility";
 import { settleEffectOwnerMutations } from "./settlement";
 import { wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
+import { taskRepositoryLaunchAllowedSql } from "@/server/git/task-repository";
 
 export interface ClaimEffectsOptions {
   lane?: "db" | "runtime";
@@ -103,9 +104,10 @@ export function effectOwnedLocallySql(sessions: readonly LocalReadySession[], no
     : sql`(NOT ${externalEffectSuppressedSql()} AND ${recipientRowSql(effectRouteSql({ now }), localRuntimeSql(sessions, now))})`;
 }
 
-// Offline cutover: scalar Git handlers must leave pinned launches pending.
-const legacyLaunchAllowed = sql`(task_effects.effect_kind NOT IN ('base_branch_provision','runtime_spawn','runtime_wake')
-  OR NOT EXISTS (SELECT 1 FROM tasks pin WHERE pin.id=task_effects.task_id AND pin.remote_id IS NOT NULL))`;
+function repositoryLaunchAllowed() {
+  return sql`(task_effects.effect_kind NOT IN ('base_branch_provision','runtime_spawn','runtime_wake','agent_spawn_request')
+    OR ${taskRepositoryLaunchAllowedSql(sql`task_effects.task_id`)})`;
+}
 
 function inListSql(column: SQL, values: readonly string[]): SQL {
   return sql`AND ${column} IN (${sql.join(
@@ -290,7 +292,7 @@ function externalEffectCandidatesQuery(
     .where(
       and(
         sql`${taskEffects.state} = 'pending'`,
-        legacyLaunchAllowed,
+        repositoryLaunchAllowed(),
         claimExternalObservationSql(),
         sql`${taskEffects.effectKind} IN (${sql.join(
           externalKinds.map((kind) => sql`${kind}`),
@@ -394,7 +396,7 @@ function effectExhaustionFilter(options: ClaimEffectsOptions, kinds: readonly Ta
   } = claimFilters(options, kinds);
   return sql`
     state = 'pending' AND available_at <= ${clock} AND ${effectiveEffectDueSql()} <= ${clock}
-    AND ${legacyLaunchAllowed}
+    AND ${repositoryLaunchAllowed()}
     AND retry_first_failed_at IS NOT NULL AND ${effectRetryExhaustedSql(options.now, kinds)}
     AND (${lane}) ${kindFilter} ${chatHoldFilter} ${publicationHoldFilter} ${idFilter} ${routedKindFilter}
   `;
@@ -511,7 +513,7 @@ function leaseEffectCandidatesQuery(
       SELECT ctid
       FROM task_effects
       WHERE state = 'pending'
-        AND ${legacyLaunchAllowed}
+        AND ${repositoryLaunchAllowed()}
         AND available_at <= ${clock}
         AND ${effectiveEffectDueSql()} <= ${clock}
         AND ${notExhausted}
@@ -643,7 +645,7 @@ export async function leaseArmedEffectInTransaction(
       FROM task_effects
       WHERE id = ${effectId}
         AND state = 'pending'
-        AND ${legacyLaunchAllowed}
+        AND ${repositoryLaunchAllowed()}
         AND available_at <= ${clock}
         AND ${effectiveEffectDueSql()} <= ${clock}
         AND retry_first_failed_at IS NULL

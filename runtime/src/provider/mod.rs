@@ -46,6 +46,28 @@ async fn assert_hook_callback(t: &Transport, path: &str, expected: &str) -> tran
     Ok(())
 }
 
+fn branch_is_missing(reply: &transport::Reply, bound: bool, message: &str) -> bool {
+    // Repository metadata may be visible even when the branch endpoint is not.
+    reply.status.as_u16() == 404
+        && (!bound
+            || (!reply.truncated
+                && serde_json::from_slice::<Value>(&reply.bytes)
+                    .is_ok_and(|body| body["message"] == message)))
+}
+
+fn branch_source_commit(value: &Value, field: &str) -> transport::Result<String> {
+    let sha = transport::string(value, field)?;
+    if !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha.bytes().all(|b| b == b'0')
+    {
+        return Err(ProviderError::invalid(
+            "branch source has no full commit SHA",
+        ));
+    }
+    Ok(sha)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "This boundary accepts the admitted provider command and its runtime transport policy."
@@ -236,7 +258,7 @@ pub(crate) fn enforce_forge_item_result_caps(result: &mut Value) {
     }
 }
 
-/// Pin operations with immutable repository authority before any target request.
+/// Verify repository authority for operations that carry an expected ID.
 async fn bind_operation(
     t: &Transport,
     op: &ProviderOperation,
@@ -256,6 +278,10 @@ async fn bind_operation(
             ..
         }
         | BranchRules {
+            expected_repository_id: Some(expected),
+            ..
+        }
+        | PushBranch {
             expected_repository_id: Some(expected),
             ..
         }

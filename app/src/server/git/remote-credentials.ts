@@ -1,5 +1,13 @@
+import {
+  executionFetchCredentialWitnessSchema,
+  type ExecutionFetchCredentialWitness,
+} from "./remote-credential-contract";
+export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
+import { createHash } from "node:crypto";
+import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
+import type { SealedEnvelope } from "@/lib/sealed-secret";
 import type { AppDb } from "@/server/db/client";
 import { describeDbError } from "@/server/db/error";
 import {
@@ -46,7 +54,8 @@ import {
   type RemoteSelection,
   type SetupRequest,
 } from "./remote-connection";
-import { effectiveGitRepoUrl, repositoryCoordinates } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import type { PinnedExecutionRepository } from "./task-repository";
 import {
   historicalRepositoryCoordinates,
   recoveryVersion,
@@ -138,8 +147,9 @@ async function issue(
   db: AppDb,
   anchor: RemoteAnchor,
   input: GitCredentialIssueInput,
+  options?: { branchIndependent?: true },
 ): Promise<ResolvedGitCredential> {
-  const { candidate, envelope } = await currentRemoteSelection(db, anchor);
+  const { candidate, envelope } = await currentRemoteSelection(db, anchor, options);
   if (input.fresh && anchor.kind !== "github_app") throw new CoverageChangedError();
   if (candidate?.kind === "github_app") {
     const credential = await coverageSource(candidate.kind).issueCredential(db, candidate, {
@@ -175,9 +185,14 @@ function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
-  setupActor?: SetupActor,
-  historicalRead?: HistoricalRead,
+  options?:
+    | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
+    | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {
+  const selected = options?.kind === "execution" ? options : undefined;
+  const setup = options?.kind === "setup" ? options : undefined;
+  const historicalRead = setup?.historicalRead;
+  const setupActor = setup?.actor;
   const mintFence: GitCredentialIssueInput["mintFence"] =
     historicalRead || setupActor?.recovery
       ? (send) =>
@@ -189,7 +204,9 @@ function provider(
               nonWaiting: true,
             });
             if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
-            await finishRemoteFence(tx, anchor, undefined, "read", setupActor?.recovery?.version);
+            await finishRemoteFence(tx, anchor, undefined, "read", {
+              expectedRecoveryVersion: setupActor?.recovery?.version,
+            });
             send();
           })
       : undefined;
@@ -198,6 +215,10 @@ function provider(
     {
       remote: anchor,
       setupActor,
+      taskId: selected?.taskId,
+      ...(selected?.recipe && selected.taskId
+        ? { baseProvision: { taskId: selected.taskId, recipe: selected.recipe } }
+        : {}),
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,
       provider: anchor.provider,
@@ -212,10 +233,18 @@ function provider(
               fresh: true,
               mintFence,
             })
-          : issue(db, anchor, { op, operation, fresh, actor: null }),
+          : issue(
+              db,
+              anchor,
+              { op, operation, fresh, actor: null },
+              selected ? { branchIndependent: true } : undefined,
+            ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
-    { readOnly: true, historicalRead },
+    {
+      readOnly: !selected?.recipe,
+      historicalRead,
+    },
   );
 }
 
@@ -251,7 +280,35 @@ export async function createRemoteProvider(
   return provider(db, anchor);
 }
 
-/** @public Returns a transient repository-scoped branch observation. */
+export interface SelectedBranchProvider {
+  anchor: RemoteAnchor;
+  provider: Pick<RuntimeGitProvider, "branchRules" | "checkBranch" | "pushBranch">;
+}
+
+/** Exact selected remote only. Mutation remains guarded by its recipe and live effect lease. */
+export async function createSelectedBranchProvider(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  recipe?: BaseBranchProvisionPayload,
+): Promise<SelectedBranchProvider> {
+  const { anchor } = await requireRemoteSelection(db, selected.ref);
+  if (
+    anchor.repoUrl !== selected.savedUrl ||
+    anchor.provider !== selected.verifiedOwner.provider ||
+    anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
+  )
+    throw new CoverageChangedError();
+  return {
+    anchor,
+    provider: provider(db, anchor, undefined, {
+      kind: "execution",
+      taskId: selected.taskWitness?.id,
+      recipe,
+    }),
+  };
+}
+
+/** @public Transient, not a write to the project/branch cache. */
 export async function checkRemoteBranch(db: AppDb, ref: RemoteRef) {
   const { anchor } = await requireRemoteSelection(db, ref);
   if (!anchor.defaultBranch) throw new CoverageChangedError();
@@ -332,6 +389,151 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
   const now = await finishRemoteFence(tx, anchor);
   if (credential.expiresAt && credential.expiresAt.getTime() <= now)
     throw new CoverageChangedError();
+}
+
+const branchIndependent = { branchIndependent: true } as const;
+
+export interface ExecutionFetchCredential {
+  anchor: RemoteAnchor;
+  witness: ExecutionFetchCredentialWitness;
+  envelope: SealedEnvelope;
+  authScheme: "github_token" | "gitlab_private_token";
+  expiresAt: Date | null;
+}
+
+function assertExecutionAnchor(
+  target: PinnedExecutionRepository,
+  anchor: RemoteAnchor,
+  transportUrl: string,
+) {
+  const { ref, verifiedOwner } = target;
+  if (
+    anchor.accountId !== ref.accountId ||
+    anchor.projectId !== ref.projectId ||
+    anchor.remoteId !== ref.remoteId ||
+    anchor.provider !== verifiedOwner.provider ||
+    anchor.forgeRepoId !== verifiedOwner.repositoryId ||
+    anchor.purpose !== "automation" ||
+    effectiveGitRepoUrl(anchor.repoUrl) !== target.repoUrl ||
+    !sameRepositoryUrl(transportUrl, target.repoUrl, anchor.provider)
+  )
+    throw new CoverageChangedError();
+}
+
+// Authority evidence, not a second repository selector. Project defaults are
+// deliberately absent: only the saved task pair binds a converted launch.
+function executionTaskBinding(target: PinnedExecutionRepository): string | undefined {
+  return target.taskWitness === undefined
+    ? undefined
+    : createHash("sha256")
+        .update(JSON.stringify([target.ref.remoteId, target.baseBranch, target.taskWitness]))
+        .digest("hex");
+}
+
+/** @public Rebuild the original anchor using independently resolved checkout ownership. */
+export function restoreExecutionFetchCredential(
+  target: PinnedExecutionRepository,
+  witness: ExecutionFetchCredentialWitness,
+  envelope: SealedEnvelope,
+  transportUrl = target.repoUrl,
+): ExecutionFetchCredential {
+  const parsed = executionFetchCredentialWitnessSchema.parse(witness);
+  const anchor = { ...parsed.anchor, remoteId: target.ref.remoteId };
+  assertExecutionAnchor(target, anchor, transportUrl);
+  if (
+    parsed.taskBinding !== executionTaskBinding(target) ||
+    parsed.transportUrl !== transportUrl ||
+    parsed.kid !== envelope.kid ||
+    (anchor.slot !== null && anchor.slot.kid !== envelope.kid)
+  )
+    throw new CoverageChangedError();
+  return {
+    anchor,
+    witness: parsed,
+    envelope,
+    authScheme: anchor.provider === "github" ? "github_token" : "gitlab_private_token",
+    expiresAt: parsed.expiresAt ? new Date(parsed.expiresAt) : null,
+  };
+}
+
+function retainExecutionFetchCredential(
+  target: PinnedExecutionRepository,
+  anchor: RemoteAnchor,
+  credential: ResolvedGitCredential,
+  transportUrl: string,
+) {
+  const { remoteId, ...evidence } = anchor;
+  if (remoteId !== target.ref.remoteId) throw new CoverageChangedError();
+  const witness = executionFetchCredentialWitnessSchema.parse({
+    anchor: evidence,
+    kid: credential.envelope.kid,
+    transportUrl,
+    expiresAt: credential.expiresAt?.toISOString() ?? null,
+    taskBinding: executionTaskBinding(target),
+  });
+  if (credential.principal !== anchor.kind) throw new CoverageChangedError();
+  return restoreExecutionFetchCredential(target, witness, credential.envelope, transportUrl);
+}
+
+/** A new wake can choose the currently eligible credential; a reissue cannot. */
+export async function prepareExecutionFetchCredential(
+  db: AppDb,
+  target: PinnedExecutionRepository,
+  actor: GitActor = null,
+  transportUrl = target.repoUrl,
+) {
+  const { anchor } = await requireRemoteSelection(db, target.ref);
+  assertExecutionAnchor(target, anchor, transportUrl);
+  const credential = await issue(db, anchor, { op: "fetch", actor }, branchIndependent);
+  return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
+}
+
+export async function renewExecutionFetchCredential(
+  db: AppDb,
+  target: PinnedExecutionRepository,
+  original: ExecutionFetchCredential,
+) {
+  const { anchor, witness } = original;
+  const transportUrl = witness.transportUrl;
+  assertExecutionAnchor(target, anchor, transportUrl);
+  if (anchor.kind !== "github_app") throw new CoverageChangedError();
+  const credential = await issue(
+    db,
+    anchor,
+    { op: "fetch", actor: null, fresh: true },
+    branchIndependent,
+  );
+  return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
+}
+
+/** @public Start before any account SHARE or runtime row lock. Acquire the session gate before keys. */
+export async function lockExecutionCredentialCoverage(
+  tx: Tx,
+  accountId: string,
+  credentials: readonly { anchor: { accountId: string } }[],
+  assertSessionGate: () => Promise<void>,
+) {
+  if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
+    throw new CoverageChangedError();
+  if (credentials.length)
+    await lockRemoteCoverage(tx, accountId, { sessionGate: assertSessionGate });
+  else await assertSessionGate();
+}
+
+/** @public After runtime admission and before synchronous send. Fetch never uses linked-user tokens. */
+export async function assertExecutionCredentialFences(
+  tx: Tx,
+  credentials: readonly ExecutionFetchCredential[],
+) {
+  for (const { anchor, witness, envelope, expiresAt } of credentials) {
+    await validateGitCredentialEnvelope(tx, {
+      accountId: anchor.accountId,
+      repoUrl: witness.transportUrl,
+      envelope,
+    });
+    const now = await finishRemoteFence(tx, anchor, undefined, "read", branchIndependent);
+    if (expiresAt && expiresAt.getTime() <= now) throw new CoverageChangedError();
+  }
 }
 
 interface VerifiedSetup {
@@ -546,10 +748,14 @@ async function prepareRemoteProbe(
       credentialUsed = credential;
       if (credential.expiresAt) deadline = Math.min(deadline, credential.expiresAt.getTime());
     },
-    options.setupActor?.recovery && appGeneration
-      ? { ...options.setupActor, recovery: { ...options.setupActor.recovery, appGeneration } }
-      : options.setupActor,
-    historicalRead,
+    {
+      kind: "setup",
+      actor:
+        options.setupActor?.recovery && appGeneration
+          ? { ...options.setupActor, recovery: { ...options.setupActor.recovery, appGeneration } }
+          : options.setupActor,
+      historicalRead,
+    },
   );
   const { admit } = options;
   if (admit) await db.transaction((tx) => admit(tx, anchor));

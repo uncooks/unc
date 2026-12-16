@@ -12,6 +12,11 @@ import { exactHeadPublicationForReceipt } from "./provider-merge-reconciliation"
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { projectRepoSelection } from "@/server/engine/repo";
+import { lockProjectRow } from "@/server/engine/project-row-lock";
+import {
+  assertLockedTaskExecutionRepository,
+  type PinnedExecutionRepository,
+} from "@/server/git/task-repository";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
@@ -150,6 +155,51 @@ export interface ProviderTerminalIngressInput {
   exactTaskId?: string;
   /** Journal-only reconciliation authorizes matching cleanup receipts, never a new lifecycle owner. */
   cleanupOnly?: boolean;
+}
+
+interface ProviderTerminalIngressOptions {
+  /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
+  assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
+  archiveTaskPin?: {
+    repository: PinnedExecutionRepository;
+    assertRequestEvidence: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
+  };
+}
+
+/** Hold the host project before receipts and task owners, without using its scalar route. */
+async function lockPinnedArchiveProject(
+  tx: Tx,
+  input: ProviderTerminalIngressInput,
+  pin: PinnedExecutionRepository,
+) {
+  const { exactTaskId, repository } = input;
+  if (
+    !exactTaskId ||
+    exactTaskId !== pin.taskWitness?.id ||
+    !input.participantUserId ||
+    input.eventKind !== "pull_request_merged" ||
+    input.cleanupOnly ||
+    !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`) ||
+    input.projectId !== pin.ref.projectId ||
+    input.provider !== pin.verifiedOwner.provider ||
+    repository?.forgeRepoId !== pin.verifiedOwner.repositoryId ||
+    repository.host !== new URL(pin.verifiedOwner.forgeOrigin).host
+  )
+    throw new McpToolError("provider terminal archive repository changed; retry");
+  const project = await lockProjectRow(tx, input.projectId, "no key update");
+  if (!project || project.accountId !== pin.ref.accountId)
+    throw new McpToolError("provider terminal archive project changed; retry");
+  return { accountId: project.accountId, repository };
+}
+
+async function lockTerminalTask(tx: Tx, taskId: string) {
+  const [task] = await tx
+    .select()
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  return task;
 }
 
 export interface ProviderTerminalIngressResult {
@@ -460,8 +510,12 @@ async function cancelValidationForMemberMerge(
 export async function ingestInTransaction(
   tx: Tx,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
-  const identity = await revalidateProviderTerminalRepository(tx, input);
+  const archive = options?.archiveTaskPin;
+  const identity = archive
+    ? await lockPinnedArchiveProject(tx, input, archive.repository)
+    : await revalidateProviderTerminalRepository(tx, input);
   const payload = parseProviderEventPayload(input.eventKind, input.eventPayload);
   const deliveryId = deliveryIdSchema.parse(input.deliveryId);
   const payloadHash = payloadHashSchema.parse(input.payloadHash);
@@ -531,8 +585,11 @@ export async function ingestInTransaction(
     };
   }
 
-  await armProviderMergeRepair(tx, { receiptId: id });
+  // Pinned Archive arms repair after the receipt and its pinned effect are bound.
+  if (!archive) await armProviderMergeRepair(tx, { receiptId: id });
   let resolved = await resolveTaskForReceipt(tx, input, payload);
+  if (archive && resolved.taskId !== input.exactTaskId)
+    throw new McpToolError("provider terminal archive task changed; retry");
   let cleanupOnly = input.cleanupOnly === true;
   const closeEvidence =
     input.eventKind === "pull_request_closed" && identity.repository
@@ -609,6 +666,14 @@ export async function ingestInTransaction(
 
   await acquireGoalChildEntry(tx, resolved.taskId, resolved.parentTaskId);
 
+  const archiveTask = archive ? await lockTerminalTask(tx, resolved.taskId) : undefined;
+  if (archive) {
+    if (!archiveTask || archiveTask.projectId !== input.projectId)
+      throw new McpToolError("provider terminal archive task changed; retry");
+    await assertLockedTaskExecutionRepository(tx, archiveTask, archive.repository);
+    await archive.assertRequestEvidence(tx, archiveTask);
+  }
+
   const duplicate = await repeatedMergeReceipt(tx, input, payload, resolved.taskId, id);
   if (duplicate) {
     const ingressLifecycleEventId =
@@ -636,12 +701,8 @@ export async function ingestInTransaction(
       resolution: "ignored",
     };
   }
-  const [task] = await tx
-    .select()
-    .from(tasks)
-    .where(eq(tasks.id, resolved.taskId))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
+  const task = archiveTask ?? (await lockTerminalTask(tx, resolved.taskId));
+  await options?.assertLockedTask?.(tx, task);
   if (closeEvidence && (await bindCleanupCloseReceipt(tx, resolved.taskId, closeEvidence))) {
     await tx
       .update(providerEventReceipts)
@@ -678,7 +739,9 @@ export async function ingestInTransaction(
       resolution: "unmatched",
     };
   }
+  // Pinned Archive explicitly closes the task.
   if (
+    !archive &&
     input.eventKind === "pull_request_merged" &&
     task?.executionPolicy.retention === "conversation" &&
     task.resultRequirement === "optional" &&
@@ -791,6 +854,14 @@ export async function ingestInTransaction(
           payload,
         })
       : null;
+  const pinnedArchive = archive && {
+    remoteId: archive.repository.ref.remoteId,
+    accountId: archive.repository.ref.accountId,
+    repository: {
+      repoUrl: archive.repository.repoUrl,
+      verifiedOwner: archive.repository.verifiedOwner,
+    },
+  };
 
   const terminalIdentity = {
     heldTask: task,
@@ -802,7 +873,11 @@ export async function ingestInTransaction(
       {
         kind: "provider_merge_reconcile" as const,
         target: id,
-        payload: { mode: "receipt" as const, receiptId: id },
+        payload: {
+          mode: "receipt" as const,
+          receiptId: id,
+          ...(pinnedArchive ? { pinnedArchive } : {}),
+        },
       },
     ],
   };
@@ -894,10 +969,11 @@ export async function ingestInTransaction(
 export async function ingestProviderTerminalEvent(
   db: AppDb,
   input: ProviderTerminalIngressInput,
+  options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
   let collected = false as boolean;
   const result = await withTerminalLeaseNotificationTransaction(db, async (tx) => {
-    const ingested = await ingestInTransaction(tx, input);
+    const ingested = await ingestInTransaction(tx, input, options);
     // Inside a collected root commit the ingest publishes in that commit's group.
     collected = collectPostcommitPublication(
       tx,
