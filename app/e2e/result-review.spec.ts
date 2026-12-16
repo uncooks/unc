@@ -501,12 +501,13 @@ test.describe("Result review", () => {
       await expect(feedback).toBeAttached();
       await expect(feedback).toContainText("Keep this inline feedback draft.");
       release();
-      await expect(feedback).toContainText("window-evidence.txt");
+      await expect(card).toHaveCount(0);
       await viewport.evaluate((element) => {
         element.scrollTop = element.scrollHeight;
       });
       await expect(feedback).toBeVisible();
       await expect(feedback).toContainText("Keep this inline feedback draft.");
+      await expect(feedback).toContainText("window-evidence.txt");
       await viewport.focus();
       await viewport.evaluate((element) => {
         element.scrollTop = 0;
