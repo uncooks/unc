@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   integrationInboxDeliveries as deliveries,
   integrationSubjects as subjects,
@@ -238,6 +239,10 @@ export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
     const { applyPriorVerdict } = await import("@/server/engine/input-transport");
     for (const row of proven) await applyPriorVerdict(tx, row, true);
   }
+  if (await hasUnresolvedScalarPrefix(tx, taskId)) throw new RoutingDeferred("scalar_predecessor");
+}
+
+async function hasUnresolvedScalarPrefix(tx: Tx, taskId: string) {
   const result = await tx.execute(sql`select 1 from pending_agent_inputs p
  where p.task_id=${taskId} and p.kind='integration_delivery' and p.integration_delivery_id is not null
  and (${scalarRequeueSql(sql`p.dispatch_guard`)} or p.dispatch_guard->>'kind' is distinct from 'integration_input' or
@@ -249,8 +254,24 @@ export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
    and d.input_rearmed_at is not null and d.decision_sequence is null
    and not exists(select from task_input_mailbox m where m.task_id=d.task_id and m.delivery_id=d.id and m.drained_at is null)
  limit 1`);
-  if (result.rows.length) throw new RoutingDeferred("scalar_predecessor");
+  return result.rows.length > 0;
 }
+
+/** Disposition wakes unclaimed successors. Hold the same task fence through
+ * claim release so a disposition during the lease cannot miss its wake. */
+export async function recheckScalarDeferral(tx: Tx, claim: InboxDelivery) {
+  if (!claim.claimToken) return null;
+  const [owner] = await tx
+    .select({ id: tasks.id })
+    .from(deliveries)
+    .innerJoin(tasks, eq(tasks.id, deliveries.failureOwnerTaskId))
+    .where(and(eq(deliveries.id, claim.id), eq(deliveries.claimToken, claim.claimToken)))
+    .for(TASK_ROW_LOCK, { of: tasks });
+  if (!owner || (await hasUnresolvedScalarPrefix(tx, owner.id))) return null;
+  wakeDueWorkJobs(["staged-forge-inbox-delivery"]);
+  return { next: await dueWorkTime(tx), preserveRetry: true };
+}
+
 export async function checkMailPosition(tx: Tx, taskId: string, deliveryId: string) {
   const [head] = await tx
     .select()

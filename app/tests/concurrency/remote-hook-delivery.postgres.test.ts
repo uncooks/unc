@@ -2913,6 +2913,7 @@ describePostgres("remote webhook transport", () => {
       "scalarEditBeforeClose",
       "scalarCorrection",
       "scalarCorrectionRefuse",
+      "scalarCorrectionLeased",
       "scalarRefuse",
       "scalarExhaust",
     ] as const)
@@ -2928,6 +2929,7 @@ describePostgres("remote webhook transport", () => {
         | "scalarEditBeforeClose"
         | "scalarCorrection"
         | "scalarCorrectionRefuse"
+        | "scalarCorrectionLeased"
         | "scalarRefuse"
         | "scalarExhaust"
         | "editAuto"
@@ -3717,7 +3719,9 @@ describePostgres("remote webhook transport", () => {
             );
           expect((await lookup(slackId)).status).toBe("pending");
           expect((await lookup(slackId)).inputRearmedAt).toBeInstanceOf(Date);
-          const memberReopen = mode === "scalarCorrection" || mode === "scalarCorrectionRefuse";
+          const heldClaim = mode === "scalarCorrectionLeased";
+          const refuseCorrection = mode === "scalarCorrectionRefuse" || heldClaim;
+          const memberReopen = mode === "scalarCorrection" || refuseCorrection;
           if (memberReopen) {
             const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
             const [closed] = await first.db.select().from(agents).where(eq(agents.id, agentId));
@@ -3729,7 +3733,7 @@ describePostgres("remote webhook transport", () => {
                 }),
               ),
             );
-            await post(356, prefix + "owner correction", true, true);
+            await post(356, prefix + "owner correction", !heldClaim, true);
           } else await post(357, "first");
           const frozen = must(
             (await deliveries()).find((x) => x.id !== slackId && !x.decision),
@@ -3757,6 +3761,25 @@ describePostgres("remote webhook transport", () => {
               .set({ state: "succeeded" })
               .where(eq(taskEffects.taskId, task.id));
           };
+          const runHeldClaim = async () => {
+            const { createStagedForgeDeliveryJob } =
+              await import("@/server/integrations/routing/processor");
+            const job = createStagedForgeDeliveryJob(second.db);
+            const claim = must((await job.claim(second.db, { limit: 1 }))[0], "leased correction");
+            expect(claim.id).toBe(frozen.id);
+            const outcome = await deferredPostCommitWork.run([], () => job.run(claim));
+            expect(outcome).toMatchObject({ preserveRetry: true });
+            return async () => {
+              expect((await lookup(frozen.id)).claimToken).toBe(claim.claimToken);
+              await job.complete(claim, outcome);
+              expect(await lookup(frozen.id)).toMatchObject({
+                status: "pending",
+                claimToken: null,
+                retryAttempts: 0,
+              });
+            };
+          };
+          const completeClaim = heldClaim ? await runHeldClaim() : undefined;
           await deferred();
           expect(
             (await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]
@@ -3777,7 +3800,7 @@ describePostgres("remote webhook transport", () => {
               await import("@/server/integrations/routing/processor")
             ).settleExhaustedRoutingDeliveries(first.db);
           } else {
-            if (mode === "scalarRefuse" || mode === "scalarCorrectionRefuse")
+            if (mode === "scalarRefuse" || refuseCorrection)
               await first.db
                 .delete(accountIntegrationProjects)
                 .where(eq(accountIntegrationProjects.accountIntegrationId, slack.installation.id));
@@ -3825,6 +3848,7 @@ describePostgres("remote webhook transport", () => {
               status: "settled",
               decision: "refused",
             });
+          await completeClaim?.();
           await deferredPostCommitWork.run([], () =>
             processStagedForgeDelivery(second.db, frozen.id),
           );
@@ -3835,7 +3859,7 @@ describePostgres("remote webhook transport", () => {
           });
           expect(await first.db.$count(taskInputMailbox)).toBe(1);
           if (memberReopen) {
-            if (mode === "scalarCorrectionRefuse") await ready();
+            if (refuseCorrection) await ready();
             await drainStagedHead();
             const [appended] = await first.db.select().from(pendingAgentInputs);
             expect(appended?.integrationDeliveryId).toBe(frozen.id);

@@ -1,4 +1,4 @@
-import { owedTaskId, retireParkedInput } from "./owed-input";
+import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
 import {
   checkFrozenForgeCandidateRoute,
   ForgeSemanticDuplicate,
@@ -1100,7 +1100,14 @@ async function runIntegrationDeliveryAttempt(
       (error.reason === "scalar_predecessor" || error.reason === "mailbox_predecessor")
     ) {
       const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
-      return { next: new Date((await dueWorkTime(db)).getTime() + 30_000), preserveRetry: true };
+      return {
+        next: new Date((await dueWorkTime(db)).getTime() + 30_000),
+        preserveRetry: true,
+        fenceExternal:
+          error.reason === "scalar_predecessor"
+            ? (tx) => recheckScalarDeferral(tx, row)
+            : undefined,
+      };
     }
     if (error instanceof RoutingDeferred)
       return {
