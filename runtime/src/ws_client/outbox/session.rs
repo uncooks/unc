@@ -411,30 +411,42 @@ impl DurableSignalStore {
                     .get(id)
                     .cloned()
                     .ok_or_else(|| redacted_error("missing review attempt"))?;
+                let installed = park.installed_checkout;
+                let exact_park = if installed {
+                    o.exited.records.get(&exited_agent_key(&park)) == Some(&park)
+                        && park.bare_repo.as_ref() == Some(&proof.bare)
+                } else {
+                    o.exited.legacy_reviews(id).any(|p| p == &park)
+                        && park.bare_repo.as_ref()
+                            == Some(&DurableRelativePath {
+                                target_device: 0,
+                                target_inode: 0,
+                                ..proof.bare.clone()
+                            })
+                };
                 if agent.review.is_some()
                     || agent.attempt != proof.execution.key
-                    || !o.exited.legacy_reviews(id).any(|p| p == &park)
+                    || !exact_park
                     || park.worktree.as_ref() != Some(&proof.workspace)
-                    || park.bare_repo.as_ref()
-                        != Some(&DurableRelativePath {
-                            target_device: 0,
-                            target_inode: 0,
-                            ..proof.bare.clone()
-                        })
                 {
-                    return Err(redacted_error("legacy review witness changed"));
+                    return Err(redacted_error("review park witness changed"));
                 }
+                proof.installed = installed;
                 proof.execution.key.generation = park
                     .execution_generation
                     .ok_or_else(|| redacted_error("missing parked generation"))?;
                 proof.execution.key.incarnation = park
                     .spawn_incarnation_id
                     .ok_or_else(|| redacted_error("missing parked identity"))?;
-                if !proof.valid_for(&agent.attempt) {
-                    return Err(redacted_error("invalid legacy review owner"));
+                if !proof.valid_for(&agent.attempt)
+                    || (installed && agent.execution.as_ref() != Some(&proof.execution))
+                {
+                    return Err(redacted_error("invalid parked review owner"));
                 }
                 if park.live_session_facts.session_id.is_some() {
-                    if read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id) {
+                    if !installed
+                        && read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id)
+                    {
                         return Err(redacted_error("legacy review task mismatch"));
                     }
                     o.write_exact_locator(Some(park), proof.execution.clone())?;

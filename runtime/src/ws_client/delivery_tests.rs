@@ -254,6 +254,7 @@ fn exit_record(agent: &str, incarnation: Uuid) -> ExitedAgentRecord {
     ExitedAgentRecord {
         review_reservation: false,
         physical_cleanup_complete: false,
+        installed_checkout: false,
         version: 2,
         agent_id: agent.into(),
         execution_generation: Some(7),

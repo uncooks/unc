@@ -232,6 +232,9 @@ pub(crate) struct ExitedAgentRecord {
     /// A reservation samples paths for diagnostics, not checkout authority.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_reservation: bool,
+    /// Both sampled inodes match the installed Git handle at retirement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installed_checkout: bool,
     /// Exact Git unlink and prune completed; artifact retirement can still be pending.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub physical_cleanup_complete: bool,
@@ -5219,6 +5222,8 @@ impl DurableSignalOutbox {
                     // A failed attempt can share the inode, but retention
                     // still needs the exact owner's address after ACK.
                     && !self.exited.sidecars.session_journal.owns_review(record)
+                    && !(record.installed_checkout && successor.review_reservation
+                        && !self.exited.sidecars.session_journal.has_review(&record.agent_id))
                     // A prelaunch cancellation can name the same inode without
                     // ever corroborating the preflight-era checkout.
                     && !(record.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
@@ -6370,6 +6375,7 @@ mod tests {
             },
             review_reservation: false,
             physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         }
     }

@@ -4433,6 +4433,7 @@ mod tests {
             live_session_facts: DurableLiveSessionFacts::default(),
             review_reservation: false,
             physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         };
         let prepared = durable

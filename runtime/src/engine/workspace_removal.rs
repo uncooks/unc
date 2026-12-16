@@ -669,7 +669,7 @@ pub(super) fn unlink_with_checkpoint(
         if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
             // Keep the exit available for its own retirement progress,
             // even if this legacy witness also has an adopted review proof.
-            if expected_bare.is_some_and(|b| b.target_inode == 0) {
+            if checkpoint.is_some() || expected_bare.is_some_and(|b| b.target_inode == 0) {
                 let key = (
                     proof.agent_id.clone(),
                     Some(proof.execution_generation),

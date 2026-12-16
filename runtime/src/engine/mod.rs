@@ -2273,6 +2273,7 @@ impl RuntimeEngine {
             live_session_facts,
             review_reservation: false,
             physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         })
     }
@@ -2676,7 +2677,7 @@ impl RuntimeEngine {
         keep_worktree: bool,
         lease: &Arc<workspace_claims::WorkspaceClaimLease>,
     ) -> Result<Option<crate::ws_client::ExitedAgentRecord>> {
-        let (input, review) = {
+        let (input, review, installed) = {
             let agents = self.agents.read().await;
             let _exited = self.exited_agents.read().await;
             let spawning = self.spawning.read().await;
@@ -2684,13 +2685,18 @@ impl RuntimeEngine {
                 return Ok(None);
             }
             match owner {
-                TerminalOwner::Installed => (
-                    self.retirement_input_for_handle(&agents[&key.agent_id]),
-                    false,
-                ),
+                TerminalOwner::Installed => {
+                    let handle = &agents[&key.agent_id];
+                    let pins = handle
+                        .workspace_root
+                        .clone()
+                        .zip(handle.store_marker.as_ref().map(|m| m.bare_identity));
+                    (self.retirement_input_for_handle(handle), false, pins)
+                }
                 TerminalOwner::Spawning => (
                     self.retirement_input_for_reservation(&spawning[&key.agent_id]),
                     spawning[&key.agent_id].review,
+                    None,
                 ),
             }
         };
@@ -2707,6 +2713,14 @@ impl RuntimeEngine {
         .await
         .map(|mut record| {
             record.review_reservation = review;
+            record.installed_checkout = installed.is_some_and(|(workspace, bare)| {
+                record.worktree.as_ref().is_some_and(|w| {
+                    workspace.identity().ok() == Some((w.target_device, w.target_inode))
+                }) && record
+                    .bare_repo
+                    .as_ref()
+                    .is_some_and(|b| bare == (b.target_device, b.target_inode))
+            });
             Some(record)
         })
     }
@@ -19924,6 +19938,7 @@ esac
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
             review_reservation: false,
             physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         }
     }
@@ -21213,6 +21228,7 @@ esac
                 live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
                 review_reservation: false,
                 physical_cleanup_complete: false,
+                installed_checkout: false,
                 superseded: Vec::new(),
             },
         );
@@ -26196,6 +26212,7 @@ esac
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
             review_reservation: false,
             physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         }
     }

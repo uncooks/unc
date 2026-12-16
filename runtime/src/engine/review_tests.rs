@@ -43,6 +43,7 @@ struct Fixture {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Attempt {
     Ordinary,
+    ParkBeforeAssignment,
     Review,
     Conflict,
     ChangedIdentity,
@@ -122,7 +123,7 @@ impl Fixture {
             unreachable!()
         };
         *branch = format!("validator/{}", self.id.0);
-        *review_head_sha = (kind != Ordinary).then(|| sha.into());
+        *review_head_sha = (!matches!(kind, Ordinary | ParkBeforeAssignment)).then(|| sha.into());
         let Command::SpawnAgent { git, .. } = &mut command else {
             unreachable!()
         };
@@ -264,7 +265,7 @@ impl Fixture {
                     worktree_path: Some(path),
                     ..
                 },
-                Ordinary | Review,
+                Ordinary | ParkBeforeAssignment | Review,
             ) => {
                 assert_eq!(path, &self.path);
                 if kind == Ordinary {
@@ -304,7 +305,9 @@ impl Fixture {
                         .await
                         .unwrap();
                 }
-                assert!(worktree::review_head_matches(path, sha));
+                if kind != ParkBeforeAssignment {
+                    assert!(worktree::review_head_matches(path, sha));
+                }
                 if self.id.0 == "ack-stale" && n == 2 {
                     let recovered = self.reopen().await;
                     let installed = self.proof().await;
@@ -550,6 +553,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         .provisional(&repo::RepoBinding::local(origin.path()).unwrap())
         .unwrap();
     for (name, kind) in [
+        ("first-assignment", ParkBeforeAssignment),
         ("conflict", Conflict),
         ("prelaunch", StopBeforeLaunch),
         ("failed", LaunchFailure),
@@ -569,6 +573,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("http-failure", HttpFailure),
         ("http-rejection", HttpRejected),
         ("discard-missing", Conflict),
+        // Reopen against the same volume only after all other cases.
+        ("4713", LaunchFailure),
     ] {
         let r = Fixture {
             engine: engine.clone(),
@@ -580,6 +586,51 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             second: second.clone(),
         };
         let case = Box::pin(async {
+            if kind == ParkBeforeAssignment {
+                r.attempt(1, &r.first, kind).await;
+                assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                let inode = fs::metadata(&r.path).unwrap().ino();
+                fs::write(r.path.join("notes"), b"keep").unwrap();
+                r.attempt(2, &r.first, Review).await;
+                assert_eq!(r.proof().await.execution.key.generation, 2);
+                assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
+                assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                return;
+            }
+            if name == "4713" {
+                r.attempt(1, &r.first, kind).await;
+                assert!(!r.proof().await.installed);
+                let entry = tests::retained_inventory(&engine)
+                    .await
+                    .into_iter()
+                    .find(|e| e.agent_id() == name)
+                    .unwrap();
+                engine
+                    .cleanup_roots
+                    .as_ref()
+                    .unwrap()
+                    .fail_after_unlink
+                    .store(true, Ordering::SeqCst);
+                let err = engine
+                    .reconcile_retained(entry.clone(), crate::types::RetainedScope::Agent)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("post-unlink"), "{err}");
+                assert!(!r.path.exists());
+                let reopened = Box::pin(r.reopen()).await;
+                let replay = tests::retained_inventory(&reopened)
+                    .await
+                    .into_iter()
+                    .find(|e| e.agent_id() == name)
+                    .unwrap();
+                assert_eq!(replay, entry);
+                reopened
+                    .reconcile_retained(replay, crate::types::RetainedScope::Agent)
+                    .await
+                    .unwrap();
+                assert!(!tests::retained_inventory(&reopened).await.contains(&entry));
+                return;
+            }
             if name == "discard-missing" {
                 r.attempt(1, &"ab".repeat(20), kind).await;
                 assert!(!r.proof().await.installed);

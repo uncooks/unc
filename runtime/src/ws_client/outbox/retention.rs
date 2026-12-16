@@ -377,7 +377,13 @@ impl DurableSignalStore {
                     .range((Excluded(after), Unbounded))
                     .filter(|(_, key)| {
                         let record = &o.exited.records[*key];
-                        !record.review_reservation
+                        // An admitted retirement owns its replay address
+                        // even after the physical proof has been consumed.
+                        o.exited
+                            .sidecars
+                            .cleanups
+                            .contains_key(&record.signal_id.unwrap())
+                            || !record.review_reservation
                             || o.exited.sidecars.session_journal.owns_review(record)
                     })
                     .take(size + 1 - page.len())

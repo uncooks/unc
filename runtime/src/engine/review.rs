@@ -355,7 +355,7 @@ pub(super) struct Resume {
     execution: SessionExecution,
     prior: Option<ReviewProof>,
     store: Arc<DurableSignalStore>,
-    legacy: Option<crate::ws_client::ExitedAgentRecord>,
+    park: Option<crate::ws_client::ExitedAgentRecord>,
 }
 
 impl Resume {
@@ -382,18 +382,27 @@ impl Resume {
                 return Err(mismatch());
             }
         }
-        // Only a pre-journal park is eligible for legacy adoption. Modern
-        // terminal records can also describe cancelled reservations.
-        let legacy = if prior.is_none() && recorded.is_none() {
-            store.legacy_review(id.clone()).await?
-        } else {
-            None
+        let park = match (&prior, recorded) {
+            (None, None) => store.legacy_review(id.clone()).await?,
+            (None, Some(e)) => store
+                .exited_agent((id.clone(), Some(e.key.generation), Some(e.key.incarnation)))
+                .await?
+                .filter(|r| {
+                    r.installed_checkout
+                        && !r.review_reservation
+                        && r.keep_worktree
+                        && !r.physical_cleanup_complete
+                        && r.worktree_disposition
+                            == crate::ws_client::ExitedAgentDisposition::Retained
+                        && r.terminal_kind == crate::ws_client::ExitedAgentTerminalKind::AgentExited
+                }),
+            _ => None,
         };
         Ok(Self {
             execution,
             prior,
             store,
-            legacy,
+            park,
         })
     }
 
@@ -459,12 +468,12 @@ impl Resume {
     ) -> Result<()> {
         let (workspace, bare) = if let Some(old) = &self.prior {
             (old.workspace.clone(), old.bare.clone())
-        } else if let Some(record) = &self.legacy {
+        } else if let Some(record) = &self.park {
             let resolved = roots
                 .repo_store
                 .lookup(&selected.binding)?
                 .ok_or_else(mismatch)?;
-            if !resolved.marker().legacy {
+            if !record.installed_checkout && !resolved.marker().legacy {
                 return Err(mismatch());
             }
             (
@@ -496,9 +505,8 @@ impl Resume {
                 bare,
             },
         )?;
-        // A failed fetch can publish an exit that supersedes the legacy
-        // witness. Carry its corroborated inode forward before any network I/O.
-        if let Some(park) = &self.legacy {
+        // Preserve the corroborated predecessor through fetch or startup failure.
+        if let Some(park) = &self.park {
             let adopted = proof(
                 roots,
                 self.execution.clone(),
