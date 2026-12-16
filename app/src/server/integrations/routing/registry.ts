@@ -607,6 +607,8 @@ export interface SeedTarget {
   connection: ConnectionIdentity;
   projectId: string;
   createdBy: string;
+  /** Present only in the staged Forge composition, never inferred from project state. */
+  remoteAuthority?: import("../forge/contracts").ForgeRemoteAuthority;
 }
 export type EnrichedOccurrenceProjection =
   import("@/server/db/json-types").IntegrationPreparedOccurrence;

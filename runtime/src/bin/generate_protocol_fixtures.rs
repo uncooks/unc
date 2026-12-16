@@ -82,6 +82,15 @@ fn normalize_signals(path: &Path) -> Result<String, String> {
         seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal","signalId":"00000000-0000-4000-8000-00000000fa11","emittedAt":1_798_905_600_000u64,"ordinal":42,
             "signal":{"type":"AgentArtifactFailed","agentId":"1","executionGeneration":7,"spawnIncarnationId":"11111111-1111-4111-8111-111111111111","presentId":"present-failed","error":"upload failed"}}));
     }
+    if !seeds
+        .iter()
+        .any(|e| e["signal"]["type"] == "GitPushSshPermissionRequested")
+    {
+        seeds.push(json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"signal",
+            "signalId":"00000000-0000-4000-8000-00000000fa18","emittedAt":1_798_905_600_000u64,"ordinal":42,
+            "signal":{"type":"GitPushSshPermissionRequested","pushId":"push-ssh-permission",
+                      "permissionId":"00000000-0000-4000-8000-00000000c006"}}));
+    }
     let failure = json!({
         "v":unc_runtime::wire::PROTOCOL_VERSION,
         "kind":"signal",
@@ -503,17 +512,18 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             expected_repository_id:None,
             branch: "main".into(),
         },
-        Probe {expected_repository_id:None},
+        Probe {expected_repository_id:Some("17".into())},
         ValidateCredentials {
             default_branch: "main".into(),
         },
         CheckBranch {
-            expected_repository_id: None,
+            expected_repository_id: Some("17".into()),
             branch: "main".into(),
         },
         PushBranch {
+            expected_repository_id: Some("17".into()),
             branch_name: "feature".into(),
-            base_sha_or_ref: "main".into(),
+            base_sha_or_ref: "refs/heads/main".into(),
         },
         RegisterWebhook {
             expected_repository_id: Some("8".into()),
@@ -534,7 +544,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             url: Some("https://control.example/webhook".into()),
         },
         ListRepoFiles {
-            expected_repository_id: None,
+            expected_repository_id: Some("17".into()),
             r#ref: "main".into(),
         },
         FindPullRequests {
@@ -543,6 +553,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             base_branch: "main".into(),
         },
         CreatePullRequest {
+            expected_head_sha: Some("a".repeat(40)),
             expected_repository_id: "8".into(),
             head_branch: "feature".into(),
             base_branch: "main".into(),
@@ -570,6 +581,8 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             target_branch: "main".into(),
         },
         ReadCommitChecks {
+            verify_empty_commit: None,
+            expected_pull_request_id: None,
             expected_repository_id: "8".into(),
             sha: "a".repeat(40),
             pull_request_number: Some(7),
@@ -600,7 +613,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         GitlabBotIdentity,
         GitlabBotCoverage {
-            include_evidence: None,
+            include_evidence: Some(true),
             user_id: "4242".into(),
         },
         GitlabBotProjects {
@@ -701,6 +714,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             login: "dependabot[bot]".into(),
         },
         ListForgeItems {
+            recovery_branch: None,
             expected_repository_id: "7".into(),
             target_kind: unc_runtime::types::ForgeCommentKind::Issue,
             state: unc_runtime::types::ForgeItemListState::Open,
@@ -774,8 +788,10 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
             json!({"userId":"4242","username":"group_17_bot_abc","bot":true,"tokenExpiresAt":"2027-01-01"})
         }
         GitlabBotCoverage { .. } => json!({"memberships":[
-            {"kind":"group","path":"team","accessLevel":30},
-            {"kind":"project","path":"team/platform","accessLevel":40,"projectId":"91"}
+            {"kind":"group","path":"team","accessLevel":30,"membershipExpiresAt":null},
+            {"kind":"project","path":"team/platform","accessLevel":40,"projectId":"91","membershipExpiresAt":null}
+        ],"writeEvidence":{"canPush":true,"tokenExpiresAt":null},"repositoryObservations":[
+            {"gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"}
         ]}),
         GitlabBotProjects { .. } => json!({"projects":[
             {"id":"91","pathWithNamespace":"team/platform","httpUrlToRepo":"https://gitlab.example/team/platform.git","defaultBranch":"main"}
@@ -784,7 +800,9 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
             json!({"id":"91","pathWithNamespace":"team/platform","defaultBranch":null})
         }
         BranchRules { .. } => json!({"requiresSignedCommits":true}),
-        Probe { .. } => json!({"gitProvider":"github","defaultBranch":"main"}),
+        Probe { .. } => {
+            json!({"gitProvider":"github","defaultBranch":"main","repoUrl":"https://github.com/owner/repo","repoId":"17"})
+        }
         ValidateCredentials { .. } => json!({"login":"octocat","email":null}),
         VerifyGitPatRepository { .. } => unreachable!("built by verification_provider_cases"),
         CheckBranch { .. } => json!({"exists":true}),
@@ -848,7 +866,11 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
     .map(|(provider, scheme, expected_repository_id, expires_at, membership_expires_at)| {
         let name = format!("provider-verifyGitPatRepository-{provider}");
         let id = format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{name}");
-        let repo_url = "https://github.com/owner/repo";
+        let (repo_url, token) = if provider == "gitlab" {
+            ("https://gitlab.example/team/repo", sealed_named("gitlab-project-probe"))
+        } else {
+            ("https://github.com/owner/repo", sealed("git-token"))
+        };
         let op = ProviderOperation::VerifyGitPatRepository {
             bot:None,
             expected_repository_id,
@@ -856,7 +878,7 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
         let message = command_message(
             &id,
             json!({"type":"ProviderOp","provider":provider,"authScheme":scheme,
-                "repoUrl":repo_url,"token":sealed("git-token"),"deadlineMs":120000,"op":op}),
+                "repoUrl":repo_url,"token":token,"deadlineMs":120000,"op":op}),
         );
         let mut acks = vec![CommandAckMessage::accepted_with_result(
             id.clone(),
@@ -874,9 +896,15 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
             "unverified",
             "transient",
         ] {
+            let mut value = json!({"denied":denied});
+            if (provider == "gitlab" && denied == "repository_identity_mismatch")
+                || (provider == "github" && denied == "write_denied")
+            {
+                value["repositoryObservation"] = json!({"gitProvider":provider,"repoUrl":repo_url,"repoId":"18"});
+            }
             acks.push(CommandAckMessage::accepted_with_result(
                 id.clone(),
-                json!({"ok":true,"value":{"denied":denied}}),
+                json!({"ok":true,"value":value}),
             ));
         }
         if provider == "gitlab" {
@@ -884,7 +912,8 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
                 id.clone(),
                 json!({"ok":true,"value":{
                     "denied":"membership_expired","repoId":"17",
-                    "membershipExpiresAt":"2020-12-01T00:00:00Z"
+                    "membershipExpiresAt":"2020-12-01T00:00:00Z",
+                    "repositoryObservation":{"gitProvider":provider,"repoUrl":repo_url,"repoId":"17"}
                 }}),
             ));
         }
@@ -924,6 +953,8 @@ fn secret_operations() -> Value {
         let (provider, scheme, repo_url) = if matches!(
             op,
             ProviderOperation::GetCollaboratorPermission { .. }
+                | ProviderOperation::CreatePullRequest { .. }
+                | ProviderOperation::Probe { .. }
                 | ProviderOperation::ListForgeItems { .. }
                 | ProviderOperation::ReadForgeItem { .. }
                 | ProviderOperation::RegisterWebhook { .. }
@@ -946,6 +977,8 @@ fn secret_operations() -> Value {
             unc_runtime::types::ProviderOperation::ResolveUser { .. }
         ) {
             ("github", "github_token", "https://github.com")
+        } else if matches!(op, ProviderOperation::GitlabBotCoverage { .. }) {
+            ("gitlab", "gitlab_private_token", "https://gitlab.example")
         } else if op.is_host_op() {
             ("gitlab", "gitlab_private_token", "https://github.com")
         } else {
@@ -959,10 +992,15 @@ fn secret_operations() -> Value {
                 _ => ("gitlab", "gitlab_oauth", "https://github.com/owner/repo"),
             }
         };
-        let message = command_message(
+        let token = if matches!(op, ProviderOperation::GitlabBotCoverage { .. }) {
+            sealed_named("gitlab-project-probe")
+        } else {
+            sealed("git-token")
+        };
+        let mut message = command_message(
             &id,
             json!({"type":"ProviderOp", "authScheme": scheme,"provider":provider,
-            "repoUrl":repo_url,"token":sealed("git-token"),"deadlineMs":120000,"op":op_json}),
+            "repoUrl":repo_url,"token":token,"deadlineMs":120000,"op":op_json}),
         );
         let (class, status) = errors[index % errors.len()];
         let mut error = json!({"class":class,"message":if class == unc_runtime::redaction::CAPACITY_ERROR_CODE {unc_runtime::redaction::CAPACITY_ERROR_MESSAGE} else {"Provider operation failed"}});
@@ -1023,6 +1061,12 @@ fn secret_operations() -> Value {
             op,
             unc_runtime::types::ProviderOperation::CreatePullRequest { .. }
         ) {
+            message["command"]["pinnedPublication"] = json!(true);
+            acks.push(CommandAckMessage::accepted_with_result(
+                id.clone(),
+                json!({"ok":false,"error":{"class":"create_refused","message":"Pull request has no commits",
+                    "httpStatus":422,"publicCode":"pr_no_commits"}}),
+            ));
             acks.push(CommandAckMessage::accepted_with_result(
                 id.clone(),
                 json!({"ok":false,"error":{"class":"invalid","message":"Validation Failed",
@@ -1031,6 +1075,17 @@ fn secret_operations() -> Value {
             ));
         }
         let alternate_values = match &op {
+            ProviderOperation::Probe { .. } => vec![
+                json!({"denied":"repository_identity_mismatch","repositoryObservation":{
+                    "gitProvider":"github","repoUrl":repo_url,"repoId":"18"
+                }}),
+                json!({"denied":"unverified"}),
+            ],
+            ProviderOperation::GitlabBotCoverage { .. } => {
+                vec![json!({"denied":"transient","repositoryObservations":[
+                    {"gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"}
+                ]})]
+            }
             unc_runtime::types::ProviderOperation::ReadConversation { .. } => vec![
                 json!({"messages":[{"id":"20","authorId":null,"authorName":null,"body":"Deleted author","createdAt":"2026-11-05T08:01:00Z","url":null,"isBot":false}],"truncated":true}),
                 json!({"messages":[],"truncated":false}),
@@ -1091,6 +1146,7 @@ fn secret_operations() -> Value {
             command["gitToken"] = sealed("git-token");
             command["authScheme"] = json!("github_token");
             command["credentialExpiresAt"] = Value::Null;
+            command["pinned"] = json!({"taskId":"9","worktreePath":"/repos/worktrees/repo/1","expectedExecutionGeneration":2,"expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":"c".repeat(40)});
         }
         cases.push(json!({"name":name, "message":command_message(&id, command), "acks":[CommandAckMessage::accepted_with_result(id.clone(), json!({"pushId":"explicit-lease", "started":true}))]}));
     }
@@ -1106,6 +1162,13 @@ fn secret_operations() -> Value {
     cases.push(json!({"name":"get-git-push-status","message":command_message(id, json!({
         "type":"GetGitPushStatus","agentId":"1","pushId":"push-credential-renewal"
     })),"acks":[CommandAckMessage::accepted_with_result(id.into(), json!({"pushId":"push-credential-renewal","running":false}))]}));
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:set-git-push-ssh-permission";
+    cases.push(
+        json!({"name":"set-git-push-ssh-permission","message":command_message(id, json!({
+        "type":"SetGitPushSshPermission","pushId":"push-ssh-permission",
+        "permissionId":"00000000-0000-4000-8000-00000000c006","allowed":true
+    })),"acks":[CommandAckMessage::accepted(id.into())]}),
+    );
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:refuse-git-push-renewal";
     cases.push(
         json!({"name":"refuse-git-push-renewal","message":command_message(id, json!({

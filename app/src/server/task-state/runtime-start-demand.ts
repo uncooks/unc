@@ -9,6 +9,10 @@ import {
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
 import {
+  taskRepositoryExecutionEnabled,
+  taskRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
+import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,
 } from "@/server/engine/spawn-request-eligibility";
@@ -43,6 +47,20 @@ export function eligibleRuntimeStartDemandSql(input: {
     ? sql`AND (e.retry_not_before IS NULL OR e.retry_not_before <= ${timestamptzArg(input.now)})
     AND (e.capacity_waiting_since IS NOT NULL OR e.available_at <= ${timestamptzArg(input.now)})`
     : sql``;
+  // Cleanup-blocked Start still needs a database claim to settle or defer.
+  // Only ready FIFO predecessors must prove teardown before reserving a slot.
+  const cleanupReady = ready
+    ? sql`AND CASE WHEN e.payload ? 'invalidationBinding' THEN
+      a.error_type = 'execution_repo_invalidated' AND a.worktree_path = '' AND a.session_id IS NULL
+      AND (SELECT stop.state = 'succeeded' AND stop.runtime_id = a.runtime_id
+            AND stop.spawn_incarnation_id = a.turn_incarnation_id
+          FROM task_effects stop
+          WHERE stop.task_id = a.task_id AND stop.agent_id = a.id::text
+            AND stop.effect_kind = 'runtime_stop'
+            AND stop.payload->'executionInvalidationCleanup'->>'supersedingExecutionGeneration' = a.execution_generation::text
+          ORDER BY stop.created_at DESC, stop.id DESC LIMIT 1)
+      ELSE true END`
+    : sql``;
   const forkRequirement = runtimeForkSlotRequirementSql(sql`f`);
   // Check restrictive capacity against the projected weight before taking the FIFO prefix.
   const forkFeasible =
@@ -61,6 +79,17 @@ export function eligibleRuntimeStartDemandSql(input: {
     WHERE a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
       AND ${agentOwnTaskUnpausedSql(sql`a`, sql`s`)}
+      AND ${taskRepositoryLaunchAllowedSql(sql`e.task_id`)}
+      ${
+        taskRepositoryExecutionEnabled()
+          ? sql`AND NOT EXISTS (SELECT 1 FROM task_effects provision
+        WHERE provision.id = e.payload->>'firstStartProvisionEffectId'
+          AND provision.task_id = e.task_id
+          AND provision.effect_kind = 'base_branch_provision'
+          AND provision.payload ? 'bound'
+          AND provision.state IN ('pending','leased','ambiguous'))`
+          : sql``
+      }
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
     `,
@@ -69,7 +98,9 @@ export function eligibleRuntimeStartDemandSql(input: {
     JOIN tasks t ON t.id = e.task_id JOIN task_states s ON s.task_id = t.id
     WHERE a.id = ${effectAgentIdIntegerSql(sql`split_part(e.target, ':', 1)`)} AND a.task_id=e.task_id
       AND a.process_unconfirmed_at IS NULL
+      AND ${taskRepositoryLaunchAllowedSql(sql`e.task_id`)}
       AND ${spawnRequestConversionEligibilitySql({ effect: sql`e`, agent: sql`a`, task: sql`t`, state: sql`s`, now: input.now, ownTaskJoined: true })}
+      ${cleanupReady}
       AND ${spawnRequestRuntimeEligibleSql({ effect: sql`e`, agent: sql`a`, task: sql`t`, runtimeId: sql`${input.runtimeId}`, now: input.now })}
       AND NOT EXISTS (SELECT 1 FROM task_effects wire WHERE wire.agent_id = a.id::text
         AND wire.task_id = e.task_id AND wire.execution_generation = a.execution_generation
@@ -83,6 +114,7 @@ export function eligibleRuntimeStartDemandSql(input: {
       AND fork_target.runtime_id=f.runtime_id AND fork_target.pid IS NULL AND fork_target.intentional_stop_at IS NULL
     WHERE s.task_id=f.task_id
       AND ${agentOwnTaskUnpausedSql(sql`fork_target`, sql`s`)}
+      AND ${taskRepositoryLaunchAllowedSql(sql`f.task_id`)}
       AND s.phase <> 'closed' AND NOT (s.phase='assess' AND s.assess_mode='dormant')
       ${
         ready

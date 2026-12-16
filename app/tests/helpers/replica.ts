@@ -120,7 +120,11 @@ export function replicaTestNetwork() {
 }
 
 /** Two real routers sharing a socket owner; only the Redis transport is in-memory. */
-export async function socketOwnerTestReplicas(db: AppDb, runtimeId: string) {
+export async function socketOwnerTestReplicas(
+  db: AppDb,
+  runtimeId: string,
+  beforeWrite?: () => void,
+) {
   const { RuntimeReplicaRouter } = await import("@/server/replica/runtime");
   const { ReplicaTransport } = await import("@/server/replica/transport");
   const { localRuntimePresence, sendCommandWithAckLocal } =
@@ -145,11 +149,18 @@ export async function socketOwnerTestReplicas(db: AppDb, runtimeId: string) {
         request.requiredCapabilities,
         request.authority,
         request.beforeDispatch,
-        async (dispatch) => {
-          if (request.dispatchFence) await request.dispatchFence(dispatch);
-          else dispatch();
-          admitted.push(request);
-        },
+        Object.assign(
+          async (dispatch: () => void) => {
+            const write = () => {
+              beforeWrite?.();
+              dispatch();
+            };
+            if (request.dispatchFence) await request.dispatchFence(write);
+            else write();
+            admitted.push(request);
+          },
+          { policy: request.dispatchFence?.policy },
+        ),
         deadline,
       ),
   });

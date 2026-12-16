@@ -6,6 +6,7 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { decodeTime, ulid } from "ulid";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { attachManualForgeChannel } from "../helpers/forge-routing";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { externalFailureCauses } from "@/server/db/schema";
@@ -141,6 +142,7 @@ import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-te
 import { resolveAwaitingDecision } from "@/server/integrations/routing/decisions";
 import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 /* oxlint-disable typescript/no-non-null-assertion -- Fixture rows are asserted through targeted behavior tests. */
 import {
@@ -1033,6 +1035,7 @@ describe("pending integration roots", () => {
       const result = await admit(parentOccurrence());
       await processIntegrationDelivery(db, result.deliveryId!);
       expect((await delivery(result.deliveryId))?.status).toBe("held");
+      if (mode === "reopen") await seedVerifiedGitCoordinator(db, s);
       await closeRootOwner();
       const [closed] = await db
         .select()
@@ -1857,6 +1860,7 @@ describe("outbound root reply acceptance", () => {
         connectionKey: apiKeyId,
       };
       await db.transaction((tx) => setConnectionDefaultProject(tx, identity, s.projectId));
+      if (mode !== "open") await seedVerifiedGitCoordinator(db, s);
       if (mode === "close before root") await closeRootOwner();
       function post(text: string, idempotencyKey = randomUUID()) {
         return db.transaction((tx) =>
@@ -2623,6 +2627,7 @@ describe("ambient routing authority", () => {
   it("an addressed reply retains canonical reopen authority", async () => {
     const claim = await rootOwner(false, true, { mode: "reopen", ttlDays: 7 });
     await db.transaction((tx) => confirmPendingRoot(tx, claim.id, conversationKey()));
+    await seedVerifiedGitCoordinator(db, s);
     await closeRootOwner();
     const value = parentOccurrence({ reopenAuthority: true, routingKeys: [conversationKey()] });
     value.parentSubjectKey = undefined;
@@ -3953,6 +3958,146 @@ describe("forge frozen ownership and enrichment seams", () => {
     if (!row) throw new Error("missing PR artifact");
     return row;
   }
+  it.each(["missing", "pending", "wrong_repository", "wrong_branch", "wrong_head"] as const)(
+    "requires the exact succeeded push for a pinned explicit target, even with a merge record (%s)",
+    async (proof) => {
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          name: "qualifying-owner",
+          gitProvider: "github",
+          origin: "https://github.com",
+          forgeRepoId: "7",
+          defaultBranch: "main",
+          repoUrl: frozen.repository.url,
+          state: "attached",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({
+          remoteId: remote.id,
+          codeTargetEpoch: 1,
+          codeTarget: {
+            kind: "trigger_pr_head",
+            repository: { forgeRepoId: "7", provider: "github", repoUrl: remote.repoUrl },
+            branch: "feature/test",
+            baseBranch: "main",
+            initialHeadSha: fullGitShaSchema.parse(FORGE_SHA),
+          },
+        })
+        .where(eq(tasks.id, s.taskId));
+      const artifact = await laggingPr();
+      await record({ commitSha: FORGE_SHA });
+      if (proof !== "missing")
+        await push({
+          codeTargetEpoch: 1,
+          ...(proof === "pending" ? { state: "awaiting_result", completedAt: null } : {}),
+          ...(proof === "wrong_repository" ? { forgeRepoId: "8" } : {}),
+          ...(proof === "wrong_branch" ? { branch: "other" } : {}),
+          ...(proof === "wrong_head" ? { headSha: "b".repeat(40) } : {}),
+        });
+      const lookup = {
+        remoteMode: true as const,
+        pullRequestNumber: 1,
+        requireConfirmedPush: true,
+        capturePushOwner: true as const,
+        livePullRequestHead: { prNumber: 1, headSha: FORGE_SHA },
+      };
+      expect(await owner(lookup)).toMatchObject({
+        kind: "stale",
+        reason: proof === "wrong_repository" ? "stale_repository" : "stale_head",
+      });
+      const good = await push({
+        codeTargetEpoch: 1,
+        createdAt: new Date("2026-10-24"),
+      });
+      const pinned = {
+        taskId: s.taskId,
+        projectId: s.projectId,
+        remoteId: remote.id,
+        pushId: good.id,
+        codeTargetEpoch: 1,
+      };
+      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+        kind: "owner",
+        taskId: s.taskId,
+        pushOwner: pinned,
+      });
+      if (proof === "missing") {
+        await db
+          .update(artifacts)
+          .set({ refData: { ...artifact.refData, headSha: "c".repeat(40) } })
+          .where(eq(artifacts.id, artifact.id));
+        expect(
+          await owner({
+            ...lookup,
+            expectedPushOwner: pinned,
+            livePullRequestHead: {
+              ...lookup.livePullRequestHead,
+              artifactHeads: [{ artifactId: artifact.id, headSha: FORGE_SHA }],
+            },
+          }),
+        ).toEqual({ kind: "stale", reason: "stale_head" });
+      }
+      await push({ codeTargetEpoch: 1, createdAt: new Date("2026-10-25") });
+      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+        kind: "stale",
+        reason: "stale_head",
+      });
+    },
+  );
+  it("resolves a sibling’s number-only PR and lagging head through the owner’s own pin", async () => {
+    const repoUrl = "https://github.com/acme/sibling";
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        name: "sibling",
+        gitProvider: "github",
+        origin: "https://github.com",
+        forgeRepoId: "8",
+        defaultBranch: "main",
+        repoUrl,
+        state: "attached",
+      }),
+    );
+    await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
+    const artifact = await laggingPr();
+    await db
+      .update(artifacts)
+      .set({ prUrl: `${repoUrl}/pull/1` })
+      .where(eq(artifacts.id, artifact.id));
+    const h2 = "b".repeat(40);
+    const lookup = {
+      remoteMode: true as const,
+      repoUrl,
+      repoId: "8",
+      branch: undefined,
+      headSha: undefined,
+      pullRequestNumber: 1,
+    };
+    expect(await owner(lookup)).toMatchObject({ kind: "stale" });
+    await push({ repoUrl, forgeRepoId: "8", headSha: h2 });
+    expect(await owner(lookup)).toEqual({ kind: "owner", taskId: s.taskId });
+    expect(await owner({ ...lookup, repoUrl: frozen.repository.url, repoId: "7" })).toEqual({
+      kind: "none",
+    });
+    expect(await owner({ ...lookup, remoteMode: undefined })).toMatchObject({ kind: "none" });
+    const h2Lookup = { ...lookup, headSha: h2, branch: "feature/test", requireConfirmedPush: true };
+    expect(await owner(h2Lookup)).toMatchObject({ kind: "stale", reason: "stale_head" });
+    expect(
+      await owner({
+        ...h2Lookup,
+        livePullRequestHead: {
+          prNumber: 1,
+          headSha: h2,
+          artifactHeads: [{ artifactId: artifact.id, headSha: FORGE_SHA }],
+        },
+      }),
+    ).toEqual({ kind: "owner", taskId: s.taskId });
+  });
   it("routes a confirmed H2 before PR reconciliation despite the H1 projection's timestamp", async () => {
     await push();
     const h2 = "b".repeat(40);
@@ -4933,9 +5078,21 @@ describe("forge frozen ownership and enrichment seams", () => {
       }
     }
 
+    async function seedReopenExecution() {
+      await seedVerifiedGitCoordinator(db, s, {
+        repoUrl: frozen.repository.url,
+        verifiedOwner: {
+          provider: frozen.provider,
+          forgeOrigin: new URL(frozen.repository.url).origin,
+          repositoryId: frozen.repository.id,
+        },
+      });
+    }
+
     it("revalidates task predicates after the pre-reopen owner hint and before changing the closed owner", async () => {
       await liveHeadHistory();
       await setLiveHead();
+      await seedReopenExecution();
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await closeRootOwner();
       const [closedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -5049,6 +5206,7 @@ describe("forge frozen ownership and enrichment seams", () => {
       async (event) => {
         const artifact = await liveHeadHistory();
         await setLiveHead();
+        await seedReopenExecution();
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
         await closeRootOwner();
         const [closedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -5484,6 +5642,17 @@ describe("forge frozen ownership and enrichment seams", () => {
     expect(client.resolveTagCommit).toHaveBeenCalledWith({ objectSha: FORGE_SHA });
     expect(client.resolveTagCommit).toHaveBeenCalledWith({ tag: "v1" });
     expect(client.resolveTagCommit).not.toHaveBeenCalledWith({ tag: "mutable-default-branch" });
+  });
+  it("does not use staged tag facts to resolve a scalar release or contact its provider", async () => {
+    const recorded = await tag();
+    await db
+      .update(integrationInbox)
+      .set({ connectionKey: FORGE_STAGED_FACT_CONNECTION_KEY })
+      .where(eq(integrationInbox.id, recorded.id));
+    expect(await enriched(release(), "release")).toMatchObject({
+      routingRefusal: "tag_commit_unverified",
+    });
+    expect(client.resolveTagCommit).not.toHaveBeenCalled();
   });
   it.each(["none", "late", "conflicting", "draft", "created", "edited", "missing_time"])(
     "refuses unverified release %s",
@@ -5990,6 +6159,13 @@ describe("forge activated webhook to task", () => {
           updatedAt: now,
         },
       },
+    });
+  }
+  async function seedReopenCoordinator(provider: "github" | "gitlab") {
+    const forgeOrigin = provider === "github" ? "https://github.com" : "https://gitlab.com";
+    await seedVerifiedGitCoordinator(db, s, {
+      repoUrl: `${forgeOrigin}/acme/api`,
+      verifiedOwner: { provider, forgeOrigin, repositoryId: "7" },
     });
   }
   async function setup(provider: "github" | "gitlab" = "github", seed = true) {
@@ -8596,6 +8772,7 @@ describe("forge activated webhook to task", () => {
         .update(projectLoopRevisions)
         .set({ config: { ...revision.config, afterClose: { mode: "reopen", ttlDays: 7 } } })
         .where(eq(projectLoopRevisions.id, revisionId));
+      await seedReopenCoordinator("github");
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await closeRootOwner();
       const body = "@unc " + "context ".repeat(40) + "\ncritical instruction after character 200";
@@ -8665,6 +8842,7 @@ describe("forge activated webhook to task", () => {
       .returning();
     if (!worker) throw new Error("missing worker");
     s.worker = { id: worker.id, wireName: worker.wireName };
+    await seedReopenCoordinator(provider);
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     await closeRootOwner();
     return async (body: string) => {
@@ -9998,6 +10176,7 @@ describe("forge activated webhook to task", () => {
     "checks owner lifecycle before identity demand through signed ingress: $owner, unmapped=$unmapped",
     async ({ owner, unmapped }) => {
       await setup();
+      if (owner === "reopen") await seedReopenCoordinator("github");
       const addressed = owner === "stop" || owner === "expired" || owner === "reopen";
       if (owner !== "open") {
         await installLegacyTaskStatusPreset(
@@ -11816,6 +11995,7 @@ describe("transactional decision groups", () => {
           acceptance: { eventTypes: [inbox.eventType] },
           orderingGroupId: root.id,
         });
+        await seedVerifiedGitCoordinator(db, s);
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
         await closeRootOwner();
         await db

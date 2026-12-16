@@ -15,6 +15,14 @@ import { resolveTierAgent } from "@/server/playbooks/models";
 import type { PlaybookSource } from "@/server/playbooks/source";
 import type { Playbook } from "@/server/playbooks/schema";
 
+export function assertPlaybookRepository(playbook: Playbook, hasRepository: boolean) {
+  if (playbook.requiresRepository && !hasRepository)
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Playbook "${playbook.name}" needs a repository`,
+    });
+}
+
 /**
  * The requested playbooks and everything they require, each once, every
  * requirement before its dependent. Refuses an unknown id or a
@@ -37,11 +45,7 @@ export async function resolvePlaybooks(
     const playbook = await source.get(id);
     if (!playbook)
       throw new TRPCError({ code: "BAD_REQUEST", message: `Unknown playbook "${id}"` });
-    if (playbook.requiresRepository && !hasRepository)
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: `Playbook "${playbook.name}" needs a repository`,
-      });
+    assertPlaybookRepository(playbook, hasRepository);
     for (const required of playbook.requires) await visit(required, [...path, id]);
     seen.add(id);
     ordered.push(playbook);

@@ -3,6 +3,7 @@ import {
   verifiedRepositoryOwnerSchema,
 } from "@/server/git/verified-repository-owner";
 import { codeTargetLaunchSchema } from "@/server/db/json-types";
+import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
 import { z } from "zod";
 import {
   gitConfigSchema,
@@ -11,6 +12,7 @@ import {
 } from "@/server/runtime/protocol";
 
 const credentialMetadata = {
+  remoteCredential: executionFetchCredentialWitnessSchema.optional(),
   expiresAt: z.iso.datetime().nullable().optional(),
   credentialProjectId: z.string().min(1).optional(),
   coverageFence: z

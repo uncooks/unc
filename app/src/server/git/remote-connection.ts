@@ -1,6 +1,9 @@
+import type { RemoteAnchor } from "./remote-credential-contract";
+export type { RemoteAnchor } from "./remote-credential-contract";
+import { recoveryVersion } from "./repository-conflict";
+import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "drizzle-orm";
-import { z } from "zod";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -38,7 +41,8 @@ import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
-import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { forgeWireIdSchema } from "./schemas";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
 import type { RemoteHookRegistrar, RemoteHookTarget } from "./remote-hook-contracts";
@@ -54,34 +58,7 @@ export interface SetupRequest {
   repoUrl: string;
 }
 type Request = RemoteRef | (SetupRequest & { forgeRepoId?: string });
-const id = z.string().regex(/^[1-9][0-9]{0,19}$/);
-export const remoteAnchorSchema = z.strictObject({
-  accountId: z.string(),
-  projectId: z.string().nullable(),
-  remoteId: z.string().nullable(),
-  repoUrl: z.string(),
-  provider: z.enum(["github", "gitlab"]),
-  forgeRepoId: id.nullable(),
-  defaultBranch: z.string().nullable(),
-  purpose: z.enum(["automation", "webhook_admin"]),
-  kind: z.enum(["github_app", "gitlab_bot", "pat"]),
-  integrationId: z.string(),
-  lifecycleRevision: z.number().int(),
-  accessRevision: z.number().int(),
-  installationId: id.nullable(),
-  slot: z.strictObject({ secretId: z.string(), updatedAt: z.string(), kid: z.string() }).nullable(),
-  patMembershipExpiresAt: z.iso.datetime().nullable(),
-  grant: z
-    .strictObject({
-      kind: z.enum(["group", "project"]),
-      path: z.string(),
-      userId: id,
-      expiry: z.string().nullable(),
-    })
-    .nullable(),
-  expiresAt: z.string().nullable(),
-});
-export type RemoteAnchor = z.infer<typeof remoteAnchorSchema>;
+
 type Target = Pick<
   RemoteAnchor,
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
@@ -129,6 +106,7 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
+  allowLogicalHttp = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -184,7 +162,7 @@ async function readRows(
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
@@ -239,10 +217,10 @@ function eligible(
     if (
       !config.success ||
       !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs)) ||
-      !id.safeParse(row.externalId).success ||
+      !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
-      !id.safeParse(row.matchedId).success ||
+      !forgeWireIdSchema.safeParse(row.matchedId).success ||
       !Number.isSafeInteger(Number(row.matchedId)) ||
       !row.coverage?.some(
         (entry) =>
@@ -289,7 +267,7 @@ function eligible(
           sameRepositoryUrl(e.repoUrl, row.repoUrl, row.provider) &&
           (!row.forgeRepoId || row.forgeRepoId === e.forgeRepoId),
       );
-      if (!config || !entry) return null;
+      if (!config || config.origin !== row.origin || !entry) return null;
       anchor.forgeRepoId = entry.forgeRepoId;
       anchor.patMembershipExpiresAt = entry.membershipExpiresAt ?? null;
       anchor.expiresAt = earliest(config.expiresAt, anchor.patMembershipExpiresAt);
@@ -316,7 +294,7 @@ function eligible(
       if (entry.kind === "project") {
         if (
           !entry.projectId ||
-          !id.safeParse(entry.projectId).success ||
+          !forgeWireIdSchema.safeParse(entry.projectId).success ||
           (target.forgeRepoId && entry.projectId !== target.forgeRepoId)
         )
           return null;
@@ -362,28 +340,37 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     accountId,
     projectId,
     remoteId,
-    repoUrl,
+    repoUrl: savedUrl,
     provider,
     forgeRepoId,
     defaultBranch,
     nowMs,
     denied,
   } = first;
-  const repo = repositoryCoordinates(repoUrl);
+  const repo = repositoryCoordinates(savedUrl);
   if (
-    !repoUrl.startsWith("https://") ||
-    repo.repoUrl !== repoUrl ||
+    repo.repoUrl !== savedUrl ||
     repo.gitProvider !== provider ||
     repo.origin !== first.origin ||
     repo.repoUrlKey !== first.repoUrlKey ||
-    (forgeRepoId !== null && !id.safeParse(forgeRepoId).success)
+    (forgeRepoId !== null && !forgeWireIdSchema.safeParse(forgeRepoId).success)
   )
     return null;
+  // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
+  // only for the actual HTTPS endpoint, preserving even an explicit :80.
+  const legacy =
+    (purpose === "recovery" || purpose === "publication") &&
+    remoteId &&
+    provider === "gitlab" &&
+    savedUrl.startsWith("http://");
+  const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
+  if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
+  const repoOrigin = legacy ? repositoryCoordinates(repoUrl).origin : first.origin;
   const native = new Map<string, RemoteSelection>();
   const pats: RemoteSelection[] = [];
   for (const row of rows) {
-    const match = eligible(row, target, purpose);
+    const match = eligible(legacy ? { ...row, repoUrl, origin: repoOrigin } : row, target, purpose);
     if (!match) continue;
     if (!match.candidate) {
       pats.push(match);
@@ -448,11 +435,27 @@ async function resolve(
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
-  for (const row of await readRows(db, requests, withDefaultRules)) groups[row.idx]?.push(row);
+  for (const row of await readRows(
+    db,
+    requests,
+    withDefaultRules,
+    undefined,
+    purpose === "recovery" || purpose === "publication",
+  ))
+    groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
 }
 
-/** @public Credential readiness plus a separate, exact-remote default branch observation. */
+/** Credential diagnostics for the exact attached remote, independent of branch policy. */
+export async function readRemoteCredentialConnection(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<ProjectConnectionView | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.view ?? null;
+}
+
+/** @public Repository status includes the signing observation for its default branch. */
 export async function remoteConnections(
   db: AppDbOrTx,
   refs: readonly Request[],
@@ -485,16 +488,17 @@ export async function remoteConnections(
           },
         ]
       : r.view.problems;
+    const missingAdministrationRead =
+      r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED;
     const warnings =
-      rules?.requiresSignedCommits === null
+      rules?.requiresSignedCommits === null || missingAdministrationRead
         ? [
             ...r.view.warnings,
             {
               code: BRANCH_RULES_UNCHECKED,
-              message:
-                r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED
-                  ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
-                  : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
+              message: missingAdministrationRead
+                ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
+                : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
             },
           ]
         : r.view.warnings;
@@ -510,6 +514,15 @@ export async function remoteConnections(
   });
 }
 
+/** Local repository operations can observe credential identity without issuing a token. */
+export async function observeRemoteAutomationAnchor(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+): Promise<RemoteAnchor | null> {
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.selection?.anchor ?? null;
+}
+
 export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,
@@ -518,6 +531,22 @@ export async function requireRemoteSelection(
   const [result] = await resolve(db, [ref], purpose);
   if (!result?.selection) throw new CoverageChangedError();
   return { ...result.selection, nowMs: result.nowMs };
+}
+
+/** Offline inventory derivation only; this read does not authorize live work. */
+export async function readBackfillAutomationAnchor(
+  tx: Tx,
+  ref: RemoteRef,
+  verifiedAt: string,
+): Promise<RemoteAnchor | null> {
+  const nowMs = Date.parse(verifiedAt);
+  const rows = await readRows(tx, [ref], false);
+  return (
+    decide(
+      rows.map((row) => ({ ...row, nowMs })),
+      "automation",
+    )?.selection?.anchor ?? null
+  );
 }
 
 /** Native delivery forbids creating or modifying a direct GitHub hook. */
@@ -606,23 +635,46 @@ export function requestFor(anchor: RemoteAnchor): Request {
   return { accountId, projectId, remoteId };
 }
 
-export async function currentRemoteSelection(db: AppDbOrTx, anchor: RemoteAnchor) {
+export async function currentRemoteSelection(
+  db: AppDbOrTx,
+  anchor: RemoteAnchor,
+  options?: { branchIndependent?: true },
+) {
   const current = await requireRemoteSelection(db, requestFor(anchor), anchor.purpose);
-  if (!isDeepStrictEqual(current.anchor, anchor)) throw new CoverageChangedError();
+  const expected = options?.branchIndependent
+    ? { ...anchor, defaultBranch: current.anchor.defaultBranch }
+    : anchor;
+  if (!isDeepStrictEqual(current.anchor, expected)) throw new CoverageChangedError();
   return current;
 }
 
 // Account UPDATE excludes FK inserts. A refresh can own any integration and need
 // the account FK for its event; never wait on those rows while holding the account.
+const coverageLocks = new WeakMap<Tx, Set<string>>();
+
+export function hasRemoteCoverageHeld(tx: Tx, accountId: string): boolean {
+  return coverageLocks.get(tx)?.has(accountId) === true;
+}
+
+/** A composed caller can reuse the complete coverage prefix on this exact transaction. */
+export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
+  if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
+}
+
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
-  sessionGate?: () => Promise<void>,
-  deletionOwned = false,
+  options: {
+    sessionGate?: () => Promise<void>;
+    deletionOwned?: boolean;
+    nonWaiting?: true;
+  } = {},
 ) {
-  const account = await lockAccountDeletionAuthority(tx, accountId, "update");
-  if (!deletionOwned) assertAccountNotDeleting(account);
-  await sessionGate?.();
+  const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
+    noWait: options.nonWaiting,
+  });
+  if (!options.deletionOwned) assertAccountNotDeleting(account);
+  await options.sessionGate?.();
   await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
   await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
@@ -630,6 +682,9 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
  AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  const held = coverageLocks.get(tx) ?? new Set<string>();
+  held.add(accountId);
+  coverageLocks.set(tx, held);
   return account;
 }
 
@@ -658,9 +713,21 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
+  options?: { branchIndependent?: true; expectedRecoveryVersion?: string },
 ) {
   await lockRemoteFenceTarget(tx, anchor, mode);
-  const current = await currentRemoteSelection(tx, anchor);
+  const expectedRecoveryVersion = options?.expectedRecoveryVersion;
+  if (expectedRecoveryVersion !== undefined) {
+    if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
+    const remote = await readProjectRemote(tx, {
+      accountId: anchor.accountId,
+      projectId: anchor.projectId,
+      id: anchor.remoteId,
+    });
+    if (!remote || recoveryVersion(remote) !== expectedRecoveryVersion)
+      throw new CoverageChangedError();
+  }
+  const current = await currentRemoteSelection(tx, anchor, options);
   if (pinnedId === undefined) return current.nowMs;
   const { accountId, projectId, repoUrl } = anchor;
   const pinned = await requireRemoteSelection(tx, {

@@ -250,6 +250,7 @@ impl RuntimeEngine {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn ensure_workspace_idle(
         &self,
         keys: WorkspaceClaimKeys,

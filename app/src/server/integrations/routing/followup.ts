@@ -1,3 +1,4 @@
+import { lockRemoteRouting, matchesFrozenForgeCandidate } from "../forge/remote-routing";
 import { readWakeBot, readWakeBotPrincipal } from "./wake-bots";
 import { projectLoopRevisions, tasks, projects, taskStates } from "@/server/db/schema";
 import {
@@ -35,6 +36,7 @@ export async function* readFollowUpCandidates(
   createPlan?: import("./processor").RoutingPlan,
 ) {
   for (const candidate of followUpCandidatesBeforeCreate(delivery, createPlan)) {
+    if (!matchesFrozenForgeCandidate(inbox, candidate)) continue;
     const [revision] = await db
       .select()
       .from(projectLoopRevisions)
@@ -123,10 +125,12 @@ export async function routeFollowUpLoops(
       !(await db.transaction((tx) => readWakeBot(tx, candidate.projectId, context.inbox)))
     )
       continue;
-    const resolved = await db.transaction(
-      async (tx) =>
-        (await eventType.resolveFollowUpOwner?.(tx, context.inbox, config.ownerResolver)) ?? null,
-    );
+    const resolved = await db.transaction(async (tx) => {
+      await lockRemoteRouting(tx, context.inbox);
+      return (
+        (await eventType.resolveFollowUpOwner?.(tx, context.inbox, config.ownerResolver)) ?? null
+      );
+    });
     if (!resolved) continue;
     if ("refused" in resolved) throw new RoutingRefusal(resolved.refused);
     const [owner] = await db

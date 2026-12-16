@@ -1,3 +1,20 @@
+import { isCommandAckLostError } from "@/server/runtime/command-errors";
+import { isSessionSupersededError } from "@/server/runtime/session-superseded-error";
+import {
+  executionFetchCredentialWitnessSchema,
+  remoteAnchorSchema,
+} from "@/server/git/remote-credential-contract";
+import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
+import {
+  assertExecutionCredentialFences,
+  restoreExecutionFetchCredential,
+  type ExecutionFetchCredential,
+} from "@/server/git/remote-credentials";
+import {
+  pinnedRepositoryMatchesSnapshot,
+  readTaskExecutionRepository,
+  type PinnedExecutionRepository,
+} from "@/server/git/task-repository";
 import { withUnsentDispatchContentionRetry } from "@/server/task-state/effects/lock-contention";
 import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
 import { runtimeUnavailableMessage } from "@/server/runtime/presence";
@@ -13,6 +30,11 @@ import {
   assertUserCredentialFence,
 } from "@/server/git/user-credential-fence";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import {
+  lockRemoteCoverage,
+  finishRemoteFence,
+  type RemoteAnchor,
+} from "@/server/git/remote-connection";
 import { assertCoverageFence } from "@/server/git/connection";
 
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -38,18 +60,13 @@ import { ProjectRepositoryMismatchError } from "@/server/git/errors";
 import { projectRepoSelection } from "./repo";
 import {
   authorityForRuntime,
-  CommandAckLostError,
   CommandNotDispatchedError,
   CommandPayloadTooLargeError,
   isRuntimeConnected,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
-import {
-  SessionSupersededError,
-  type AppDbOrTx,
-  type SessionAuthority,
-} from "@/server/runtime/session-authority";
+import { type AppDbOrTx, type SessionAuthority } from "@/server/runtime/session-authority";
 import { isRuntimeReachableByProject, lockRuntimeReachabilityForProject } from "./runtime-pinning";
 
 type RepoTaskOwner = Pick<typeof tasks.$inferSelect, "id" | "projectId" | "runtimeId">;
@@ -130,12 +147,26 @@ type RepoRuntimeCommand = Extract<
       | "GitPushSsh"
       | "RenewGitPushCredential"
       | "RefuseGitPushCredentialRenewal"
-      | "GetGitPushStatus";
+      | "GetGitPushStatus"
+      | "SetGitPushSshPermission";
   }
 >;
 
 const repoAccessSchema = verifiedGitRepositorySchema.safeExtend({ agentId: z.string() });
 type RepoAccess = z.infer<typeof repoAccessSchema>;
+
+const pinnedAccessSchema = z.strictObject({
+  remoteId: z.string(),
+  baseBranch: z.string(),
+  selected: verifiedGitRepositorySchema,
+  credential: z
+    .strictObject({
+      witness: executionFetchCredentialWitnessSchema,
+      envelope: sealedEnvelopeSchema,
+    })
+    .optional(),
+});
+type PinnedAccess = z.infer<typeof pinnedAccessSchema>;
 
 function commandRepositoryAccess(command: RepoRuntimeCommand): RepoAccess | undefined {
   switch (command.type) {
@@ -158,22 +189,40 @@ async function assertRepositoryAccess(
   tx: AppDbOrTx,
   target: Omit<RepoRuntimeTarget, "authority">,
   access: RepoAccess,
-) {
+  task: typeof tasks.$inferSelect,
+  pinnedAccess: PinnedAccess | undefined,
+): Promise<ExecutionFetchCredential | undefined> {
   // The host project is already share-locked by the dispatch fence.
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, target.projectId))
-    .limit(1);
+  const pinned = pinnedAccess ? await readTaskExecutionRepository(tx, task) : undefined;
+  if (pinnedAccess) {
+    if (
+      pinned?.kind !== "pinned" ||
+      pinned.ref.remoteId !== pinnedAccess.remoteId ||
+      pinned.baseBranch !== pinnedAccess.baseBranch ||
+      !sameVerifiedGitRepository(pinnedAccess.selected, pinned)
+    )
+      throw new ProjectRepositoryMismatchError();
+  }
+  const [project] = pinnedAccess
+    ? []
+    : await tx
+        .select(projectRepoSelection())
+        .from(projects)
+        .where(eq(projects.id, target.projectId))
+        .limit(1);
   if (
-    !project?.repoUrl ||
-    project.gitProvider !== access.verifiedOwner.provider ||
-    (project.effectiveForgeRepoId !== null &&
-      project.effectiveForgeRepoId !== access.verifiedOwner.repositoryId) ||
-    effectiveGitRepoUrl(project.repoUrl) !== access.repoUrl
+    !pinnedAccess &&
+    (!project?.repoUrl ||
+      project.gitProvider !== access.verifiedOwner.provider ||
+      (project.effectiveForgeRepoId !== null &&
+        project.effectiveForgeRepoId !== access.verifiedOwner.repositoryId) ||
+      effectiveGitRepoUrl(project.repoUrl) !== access.repoUrl)
   )
     throw new ProjectRepositoryMismatchError();
-  if (access.agentId === "repository") return;
+  if (access.agentId === "repository") {
+    if (pinnedAccess) throw new ProjectRepositoryMismatchError();
+    return undefined;
+  }
   const agentPredicate = and(
     eq(agents.id, Number(access.agentId)),
     eq(agents.taskId, target.taskId),
@@ -185,6 +234,7 @@ async function assertRepositoryAccess(
       db
         .select({
           executionRepo: agents.executionRepo,
+          runtimeId: agents.runtimeId,
         })
         .from(agents)
         .where(agentPredicate)
@@ -201,12 +251,21 @@ async function assertRepositoryAccess(
   if (
     snapshot?.projectId !== target.projectId ||
     !repository ||
-    !sameVerifiedGitRepository(access, repository)
+    !sameVerifiedGitRepository(access, repository) ||
+    (pinned?.kind === "pinned" &&
+      (agent?.runtimeId !== target.runtimeId || !pinnedRepositoryMatchesSnapshot(pinned, snapshot)))
   )
     throw new ProjectRepositoryMismatchError();
+  if (pinnedAccess?.credential) {
+    if (pinned?.kind !== "pinned") throw new ProjectRepositoryMismatchError();
+    const { witness, envelope } = pinnedAccess.credential;
+    return restoreExecutionFetchCredential(pinned, witness, envelope, access.repoUrl);
+  }
+  return undefined;
 }
 
 export interface RepoRuntimeDispatchOptions {
+  pushAnchor?: RemoteAnchor;
   timeoutMs?: number;
   commandId?: WireCommandId;
   beforeDispatch?: () => Promise<void>;
@@ -219,6 +278,8 @@ export interface RepoRuntimeDispatchOptions {
    * dispatch transaction, before any project lock. Null skips (PAT, legacy row).
    */
   coverageFence?: CoverageFence | null;
+  pinnedRepository?: PinnedExecutionRepository;
+  executionFetchCredential?: ExecutionFetchCredential;
   userCredential?: { principal: GitCredentialPrincipal | null; fence: UserCredentialFence | null };
 }
 
@@ -229,7 +290,42 @@ export async function sendRepoRuntimeCommand(
   command: RepoRuntimeCommand,
   options: RepoRuntimeDispatchOptions = {},
 ) {
+  if (
+    Boolean(options.pushAnchor) !==
+    Boolean(
+      (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned,
+    )
+  )
+    throw new CoverageChangedError();
   const repositoryAccess = commandRepositoryAccess(command);
+  const selected = options.pinnedRepository;
+  const credential = options.executionFetchCredential;
+  if (
+    credential &&
+    (command.type !== "FetchRepo" ||
+      command.gitToken !== credential.envelope ||
+      command.authScheme !== credential.authScheme)
+  )
+    throw new ProjectRepositoryMismatchError();
+  if (
+    (selected && !repositoryAccess) ||
+    (credential && !selected) ||
+    (selected && command.type === "FetchRepo" && !credential)
+  )
+    throw new ProjectRepositoryMismatchError();
+  const pinnedAccess: PinnedAccess | undefined = selected
+    ? {
+        remoteId: selected.ref.remoteId,
+        baseBranch: selected.baseBranch,
+        selected: { repoUrl: selected.repoUrl, verifiedOwner: selected.verifiedOwner },
+        ...(credential
+          ? { credential: { witness: credential.witness, envelope: credential.envelope } }
+          : {}),
+      }
+    : undefined;
+  const sshPolicyFence =
+    command.type === "GitPushSsh" || command.type === "SetGitPushSshPermission" ? true : undefined;
+  const nonWaiting = sshPolicyFence ?? options.nonWaiting;
   try {
     return await sendRuntimeCommand(
       target.runtimeId,
@@ -248,8 +344,11 @@ export async function sendRepoRuntimeCommand(
             options.userCredential,
             options.lockOwners,
             repositoryAccess,
+            pinnedAccess,
             dispatch,
-            options.nonWaiting,
+            nonWaiting,
+            sshPolicyFence,
+            options.pushAnchor,
           ),
         {
           policy:
@@ -260,7 +359,10 @@ export async function sendRepoRuntimeCommand(
                   userCredential: options.userCredential,
                   owners: options.lockOwners?.policy,
                   repositoryAccess,
-                  nonWaiting: options.nonWaiting,
+                  pinnedAccess,
+                  nonWaiting,
+                  sshPolicyFence,
+                  pushAnchor: options.pushAnchor,
                 })
               : undefined,
         },
@@ -268,10 +370,16 @@ export async function sendRepoRuntimeCommand(
     );
   } catch (error) {
     // These subclasses carry uncertain dispatch or an invalid command payload.
-    if (error instanceof CommandAckLostError || error instanceof CommandPayloadTooLargeError) {
+    if (
+      (error instanceof Error && isCommandAckLostError(error)) ||
+      error instanceof CommandPayloadTooLargeError
+    ) {
       throw error;
     }
-    if (error instanceof CommandNotDispatchedError || error instanceof SessionSupersededError) {
+    if (
+      error instanceof CommandNotDispatchedError ||
+      (error instanceof Error && isSessionSupersededError(error))
+    ) {
       throw new RepoRuntimeTargetError("unavailable", "Repository runtime is unavailable", {
         cause: error,
       });
@@ -319,11 +427,24 @@ const repoDispatchPolicy = defineDispatchPolicy(
       .optional(),
     owners: dispatchPolicySchema.optional(),
     repositoryAccess: repoAccessSchema.optional(),
+    pinnedAccess: pinnedAccessSchema.optional(),
     nonWaiting: z.literal(true).optional(),
+    sshPolicyFence: z.literal(true).optional(),
+    pushAnchor: remoteAnchorSchema.optional(),
   }),
   async (
     { db, authority },
-    { target, coverageFence, userCredential, owners, repositoryAccess, nonWaiting },
+    {
+      target,
+      coverageFence,
+      userCredential,
+      owners,
+      repositoryAccess,
+      pinnedAccess,
+      nonWaiting,
+      sshPolicyFence,
+      pushAnchor,
+    },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -338,8 +459,11 @@ const repoDispatchPolicy = defineDispatchPolicy(
         ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
         : undefined,
       repositoryAccess,
+      pinnedAccess,
       dispatch,
       nonWaiting,
+      sshPolicyFence,
+      pushAnchor,
     );
   },
 );
@@ -352,11 +476,14 @@ async function runRepoRuntimeDispatchFence(
   userCredential: RepoRuntimeDispatchOptions["userCredential"],
   lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
   repositoryAccess: RepoAccess | undefined,
+  pinnedAccess: PinnedAccess | undefined,
   dispatch: () => void,
   nonWaiting?: true,
+  sshPolicyFence?: true,
+  pushAnchor?: RemoteAnchor,
 ): Promise<void> {
   const lockAndSend = async (send: (() => void) | undefined) => {
-    const sent = await authority.runFenced(db, async (tx) => {
+    const lockOwnersAndSend = async (tx: AppDbOrTx) => {
       await assertCoverageFence(tx, coverageFence);
       if (userCredential)
         await assertUserCredentialFence(tx, userCredential.principal, userCredential.fence);
@@ -375,14 +502,23 @@ async function runRepoRuntimeDispatchFence(
         );
       }
       // Owner checks in `lockOwners` read the project; take it before the task.
-      await lockProjectRow(tx, target.projectId, "share", { nonWaiting: true });
+      // An affirmative signed rule may be inserted even when there is no rule row to lock.
+      // Its writer takes project SHARE. Take the stronger lock first; never upgrade it.
+      await lockProjectRow(
+        tx,
+        target.projectId,
+        sshPolicyFence || pushAnchor ? "no key update" : "share",
+        {
+          nonWaiting: true,
+        },
+      );
       const taskPredicate = and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId));
       const [task] = await acquireRowLocks(tx, {
         site: "repository runtime task",
         ids: [target.taskId],
         lock: (db) =>
           db
-            .select({ runtimeId: tasks.runtimeId })
+            .select()
             .from(tasks)
             .where(and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId)))
             .for(TASK_ROW_LOCK, { skipLocked: true })
@@ -420,11 +556,48 @@ async function runRepoRuntimeDispatchFence(
           throw new RepoRuntimeTargetError("unavailable", "Repository agent host changed");
         }
       }
-      if (repositoryAccess) await assertRepositoryAccess(tx, target, repositoryAccess);
+      const credential = repositoryAccess
+        ? await assertRepositoryAccess(tx, target, repositoryAccess, task, pinnedAccess)
+        : undefined;
       await lockOwners?.(tx);
+      if (pushAnchor) {
+        if ("$client" in tx) throw new CoverageChangedError();
+        await finishRemoteFence(tx, pushAnchor, undefined, "read", { branchIndependent: true });
+      }
+      if (credential) {
+        if ("$client" in tx) throw new ProjectRepositoryMismatchError();
+        await assertExecutionCredentialFences(tx, [credential]);
+      }
       send?.();
       return true;
-    });
+    };
+    if (pushAnchor) {
+      await db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, pushAnchor.accountId, {
+          nonWaiting: true,
+          sessionGate: async () => {
+            await authority.assertHeld(tx, { nonWaiting: true });
+          },
+        });
+        await lockOwnersAndSend(tx);
+      });
+      return;
+    }
+    const witness = pinnedAccess?.credential?.witness;
+    const sent = witness
+      ? await db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, witness.anchor.accountId, {
+            sessionGate: async () => {
+              await authority.assertHeld(tx);
+            },
+          });
+          return lockOwnersAndSend(tx);
+        })
+      : await authority.runFenced(
+          db,
+          lockOwnersAndSend,
+          sshPolicyFence ? { nonWaiting: true } : undefined,
+        );
     if (sent !== true) {
       throw new RepoRuntimeTargetError("unavailable", "Repository runtime session changed");
     }

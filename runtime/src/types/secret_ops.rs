@@ -138,6 +138,8 @@ pub enum ProviderOperation {
         app_slug: Option<String>,
     },
     ListForgeItems {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_branch: Option<String>,
         expected_repository_id: String,
         target_kind: ForgeCommentKind,
         state: ForgeItemListState,
@@ -269,6 +271,12 @@ pub enum ProviderOperation {
         branch: String,
     },
     PushBranch {
+        #[serde(
+            default,
+            deserialize_with = "present_repository_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_repository_id: Option<String>,
         branch_name: String,
         base_sha_or_ref: String,
     },
@@ -337,6 +345,8 @@ pub enum ProviderOperation {
         base_branch: String,
     },
     CreatePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
         expected_repository_id: String,
         head_branch: String,
         base_branch: String,
@@ -378,6 +388,10 @@ pub enum ProviderOperation {
         user_id: String,
     },
     ReadCommitChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_empty_commit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_pull_request_id: Option<String>,
         expected_repository_id: String,
         sha: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,13 @@
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { fakeStoredGithubApp } from "../helpers/fake-github-app";
+import { saveStableBranch } from "../helpers/remote-branch-edit";
+import {
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
+import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { respawnAgent, dispatchSpawnFenced } from "@/server/engine/lifecycle";
@@ -45,6 +54,7 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { ulid } from "ulid";
 import {
   accountIntegrations,
+  instanceSettings,
   agents,
   members,
   projectLinks,
@@ -513,7 +523,7 @@ function frozenLinkedRoutes(s: Scaffold) {
 }
 
 describe("Manager-task coordinator linked workspace", () => {
-  it("matches scratch prompt and payload", async () => {
+  it("does not rebuild linked checkouts or advertise them for a scratch restart without birth evidence", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const linked = await scaffold(db);
@@ -563,11 +573,8 @@ describe("Manager-task coordinator linked workspace", () => {
       expect(spawn?.type).toBe("SpawnAgent");
       if (spawn?.type !== "SpawnAgent") throw new Error("spawn missing");
       expect(spawn.gitConfig ?? null).toBeNull();
-      expect(spawn.linkedRepos ?? []).toHaveLength(2);
-      expect(spawn.linkedRepos).toMatchObject(linkedRouteFixtures);
-      expect((spawn.initialPrompt ?? "").includes("[linked repositories]")).toBe(true);
-      for (const repo of spawn.linkedRepos ?? [])
-        expect(spawn.initialPrompt).toContain(`./${repo.dirName}`);
+      expect(spawn.linkedRepos ?? []).toHaveLength(0);
+      expect(spawn.initialPrompt).not.toContain("[linked repositories]");
       expect(spawn.initialPrompt).toContain("userHandle:");
       expect(spawn.files.some((file) => file.path.includes("loop"))).toBe(true);
       const { signMcpJwt } = await import("@/server/mcp/auth");
@@ -623,7 +630,7 @@ describe("manager linked workspace final dispatch fence", () => {
           sourceProjectId: s.projectId,
           targetProjectId: targetId,
         });
-        const owners = [{ credentialProjectId: targetId, ...fixtureRoute("be") }];
+        const owners = [{ credentialProjectId: targetId, dirName: "be", ...fixtureRoute("be") }];
         if (change === "link")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
         if (change === "repository")
@@ -682,7 +689,7 @@ describe("manager linked workspace final dispatch fence", () => {
 });
 
 describe("the manager spawn", () => {
-  it("carries the checkouts, and the prompt names the directories they land in", async () => {
+  it("carries the checkouts on legacy firstStart and names both directories in the prompt", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
@@ -690,7 +697,7 @@ describe("the manager spawn", () => {
         db,
         session: { user: { id: s.userId }, session: {} },
       } as never);
-      await startManagerAndFlush(caller, {
+      const started = await startManagerAndFlush(caller, {
         projectId: s.hostId,
         slug: "manager",
         commandId: crypto.randomUUID(),
@@ -699,6 +706,23 @@ describe("the manager spawn", () => {
         effort: undefined,
         runtimeId: s.runtimeId,
       });
+
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, started.task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+        );
+      expect(effect?.payload).toMatchObject({
+        firstStart: true,
+        firstStartLinkedRepos: frozenLinkedRoutes(s),
+      });
+      const startCall = vi
+        .mocked(respawnAgent)
+        .mock.calls.find(
+          ([, agentId, opts]) => agentId === started.agentId && opts?.firstStart === true,
+        );
+      expect(startCall?.[2]?.firstStartLinkedRepos).toMatchObject(frozenLinkedRoutes(s));
 
       const spawn = vi
         .mocked(commands.sendRuntimeCommand)
@@ -725,8 +749,12 @@ describe("the manager spawn", () => {
       // Repo-less host: still no git config, still a scratch workspace.
       expect(spawn?.gitConfig ?? null).toBeNull();
       expect(spawn?.initialPrompt).toContain("[linked repositories]");
-      expect(spawn?.initialPrompt).toContain("./be");
-      expect(spawn?.initialPrompt).toContain("./fe");
+      expect(spawn?.initialPrompt).toContain(
+        "- ./be — project be, https://github.com/o/be, branch main",
+      );
+      expect(spawn?.initialPrompt).toContain(
+        "- ./fe — project fe, https://github.com/o/fe, branch main",
+      );
 
       const prompt = await buildManagerContext(db, {
         projectId: s.hostId,
@@ -862,6 +890,184 @@ describe("the manager spawn", () => {
   });
 });
 
+async function convertLinkedFixture(
+  db: TestDb,
+  fixture: Scaffold,
+  shared = false,
+  branch = "frozen-main",
+) {
+  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+  const be = fixture.linkedIds.be;
+  if (!be) throw new Error("Linked project missing");
+  // Keep the focus on one repository-bearing link. The other linked project
+  // has no converted repository; it is not part of this checkout.
+  if (!shared)
+    await db
+      .delete(projectLinks)
+      .where(
+        and(
+          eq(projectLinks.sourceProjectId, fixture.hostId),
+          eq(projectLinks.targetProjectId, fixture.linkedIds.fe ?? ""),
+        ),
+      );
+  const fake = await installFakeCoverage(db);
+  const old = fixtureRoute("be");
+  const next = fixtureRoute("other");
+  const attach = (route: typeof old, name: string, branch: string, projectId = be) =>
+    db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId: fixture.accountId,
+        projectId,
+        name,
+        defaultBranch: branch,
+        state: "attached",
+        origin: route.verifiedOwner.forgeOrigin,
+        gitProvider: route.verifiedOwner.provider,
+        repoUrl: route.repoUrl,
+        forgeRepoId: route.verifiedOwner.repositoryId,
+      }),
+    );
+  const original = await attach(old, "origin", branch);
+  const alternate = await attach(next, "alternate", "another-main");
+  if (shared) await attach(old, "origin", "frozen-release", fixture.linkedIds.fe ?? "");
+  const install = async (label: string, externalId: string) => {
+    const id = ulid();
+    await db.insert(accountIntegrations).values({
+      id,
+      accountId: fixture.accountId,
+      provider: "github_app",
+      externalId,
+      displayName: label,
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { metadata: "read", contents: "write", workflows: "write" },
+          checkedAt: new Date().toISOString(),
+        },
+      },
+      coverage: [old, next].map(({ repoUrl, verifiedOwner }) => {
+        const path = new URL(repoUrl).pathname.slice(1);
+        return { repoId: verifiedOwner.repositoryId, key: path, fullName: path };
+      }),
+    });
+    for (const route of [old, next]) {
+      await coverRepository(db, {
+        integrationId: id,
+        accountId: fixture.accountId,
+        repoUrl: route.repoUrl,
+        forgeRepoId: route.verifiedOwner.repositoryId,
+      });
+    }
+    return id;
+  };
+  const oldWinner = await install("original authority", "1919");
+  return {
+    fake,
+    oldWinner,
+    original,
+    switch: async () => {
+      await db.transaction((tx) =>
+        setDefaultProjectRemote(tx, {
+          accountId: fixture.accountId,
+          projectId: be,
+          id: alternate.id,
+        }),
+      );
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "revoked" })
+        .where(eq(accountIntegrations.id, oldWinner));
+      return install("wake authority", "2020");
+    },
+    expected: [
+      { dirName: "be", ...old, defaultBranch: original.defaultBranch },
+      ...(shared ? [{ dirName: "fe", ...old, defaultBranch: "frozen-release" }] : []),
+    ],
+  };
+}
+
+function attachHostRepo(db: TestDb, { accountId, hostId }: Scaffold) {
+  const { repoUrl, verifiedOwner } = fixtureRoute("product");
+  return db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      accountId,
+      projectId: hostId,
+      defaultBranch: "main",
+      state: "attached",
+      origin: verifiedOwner.forgeOrigin,
+      gitProvider: verifiedOwner.provider,
+      repoUrl,
+      forgeRepoId: verifiedOwner.repositoryId,
+    }),
+  );
+}
+
+it("captures a linked read-only checkout even when its default requires signed commits", async () => {
+  const { db, pglite } = await createTestDatabase();
+  const rules = vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: true,
+  });
+  try {
+    const s = await scaffold(db);
+    const { original, oldWinner, expected } = await convertLinkedFixture(db, s);
+    const ref = { accountId: s.accountId, projectId: original.projectId, remoteId: original.id };
+    expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
+    expect(rules).toHaveBeenCalledExactlyOnceWith(original.defaultBranch);
+    const caller = taskOrchestrationRouter.createCaller({
+      db,
+      session: { user: { id: s.userId }, session: {} },
+    } as never);
+    const started = await startManagerAndFlush(caller, {
+      projectId: s.hostId,
+      slug: "manager",
+      commandId: crypto.randomUUID(),
+      adapterType: "claude",
+      model: "opus",
+      effort: undefined,
+      runtimeId: s.runtimeId,
+    });
+    const [effect] = await db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.taskId, started.task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+      );
+    expect(effect?.payload).toMatchObject({ firstStartLinkedRepos: expected });
+    const spawn = vi
+      .mocked(commands.sendRuntimeCommand)
+      .mock.calls.map(([, command]) => command)
+      .find((command) => command.type === "SpawnAgent");
+    expect(spawn).toMatchObject({ linkedRepos: expected });
+    expect(spawn?.gitConfig).toBeUndefined();
+    expect(spawn?.initialPrompt).toContain(
+      "- ./be — project be, https://github.com/o/be, branch frozen-main",
+    );
+
+    await db
+      .update(accountIntegrations)
+      .set({ disabledAt: new Date(), disabledReason: "revoked" })
+      .where(eq(accountIntegrations.id, oldWinner));
+    expect(
+      await resolveLinkedRepoWorkspaces(db, {
+        hostProject: await hostProject(db, s.hostId),
+        runtimeId: s.runtimeId,
+      }),
+    ).toEqual([]);
+  } finally {
+    rules.mockRestore();
+    uninstallFakeCoverage();
+    vi.unstubAllEnvs();
+    await destroyTestDatabase(pglite);
+  }
+});
+
 describe("manager start on an idle runtime", () => {
   async function sleepRuntime(db: TestDb, runtimeId: string) {
     await db
@@ -993,65 +1199,467 @@ describe("manager start on an idle runtime", () => {
     }
   });
 
-  it("arms a respawn on the idle runtime without sending", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffold(db);
-      const first = await startManager(db, s);
-      const [firstOwner] = (await db.select().from(taskEffects)).filter(
-        (e) => e.effectKind === "runtime_spawn",
-      );
-      if (!firstOwner) throw new Error("First spawn missing");
-      await db
-        .update(agents)
-        .set({
-          state: "unknown",
-          pid: null,
-          runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
-        })
-        .where(eq(agents.id, first.agentId));
-      await sleepRuntime(db, s.runtimeId);
-      const { sendRuntimeCommand } = await import("@/server/runtime/commands");
-      vi.mocked(sendRuntimeCommand).mockClear();
+  it.each([
+    "legacy",
+    "legacy_cleanup_busy",
+    "legacy_reissue_cleanup_busy",
+    "legacy_cutover",
+    "legacy_cutover_conflicting_proof",
+    "legacy_cutover_attempted",
+    "legacy_cutover_missing_witness",
+    "legacy_cutover_shared_repo",
+    "legacy_cutover_ambiguous_expiry",
+    "legacy_cutover_cleanup_busy",
+    "legacy_cutover_reissue_cleanup_busy",
+    "legacy_cutover_renamed_before_wake",
+    "legacy_cutover_renamed_after_mark",
+    "legacy_cutover_witness_drift",
+    "switched_default",
+    "edited_branch",
+    "revoked_after_mark",
+    "retired_host",
+    "host_attached_after_mark",
+    "explicit_empty",
+    "missing",
+  ] as const)(
+    "reconciles an idle manager's later respawn from its birth evidence: %s",
+    async (variant) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffold(db, { hostRepo: variant === "retired_host" });
+        const migrating = variant.startsWith("legacy_cutover");
+        const shared =
+          variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
+        const opaqueSuccessor = variant === "legacy_reissue_cleanup_busy";
+        const editBranch = variant === "edited_branch" || variant === "revoked_after_mark";
+        const reissuing =
+          variant === "legacy_cutover_reissue_cleanup_busy" ||
+          opaqueSuccessor ||
+          variant === "edited_branch";
+        const cleanupBusy =
+          variant === "legacy_cutover_cleanup_busy" || variant === "legacy_cleanup_busy";
+        if (migrating) {
+          if (!shared)
+            await db
+              .delete(projectLinks)
+              .where(
+                and(
+                  eq(projectLinks.sourceProjectId, s.hostId),
+                  eq(projectLinks.targetProjectId, s.linkedIds.fe ?? ""),
+                ),
+              );
+          await db
+            .update(projects)
+            .set({ defaultBranch: "frozen-main" })
+            .where(eq(projects.id, s.linkedIds.be ?? ""));
+          if (shared) {
+            const route = fixtureRoute("be");
+            await db
+              .update(projects)
+              .set({
+                repoUrl: route.repoUrl,
+                forgeRepoId: route.verifiedOwner.repositoryId,
+                defaultBranch: "frozen-release",
+              })
+              .where(eq(projects.id, s.linkedIds.fe ?? ""));
+          }
+        }
+        let converted =
+          variant === "switched_default" ||
+          editBranch ||
+          variant === "retired_host" ||
+          variant === "host_attached_after_mark"
+            ? await convertLinkedFixture(db, s, false, editBranch ? "main" : undefined)
+            : null;
+        if (variant === "retired_host") {
+          const remote = await attachHostRepo(db, s);
+          const target = { accountId: s.accountId, projectId: s.hostId, id: remote.id };
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toEqual([]);
+          await db.transaction((tx) => retireProjectRemote(tx, target, "retiring"));
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toEqual([]);
+          await db.transaction((tx) => retireProjectRemote(tx, target, "retired"));
+          expect(await hostProject(db, s.hostId)).toMatchObject({ repoUrl: remote.repoUrl });
+        }
+        if (variant === "explicit_empty")
+          await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.hostId));
+        const first = await startManager(db, s);
+        const [firstOwner] = (await db.select().from(taskEffects)).filter(
+          (e) => e.effectKind === "runtime_spawn",
+        );
+        if (!firstOwner) throw new Error("First spawn missing");
+        const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
+        expect(firstOwner.state).toBe("succeeded");
+        if (variant === "retired_host" || variant === "host_attached_after_mark") {
+          expect(firstOwner.payload).toMatchObject({ firstStartLinkedRepos: converted?.expected });
+          const [originalWitness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          expect(originalWitness?.repoExpiries).toMatchObject([
+            {
+              remote: { linkedDirectory: "be", witness: { anchor: { projectId: s.linkedIds.be } } },
+            },
+          ]);
+          const firstSpawn = vi
+            .mocked(commands.sendRuntimeCommand)
+            .mock.calls.map(([, command]) => command)
+            .find((command) => command.type === "SpawnAgent");
+          expect(firstSpawn).toMatchObject({
+            type: "SpawnAgent",
+            linkedRepos: converted?.expected,
+          });
+          if (firstSpawn?.type !== "SpawnAgent") throw new Error("First spawn command missing");
+          expect(firstSpawn.gitConfig ?? null).toBeNull();
+        }
+        const freshLegacyToken =
+          variant === "legacy_cleanup_busy"
+            ? await seedProjectGitToken(db, {
+                accountId: s.accountId,
+                projectId: s.linkedIds.be ?? "",
+                plaintext: "current-wake-token",
+              })
+            : undefined;
+        let freshLegacyRequests = 0;
+        if (opaqueSuccessor) {
+          const projectId = s.linkedIds.be ?? "";
+          const credentials = await fixtureCredentials(db, Object.values(s.linkedIds));
+          const rotated = await sealTestSecret(
+            db,
+            s.accountId,
+            "rotated-legacy-token",
+            gitTokenBinding(fixtureRoute("be").repoUrl),
+          );
+          setGitCredentialResolverForTests((_db, request) => {
+            const base = credentials.get(request.projectId ?? "");
+            if (!base) throw new Error("Missing legacy credential fixture");
+            if (request.projectId !== projectId) return Promise.resolve(base);
+            if (request.fresh) freshLegacyRequests++;
+            return Promise.resolve({
+              ...base,
+              expiresAt: new Date(Date.now() + 30_000),
+              envelope: request.fresh ? rotated.envelope : base.envelope,
+            });
+          });
+        }
+        if (migrating) {
+          const [oldWitness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          expect(oldWitness?.repoExpiries).toEqual([
+            { repoUrl: fixtureRoute("be").repoUrl, expiresAt: null },
+            ...(shared ? [{ repoUrl: fixtureRoute("be").repoUrl, expiresAt: null }] : []),
+          ]);
+          if (variant === "legacy_cutover_conflicting_proof" && oldWitness) {
+            await db
+              .update(spawnCredentialWitnesses)
+              .set({
+                repoExpiries: [
+                  ...oldWitness.repoExpiries,
+                  { repoUrl: fixtureRoute("be").repoUrl, expiresAt: new Date().toISOString() },
+                ],
+              })
+              .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
+          }
+          if (variant === "legacy_cutover_missing_witness")
+            await db
+              .delete(spawnCredentialWitnesses)
+              .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          converted = await convertLinkedFixture(db, s, shared);
+          if (reissuing || variant === "legacy_cutover_ambiguous_expiry")
+            converted.fake.credentialLifetimeMs = 30_000;
+        }
+        if (editBranch && converted) {
+          expect(firstOwner.payload).toMatchObject({ firstStartLinkedRepos: converted.expected });
+          await db
+            .insert(instanceSettings)
+            .values({ key: "github_app", value: fakeStoredGithubApp(s.userId) });
+          await saveStableBranch(db, s.userId, converted.original);
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toMatchObject([
+            {
+              ...fixtureRoute("be"),
+              dirName: "be",
+              defaultBranch: "stable/v2",
+              credentialProjectId: s.linkedIds.be,
+            },
+          ]);
+          converted.fake.credentialLifetimeMs = 30_000;
+        }
+        const wakeWinner =
+          variant === "edited_branch" ? converted?.oldWinner : await converted?.switch();
+        const rename = () =>
+          db
+            .update(projects)
+            .set({ slug: "backend-renamed" })
+            .where(eq(projects.id, s.linkedIds.be ?? ""));
+        if (variant === "legacy_cutover_renamed_before_wake") await rename();
+        if (variant === "explicit_empty") {
+          await db.insert(projectLinks).values({
+            id: ulid(),
+            accountId: s.accountId,
+            sourceProjectId: s.hostId,
+            targetProjectId: s.linkedIds.be ?? "",
+          });
+        }
+        if (variant === "missing") {
+          await db
+            .update(taskEffects)
+            .set({
+              payload: sql`${taskEffects.payload} - 'firstStartLinkedRepos'`,
+            })
+            .where(eq(taskEffects.id, firstOwner.id));
+        }
+        await db
+          .update(agents)
+          .set({
+            state: "unknown",
+            pid: null,
+            runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
+          })
+          .where(eq(agents.id, first.agentId));
+        await sleepRuntime(db, s.runtimeId);
+        const { sendRuntimeCommand } = await import("@/server/runtime/commands");
+        vi.mocked(sendRuntimeCommand).mockClear();
+        const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
+        let acceptedSpawns = 0;
+        const transmitted: {
+          id: string;
+          incarnation: string;
+          linked: Extract<RuntimeCommandBody, { type: "SpawnAgent" }>["linkedRepos"];
+        }[] = [];
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          if (args[1].type === "SpawnAgent") {
+            const id = args[4];
+            if (!id || !args[1].spawnIncarnationId)
+              throw new Error("Missing durable command identity");
+            transmitted.push({
+              id,
+              incarnation: args[1].spawnIncarnationId,
+              linked: args[1].linkedRepos,
+            });
+            if (
+              transmitted.length === 1 &&
+              (reissuing || variant === "legacy_cutover_ambiguous_expiry")
+            ) {
+              await reportSpawn(db, args[1], false, fixtureRoute("be").repoUrl);
+              return ack;
+            }
+            if (
+              (cleanupBusy && transmitted.length === 1) ||
+              (reissuing && transmitted.length === 2)
+            ) {
+              throw new commands.CommandAckRejectedError(
+                id,
+                "workspace cleanup is in progress",
+                "workspace_cleanup_in_progress",
+              );
+            }
+            acceptedSpawns++;
+            await reportSpawn(db, args[1], true);
+          }
+          return ack;
+        });
 
-      const respawned = await startManager(db, s);
-      expect(respawned.agentId).toBe(first.agentId);
-      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
-      const [owner] = (await pendingStarts(db)).filter(
-        (effect) => effect.effectKind === "runtime_spawn",
-      );
-      expect(owner).toBeDefined();
-      expect(
-        (await db.select().from(tasks).where(eq(tasks.id, firstOwner.taskId)))[0]?.runtimeId,
-      ).toBe(s.runtimeId);
-      expect((owner?.payload as { firstStart?: boolean }).firstStart).not.toBe(true);
-      const { hasRuntimeDueWork } = await import("@/server/runtime/idle");
-      expect(await hasRuntimeDueWork(db, s.runtimeId, new Date(Date.now() + 5_000))).toBe(true);
-      const authority = sessionAuthority(s.runtimeId, crypto.randomUUID(), 1);
-      await connectTestRuntime(db, s.runtimeId, { session: authority });
-      vi.mocked(authorityForRuntime).mockImplementation((id) =>
-        id === s.runtimeId ? authority : null,
-      );
-      const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
-      if (!owner) throw new Error("Ordinary respawn repair missing");
-      await runEffectSweep(db, { effectIds: [owner.id], limit: 1 });
-      await flushBackgroundWork();
-      const spawns = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
-      expect(spawns).toHaveLength(1);
-      expect(spawns[0]?.[0]).toBe(s.runtimeId);
-      const command = spawns[0]?.[1];
-      if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
-      expect(command.gitConfig ?? null).toBeNull();
-      expect(command.linkedRepos).toMatchObject(linkedRouteFixtures);
-      expect(
-        (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0]?.state,
-      ).toBe("succeeded");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        const respawned = await startManager(db, s);
+        expect(respawned.agentId).toBe(first.agentId);
+        expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
+        const [owner] = (await pendingStarts(db)).filter(
+          (effect) => effect.effectKind === "runtime_spawn",
+        );
+        expect(owner).toBeDefined();
+        expect(
+          (await db.select().from(tasks).where(eq(tasks.id, firstOwner.taskId)))[0]?.runtimeId,
+        ).toBe(s.runtimeId);
+        expect((owner?.payload as { firstStart?: boolean }).firstStart).not.toBe(true);
+        const { hasRuntimeDueWork } = await import("@/server/runtime/idle");
+        expect(await hasRuntimeDueWork(db, s.runtimeId, new Date(Date.now() + 5_000))).toBe(true);
+        const authority = sessionAuthority(s.runtimeId, crypto.randomUUID(), 1);
+        await connectTestRuntime(db, s.runtimeId, { session: authority });
+        vi.mocked(authorityForRuntime).mockImplementation((id) =>
+          id === s.runtimeId ? authority : null,
+        );
+        const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+        if (!owner) throw new Error("Ordinary respawn repair missing");
+        if (variant === "legacy_cutover_attempted") {
+          const { runtimeSpawnAttemptFromEffect } =
+            await import("@/server/task-state/effects/runtime-spawn");
+          const attempt = runtimeSpawnAttemptFromEffect(owner);
+          await db.insert(spawnCredentialWitnesses).values({
+            commandId: attempt.commandId,
+            rootCommandId: attempt.commandId,
+            effectId: attempt.effectId,
+            taskId: attempt.taskId,
+            agentId: attempt.agentId,
+            runtimeId: attempt.runtimeId,
+            generation: attempt.executionGeneration,
+            incarnation: attempt.spawnIncarnationId,
+            kind: "start",
+            repoExpiries: [{ repoUrl: fixtureRoute("be").repoUrl, expiresAt: null }],
+          });
+        }
+        const revoke = vi.fn(async () => {
+          await db
+            .delete(projectLinks)
+            .where(
+              and(
+                eq(projectLinks.sourceProjectId, s.hostId),
+                eq(projectLinks.targetProjectId, s.linkedIds.be ?? ""),
+              ),
+            );
+        });
+        const attach = vi.fn(async () => {
+          await attachHostRepo(db, s);
+        });
+        const afterMark =
+          variant === "revoked_after_mark"
+            ? revoke
+            : variant === "host_attached_after_mark"
+              ? attach
+              : variant === "legacy_cutover_renamed_after_mark"
+                ? async () => {
+                    await rename();
+                  }
+                : variant === "legacy_cutover_witness_drift"
+                  ? async () => {
+                      await db
+                        .update(spawnCredentialWitnesses)
+                        .set({
+                          repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
+                        })
+                        .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+                    }
+                  : undefined;
+        await runEffectSweep(db, {
+          effectIds: [owner.id],
+          limit: 1,
+          afterRuntimeDispatchMarked: afterMark,
+        });
+        await flushBackgroundWork();
+        const readWake = async () =>
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0];
+        const retryWake = async () => {
+          const pending = await readWake();
+          expect(pending).toMatchObject({ state: "pending", dispatchedAt: null });
+          if (!pending) throw new Error("Missing pending wake");
+          await runEffectSweep(db, {
+            effectIds: [owner.id],
+            limit: 1,
+            now: new Date(
+              Math.max(
+                Date.now(),
+                pending.availableAt.getTime(),
+                pending.retryNotBefore?.getTime() ?? 0,
+              ),
+            ),
+          });
+          await flushBackgroundWork();
+        };
+        if (reissuing) {
+          const rotated = await readWake();
+          expect(
+            (rotated?.payload as { credentialReissueRoot?: string }).credentialReissueRoot,
+          ).toBe(transmitted[0]?.id);
+          await retryWake();
+          expect(transmitted[1]?.incarnation).not.toBe(transmitted[0]?.incarnation);
+          expect(transmitted[1]?.linked).not.toEqual(transmitted[0]?.linked);
+        }
+        if (cleanupBusy || reissuing) {
+          const rejected = transmitted.at(-1);
+          await retryWake();
+          if (opaqueSuccessor) {
+            expect(transmitted).toHaveLength(2);
+            expect(freshLegacyRequests).toBe(1);
+            expect(acceptedSpawns).toBe(0);
+            return;
+          }
+          expect(transmitted.at(-1)).toEqual(rejected);
+        }
+        if (variant === "legacy_cutover_ambiguous_expiry") {
+          expect(transmitted).toHaveLength(1);
+          expect(acceptedSpawns).toBe(0);
+          expect((await readWake())?.payload).not.toHaveProperty("credentialReissueRoot");
+          const witnesses = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+          expect(witnesses).toHaveLength(1);
+          expect(witnesses[0]?.reissued).toBe(false);
+          expect(converted?.fake.issued).toHaveLength(2);
+          return;
+        }
+        const spawns = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
+        if (
+          variant === "revoked_after_mark" ||
+          variant === "host_attached_after_mark" ||
+          variant === "missing" ||
+          variant === "legacy_cutover_conflicting_proof" ||
+          variant === "legacy_cutover_attempted" ||
+          variant === "legacy_cutover_missing_witness" ||
+          variant === "legacy_cutover_witness_drift"
+        ) {
+          expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
+          expect(attach).toHaveBeenCalledTimes(variant === "host_attached_after_mark" ? 1 : 0);
+          expect(spawns).toHaveLength(afterMark ? 1 : 0);
+          expect(acceptedSpawns).toBe(0);
+          if (migrating) expect(converted?.fake.issued).toHaveLength(afterMark ? 1 : 0);
+          return;
+        }
+        expect(spawns).toHaveLength(reissuing ? 3 : cleanupBusy ? 2 : 1);
+        expect(acceptedSpawns).toBe(1);
+        expect(spawns[0]?.[0]).toBe(s.runtimeId);
+        const command = spawns.at(-1)?.[1];
+        if (command?.type !== "SpawnAgent") throw new Error("Respawn command missing");
+        expect(command.gitConfig ?? null).toBeNull();
+        expect(command.linkedRepos ?? []).toMatchObject(
+          converted?.expected ?? (variant === "explicit_empty" ? [] : linkedRouteFixtures),
+        );
+        if (freshLegacyToken)
+          expect(command.linkedRepos?.[0]?.gitToken).toEqual(freshLegacyToken.envelope);
+        if (converted) {
+          expect(
+            converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
+          ).toEqual([
+            ...(migrating ? [] : [[converted.oldWinner, "101"]]),
+            ...(editBranch
+              ? [
+                  [converted.oldWinner, "101"],
+                  [converted.oldWinner, "101"],
+                ]
+              : []),
+            [wakeWinner, "101"],
+            ...(shared || reissuing ? [[wakeWinner, "101"]] : []),
+          ]);
+        }
+        expect(command.initialPrompt).toBe(originalAgent?.promptSnapshot);
+        expect(
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, owner.id)))[0]?.state,
+        ).toBe("succeeded");
+      } finally {
+        uninstallFakeCoverage();
+        setGitCredentialResolverForTests(null);
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 });
 
 describe("formatLinkedRepoPromptBlock", () => {
@@ -1444,9 +2052,62 @@ describe("manager first-start credential reissue", () => {
           expect(commands[1]?.linkedRepos?.[1]).toEqual(commands[0]?.linkedRepos?.[1]);
         }
       }
-      if (outcome === "restart_second_expiry") {
-        const [dead] = await db.select().from(taskEffects).where(eq(taskEffects.state, "dead"));
-        if (!dead) throw new Error("Terminal launch missing");
+      if (outcome === "success" || outcome === "restart_second_expiry") {
+        const canonical = await readSpawnEffect();
+        if (!canonical) throw new Error("Canonical launch missing");
+        const canonicalState = outcome === "success" ? "succeeded" : "dead";
+        const [manager] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, Number(canonical.agentId)));
+        if (!manager) throw new Error("Manager missing");
+        if (outcome === "success") {
+          expect(canonical.state).toBe("succeeded");
+          const replacementWitness = (
+            await db
+              .select()
+              .from(spawnCredentialWitnesses)
+              .where(eq(spawnCredentialWitnesses.effectId, canonical.id))
+          ).find((w) => w.incarnation === canonical.spawnIncarnationId);
+          if (!replacementWitness) throw new Error("Replacement credential witness missing");
+          // A consumed successor on the same effect is not the consumed root.
+          await db
+            .update(taskEffects)
+            .set({
+              payload: sql`jsonb_set(${taskEffects.payload}, '{credentialReissueRoot}', to_jsonb(${replacementWitness.commandId}::text))`,
+            })
+            .where(eq(taskEffects.id, canonical.id));
+          const { loadScratchManagerLinkedRepos } = await import("@/server/engine/linked-repos");
+          await expect(
+            loadScratchManagerLinkedRepos(db, {
+              agent: manager,
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+              prepareCredentials: false,
+            }),
+          ).rejects.toThrow("requires reconciliation");
+          await db
+            .update(taskEffects)
+            .set({ payload: canonical.payload })
+            .where(eq(taskEffects.id, canonical.id));
+          await db
+            .update(agents)
+            .set({
+              state: "unknown",
+              pid: null,
+              runtimeSpawnTerminalIncarnationId: sql`${agents.turnIncarnationId}`,
+            })
+            .where(eq(agents.id, manager.id));
+        }
+        setGitCredentialResolverForTests((_db, request) => {
+          const base = byProject.get(request.projectId ?? "");
+          if (!base) throw new Error("Missing manager credential fixture");
+          return Promise.resolve(
+            request.projectId === failedProjectId
+              ? { ...base, envelope: replacementToken, expiresAt: new Date(Date.now() + 60_000) }
+              : base,
+          );
+        });
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           const ack = await acceptRuntimeCommand(...args);
           if (args[1].type === "SpawnAgent") {
@@ -1454,23 +2115,28 @@ describe("manager first-start credential reissue", () => {
             const [retired] = await db
               .select()
               .from(taskEffects)
-              .where(eq(taskEffects.id, dead.id));
-            expect(retired?.state).toBe("dead");
+              .where(eq(taskEffects.id, canonical.id));
+            expect(retired?.state).toBe(canonicalState);
+            expect(args[1].spawnIncarnationId).not.toBe(canonical.spawnIncarnationId);
+            expect(args[1].linkedRepos).toMatchObject(linkedRouteFixtures);
+            expect(failedCheckout(args[1])?.gitToken).toEqual(replacementToken);
             await reportSpawn(db, args[1], true);
           }
           return ack;
         });
-        await caller.sendCoordinatorInput({
-          taskId: await managerTaskId(db, s.hostId),
-          projectId: s.hostId,
-          commandId: crypto.randomUUID(),
-          text: "retry after checkout credentials are restored",
-        });
-        await flushBackgroundWork();
+        if (outcome === "restart_second_expiry") {
+          await caller.sendCoordinatorInput({
+            taskId: await managerTaskId(db, s.hostId),
+            projectId: s.hostId,
+            commandId: crypto.randomUUID(),
+            text: "retry after checkout credentials are restored",
+          });
+          await flushBackgroundWork();
+        }
         await caller.respawnAgent({
           projectId: s.hostId,
-          taskId: dead.taskId,
-          agentId: Number(dead.agentId),
+          taskId: canonical.taskId,
+          agentId: manager.id,
           commandId: crypto.randomUUID(),
         });
         await flushBackgroundWork();
@@ -1497,13 +2163,14 @@ describe("manager first-start credential reissue", () => {
         const [newOwner] = (await db.select().from(taskEffects)).filter(
           (e) =>
             (e.effectKind === "runtime_spawn" || e.effectKind === "runtime_wake") &&
-            e.id !== dead.id,
+            e.id !== canonical.id,
         );
         if (!newOwner) throw new Error("Replacement launch missing");
         expect(newOwner.state).toBe("succeeded");
         expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, dead.id)))[0]?.state,
-        ).toBe("dead");
+          (await db.select().from(taskEffects).where(eq(taskEffects.id, canonical.id)))[0]?.state,
+        ).toBe(canonicalState);
+        if (outcome === "success") expect(assignmentSends()).toHaveLength(1);
         const [state] = await db.select().from(taskStates);
         expect(state?.phase).toBe("execute");
       }

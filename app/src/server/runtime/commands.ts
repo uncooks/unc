@@ -37,8 +37,8 @@ import {
   LIST_WORKTREES_MAX_PAGE_SIZE,
   RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
-  repositoryHookCapability,
-  repositoryReadCapability,
+  pinnedPushCapability,
+  providerOperationCapability,
   RUNTIME_PROTOCOL_VERSION,
   controlPlaneToRuntimeMessageSchema,
   type ControlPlaneToRuntimeMessage,
@@ -117,9 +117,8 @@ export async function sendRuntimeCommand(
       // reaches a faked connection still meets the real schema.
       controlPlaneToRuntimeMessageSchema.parse(envelope);
       const requiredCapabilities = [
-        command.type === "ProviderOp"
-          ? (repositoryHookCapability(command.op) ?? repositoryReadCapability(command.op))
-          : undefined,
+        pinnedPushCapability(command),
+        command.type === "ProviderOp" ? providerOperationCapability(command.op) : undefined,
         command.type === "OpencodeAuth" ? OPENCODE_AUTH_CAPABILITY : undefined,
         command.type === "ConfigureToolchains" ? TOOLCHAINS_CAPABILITY : undefined,
         (command.type === "SpawnAgent" &&
@@ -241,6 +240,7 @@ export interface GitConfigInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 /**
@@ -264,6 +264,7 @@ export interface LinkedRepoInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 export function spawnAgentCommand(opts: {
@@ -365,6 +366,7 @@ function wireGitConfig(gitConfig: GitConfigInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 
@@ -374,6 +376,7 @@ function wireLinkedRepo(repo: LinkedRepoInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 
@@ -397,7 +400,10 @@ export function gitPushCommand(
   credential: ResolvedGitCredential,
   branch: string,
   start: GitPushStart &
-    Pick<Extract<RuntimeCommandBody, { type: "GitPush" }>, "verifiedOwner" | "probeCredential">,
+    Pick<
+      Extract<RuntimeCommandBody, { type: "GitPush" }>,
+      "verifiedOwner" | "probeCredential" | "pinned"
+    >,
 ): Extract<RuntimeCommandBody, { type: "GitPush" }> {
   const { mergeCheckBase, ...rest } = start;
   return {
@@ -504,7 +510,7 @@ export function prepareRepoCommand(
 export function fetchRepoCommand(
   agentId: string,
   repository: VerifiedGitRepository,
-  credential: ResolvedGitCredential,
+  credential: Pick<ResolvedGitCredential, "envelope" | "authScheme">,
   branch?: string,
   deadlineMs?: number,
 ): Extract<RuntimeCommandBody, { type: "FetchRepo" }> {
@@ -1048,6 +1054,8 @@ export function exportAgentSessionCommand(args: {
   adapter: RuntimeAdapterType;
   sessionId: string | null;
   repoUrl: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+  worktreePath?: string;
   exportId: string;
   eventsUrl: string;
   uploadUrl: string;

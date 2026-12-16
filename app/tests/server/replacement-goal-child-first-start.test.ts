@@ -34,6 +34,7 @@ import {
   GENERAL_DOCUMENT_KIND_NAME,
 } from "@/lib/document-markdown";
 import { renderGoalChildFindingPacket } from "@/server/engine/messages";
+import { renderChannelSection } from "@/server/engine/messages/channels";
 import {
   grantDocumentAttachmentAsHuman,
   revokeDocumentAttachmentAsHuman,
@@ -67,6 +68,7 @@ import {
 } from "@/server/runtime/state-stream-order";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { CommandAckRejectedError } from "@/server/runtime/commands";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, type ScaffoldResult } from "../helpers/fixtures";
@@ -107,7 +109,19 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
         await runSendBoundary(args);
         throw spawnRefusal.error;
       }
-      return acceptRuntimeCommand(...args);
+      const ack = await acceptRuntimeCommand(...args);
+      const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "probe") {
+        expect(command).toMatchObject({ provider: "github", repoUrl: "https://github.com/o/r" });
+        return {
+          ...ack,
+          result: {
+            ok: true,
+            value: { gitProvider: "github", defaultBranch: "main", repoId: "7" },
+          },
+        };
+      }
+      return ack;
     }),
   };
 });
@@ -340,7 +354,7 @@ async function expectedFirstBlock(db: TestDb, fixture: ReplacementFixture): Prom
   const fixRef = refs.get(fixture.findings.fix.findingId);
   const approveRef = refs.get(fixture.findings.approveChange.findingId);
   if (!fixRef || !approveRef) throw new Error("replacement finding refs are missing");
-  return renderGoalChildFindingPacket({
+  const packet = renderGoalChildFindingPacket({
     resultAttemptRef: fixture.result.attempt_ref,
     findings: [
       {
@@ -371,6 +385,7 @@ async function expectedFirstBlock(db: TestDb, fixture: ReplacementFixture): Prom
       }),
     ),
   });
+  return `${packet}\n\n${renderChannelSection([], true)}`;
 }
 
 describe("replacement goal-child first start", () => {
@@ -445,6 +460,11 @@ describe("replacement goal-child first start", () => {
         .set({ title: "mutated finding after create_child" })
         .where(eq(validationFindings.id, fixture.findings.fix.findingId));
 
+      spawnRefusal.error = new CommandAckRejectedError(
+        "first-spawn",
+        "workspace cleanup is in progress",
+        "workspace_cleanup_in_progress",
+      );
       await executeCanonicalFirstStart(db, {
         task,
         coordinatorRoleId: fixture.scaffold.coordinatorRoleId,
@@ -456,6 +476,7 @@ describe("replacement goal-child first start", () => {
       });
 
       await flushBackgroundWork();
+      spawnRefusal.error = null;
       expect(
         await db
           .select()
@@ -514,19 +535,12 @@ describe("replacement goal-child first start", () => {
         .from(taskEffects)
         .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
       if (!effect) throw new Error("replacement runtime spawn effect is missing");
-      await db
-        .update(taskEffects)
-        .set({
-          state: "pending",
-          availableAt: new Date(0),
-          leaseToken: null,
-          leaseExpiresAt: null,
-          ambiguousAt: null,
-          ambiguityDetail: null,
-          attemptState: null,
-          dispatchedAt: null,
-        })
-        .where(eq(taskEffects.id, effect.id));
+      expect(effect).toMatchObject({
+        state: "pending",
+        dispatchedAt: null,
+        dispatchConnectionSeq: null,
+        dispatchInstanceId: null,
+      });
       expect(
         await dispatchRuntimeSpawnEffectById(db, effect.id, {
           now: await effectRetryClock(db, { effectIds: [effect.id] }),
@@ -690,6 +704,14 @@ describe("replacement goal-child first start", () => {
       try {
         const fixture = await seedReplacement(db);
         const started = await startReplacement(db, fixture);
+        const snapshot = started.coordinator.executionRepo;
+        if (snapshot?.kind !== "git" || !snapshot.effectiveRepoUrl || !snapshot.verifiedOwner) {
+          throw new Error("replacement coordinator is missing verified repository evidence");
+        }
+        const repository = {
+          repoUrl: snapshot.effectiveRepoUrl,
+          verifiedOwner: snapshot.verifiedOwner,
+        };
         await updateTaskPolicy(db, fixture.sourceTaskId, { userManaged });
         await updateTaskPolicy(db, fixture.replacementTaskId, { userManaged });
         expect(started.notificationId).not.toBeNull();
@@ -785,6 +807,7 @@ describe("replacement goal-child first start", () => {
               runtimeId: started.coordinator.runtimeId,
               executionGeneration: started.coordinator.executionGeneration,
               spawnIncarnationId: started.coordinator.turnIncarnationId,
+              repository,
             },
           },
         ]);

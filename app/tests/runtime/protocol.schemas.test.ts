@@ -1200,6 +1200,22 @@ describe("code-target checkout and push contracts", () => {
     ).toBe(false);
   });
 
+  it("requires a UUID nonce and an explicit boolean for the final SSH permission", () => {
+    const request = {
+      type: "GitPushSshPermissionRequested",
+      pushId: "push:1",
+      permissionId: "00000000-0000-4000-8000-000000000001",
+    };
+    expect(runtimeSignalSchema.safeParse(request).success).toBe(true);
+    expect(runtimeSignalSchema.safeParse({ ...request, permissionId: "bad" }).success).toBe(false);
+    const reply = { ...request, type: "SetGitPushSshPermission", allowed: false };
+    expect(runtimeCommandBodySchema.safeParse(reply).success).toBe(true);
+    expect(runtimeCommandBodySchema.safeParse({ ...reply, allowed: "false" }).success).toBe(false);
+    expect(
+      runtimeCommandBodySchema.safeParse({ ...reply, repoUrl: "https://example.com/o/r" }).success,
+    ).toBe(false);
+  });
+
   it.each(["GitPush", "GitPushSsh"] as const)("preserves explicit %s remote leases", (type) => {
     const credential =
       type === "GitPush"
@@ -1221,6 +1237,22 @@ describe("code-target checkout and push contracts", () => {
       expectedRemoteHeadSha: sha,
       ...credential,
     };
+    if (type === "GitPush") {
+      const pinned = {
+        ...exact,
+        taskId: "task-1",
+        worktreePath: "/repos/worktrees/repo/42",
+        sourceSha: "c".repeat(40),
+      };
+      expect(runtimeCommandBodySchema.parse({ ...command, pinned })).toMatchObject({
+        pinned,
+        expectedRemoteHeadSha: sha,
+      });
+      expect(
+        runtimeCommandBodySchema.safeParse({ ...command, pinned: { ...pinned, sourceSha: "abc" } })
+          .success,
+      ).toBe(false);
+    }
     expect(runtimeCommandBodySchema.parse(command)).toMatchObject({ expectedRemoteHeadSha: sha });
     expect(
       runtimeCommandBodySchema.parse({ ...command, alreadyLandedProofSha: sha }),

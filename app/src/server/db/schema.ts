@@ -2417,6 +2417,7 @@ export const projectGitRemotes = pgTable(
     gitProvider: text("git_provider").$type<GitProvider>().notNull(),
     origin: text("origin").notNull(),
     forgeRepoId: text("forge_repo_id"),
+    repositoryConflictRevision: uuid("repository_conflict_revision"),
     state: text("state").$type<ProjectRemoteState>().notNull(),
     isDefault: boolean("is_default").notNull().default(false),
     ...repositoryHookColumns(),
@@ -8082,6 +8083,19 @@ export const forgeTagConfirmations = pgTable(
  * insert) is the base branch the runtime merges the head with before pushing.
  */
 type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+export interface PinnedPushFence {
+  /** Current landing that releases this failed automatic writer. */
+  publishedByPushId?: string;
+  checkout: import("zod").infer<
+    typeof import("../task-state/effects/git-push-witness").sshPushExecutionSchema
+  >;
+  sourceSha?: string;
+  actorId: string | null;
+  generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
+  /** Absent: no wait. Null: waiting for current proof. An id names the superseding landing. */
+  recoveredByPushId?: string | null;
+  episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
+}
 type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;
 type StoredPushRenewal = Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
 
@@ -8129,7 +8143,7 @@ export const gitPushRequests = pgTable(
      * Coverage revisions `command` was issued under, written with `command`.
      * Every send of the frozen command re-checks it; NULL (PAT or legacy) skips.
      */
-    credentialFence: jsonb("credential_fence").$type<CoverageFence>(),
+    credentialFence: jsonb("credential_fence").$type<CoverageFence | PinnedPushFence>(),
     /** Exact cause key and generation of the credential sealed into `command`. */
     credentialIdentity: jsonb("credential_identity").$type<CredentialIdentity>(),
     credentialExpiresAt: timestamp("credential_expires_at", { mode: "date", withTimezone: true }),

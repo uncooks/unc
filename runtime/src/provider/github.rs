@@ -105,7 +105,7 @@ fn base_branch_moved(res: &Reply) -> bool {
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(&t.get(&format!("/pulls/{number}"), &[]).await?, false)
 }
-async fn resolve(t: &Transport, value: &str) -> Result<String> {
+async fn resolve(t: &Transport, value: &str, exact_branch: bool) -> Result<String> {
     if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(value.to_ascii_lowercase());
     }
@@ -121,6 +121,14 @@ async fn resolve(t: &Transport, value: &str) -> Result<String> {
         return Err(ProviderError::invalid(
             "reference does not point to a commit",
         ));
+    }
+    if exact_branch {
+        if string(&data, "ref")? != value {
+            return Err(ProviderError::invalid(
+                "provider returned a different source branch",
+            ));
+        }
+        return super::branch_source_commit(&data["object"], "sha");
     }
     string(&data["object"], "sha")
 }
@@ -301,32 +309,56 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             bot: None,
             expected_repository_id,
-        } => Ok(super::pat::github(
-            t,
-            expected_repository_id.as_deref(),
-            super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
-        )
-        .await
-        .unwrap_or_else(super::pat::Denial::value)),
+        } => {
+            let mut observed = None;
+            let result = super::pat::github(
+                t,
+                expected_repository_id.as_deref(),
+                super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
-            expected_repository_id,
+            expected_repository_id: Some(expected),
+        } => {
+            use super::pat::{denied_value, verified_repository, Denial};
+            let reply = t
+                .request(Method::GET, "", &[], None, false, None, false)
+                .await?;
+            if reply.status.as_u16() != 200 {
+                reply.check()?;
+                return Ok(Denial::Unverified.value());
+            }
+            let data = reply.json()?;
+            let mut observed = None;
+            let (repo_id, repo_url) = match verified_repository(
+                t,
+                &data,
+                Some(&expected),
+                "html_url",
+                "full_name",
+                &mut observed,
+            ) {
+                Ok(route) => route,
+                Err(denial) => return Ok(denied_value(denial, observed)),
+            };
+            let Ok(default_branch) = string(&data, "default_branch") else {
+                return Ok(denied_value(Denial::Unverified, observed));
+            };
+            if data["archived"] != false || data["disabled"] != false {
+                return Ok(denied_value(Denial::Unverified, observed));
+            }
+            Ok(json!({
+                "gitProvider":"github", "defaultBranch":default_branch, "repoId":repo_id,
+                "repoUrl":repo_url
+            }))
+        }
+        Probe {
+            expected_repository_id: None,
         } => {
             let data = t.get("", &[]).await?;
-            if let Some(expected) = expected_repository_id {
-                if data["archived"] != false
-                    || data["disabled"] != false
-                    || super::pat::verified_repository(
-                        t,
-                        &data,
-                        Some(&expected),
-                        "html_url",
-                        "full_name",
-                    )
-                    .is_err()
-                {
-                    return Err(ProviderError::invalid("repository write access unverified"));
-                }
-            }
             Ok(
                 json!({"gitProvider":"github","defaultBranch":string(&data,"default_branch")?,"repoId":repository_id(&data)?}),
             )
@@ -357,17 +389,26 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if response.status.as_u16() == 404 {
+            if super::branch_is_missing(&response, bound.is_some(), "Branch not found") {
+                // Private repository access loss can also produce a 404.
+                if bound.is_some() {
+                    array(&t.get("/branches", &[("per_page", "1")]).await?)?;
+                }
                 return Ok(json!({"exists":false}));
             }
             response.check()?;
+            if bound.is_some() {
+                super::verify_branch(response, &branch, "sha")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
-            let sha = resolve(t, &base_sha_or_ref).await?;
+            let exact_branch = bound.is_some() && base_sha_or_ref.starts_with("refs/heads/");
+            let sha = resolve(t, &base_sha_or_ref, exact_branch).await?;
             t.json(
                 Method::POST,
                 "/git/refs",
@@ -423,12 +464,11 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(Value::Null)
         }
         ListRepoFiles { r#ref, .. } => {
-            let r#ref = if bound.is_some() {
-                format!("refs/heads/{}", r#ref)
+            let sha = if bound.is_some() {
+                resolve(t, &format!("refs/heads/{}", r#ref), true).await?
             } else {
-                r#ref
+                resolve(t, &r#ref, false).await?
             };
-            let sha = resolve(t, &r#ref).await?;
             let data = t
                 .get(
                     &format!("/git/trees/{}", segment(&sha)?),
@@ -483,17 +523,44 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Err(ProviderError::invalid("provider pagination limit exceeded"))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha.as_deref() {
+                let branch = t
+                    .get(&format!("/branches/{}", segment(&head_branch)?), &[])
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["sha"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload = json!({"head":head_branch,"base":base_branch,"title":title});
             if let Some(body) = body {
                 payload["body"] = json!(body);
             }
-            let data = t.json(Method::POST, "/pulls", &[], Some(payload)).await?;
+            let reply = t
+                .request(
+                    Method::POST,
+                    "/pulls",
+                    &[],
+                    Some(payload),
+                    false,
+                    None,
+                    false,
+                )
+                .await?;
+            if expected_head_sha.is_some()
+                && reply.status.as_u16() == 422
+                && !reply.truncated
+                && super::error_body::github_no_commits(&reply.bytes, &base_branch, &head_branch)
+            {
+                return Err(reply.error("create_refused", "Pull request has no commits".into()));
+            }
+            let data = reply.json()?;
             Ok(
                 json!({"id":id(&data,"id")?,"number":data["number"],"webUrl":string(&data,"html_url")?,"headSha":string(&data["head"],"sha")?,"sourceRepositoryId":id(&data["head"]["repo"],"id").ok(),"targetRepositoryId":id(&data["base"]["repo"],"id").ok()}),
             )
@@ -596,7 +663,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number).await,
+        } => super::commit_checks::read(t, &sha, pull_request_number, false, None).await,
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,

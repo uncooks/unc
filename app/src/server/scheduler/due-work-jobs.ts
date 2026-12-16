@@ -3,6 +3,10 @@ import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/resu
 import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
 import {
+  taskRepositoryExecutionEnabled,
+  taskRowRepositoryLaunchAllowedSql,
+} from "@/server/git/task-repository";
+import {
   runUncCloudCapabilities,
   UNC_CLOUD_SYNC_LEASE_MS,
   uncCloudCapabilitiesJobEnabled,
@@ -167,6 +171,7 @@ import {
 } from "./due-work-columns";
 import { recoverMemoryGraphWork, recoverMemoryGraphWorkSql } from "./due-work-producers";
 import { dueWorkTime } from "./due-work-time";
+import { pinnedArchiveReceiptSql } from "@/server/git/pinned-archive-provenance";
 import { memoryWorkBudget } from "./memory-work-budget";
 import { requestDispatch } from "./wakeups";
 import {
@@ -320,8 +325,11 @@ export function createProviderMergeBindingRepairJob(db: AppDb) {
     columns: providerMergeRepairColumns,
     id: (r) => r.id,
     token: (r) => r.repairClaimToken,
-    predicate: (now) =>
-      repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now),
+    // Pinned Archive only revives its local reconcile; no serving runtime is required.
+    predicate: (now) => sql`(
+      ${pinnedArchiveReceiptSql(sql`${providerEventReceipts.id}`, sql`${providerEventReceipts.taskId}`)}
+      OR ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now)}
+    )`,
     run: async (r, now) =>
       providerMergeBindingRepairModule.runProviderMergeBindingRepair(db, r, {
         now,
@@ -819,14 +827,9 @@ export function runtimeDueWorkArmsSql(
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)
         AND (a.validator_recycle_token IS NULL OR a.validator_recycle_stop_confirmed_at IS NOT NULL)
-        AND (SELECT s.phase IN ('plan','execute','assess')
-          FROM task_states s WHERE s.task_id = a.task_id) IS TRUE
-        AND ${isRetryEnabledSql(
-          "a",
-          quotaAutoResumeForProjectSql(
-            sql`(SELECT t.project_id FROM tasks t WHERE t.id = a.task_id)`,
-          ),
-        )}
+        AND (SELECT s.phase IN ('plan','execute','assess') AND ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
+          AND ${isRetryEnabledSql("a", quotaAutoResumeForProjectSql(sql`t.project_id`))}
+          FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE s.task_id = a.task_id) IS TRUE
       ORDER BY a.retry_not_before LIMIT 1
     ), false)
 `,
@@ -836,6 +839,7 @@ export function runtimeDueWorkArmsSql(
       SELECT true FROM tasks routed_task
       WHERE routed_task.auto_start_requested_at IS NOT NULL
         AND routed_task.runtime_id = ${runtimeId}
+        AND ${taskRowRepositoryLaunchAllowedSql(sql`routed_task`)}
         AND (SELECT routed_state.phase = 'setup' FROM task_states routed_state
           WHERE routed_state.task_id = routed_task.id) IS TRUE
         AND (SELECT ${
@@ -947,7 +951,7 @@ const runtimeSafetyStatement = compiledSql(
       args.runtimeId,
       clock === "bound" ? compiledClockArg(args.now) : undefined,
     ),
-  (clock) => clock,
+  (clock) => `${clock}:${String(taskRepositoryExecutionEnabled())}`,
 );
 
 const runtimeServiceSafetyStatement = compiledSql(

@@ -23,10 +23,12 @@ export function formatRebaseInstruction(targetBranch: string): string {
 export function formatBrowserGitSyncInstruction(
   mode: "rebase" | "merge",
   baseBranch: string,
+  localGoal = false,
 ): string {
+  const ref = localGoal ? `refs/heads/${baseBranch}` : `origin/${baseBranch}`;
   return mode === "merge"
-    ? `merge local origin/${baseBranch} into this branch, resolve conflicts, verify.`
-    : `rebase onto local origin/${baseBranch}, linearize, combine on conflict, verify.`;
+    ? `merge local ${ref} into this branch, resolve conflicts, verify.`
+    : `rebase onto local ${ref}, linearize, combine on conflict, verify.`;
 }
 
 /** Failed jobs a notice lists with their logs. */

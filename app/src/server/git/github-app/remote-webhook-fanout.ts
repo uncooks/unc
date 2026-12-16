@@ -1,9 +1,10 @@
 import { and, asc, eq, isNotNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { accountIntegrations, projectGitRemotes, webhookDeliveries } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { CoverageChangedError } from "../coverage-changed-error";
-import { requireRemoteSelection } from "../remote-connection";
+import { lockRemoteCoverage, requireRemoteSelection } from "../remote-connection";
 import type {
   RemoteHookAdmissionOutcome,
   RemoteHookConsumer,
@@ -48,6 +49,11 @@ async function initialRecipients(
       ),
     );
   if (!installation) return [];
+  // The installation id discovers the account, not its targets. Enumerate only
+  // after taking the same prefix that protects target creation and retirement.
+  const account = await lockAccountDeletionAuthority(tx, installation.accountId, "update");
+  if (account.deletionStartedAt) return [];
+  await lockRemoteCoverage(tx, installation.accountId);
   const candidates = await tx
     .select({
       remoteId: projectGitRemotes.id,

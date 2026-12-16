@@ -165,6 +165,7 @@ export const EVENT_VERBOSITY = {
   ForkContextCaptured: "verbose-only",
   GitPushFinished: "verbose-only",
   GitPushCredentialRenewalRequested: "verbose-only",
+  GitPushSshPermissionRequested: "verbose-only",
   RepoFetchDue: "verbose-only",
   ForkContextFailed: "verbose-only",
   InputDeliveryDropped: "verbose-only",

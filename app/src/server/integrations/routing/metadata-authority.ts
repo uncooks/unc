@@ -30,8 +30,18 @@ import {
 } from "@/server/db/account-deletion-authority";
 import { withDbRetry, waitForDbRetryBackoff } from "@/server/db/retry";
 import { isEligibleUncUser } from "./eligibility";
-import { parseForgeConnectionKey } from "../forge/contracts";
+import {
+  forgeConnectionKey,
+  parseForgeConnectionKey,
+  type ForgeRemoteAuthority,
+} from "../forge/contracts";
 import { freezeForgeConnection, revalidateForgeConnection } from "../forge/authority";
+import {
+  forgeRemoteRef,
+  lockForgeRemoteTargets,
+  revalidateForgeRemoteAuthority,
+} from "../forge/remote-authority";
+import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
 import { parseGitLabRepoUrl } from "@/server/git/repo-url";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
@@ -331,7 +341,7 @@ export async function prepareLoopRevision(
  */
 export async function prepareLoopSeed(
   tx: Tx,
-  target: SeedTarget,
+  target: SeedTarget & { remoteAuthority?: ForgeRemoteAuthority },
   options: Readonly<{
     projectRowLock?: NormalProjectRowLock;
     /** Run-as members of existing loops this root republishes. */
@@ -339,6 +349,42 @@ export async function prepareLoopSeed(
   }> = {},
 ): Promise<void> {
   const provider = target.connection.provider;
+  const remote = target.remoteAuthority;
+  if (remote) {
+    const ref = forgeRemoteRef(remote);
+    if (
+      provider !== remote.provider ||
+      target.projectId !== ref.projectId ||
+      target.connection.accountId !== ref.accountId ||
+      target.connection.connectionKey !== forgeConnectionKey(remote.provider, remote.config)
+    )
+      throw new NormalWorkPreparationChangedError();
+    assertRemoteCoverageHeld(tx, ref.accountId);
+    await prepareNormalWorkProjectParticipants(
+      tx,
+      [ref.projectId],
+      [ref.accountId],
+      "nowait",
+      options.projectRowLock,
+    );
+    const principals = [...new Set([discoverSeedPrincipal(target), ...(options.principals ?? [])])];
+    await withNormalWorkProviderPrefix(tx, async () => {
+      for (const userId of principals.sort())
+        await lockMetadataPrincipal(tx, ref.accountId, ref.projectId, userId);
+    });
+    await lockForgeRemoteTargets(tx, [ref], { write: options.projectRowLock === "no key update" });
+    if (!(await revalidateForgeRemoteAuthority(tx, remote, { activation: "epoch" })))
+      throw new NormalWorkPreparationChangedError();
+    recordMetadataAuthority(tx, {
+      projectId: ref.projectId,
+      provider,
+      config: {
+        ...remote.config,
+        repository: { host: remote.repository.host, id: remote.repository.id },
+      },
+    });
+    return;
+  }
   if (provider === "slack") {
     const source = await readSlackSeedOwners(tx, target.connection, target.projectId);
     await prepareMetadataAuthority(tx, {

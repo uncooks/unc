@@ -15,6 +15,12 @@ import {
   resetAuthRedirectForTests,
 } from "@/lib/auth-redirect";
 import { commandFailure } from "@/lib/command-outbox";
+import {
+  cancelAllHistoricalBranchOpens,
+  reopenHistoricalBranchOpens,
+  startHistoricalBranchOpen,
+  type ReservedTab,
+} from "@/lib/historical-branch-open";
 import { completeSignIn } from "@/lib/complete-sign-in";
 import { loginPath, safeNextPath } from "@/lib/safe-next-path";
 import { QueryClient } from "@tanstack/react-query";
@@ -46,9 +52,30 @@ beforeEach(() => {
   stubLocation("/acme/web/12", "?planId=p1", "#finding");
 });
 afterEach(() => {
+  cancelAllHistoricalBranchOpens();
+  reopenHistoricalBranchOpens();
   vi.unstubAllGlobals();
   getSession.mockReset();
 });
+
+/** A branch open whose reply never arrives, so only an invalidation settles it. */
+function pendingBranchOpen() {
+  const tab: ReservedTab & { closed: boolean } = {
+    opener: null,
+    closed: false,
+    close: () => {
+      tab.closed = true;
+    },
+    document: {} as Document,
+  };
+  vi.stubGlobal("window", { location: window.location, addEventListener: () => undefined });
+  const handle = startHistoricalBranchOpen({ taskId: "t", artifactId: "a" }, "p", {
+    reserve: () => tab,
+    resolve: () => new Promise<string | null>(() => undefined),
+    isCurrent: () => true,
+  });
+  return { tab, handle };
+}
 
 describe("sign-in redirect", () => {
   it("keeps password callback redirects under form control until cache cleanup completes", async () => {
@@ -97,6 +124,19 @@ describe("sign-in redirect", () => {
     expect(navigate).toHaveBeenCalledExactlyOnceWith(
       `/login?next=${encodeURIComponent("/acme/web/12?planId=p1#finding")}`,
     );
+  });
+
+  it("closes branch opens before navigating, and refuses new ones until reopened", async () => {
+    const { tab, handle } = pendingBranchOpen();
+    const navigate = vi.fn(() => {
+      expect(tab.closed).toBe(true);
+    });
+    armAuthRedirect(navigate);
+    reportAuthLoss();
+    expect(navigate).toHaveBeenCalledOnce();
+    await expect(handle.outcome).resolves.toBe("stale");
+    const refused = pendingBranchOpen();
+    await expect(refused.handle.outcome).resolves.toBe("ignored");
   });
 
   it("stays put on /login", () => {
@@ -148,6 +188,16 @@ describe("websocket policy close", () => {
       expect(revalidate).toHaveBeenCalledOnce();
     });
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("cancels branch opens synchronously, before the session probe answers", async () => {
+    const { tab, handle } = pendingBranchOpen();
+    getSession.mockReturnValue(new Promise<SessionProbe>(() => undefined));
+    handlePolicyClose();
+    expect(tab.closed).toBe(true);
+    await expect(handle.outcome).resolves.toBe("stale");
+    const next = pendingBranchOpen();
+    expect(next.tab.closed).toBe(false);
   });
 
   it("treats a failed probe as proving nothing", async () => {

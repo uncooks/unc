@@ -1,3 +1,4 @@
+import { PINNED_PR_PREFIX, legacyGitlabHost } from "./pinned-pr-key";
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -128,6 +129,7 @@ export async function armLatePrCleanup(
   locked: LockedTask,
   row: PrOperation,
 ): Promise<void> {
+  if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) return;
   const closure = closureOf(locked);
   const repository = operationRepository(row);
   if (
@@ -138,6 +140,14 @@ export async function armLatePrCleanup(
     row.prEvidence.cycle !== locked.state.cycle ||
     row.prEvidence.knownUnsent ||
     row.prEvidence.projectId !== locked.task.projectId
+  )
+    return;
+  const request = knownRequest(row);
+  if (
+    request &&
+    (await stagedOperations(tx, locked.task.id)).some((staged) =>
+      stagedCleanupTarget(staged, repository, request),
+    )
   )
     return;
   await armOne(
@@ -173,6 +183,7 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
     );
   const seen = new Set<string>();
   for (const row of operations) {
+    if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) continue;
     const repository = operationRepository(row);
     const evidence = row.prEvidence;
     if (
@@ -184,6 +195,9 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
     )
       continue;
     const id = evidence.request?.id;
+    const request = knownRequest(row);
+    if (request && operations.some((staged) => stagedCleanupTarget(staged, repository, request)))
+      continue;
     if (id && seen.has(`${row.provider}:${row.host}:${row.repoId}:${id}`)) continue;
     if (id) seen.add(`${row.provider}:${row.host}:${row.repoId}:${id}`);
     await armOne(tx, taskId, state.cycle, {
@@ -195,6 +209,7 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
   const repository = await repositoryForTask(tx, task);
   if (!repository) return;
   const armKnown = async (request: Request) => {
+    if (operations.some((row) => stagedCleanupTarget(row, repository, request))) return;
     const key = `${repository.provider}:${repository.host}:${repository.forgeRepoId}:${request.id}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -528,6 +543,37 @@ async function settleCloseDispatch(
   });
 }
 
+function stagedOperations(db: AppDb | Tx, taskId: string) {
+  return db
+    .select()
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        eq(forgeSelfOperations.taskId, taskId),
+        sql`${forgeSelfOperations.ownerKey} like ${PINNED_PR_PREFIX + "%"}`,
+      ),
+    );
+}
+
+// Only the pinned cleanup reader can turn a staged reservation into close authority.
+function stagedCleanupTarget(
+  row: PrOperation,
+  repo: Repository,
+  request: CleanupPayload["request"],
+) {
+  if (!row.ownerKey?.startsWith(PINNED_PR_PREFIX)) return false;
+  if (request.kind === "operation") return row.id === request.id;
+  return (
+    row.provider === repo.provider &&
+    (row.host === repo.host ||
+      (row.prEvidence?.repoUrl === repo.repoUrl &&
+        legacyGitlabHost(repo.provider, repo.repoUrl, row.host) === repo.host)) &&
+    row.repoId === repo.forgeRepoId &&
+    row.prEvidence?.request?.id === request.id &&
+    row.prEvidence.request.number === request.number
+  );
+}
+
 async function handlePrCloseEffectInner(
   db: AppDb,
   effect: TaskEffectRow,
@@ -545,6 +591,19 @@ async function handlePrCloseEffectInner(
       task.codeTarget ||
       !closureMatches({ task, state }, effect.originCycle, closure)
     )
+      return { outcome: "succeeded" };
+    const staged = await stagedOperations(db, task.id);
+    if (staged.some((row) => stagedCleanupTarget(row, repository, payload.request)))
+      return { outcome: "succeeded" };
+    const [operation] =
+      payload.request.kind === "operation"
+        ? await db
+            .select()
+            .from(forgeSelfOperations)
+            .where(eq(forgeSelfOperations.id, payload.request.id))
+        : [];
+    const counterpart = operation && knownRequest(operation);
+    if (counterpart && staged.some((row) => stagedCleanupTarget(row, repository, counterpart)))
       return { outcome: "succeeded" };
     const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
     if (
@@ -564,10 +623,6 @@ async function handlePrCloseEffectInner(
     let request: Request | null;
     if (payload.request.kind === "known") request = payload.request;
     else {
-      const [operation] = await db
-        .select()
-        .from(forgeSelfOperations)
-        .where(eq(forgeSelfOperations.id, payload.request.id));
       if (
         !operation?.prEvidence ||
         operation.taskId !== task.id ||

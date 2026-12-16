@@ -319,6 +319,11 @@ pub enum Command {
         agent_id: AgentId,
         push_id: String,
     },
+    SetGitPushSshPermission {
+        push_id: String,
+        permission_id: uuid::Uuid,
+        allowed: bool,
+    },
     RefuseGitPushCredentialRenewal {
         push_id: String,
         renewal_id: uuid::Uuid,
@@ -345,6 +350,7 @@ pub enum Command {
     /// The ACK confirms the start. The hook and push run in the background and
     /// report through `PrePushHookStarted` and `GitPushFinished`.
     GitPush {
+        pinned: Option<crate::wire::PinnedPush>,
         agent_id: AgentId,
         repo_url: String,
         verified_owner: super::VerifiedRepoOwner,
@@ -879,6 +885,7 @@ impl Command {
                 expected_agent_id, ..
             } => Some(expected_agent_id.0.as_str()),
             Command::PrepareRepo { .. }
+            | Command::SetGitPushSshPermission { .. }
             | Command::RefuseGitPushCredentialRenewal { .. }
             | Command::RenewGitPushCredential { .. }
             | Command::ProviderOp { .. }
@@ -921,6 +928,7 @@ impl Command {
             Command::InterruptAgent { .. } => "InterruptAgent",
             Command::CompactAgent { .. } => "CompactAgent",
             Command::GetGitPushStatus { .. } => "GetGitPushStatus",
+            Command::SetGitPushSshPermission { .. } => "SetGitPushSshPermission",
             Command::RefuseGitPushCredentialRenewal { .. } => "RefuseGitPushCredentialRenewal",
             Command::RenewGitPushCredential { .. } => "RenewGitPushCredential",
             Command::GitPush { .. } => "GitPush",
@@ -1133,6 +1141,9 @@ impl Command {
                 )
             }
             Command::GetGitPushStatus { push_id, .. } => format!("GetGitPushStatus(push_id={push_id})"),
+            Command::SetGitPushSshPermission { push_id, permission_id, allowed } => format!(
+                "SetGitPushSshPermission(push_id={push_id}, permission_id={permission_id}, allowed={allowed})"
+            ),
             Command::RefuseGitPushCredentialRenewal { push_id, renewal_id, .. } => format!(
                 "RefuseGitPushCredentialRenewal(push_id={push_id}, renewal_id={renewal_id})"
             ),

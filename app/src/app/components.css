@@ -360,6 +360,18 @@
     background: color-mix(in srgb, var(--tone-error) 15%, transparent);
     color: var(--tone-error);
   }
+  /* `.tone-ink` scopes readable ink onto the light-theme status chips of a
+     surface whose chips carry the status on their own (no dot or icon beside
+     them). Dark chips already clear 4.5:1 and keep their colours. */
+  html:not(.dark) .tone-ink .chip.active {
+    color: var(--tone-active-text);
+  }
+  html:not(.dark) .tone-ink .chip.attention {
+    color: var(--tone-attention-text);
+  }
+  html:not(.dark) .tone-ink .chip.error {
+    color: var(--tone-error-text);
+  }
   /* The one NEUTRAL tone, so it follows the base chip and stays outlined — a
      grey fill is the button tiers' territory. The coloured tones above keep
      their wash: it carries the status at 11px and is never read as a control. */

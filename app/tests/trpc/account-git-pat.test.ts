@@ -1,3 +1,4 @@
+import * as userSignals from "@/server/engine/user-signals";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import { and, eq, sql } from "drizzle-orm";
@@ -30,6 +31,8 @@ import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server
 import * as commands from "@/server/runtime/commands";
 import {
   registerStubRuntimeSocket,
+  sendCommandWithAck,
+  sendCommandWithAckLocal,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { type providerOpResultSchemas } from "@/server/runtime/protocol";
@@ -37,7 +40,11 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter, type AppRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
-import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  wireEnvelopeOf,
+} from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { sealTestSecret, seedAccount } from "../helpers/secrets";
 import type { z } from "zod";
@@ -115,6 +122,15 @@ describe("account Git PAT administration", () => {
     send = checkedSpyOn(commands, "sendRuntimeCommand");
     send.mockImplementation(async (...args) => {
       const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "checkBranch") {
+        const exists =
+          command.op.branch ===
+          (command.op.expectedRepositoryId === "42" ? "only/on-a" : "stable/v2");
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { exists } },
+        };
+      }
       if (command.type === "ProviderOp" && command.op.type === "probe") {
         const reply = evidence.get(command.repoUrl);
         return {
@@ -209,8 +225,8 @@ describe("account Git PAT administration", () => {
     });
   }
 
-  async function seedProject(id: string, org = accountId) {
-    await db.insert(projects).values({ id, slug: id, accountId: org });
+  async function seedProject(id: string, org = accountId, slug = id) {
+    await db.insert(projects).values({ id, slug, accountId: org });
   }
 
   function attach(projectId: string, forgeRepoId: string, repoUrl = alpha, org = accountId) {
@@ -422,13 +438,138 @@ describe("account Git PAT administration", () => {
     await expect(api.createOnboarding(save)).rejects.toThrow();
   });
 
+  it.each(["github", "gitlab"] as const)(
+    "checks only the selected %s branch and preserves task pins",
+    async (gitProvider) => {
+      const api = projectRemotesRouter.createCaller(ctx);
+      const [a, b] =
+        gitProvider === "github" ? ([alpha, beta] as const) : ([nested, nested + "-b"] as const);
+      evidence.set(a, proof(a, "42", gitProvider));
+      evidence.set(b, proof(b, "43", gitProvider));
+      const runtimeId = await connect();
+      const reconnect = async (caps: string[]) =>
+        connectTestRuntime(db, runtimeId, {
+          session: registerStubRuntimeSocket(runtimeId, caps),
+        });
+      const editor = ["repository-editor-reads-v1"];
+      const bound = ["repository-bound-branches-v1"];
+      const proofCaps = ["settings-branch-proof-v1"];
+      const upgraded = [...bound, ...proofCaps];
+      await reconnect(editor);
+      await caller.accountGitPat.create({
+        ...(await input([a, b], gitProvider)),
+        access: { mode: "all_projects" },
+      });
+      const preview = await api.probe({ accountId, repoUrl: a });
+      const { id: projectId } = await api.createForAccount({
+        accountId,
+        slug: "branch-test",
+        preview,
+      });
+      const target = { accountId, projectId };
+      const current = async () => ({ ...target, version: (await api.get(target)).version });
+      const { remoteId } = await api.add({
+        ...(await current()),
+        name: "second",
+        preview: await api.probe({ ...target, repoUrl: b }),
+      });
+      await api.setDefault({ ...(await current()), remoteId });
+      const createTask = (slug: string) =>
+        caller.task.create({ projectId, slug, title: slug, content: slug, deliverable: "code" });
+      const old = await createTask("before");
+      const edit = { ...(await current()), remoteId, defaultBranch: "stable/v2" };
+      const signal = vi.spyOn(userSignals, "publishProjectChanged");
+      try {
+        send.mockClear();
+        for (const partial of [editor, bound, proofCaps]) {
+          await reconnect(partial);
+          await expect(api.updateBranch(edit)).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+          });
+        }
+        expect(send).not.toHaveBeenCalled();
+        await reconnect(upgraded);
+        const outsider = await otherActor();
+        await expect(outsider.remotes.updateBranch(edit)).rejects.toThrow();
+        await expect(api.updateBranch({ ...edit, version: "stale" })).rejects.toMatchObject({
+          code: "CONFLICT",
+        });
+        expect(send).not.toHaveBeenCalled();
+        await expect(api.updateBranch({ ...edit, defaultBranch: "only/on-a" })).rejects.toThrow(
+          "Branch not found",
+        );
+        const call = send.mock.lastCall;
+        if (!call) throw new Error("Missing branch check");
+        expect(call[1]).toMatchObject({
+          provider: gitProvider,
+          repoUrl: b,
+          op: { type: "checkBranch", expectedRepositoryId: "43", branch: "only/on-a" },
+        });
+        expect(call[7]).toBe("settings-branch-proof-v1");
+        // Branch lookup support alone cannot authorize a settings proof on reconnect.
+        await reconnect(bound);
+        const capabilities = [...bound, call[7] ?? ""];
+        for (const dispatch of [sendCommandWithAck, sendCommandWithAckLocal]) {
+          await expect(
+            dispatch(runtimeId, wireEnvelopeOf(call), 1000, capabilities),
+          ).rejects.toMatchObject({ missingCapabilities: ["settings-branch-proof-v1"] });
+        }
+        await expect(api.updateBranch(edit)).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+        expect(send).toHaveBeenCalledOnce();
+        await reconnect(upgraded);
+        for (const [kind, message] of [
+          ["not_found", "hidden"],
+          ["forbidden", "denied"],
+          ["repository_identity_mismatch", "replaced"],
+          ["invalid", "login"],
+          ["invalid", "non-branch"],
+          ["invalid", "wrong name"],
+        ] as const) {
+          send.mockImplementationOnce(async (...args) => ({
+            ...(await acceptRuntimeCommand(...args)),
+            result: { ok: false, error: { class: kind, message } },
+          }));
+          await expect(api.updateBranch(edit)).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message:
+              "Could not verify the branch. Check repository access and runtime availability.",
+          });
+        }
+        expect(await current()).toMatchObject({ version: edit.version });
+        expect(signal).not.toHaveBeenCalled();
+        await api.updateBranch({ ...edit, defaultBranch: " stable/v2 " });
+        expect(signal).toHaveBeenCalledExactlyOnceWith(db, projectId);
+        await api.updateBranch({ ...edit, ...(await current()) });
+        expect(signal).toHaveBeenCalledOnce();
+      } finally {
+        signal.mockRestore();
+      }
+      const next = await createTask("after");
+      const read = async (id: string) => (await db.select().from(tasks).where(eq(tasks.id, id)))[0];
+      expect(await read(old.id)).toMatchObject({ remoteId, baseBranch: "main" });
+      expect(await read(next.id)).toMatchObject({ remoteId, baseBranch: "stable/v2" });
+      expect((await api.get(target)).remotes.find((r) => r.id !== remoteId)?.defaultBranch).toBe(
+        "main",
+      );
+      expect((await db.select().from(projects).where(eq(projects.id, projectId)))[0]).toMatchObject(
+        { defaultBranch: null, repoUrl: null, forgeAutomation: null },
+      );
+    },
+  );
+
   it("adds same-branch remotes with stale, access and identity fences, then removes to zero and reuses origin", async () => {
     const api = projectRemotesRouter.createCaller(ctx);
     const target = { accountId, projectId: p1 };
     await seedProject(p1);
     await seedAccount(db, { id: foreignAccountId, slug: "foreign" });
     await seedProject(p4, foreignAccountId);
-    await connect();
+    const runtimeId = await connect();
+    await connectTestRuntime(db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, [
+        "repository-bound-branches-v1",
+        "settings-branch-proof-v1",
+      ]),
+    });
     await caller.accountGitPat.create({
       ...(await input([alpha, beta])),
       access: { mode: "selected_projects", projectIds: [p1] },
@@ -1550,6 +1691,111 @@ describe("account Git PAT administration", () => {
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(await baseline(integrationId)).toEqual(original);
     expect(await grants(integrationId)).toEqual([]);
+  });
+
+  it("reports grants of deleting projects separately and repairs them through revision-fenced setAccess", async () => {
+    await connect();
+    const { caller: viewer } = await otherActor(true);
+    await seedProject(p1);
+    await seedProject(p3, accountId, "closing-site");
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input([alpha, beta])),
+      access: { mode: "selected_projects", projectIds: [p1, p3] },
+    });
+    const pair = (read: { lifecycleRevision: number; accessRevision: number }) => ({
+      accountId,
+      integrationId,
+      lifecycleRevision: read.lifecycleRevision,
+      accessRevision: read.accessRevision,
+    });
+    const stale = await baseline(integrationId);
+    expect(await detail(integrationId)).toMatchObject({
+      grantedProjectIds: [p3, p1],
+      unavailableGrants: [],
+    });
+    await caller.accountGitPat.refresh(stale);
+
+    const live = await detail(integrationId);
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, p3));
+    const blocked = await detail(integrationId);
+    expect(blocked).toEqual({
+      ...live,
+      grantedProjectIds: [p1],
+      unavailableGrants: [{ projectId: p3, projectSlug: "closing-site" }],
+    });
+    expect(pair(blocked)).toEqual({ ...stale, lifecycleRevision: stale.lifecycleRevision + 1 });
+    await expect(viewer.accountGitPat.get({ accountId, integrationId })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(await viewer.accountGitPat.list({ accountId })).toEqual([
+      { id: integrationId, gitProvider: "github", status: "verified" },
+    ]);
+
+    const invalidGrants = { code: "BAD_REQUEST", message: "git_pat_invalid_grants" };
+    await expect(caller.accountGitPat.refresh(pair(blocked))).rejects.toMatchObject(invalidGrants);
+    await expect(
+      caller.accountGitPat.editRepositories({ ...pair(blocked), repoUrls: [alpha, gamma] }),
+    ).rejects.toMatchObject(invalidGrants);
+    await expect(
+      caller.accountGitPat.setAccess({
+        ...stale,
+        access: { mode: "selected_projects", projectIds: [p1] },
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT", message: "git_pat_changed" });
+    expect(await detail(integrationId)).toEqual(blocked);
+    expect(await grants(integrationId)).toEqual([{ projectId: p3 }, { projectId: p1 }]);
+
+    await caller.accountGitPat.setAccess({
+      ...pair(blocked),
+      access: { mode: "selected_projects", projectIds: [p1] },
+    });
+    const repaired = await detail(integrationId);
+    expect(repaired).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [p1],
+      unavailableGrants: [],
+      lifecycleRevision: blocked.lifecycleRevision,
+      accessRevision: blocked.accessRevision + 1,
+    });
+    expect(await grants(integrationId)).toEqual([{ projectId: p1 }]);
+    await expect(caller.accountGitPat.refresh(pair(repaired))).resolves.toEqual({ integrationId });
+
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, p1));
+    const sole = await detail(integrationId);
+    expect(sole).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [{ projectId: p1, projectSlug: p1 }],
+    });
+    await expect(caller.accountGitPat.refresh(pair(sole))).rejects.toMatchObject(invalidGrants);
+    await caller.accountGitPat.setAccess({
+      ...pair(sole),
+      access: { mode: "selected_projects", projectIds: [] },
+    });
+    expect(await detail(integrationId)).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [],
+      lifecycleRevision: sole.lifecycleRevision,
+      accessRevision: sole.accessRevision + 1,
+    });
+    expect(await grants(integrationId)).toEqual([]);
+
+    await caller.accountGitPat.setAccess({
+      ...(await baseline(integrationId)),
+      access: { mode: "all_projects" },
+    });
+    expect(await detail(integrationId)).toMatchObject({
+      accessMode: "all_projects",
+      grantedProjectIds: [],
+      unavailableGrants: [],
+    });
   });
 
   it("lets a member see coarse inventory and project-scoped matches, not admin details or writes", async () => {

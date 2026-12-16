@@ -1,3 +1,4 @@
+import { commitForgeRoutingWinner } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { setDeliveryTask } from "./delivery-owner";
 import { RoutingRefusal, RoutingRetry } from "./settlement-errors";
@@ -111,6 +112,9 @@ export async function settleRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) throw new RoutingRetry("lost_lease");
+  const projectId = fields.destinationProjectId ?? delivery.destinationProjectId;
+  if ((decision === "created" || decision === "followup") && taskId && projectId)
+    await commitForgeRoutingWinner(tx, delivery, taskId, projectId);
   if (taskId !== undefined) await setDeliveryTask(tx, delivery.id, taskId);
   await afterRoutingSettlement(tx, settled);
   if (delivery.receiptId)

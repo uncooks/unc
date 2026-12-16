@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use unc_runtime::wire::{validate_signal_envelope, SignalEnvelope, WireSignal};
 
 const EXPECTED_VARIANTS: &[&str] = &[
@@ -52,6 +52,7 @@ const EXPECTED_VARIANTS: &[&str] = &[
     "PlaywrightSessionsChanged",
     "InputDeliveryDropped",
     "GitPushCredentialRenewalRequested",
+    "GitPushSshPermissionRequested",
     "PrePushHookStarted",
     "GitPushFinished",
 ];
@@ -121,6 +122,7 @@ fn variant_name(signal: &WireSignal) -> &'static str {
         WireSignal::PlaywrightSessionsChanged { .. } => "PlaywrightSessionsChanged",
         WireSignal::InputDeliveryDropped { .. } => "InputDeliveryDropped",
         WireSignal::GitPushCredentialRenewalRequested { .. } => "GitPushCredentialRenewalRequested",
+        WireSignal::GitPushSshPermissionRequested(_) => "GitPushSshPermissionRequested",
         WireSignal::PrePushHookStarted { .. } => "PrePushHookStarted",
         WireSignal::GitPushFinished { .. } => "GitPushFinished",
     }
@@ -816,6 +818,76 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
     }
 }
 
+fn assert_provider_authority_fixtures(name: &str, command: &Value, acks: &[Value]) {
+    let assert_ack = |result: Value| {
+        assert!(
+            acks.iter().any(|ack| ack["result"] == result),
+            "{name} is missing the ACK result {result}"
+        );
+    };
+    let observation = |repo_id: &str| {
+        json!({
+            "gitProvider": command["provider"],
+            "repoUrl": command["repoUrl"],
+            "repoId": repo_id,
+        })
+    };
+    let op = &command["op"];
+    match name {
+        "registerWebhook" | "findWebhookRegistration" | "updateWebhookEvents" | "deleteWebhook" => {
+            assert_eq!(op["expectedRepositoryId"], "8");
+            let callback = if name == "deleteWebhook" {
+                "url"
+            } else {
+                "webhookUrl"
+            };
+            assert_eq!(op[callback], "https://control.example/webhook");
+            if name == "registerWebhook" {
+                assert_ack(json!({"ok":false,"error":{
+                    "class":"deadline","message":"provider operation deadline exceeded","unsent":true
+                }}));
+            } else if name == "deleteWebhook" {
+                assert_ack(json!({"ok":false,"error":{
+                    "class":"invalid","message":"HOOK_CALLBACK_MISMATCH","unsent":true
+                }}));
+            }
+        }
+        "probe" => {
+            assert_eq!(op["expectedRepositoryId"], "17");
+            let mut proof = observation("17");
+            proof["defaultBranch"] = json!("main");
+            assert_ack(json!({"ok":true,"value":proof}));
+            assert_ack(json!({"ok":true,"value":{
+                "denied":"repository_identity_mismatch","repositoryObservation":observation("18")
+            }}));
+        }
+        "verifyGitPatRepository" => {
+            let denied = if command["provider"] == "gitlab" {
+                "repository_identity_mismatch"
+            } else {
+                "write_denied"
+            };
+            assert_ack(json!({"ok":true,"value":{
+                "denied":denied,"repositoryObservation":observation("18")
+            }}));
+        }
+        "gitlabBotCoverage" => {
+            assert_eq!(op["includeEvidence"], true);
+            let observations = json!([{
+                "gitProvider":"gitlab","repoUrl":"https://gitlab.example/Team/Platform","repoId":"91"
+            }]);
+            assert_eq!(
+                acks[0]["result"]["value"]["repositoryObservations"],
+                observations
+            );
+            assert_ack(json!({"ok":true,"value":{
+                "denied":"transient","repositoryObservations":observations
+            }}));
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
     use unc_runtime::{
@@ -873,6 +945,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
         };
     let mut renewal_count = 0;
     let mut refusal_count = 0;
+    let mut permission_count = 0;
     let mut refresh_count = 0;
     let mut update_count = 0;
     for case in cases {
@@ -920,6 +993,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert!(acks[0].get("result").is_none());
             }
             Command::GitPush {
+                pinned,
                 agent_id,
                 repo_url,
                 verified_owner,
@@ -938,6 +1012,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
                 assert_eq!(already_landed_proof_sha, None);
                 assert_eq!(acks[0]["result"]["started"], true);
+                if case["name"] == "git-push-explicit-lease" {
+                    assert_eq!(pinned.unwrap().source_sha, Some("c".repeat(40)));
+                }
                 if case["name"] == "gitlab-oauth-push" {
                     assert_eq!(repo_url, "https://gitlab.example/team/repo");
                     assert_eq!(
@@ -986,6 +1063,21 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert_eq!(agent_id.to_string(), "1");
                 assert_eq!(push_id, "push-credential-renewal");
                 assert_eq!(acks[0]["result"]["running"], false);
+            }
+            Command::SetGitPushSshPermission {
+                push_id,
+                permission_id,
+                allowed,
+            } => {
+                permission_count += 1;
+                let request = corpus()
+                    .into_iter()
+                    .find(|entry| entry["signal"]["type"] == "GitPushSshPermissionRequested")
+                    .expect("SSH permission signal fixture");
+                assert_eq!(request["signal"]["pushId"], push_id);
+                assert_eq!(request["signal"]["permissionId"], permission_id.to_string());
+                assert!(allowed);
+                assert!(acks[0].get("result").is_none());
             }
             Command::RefuseGitPushCredentialRenewal {
                 push_id,
@@ -1038,6 +1130,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 ..
             } => {
                 let name = provider_operation_name(&op);
+                assert_provider_authority_fixtures(name, &case["message"]["command"], acks);
                 let new_operation = operations.insert(name);
                 if name == "verifyGitPatRepository" {
                     let provider = case["message"]["command"]["provider"].as_str().unwrap();
@@ -1068,7 +1161,12 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                             membership_denials,
                             vec![&serde_json::json!({
                                 "denied":"membership_expired","repoId":"17",
-                                "membershipExpiresAt":"2020-12-01T00:00:00Z"
+                                "membershipExpiresAt":"2020-12-01T00:00:00Z",
+                                "repositoryObservation": {
+                                    "gitProvider":"gitlab",
+                                    "repoId":"17",
+                                    "repoUrl":"https://gitlab.example/team/repo",
+                                },
                             })]
                         );
                     } else {
@@ -1092,6 +1190,42 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                     );
                 } else {
                     assert!(new_operation, "duplicate {name}");
+                }
+                if matches!(name, "checkBranch" | "pushBranch" | "listRepoFiles") {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["expectedRepositoryId"],
+                        "17"
+                    );
+                }
+                if name == "pushBranch" {
+                    assert_eq!(
+                        case["message"]["command"]["op"]["baseShaOrRef"],
+                        "refs/heads/main"
+                    );
+                }
+                if matches!(
+                    name,
+                    "registerWebhook"
+                        | "findWebhookRegistration"
+                        | "updateWebhookEvents"
+                        | "deleteWebhook"
+                ) {
+                    let wire = &case["message"]["command"]["op"];
+                    assert_eq!(wire["expectedRepositoryId"], "8");
+                    if name == "registerWebhook" {
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "deadline" && error["unsent"] == true
+                        }));
+                    } else if name == "deleteWebhook" {
+                        assert_eq!(wire["url"], "https://control.example/webhook");
+                        assert!(acks.iter().any(|ack| {
+                            let error = &ack["result"]["error"];
+                            error["class"] == "invalid"
+                                && error["message"] == "HOOK_CALLBACK_MISMATCH"
+                                && error["unsent"] == true
+                        }));
+                    }
                 }
                 if matches!(
                     name,
@@ -1323,6 +1457,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 "unauthorized",
                 "forbidden",
                 "repository_identity_mismatch",
+                "create_refused",
                 "merge_refused",
                 "merge_raced",
                 "merge_target_changed",
@@ -1339,6 +1474,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
     );
     assert_eq!(renewal_count, 2);
     assert_eq!(refusal_count, 1);
+    assert_eq!(permission_count, 1);
     assert_eq!(refresh_count, 1);
     assert_eq!(update_count, 2);
 }

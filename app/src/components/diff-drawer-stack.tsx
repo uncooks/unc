@@ -281,6 +281,7 @@ function CommitDrawerEntryRenderer({
                     branch={shownBranch}
                     baseLabel={diff.data?.baseLabel ?? null}
                     links={links}
+                    linkBranches={false}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <DiffQualityChips diff={entry.expanded ? diff : commitSnapshot} />
@@ -458,6 +459,7 @@ function ScopeSubtitle({
   branch,
   baseLabel,
   links,
+  linkBranches = true,
   withdrawn = false,
 }: {
   scope: DiffScope;
@@ -466,11 +468,18 @@ function ScopeSubtitle({
   branch: string;
   baseLabel: string | null;
   links: RepoLinks;
+  /**
+   * False for a commit: its branch and base are history, and the project's
+   * current repository may no longer be the one they were pushed to, so they
+   * read as text rather than link to whatever that repository holds today.
+   */
+  linkBranches?: boolean;
   /** The branch no longer carries this commit, so its sha links nowhere. */
   withdrawn?: boolean;
 }) {
+  const branchLinks = linkBranches ? links : null;
   // A scope drawer opened for an agent with no branch yet has nothing to name.
-  const branchRef = branch ? <BranchRef branch={branch} links={links} /> : null;
+  const branchRef = branch ? <BranchRef branch={branch} links={branchLinks} /> : null;
 
   if (scope === "uncommitted") {
     return (
@@ -483,7 +492,7 @@ function ScopeSubtitle({
   if (scope === "task") {
     return (
       <>
-        {baseLabel ? <BranchRef branch={baseLabel} links={links} /> : <span>base</span>}
+        {baseLabel ? <BranchRef branch={baseLabel} links={branchLinks} /> : <span>base</span>}
         <span aria-hidden>…</span>
         {branchRef ?? <span>this task</span>}
       </>
@@ -545,7 +554,11 @@ function ShaRef({
 function BranchRef({ branch, links }: { branch: string; links: RepoLinks }) {
   if (!links)
     return (
-      <span className="max-w-full shrink-0 truncate" title={branch}>
+      <span
+        className="max-w-full shrink-0 truncate"
+        title={branch}
+        data-testid="commit-drawer-branch"
+      >
         {branch}
       </span>
     );

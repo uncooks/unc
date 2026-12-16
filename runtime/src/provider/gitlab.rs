@@ -180,6 +180,17 @@ async fn branch_head(t: &Transport, branch: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
+async fn resolve_branch(t: &Transport, branch: &str) -> Result<String> {
+    let data = t
+        .get(&format!("/repository/branches/{}", segment(branch)?), &[])
+        .await?;
+    if string(&data, "name")? != branch {
+        return Err(ProviderError::invalid(
+            "provider returned a different source branch",
+        ));
+    }
+    super::branch_source_commit(&data["commit"], "id")
+}
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(
         &t.get(
@@ -425,6 +436,7 @@ async fn root_listing(
     query: &[(&str, &str)],
     cap: usize,
     over_cap: &str,
+    mut observe: impl FnMut(&Value) -> Result<()>,
 ) -> Result<Vec<Value>> {
     let mut page = 1;
     let mut out = Vec::new();
@@ -439,12 +451,20 @@ async fn root_listing(
         let reply = t
             .request(Method::GET, path, &query, None, true, None, false)
             .await?;
-        let next = reply.next_page()?;
-        out.extend(array(&reply.json()?)?.iter().cloned());
-        if out.len() > cap {
-            return Err(ProviderError::invalid(over_cap));
+        if reply.status.as_u16() != 200 {
+            reply.check()?;
+            return Err(ProviderError::invalid("invalid GitLab listing status"));
         }
-        let Some(next) = next else { return Ok(out) };
+        let next = reply.next_page();
+        let data = reply.json()?;
+        for entry in array(&data)? {
+            if out.len() == cap {
+                return Err(ProviderError::invalid(over_cap));
+            }
+            observe(entry)?;
+            out.push(entry.clone());
+        }
+        let Some(next) = next? else { return Ok(out) };
         page = next;
     }
     Err(ProviderError::invalid(over_cap))
@@ -483,7 +503,71 @@ fn evidenced_member(member: &Value, user_id: &str, mut entry: Value) -> Result<O
     Ok(Some(entry))
 }
 
+const BOT_PROJECT_SCAN_CAP: usize = 10_000;
+const BOT_OBSERVATION_BYTES_CAP: usize = 4 * 1024 * 1024;
+
+struct BotObservations {
+    entries: Vec<Value>,
+    bytes: usize,
+    incomplete: bool,
+}
+
+impl BotObservations {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 2,
+            incomplete: false,
+        }
+    }
+
+    fn observe(&mut self, t: &Transport, project: &Value) -> Result<()> {
+        let observation = match super::pat::direct_gitlab_observation(t, project) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                self.incomplete = true;
+                return Ok(());
+            }
+        };
+        let value = json!(observation);
+        let bytes = value.to_string().len() + usize::from(!self.entries.is_empty());
+        if self.entries.len() >= BOT_PROJECT_SCAN_CAP
+            || self.bytes + bytes > BOT_OBSERVATION_BYTES_CAP
+        {
+            return Err(ProviderError::invalid(
+                "GitLab repository observation limit exceeded",
+            ));
+        }
+        self.bytes += bytes;
+        self.entries.push(value);
+        Ok(())
+    }
+}
+
 async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
+    let mut observations = BotObservations::new();
+    let result = collect_bot_coverage(t, user_id, evidence, &mut observations).await;
+    if observations.entries.is_empty() {
+        return result;
+    }
+    let mut value = result.unwrap_or_else(|error| {
+        let denial = match super::pat::Denial::transport(error) {
+            super::pat::Denial::Transient => super::pat::Denial::Transient,
+            _ => super::pat::Denial::Unverified,
+        };
+        denial.value()
+    });
+    value["repositoryObservations"] = json!(observations.entries);
+    Ok(value)
+}
+
+async fn collect_bot_coverage(
+    t: &Transport,
+    user_id: &str,
+    evidence: bool,
+    observations: &mut BotObservations,
+) -> Result<Value> {
     let user = numeric(user_id)?;
     let proof = if evidence {
         let (expiry, can_push) = super::pat::gitlab_token(t, user_id)
@@ -509,6 +593,7 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
         ],
         2000,
         "the bot can see more than 2000 groups",
+        |_| Ok(()),
     )
     .await?;
     let groups = groups
@@ -555,10 +640,22 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
             ("order_by", "id"),
             ("sort", "asc"),
         ],
-        10000,
+        BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
+        |project| {
+            if evidence {
+                observations.observe(t, project)
+            } else {
+                Ok(())
+            }
+        },
     )
     .await?;
+    if observations.incomplete {
+        return Err(ProviderError::invalid(
+            "cannot verify direct bot repository routes",
+        ));
+    }
     let projects = projects
         .into_iter()
         .filter(|p| !p["permissions"]["project_access"].is_null());
@@ -858,11 +955,17 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
-        } => Ok(
-            super::pat::gitlab(t, expected_repository_id.as_deref(), bot.as_ref())
-                .await
-                .unwrap_or_else(super::pat::Denial::value),
-        ),
+        } => {
+            let mut observed = None;
+            let result = super::pat::gitlab(
+                t,
+                expected_repository_id.as_deref(),
+                bot.as_ref(),
+                &mut observed,
+            )
+            .await;
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
+        }
         Probe {
             expected_repository_id: Some(_),
         } => Err(ProviderError::invalid("unsupported probe")),
@@ -902,28 +1005,36 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            // Project metadata can be visible even when the Repository feature is hidden.
-            if res.status.as_u16() == 404
-                && (bound.is_none()
-                    || (!res.truncated
-                        && serde_json::from_slice::<Value>(&res.bytes)
-                            .is_ok_and(|body| body["message"] == "404 Branch Not Found")))
-            {
+            if super::branch_is_missing(&res, bound.is_some(), "404 Branch Not Found") {
                 return Ok(json!({"exists":false}));
             }
             res.check()?;
+            if bound.is_some() {
+                super::verify_branch(res, &branch, "id")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
+            // Resolve an explicit source by literal branch name, not GitLab's
+            // generic create ref, which can also name a commit or tag.
+            let source = if let Some(branch) = base_sha_or_ref
+                .strip_prefix("refs/heads/")
+                .filter(|_| bound.is_some())
+            {
+                resolve_branch(t, branch).await?
+            } else {
+                base_sha_or_ref
+            };
             let data = t
                 .json(
                     Method::POST,
                     "/repository/branches",
                     &[],
-                    Some(json!({"branch":branch_name,"ref":base_sha_or_ref})),
+                    Some(json!({"branch":branch_name,"ref":source})),
                 )
                 .await?;
             Ok(json!({"branchName":string(&data,"name")?,"tipSha":string(&data["commit"],"id")?}))
@@ -1080,10 +1191,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         }
         ListRepoFiles { r#ref, .. } => {
             let r#ref = if bound.is_some() {
-                let branch = t
-                    .get(&format!("/repository/branches/{}", segment(&r#ref)?), &[])
-                    .await?;
-                super::routing::sha(&branch["commit"]["id"])?
+                resolve_branch(t, &r#ref).await?
             } else {
                 r#ref
             };
@@ -1142,12 +1250,24 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(out))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha {
+                let branch = t
+                    .get(
+                        &format!("/repository/branches/{}", segment(&head_branch)?),
+                        &[],
+                    )
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["id"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload =
                 json!({"source_branch":head_branch,"target_branch":base_branch,"title":title});
             if let Some(body) = body {
@@ -1259,10 +1379,21 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(items.iter().map(|i|json!({"number":i["iid"],"targetBranch":i["target_branch"],"mergeStatus":merge_status(i)})).collect::<Vec<_>>()))
         }
         ReadCommitChecks {
+            verify_empty_commit,
+            expected_pull_request_id,
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number).await,
+        } => {
+            super::commit_checks::read(
+                t,
+                &sha,
+                pull_request_number,
+                verify_empty_commit == Some(true),
+                expected_pull_request_id.as_deref(),
+            )
+            .await
+        }
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,

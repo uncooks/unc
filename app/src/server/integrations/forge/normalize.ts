@@ -4,6 +4,7 @@ import {
   parseCommentCommandMention,
 } from "@/server/integrations/forge/comment-command";
 import { createHash } from "node:crypto";
+import { canonicalRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
 import type { NormalizedOccurrence } from "../routing/registry";
 import { fullGitShaSchema, scopedKey, type FullGitSha } from "../routing/registry";
 import {
@@ -14,13 +15,16 @@ import {
   forgeOccurrenceKey,
   forgePayloadSchema,
   forgeRepoRoutingKey,
+  forgeRepositorySchema,
   type ForgeCommand,
-  type ForgeFrozenAuthority,
+  type ForgeProvider,
+  type ForgeRoutingAuthority,
   type ForgePayload,
+  type ForgeRepository,
 } from "./contracts";
 
-export interface ForgeNormalizationContext {
-  authority: ForgeFrozenAuthority;
+export interface ForgeObservationContext {
+  authority: Pick<ForgeRoutingAuthority, "provider" | "accountId" | "repository">;
   receivedAt: Date;
   /** Verified ingress message identity, stable across provider retries and recovery. */
   deliveryId?: string;
@@ -29,6 +33,9 @@ export interface ForgeNormalizationContext {
   appSlug?: string;
   /** Locally read, granted project slugs for legacy conversational designations. */
   projectSlugs?: string[];
+}
+export interface ForgeNormalizationContext extends ForgeObservationContext {
+  authority: ForgeRoutingAuthority;
 }
 export function object(value: JsonValue | undefined): JsonObject {
   return value != null && isJsonObject(value) ? value : {};
@@ -42,6 +49,25 @@ export function id(value: JsonValue | undefined): string {
     : typeof value === "string" && /^[1-9][0-9]*$/.test(value)
       ? value
       : "";
+}
+/** Provider-observed coordinates for normalization, not credential or routing authority. */
+export function forgeObservedRepository(
+  provider: ForgeProvider,
+  payload: JsonObject,
+  fallbackUrl: string,
+): ForgeRepository | null {
+  const raw = object(provider === "github" ? payload.repository : payload.project);
+  const repoId = id(raw.id) || (provider === "gitlab" ? id(payload.project_id) : "");
+  if (!repoId) return null;
+  const providerUrl = text(provider === "github" ? raw.html_url : raw.web_url);
+  const url = canonicalRepoUrl(providerUrl || fallbackUrl);
+  const parsed = forgeRepositorySchema.safeParse({
+    host: new URL(url).host,
+    id: repoId,
+    fullPath: parseGitLabRepoUrl(url).projectPath,
+    url,
+  });
+  return parsed.success ? parsed.data : null;
 }
 export function number(value: JsonValue | undefined): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
@@ -62,7 +88,7 @@ export function timestamp(value: JsonValue | undefined): string | null {
  * Per-push evidence every delivery copy of one branch push shares: the pusher id and, on
  * GitHub, the push time. GitLab sends no push time, and its message ids differ per hook.
  */
-export function forgePushEvidence(raw: JsonObject, context: ForgeNormalizationContext): string {
+export function forgePushEvidence(raw: JsonObject, context: ForgeObservationContext): string {
   return context.authority.provider === "github"
     ? JSON.stringify([id(object(raw.sender).id), timestamp(object(raw.repository).pushed_at) ?? ""])
     : JSON.stringify([id(object(raw.user).id) || id(raw.user_id)]);
@@ -196,21 +222,16 @@ export function forgeEventFields(
 }
 
 /** The hash excludes transport delivery ids, receipt time, authority revisions and wrapper metadata. */
-export function occurrence(
-  context: ForgeNormalizationContext,
+export function forgeOccurrenceContent(
+  context: ForgeObservationContext,
   input: ForgeNormalizedInput,
-): NormalizedOccurrence {
+) {
   const payload = forgePayloadSchema.parse({
     ...input.payload,
     ...(input.label ? { label: input.label } : {}),
   });
   const { authority } = context;
   const provider = authority.provider;
-  const identity = {
-    provider,
-    accountId: authority.accountId,
-    connectionKey: forgeConnectionKey(provider, authority.config),
-  };
   const target = "target" in payload ? payload.target : null;
   const command = "command" in payload ? payload.command : null;
   const machine = input.machine === true;
@@ -273,18 +294,20 @@ export function occurrence(
   if ("beforeSha" in hashPayload) delete hashPayload.beforeSha;
   // Persisted content identity stays independent of operation-correlation evidence.
   const hashActor = { providerUserId: input.actorId, isBot: bot, machine };
+  const eventClass: NormalizedOccurrence["eventClass"] = input.stateFact
+    ? "provider_state_fact"
+    : input.mutation
+      ? "input_mutation"
+      : "fresh";
   return {
-    ...identity,
+    provider,
+    accountId: authority.accountId,
     occurrenceId,
     payload,
     payloadHash: createHash("sha256")
       .update(JSON.stringify({ payload: hashPayload, actor: hashActor, type: eventType }))
       .digest("hex"),
-    eventClass: input.stateFact
-      ? "provider_state_fact"
-      : input.mutation
-        ? "input_mutation"
-        : "fresh",
+    eventClass,
     envelope,
     receivedAt: context.receivedAt,
     subjectKey,
@@ -296,6 +319,23 @@ export function occurrence(
         command !== null ||
         (payload.kind === "comment" && parseCommentAddressing(payload.body).length > 0)) &&
       !bot,
+  };
+}
+
+export function withForgeOccurrenceAuthority(
+  content: ReturnType<typeof forgeOccurrenceContent>,
+  authority: ForgeRoutingAuthority,
+): NormalizedOccurrence {
+  const identity = {
+    accountId: authority.accountId,
+    provider: authority.provider,
+    connectionKey: forgeConnectionKey(authority.provider, authority.config),
+  };
+  const { payload, conversationKey: conversation } = content;
+  const target = "target" in payload ? payload.target : null;
+  return {
+    ...content,
+    ...identity,
     authorityEvidence: authority,
     routingKeys: [
       {
@@ -317,6 +357,13 @@ export function occurrence(
     ],
   };
 }
+export function occurrence(
+  context: ForgeNormalizationContext,
+  input: ForgeNormalizedInput,
+): NormalizedOccurrence {
+  return withForgeOccurrenceAuthority(forgeOccurrenceContent(context, input), context.authority);
+}
+
 export function machineOccurrences(
   context: ForgeNormalizationContext,
   input: ForgeNormalizedInput,

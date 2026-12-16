@@ -51,6 +51,8 @@ import {
 export { externalCauseBlockedSql, externalBlockedWorkSql } from "./predicates";
 
 export interface ExternalGateOptions {
+  /** For multi-stage owners only the current operation's link can veto dispatch. */
+  scopedOwnerLink?: boolean;
   now?: Date;
   firstFailedAt?: Date | SQL<Date | null> | null;
   rowContext?: SQL<JsonObject | null>;
@@ -429,7 +431,7 @@ export function externalAdmissionObservationSql(
       ${causes.firstFailedAt}::text AS first_failed_at, ${causes.blockedAt}::text AS blocked_at,
       ${causes.resetAt}::text AS reset_at, coalesce(${causes.failureCount}, 0) AS failure_count,
       ${options.now ? sql`${options.now}::timestamptz` : sql`statement_timestamp()`}::text AS observed_at,
-      ${externalOwnerPendingSql(options.owner)} AS pending_unblock,
+      ${options.scopedOwnerLink && options.owner ? sql`EXISTS (SELECT 1 FROM external_failure_blocked_work retained WHERE retained.work_kind=${options.owner.workKind} AND retained.work_id=${options.owner.workId} AND retained.cause_id=${causes.id})` : externalOwnerPendingSql(options.owner)} AS pending_unblock,
       ${options.ownerPredicate ?? sql`true`} AS owner_valid,
       ${generations?.length ? sql.join(generations, sql` AND `) : sql`true`} AS generation_valid,
       ${repository} AS repository_witness,
@@ -475,7 +477,7 @@ export async function externalCauseGate(
       ${causes.firstFailedAt}::text AS first_failed_at, ${causes.blockedAt}::text AS blocked_at,
       ${causes.resetAt}::text AS reset_at, coalesce(${causes.failureCount}, 0) AS failure_count,
       ${options.now ? sql`${options.now}::timestamptz` : sql`statement_timestamp()`}::text AS observed_at,
-      ${externalOwnerPendingSql(options.owner)} AS pending_unblock,
+      ${options.scopedOwnerLink && options.owner ? sql`EXISTS (SELECT 1 FROM external_failure_blocked_work retained WHERE retained.work_kind=${options.owner.workKind} AND retained.work_id=${options.owner.workId} AND retained.cause_id=${causes.id})` : externalOwnerPendingSql(options.owner)} AS pending_unblock,
       ${options.ownerPredicate ?? sql`true`} AS owner_valid,
       ${generations?.length ? sql.join(generations, sql` AND `) : sql`true`} AS generation_valid,
       ${repository} AS repository_witness,

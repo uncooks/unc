@@ -5,6 +5,8 @@ import {
 } from "@/server/engine/chat-failure-copy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry } from "@/server/db/retry";
+import type { Tx } from "@/server/task-state/tx";
 import { describeLockContention } from "@/server/db/error";
 import { forgeHeldCredentialCurrentSql } from "./forge-due-sql";
 import { withProviderSendBinder, type ProviderSendBinder } from "./provider-send-binder";
@@ -261,6 +263,7 @@ function sameAdmissionKey(left: ExternalAdmission, right?: ExternalAdmission): b
   return !!right && externalCauseKeyIdentity(left.key) === externalCauseKeyIdentity(right.key);
 }
 export interface ForgeDueAttemptOptions {
+  pinnedInventory?: true;
   cache?: ExternalAttemptCache;
   leaseToken?: string;
   generation?: string | number;
@@ -355,20 +358,18 @@ async function operationAdmission(
   context.pending.set(request, preparing);
   return preparing;
 }
-/**
- * Marks the unit's recorded failure before an optional provider retry; `drop`
- * restores it when the unit commits a result that did not use the retry, so
- * the retry's failure never settles the unit.
- */
-export function forgeDueFailureMark(): { drop(): void } {
+/** Restore the exact provider evidence belonging to a selected fetch. */
+export function captureForgeDueEvidence() {
   const context = scope.getStore();
-  const before = context?.failure;
-  return {
-    drop() {
-      if (!context) return;
-      if (before) context.failure = before;
-      else delete context.failure;
-    },
+  const admission = context?.admission ?? null;
+  const failure = context?.failure;
+  const successes = new Map(context?.successes);
+  return () => {
+    if (!context) return;
+    context.admission = admission;
+    context.successes = new Map(successes);
+    if (failure) context.failure = failure;
+    else delete context.failure;
   };
 }
 
@@ -380,6 +381,7 @@ export async function forgeDueCall<T>(
   operation?: string,
   failure?: (value: T) => Error | null,
   credential?: { key: string; fingerprint: string },
+  binderSend = false,
 ): Promise<T> {
   const context = scope.getStore();
   const op = operation ?? (context ? descriptor(context.table).operation : undefined);
@@ -430,6 +432,14 @@ export async function forgeDueCall<T>(
     }
     return value;
   } catch (error) {
+    // The pinned union classifies disappearing children after a bound diagnostic read.
+    if (
+      binderSend &&
+      context?.attempt.pinnedInventory &&
+      error instanceof GitProviderError &&
+      (error.statusCode === 404 || error.errorClass === "not_found")
+    )
+      throw error;
     if (error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof ExternalAdmissionSupersededError) throw error;
     if (context && admission && error instanceof Error) {
@@ -528,6 +538,7 @@ export async function runForgeDueUnit(
               operation,
               undefined,
               resolvedCredentialIdentity(credential) ?? undefined,
+              true,
             );
           },
         };
@@ -934,6 +945,7 @@ export async function gateForgeDueDemand(
   credentialKeyOverride?: string,
   observed?: boolean,
   now?: Date,
+  required?: readonly string[],
 ): Promise<void> {
   if (observed === false) return;
   const d = descriptor(table);
@@ -946,7 +958,7 @@ export async function gateForgeDueDemand(
   const row = await owner(tx, d, id, now);
   if (!row || row.live || !(await lockPrefix(tx, d, row))) return;
   let admitted = false;
-  for (const operation of d.operations ?? [d.operation]) {
+  for (const operation of required ?? d.operations ?? [d.operation]) {
     if (table === "project_hook_cleanups" && !row.registration_id && operation !== d.operation)
       continue;
     const admission = await forgeDueAdmission(tx, table, id, now, operation, credentialKeyOverride);
@@ -1046,6 +1058,8 @@ type OptionalForgeRead<T> =
 
 interface OptionalForgeReadOptions {
   projectId?: string;
+  /** Retain the caller's authority until the independent cause write or clear commits. */
+  lockCurrent?: (tx: Tx) => Promise<void>;
 }
 
 /**
@@ -1077,14 +1091,31 @@ export async function forgeOptionalReadDetailed<T>(
         : null,
   });
   if (admission.blocked) return { status: "blocked" };
+  const { lockCurrent } = options;
+  // Retry only the database work. A healthy read with no prior cause skips settlement.
+  const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
+    lockCurrent
+      ? withDbRetry(() =>
+          db.transaction(async (tx) => {
+            await lockCurrent(tx);
+            return write(tx);
+          }),
+        )
+      : write(db);
+  let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
-    if (admission.observedFailure) await clearExternalFailureCause(db, admission);
+    if (admission.observedFailure) {
+      guardedSettlement = !!lockCurrent;
+      await settle((tx) => clearExternalFailureCause(tx, admission));
+    }
     return { status: "ok", data: result };
   } catch (error) {
-    if (error instanceof UnsentDispatchContentionError) throw error;
-    if (error instanceof Error)
-      await recordExternalFailure(db, externalFailureReport(admission, error));
+    // A local settlement refusal must propagate without becoming a provider failure.
+    if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
+    if (error instanceof Error) {
+      await settle((tx) => recordExternalFailure(tx, externalFailureReport(admission, error)));
+    }
     if (
       error instanceof ExternalCauseBlockedError ||
       error instanceof ExternalAdmissionSupersededError

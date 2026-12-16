@@ -1,3 +1,8 @@
+import {
+  lockPinnedPublication,
+  type PinnedFence,
+} from "@/server/engine/results/pinned-publication-fence";
+import { pinnedAction } from "@/server/engine/results/pinned-request";
 import "./repository-failure-hooks";
 import {
   repositoryScopeKey,
@@ -148,5 +153,54 @@ export async function onPullRequestReady(db: AppDb, input: PullRequestReadyInput
       taskId: input.taskId,
       prNumber: input.pullRequest.number,
     });
+  }
+}
+
+/** Optional and independent of core publication. Never consult scalar project automation. */
+export async function onPinnedRequestReady(
+  db: AppDb,
+  f: PinnedFence,
+  operationId: string,
+  number: number,
+) {
+  try {
+    const link = await db.transaction(async (tx) => {
+      const live = await lockPinnedPublication(tx, f);
+      if (!live.automation || !live.actor || live.mode !== "publish") return null;
+      const actor = await findLinkedForgeActor(
+        tx,
+        {
+          id: f.owner.projectId,
+          accountId: f.anchor.accountId,
+          repoUrl: f.anchor.repoUrl,
+          gitProvider: f.repository.provider,
+        },
+        { userId: live.actor },
+      );
+      if (!actor) return null;
+      const claim = {
+        projectId: f.owner.projectId,
+        repoUrl: f.anchor.repoUrl,
+        prNumber: number,
+        linkId: actor.id,
+      };
+      const inserted = await tx
+        .insert(gitReviewRequests)
+        .values(claim)
+        .onConflictDoNothing()
+        .returning();
+      return inserted.length ? actor : null;
+    });
+    if (link)
+      await pinnedAction(
+        db,
+        f,
+        { operationId, number, reviewLinkId: link.id },
+        "request_reviewers",
+        (p) => p.requestReviewers({ number, userId: link.accountId, login: link.login }),
+      );
+  } catch (error) {
+    if (error instanceof RuntimeIoInTransactionError) throw error;
+    console.warn("[git-review] pinned review skipped", { taskId: f.owner.taskId, number });
   }
 }

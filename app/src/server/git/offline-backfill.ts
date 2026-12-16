@@ -20,9 +20,10 @@ import {
   type Evidence,
   type Tx,
 } from "./backfill-evidence";
-import { checkPending, fence, frozenInventory } from "./backfill-fence";
+import { checkPending, fence, fenceForgeAdoption, frozenInventory } from "./backfill-fence";
 import { patProofExpired, planPat } from "./backfill-pat";
 import { digest, legacyOriginId, matchesClone } from "./legacy-authority";
+import { planForgeAdoption } from "./backfill-forge";
 import { planLegacyHook } from "./backfill-hook";
 
 const INVENTORY_VERSION = 2;
@@ -131,14 +132,16 @@ async function prepare(tx: Tx, evidence: Evidence) {
   requireEvidence(!moved || existing.length === expected.length, "partial remote set", projectId);
   for (const row of existing) {
     const wanted = expected.find((r) => r.id === row.id);
-    const { webhookSecret, createdAt, updatedAt } = row;
+    const { repositoryConflictRevision, ...checkpoint } = row;
+    const { webhookSecret, createdAt, updatedAt } = checkpoint;
     const clear =
       webhookSecret === null
         ? null
         : decryptAppSecret(aad("project_git_remotes", row.id), webhookSecret);
     requireEvidence(
       wanted &&
-        isDeepStrictEqual(row, { ...wanted, webhookSecret, createdAt, updatedAt }) &&
+        repositoryConflictRevision === null &&
+        isDeepStrictEqual(checkpoint, { ...wanted, webhookSecret, createdAt, updatedAt }) &&
         clear === (row.isDefault ? hook : null),
       "remote checkpoint mismatch",
       projectId,
@@ -217,6 +220,7 @@ async function checkpoint(tx: Tx, proof: Evidence) {
 type Run =
   | { mode: "preflight"; baseline?: string }
   | { mode: "verify"; baseline: string }
+  | { mode: "adopt-forge"; baseline: string; cutoverReady: boolean }
   | {
       mode: "apply";
       baseline: string;
@@ -225,71 +229,85 @@ type Run =
     };
 
 async function inspect(db: AppDb, manifest: ReturnType<typeof evidenceSchema.parse>, run: Run) {
-  const { mode } = run;
   return db.transaction(async (tx) => {
     await tx.execute(sql`set transaction isolation level repeatable read, read only`);
     await tx.execute(sql`set local time zone 'UTC'`);
-    await checkPending(tx);
-    const owners = await tx.select({ id: projects.id }).from(projects).orderBy(projects.id);
-    const proofs = new Map(manifest.projects.map((p) => [p.projectId, p]));
+    return inspectTransaction(tx, manifest, run);
+  });
+}
+
+async function inspectTransaction(
+  tx: Tx,
+  manifest: ReturnType<typeof evidenceSchema.parse>,
+  run: Run,
+) {
+  const { mode } = run;
+  await checkPending(tx);
+  const owners = await tx.select({ id: projects.id }).from(projects).orderBy(projects.id);
+  const proofs = new Map(manifest.projects.map((p) => [p.projectId, p]));
+  requireEvidence(
+    proofs.size === owners.length && proofs.size === manifest.projects.length,
+    "project inventory mismatch",
+    "database",
+  );
+  const checks = [];
+  for (const { id } of owners) {
+    const proof = proofs.get(id);
+    requireEvidence(proof, "missing project proof", id);
+    const { info: check } = await checkpoint(tx, proof);
+    requireEvidence(mode !== "preflight" || !check.moved, "destination not empty", id);
     requireEvidence(
-      proofs.size === owners.length && proofs.size === manifest.projects.length,
-      "project inventory mismatch",
-      "database",
+      (mode !== "verify" && mode !== "adopt-forge") || !check.needed || check.moved,
+      "missing checkpoint",
+      id,
     );
-    const checks = [];
-    for (const { id } of owners) {
-      const proof = proofs.get(id);
-      requireEvidence(proof, "missing project proof", id);
-      const { info: check } = await checkpoint(tx, proof);
-      requireEvidence(mode !== "preflight" || !check.moved, "destination not empty", id);
-      requireEvidence(mode !== "verify" || !check.needed || check.moved, "missing checkpoint", id);
-      checks.push({ ...check, proof });
-    }
-    const slots = await tx.select({ id: secrets.id }).from(secrets).where(sql`
+    checks.push({ ...check, proof });
+  }
+  const slots = await tx.select({ id: secrets.id }).from(secrets).where(sql`
   (${secrets.scope}='project' and ${secrets.name}=${SECRET_NAMES.gitToken})
   or (${secrets.scope}='account' and ${secrets.name}=${SECRET_NAMES.gitPatToken})`);
-    const integrations = await tx
-      .select({ id: accountIntegrations.id })
-      .from(accountIntegrations)
-      .where(eq(accountIntegrations.provider, "git_pat"));
-    const pats = checks.filter((c) => c.pat);
-    requireEvidence(
-      slots.length === pats.length &&
-        new Set(pats.map((c) => c.proof.current?.pat?.secretId)).size === slots.length &&
-        integrations.length === pats.filter((c) => c.moved).length,
-      "unexpected PAT slots or integrations",
-      "database",
-    );
-    const frozen = await frozenInventory(tx);
-    // Current health is not part of the immutable backup inventory.
-    const now = Date.now();
-    const expiredPatProjects = pats.flatMap(({ proof, projectId }) => {
-      const pat = proof.current?.pat;
-      return pat && patProofExpired(pat, now) ? [projectId] : [];
-    });
-    const integrityOnly = mode === "preflight" && run.baseline !== undefined;
-    const [expired] = expiredPatProjects;
-    requireEvidence(integrityOnly || expired === undefined, "PAT expired", expired ?? "database");
-    const expiredBotProjects = checks.flatMap(({ projectId, getBotExpiryBlocker }) => {
-      const reason = getBotExpiryBlocker?.(now);
-      if (!reason) return [];
-      requireEvidence(integrityOnly, reason, projectId);
-      return [projectId];
-    });
-    const report = {
-      expiredPatProjects,
-      expiredBotProjects,
-      baseline: digest([INVENTORY_VERSION, manifest, checks.map((c) => c.hash), frozen]),
-      inventoryVersion: INVENTORY_VERSION,
-      projects: checks.length,
-      pats: pats.length,
-      tasks: checks.reduce((n, c) => n + c.tasks, 0),
-      pins: checks.reduce((n, c) => n + c.pinned, 0),
-      remotes: checks.reduce((n, c) => n + c.remotes, 0),
-    };
-    return { checks, report };
+  const integrations = await tx
+    .select({ id: accountIntegrations.id })
+    .from(accountIntegrations)
+    .where(eq(accountIntegrations.provider, "git_pat"));
+  const pats = checks.filter((c) => c.pat);
+  requireEvidence(
+    slots.length === pats.length &&
+      new Set(pats.map((c) => c.proof.current?.pat?.secretId)).size === slots.length &&
+      integrations.length === pats.filter((c) => c.moved).length,
+    "unexpected PAT slots or integrations",
+    "database",
+  );
+  const adoption =
+    mode === "adopt-forge" ? await planForgeAdoption(tx, manifest.projects) : undefined;
+  const frozen = await frozenInventory(tx, adoption?.exclude);
+  // Current health is not part of the immutable backup inventory.
+  const now = Date.now();
+  const expiredPatProjects = pats.flatMap(({ proof, projectId }) => {
+    const pat = proof.current?.pat;
+    return pat && patProofExpired(pat, now) ? [projectId] : [];
   });
+  const integrityOnly = mode === "preflight" && run.baseline !== undefined;
+  const [expired] = expiredPatProjects;
+  requireEvidence(integrityOnly || expired === undefined, "PAT expired", expired ?? "database");
+  const expiredBotProjects = checks.flatMap(({ projectId, getBotExpiryBlocker }) => {
+    const reason = getBotExpiryBlocker?.(now);
+    if (!reason) return [];
+    requireEvidence(integrityOnly, reason, projectId);
+    return [projectId];
+  });
+  const report = {
+    expiredPatProjects,
+    expiredBotProjects,
+    baseline: digest([INVENTORY_VERSION, manifest, checks.map((c) => c.hash), frozen]),
+    inventoryVersion: INVENTORY_VERSION,
+    projects: checks.length,
+    pats: pats.length,
+    tasks: checks.reduce((n, c) => n + c.tasks, 0),
+    pins: checks.reduce((n, c) => n + c.pinned, 0),
+    remotes: checks.reduce((n, c) => n + c.remotes, 0),
+  };
+  return { checks, report, adoption };
 }
 
 /** Only for a stopped installation. No legacy process may resume after a checkpoint. */
@@ -317,6 +335,26 @@ export async function offlineBackfill(db: AppDb, input: unknown, run: Run) {
       "verification outside snapshot window",
       proof.projectId,
     );
+  }
+  if (run.mode === "adopt-forge") {
+    requireEvidence(run.cutoverReady, "cutover not acknowledged", "database");
+    return db.transaction(async (tx) => {
+      await fenceForgeAdoption(tx);
+      const { report, adoption } = await inspectTransaction(tx, manifest, run);
+      requireEvidence(
+        run.baseline === report.baseline && adoption,
+        "baseline mismatch",
+        "database",
+      );
+      await adoption.write();
+      const final = await inspectTransaction(tx, manifest, run);
+      requireEvidence(
+        final.adoption?.complete && final.report.baseline === run.baseline,
+        "Forge adoption verification mismatch",
+        "database",
+      );
+      return final.report;
+    });
   }
   const { checks, report } = await inspect(db, manifest, run);
   if (run.mode === "preflight" && run.baseline === undefined) return report;
