@@ -4783,6 +4783,10 @@ mod tests {
         assert!(artifacts_marker.exists());
     }
 
+    fn socket_command_id(qualifier: &str) -> String {
+        format!("01ARZ3NDEKTSV4RRFFQ69G5FAV:{qualifier}")
+    }
+
     struct SocketRepo {
         forge: crate::git_transport::test_forge::TestForge,
         binding: crate::repo::RepoBinding,
@@ -4845,7 +4849,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(self.access.as_object().unwrap().clone());
-            serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":id,"command":command})
+            serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":socket_command_id(id),"command":command})
         }
 
         fn message(&self, id: &str, command: serde_json::Value) -> ControlPlaneMessage {
@@ -4933,6 +4937,12 @@ mod tests {
             false,
         )
         .unwrap();
+        let source_commit =
+            crate::git_transport::test_forge::git(&source_worktree, &["rev-parse", "HEAD"]);
+        let source_session = Uuid::new_v4().to_string();
+        let attempt = Uuid::new_v4();
+        let spawn_id = socket_command_id("fork-across-reconnect");
+        let barrier_id = socket_command_id("after-retry");
         let mut git = repo.access.clone();
         git["worktree"] = serde_json::json!({
             "type":"Branch", "parentBranch":"source-branch", "branch":"destination",
@@ -4941,7 +4951,7 @@ mod tests {
         let spawn_command = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION,
             "kind": "command",
-            "commandId": "fork-across-reconnect",
+            "commandId": spawn_id,
             "command": {
                 "type": "SpawnAgent", "taskId": "1",
                 "agentId": "902",
@@ -4963,17 +4973,25 @@ mod tests {
                 "files": [],
                 "gitConfig": git,
                 "forkFrom": {
-                    "sessionId": "source-session",
+                    "sessionId": source_session,
                     "agentId": "901",
-                    "attemptId": "fork-capacity-attempt"
+                    "attemptId": attempt,
+                    "captureId": attempt
                 }
             }
         })
         .to_string();
         let transcript =
-            crate::adapter::claude_jsonl::jsonl_path_for(&source_worktree, "source-session");
+            crate::adapter::claude_jsonl::jsonl_path_for(&source_worktree, &source_session);
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(&transcript, "{}\n").unwrap();
+        let snapshot = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "sessionId": source_session, "cwd": source_worktree,
+                "message": {"role":"user", "content":"Continue the source checkout"}
+            })
+        );
+        std::fs::write(&transcript, &snapshot).unwrap();
 
         let launch = Arc::new(crate::blocking::DelayGate::default());
         let release = crate::blocking::ReleaseGateOnDrop(launch.clone());
@@ -5099,10 +5117,9 @@ mod tests {
             .expect("fork spawn never reserved agent 902");
             first.send(tungstenite::Message::Close(None)).await.unwrap();
 
-            let id = "fork-across-reconnect";
             let (fingerprint, first_waiter) = {
                 let cache = cache.lock().unwrap();
-                let (original, waiters) = &cache.inflight[id];
+                let (original, waiters) = &cache.inflight[&spawn_id];
                 assert_eq!(waiters.len(), 1);
                 (*original, waiters[0].clone())
             };
@@ -5137,7 +5154,7 @@ mod tests {
             fence_reader(&mut second).await;
             {
                 let cache = cache.lock().unwrap();
-                let (original, waiters) = &cache.inflight[id];
+                let (original, waiters) = &cache.inflight[&spawn_id];
                 assert_eq!(*original, fingerprint);
                 assert_eq!(waiters.len(), 1);
                 assert!(first_waiter.is_closed());
@@ -5173,12 +5190,12 @@ mod tests {
                     tungstenite::Message::Text(text) => {
                         let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                         match frame["kind"].as_str() {
-                            Some("commandAck") if frame["commandId"] == "after-retry" => {
+                            Some("commandAck") if frame["commandId"] == barrier_id => {
                                 assert!(barrier_sent);
                                 break;
                             }
                             Some("commandAck") => {
-                                assert_eq!(frame["commandId"], "fork-across-reconnect");
+                                assert_eq!(frame["commandId"], spawn_id);
                                 assert_eq!(frame["accepted"], true);
                                 ack_count += 1;
                             }
@@ -5193,7 +5210,7 @@ mod tests {
                             Some("signal") => {
                                 assert_eq!(frame["signal"]["type"], "ForkContextCaptured");
                                 assert_eq!(frame["signal"]["agentId"], "902");
-                                assert_eq!(frame["signal"]["attemptId"], "fork-capacity-attempt");
+                                assert_eq!(frame["signal"]["attemptId"], attempt.to_string());
                                 capture_count += 1;
                                 capture_id = Some(frame["signalId"].clone());
                             }
@@ -5217,7 +5234,7 @@ mod tests {
                     .expect("fork did not reach launch");
                     // Fence the retry on the destination's ordered command lane.
                     second.send(tungstenite::Message::Text(serde_json::json!({
-                        "v":wire::PROTOCOL_VERSION, "kind":"command", "commandId":"after-retry",
+                        "v":wire::PROTOCOL_VERSION, "kind":"command", "commandId":barrier_id,
                         "command":{"type":"WorktreeStatus", "agentId":"902"}
                     }).to_string().into())).await.unwrap();
                     barrier_sent = true;
@@ -5288,6 +5305,22 @@ mod tests {
         assert_eq!(reserved.spawn_incarnation_id, Some(incarnation));
         assert_eq!(reserved.state, crate::types::AgentState::Starting);
         assert!(matches.next().is_none());
+        // The pre-launch gate keeps the immutable capture live until cancellation.
+        let record = workdir
+            .path()
+            .join("repos/fork-captures/entries")
+            .join(format!("{attempt}.json"));
+        let capture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        assert_eq!(capture["capture_id"], attempt.to_string());
+        assert_eq!(capture["destination"], "902");
+        assert_eq!(capture["source_agent"], "901");
+        assert_eq!(capture["source_session"], source_session);
+        assert_eq!(capture["snapshot"], snapshot);
+        assert_eq!(capture["commit"], source_commit);
+        let pin = format!("refs/unc/fork-captures/{attempt}");
+        let bare = git2::Repository::open_bare(repo.layout.bare_path()).unwrap();
+        assert_eq!(bare.refname_to_id(&pin).unwrap().to_string(), source_commit);
         drop(cancel);
         drop(release);
         tokio::time::timeout(Duration::from_secs(10), completion.wait_for(|done| *done))
@@ -5551,7 +5584,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_repo_handler_ack_classifies_only_typed_fetch_rejections() {
-        use crate::git_transport::test_forge::Fault;
+        use crate::git_transport::test_forge::{Event, Fault};
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let workdir = tempfile::tempdir().unwrap();
         let root = workdir.path().join("repos");
@@ -5657,6 +5690,17 @@ mod tests {
             } else {
                 assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Transient));
                 assert!(ack.error.as_deref().unwrap().contains("deadline elapsed"));
+                assert!(matches!(
+                    &forge.events()[before..],
+                    [
+                        Event::Probe { status: 200, .. },
+                        ..,
+                        Event::Fault {
+                            fault: Fault::Hold,
+                            ..
+                        }
+                    ]
+                ));
                 assert_eq!(forge.hold_gate.entered(), 1);
                 forge.hold_gate.release();
                 forge.set_faults([]);
@@ -5679,7 +5723,7 @@ mod tests {
             serde_json::json!([{"substep":"origin_head","cause":"git_command_failed"}])
         );
 
-        let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"other","command":{"type":"ListBranchCommits","agentId":"1","repoUrl":"https://github.com/missing/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"1"},"branch":"main","baseBranch":"main"}})).unwrap();
+        let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":socket_command_id("other"),"command":{"type":"ListBranchCommits","agentId":"1","repoUrl":"https://github.com/missing/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"1"},"branch":"main","baseBranch":"main"}})).unwrap();
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
             .await
@@ -5781,7 +5825,7 @@ mod tests {
         // Missing agent ownership fails before issuing any fetch.
         let before = forge.events().len();
         let mut unknown = command;
-        unknown["agentId"] = "missing".into();
+        unknown["agentId"] = "2".into();
         let mut message = repo.message("refresh-unknown", unknown);
         message.command.open_secrets(&keys).unwrap();
         let ack = client
@@ -5794,15 +5838,20 @@ mod tests {
         assert_eq!(forge.events().len(), before);
         let mut cache = CommandResultCache::new();
         cache.insert(ack.command_id.clone(), [8; 32], ack);
-        let replay = serde_json::to_value(cache.get("refresh-unknown", &[8; 32]).unwrap()).unwrap();
+        let replay = serde_json::to_value(
+            cache
+                .get(&socket_command_id("refresh-unknown"), &[8; 32])
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(replay["errorClass"], "permanent");
 
         // A broken local Git probe has a dedicated class, including on replay.
         let index =
             crate::git_transport::test_forge::git(&worktree, &["rev-parse", "--git-path", "index"]);
         std::fs::write(worktree.join(index), b"invalid index").unwrap();
-        for (agent_id, class) in [("1", Some("worktree_git_failed")), ("missing", None)] {
-            let command_id = format!("status-{agent_id}");
+        for (agent_id, class) in [("1", Some("worktree_git_failed")), ("2", None)] {
+            let command_id = socket_command_id(&format!("status-{agent_id}"));
             let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":command_id,"command":{"type":"WorktreeStatus","agentId":agent_id}})).unwrap();
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
