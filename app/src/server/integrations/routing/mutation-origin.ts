@@ -30,7 +30,7 @@ export async function readForgeMutationOrigin(
   inbox: Pick<Mutation, "eventClass" | "subjectKey">,
   authority: ForgeRemoteAuthority,
   preferredProjectId?: string | null,
-  includePending = true,
+  eligiblePending?: ReadonlySet<string>,
 ): Promise<string | { refused: string } | null> {
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
   const resolved = await readForgeRoutingSubject(tx, authority, inbox.subjectKey);
@@ -71,7 +71,7 @@ export async function readForgeMutationOrigin(
     const prior = forgeRoutingEvidenceSchema.safeParse(row.accessTarget.frozen);
     if (prior.success) {
       if (
-        includePending &&
+        eligiblePending?.has(projectId) &&
         row.status !== "settled" &&
         sameForgeRoutingRepository(prior.data.authority, authority) &&
         !("refused" in (await checkFrozenForgeDestination(tx, prior.data, { projectId })))
@@ -109,14 +109,7 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   if (inbox.eventClass !== "input_mutation" || !inbox.subjectKey) return null;
   const remote = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget?.frozen);
   if (remote.success) {
-    const origin = await readForgeMutationOrigin(
-      tx,
-      inbox,
-      remote.data.authority,
-      remote.data.routing.createProjectId,
-      // Pending originals inform first bind only; a worker cannot redirect a frozen attempt.
-      false,
-    );
+    const origin = await readForgeMutationOrigin(tx, inbox, remote.data.authority);
     if (origin && typeof origin !== "string") throw new RoutingRefusal(origin.refused);
     return origin;
   }

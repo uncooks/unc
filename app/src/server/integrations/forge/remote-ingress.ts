@@ -320,7 +320,13 @@ async function freezeRouting(
   let { createProjectId, projectRefusal } = overflow
     ? { createProjectId: null, projectRefusal: "too_many_forge_destinations" }
     : await selectCreationProject(tx, occurrence, source, designation, eligibleProjectIds);
-  const original = await readForgeMutationOrigin(tx, occurrence, source, createProjectId);
+  const original = await readForgeMutationOrigin(
+    tx,
+    occurrence,
+    source,
+    createProjectId,
+    owner || ownerRefusal ? undefined : eligibleProjectIds,
+  );
   if (original && typeof original !== "string") {
     createProjectId = null;
     ownerRefusal = original.refused;

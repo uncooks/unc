@@ -1016,8 +1016,10 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (
       remoteRoutingEvidence(inbox) &&
       ((canonical && "refused" in canonical) ||
-        canonical?.taskId !== owner?.id ||
-        (owner && owner.projectId !== delivery.createProjectId))
+        // Conversation ownership selects the provisional destination; only a
+        // committed comment subject authorizes a mutation of the task itself.
+        (owner && canonical?.taskId !== owner.id) ||
+        (canonical && canonical.task.projectId !== delivery.createProjectId))
     )
       throw new RoutingRefusal(
         canonical && "refused" in canonical ? canonical.refused : "owner_changed",

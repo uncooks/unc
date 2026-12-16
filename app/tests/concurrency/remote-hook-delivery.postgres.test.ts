@@ -747,6 +747,7 @@ describePostgres("remote webhook transport", () => {
     const repoUrl = "https://github.com/org/shared";
     const origin = new URL(repoUrl).origin;
     const repoId = "100";
+    const gitlabSecret = "whsec_" + Buffer.alloc(32, 9).toString("base64");
     const directSecret = "signed-direct-test-secret";
     const headSha = "f".repeat(40);
     const baseBranch = "release/pr-base";
@@ -831,33 +832,37 @@ describePostgres("remote webhook transport", () => {
         const value =
           op.type === "verifyGitPatRepository"
             ? {
-                gitProvider: "github",
+                gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                  ? "gitlab"
+                  : "github",
                 repoId,
-                repoUrl,
+                repoUrl: command.repoUrl,
                 owner: { userId: String(actor.id), login: actor.login, email: null },
                 expiresAt: null,
                 membershipExpiresAt: null,
               }
-            : op.type === "getCollaboratorPermission"
-              ? {
-                  permission: "write",
-                  userId: String(actor.id),
-                }
-              : op.type === "getPullRequestTarget"
+            : op.type === "getMemberAccessLevel"
+              ? { accessLevel: 40 }
+              : op.type === "getCollaboratorPermission"
                 ? {
-                    id: "987",
-                    number: op.number,
-                    state: "open",
-                    webUrl: `${command.repoUrl}/pull/${op.number}`,
-                    mergeable: true,
-                    targetBranch: baseBranch,
-                    headBranch,
-                    headSha: readHeadSha,
-                    headRepository: { id: readRepoId, fullPath },
-                    mergeCommitSha: null,
-                    mergedAt: null,
+                    permission: "write",
+                    userId: String(actor.id),
                   }
-                : null;
+                : op.type === "getPullRequestTarget"
+                  ? {
+                      id: "987",
+                      number: op.number,
+                      state: "open",
+                      webUrl: `${command.repoUrl}/pull/${op.number}`,
+                      mergeable: true,
+                      targetBranch: baseBranch,
+                      headBranch,
+                      headSha: readHeadSha,
+                      headRepository: { id: readRepoId, fullPath },
+                      mergeCommitSha: null,
+                      mergedAt: null,
+                    }
+                  : null;
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
@@ -928,13 +933,13 @@ describePostgres("remote webhook transport", () => {
       const { integrationId } = await createGitPat(first.db, {
         accountId,
         actorUserId: userId,
-        gitProvider: "github",
-        repoUrls: [repoUrl],
+        gitProvider: row.target.provider,
+        repoUrls: [row.target.repoUrl],
         token: await sealTestSecret(
           first.db,
           accountId,
           "direct-test-pat",
-          gitTokenBinding(origin),
+          gitTokenBinding(row.target.origin),
         ),
         access: { mode: "selected_projects", projectIds: [projectId] },
       });
@@ -1003,7 +1008,7 @@ describePostgres("remote webhook transport", () => {
           defaultBranch: `trunk-${projectId}`,
           webhookSecret: encryptAppSecret(
             { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
-            directSecret,
+            row.target.provider === "github" ? directSecret : gitlabSecret,
           ),
           webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
         })
@@ -1052,11 +1057,11 @@ describePostgres("remote webhook transport", () => {
               runtimeId,
               runtimeRouting: "runtime",
               trigger: {
-                provider: "github",
-                eventTypes: [`github.${event}`],
+                provider: frozen.provider,
+                eventTypes: [`${frozen.provider}.${event}`],
                 authorityConfig: {
                   ...frozen.config,
-                  repository: { host: "github.com", id: row.target.forgeRepoId },
+                  repository: { host: new URL(row.target.origin).host, id: row.target.forgeRepoId },
                 },
                 conditions: [{ path: "event.command.intent", op: "eq", value: "implement" }],
               },
@@ -1159,10 +1164,74 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
+    function signedGitlab(url: string, id: string, event: string, payload: JsonObject) {
+      const body = JSON.stringify(payload);
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", Buffer.from(gitlabSecret.slice(6), "base64"))
+        .update(`${id}.${timestamp}.${body}`)
+        .digest("base64");
+      return new Request(url, {
+        method: "POST",
+        body,
+        headers: {
+          "x-gitlab-event": event,
+          "webhook-id": id,
+          "webhook-timestamp": timestamp,
+          "webhook-signature": `v1,${signature}`,
+        },
+      });
+    }
+
+    it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
+      const row = await remote("a", "ra", "shared", "gitlab");
+      await first.db.insert(credentialAccounts).values({
+        id: "gitlab-writer",
+        userId,
+        accountId: String(actor.id),
+        providerId: "gitlab",
+        forgeLogin: actor.login,
+      });
+      await installPat(row);
+      await activate(row);
+      const note = (id: number) =>
+        signedDirect(
+          row,
+          String(id),
+          {
+            object_kind: "note",
+            project: { id: 100, web_url: row.target.repoUrl },
+            user: { id: actor.id, username: actor.login },
+            issue: { iid: 10, title: "Issue" },
+            object_attributes: {
+              action: "create",
+              noteable_type: "Issue",
+              author_id: actor.id,
+              id,
+              note: "@unc implement note " + String(id),
+              created_at: revisionTime,
+            },
+          },
+          "Note Hook",
+        );
+      await failAfterInboxInsert(async () => {
+        expect((await note(91)).status).toBe(500);
+      });
+      expect(await deliveries()).toEqual([]);
+      await recover("91");
+      await processPending();
+      expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
+      expect((await note(92)).status).toBe(200);
+      await processPending();
+      expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
+      expect(await first.db.$count(tasks)).toBe(1);
+    });
+
     function signedDirect(row: Remote, id: string, payload: JsonObject, event = "issue_comment") {
       const { projectId, remoteId } = row.target;
       return receiveRemoteWebhook(
-        signed(row.url, directSecret, id, event, payload),
+        row.target.provider === "github"
+          ? signed(row.url, directSecret, id, event, payload)
+          : signedGitlab(row.url, id, event, payload),
         { kind: "remote", projectId, remoteId },
         {
           db: first.db,
@@ -2680,6 +2749,77 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    async function directAttempt(row: Remote, id: string, raw: JsonObject) {
+      const known = new Set((await deliveries()).map((d) => d.id));
+      expect((await signedDirect(row, id, raw)).status).toBe(200);
+      const added = (await deliveries()).filter((d) => !known.has(d.id));
+      expect(added).toHaveLength(1);
+      return must(added[0], id);
+    }
+
+    it.each(["late", "existing", "control"])(
+      "stages retraction at an eligible conversation owner (%s)",
+      async (mode) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const create = async () => {
+          const root = await directAttempt(b, "root", comment(55, 500, "@unc b implement root"));
+          await settleDestinationCopy(root.id, first.db, "created", null);
+        };
+        if (mode === "existing") await create();
+        const raw = comment(55, 501, "@unc a implement followup");
+        const original = await directAttempt(a, "second", raw);
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, original.inboxId));
+        expect(inbox?.accessTarget.frozen).toMatchObject({
+          routing: {
+            destinations: expect.arrayContaining([
+              expect.objectContaining({ anchor: expect.objectContaining({ projectId: "b" }) }),
+            ]),
+          },
+        });
+        if (mode !== "existing") {
+          expect(original.createProjectId).toBe("a");
+          await create();
+        }
+        if (mode !== "control") {
+          const deletion = await directAttempt(a, "deleted", {
+            ...raw,
+            action: "deleted",
+            comment: {
+              id: 501,
+              body: "@unc a implement followup",
+              updated_at: "2026-10-20T10:01:00.000Z",
+              user: actor,
+            },
+          });
+          expect(deletion.createProjectId).toBe("b");
+          await settleDestinationCopy(
+            deletion.id,
+            first.db,
+            "followup",
+            "staged_awaiting_original",
+          );
+          expect(
+            (await first.db.select().from(integrationSubjects)).find((s) => s.tombstone),
+          ).toMatchObject({ winningContent: { stagingAuthority: { projectId: "b" } } });
+          await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
+          expect(await first.db.$count(taskInputMailbox)).toBe(0);
+        } else {
+          await processStagedForgeDelivery(first.db, original.id);
+          expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+            { deliveryId: original.id },
+          ]);
+        }
+        expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
+      },
+    );
+
     function destinationCopies(b: Remote) {
       return async (projectId: "a" | "b", key: string, payload: JsonObject) => {
         const existing = new Set((await deliveries()).map(({ id }) => id));
@@ -2707,9 +2847,14 @@ describePostgres("remote webhook transport", () => {
       return result;
     }
 
-    it.each(["a", "b"] as const)(
-      "stages each signed retraction before its delayed original (%s retracts first)",
-      async (firstDestination) => {
+    it.each([
+      ["a", false],
+      ["b", false],
+      ["a", true],
+      ["b", true],
+    ] as const)(
+      "stages each signed retraction before routing (%s retracts first, other queued: %s)",
+      async (firstDestination, queued) => {
         const { b } = await splitCredentials();
         const send = destinationCopies(b);
         const secondDestination = firstDestination === "a" ? "b" : "a";
@@ -2720,6 +2865,7 @@ describePostgres("remote webhook transport", () => {
           action: "deleted",
           comment: { id: 990, body, updated_at: "2026-10-20T10:01:00.000Z", user: actor },
         };
+        const early = queued ? await send(secondDestination, "delayed-original", raw) : null;
         const firstDelete = await send(firstDestination, "retraction", retraction);
         await settleDestinationCopy(
           firstDelete.id,
@@ -2740,10 +2886,10 @@ describePostgres("remote webhook transport", () => {
         expect(await aliases()).toEqual([]);
         expect(await first.db.select().from(tasks)).toEqual([]);
 
-        const secondOriginal = await send(secondDestination, "delayed-original", raw);
+        const secondOriginal = early ?? (await send(secondDestination, "delayed-original", raw));
         const firstOriginal = await send(firstDestination, "delayed-original", raw);
-        await settleDestinationCopy(secondOriginal.id, second.db, "ignored", "tombstoned");
         await settleDestinationCopy(firstOriginal.id, first.db, "ignored", "tombstoned");
+        await settleDestinationCopy(secondOriginal.id, second.db, "ignored", "tombstoned");
         expect(await deliveries()).toHaveLength(4);
         expect(await first.db.select().from(integrationSubjects)).toMatchObject([
           { taskId: null, canonicalDeliveryId: null, tombstone: true },
@@ -2775,6 +2921,7 @@ describePostgres("remote webhook transport", () => {
           };
         }
 
+        const copy = await send(other, "original", raw);
         const foreignEdit = await send(
           other,
           "newest-foreign-edit",
@@ -2802,7 +2949,6 @@ describePostgres("remote webhook transport", () => {
         expect(await aliases()).toEqual([]);
         expect(await first.db.select().from(tasks)).toEqual([]);
 
-        const copy = await send(other, "original", raw);
         const original = await send(winner, "original", raw);
         const created = await settleDestinationCopy(original.id, first.db, "created", null);
         const task = await assertCreated(winner === "a" ? a : b);
