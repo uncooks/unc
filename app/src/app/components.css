@@ -3250,6 +3250,11 @@ a.chat-child-transition:hover strong {
     text-wrap: pretty;
     overflow-wrap: anywhere;
   }
+  /* A header action's open tooltip stamps `data-popup-open` on it, and the
+     app-wide open-trigger tint would wash out a primary action's fill. */
+  .ref-header .btn-primary[data-popup-open] {
+    background: color-mix(in oklab, var(--primary) 80%, transparent);
+  }
   /* Touch has no hover to reach Escape or a backdrop by; a mouse has both. */
   .ref-header .ref-header-close-touch {
     display: none;

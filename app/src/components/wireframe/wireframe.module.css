@@ -7,6 +7,9 @@
   min-height: 0;
   color: var(--t1);
 }
+.editor:focus {
+  outline: none;
+}
 .body {
   display: grid;
   grid-template-columns: var(--wireframe-sidebar-width) minmax(0, 1fr) 200px;
