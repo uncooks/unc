@@ -1143,6 +1143,67 @@ async fn github_merge_classifies_base_branch_race_from_its_refusal() {
     }
 }
 #[tokio::test]
+async fn merge_bound_status_and_put_survive_path_replacement() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let (root, request) = if github {
+            ("/repos/o/r", "/repositories/17/pulls/2")
+        } else {
+            (
+                "/api/v4/projects/g%2Fp",
+                "/api/v4/projects/17/merge_requests/2",
+            )
+        };
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let path_replaced = changed.clone();
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let updated = merged.clone();
+        use std::sync::atomic::Ordering::SeqCst;
+        let (t, task) = fake(provider, move |event| {
+            match (event.method.as_str(), event.uri.as_str()) {
+                ("GET", path) if path == root => {
+                    response(200, json!({"id":if path_replaced.load(SeqCst){18}else{17}}))
+                }
+                ("GET", "/api/v4/projects/17/repository/branches/main") => {
+                    response(200, json!({"commit":{"id":"a".repeat(40)}}))
+                }
+                ("GET", path)
+                    if path == request
+                        || path == format!("{request}?with_merge_status_recheck=true") =>
+                {
+                    path_replaced.store(true, SeqCst);
+                    let mut data = pull();
+                    if updated.load(SeqCst) {
+                        data["state"] = json!("merged");
+                        data["merge_commit_sha"] = json!("c".repeat(40));
+                        data["merged_at"] = json!("2026-01-01T00:00:00Z");
+                    }
+                    response(200, data)
+                }
+                ("PUT", path) if path == format!("{request}/merge") => {
+                    assert!(path_replaced.load(SeqCst));
+                    assert!(!updated.swap(true, SeqCst));
+                    response(200, json!({"merged":true,"sha":"c".repeat(40)}))
+                }
+                _ => panic!("unbound request {}", event.uri),
+            }
+        })
+        .await;
+        let mut op = merge_op("main");
+        op["expectedRepositoryId"] = json!("17");
+        let value = if github {
+            gh(&t, op).await
+        } else {
+            gl(&t, op).await
+        }
+        .unwrap();
+        assert_eq!(value["state"], "merged");
+        assert!(merged.load(SeqCst));
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn merge_refuses_to_send_into_a_retargeted_base() {
     for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
         let (t, task, events) = recorded(provider, |e| {

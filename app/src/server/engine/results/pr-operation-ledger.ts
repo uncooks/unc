@@ -359,7 +359,7 @@ export async function pinnedEvidence(
       ? { kind: "recover", operation: row }
       : blocked;
   }
-  if (live.task.codeTarget) return blocked;
+  if ("terminal" in o || live.task.codeTarget) return blocked;
   const logicalHost = legacyGitlabHost(r.provider, r.repoUrl, r.host);
   let legacyJournal = false;
   const rows = await tx
@@ -539,21 +539,34 @@ export async function settlePinnedRequest(
         throw new PinnedGoalOwnerRefusal(live.mode);
       if (live.mode === "cleanup") return;
     } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
-    const row = await operationForCall(tx, f.anchor, f.owner, operation.id);
-    const ev = row.prEvidence;
-    if (
-      !ev ||
-      row.ownerKey !== pinnedKey("possible", row.id) ||
-      (ev.request &&
-        (ev.request.id !== request.id ||
-          ev.request.number !== request.number ||
-          ev.request.url !== request.url))
-    )
-      throw new Error("Publication identity changed");
-    if (ev.request) return;
-    await tx
-      .update(forgeSelfOperations)
-      .set({ prEvidence: { ...ev, request, completedAt: new Date().toISOString() } })
-      .where(eq(forgeSelfOperations.id, row.id));
+    await settleJournalProof(tx, f, operation.id, pr);
   });
+}
+
+/** Also used by terminal owners inside their receipt or cleanup transaction. */
+export async function settleJournalProof(
+  tx: Tx,
+  f: PinnedFence,
+  id: string,
+  pr: CreatePullRequestResult,
+) {
+  const request = prRequestIdentity(pr, f.repository.forgeRepoId);
+  if (!request?.id) throw new Error("Missing request evidence");
+  const row = await operationForCall(tx, f.anchor, f.owner, id);
+  const ev = row.prEvidence;
+  if (
+    !ev ||
+    (row.ownerKey !== pinnedKey("possible", row.id) &&
+      !(row.ownerKey === pinnedKey("adopt", row.id) && ev.request)) ||
+    (ev.request &&
+      (ev.request.id !== request.id ||
+        ev.request.number !== request.number ||
+        ev.request.url !== request.url))
+  )
+    throw new Error("Publication identity changed");
+  if (ev.request) return;
+  await tx
+    .update(forgeSelfOperations)
+    .set({ prEvidence: { ...ev, request, completedAt: new Date().toISOString() } })
+    .where(eq(forgeSelfOperations.id, row.id));
 }

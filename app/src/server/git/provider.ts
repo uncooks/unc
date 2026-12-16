@@ -474,11 +474,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     const forgeCapability =
       this.snapshot.remote && !this.snapshot.ciRead ? remoteForgeReadCapability(op) : undefined;
     const operationCapability = forgeCapability ?? providerOperationCapability(op);
-    const requiredCapabilities = this.snapshot.baseProvision
-      ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
-      : this.snapshot.setupActor?.branchEdit
-        ? ["settings-branch-proof-v1"]
-        : undefined;
+    const requiredCapabilities =
+      this.snapshot.publication && op.type === "mergePullRequest"
+        ? [PINNED_PUBLICATION_CAPABILITY, "pinned-merge-v1"]
+        : this.snapshot.baseProvision
+          ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
+          : this.snapshot.setupActor?.branchEdit
+            ? ["settings-branch-proof-v1"]
+            : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
@@ -933,7 +936,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       input,
     );
   }
-  getPullRequestStatus(ref: Types.PullRequestRef) {
+  getPullRequestStatus(ref: Types.PullRequestRef & Types.ForgeOperationOptions) {
     return this.run(
       {
         type: "getPullRequest",
@@ -948,6 +951,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     return this.run(
       {
         type: "mergePullRequest",
+        ...(this.snapshot.publication ? { expectedRepositoryId: this.expectedRepositoryId() } : {}),
         number: input.number,
         expectedHeadSha: input.expectedHeadSha,
         expectedBaseBranch: input.expectedBaseBranch,
@@ -2212,11 +2216,15 @@ const pinnedPolicy = defineDispatchPolicy(
       command.repoUrl !== new URL(effectiveGitRepoUrl(anchor.repoUrl)).href ||
       command.token.kid !== kid ||
       (anchor.slot && anchor.slot.kid !== kid) ||
-      (ref
-        ? lease?.owner.kind !== "effect" ||
-          lease.owner.id !== ref.id ||
-          lease.owner.leaseToken !== ref.leaseToken
-        : !!lease)
+      (call.owner.producer.kind === "member" && call.owner.producer.claim !== null
+        ? lease?.owner.kind !== "member_merge" ||
+          lease.owner.id !== call.owner.producer.commandId ||
+          lease.owner.claimToken !== call.owner.producer.claim
+        : ref
+          ? lease?.owner.kind !== "effect" ||
+            lease.owner.id !== ref.id ||
+            lease.owner.leaseToken !== ref.leaseToken
+          : !!lease)
     )
       throw new CoverageChangedError();
     const witness = { sent: false };

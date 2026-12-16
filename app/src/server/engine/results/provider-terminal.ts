@@ -1,3 +1,6 @@
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { taskRepositoryIdentity, readTaskExecutionRepository } from "@/server/git/task-repository";
+import { isDeepStrictEqual } from "node:util";
 import { bindCleanupCloseReceipt, cleanupWitnessMatches } from "./pr-cleanup";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
@@ -13,10 +16,7 @@ import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
-import {
-  assertLockedTaskExecutionRepository,
-  type PinnedExecutionRepository,
-} from "@/server/git/task-repository";
+import { type PinnedExecutionRepository } from "@/server/git/task-repository";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
@@ -161,6 +161,8 @@ interface ProviderTerminalIngressOptions {
   /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
   assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
   archiveTaskPin?: {
+    memberCommandId?: string;
+    request?: import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"];
     repository: PinnedExecutionRepository;
     assertRequestEvidence: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
   };
@@ -171,21 +173,25 @@ async function lockPinnedArchiveProject(
   tx: Tx,
   input: ProviderTerminalIngressInput,
   pin: PinnedExecutionRepository,
+  memberCommandId?: string,
 ) {
   const { exactTaskId, repository } = input;
   if (
     !exactTaskId ||
     exactTaskId !== pin.taskWitness?.id ||
-    !input.participantUserId ||
+    (!memberCommandId && !input.participantUserId) ||
     input.eventKind !== "pull_request_merged" ||
     input.cleanupOnly ||
-    !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`) ||
+    (memberCommandId
+      ? input.deliveryId !== providerStatusDeliveryId(memberCommandId)
+      : !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`)) ||
     input.projectId !== pin.ref.projectId ||
     input.provider !== pin.verifiedOwner.provider ||
     repository?.forgeRepoId !== pin.verifiedOwner.repositoryId ||
     repository.host !== new URL(pin.verifiedOwner.forgeOrigin).host
   )
     throw new McpToolError("provider terminal archive repository changed; retry");
+  await lockRemoteCoverage(tx, pin.ref.accountId);
   const project = await lockProjectRow(tx, input.projectId, "no key update");
   if (!project || project.accountId !== pin.ref.accountId)
     throw new McpToolError("provider terminal archive project changed; retry");
@@ -514,7 +520,7 @@ export async function ingestInTransaction(
 ): Promise<ProviderTerminalIngressResult> {
   const archive = options?.archiveTaskPin;
   const identity = archive
-    ? await lockPinnedArchiveProject(tx, input, archive.repository)
+    ? await lockPinnedArchiveProject(tx, input, archive.repository, archive.memberCommandId)
     : await revalidateProviderTerminalRepository(tx, input);
   const payload = parseProviderEventPayload(input.eventKind, input.eventPayload);
   const deliveryId = deliveryIdSchema.parse(input.deliveryId);
@@ -670,7 +676,13 @@ export async function ingestInTransaction(
   if (archive) {
     if (!archiveTask || archiveTask.projectId !== input.projectId)
       throw new McpToolError("provider terminal archive task changed; retry");
-    await assertLockedTaskExecutionRepository(tx, archiveTask, archive.repository);
+    if (
+      !isDeepStrictEqual(
+        taskRepositoryIdentity(await readTaskExecutionRepository(tx, archiveTask)),
+        taskRepositoryIdentity(archive.repository),
+      )
+    )
+      throw new McpToolError("Terminal repository changed");
     await archive.assertRequestEvidence(tx, archiveTask);
   }
 
@@ -739,9 +751,20 @@ export async function ingestInTransaction(
       resolution: "unmatched",
     };
   }
-  // Pinned Archive explicitly closes the task.
+  const pinnedArchive = archive && {
+    ...(archive.memberCommandId ? { memberCommandId: archive.memberCommandId } : {}),
+    ...(archive.request ? { request: archive.request } : {}),
+    remoteId: archive.repository.ref.remoteId,
+    accountId: archive.repository.ref.accountId,
+    repository: {
+      repoUrl: archive.repository.repoUrl,
+      verifiedOwner: archive.repository.verifiedOwner,
+    },
+  };
+
+  // Only explicit Archive overrides the optional conversation checkpoint.
   if (
-    !archive &&
+    (!archive || archive.memberCommandId) &&
     input.eventKind === "pull_request_merged" &&
     task?.executionPolicy.retention === "conversation" &&
     task.resultRequirement === "optional" &&
@@ -796,7 +819,11 @@ export async function ingestInTransaction(
       };
     }
     const intents = preallocateEffectIntents([
-      { kind: "provider_merge_reconcile", target: id, payload: { mode: "receipt", receiptId: id } },
+      {
+        kind: "provider_merge_reconcile",
+        target: id,
+        payload: { mode: "receipt", receiptId: id, ...(pinnedArchive ? { pinnedArchive } : {}) },
+      },
     ]);
     const [reconcileIntent] = intents;
     if (!reconcileIntent) throw new Error("provider reconcile intent is missing");
@@ -854,15 +881,6 @@ export async function ingestInTransaction(
           payload,
         })
       : null;
-  const pinnedArchive = archive && {
-    remoteId: archive.repository.ref.remoteId,
-    accountId: archive.repository.ref.accountId,
-    repository: {
-      repoUrl: archive.repository.repoUrl,
-      verifiedOwner: archive.repository.verifiedOwner,
-    },
-  };
-
   const terminalIdentity = {
     heldTask: task,
     participantUserId: input.participantUserId,

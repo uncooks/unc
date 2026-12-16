@@ -2132,7 +2132,7 @@ export async function exactDesignationCurrent(db: AppDbOrTx, input: PublicationV
         eq(taskEffects.target, pub.attemptId),
       ),
     );
-  if (!effect || effect.state !== "succeeded") return false;
+  if (effect?.state !== "succeeded") return false;
   const payload = parsePayload(effect);
   if (
     payload.resultId !== pub.resultId ||

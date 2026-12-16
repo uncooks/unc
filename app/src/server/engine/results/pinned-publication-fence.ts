@@ -1,3 +1,5 @@
+import { taskVisibleToUserSql } from "@/server/db/task-visibility";
+import { resultMemberMergeCommands, resultAttemptPublications } from "@/server/db/schema";
 import { linkedRequestNumber } from "./linked-request";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -57,6 +59,27 @@ const publication = source.extend({
 const pinnedOwnerSchema = z.union([
   publication,
   source.extend({
+    terminal: z.literal(true),
+    producer: z.discriminatedUnion("kind", [
+      z.strictObject({
+        kind: z.literal("archive"),
+        actor: z.string(),
+        effect: z.null(),
+        journalId: z.uuid().nullable(),
+        number: z.number().int().positive().nullable(),
+      }),
+      z.strictObject({
+        kind: z.literal("member"),
+        effect: lease,
+        commandId: z.string(),
+        claim: z.string().nullable(),
+        number: z.number().int().positive(),
+        sha: z.string(),
+        requestId: z.string(),
+      }),
+    ]),
+  }),
+  source.extend({
     producer: z.strictObject({ kind: z.literal("cleanup"), effect: lease }),
     operationId: z.uuid(),
   }),
@@ -112,7 +135,11 @@ export async function preparePinnedFence(db: AppDb, input: PinnedOwner) {
   };
 }
 
-async function lockPinnedBranch(tx: Tx, anchor: RemoteAnchor, branch: string) {
+export async function lockPinnedBranch(
+  tx: Tx,
+  anchor: Pick<RemoteAnchor, "provider" | "repoUrl" | "forgeRepoId">,
+  branch: string,
+) {
   const key = JSON.stringify([
     anchor.provider,
     new URL(anchor.repoUrl).host,
@@ -183,8 +210,8 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     !task ||
     task.remoteId !== remote.id ||
     task.projectId !== o.projectId ||
-    (task.codeTarget && o.producer.kind !== "result") ||
-    task.baseBranch !== o.baseBranch ||
+    (task.codeTarget && !("terminal" in o) && o.producer.kind !== "result") ||
+    (!("operationId" in o) && o.producer.kind !== "archive" && task.baseBranch !== o.baseBranch) ||
     task.deliveryCode !== "required" ||
     !state ||
     state.cycle !== o.cycle
@@ -196,6 +223,75 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   const effect = held?.outcome === "applied" ? held.effect : null;
   if (ref && (!effect || effect.taskId !== task.id || effect.originCycle !== o.cycle))
     return refuse();
+  if ("terminal" in o) {
+    const producer = o.producer;
+    if (
+      task.codeTarget &&
+      (task.codeTarget.branch !== o.headBranch ||
+        (await linkedRequestNumber(tx, task, anchor)) !== producer.number)
+    )
+      return refuse();
+    if (producer.kind === "archive") {
+      if (
+        state.phase === "closed" ||
+        (!producer.journalId && !task.codeTarget) ||
+        (producer.journalId && task.codeTarget)
+      )
+        return refuse();
+      const [visible] = await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.id, o.taskId), taskVisibleToUserSql(producer.actor)));
+      if (!visible) return refuse();
+      if (producer.journalId) {
+        const row = await operationForCall(tx, anchor, o, producer.journalId);
+        if (
+          (row.prEvidence?.request?.number ?? null) !== producer.number ||
+          (!row.prEvidence?.request && row.ownerKey !== pinnedKey("possible", row.id))
+        )
+          return refuse();
+      }
+    } else {
+      if (effect?.effectKind !== "result_member_merge" || effect.target !== producer.commandId)
+        return refuse();
+      const [owner] = await tx
+        .select({ command: resultMemberMergeCommands, pub: resultAttemptPublications })
+        .from(resultMemberMergeCommands)
+        .innerJoin(
+          resultAttemptPublications,
+          eq(resultAttemptPublications.id, resultMemberMergeCommands.resultPublicationId),
+        )
+        .where(eq(resultMemberMergeCommands.id, producer.commandId))
+        .for("share");
+      if (!owner) return refuse();
+      const { command: c, pub } = owner;
+      if (
+        c.taskId !== task.id ||
+        c.cycle !== o.cycle ||
+        c.projectId !== task.projectId ||
+        c.attemptId !== pub.attemptId ||
+        c.resultId !== pub.resultId ||
+        pub.taskId !== task.id ||
+        pub.provider !== anchor.provider ||
+        pub.providerPullRequestId !== producer.requestId ||
+        pub.providerPullRequestNumber !== producer.number ||
+        pub.submittedHeadSha !== producer.sha ||
+        pub.headBranch !== o.headBranch ||
+        pub.baseBranch !== o.baseBranch ||
+        c.provider !== anchor.provider ||
+        c.branch !== o.headBranch ||
+        c.submittedHeadSha !== producer.sha ||
+        c.prNumber !== producer.number ||
+        (producer.claim !== null
+          ? c.claimToken !== producer.claim || c.state !== "pending"
+          : c.state !== "reconciling" && c.providerMutationState === "not_started")
+      )
+        return refuse();
+      const { exactDesignationCurrent } = await import("./publication");
+      if (!(await exactDesignationCurrent(tx, c))) return refuse();
+    }
+    return { task, automation: false, mode: producer.kind, actor: null };
+  }
   const automation = applicableForgeAutomation(remote.forgeAutomation, {
     provider: anchor.provider,
     repositoryId: anchor.forgeRepoId,
@@ -434,6 +530,32 @@ export async function validatePinnedCall(
     throw new PinnedGoalOwnerRefusal("defer_goal_owner");
   if (!("expectedRepositoryId" in op) || op.expectedRepositoryId !== anchor.forgeRepoId)
     return refuse();
+  if ("terminal" in o) {
+    const p = o.producer;
+    if (p.kind === "member") {
+      if (
+        call.operationId ||
+        call.number !== p.number ||
+        !(
+          op.type === "getPullRequest" ||
+          (op.type === "mergePullRequest" &&
+            p.claim !== null &&
+            op.expectedHeadSha === p.sha &&
+            op.expectedBaseBranch === o.baseBranch)
+        ) ||
+        op.number !== p.number
+      )
+        return refuse();
+      return;
+    }
+    if (call.operationId !== (p.journalId ?? undefined)) return refuse();
+    if (!p.journalId) {
+      if (op.type !== "getPullRequest" || op.number !== p.number || call.number !== p.number)
+        return refuse();
+      return;
+    }
+    if (!["getPullRequest", "readForgeItem", "listForgeItems"].includes(op.type)) return refuse();
+  }
   if (live.task.codeTarget) {
     if (
       !("linkedNumber" in live) ||

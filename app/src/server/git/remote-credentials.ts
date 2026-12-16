@@ -280,7 +280,7 @@ function provider(
     },
     {
       ...(options?.kind === "forge" ? options.readOptions : {}),
-      readOnly: publication ? publication.owner.producer.kind === "cleanup" : !selected?.recipe,
+      readOnly: publication ? publication.owner.producer.kind === "archive" : !selected?.recipe,
       historicalRead,
     },
   );
@@ -294,6 +294,8 @@ export function pinnedProvider(
   RuntimeGitProvider,
   | "findPullRequests"
   | "getPullRequestStatus"
+  | "mergePullRequest"
+  | "updatePullRequest"
   | "recoverBranch"
   | "readForgeItem"
   | "createPullRequest"

@@ -107,6 +107,8 @@ pub const GITLAB_CI_PROOF: &str = "gitlab-ci-proof-v2";
 pub const SETTINGS_BRANCH_PROOF_CAPABILITY: &str = "settings-branch-proof-v1";
 pub const REPOSITORY_EDITOR_READS_CAPABILITY: &str = "repository-editor-reads-v1";
 pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
+pub const PINNED_MERGE_CAPABILITY: &str = "pinned-merge-v1";
+pub const PINNED_LINEAGE_CAPABILITY: &str = "pinned-lineage-v1";
 pub const PINNED_PUBLICATION_CAPABILITY: &str = "pinned-publication-v1";
 pub const REPOSITORY_BOUND_HOOKS_CAPABILITY: &str = "repository-bound-hooks-v1";
 pub const REPOSITORY_BOUND_BRANCHES_CAPABILITY: &str = "repository-bound-branches-v1";
@@ -1040,6 +1042,8 @@ impl WsClient {
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
                     PINNED_PUBLICATION_CAPABILITY.to_owned(),
+                    PINNED_MERGE_CAPABILITY.to_owned(),
+                    PINNED_LINEAGE_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
                     "pinned_push_v1".to_owned(),
@@ -3366,6 +3370,8 @@ mod tests {
                     SPAWN_CONTINUE_INPUT_CAPABILITY,
                     REPOSITORY_BOUND_READS_CAPABILITY,
                     PINNED_PUBLICATION_CAPABILITY,
+                    PINNED_MERGE_CAPABILITY,
+                    PINNED_LINEAGE_CAPABILITY,
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
                     "pinned_push_v1",

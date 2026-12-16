@@ -66,7 +66,7 @@ export async function pinnedAction<T>(
       workKind:
         name === "request_reviewers"
           ? "forge_review_request:request_reviewers"
-          : "forge_publish:" + name,
+          : (f.owner.producer.kind === "member" ? "forge_merge:" : "forge_publish:") + name,
     },
     {
       projectId: a.projectId,
@@ -125,7 +125,7 @@ function valid(f: PinnedFence, pr: CreatePullRequestResult) {
   );
 }
 
-async function inspect(
+export async function inspect(
   db: AppDb,
   f: PinnedFence,
   expected: { id?: string; number: number; url: string; operationId?: string },
@@ -146,7 +146,7 @@ async function inspect(
     : null;
 }
 
-async function recover(db: AppDb, f: PinnedFence, operationId: string) {
+export async function recover(db: AppDb, f: PinnedFence, operationId: string) {
   const candidates = await pinnedAction(db, f, { operationId }, "findPullRequests", (p) =>
     p.recoverBranch(f.owner.headBranch),
   );

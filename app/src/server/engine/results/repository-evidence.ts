@@ -7,7 +7,9 @@ import type { RepoRuntimeDispatchOptions } from "@/server/engine/repo-runtime";
 import type { AppDb } from "@/server/db/client";
 import type { agents, tasks } from "@/server/db/schema";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
-import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
+import type { ExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "@/server/engine/repo-fetch";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import type { GitProvider, PullRequestStatus } from "@/server/git/provider-types";
@@ -156,7 +158,8 @@ export async function inspectRepositoryMergeLineage(input: {
   agent: Pick<typeof agents.$inferSelect, "id" | "taskId" | "runtimeId"> | null;
   agentId: number | null;
   repository: VerifiedGitRepository;
-  credential: ResolvedGitCredential;
+  credential: ResolvedGitCredential | ExecutionFetchCredential;
+  selected?: PinnedExecutionRepository;
   submittedSha: string;
   acceptedHeadSha: string;
   mergeSha: string;
@@ -187,8 +190,28 @@ export async function inspectRepositoryMergeLineage(input: {
     REPOSITORY_EVIDENCE_UNAVAILABLE,
     "fetch_repo",
     input.context,
-    () =>
-      sendTaskFetchRepo(
+    () => {
+      if ("witness" in input.credential) {
+        if (!input.selected) throw new RepositoryEvidenceStageAbortedError();
+        return sendPinnedTaskFetchRepo(
+          input.db,
+          target,
+          {
+            agentId: String(input.agentId ?? "repository"),
+            repository: input.repository,
+            selected: input.selected,
+            credential: input.credential,
+            requestHead: { number: input.context.prNumber, sha: input.acceptedHeadSha },
+            deferReconcile: true,
+          },
+          {
+            lockOwners: input.lockOwners,
+            nonWaiting: input.nonWaiting,
+            timeoutMs: REPOSITORY_EVIDENCE_TIMEOUT_MS,
+          },
+        );
+      }
+      return sendTaskFetchRepo(
         input.db,
         target,
         {
@@ -201,7 +224,8 @@ export async function inspectRepositoryMergeLineage(input: {
           nonWaiting: input.nonWaiting,
           lockOwners: input.lockOwners,
         },
-      ),
+      );
+    },
   );
   if (input.beforeStage && !(await input.beforeStage("inspect_merge_lineage"))) {
     throw new RepositoryEvidenceStageAbortedError();
@@ -223,6 +247,8 @@ export async function inspectRepositoryMergeLineage(input: {
         }),
         {
           timeoutMs: 5_000,
+          pinnedRepository: input.selected,
+          executionFetchCredential: "witness" in input.credential ? input.credential : undefined,
           nonWaiting: input.nonWaiting,
 
           lockOwners: input.lockOwners,

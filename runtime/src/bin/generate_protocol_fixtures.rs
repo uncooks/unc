@@ -572,6 +572,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             number: 7,
         },
         MergePullRequest {
+            expected_repository_id: None,
             number: 7,
             expected_head_sha: "a".repeat(40),
             expected_base_branch: "main".into(),

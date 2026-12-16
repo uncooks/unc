@@ -9141,6 +9141,7 @@ impl RuntimeEngine {
                 Ok(None)
             }
             Command::FetchRepo {
+                request_head,
                 agent_id: _,
                 repo_url,
                 verified_owner,
@@ -9161,11 +9162,19 @@ impl RuntimeEngine {
                 let deadline = deadline_ms.map(crate::git_transport::FetchDeadline::from_unix_ms);
                 let fetch = move || {
                     let resolved = selected.resolve()?;
-                    transport.fetch(
-                        &resolved.bare().descriptor_path(),
-                        branch.as_deref(),
-                        deadline,
-                    )
+                    let bare = resolved.bare();
+                    let path = bare.descriptor_path();
+                    let warnings = transport.fetch(&path, branch.as_deref(), deadline)?;
+                    if let Some((number, sha)) = request_head {
+                        transport.ensure_request_head(
+                            &path,
+                            verified_owner.provider,
+                            number,
+                            &sha,
+                            deadline,
+                        )?;
+                    }
+                    Ok(warnings)
                 };
                 let warnings = if let Some(deadline) = deadline {
                     self.repo_locks
@@ -29373,6 +29382,7 @@ esac
         git(&work, &["push", "-q", origin_str, "main"]);
         engine
             .handle_command(Command::FetchRepo {
+                request_head: None,
                 deadline_ms: None,
                 branch: None,
                 agent_id: agent_id.clone(),
@@ -29566,6 +29576,7 @@ esac
         // A URL with no clone on disk names the missing path.
         let missing = engine
             .handle_command(Command::FetchRepo {
+                request_head: None,
                 deadline_ms: None,
                 branch: None,
                 agent_id,
