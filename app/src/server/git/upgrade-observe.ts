@@ -419,10 +419,20 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
 // may earn credit; replaced replies can still add a veto before handoff.
 async function settle(
   tx: Tx,
-  { p, o, run, uses, watched }: Reservation,
+  { p, o, run, uses, watched, base: reservedBase }: Reservation,
   result: Awaited<ReturnType<typeof collect>>,
 ) {
   await serializeUpgrade(tx);
+  // An accounted refusal has neither observations to merge nor evidence to
+  // credit. Retire only this waiter even while inventory locks are unavailable.
+  if (result.accounted && !result.complete && result.rows.length === 0) {
+    const c = await checkpoint(tx, reservedBase);
+    const pending = c.pending.find((s) => s.id === p.id && s.attempt === p.attempt);
+    if (!pending || c.run !== run) return;
+    c.pending = c.pending.filter((s) => s !== pending);
+    await saveCheckpoint(tx, c);
+    return;
+  }
   const base = await checkUpgrade(tx);
   const c = await checkpoint(tx, base);
   const live = await observerInventory(tx, true);

@@ -4471,6 +4471,9 @@ describePostgres("project remote storage", () => {
         .mockImplementation(() => Promise.resolve(now));
       const blocker = await env.session("socket-blocker");
       let blocked = false;
+      const acquired = Promise.withResolvers<boolean>();
+      const release = Promise.withResolvers<boolean>();
+      let holding: Promise<void> | undefined;
       const target = stall === "checkpoint" || stall === "contention" ? "gitlabBotCoverage" : stall;
       const replica = await activationReplica(
         {},
@@ -4479,11 +4482,13 @@ describePostgres("project remote storage", () => {
         async (op, dispatch) => {
           if (blocked || op.type !== target) return dispatch();
           if (stall === "contention") {
-            return blocker.db.transaction(async (tx) => {
+            holding = blocker.db.transaction(async (tx) => {
               await tx.execute(sql`lock table project_git_remotes in share update exclusive mode`);
-              blocked = true;
-              await dispatch();
+              acquired.resolve(true);
+              await release.promise;
             });
+            blocked = await Promise.race([acquired.promise, holding.then(() => false)]);
+            return dispatch();
           }
           const { operation } = await blocker.db.transaction(async (tx) => {
             if (stall === "checkpoint") await serializeUpgrade(tx);
@@ -4500,7 +4505,17 @@ describePostgres("project remote storage", () => {
       );
       try {
         replica.setRule(false);
-        await replica.scan(start);
+        try {
+          await replica.scan(start);
+          if (stall === "contention") {
+            const held = await db.transaction((tx) => checkpoint(tx, baseline));
+            expect(held.pending).toEqual([]);
+            now = startAt + 275000;
+          }
+        } finally {
+          release.resolve(true);
+          await holding;
+        }
         if (stall === "lost ACK") {
           expect(replica.ops.map((o) => o.type)).toEqual([
             "gitlabBotIdentity",
