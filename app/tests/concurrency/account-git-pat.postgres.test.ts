@@ -3938,7 +3938,7 @@ describePostgres("account Git PAT authority races", () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();
     const a = await f.attempt();
-    const next = "b".repeat(40);
+    const next = later;
     f.hooks.advance = next;
     await machine().committed(f.taskId);
     await machine().drain();
@@ -3948,6 +3948,44 @@ describePostgres("account Git PAT authority races", () => {
       { attemptId: a.attemptId, submittedHeadSha: sha },
     ]);
     expect((await f.db.select().from(heads)).map((r) => r.headSha)).toContain(next);
+    f.hooks.advance = sha;
+    f.hooks.readSha = later;
+    await machine().drain();
+    expect(await f.pr()).toMatchObject({ headSha: sha });
+    f.hooks.readSha = sha;
+    f.hooks.merged = true;
+    await machine().drain();
+    expect(
+      await writer.query(
+        "select event_payload->>'terminalHeadSha' as sha from provider_event_receipts where task_id=$1",
+        [f.taskId],
+      ),
+    ).toEqual([{ sha }]);
+  });
+
+  it("pinned CI machine rearms an owned request merged at an advanced head", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.attempt();
+    f.hooks.advance = later;
+    f.hooks.merged = true;
+    await machine().committed(f.taskId);
+    await machine().drain();
+    expect(await f.pr()).toMatchObject({ headSha: later });
+    f.hooks.readSha = later;
+    await machine().drain();
+    expect(
+      await writer.query(
+        "select event_payload->>'terminalHeadSha' as sha from provider_event_receipts where task_id=$1",
+        [f.taskId],
+      ),
+    ).toEqual([{ sha: later }]);
+    expect(await f.db.select().from(resultAttemptPublications)).toMatchObject([
+      { submittedHeadSha: sha },
+    ]);
+    expect(
+      await writer.query("select id from result_reviews where decision='provider_merge'"),
+    ).toEqual([]);
   });
   it.each(["queued", "mailbox", "mailbox-after-pass", "unproved"] as const)(
     "pinned CI machine transfers restored scalar %s exclusively",

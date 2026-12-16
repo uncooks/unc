@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
 import {
   integrationInbox as inbox,
@@ -63,7 +63,11 @@ export async function insertMachineWork(
     return { delivery, created: true };
   }
   const [old] = await tx
-    .select({ delivery: deliveries, hash: inbox.payloadHash })
+    .select({
+      delivery: deliveries,
+      hash: inbox.payloadHash,
+      advanced: sql<boolean>`(${inbox.accessTarget}#>>'{frozen,status}') = 'advanced'`,
+    })
     .from(inbox)
     .innerJoin(deliveries, eq(deliveries.inboxId, inbox.id))
     .where(
@@ -76,5 +80,5 @@ export async function insertMachineWork(
     )
     .for("update");
   if (!old || old.hash !== payloadHash) throw Error("Machine occurrence conflict");
-  return { delivery: old.delivery, created: false };
+  return { delivery: old.delivery, created: false, advanced: old.advanced };
 }

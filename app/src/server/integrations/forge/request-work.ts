@@ -44,7 +44,7 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     )
   )
     return false;
-  const { delivery, created } = await insertMachineWork(tx, {
+  const { delivery, created, advanced } = await insertMachineWork(tx, {
     connectionKey: REQUEST_KEY,
     taskId: r.taskId,
     accountId: owner.pin.accountId,
@@ -53,10 +53,13 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     payload: r,
     evidence: { status: "checking" },
   });
-  if (!created && urgent && delivery.status === "pending") {
+  if (
+    !created &&
+    ((urgent && delivery.status === "pending") || (advanced && delivery.status === "settled"))
+  ) {
     await tx
       .update(work)
-      .set({ dueAt: await dueWorkTime(tx) })
+      .set({ status: "pending", settledAt: null, decision: null, dueAt: await dueWorkTime(tx) })
       .where(eq(work.id, delivery.id));
     await tx
       .update(inbox)
@@ -141,7 +144,7 @@ export async function pollRequest(db: AppDb, id: string) {
             : status.mergeable
               ? "mergeable"
               : "conflict";
-      if (advanced && artifact && !owner.linked && status.state === "open") {
+      if (advanced && artifact && !owner.linked) {
         await updateWebhookArtifactInTransaction(
           tx,
           artifact,
@@ -153,6 +156,13 @@ export async function pollRequest(db: AppDb, id: string) {
           undefined,
           source,
         );
+        // Retire this head only with durable work for the adopted head. A merge
+        // between polls needs a new exact request fence, never S's designation.
+        const sha = status.headSha.toLowerCase();
+        const moved = await lockedCiTask(tx, r.taskId, sha);
+        const next =
+          moved && requestsFor(moved, sha, r.base).find((v) => v.artifactId === artifact.id);
+        if (!next || !(await armRequest(tx, next, true))) throw new CoverageChangedError();
       }
       let core, terminal;
       if (!advanced && status.state !== "open") {
