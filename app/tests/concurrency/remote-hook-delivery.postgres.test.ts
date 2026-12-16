@@ -1709,8 +1709,74 @@ describePostgres("remote webhook transport", () => {
       ]);
     });
 
-    it.each(["open", "reopen", "unrelated epoch"] as const)(
-      "drains resolver mail without Run as: %s",
+    async function confirmReopenCheckout(taskId: string, head: string) {
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      const { activeAgentsSignal, TEST_STREAM_EPOCH } = await import("../helpers/runtime-signal");
+      const { installActiveAgentsSnapshot } = await import("@/server/runtime/state-stream-order");
+      const authority = must(authorityForRuntime(runtimeId), "runtime");
+      const connectionId = authority.connectionId;
+      await first.db.transaction((tx) =>
+        installActiveAgentsSnapshot(tx, authority, activeAgentsSignal([], connectionId)),
+      );
+      const agent = must(
+        (await first.db.select().from(agents).where(eq(agents.taskId, taskId)))[0],
+        "reopened agent",
+      );
+      const identity = {
+        agentId: String(agent.id),
+        executionGeneration: agent.executionGeneration,
+        spawnIncarnationId: must(agent.turnIncarnationId, "reopened incarnation"),
+        streamEpoch: TEST_STREAM_EPOCH,
+        turnEpoch: 0,
+      };
+      const context = () =>
+        testSignalContext({
+          runtimeId,
+          sessionAuthority: authority,
+          connectionId,
+          signalId: randomUUID(),
+          deferReceiptEffects: true,
+        });
+      const readTask = async () =>
+        (await first.db.select().from(tasks).where(eq(tasks.id, taskId)))[0];
+      expect((await readTask())?.codeTargetAdoptFromSha).toBe(headSha);
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          ...identity,
+          type: "AgentSpawned",
+          stateSequence: 1,
+          pid: 42,
+          worktreePath: agent.worktreePath,
+          checkedOutHeadSha: head,
+        }),
+        context(),
+      );
+      expect(await readTask()).toMatchObject({
+        codeTargetAdoptFromSha: null,
+        codeTargetRemoteHeadSha: head,
+        codeTargetEpoch: 1,
+      });
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          ...identity,
+          type: "AgentStateChanged",
+          stateSequence: 2,
+          state: { newState: "idle" },
+        }),
+        context(),
+      );
+    }
+
+    const resolverMailScenarios = [
+      "open",
+      "reopen",
+      "checkout before drain",
+      "checkout before dispatch",
+      "different checkout",
+      "unrelated epoch",
+    ] as const;
+    it.each(resolverMailScenarios)(
+      "drains resolver mail without Run as through checkout: %s",
       async (mode) => {
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b, taskId, artifactId, revisionId } = await preparePinnedPrOwner(
@@ -1819,6 +1885,7 @@ describePostgres("remote webhook transport", () => {
           expect(edited[0]?.deliveryId).not.toBe(original.deliveryId);
           expect(edited[0]?.payload).toContain("edited text");
         }
+        if (mode === "checkout before drain") await confirmReopenCheckout(taskId, headSha);
         const before = operations.length;
         await drainStagedHead();
         const mail = await first.db
@@ -1832,10 +1899,16 @@ describePostgres("remote webhook transport", () => {
         ).toHaveLength(mode === "open" ? 1 : 2);
         if (mode === "unrelated epoch")
           await first.db.update(tasks).set({ codeTargetEpoch: 2 }).where(eq(tasks.id, taskId));
-        await first.db
-          .update(agents)
-          .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
-          .where(eq(agents.taskId, taskId));
+        if (mode === "checkout before dispatch" || mode === "different checkout") {
+          await confirmReopenCheckout(
+            taskId,
+            mode === "different checkout" ? "e".repeat(40) : headSha,
+          );
+        } else if (mode !== "checkout before drain")
+          await first.db
+            .update(agents)
+            .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+            .where(eq(agents.taskId, taskId));
         await first.db
           .update(taskEffects)
           .set({ state: "succeeded" })
@@ -1845,7 +1918,7 @@ describePostgres("remote webhook transport", () => {
             throwOnDirectFailure: true,
           }),
         );
-        if (mode === "unrelated epoch") {
+        if (mode === "unrelated epoch" || mode === "different checkout") {
           expect(inputFrames).toHaveLength(0);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
         } else {

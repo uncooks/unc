@@ -297,7 +297,9 @@ export async function resolveCodeOwnership(
       retained.epoch === latest.codeTargetEpoch &&
       retained.branch === target?.branch &&
       retained.head === latest.headSha &&
-      retained.head === task.codeTargetAdoptFromSha &&
+      // AgentSpawned replaces the pending adoption marker with the actual
+      // checkout head. A cleared marker alone is not checkout evidence.
+      retained.head === (task.codeTargetAdoptFromSha ?? task.codeTargetRemoteHeadSha) &&
       retained.head === (task.codeTargetRemoteHeadSha ?? target.initialHeadSha) &&
       retained.number === input.pullRequestNumber &&
       relevantArtifacts.some(
