@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import type { JsonValue } from "@/lib/json-value";
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
@@ -33,8 +34,13 @@ import {
 import {
   handoffStagedForgeRepositoryFact,
   hasPendingForgeRepositoryFacts,
-  stageForgeRepositoryFact,
 } from "@/server/integrations/forge/state-facts";
+import { cancelStagedForgeRepositoryFactsForDeletion } from "@/server/integrations/forge/staged-repository-facts";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
+import { createForgeOccurrenceEnricher } from "@/server/integrations/forge/enrich";
+import type { ForgeRoutingClientFactory } from "@/server/integrations/forge/client";
+import { createPrReconcileJob } from "@/server/scheduler/due-work-jobs";
+import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
 import {
   readAuthoritativeCiReadiness,
   readRemoteAuthoritativeCiReadiness,
@@ -53,7 +59,10 @@ import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ing
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { publishLoopRevision } from "@/server/integrations/routing/loop-publication";
 import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import {
+  createIntegrationDeliveryJob,
+  processIntegrationDelivery,
+} from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
@@ -246,6 +255,21 @@ describePostgres("project remote storage", () => {
     await env.destroy();
   });
 
+  async function seedRemoteAdmin() {
+    const id = "remote-admin";
+    await first.db
+      .insert(users)
+      .values({ id, name: "Remote admin", email: "remote-admin@example.test" });
+    await first.db.insert(members).values({
+      id: "remote-admin-member",
+      organizationId: owner.accountId,
+      userId: id,
+      createdAt: new Date(),
+      role: "admin",
+    });
+    return id;
+  }
+
   it("releases abandoned history after actual worktree cleanup without a user cleanup command", async () => {
     const fixture = await seedProjectFixture(first);
     const { db } = first;
@@ -367,7 +391,55 @@ describePostgres("project remote storage", () => {
       createProjectId: b.projectId,
       owner: null,
     };
-    // A disconnected B still has an immutable destination in A's unsettled native receipt.
+    const userId = await seedRemoteAdmin();
+    const now = new Date();
+    const caller = (session: PostgresSession) =>
+      projectRemotesRouter.createCaller({
+        db: session.db,
+        session: {
+          session: {
+            id: "remote-settings-test",
+            userId,
+            expiresAt: new Date(now.getTime() + 86_400_000),
+            token: "test",
+            createdAt: now,
+            updatedAt: now,
+            activeOrganizationId: owner.accountId,
+          },
+          user: {
+            id: userId,
+            name: "Remote admin",
+            email: "remote-admin@example.test",
+            emailVerified: true,
+            image: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+    const admin = caller(first);
+    const input = async (r: typeof a) => {
+      const ref = { accountId: r.accountId, projectId: r.projectId };
+      return { ...ref, remoteId: r.id, version: (await admin.get(ref)).version };
+    };
+    // A suspended activation must disconnect even with no credential to use.
+    await db
+      .update(projectGitRemotes)
+      .set({
+        forgeAutomation: {
+          runtimeId: null,
+          implementWorkflowId: "implement",
+          converseWorkflowId: "converse",
+          runAsUserId: userId,
+          provider: "github",
+          connectionKey: "github_app:witness",
+          host: "github.com",
+          repositoryId: "42",
+        },
+      })
+      .where(eq(projectGitRemotes.id, b.id));
+
+    // The intake attachment and the selected destination share one unsettled native receipt.
     await first.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,installation_fanout)
       values('app-receipt','installation','17','same-delivery',repeat('a',64),'pull_request','failed','{"version":1}')`);
     await first.query(
@@ -385,21 +457,23 @@ describePostgres("project remote storage", () => {
         }),
       ],
     );
-    const blockers = () =>
-      db.transaction(async (tx) => {
-        await lockRemoteCoverage(tx, owner.accountId);
-        const settings = await lockRemoteSettings(tx, b);
-        return removalBlockers(tx, settings, b);
-      });
-    expect(await blockers()).toContainEqual(expect.stringMatching(/installation target admission/));
-    await db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, c.accountId);
-      const settings = await lockRemoteSettings(tx, c);
-      expect(await removalBlockers(tx, settings, c)).toEqual([]);
-      await retireProjectRemote(tx, c, "retiring");
-      await retireProjectRemote(tx, c, "retired");
+    expect((await admin.removalPreflight(await input(b))).blockers).toContainEqual(
+      expect.stringMatching(/Disconnect Forge/),
+    );
+    const connected = await admin.forgeAutomation({ ...anchor(b), accountId: b.accountId });
+    const disconnected = await admin.disconnectForgeAutomation({
+      ...anchor(b),
+      accountId: b.accountId,
+      expectedEpoch: connected.status.epoch,
     });
-    await db.transaction(async (tx) => {
+    expect(disconnected.epoch).not.toBe(connected.status.epoch);
+    expect(await readProjectRemote(db, b)).toMatchObject({ forgeAutomation: null });
+    const removeB = await input(b);
+    await expect(admin.remove(removeB)).rejects.toThrow(/installation target admission/);
+    const removeC = await input(c);
+    const remover = await env.session("removal across handoff");
+    const removeAcrossHandoff = caller(remover);
+    const denied = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, a.accountId);
       await tx.execute(sql`update webhook_installation_targets set outcome='admitted', completed_at=date_trunc('milliseconds', now())
         where receipt_id='app-receipt'`);
@@ -412,96 +486,253 @@ describePostgres("project remote storage", () => {
       const id = must(inserted.rows[0], "frozen route inbox was not inserted").id;
       await tx.execute(sql`insert into integration_inbox_deliveries(account_id,inbox_id,create_project_id,destination_project_id)
         values (${a.accountId},${id},${b.projectId},${b.projectId})`);
+      const removal = removeAcrossHandoff.remove(removeB);
+      const outcome = Promise.allSettled([removal]);
+      expect(await env.waitUntilBlocked(remover, { operation: removal })).toContain(first.pid);
+      return { outcome };
     });
-    expect(await blockers()).toEqual([expect.stringMatching(/forge delivery/)]);
-    await first.query(
-      "update integration_inbox_deliveries set status='settled',decision='ignored'",
-    );
-    expect(await blockers()).toEqual([]);
+    const [postHandoff] = await denied.outcome;
+    if (postHandoff.status !== "rejected") throw new Error("Removal bypassed the handoff");
+    expect(postHandoff.reason).toMatchObject({ code: "PRECONDITION_FAILED" });
+    if (!(postHandoff.reason instanceof Error)) throw new Error("Missing removal error");
+    expect(postHandoff.reason.message).toMatch(/forge delivery/);
+    expect(await readProjectRemote(db, b)).toMatchObject({ state: "attached" });
+    expect((await admin.removalPreflight(await input(a))).blockers).toEqual([
+      expect.stringMatching(/forge delivery/),
+    ]);
+    const outstanding = await db.select().from(integrationInboxDeliveries);
+    expect(outstanding).toHaveLength(1);
+    expect((await admin.remove(removeC)).retirement).toMatchObject({ kind: "settled" });
+    expect(await readProjectRemote(db, c)).toMatchObject({ state: "retired" });
+    expect(await db.select().from(integrationInboxDeliveries)).toEqual(outstanding);
+    await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, owner.accountId);
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({ status: "settled", decision: "ignored" })
+        .where(eq(integrationInboxDeliveries.id, must(outstanding[0], "frozen delivery").id));
+    });
+    expect((await admin.remove(await input(b))).retirement).toMatchObject({ kind: "settled" });
+    expect(await readProjectRemote(db, b)).toMatchObject({ state: "retired" });
   });
 
   it.each(["github", "gitlab"] as const)(
-    "retains staged %s tag facts without arming live routing",
+    "isolates signed %s tag, push and CI observations from scalar workers",
     async (provider) => {
       const { db } = first;
-      const origin = provider === "github" ? "https://github.com" : "https://gitlab.com";
-      const remote = await db.transaction((tx) =>
-        insertProjectRemote(tx, {
-          ...repo,
-          gitProvider: provider,
-          origin,
-          repoUrl: origin + "/team/observed",
-        }),
+      const isGitlab = provider === "gitlab";
+      const signingKey = isGitlab
+        ? `whsec_${Buffer.alloc(32, 7).toString("base64")}`
+        : "hook-value";
+      const { manifest, proof } = await populated(
+        null,
+        isGitlab
+          ? {
+              origin: "https://gitlab.example",
+              hookSecret: signingKey,
+              membershipExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+            }
+          : undefined,
       );
+      await db
+        .update(projects)
+        .set({ forgeAutomation: null, webhookCutoverIntegrationId: null })
+        .where(eq(projects.id, owner.projectId));
+      const { baseline } = await offlineBackfill(db, manifest, dry);
+      await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+      await offlineBackfill(db, manifest, { mode: "verify", baseline });
+      const remote = must(await originalWebhookRemote(db, owner), "installed original hook");
+      expect(remote.forgeAutomation).toBeNull();
+      const actorUserId = await seedRemoteAdmin();
+      const registrar = must(remote.webhookCredentialWitness, "migrated registrar");
+      // The installed secret still authenticates facts when the PAT loses project access.
+      await setGitPatAccess(db, {
+        accountId: owner.accountId,
+        actorUserId,
+        integrationId: registrar.integrationId,
+        lifecycleRevision: registrar.lifecycleRevision,
+        accessRevision: registrar.accessRevision,
+        access: { mode: "selected_projects", projectIds: ["two"] },
+      });
+
+      const { url } = proof.current.webhook.callback;
       const target = {
         ...owner,
         remoteId: remote.id,
         provider,
-        origin,
+        origin: remote.origin,
         repoUrl: remote.repoUrl,
         forgeRepoId: "42",
       };
-      const source = {
-        kind: "direct" as const,
-        hookId: "71",
-        installedGeneration: "00000000-0000-4000-8000-000000000001",
-        callback: {
-          route: "remote" as const,
-          url: "https://unc.test/api/webhooks/one/" + remote.id,
-        },
+      const consumer = createForgeRemoteIngress();
+      const send = (id: string, event: string, body: JsonValue, key = signingKey) =>
+        receiveRemoteWebhook(
+          signedRepositoryEvent(provider, url, JSON.stringify(body), key, id, event),
+          { kind: "legacy", projectId: owner.projectId },
+          {
+            db,
+            delivery: remoteHookDelivery,
+            consumer,
+            upgrade: vi.fn().mockResolvedValue(undefined),
+          },
+        );
+      const observedAt = new Date();
+      const repoFields: JsonObject = isGitlab
+        ? { project: { id: 42, web_url: remote.repoUrl } }
+        : { repository: { id: 42, html_url: remote.repoUrl, pushed_at: observedAt.toISOString() } };
+      const headSha = "a".repeat(40);
+      const push = {
+        ...repoFields,
+        before: "b".repeat(40),
+        after: headSha,
+        checkout_sha: headSha,
+        event_created_at: observedAt.toISOString(),
       };
-      const eventTime = new Date();
-      const stage = () =>
-        db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, owner.accountId);
-          await lockRemoteSettings(tx, owner);
-          return stageForgeRepositoryFact(tx, {
-            target,
-            source,
-            occurrence: {
-              ...owner,
-              provider,
-              occurrenceId: "tag-state",
-              eventClass: "provider_state_fact",
-              receivedAt: eventTime,
-              envelope: {
-                provider,
-                type: provider + ".tag.state",
-                actor: { providerUserId: "", isBot: false, machine: true },
-                subject: {},
-                receivedAt: eventTime.toISOString(),
+      const tag = { ...push, ref: "refs/tags/v1" };
+      const tagEvent = isGitlab ? "Tag Push Hook" : "push";
+      const invalidKey = isGitlab
+        ? `whsec_${Buffer.alloc(32, 8).toString("base64")}`
+        : "wrong secret";
+      expect((await send("bad-tag", tagEvent, tag, invalidKey)).status).toBe(401);
+      expect(await db.$count(integrationInbox)).toBe(0);
+      expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "admitted" });
+      expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
+      expect(
+        await (
+          await send("branch", isGitlab ? "Push Hook" : "push", { ...push, ref: "refs/heads/work" })
+        ).json(),
+      ).toEqual({ status: "admitted" });
+      const ciEvent = isGitlab ? "Pipeline Hook" : "check_run";
+      const ci: JsonObject = isGitlab
+        ? {
+            ...repoFields,
+            object_attributes: { id: 91, status: "success", ref: "work", sha: headSha },
+          }
+        : {
+            ...repoFields,
+            action: "completed",
+            check_run: { id: 91, status: "completed", conclusion: "success", head_sha: headSha },
+          };
+      expect(await (await send("ci", ciEvent, ci)).json()).toEqual({ status: "admitted" });
+
+      const rows = await db.select().from(integrationInbox).orderBy(integrationInbox.eventType);
+      expect(rows.map((row) => row.eventType)).toEqual([
+        `${provider}.ci.state`,
+        `${provider}.push.state`,
+        `${provider}.tag.state`,
+      ]);
+      for (const row of rows)
+        expect(row).toMatchObject({
+          connectionKey: FORGE_STAGED_FACT_CONNECTION_KEY,
+          eventClass: "provider_state_fact",
+          accessTarget: {
+            frozen: {
+              target,
+              source: {
+                kind: "direct",
+                hookId: "17",
+                installedGeneration: remote.webhookInstalledGeneration,
               },
-              payload: {
-                kind: "tag",
-                repository: {
-                  host: new URL(origin).host,
-                  id: "42",
-                  fullPath: "team/observed",
-                  url: remote.repoUrl,
-                },
-                action: "created",
-                headSha: "a".repeat(40),
-                branch: null,
-                tag: "v1",
-                title: "",
-                body: "",
-                url: null,
-                publishedAt: null,
-                providerTime: eventTime.toISOString(),
-              },
+              completion: null,
             },
-          });
+          },
         });
-      expect(await stage()).toBe("admitted");
-      expect(await stage()).toBe("duplicate");
-      const [{ id } = { id: "" }] = await first.query<{ id: string }>(
-        "update integration_inbox set created_at='2000-01-01' returning id",
-      );
-      expect(id).not.toBe("");
+      const [ciFact, pushFact, tagFact] = rows;
+      expect(ciFact?.payload).toMatchObject({ kind: "state", ci: { repoId: "42", headSha } });
+      expect(pushFact?.payload).toMatchObject({
+        kind: "state",
+        event: isGitlab ? "Push Hook" : "push",
+        cores: [{ kind: "push", payload: { branch: "work" } }],
+      });
+      const storedTag = must(tagFact, "signed tag fact");
+      expect(storedTag.payload).toMatchObject({ kind: "tag", tag: "v1", headSha });
+
+      expect(await db.$count(integrationInboxDeliveries)).toBe(0);
+      const claim = { limit: 10, now: new Date() };
+      expect(await createIntegrationDeliveryJob(db).claim(db, claim)).toEqual([]);
+      expect(await createPrReconcileJob(db).claim(db, claim)).toEqual([]);
+      const ciJob = createForgeCiHeadJob(db);
+      expect(await ciJob.claim(db, claim)).toEqual([]);
+      await ciJob.wakeSweep();
       expect(await first.query("select id from forge_tag_confirmations")).toEqual([]);
-      expect(await first.query("select id from integration_inbox_deliveries")).toEqual([]);
       expect(await first.query("select id from pr_reconciles")).toEqual([]);
       expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+
+      const repository = {
+        id: "42",
+        host: new URL(remote.origin).host,
+        url: remote.repoUrl,
+        fullPath: "team/repo",
+      };
+      const publishedAt = new Date(observedAt.getTime() + 1000).toISOString();
+      const resolveTagCommit = vi.fn().mockResolvedValue({ sha: headSha });
+      const factory = vi.fn<ForgeRoutingClientFactory>().mockResolvedValue({
+        resolveTagCommit,
+        getPullRequestTarget: vi.fn(),
+        listOpenPullRequestsByHead: vi.fn(),
+        getCollaboratorPermission: vi.fn(),
+        getMemberAccessLevel: vi.fn(),
+      });
+      const enrich = createForgeOccurrenceEnricher(factory);
+      const release = {
+        ...storedTag,
+        connectionKey: `pat:${owner.projectId}`,
+        eventClass: "fresh" as const,
+        eventType: `${provider}.release`,
+        envelope: { ...storedTag.envelope, type: `${provider}.release` },
+        payload: {
+          kind: "release",
+          repository,
+          tag: "v1",
+          title: "",
+          body: "",
+          action: "published",
+          url: null,
+          headSha: null,
+          branch: null,
+          publishedAt,
+          providerTime: null,
+        },
+        accessTarget: {
+          kind: `${provider}_repository`,
+          frozen: {
+            accountId: owner.accountId,
+            provider,
+            repository,
+            config: { via: "pat", projectId: owner.projectId },
+            lifecycleRevision: null,
+            accessRevision: null,
+            secretId: null,
+            secretUpdatedAt: null,
+          },
+        },
+      };
+      expect(
+        await enrich(db, { inbox: release, signal: new AbortController().signal }),
+      ).toMatchObject({
+        payload: { headSha: null, routingRefusal: "tag_commit_unverified" },
+      });
+      expect(factory).not.toHaveBeenCalled();
+      // The same evidence in the scalar tag lane remains usable.
+      const scalarTagId = crypto.randomUUID();
+      await db.insert(integrationInbox).values({
+        ...storedTag,
+        id: scalarTagId,
+        connectionKey: release.connectionKey,
+        eventClass: "fresh",
+        eventType: `${provider}.tag`,
+        envelope: { ...storedTag.envelope, type: `${provider}.tag` },
+        accessTarget: release.accessTarget,
+      });
+      expect(
+        await enrich(db, { inbox: release, signal: new AbortController().signal }),
+      ).toMatchObject({
+        payload: { headSha },
+      });
+      expect(resolveTagCommit).toHaveBeenLastCalledWith({ tag: "v1" });
+      await db.delete(integrationInbox).where(eq(integrationInbox.id, scalarTagId));
+
+      await first.query("update integration_inbox set created_at='2000-01-01'");
       const blockers = () =>
         db.transaction(async (tx) => {
           await lockRemoteCoverage(tx, owner.accountId);
@@ -511,27 +742,53 @@ describePostgres("project remote storage", () => {
       expect((await runTasklessExpiry(db, { tables: ["integration_inbox"] })).deleted).toBe(0);
       const handoff = (fail: boolean) =>
         db.transaction((tx) =>
-          handoffStagedForgeRepositoryFact(tx, target, id, async ({ frozen }) => {
+          handoffStagedForgeRepositoryFact(tx, target, storedTag.id, async ({ frozen }) => {
             expect(frozen.target).toEqual(target);
             if (fail) throw new Error("force handoff rollback");
             await Promise.resolve();
           }),
         );
       await expect(handoff(true)).rejects.toThrow("force handoff rollback");
-      expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, target))).toBe(true);
       expect(await handoff(false)).toBe(true);
       expect(await handoff(false)).toBe(false);
-      expect(await blockers()).toEqual([]);
-      expect(await stage()).toBe("duplicate");
+      expect(await (await send("tag-copy", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
+
+      const cancel = () =>
+        db.transaction((tx) =>
+          cancelStagedForgeRepositoryFactsForDeletion(tx, {
+            ...target,
+            requestId: owner.projectId,
+          }),
+        );
+      await expect(cancel()).rejects.toThrow(/no deletion authority/);
+      expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, target))).toBe(true);
+      await requestHardDeletion(db, {
+        target: { kind: "project", ...owner },
+        actorUserId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
+      await cancel();
+      const settled = await db.select().from(integrationInbox).orderBy(integrationInbox.eventType);
+      expect(settled).toHaveLength(3);
+      for (const [i, row] of settled.entries())
+        expect(row.accessTarget.frozen).toMatchObject({
+          completion: { kind: i === 2 ? "handed_off" : "deletion_cancelled" },
+        });
+      await cancel();
+      expect(await db.select().from(integrationInbox).orderBy(integrationInbox.eventType)).toEqual(
+        settled,
+      );
+      expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, target))).toBe(false);
       expect((await runTasklessExpiry(db, { tables: ["integration_inbox"] })).deleted).toBe(0);
       expect(
         (
           await runTasklessExpiry(db, {
             tables: ["integration_inbox"],
-            now: new Date(eventTime.getTime() + 25 * 60 * 60_000),
+            now: new Date(Date.now() + 25 * 60 * 60_000),
           })
         ).deleted,
-      ).toBe(1);
+      ).toBe(3);
     },
   );
 
@@ -1760,6 +2017,7 @@ describePostgres("project remote storage", () => {
         .from(integrationReceipts)
         .where(eq(integrationReceipts.id, nativePrior.receipt.id));
       expect(retainedNative).toEqual(nativePrior.receipt);
+      expect(await fixture.readPublished()).toEqual(published);
       expect(
         await (await native("issues", nativePrior.body, nativePrior.deliveryId)).json(),
       ).toEqual({
@@ -1924,6 +2182,7 @@ describePostgres("project remote storage", () => {
         Number(root.forgeRepoId),
       );
 
+      const beforePatReplay = await fixture.readPublished();
       expect(
         (await direct("issues", fixture.prior.body, fixture.prior.deliveryId, "wrong secret"))
           .status,
@@ -1940,6 +2199,7 @@ describePostgres("project remote storage", () => {
         .from(integrationReceipts)
         .where(eq(integrationReceipts.id, fixture.prior.receipt.id));
       expect(oldWinner).toEqual(fixture.prior.receipt);
+      expect(await fixture.readPublished()).toEqual(beforePatReplay);
       expect(
         (await direct("issues", fixture.bareDelivery.body, fixture.bareDelivery.deliveryId)).status,
       ).toBe(200);
@@ -1981,20 +2241,36 @@ describePostgres("project remote storage", () => {
       });
       expect(siblingScratch.loopRevisionId).not.toBe(scratch?.loopRevisionId);
 
-      const mismatchPr = pullRequestBody(root, "implement", prNumber + 1);
-      expect((await direct("pull_request", mismatchPr, "base-mismatch")).status).toBe(200);
-      expect(await processFreshForge("github.pr.updated")).toBe(1);
-      expect(operations).toContainEqual({
-        repoUrl: root.repoUrl,
-        op: {
-          type: "getPullRequestTarget",
-          expectedRepositoryId: root.forgeRepoId,
-          number: prNumber + 1,
-        },
-      });
-      expect(
-        await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
-      ).toHaveLength(5);
+      const beforeMismatch = await readInputsAndReplies();
+      const mismatchNumber = prNumber + 1;
+      const mismatches = [
+        { repository: root, intent: "implement", deliver: direct },
+        { repository: prSibling, intent: "discuss", deliver: native },
+      ] as const;
+      for (const { repository, intent, deliver } of mismatches) {
+        const mismatchPr = pullRequestBody(repository, intent, mismatchNumber);
+        expect((await deliver("pull_request", mismatchPr, "base-mismatch")).status).toBe(200);
+        expect(await processFreshForge("github.pr.updated")).toBe(1);
+        expect(operations).toContainEqual({
+          repoUrl: repository.repoUrl,
+          op: {
+            type: "getPullRequestTarget",
+            expectedRepositoryId: repository.forgeRepoId,
+            number: mismatchNumber,
+          },
+        });
+        expect(
+          (
+            await db
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.projectId, owner.projectId))
+          )
+            .map(({ id }) => id)
+            .sort(),
+        ).toEqual(afterBothIssues.map(({ id }) => id).sort());
+        expect(await readInputsAndReplies()).toEqual(beforeMismatch);
+      }
 
       const [integration] = await db
         .select()
