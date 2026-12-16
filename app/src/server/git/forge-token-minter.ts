@@ -101,6 +101,7 @@ export interface ForgeTokenMinter {
   getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppInstallation | null>;
   /** One page of the App's webhook deliveries, newest first. Metadata only. */
   listAppHookDeliveries(
@@ -265,8 +266,9 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
   async getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppInstallation | null> {
-    return (await this.githubApp()).client.getInstallation(installationId, signal);
+    return (await this.githubApp()).client.getInstallation(installationId, signal, fence);
   }
 
   async listAppHookDeliveries(

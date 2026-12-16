@@ -164,7 +164,23 @@ export async function planPat(
       requireEvidence(!patProofExpired(proof, Date.now()), "PAT expired", projectId);
       await tx.insert(accountIntegrations).values(integration);
       await tx.insert(accountIntegrationProjects).values(grant);
-      await tx.update(secrets).set(destination).where(eq(secrets.id, proof.secretId));
+      const [updated] = await tx
+        .update(secrets)
+        .set(destination)
+        .where(
+          and(
+            eq(secrets.id, proof.secretId),
+            eq(secrets.accountId, accountId),
+            eq(secrets.scope, source.scope),
+            eq(secrets.scopeId, source.scopeId),
+            eq(secrets.name, source.name),
+            eq(secrets.kid, kid),
+            eq(secrets.ciphertext, ciphertext),
+            sql`${patSecretTimestamp()}=${row.stamp}`,
+          ),
+        )
+        .returning({ id: secrets.id });
+      requireEvidence(updated, "PAT source changed", projectId);
     },
   };
 }

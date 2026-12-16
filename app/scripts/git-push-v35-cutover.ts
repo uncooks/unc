@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -37,7 +38,7 @@ const manifestSchema = z.strictObject({
   inventory: inventorySchema,
 });
 
-async function inventory(db: AppDbOrTx) {
+export async function inventory(db: AppDbOrTx) {
   const rows = await db
     .select({
       id: gitPushRequests.id,
@@ -145,7 +146,8 @@ async function main() {
   }
 }
 
-main().catch((error: Error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  main().catch((error: Error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });

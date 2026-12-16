@@ -5,7 +5,19 @@ import { z } from "zod";
 import type { ProviderOperation, RuntimeCommandBody } from "./protocol";
 import { CommandNotDispatchedError } from "./command-errors";
 
+const startup = globalThis as { __gitUpgradeRun?: string };
+export function installUpgradeHold(run: string) {
+  if (process.env.UNC_SIGNED_POLICY_ACTIVATION_DIR || process.env.UNC_GIT_MAINTENANCE)
+    throw new Error("Remove manual maintenance settings before Git upgrade.");
+  startup.__gitUpgradeRun = run;
+  process.env.UNC_OBSERVER_RUN = run;
+}
+export function upgradeRun() {
+  return startup.__gitUpgradeRun;
+}
+
 export function maintenanceMode() {
+  if (upgradeRun()) return "activation";
   const value = process.env.UNC_GIT_MAINTENANCE;
   if (value === undefined) return null;
   if (value === "activation" || value === "fenced") return value;
@@ -26,12 +38,23 @@ export function maintenanceHttp(
     path === "/api/kbs/v0/auth" ||
     path === "/api/kbs/v0/attest" ||
     path === "/api/kbs/v0/launch-statement" ||
-    (maintenanceMode() === "activation" && path === "/api/trpc/reconcileObserver")
+    (!upgradeRun() && maintenanceMode() === "activation" && path === "/api/trpc/reconcileObserver")
   );
 }
 
 const common = { runId: z.uuid(), accountId: z.string().min(1) };
+export const upgradeScope = z.strictObject({
+  ...common,
+  kind: z.literal("upgrade"),
+  projectId: z.string(),
+  attempt: z.uuid(),
+  repoUrl: z.string(),
+  forgeRepoId: z.string(),
+  source: z.enum(["project_pat", "github_app", "gitlab_bot"]),
+});
+export type UpgradeScope = z.infer<typeof upgradeScope>;
 export const maintenanceReadSchema = z.discriminatedUnion("kind", [
+  upgradeScope,
   z.strictObject({
     ...common,
     kind: z.literal("observer"),
@@ -78,20 +101,32 @@ export function scopedProviderSend(
     return;
   }
   const valid =
-    scope.kind === "signing"
-      ? op.type === "branch_rules" &&
-        op.branch === scope.branch &&
-        op.expectedRepositoryId === scope.forgeRepoId &&
-        target === scope.remoteId
-      : target === scope.integrationId &&
-        (scope.provider === "git_pat"
-          ? op.type === "verifyGitPatRepository" &&
-            op.cutoverExpiry === true &&
-            !op.bot &&
-            !!op.expectedRepositoryId
-          : route.provider === "gitlab" &&
-            (op.type === "gitlabBotIdentity" ||
-              (op.type === "gitlabBotCoverage" && op.includeEvidence && op.cutoverPagination)));
+    scope.kind === "upgrade"
+      ? scope.runId === upgradeRun() &&
+        scope.repoUrl === route.repoUrl &&
+        (scope.source === "github_app"
+          ? op.type === "probe" && op.expectedRepositoryId === scope.forgeRepoId
+          : op.type === "verifyGitPatRepository" &&
+            !!op.bot === (scope.source === "gitlab_bot") &&
+            op.cutoverExpiry &&
+            op.expectedRepositoryId === scope.forgeRepoId)
+      : !upgradeRun() &&
+        (scope.kind === "signing"
+          ? op.type === "branch_rules" &&
+            op.branch === scope.branch &&
+            op.expectedRepositoryId === scope.forgeRepoId &&
+            target === scope.remoteId
+          : target === scope.integrationId &&
+            (scope.provider === "git_pat"
+              ? op.type === "verifyGitPatRepository" &&
+                op.cutoverExpiry === true &&
+                !op.bot &&
+                !!op.expectedRepositoryId
+              : route.provider === "gitlab" &&
+                (op.type === "gitlabBotIdentity" ||
+                  (op.type === "gitlabBotCoverage" &&
+                    op.includeEvidence &&
+                    op.cutoverPagination))));
   if (
     !valid ||
     scope.accountId !== route.accountId ||
