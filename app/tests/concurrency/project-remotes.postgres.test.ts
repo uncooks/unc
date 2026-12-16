@@ -17,7 +17,6 @@ import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
-import * as routedTaskStart from "@/server/engine/routed-task-start";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
@@ -2019,6 +2018,7 @@ describePostgres("project remote storage", () => {
       await expect(adopt()).rejects.toThrow(/partial Forge adoption/);
       await db.delete(defaults).where(eq(defaults.connectionKey, scopedDefault.connectionKey));
 
+      const demandsBeforeAdoption = await scopedDemandCount();
       const applied = cli(baseline);
       expect(applied.status, applied.stderr).toBe(0);
       const adopted = await readState();
@@ -2030,7 +2030,7 @@ describePostgres("project remote storage", () => {
       }
       for (const row of scalar.defaults) expect(adopted.defaults).toContainEqual(row);
       for (const row of scalar.states) expect(adopted.states).toContainEqual(row);
-      expect(await scopedDemandCount()).toBe(0);
+      expect(await scopedDemandCount()).toBe(demandsBeforeAdoption);
 
       await db
         .update(states)
@@ -2438,7 +2438,19 @@ describePostgres("project remote storage", () => {
       ws.on("message", (data) => {
         const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
         const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
-        if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        if (!frame.success) return;
+        if (frame.data.command.type === "SpawnAgent") {
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.data.commandId,
+              accepted: true,
+            }),
+          );
+          return;
+        }
+        if (frame.data.command.type !== "ProviderOp") return;
         const { op, repoUrl } = frame.data.command;
         operations.push({ repoUrl, op });
         const repository = [root, secondRoot, prSibling].find(
@@ -2521,12 +2533,8 @@ describePostgres("project remote storage", () => {
       await ws.waitForAdmission();
       const authority = must(authorityForRuntime(runtimeId), "legacy runtime session");
       markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-      // Historical routing still writes real tasks, receipts and mailbox records.
-      // Keep fixture task starts from racing the stopped-writer inventory.
-      const start = vi.spyOn(routedTaskStart, "startRoutedTask").mockResolvedValue("skipped");
-      const fixture = await publishLegacyForgeBindings(runtimeId).finally(() => {
-        start.mockRestore();
-      });
+      const fixture = await publishLegacyForgeBindings(runtimeId);
+      // The offline inventory starts only after the scalar fixture's first starts settle.
       await flushBackgroundWork();
       expect(operations.map(({ op }) => op)).toContainEqual(
         expect.objectContaining({
