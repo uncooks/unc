@@ -603,7 +603,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 let entry = tests::retained_inventory(&engine)
                     .await
                     .into_iter()
-                    .find(|e| e.agent_id() == name)
+                    .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id,..} if agent_id==name))
                     .unwrap();
                 engine
                     .cleanup_roots
@@ -621,7 +621,7 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                 let replay = tests::retained_inventory(&reopened)
                     .await
                     .into_iter()
-                    .find(|e| e.agent_id() == name)
+                    .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id,..} if agent_id==name))
                     .unwrap();
                 assert_eq!(replay, entry);
                 reopened
