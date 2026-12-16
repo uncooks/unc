@@ -709,6 +709,30 @@ export interface GitPushRequestInsert {
   sourceSha?: string;
 }
 
+// A conversation reset can reuse the checkout across generations. Neither a
+// new process nor a new tip proves the earlier commits have been published.
+function unpublishedAutoWriters(
+  row: GitPushRequestRow,
+  actorId: string | null,
+  { worktreePath, verifiedOwner }: SshPushExecution,
+) {
+  return and(
+    eq(gitPushRequests.taskId, row.taskId),
+    eq(gitPushRequests.projectId, row.projectId),
+    eq(gitPushRequests.coordinatorAgentId, row.coordinatorAgentId),
+    eq(gitPushRequests.runtimeId, row.runtimeId),
+    eq(gitPushRequests.branch, row.branch),
+    sql`${gitPushRequests.codeTargetEpoch} IS NOT DISTINCT FROM ${row.codeTargetEpoch}`,
+    eq(gitPushRequests.origin, "auto"),
+    eq(gitPushRequests.state, "failed"),
+    sql`${gitPushRequests.credentialIdentity} IS NOT NULL`,
+    sql`${gitPushRequests.credentialFence} @> ${JSON.stringify({
+      actorId,
+      checkout: { worktreePath, verifiedOwner },
+    })}::jsonb AND ${gitPushRequests.credentialFence}->>'publishedByPushId' IS NULL`,
+  );
+}
+
 function unresolvedPinnedWait(
   owner: Pick<GitPushRequestRow, "taskId" | "branch" | "repoUrl" | "forgeRepoId">,
 ) {
@@ -1678,6 +1702,23 @@ async function driveGitPushInner(
           !(await replacementOwnerMatches(tx, current, true)))
       )
         return null;
+      if (pin && current.origin === "auto" && !current.command) {
+        const [prior] = await tx
+          .select({
+            credentialFence: gitPushRequests.credentialFence,
+            identity: gitPushRequests.credentialIdentity,
+          })
+          .from(gitPushRequests)
+          .where(unpublishedAutoWriters(current, pin.actorId, pin.checkout))
+          .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
+          .limit(1);
+        if (
+          prior &&
+          (!isDeepStrictEqual(prior.identity, pinnedIdentity) ||
+            !isDeepStrictEqual(pinnedFence(prior)?.generation, pin.generation))
+        )
+          throw new CoverageChangedError();
+      }
       const writeCommand = liftLegacy || current.command === null;
       const { probeAuthority: frozenProbe, ...stored } = current.command ?? {};
       const probeAuthority = writeCommand ? preparedProbe : frozenProbe;
@@ -2326,15 +2367,34 @@ export async function settleGitPush(
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, terminal.taskId));
           targetChanged = true;
         }
+        const currentSsh =
+          terminal?.origin === "ssh" &&
+          terminal.state === "succeeded" &&
+          report &&
+          currentTask?.remoteId &&
+          currentLease &&
+          fullGitShaSchema.safeParse(terminal.headSha).success &&
+          (await isCurrentOwner(ownerTx, terminal, { sshCheckoutOnly: true }));
         if (
           terminal?.state === "succeeded" &&
           report &&
-          ((currentPinned && terminal.origin === "manual") ||
-            (terminal.origin === "ssh" &&
-              currentTask?.remoteId &&
-              currentLease &&
-              fullGitShaSchema.safeParse(terminal.headSha).success &&
-              (await isCurrentOwner(ownerTx, terminal, { sshCheckoutOnly: true }))))
+          currentTask &&
+          (currentPinned || currentSsh)
+        ) {
+          // A teammate can land the task owner's work without becoming its automatic writer.
+          const checkout = pin?.checkout ?? (await frozenSshExecution(ownerTx, terminal));
+          if (checkout)
+            await ownerTx
+              .update(gitPushRequests)
+              .set({
+                credentialFence: sql`credential_fence || jsonb_build_object('publishedByPushId', ${terminal.id}::text)`,
+              })
+              .where(unpublishedAutoWriters(terminal, currentTask.createdBy, checkout));
+        }
+        if (
+          terminal?.state === "succeeded" &&
+          report &&
+          ((currentPinned && terminal.origin === "manual") || currentSsh)
         ) {
           // Record supersession under the task lock. Historical reports can change the
           // wait's outcome but cannot establish or erase this recovery decision.

@@ -8084,6 +8084,8 @@ export const forgeTagConfirmations = pgTable(
  */
 type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
 export interface PinnedPushFence {
+  /** Current landing that releases this failed automatic writer. */
+  publishedByPushId?: string;
   checkout: import("zod").infer<
     typeof import("../task-state/effects/git-push-witness").sshPushExecutionSchema
   >;

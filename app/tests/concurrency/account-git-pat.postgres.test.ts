@@ -993,6 +993,140 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
+  it.each(["unlink", "link", "sibling", "checkout"])(
+    "pinned token keeps the automatic writer across idle wakes (%s)",
+    async (mode) => {
+      const f = await pinnedFixture();
+      const { pushCoordinatorIfDirty, pushCoordinator } = await import("@/server/engine/push");
+      const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
+        await import("../helpers/secrets");
+      const link = async () => {
+        await seedTestUserCredentialFence(writer.db, f.userId);
+        await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
+      };
+      if (mode !== "link") await link();
+      allowLinked = true;
+      const client = vi
+        .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
+        .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
+      const wake = async () => {
+        expect(await pushCoordinatorIfDirty(seed.db, f.taskId)).toEqual({ started: true });
+        const [latest] = await writer.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.taskId, f.taskId))
+          .orderBy(sql`created_at desc, id desc`)
+          .limit(1);
+        return latest;
+      };
+      const observe = async (sha: string) => {
+        await writer.query(
+          "INSERT INTO events(id,task_id,agent_id,event_type,source,payload) VALUES ($1,$2,$3,'WorktreeChanged','system',$4)",
+          [
+            ulid(),
+            f.taskId,
+            f.coordinator.id,
+            JSON.stringify({
+              type: "WorktreeChanged",
+              assignedBranch: "b1",
+              assignedBranchHead: sha,
+            }),
+          ],
+        );
+      };
+      try {
+        atStartBoundary = async (args) => {
+          if (mode === "link") await link();
+          else await writer.query("DELETE FROM credential_accounts WHERE id='link'");
+          await physicalBoundary(args, request.db, false);
+        };
+        const failed = await wake();
+        if (!failed) throw new Error("Missing failed push");
+        expect(failed).toMatchObject({
+          state: "failed",
+          repoUrl: f.remote.repoUrl,
+          sendAttempts: 1,
+          credentialIdentity: {
+            key: mode === "link" ? expect.stringMatching(/^pat:/) : "user:link",
+          },
+        });
+        expect(sent).toEqual([]);
+        atStartBoundary = undefined;
+        if (mode === "sibling" || mode === "checkout") {
+          await writer.db
+            .update(agents)
+            .set(mode === "sibling" ? { branchName: "other" } : { worktreePath: "/other/checkout" })
+            .where(eq(agents.id, f.coordinator.id));
+          expect(await wake()).toMatchObject({ state: "running" });
+          expect(sent).toHaveLength(1);
+          return;
+        }
+        const retry = await wake();
+        expect(retry).toMatchObject({ state: "failed", sendAttempts: 0 });
+        expect(retry?.ownerEffectId).not.toBe(failed?.ownerEffectId);
+        expect(sent).toEqual([]);
+        if (mode === "link") return;
+        // A delayed observation and an append both leave the first commit unpublished.
+        await observe("a".repeat(40));
+        expect(await wake()).toMatchObject({ state: "failed", sendAttempts: 0 });
+        await observe("b".repeat(40));
+        const [before] = await writer.db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, f.coordinator.id));
+        if (!before) throw new Error("Missing coordinator");
+        const { taskOrchestrationRouter } =
+          await import("@/server/trpc/routers/task-orchestration");
+        await taskOrchestrationRouter
+          .createCaller(callerContext(seed.db, f.userId))
+          .resetConversation({ taskId: f.taskId, projectId: f.projectId });
+        const [resumed] = await writer.db
+          .update(agents)
+          .set({ state: "idle", turnIncarnationId: randomUUID() })
+          .where(eq(agents.id, f.coordinator.id))
+          .returning();
+        expect(resumed?.executionGeneration).toBe(before.executionGeneration + 1);
+        expect(await wake()).toMatchObject({ state: "failed", sendAttempts: 0 });
+        expect(sent).toEqual([]);
+        const teammate = randomUUID();
+        await writer.db
+          .insert(users)
+          .values({ id: teammate, name: "Member", email: "member@fixtures.test" });
+        await writer.db.insert(members).values({
+          id: ulid(),
+          organizationId: f.accountId,
+          userId: teammate,
+          role: "member",
+          createdAt: new Date(),
+        });
+        await pushCoordinator(seed.db, f.taskId, teammate);
+        expect(sent).toHaveLength(1);
+        const manual = sent[0];
+        if (manual?.type !== "GitPush") throw new Error("Missing manual recovery");
+        expect(await loadGitPushRequest(seed.db, manual.pushId)).toMatchObject({
+          actorUserId: teammate,
+          origin: "manual",
+        });
+        await signal(f, {
+          type: "GitPushFinished",
+          branch: "b1",
+          pushId: manual.pushId,
+          headSha: "b".repeat(40),
+        });
+        expect(await loadGitPushRequest(seed.db, failed.id)).toMatchObject({
+          state: "failed",
+          credentialFence: { publishedByPushId: manual.pushId },
+        });
+        await observe("c".repeat(40));
+        await writer.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
+        expect(await wake()).toMatchObject({ state: "running", origin: "auto" });
+        expect(sent).toHaveLength(2);
+      } finally {
+        client.mockRestore();
+      }
+    },
+  );
+
   it("pinned token remints only the same App after a hook", async () => {
     const f = await pinnedFixture();
     await seedApp(writer, f.accountId, "82");
