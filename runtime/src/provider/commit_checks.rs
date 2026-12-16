@@ -531,9 +531,34 @@ async fn read_gitlab(
         pipeline_sources.insert(numeric_id(&pipeline)?, string(&pipeline, "source")?);
         // Detached MR pipelines can share a ref and SHA with other requests.
         // Partition before applying latest-per-source selection.
-        if !scoped || pipeline["source"] != "merge_request_event" {
-            select_pipeline(&mut latest, pipeline)?;
+        if scoped {
+            if pipeline["source"] == "merge_request_event" {
+                continue;
+            }
+            // A tag and branch can share ref, source and SHA. Check the
+            // immutable pipeline's ref kind before reducing by (ref, source);
+            // scope=branches alone collapses different sources on that ref.
+            let id = numeric_id(&pipeline)?;
+            let key = (string(&pipeline, "ref")?, string(&pipeline, "source")?);
+            if latest
+                .get(&key)
+                .is_some_and(|p| numeric_id(p).is_ok_and(|newer| newer > id))
+            {
+                continue;
+            }
+            let detail = i.get(&format!("/pipelines/{id}"), &[]).await?;
+            if numeric_id(&detail)? != id
+                || detail["sha"] != sha
+                || detail["ref"] != pipeline["ref"]
+                || detail["source"] != pipeline["source"]
+            {
+                return Err(incomplete());
+            }
+            if detail["tag"].as_bool().ok_or_else(incomplete)? {
+                continue;
+            }
         }
+        select_pipeline(&mut latest, pipeline)?;
     }
     if let Some(number) = pr {
         let mr = i.get(&format!("/merge_requests/{number}"), &[]).await?;
@@ -595,6 +620,11 @@ async fn read_gitlab(
                     }
                 }
                 if scoped {
+                    if pipeline["source"] != "merge_request_event"
+                        && !latest.values().any(|p| p["id"] == pipeline["id"])
+                    {
+                        return Err(incomplete());
+                    }
                     bound = Some(pipeline);
                 } else {
                     select_pipeline(&mut latest, pipeline)?;

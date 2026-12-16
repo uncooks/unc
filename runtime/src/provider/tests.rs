@@ -10665,52 +10665,77 @@ async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refu
 
 #[tokio::test]
 async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
-    let (t, task) = fake(GitProviderKind::Gitlab, |e| {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let red = std::sync::Arc::new(AtomicBool::new(false));
+    let branch = red.clone();
+    let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+        let failed = branch.load(Ordering::SeqCst);
         if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
         let pipeline = |id: u64| json!({"id":id,"sha":"b".repeat(40),"ref":"feature",
-            "source": if id == 10 {"push"} else {"merge_request_event"},
-            "status": if id < 13 {"success"} else {"failed"}});
+            "source": if id == 10 || id == 15 {"push"} else {"merge_request_event"},
+            "status": if id < 13 && !(id == 10 && failed) {"success"} else {"failed"}});
         if e.uri.contains("/pipelines?") {
-            return response(200,json!([pipeline(14),pipeline(13),pipeline(12),pipeline(10)]));
+            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10)]));
         }
-        for number in [2,3] {
+        for id in [10, 15] {
+            if e.uri.ends_with(&format!("/pipelines/{id}")) {
+                let mut detail = pipeline(id);
+                detail["tag"] = json!(id == 15);
+                return response(200, detail);
+            }
+        }
+        if e.uri.ends_with("/merge_requests/4") { return response(404,json!({"message":"Not found"})); }
+        for number in [2,3,5] {
             if e.uri.ends_with(&format!("/merge_requests/{number}")) {
                 let mut mr=pull();
                 mr["iid"]=json!(number);
                 mr["id"]=json!(number-1);
-                mr["head_pipeline"]=pipeline(number+10);
+                mr["head_pipeline"]=if number==5 {Value::Null} else {pipeline(number+10)};
                 return response(200,mr);
             }
         }
         for id in [10,12,13] {
             if e.uri.contains(&format!("/pipelines/{id}/")) {
                 let bridge=e.uri.contains("/bridges?");
-                return response(200,json!([{"id":id*10+i32::from(bridge),"name":if bridge {"bridge"} else {"job"},"status":if id==13 {"failed"} else {"success"}}]));
+                return response(200,json!([{"id":id*10+i32::from(bridge),"name":if bridge {"bridge"} else {"job"},"status":if id==13 || (failed && id==10) {"failed"} else {"success"}}]));
             }
         }
         panic!("unexpected {}",e.uri);
     }).await;
-    for number in [None, Some(2), Some(3)] {
+    for number in [None, Some(2), Some(3), Some(4), Some(5), Some(2)] {
         let mut op = commit_checks_op(number);
         op["verifyEmptyCommit"] = json!(true);
         op["separatePipelines"] = json!(true);
         if let Some(n) = number {
             op["expectedPullRequestId"] = json!((n - 1).to_string());
         }
+        if number == Some(4) {
+            assert!(gl(&t, op).await.is_err());
+            continue;
+        }
         let result = gl(&t, op).await.unwrap();
         assert_eq!(result["commonPipelineIds"], json!(["10"]));
         let items = result["items"].as_array().unwrap();
-        assert_eq!(items.len(), if number.is_some() { 6 } else { 3 });
+        assert_eq!(
+            items.len(),
+            if matches!(number, Some(2 | 3)) { 6 } else { 3 }
+        );
         for item in items {
             assert!(
                 item["pipelineId"] == "10"
                     || number.is_some_and(|n| item["pipelineId"] == (n + 10).to_string())
             );
         }
-        if number == Some(3) {
+        if red.load(Ordering::SeqCst) {
+            assert_eq!(result["failedJobs"][0]["jobId"], "100");
+        } else if number == Some(3) {
             assert_eq!(result["failedJobs"][0]["jobId"], "130");
         } else {
             assert_eq!(result["failedJobs"], json!([]));
+            if number == Some(5) {
+                assert_eq!(result["mrPipelineId"], Value::Null);
+                red.store(true, Ordering::SeqCst);
+            }
         }
     }
     task.abort();

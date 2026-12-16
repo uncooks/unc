@@ -323,8 +323,9 @@ export async function collectCiInventory(
     probe: (() => Promise<object>) | undefined,
     operation: string,
     failure?: (value: T) => Error | null,
+    scopedMr = false,
   ) {
-    return forgeDueCall(
+    return forgeDueCall<T | null>(
       async () => {
         try {
           return await run();
@@ -336,7 +337,10 @@ export async function collectCiInventory(
           )
             throw error;
           try {
-            await provider.readCommitChecks({ sha: row.headSha });
+            const proof = await provider.readCommitChecks({ sha: row.headSha });
+            // A missing MR cannot invalidate its siblings once the same
+            // credential has positively verified the repository commit.
+            if (scopedMr && row.provider === "gitlab" && proof.status === "ok") return null;
           } catch (diagnostic) {
             if (
               !(diagnostic instanceof GitProviderError) ||
@@ -347,10 +351,10 @@ export async function collectCiInventory(
           throw new GitProviderError("Inventory changed during read", 503, "transient");
         }
       },
-      success,
+      (value) => value === null || success(value),
       probe,
       operation,
-      failure,
+      failure ? (value) => (value === null ? null : failure(value)) : undefined,
     );
   }
   const displaced = new Set<number>();
@@ -365,7 +369,13 @@ export async function collectCiInventory(
       () => true,
       pinned ? undefined : () => provider.probe(),
       "getPullRequestTarget",
+      undefined,
+      true,
     );
+    if (!target) {
+      displaced.add(number);
+      continue;
+    }
     if (
       pinned &&
       (target.number !== number ||
@@ -398,7 +408,12 @@ export async function collectCiInventory(
         read.status === "unknown"
           ? new GitProviderError("Commit-check inventory unavailable", 503, "transient")
           : null,
+      !!mr && numbers.length > 1,
     );
+    if (!read) {
+      if (mr) displaced.add(mr.number);
+      continue;
+    }
     if (read.status === "missing_commit") return { inventory: read, byMr };
     if (read.status !== "ok") {
       unknown = true;
@@ -433,27 +448,10 @@ export async function collectCiInventory(
       }
     }
     if (mr && pinned) {
-      // Keep the full read for the SHA outcome. Only the bound MR head may
-      // advance this artifact; absence of proof leaves the MR unsampled.
-      const id = read.mrPipelineId;
-      const items = read.items.filter((item) => item.pipelineId === id);
-      if (
-        id === null ||
-        (items.some((i) => i.kind === "pipeline") && Number.isSafeInteger(Number(id)))
-      ) {
-        byMr.set(mr.number, {
-          status: "ok",
-          items,
-          mrPipelineId: id,
-          settlements:
-            id === null
-              ? []
-              : read.settlements.filter((s) => s.progress?.pipelineId === Number(id)),
-          failedJobs: read.failedJobs.filter((j) =>
-            items.some((i) => i.kind === "job" && i.id === j.jobId),
-          ),
-        });
-      }
+      // Preserve common progress alongside the exact request. Artifact
+      // watermarks select their own lane, never another MR's numeric clock.
+      if (read.mrPipelineId === null || Number.isSafeInteger(Number(read.mrPipelineId)))
+        byMr.set(mr.number, read);
     }
     reads.push(read);
   }

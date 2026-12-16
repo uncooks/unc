@@ -176,6 +176,18 @@ async function receipt(
     throw new Error("CI receipt missing or conflicting");
 }
 
+type Pr = Claim["owners"][number]["prs"][number];
+
+function commonProgress(artifact: Pr, sample: Inventory) {
+  const id = readCiRun(artifact.refData)?.pipelineId;
+  return id !== undefined && sample.commonPipelineIds?.includes(String(id)) ? id : undefined;
+}
+
+function progressLane(artifact: Pr, sample: Inventory) {
+  const id = commonProgress(artifact, sample) ?? Number(sample.mrPipelineId);
+  return sample.settlements.filter((s) => s.progress?.pipelineId === id);
+}
+
 async function apply(
   tx: Tx,
   claim: Claim,
@@ -191,6 +203,8 @@ async function apply(
       if (!artifact.prNumber) continue;
       const sample = claim.row.provider === "gitlab" ? byMr.get(artifact.prNumber) : read;
       if (!sample) continue;
+      const gitlab = claim.row.provider === "gitlab";
+      const settlements = gitlab ? progressLane(artifact, sample) : sample.settlements;
       const applied = await applyRecoveredCiSettlements(
         tx,
         { exactArtifact: artifact, source: pinnedSource(owner.pin) },
@@ -200,18 +214,39 @@ async function apply(
           prNumber: artifact.prNumber,
           headSha: claim.row.headSha,
         },
-        sample.settlements,
+        settlements,
         fingerprint,
       );
       result.publications.events.push(...applied.publications.events);
       result.publications.taskIds.push(...applied.publications.taskIds);
+      if (gitlab) {
+        // ciRun has one numeric clock, while the badge covers every proven
+        // branch job plus this MR (including pipeline-only failures).
+        const status = aggregateCiOutcome(sample.items);
+        await updateWebhookArtifactInTransaction(
+          tx,
+          artifact,
+          "gitlab-scope",
+          (data) => ({
+            ...data,
+            ci_gitlab_scope:
+              status === "passed"
+                ? "success"
+                : status === "failed" || status === "cancelled"
+                  ? "failure"
+                  : "running",
+          }),
+          undefined,
+          pinnedSource(owner.pin),
+        );
+      }
       if (
         artifact.ciReconcileHead === claim.row.headSha &&
-        sample.settlements.length &&
-        sample.settlements.every((s) => s.progress?.jobs.length)
+        settlements.length &&
+        settlements.every((s) => s.progress?.jobs.length)
       ) {
         if (claim.row.provider === "gitlab") {
-          const expected = sample.settlements.reduce(
+          const expected = settlements.reduce(
             (data, s) => withWebhookCiRunUpdate(data, s.progress),
             artifact.refData,
           );
@@ -256,14 +291,15 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
     .filter(([mr]) => !mr || byMr.has(mr))
     .map(([mr, recipients]) => {
       const pipelineId = byMr.get(mr)?.mrPipelineId ?? null;
-      const ids = new Set(read.commonPipelineIds);
+      const exact = byMr.get(mr) ?? read;
+      const ids = new Set(exact.commonPipelineIds);
       if (pipelineId) ids.add(pipelineId);
-      const items = read.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
+      const items = exact.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
       const sample: Inventory = {
-        ...read,
+        ...exact,
         items,
-        settlements: read.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
-        failedJobs: read.failedJobs.filter((j) =>
+        settlements: exact.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
+        failedJobs: exact.failedJobs.filter((j) =>
           items.some((i) => i.kind === "job" && i.id === j.jobId),
         ),
       };
@@ -367,8 +403,9 @@ export async function settlePinnedCi(
           return (
             !sample ||
             (observed !== undefined &&
+              commonProgress(a, sample) === undefined &&
               (!sample.mrPipelineId || Number(sample.mrPipelineId) < observed)) ||
-            sample.settlements.some((s) => !acceptsCiProgress(a.refData, s.progress, true))
+            progressLane(a, sample).some((s) => !acceptsCiProgress(a.refData, s.progress, true))
           );
         }),
       ));
@@ -394,7 +431,13 @@ export async function settlePinnedCi(
       if (!lag && read.status === "ok") {
         for (const owner of current.owners)
           for (const artifact of owner.prs) {
-            if (!inherited(artifact)) continue;
+            const sample = byMr.get(artifact.prNumber ?? 0);
+            const common = sample && commonProgress(artifact, sample);
+            const migrating =
+              sample?.mrPipelineId &&
+              common !== undefined &&
+              sample.mrPipelineId !== String(common);
+            if (!inherited(artifact) && !migrating) continue;
             const previous = artifact.refData;
             const retained = Object.entries(previous).filter(([k]) => isCiRefDataKey(k));
             const clean = {
