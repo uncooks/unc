@@ -314,6 +314,11 @@ async function expireReceipt(
 function subjectUnreferenced() {
   // A scoped slot can belong to a pending original even before any attempt
   // has committed a canonical delivery. Match the frozen repository, not a credential key.
+  // Persisted clone URLs can retain an explicit HTTP :80; URL.origin folds it.
+  const origin = sql`regexp_replace(
+    substring(i.access_target#>>'{frozen,authority,repository,url}', '^(https?://[^/]+)'),
+    '^(http://.*):80$', '\\1'
+  )`;
   return sql`NOT EXISTS (
     SELECT 1 FROM integration_inbox_deliveries d
     JOIN integration_inbox i ON i.id = d.inbox_id
@@ -333,8 +338,7 @@ function subjectUnreferenced() {
         AND d.status <> 'settled'
         AND substring(integration_subjects.connection_key FROM ${FORGE_ROUTING_REPOSITORY_PREFIX.length + 1})::jsonb =
           jsonb_build_array(
-            i.account_id, i.provider,
-            substring(i.access_target#>>'{frozen,authority,repository,url}', '^(https?://[^/]+)'),
+            i.account_id, i.provider, ${origin},
             i.access_target#>>'{frozen,authority,repository,id}'
           )
       OFFSET 0
