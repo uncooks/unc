@@ -3035,6 +3035,72 @@ describe("repository pair in a project with remotes", () => {
       expectStart(basic);
     });
 
+    it.each([
+      ["a missing branch", { exists: false }, { exists: true }, true],
+      ["an existing branch", { exists: true }, { exists: false }, false],
+      ["the signing rule", null, { exists: true }, true],
+    ] as const)(
+      "reads %s answered before a refusal again at Go, though access recovered meanwhile",
+      async (_shape, stale, fresh, starts) => {
+        const ui = pairUi();
+        await ui.settle();
+        const held = Promise.withResolvers<object>();
+        fakes.checkBranch
+          .mockImplementationOnce(() => held.promise)
+          .mockResolvedValue({ ...answer, ...fresh });
+        ui.go();
+        await ui.advance();
+        // Refused, then a tree read asked after the refusal grants again.
+        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+        await heldRead("listRepoFiles", treeInput).resolve(listed);
+        expect(access()).toBe("granted");
+        if (stale) held.resolve({ ...answer, ...stale });
+        else held.reject(rpcError("BAD_REQUEST", signedCommitsBaseMessage("main")));
+        await ui.settle();
+        // Go's answer is outdated whatever access says now: it reads again,
+        // once, and that answer decides.
+        expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+        if (starts) {
+          expect(fakes.errorToast).not.toHaveBeenCalled();
+          expectStart(basic);
+        } else {
+          expect(fakes.enqueue).not.toHaveBeenCalled();
+          expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(
+            'Branch "main" does not exist on another.',
+          );
+        }
+      },
+    );
+
+    it("stops Go when a refusal outdates its check twice", async () => {
+      const ui = pairUi();
+      await ui.settle();
+      const first = Promise.withResolvers<object>();
+      const second = Promise.withResolvers<object>();
+      fakes.checkBranch
+        .mockImplementationOnce(() => first.promise)
+        .mockImplementationOnce(() => second.promise);
+      ui.go();
+      await ui.advance();
+      for (const held of [first, second]) {
+        await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+        await heldRead("listRepoFiles", treeInput).resolve(listed);
+        held.resolve(answer);
+        await ui.settle();
+      }
+      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
+      // Go read twice and stopped; the row then reads its outdated check once
+      // on its own, and nothing asks again.
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(3);
+      const [, , rowRecheck] = fakes.checkBranch.mock.invocationCallOrder;
+      const [stopped] = fakes.errorToast.mock.invocationCallOrder;
+      expect(rowRecheck).toBeGreaterThan(stopped ?? Infinity);
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+      expect(ui.message()).toBeNull();
+      expect(ui.goDisabled()).toBe(false);
+    });
+
     it("queues no start when a refusal lands between the verdict and the queue", async () => {
       const ui = pairUi();
       await ui.settle();

@@ -2071,6 +2071,74 @@ test.describe("task setup: base branch with several remotes", () => {
     }
   });
 
+  test("Go reads its missing-branch answer again after a refusal and a recovery came first, then starts", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const taskId = await createCodeTask(client, { projectId, workflowId, title: "Late answer" });
+    const runtime = await startableRuntime(client, projectId);
+    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    const origin = remotes.get(originId);
+    if (!origin) throw new Error("Missing origin remote");
+    const settledTrees = () =>
+      stub.settled.filter((entry) => entry === `project.listRepoFiles:${originId}:main`).length;
+    try {
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      await expect
+        .poll(() => stub.settled.includes(`project.checkBranchExists:${originId}:main`))
+        .toBe(true);
+      const primary = page.getByTestId("task-setup-primary");
+      await expect(primary).toBeEnabled();
+
+      // Go's check finds no branch; its answer is held.
+      origin.branches.delete("main");
+      const goCheck = stub.hold("project.checkBranchExists", originId, "main");
+      await primary.click();
+      const answer = await goCheck.answer;
+      expect("result" in answer && superjson.deserialize(answer.result.data)).toMatchObject({
+        exists: false,
+      });
+      // Meanwhile # is refused...
+      stub.deny(originId);
+      const refusedAt = settledTrees();
+      await searchOnly(page);
+      await expect.poll(settledTrees).toBe(refusedAt + 1);
+      await clearOnly(page);
+      const error = page.getByTestId("task-setup-base-branch-error");
+      await expect(error).toHaveText("The provider refused access to the repository");
+      // ...then the branch is created and access is back: # lists the tree.
+      origin.branches.add("main");
+      stub.deny(originId, false);
+      await searchOnly(page);
+      await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
+      await clearOnly(page);
+      await expect(error).toHaveCount(0);
+
+      // Go's old answer arrives: it says nothing now, so Go checks again and
+      // starts once, with no missing-branch stop.
+      const checks = stub.checks().length;
+      goCheck.release();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      expect(stub.checks().length).toBeGreaterThan(checks);
+      expect(stub.checks().at(-1)).toMatchObject({ remoteId: originId, baseBranch: "main" });
+      await expect(page.getByText('Branch "main" does not exist on origin.')).toHaveCount(0);
+      await expect(error).toHaveCount(0);
+      gate.release("refuse");
+      await nextFrames(page);
+      expect(gate.calls).toHaveLength(1);
+    } finally {
+      origin.branches.add("main");
+      stub.deny(originId, false);
+      await gate.dispose();
+      await stub.dispose();
+      await runtime.close();
+    }
+  });
+
   test("a one-off failure of Go's check is advice: Retry clears it and Go starts", async ({
     page,
   }) => {

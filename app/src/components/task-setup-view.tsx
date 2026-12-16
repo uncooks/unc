@@ -202,13 +202,15 @@ function sameBranchDraft(a: BranchDraft | undefined, b: BranchDraft): boolean {
  * How Go's repository step ended: `scalar` leaves the project-level checks to
  * the start itself, `verified` read the task's pair fresh and found nothing
  * blocking, `restart` saw the state move under it, and `stop` reported why
- * Go cannot start.
- */
-/**
- * Go's repository verdict. A checked pair carries `admit`, which says at the
- * last moment before the start is queued whether the verdict still holds.
+ * Go cannot start. A checked pair carries `admit`, which says at the last
+ * moment before the start is queued whether the verdict still holds.
  */
 type RepositoryGate = "scalar" | "verified" | "restart" | "stop" | { admit: () => boolean };
+
+/** One Go press: how often its branch check was read again for an outdated answer. */
+interface StartAttempt {
+  rereads: number;
+}
 
 const TASK_SETUP_SLICES = ["taskMeta", "validation", "projectSetup"] as const;
 const PINNED_RUNTIME_UNAVAILABLE =
@@ -2581,7 +2583,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
    * the project's repository signal, the task card the page shows, and the
    * setup's revision, pair and readiness.
    */
-  const repositoryGate = async (): Promise<RepositoryGate> => {
+  const repositoryGate = async (attempt: StartAttempt): Promise<RepositoryGate> => {
     const witness = {
       generation: configGeneration.current(),
       branch: branchVersion.current,
@@ -2641,7 +2643,23 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // Also checked right before the start is queued: a refusal arriving
     // after this verdict holds the start back.
     const ledger = repositoryAccessLedger(queryClient);
-    const admit = () => unchanged() && ledger.pair(accessKey).state !== "denied";
+    const allowed = () => unchanged() && ledger.pair(accessKey).state !== "denied";
+    // A branch answer counts only while the ledger does: asked after the
+    // pair's latest refusal, whatever granted access since.
+    const answered = () => ledger.read("checkBranchExists", input) === "usable";
+    const admitAnswer = { admit: () => allowed() && answered() };
+    /**
+     * An answer a newer refusal outdated says nothing: the check is read
+     * again, once per Go press; an answer outdated again stops it.
+     */
+    const readAgain = (): RepositoryGate => {
+      if (attempt.rereads > 0) {
+        toast.error(REPOSITORY_UNVERIFIED);
+        return "stop";
+      }
+      attempt.rereads += 1;
+      return "restart";
+    };
     if (!unchanged()) return "restart";
     const access = ledger.pair(accessKey);
     if (outcome instanceof Error) {
@@ -2650,10 +2668,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       if (code === "TIMEOUT") {
         // A timeout cannot lift a refusal; otherwise it is advice, and the
         // start checks again.
-        if (access.state !== "denied") return { admit };
+        if (access.state !== "denied") return { admit: allowed };
         toast.error(access.message ?? REPOSITORY_UNVERIFIED);
         return "stop";
       }
+      // The signed-commit policy is the pair's answer: it blocks only while
+      // it counts.
+      if (repositoryErrorOutcome(outcome, pair.baseBranch) === "grant" && !answered())
+        return readAgain();
       toast.error(
         code === "BAD_REQUEST" || code === "PRECONDITION_FAILED"
           ? outcome.message
@@ -2662,13 +2684,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return "stop";
     }
     if (!repositoryResponseMatches(outcome, pair)) return "restart";
-    // A refusal arrived after Go asked: the check is asked again.
-    if (access.state === "denied") return "restart";
+    // A refusal arrived after Go asked, even one access has recovered from
+    // since: the check is asked again.
+    if (access.state === "denied" || !answered()) return readAgain();
     if (!outcome.exists) {
       toast.error(missingBranchMessage(setup, pair));
       return "stop";
     }
-    return { admit };
+    return admitAnswer;
   };
 
   // Publish every committed render to the barrier. This also wakes waiters
@@ -2755,6 +2778,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const failureRevision = () => configQueue.failureRevision() + textWriter.failureRevision();
     const mounted = () => barrier.current !== null;
     const initialFailures = failureRevision();
+    const attempt: StartAttempt = { rereads: 0 };
     try {
       for (;;) {
         const generation = configGeneration.current();
@@ -2793,7 +2817,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           continue;
         }
         if (current.flushEdits() || generation !== configGeneration.current()) continue;
-        const gate = current.repositoryGate ? await current.repositoryGate() : "scalar";
+        const gate = current.repositoryGate ? await current.repositoryGate(attempt) : "scalar";
         // The gate awaited the server: the view may have unmounted meanwhile.
         if (gate === "stop" || !mounted()) return;
         if (gate === "restart" || generation !== configGeneration.current()) continue;
