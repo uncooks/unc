@@ -5,6 +5,7 @@ import { createTRPCReact } from "@trpc/react-query";
 import { createContext, useContext, useEffect, useState } from "react";
 import type { AppRouter } from "@/server/trpc/router";
 import { PERSIST_MAX_AGE } from "@/lib/client-cache/policy";
+import { repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { ThemeProvider } from "@/components/theme-provider";
 import type { UiDarkMode } from "@/lib/ui-theme";
 import { TaskEntityCacheProvider } from "@/contexts/task-entity-cache";
@@ -60,7 +61,7 @@ export function Providers({
     // React Query's online state also tracks whether the server answers, so
     // queries and retries pause during an outage instead of hammering it.
     installServerReachabilityGate();
-    return new QueryClient({
+    const client = new QueryClient({
       defaultOptions: {
         queries: {
           // Freshness is pushed via the `/ws/user` signal hub
@@ -80,6 +81,10 @@ export function Providers({
         },
       },
     });
+    // Repository access is adjudicated from every scoped read this cache
+    // runs, from the first one on. A server render keeps no ledger.
+    if (typeof window !== "undefined") repositoryAccessLedger(client);
+    return client;
   });
   useEffect(() => refetchTransportFailuresOnRecovery(queryClient), [queryClient]);
   const [trpcClient] = useState(() =>

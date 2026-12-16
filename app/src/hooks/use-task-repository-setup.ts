@@ -54,11 +54,42 @@ export function useTaskRepositorySetup(input: {
   const data = query.data ?? lastAnswer.current;
   const signal = useRepositorySignal(projectId);
   // The signal generation the cached answer was read under. A mounted cache
-  // entry is current: every signal resets it.
+  // entry is current: every signal resets it. The ref is the same value for
+  // write paths that cannot wait for a render.
   const [confirmedSignal, setConfirmedSignal] = useState(signal);
+  const confirmedRef = useRef(signal);
+  const confirmSignal = useCallback((asked: number) => {
+    if (asked <= confirmedRef.current) return;
+    confirmedRef.current = asked;
+    setConfirmedSignal((current) => Math.max(current, asked));
+  }, []);
   const pendingSignal = useRef<{ signal: number; mark: number } | null>(null);
   const dataUpdatedAt = query.dataUpdatedAt;
   const fetching = query.fetchStatus === "fetching";
+
+  // A failed read, mounted or imperative, leaves the setup unverified until a
+  // later read succeeds. A reset or a read still pending keeps it so: until
+  // then the pair on screen is held, and nothing writes it.
+  const verification = useRef({
+    failed: query.isError,
+    errorAt: query.errorUpdatedAt,
+    dataAt: query.dataUpdatedAt,
+  });
+  const [, setVerified] = useState(0);
+  const seen = verification.current;
+  if (seen.errorAt !== query.errorUpdatedAt || seen.dataAt !== query.dataUpdatedAt) {
+    const failedNow = seen.errorAt !== query.errorUpdatedAt && query.isError;
+    const answeredNow =
+      seen.dataAt !== query.dataUpdatedAt &&
+      query.data !== undefined &&
+      !query.isPlaceholderData &&
+      !query.isError;
+    seen.errorAt = query.errorUpdatedAt;
+    seen.dataAt = query.dataUpdatedAt;
+    if (answeredNow) seen.failed = false;
+    else if (failedNow) seen.failed = true;
+  }
+  const failed = seen.failed;
 
   useEffect(() => {
     if (signal <= confirmedSignal) return;
@@ -73,8 +104,8 @@ export function useTaskRepositorySetup(input: {
     const pending = pendingSignal.current;
     if (!pending || fetching || dataUpdatedAt <= pending.mark) return;
     pendingSignal.current = null;
-    setConfirmedSignal((current) => Math.max(current, pending.signal));
-  }, [dataUpdatedAt, fetching]);
+    confirmSignal(pending.signal);
+  }, [dataUpdatedAt, fetching, confirmSignal]);
 
   const cardBehind = data !== undefined && cardVersion != null && cardVersion > data.cardChangeSeq;
   const liveCard = useRef(cardVersion);
@@ -100,17 +131,45 @@ export function useTaskRepositorySetup(input: {
     query.data !== undefined &&
     !query.isPlaceholderData &&
     !query.isError &&
+    !failed &&
     confirmedSignal >= signal;
   const confirmed = current && !cardBehind;
+  // Held: the setup on screen is unverified, or was read before the latest
+  // repository signal, from the signal itself on (the cache may still hold
+  // the older answer for a moment).
+  const held = failed || (data !== undefined && confirmedSignal < signal);
 
   /** Read the setup from the server now, for a write or for Go. */
-  const fetchFresh = useCallback(
-    () =>
-      freshRead(
+  const fetchFresh = useCallback(async () => {
+    const asked = readRepositorySignal(projectId);
+    try {
+      const setup = await freshRead(
         () => utils.task.repositorySetup.cancel(key),
         () => utils.task.repositorySetup.fetch(key, { staleTime: 0 }),
+      );
+      verification.current.failed = false;
+      confirmSignal(asked);
+      setVerified((count) => count + 1);
+      return setup;
+    } catch (error) {
+      verification.current.failed = true;
+      setVerified((count) => count + 1);
+      throw error;
+    }
+  }, [key, utils, projectId, confirmSignal]);
+  /** Read the setup again after a failure; true once a read succeeded. */
+  const retry = useCallback(
+    () =>
+      fetchFresh().then(
+        () => true,
+        () => false,
       ),
-    [key, utils],
+    [fetchFresh],
+  );
+  /** Whether the setup is held now, before a render shows it. */
+  const isHeld = useCallback(
+    () => verification.current.failed || readRepositorySignal(projectId) > confirmedRef.current,
+    [projectId],
   );
   const readSignal = useCallback(() => readRepositorySignal(projectId), [projectId]);
   /** The setup in the cache now, which a render may not show yet. */
@@ -120,10 +179,12 @@ export function useTaskRepositorySetup(input: {
     data,
     current,
     confirmed,
-    failed: query.isError,
+    failed,
+    held,
+    isHeld,
     fetching,
     /** Read the setup again after a failure, without waiting for Go. */
-    retry: query.refetch,
+    retry,
     cardAhead,
     fetchFresh,
     readCached,

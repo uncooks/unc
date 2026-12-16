@@ -25,10 +25,11 @@ const fakes = vi.hoisted(() => ({
   errorToast: vi.fn(),
   fetchSetup: vi.fn<() => Promise<RepositorySetup>>(),
   checkBranch: vi.fn<(input: BranchCheckInput) => Promise<object>>(),
-  branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => object>(),
-  treeQuery: vi.fn<(input: object, options: { enabled: boolean }) => object>(),
-  resetTree: vi.fn<(input: object) => Promise<void>>(),
+  /** What the mounted branch check reads when it has no answer cached. */
+  mountedCheck: vi.fn<(input: BranchCheckInput) => Promise<object>>(),
+  branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => void>(),
   cancelCheck: vi.fn<(input: object) => Promise<void>>(),
+  actions: vi.fn<() => object>(),
 }));
 
 vi.mock("react", async (original) => {
@@ -139,7 +140,7 @@ vi.mock("@/components/providers", () => {
     trpc: {
       useUtils: () => ({
         task: {
-          actions: { getData: () => ({ availableActions: [startAction] }) },
+          actions: { getData: () => fakes.actions() },
           snapshot: { invalidate, getData: () => queryClient.getQueryData(snapshotKey) },
           taskMetaSlice: { invalidate, getData: () => queryClient.getQueryData(metaKey) },
           repositorySetup: {
@@ -151,10 +152,21 @@ vi.mock("@/components/providers", () => {
         },
         project: {
           checkBranchExists: {
-            fetch: (input: BranchCheckInput) => fakes.checkBranch(input),
-            cancel: (input?: object) => (input ? fakes.cancelCheck(input) : Promise.resolve()),
+            fetch: (input: BranchCheckInput, options?: { staleTime?: number }) =>
+              queryClient.query({
+                queryKey: readKey("checkBranchExists", input),
+                queryFn: () => fakes.checkBranch(input),
+                staleTime: options?.staleTime ?? 0,
+              }),
+            cancel: async (input?: object) => {
+              if (!input) return;
+              await fakes.cancelCheck(input);
+              await queryClient.cancelQueries({
+                queryKey: readKey("checkBranchExists", input),
+                exact: true,
+              });
+            },
           },
-          listRepoFiles: { reset: (input: object) => fakes.resetTree(input) },
         },
         workflow: {
           get: {
@@ -173,8 +185,8 @@ vi.mock("@/components/providers", () => {
             isPlaceholderData: false,
             isError: repo.failed,
             dataUpdatedAt: repo.updatedAt,
+            errorUpdatedAt: repo.errorAt,
             fetchStatus: repo.fetching ? "fetching" : "idle",
-            refetch: () => readSetupAgain(),
           }),
         },
         update: { useMutation: () => ({ mutateAsync: fakes.update }) },
@@ -209,12 +221,12 @@ vi.mock("@/components/providers", () => {
           }),
         },
         checkBranchExists: {
-          useQuery: (input: BranchCheckInput, options: { enabled: boolean }) =>
-            (fakes.branchQuery(input, options) as object | undefined) ?? {},
-        },
-        listRepoFiles: {
-          useQuery: (input: object, options: { enabled: boolean }) =>
-            (fakes.treeQuery(input, options) as object | undefined) ?? {},
+          useQuery: (input: BranchCheckInput, options: { enabled: boolean }) => {
+            fakes.branchQuery(input, options);
+            return cachedRead("checkBranchExists", input, options.enabled, () =>
+              fakes.mountedCheck(input),
+            );
+          },
         },
         listLinks: emptyQuery,
       },
@@ -261,12 +273,15 @@ import {
   REPOSITORY_NOT_READY,
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
-  repositoryAccessAnswer,
+  repositoryDataOutcome,
+  repositoryErrorOutcome,
   retryRepositoryRead,
   type RepositoryPairDraft,
   type RepositorySetup,
 } from "@/lib/task-repository-pair";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
+import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
+import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
 
 const scope = { projectId: "project", taskId: "task" };
 const snapshotKey = getQueryKey(trpc.task.snapshot, scope, "query");
@@ -274,6 +289,73 @@ const metaKey = getQueryKey(trpc.task.taskMetaSlice, scope, "query");
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, gcTime: Infinity } },
 });
+// As the app's providers do: every scoped read is seen from the first one.
+repositoryAccessLedger(queryClient);
+/** The query key tRPC gives a scoped repository read. */
+function readKey(procedure: "checkBranchExists" | "listRepoFiles", input: object) {
+  return [["project", procedure], { input, type: "query" }];
+}
+/** One scoped read through the query cache, held until it is answered. */
+function heldRead(procedure: "checkBranchExists" | "listRepoFiles", input: object) {
+  const answer = Promise.withResolvers<object>();
+  const done = queryClient
+    .query({ queryKey: readKey(procedure, input), queryFn: () => answer.promise })
+    .catch(() => undefined);
+  return {
+    resolve: async (data: object) => {
+      answer.resolve(data);
+      await done;
+    },
+    fail: async (code: string, message?: string) => {
+      answer.reject(rpcError(code, message));
+      await done;
+    },
+  };
+}
+/**
+ * A refusal the cache records at once, as its fetch and error dispatches
+ * notify: for a moment no promise can reach.
+ */
+function refuseAtOnce(input: object, message: string) {
+  const cache = queryClient.getQueryCache();
+  const query = cache.build(queryClient, { queryKey: readKey("listRepoFiles", input) });
+  cache.notify({ type: "updated", query, action: { type: "fetch" } });
+  cache.notify({
+    type: "updated",
+    query,
+    action: { type: "error", error: rpcError("FORBIDDEN", message) },
+  });
+}
+/** What a sign-out or sign-in does to repository reads: reset, then dropped. */
+function resetAuth() {
+  resetClientCacheGeneration();
+  queryClient.removeQueries({ queryKey: [["project"]] });
+}
+/**
+ * A mounted read backed by the query cache, as `useQuery` reports it: it
+ * reads when enabled with nothing cached (first, or after a reset), and shows
+ * whatever the cache holds for its key, imperative reads included.
+ */
+function cachedRead(
+  procedure: "checkBranchExists" | "listRepoFiles",
+  input: object,
+  enabled: boolean,
+  read: () => Promise<object>,
+) {
+  const queryKey = readKey(procedure, input);
+  const cached = queryClient.getQueryState(queryKey);
+  if (enabled && (!cached || (cached.status === "pending" && cached.fetchStatus === "idle")))
+    void queryClient.query({ queryKey, queryFn: read }).catch(() => undefined);
+  const state = queryClient.getQueryState(queryKey);
+  return {
+    data: state?.data,
+    error: state?.error ?? null,
+    isError: state?.status === "error",
+    dataUpdatedAt: state?.dataUpdatedAt ?? 0,
+    errorUpdatedAt: state?.errorUpdatedAt ?? 0,
+    fetchStatus: state?.fetchStatus ?? "idle",
+  };
+}
 let entityCache: TaskEntityCache;
 let phase: "setup" | "execute" = "setup";
 const startAction = { kind: "start_task", ownerKind: "task", ownerId: null };
@@ -382,6 +464,8 @@ const repo = {
   cached: legacySetup as RepositorySetup | undefined,
   /** The last refetch failed; the cache keeps its previous answer. */
   failed: false,
+  /** When the mounted setup query last failed. */
+  errorAt: 0,
   /** A read is in flight. */
   fetching: false,
   updatedAt: 1,
@@ -389,6 +473,7 @@ const repo = {
 };
 function serveSetup() {
   repo.cached = structuredClone(repo.server);
+  repo.failed = false;
   repo.updatedAt += 1;
   return Promise.resolve(repo.cached);
 }
@@ -397,6 +482,16 @@ function readSetupAgain() {
     () => undefined,
     () => undefined,
   );
+}
+/** The mounted setup query's refetch fails; it keeps its previous answer. */
+function failSetupRead() {
+  repo.failed = true;
+  repo.errorAt += 1;
+}
+/** The mounted setup query reads the setup again, successfully. */
+function recoverSetupRead() {
+  repo.failed = false;
+  repo.updatedAt += 1;
 }
 function rpcError(code: string, message = code) {
   return Object.assign(new Error(message), { data: { code } });
@@ -426,6 +521,7 @@ beforeEach(() => {
   repo.server = legacySetup;
   repo.cached = legacySetup;
   repo.failed = false;
+  repo.errorAt = 0;
   repo.fetching = false;
   repo.updatedAt = 1;
   repo.branches = new Set([
@@ -441,14 +537,11 @@ beforeEach(() => {
       ? Promise.reject(rpcError("CONFLICT"))
       : Promise.resolve(checkAnswer(input)),
   );
-  fakes.branchQuery.mockImplementation((input: BranchCheckInput, { enabled }) =>
-    enabled && input.scope
-      ? { data: checkAnswer(input), dataUpdatedAt: 1, errorUpdatedAt: 0 }
-      : { dataUpdatedAt: 0, errorUpdatedAt: 0 },
+  fakes.mountedCheck.mockImplementation((input: BranchCheckInput) =>
+    Promise.resolve(checkAnswer(input)),
   );
-  fakes.treeQuery.mockImplementation(() => ({ dataUpdatedAt: 0, errorUpdatedAt: 0 }));
   fakes.cancelCheck.mockResolvedValue(undefined);
-  fakes.resetTree.mockResolvedValue(undefined);
+  fakes.actions.mockImplementation(() => ({ availableActions: [startAction] }));
   fakes.update.mockImplementation(
     (input: TaskSetupFieldUpdate & { deliverable?: "code" | "answer"; baseBranch?: string }) => {
       if (input.deliverable === "code") task = { ...task, deliveryCode: "required" };
@@ -472,6 +565,9 @@ beforeEach(() => {
 afterEach(() => {
   harness.dispose();
   queryClient.clear();
+  // A sign-out's reset: the access ledger forgets every pair.
+  resetClientCacheGeneration();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.useRealTimers();
@@ -1602,6 +1698,13 @@ describe("repository pair in a project with remotes", () => {
     onCommit: () => void;
     onCancel: () => void;
   }
+  interface RetryProps {
+    pending: boolean;
+    onRetry: (button: HTMLElement) => Promise<void>;
+    testId?: string;
+  }
+  /** The Retry control a press hands its handler. */
+  const retryButton: HTMLElement = { focus: vi.fn() } as never;
   interface EditorProps {
     repoUrl?: string;
     repoFiles?: {
@@ -1704,7 +1807,47 @@ describe("repository pair in a project with remotes", () => {
       await settle();
     };
     const goDisabled = () => ui.pick("task-setup-primary").disabled === true;
-    return { ...ui, pairNodes, pair, message, editor, settle, choose, commit, goDisabled };
+    const retry = (kind: "setup" | "check") =>
+      jsxNodes<ElementProps>(ui.find(() => true))
+        .filter(({ type }) => typeof type === "function" && type.name === "BaseBranchRetry")
+        .map(({ props }) => {
+          const retryProps: RetryProps = props as never;
+          return retryProps;
+        })
+        .find(({ testId }) =>
+          kind === "check" ? testId === "task-setup-base-branch-retry" : testId === undefined,
+        ) ?? null;
+    /** Press a line's Retry, as `retryButton`; resolves once its read settled. */
+    const pressRetry = (kind: "setup" | "check") => {
+      const control = retry(kind);
+      if (!control) throw new Error(`Expected the ${kind} Retry`);
+      return control.onRetry(retryButton);
+    };
+    // Where focus is, for a Retry handing it back; and what the Base branch
+    // control receives.
+    const focus = { activeElement: null as object | null, baseBranch: { focus: vi.fn() } };
+    vi.stubGlobal("document", focus);
+    const baseRow = () => {
+      const { ref }: { ref: { current: object | null } } = ui.find(
+        ({ props }) => "data-goal-base-intent" in props,
+      ).props as never;
+      ref.current = { querySelector: () => focus.baseBranch };
+    };
+    return {
+      ...ui,
+      pairNodes,
+      pair,
+      message,
+      editor,
+      settle,
+      choose,
+      commit,
+      goDisabled,
+      retry,
+      pressRetry,
+      focus,
+      baseRow,
+    };
   }
 
   const pairWrite = (baseBranch: string, expectedCardChangeSeq: number, remoteId?: string) => [
@@ -2166,24 +2309,36 @@ describe("repository pair in a project with remotes", () => {
     expectStart(basic);
   });
 
-  it.each([
-    [
-      "setup",
-      () => fakes.fetchSetup.mockImplementationOnce(() => Promise.reject(rpcError("NOT_FOUND"))),
-    ],
-    [
-      "check",
-      () => fakes.checkBranch.mockImplementationOnce(() => Promise.reject(rpcError("NOT_FOUND"))),
-    ],
-  ])("ends Go recoverably when the %s read loses access", async (_title, lose) => {
+  it("ends Go recoverably when the setup read loses access", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
-    lose();
+    fakes.fetchSetup.mockImplementationOnce(() => Promise.reject(rpcError("NOT_FOUND")));
     ui.go();
     await ui.settle();
     expect(fakes.enqueue).not.toHaveBeenCalled();
     expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+    expect(ui.goDisabled()).toBe(false);
+    ui.go();
+    await ui.settle();
+    expectStart(basic);
+  });
+
+  it("holds Go back after its check is refused, until a check Retry grants", async () => {
+    serveRepository(convertedSetup);
+    const ui = pairUi();
+    await ui.settle();
+    fakes.checkBranch.mockImplementationOnce(() =>
+      Promise.reject(rpcError("NOT_FOUND", "Repository not found")),
+    );
+    ui.go();
+    await ui.settle();
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+    expect(ui.goDisabled()).toBe(true);
+    expect(ui.message()).toBe("Repository not found");
+    await ui.pressRetry("check");
+    await ui.settle();
     expect(ui.goDisabled()).toBe(false);
     ui.go();
     await ui.settle();
@@ -2299,7 +2454,7 @@ describe("repository pair in a project with remotes", () => {
       value: { remoteId: "r-origin", branch: "main" },
       disabled: false,
     });
-    repo.failed = true;
+    failSetupRead();
     await ui.advance();
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-origin", branch: "main" },
@@ -2310,7 +2465,7 @@ describe("repository pair in a project with remotes", () => {
     serveRepository({ ...convertedSetup, remotes: [originRemote] });
     await ui.advance();
     expect(ui.branch()).toMatchObject({ disabled: false, held: true });
-    repo.failed = false;
+    recoverSetupRead();
     await ui.advance();
     expect(ui.branch()).toMatchObject({ disabled: false, held: false });
   });
@@ -2331,9 +2486,11 @@ describe("repository pair in a project with remotes", () => {
 
   it("ignores a check answered for another pair", async () => {
     serveRepository(convertedSetup);
-    fakes.branchQuery.mockImplementation((_input: BranchCheckInput, { enabled }) =>
-      enabled ? { data: { exists: false, remoteId: "r-origin", baseBranch: "develop" } } : {},
-    );
+    fakes.mountedCheck.mockResolvedValue({
+      exists: false,
+      remoteId: "r-origin",
+      baseBranch: "develop",
+    });
     const ui = pairUi();
     await ui.settle();
     expect(ui.message()).toBeNull();
@@ -2424,7 +2581,7 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     // A project change drops the cached setup; the read that replaces it fails.
     repo.cached = undefined;
-    repo.failed = true;
+    failSetupRead();
     await ui.advance();
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-another", branch: "release/next" },
@@ -2432,15 +2589,9 @@ describe("repository pair in a project with remotes", () => {
       held: true,
     });
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
-    const unverified = ui.pick("task-setup-base-branch-unverified");
-    const retry = [unverified.children]
-      .flat()
-      .flatMap((child) => jsxNodes<ElementProps>(child))
-      .find(({ props }) => typeof props.onClick === "function");
-    expect(retry).toBeDefined();
     const reads = fakes.fetchSetup.mock.calls.length;
     repo.failed = false;
-    retry?.props.onClick?.();
+    void ui.pressRetry("setup");
     await ui.settle();
     expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 1);
     expect(ui.pair()).toMatchObject({
@@ -2450,6 +2601,170 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
+  it.each([
+    ["a reset setup", true],
+    ["a kept setup", false],
+  ])(
+    "holds the pair through %s whose Retry is pending, and writes nothing",
+    async (_shape, reset) => {
+      serveRepository(convertedSetup);
+      const ui = pairUi();
+      await ui.settle();
+      const draft = { remoteId: "r-another", branch: "release/next" };
+      ui.pair().onOpen();
+      ui.pair().onChange(draft, true);
+      if (reset) repo.cached = undefined;
+      failSetupRead();
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: draft, held: true });
+      const held = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await held.promise;
+        return serveSetup();
+      });
+      const retrying = ui.pressRetry("setup");
+      await ui.settle();
+      expect(ui.retry("setup")).toMatchObject({ pending: true });
+      expect(ui.pair()).toMatchObject({ value: draft, held: true });
+      // Enter and leaving the group write nothing while held.
+      ui.pair().onCommit();
+      await ui.settle();
+      expect(fakes.update).not.toHaveBeenCalled();
+      held.resolve(undefined);
+      await retrying;
+      await ui.settle();
+      expect(ui.retry("setup")).toBeNull();
+      expect(ui.pair()).toMatchObject({ value: draft, held: false });
+      expect(fakes.update).not.toHaveBeenCalled();
+      await ui.commit();
+      expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
+    },
+  );
+
+  describe("one remote's draft held through a setup read", () => {
+    const single = () => {
+      serveRepository({ ...convertedSetup, remotes: [originRemote] });
+      return pairUi();
+    };
+    const field = (ui: ReturnType<typeof pairUi>) => {
+      const { pair } = ui.branch() as ElementProps & {
+        pair?: {
+          onOpen: () => void;
+          onCommit: () => void;
+          onCancel: (openedWith: string) => void;
+        };
+      };
+      if (!pair) throw new Error("Expected the one remote's branch editor");
+      return pair;
+    };
+    /** Type `develop`, then fail the setup read before the autosave debounce. */
+    const heldDraft = async () => {
+      const ui = single();
+      await ui.settle();
+      field(ui).onOpen();
+      ui.branch().onChange?.("develop");
+      await ui.advance();
+      failSetupRead();
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ value: "develop", held: true });
+      expect(fakes.update).not.toHaveBeenCalled();
+      await ui.pressRetry("setup");
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ value: "develop", held: false });
+      await ui.settle();
+      expect(fakes.update).not.toHaveBeenCalled();
+      return ui;
+    };
+
+    it("saves a draft held through a failed read only on Enter", async () => {
+      const ui = await heldDraft();
+      field(ui).onCommit();
+      await ui.settle();
+      expect(fakes.update.mock.calls).toEqual([pairWrite("develop", 5)]);
+    });
+
+    it("saves a draft held through a failed read on a new edit", async () => {
+      const ui = await heldDraft();
+      ui.branch().onChange?.("develop2");
+      await ui.settle();
+      expect(fakes.update.mock.calls).toEqual([pairWrite("develop2", 5)]);
+    });
+
+    it("saves a draft held through a failed read at Go", async () => {
+      const ui = await heldDraft();
+      ui.go();
+      await ui.settle();
+      expect(fakes.update.mock.calls).toEqual([pairWrite("develop", 5)]);
+      expectStart(basic);
+    });
+
+    it("discards a draft held through a failed read on Escape", async () => {
+      const ui = await heldDraft();
+      field(ui).onCancel("main");
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ value: "main" });
+      await ui.settle();
+      expect(fakes.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["typed while the reconnect read is out", false],
+      ["typed before it, the debounce ending while it is out", true],
+    ])("holds a draft %s", async (_when, typedFirst) => {
+      const ui = single();
+      await ui.settle();
+      const held = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await held.promise;
+        return serveSetup();
+      });
+      const type = async () => {
+        field(ui).onOpen();
+        ui.branch().onChange?.("develop");
+        await ui.advance();
+      };
+      if (typedFirst) await type();
+      // The cache keeps the setup read before the signal; nothing failed.
+      bumpRepositorySignal(scope.projectId);
+      repo.fetching = !typedFirst;
+      if (!typedFirst) await type();
+      await ui.settle();
+      expect(fakes.fetchSetup).toHaveBeenCalledTimes(1);
+      expect(ui.branch()).toMatchObject({ value: "develop", held: true });
+      expect(fakes.update).not.toHaveBeenCalled();
+      repo.fetching = false;
+      held.resolve(undefined);
+      await ui.settle();
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ value: "develop", held: false });
+      expect(fakes.update).not.toHaveBeenCalled();
+      field(ui).onCommit();
+      await ui.settle();
+      expect(fakes.update.mock.calls).toEqual([pairWrite("develop", 5)]);
+    });
+  });
+
+  it("reads a held setup first at Go: a failure writes nothing, a success starts", async () => {
+    serveRepository(convertedSetup);
+    const ui = pairUi();
+    await ui.settle();
+    ui.pair().onOpen();
+    ui.pair().onChange({ remoteId: "r-another", branch: "release/next" }, true);
+    failSetupRead();
+    await ui.settle();
+    fakes.fetchSetup.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR"));
+    ui.go();
+    await ui.settle();
+    expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+    expect(fakes.update).not.toHaveBeenCalled();
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    ui.go();
+    await ui.settle();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
+    expect(checkedPairs()).toEqual(["r-another:release/next"]);
+    expectStart(basic);
+  });
+
   it("shows a saved switch whose read-back failed, not the older cached pair", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
@@ -2457,7 +2772,7 @@ describe("repository pair in a project with remotes", () => {
     await ui.choose({ remoteId: "r-another", branch: "main" }, false);
     // The read before the write succeeds; the read-back after it fails.
     fakes.fetchSetup.mockImplementationOnce(serveSetup).mockImplementationOnce(() => {
-      repo.failed = true;
+      failSetupRead();
       return Promise.reject(rpcError("INTERNAL_SERVER_ERROR"));
     });
     await ui.commit();
@@ -2505,139 +2820,315 @@ describe("repository pair in a project with remotes", () => {
     const live = { webUrl: "https://github.com/org/another", ref: "main" };
     const answer = { exists: true, remoteId: "r-another", baseBranch: "main" };
     const listed = { files: [{ path: "README.md" }], remoteId: "r-another", baseBranch: "main" };
-    const treeInput = {
-      projectId: scope.projectId,
-      scope: { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" },
-      ref: "main",
-    };
-    const checkInput = { projectId: scope.projectId, branch: "main", scope: treeInput.scope };
-    /** The branch check and the # tree as the page observes them; each read is a step. */
-    function reads() {
-      const recheck = vi.fn(() => Promise.resolve());
-      const state = {
-        check: { data: answer, dataUpdatedAt: 1, errorUpdatedAt: 0 } as object,
-        tree: { dataUpdatedAt: 0, errorUpdatedAt: 0 } as object,
-      };
-      fakes.branchQuery.mockImplementation((_input, { enabled }) =>
-        enabled ? { ...state.check, refetch: recheck } : {},
-      );
-      fakes.treeQuery.mockImplementation(() => state.tree);
-      return { state, recheck };
-    }
-    const refused = (code: string, at: number, message = "The provider refused access") => ({
-      data: answer,
-      dataUpdatedAt: 1,
-      error: rpcError(code, message),
-      errorUpdatedAt: at,
+    const readScope = { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" };
+    const checkInput = { projectId: scope.projectId, branch: "main", scope: readScope };
+    const treeInput = { projectId: scope.projectId, scope: readScope, ref: "main" };
+    const accessKey = repositoryAccessKey(scope.projectId, scope.taskId, {
+      remoteId: "r-another",
+      baseBranch: "main",
     });
+    const access = () => repositoryAccessLedger(queryClient).pair(accessKey).state;
+    const refused = () => rpcError("FORBIDDEN", "No access");
+    /** A repository signal, and the reset of repository reads that follows it. */
+    const signal = () => {
+      bumpRepositorySignal(scope.projectId);
+      return queryClient.resetQueries({ queryKey: [["project"]] });
+    };
 
     beforeEach(() => {
       serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "main" });
     });
 
-    it("withdraws links on a refusal until a later read succeeds", async () => {
-      const { state, recheck } = reads();
-      state.tree = { data: listed, dataUpdatedAt: 1, errorUpdatedAt: 0 };
+    it("stays denied when a refusal and an older answer settle before any render", async () => {
+      const older = heldRead("checkBranchExists", checkInput);
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      await older.resolve(answer);
       const ui = pairUi();
       await ui.settle();
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      // A timeout is advice: access still stands.
-      state.check = refused("TIMEOUT", 2);
-      await ui.advance();
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(fakes.resetTree).not.toHaveBeenCalled();
-      // The provider refuses the pair the setup still reports as ready: links
-      // go inert, Go is held back, and the tree listed before is dropped.
-      state.check = refused("BAD_REQUEST", 3);
-      await ui.advance();
+      expect(fakes.mountedCheck).not.toHaveBeenCalled();
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
       expect(ui.goDisabled()).toBe(true);
-      expect(ui.message()).toBe("The provider refused access");
-      expect(fakes.resetTree.mock.calls).toEqual([[treeInput]]);
-      expect(recheck).not.toHaveBeenCalled();
-      // A tree listed after the refusal restores links, and checks the branch again.
-      state.tree = { data: listed, dataUpdatedAt: 4, errorUpdatedAt: 0 };
-      await ui.advance();
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(recheck).toHaveBeenCalledTimes(1);
-      state.check = { data: answer, dataUpdatedAt: 5, errorUpdatedAt: 3 };
-      await ui.advance();
+      expect(ui.message()).toBe("No access");
+      expect(ui.retry("check")).toMatchObject({ pending: false });
+      // The `#` picker lists a tree only once its own answer counts.
+      expect(repositoryAccessLedger(queryClient).read("listRepoFiles", treeInput)).toBe("refused");
+      expect(fakes.checkBranch).not.toHaveBeenCalled();
+    });
+
+    it("recovers on a check Retry, and keeps access through a later timeout or failure", async () => {
+      fakes.mountedCheck.mockRejectedValueOnce(refused());
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(access()).toBe("granted");
       expect(ui.goDisabled()).toBe(false);
-      // A refused tree refresh withdraws access again and cancels a check in flight.
-      state.tree = { ...refused("FORBIDDEN", 6), data: listed, dataUpdatedAt: 4 };
-      await ui.advance();
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
-      expect(ui.goDisabled()).toBe(true);
-      expect(fakes.cancelCheck.mock.calls).toEqual([[checkInput]]);
-      expect(fakes.resetTree).toHaveBeenCalledTimes(1);
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(ui.message()).toBeNull();
+      for (const code of ["TIMEOUT", "INTERNAL_SERVER_ERROR"]) {
+        await heldRead("checkBranchExists", checkInput).fail(code, `Check failed: ${code}`);
+        await ui.settle();
+        expect(access()).toBe("granted");
+        expect(ui.goDisabled()).toBe(false);
+        expect(ui.editor()).toMatchObject({ fileLinks: live });
+        expect(ui.message()).toBe(`Check failed: ${code}`);
+        expect(ui.retry("check")).toMatchObject({ pending: false });
+      }
     });
 
-    it("drops a tree still in flight at a refusal, even one never answered", async () => {
-      const { state } = reads();
-      state.tree = { dataUpdatedAt: 0, errorUpdatedAt: 0, fetchStatus: "fetching" };
+    it("keeps a failed first check's line and Retry while Retry reads, then starts", async () => {
+      fakes.mountedCheck.mockRejectedValueOnce(
+        rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
+      );
       const ui = pairUi();
       await ui.settle();
-      state.check = refused("BAD_REQUEST", 3);
+      expect(ui.message()).toBe("Provider failed");
+      expect(ui.goDisabled()).toBe(false);
+      const held = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+      const retrying = ui.pressRetry("check");
       await ui.advance();
-      expect(fakes.resetTree.mock.calls).toEqual([[treeInput]]);
+      // The read from idle clears the cached error; the line stays as it was.
+      expect(queryClient.getQueryState(readKey("checkBranchExists", checkInput))?.error).toBeNull();
+      expect(ui.message()).toBe("Provider failed");
+      expect(ui.retry("check")).toMatchObject({ pending: true });
+      held.resolve(answer);
+      await retrying;
+      await ui.settle();
+      expect(ui.message()).toBeNull();
+      expect(ui.retry("check")).toBeNull();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+
+      // Go's own check fails: a recoverable stop that leaves access as it was.
+      fakes.checkBranch.mockRejectedValueOnce(rpcError("INTERNAL_SERVER_ERROR", "Provider failed"));
+      ui.go();
+      await ui.settle();
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+      expect(ui.goDisabled()).toBe(false);
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(ui.message()).toBe("Provider failed");
+      expect(ui.retry("check")).toMatchObject({ pending: false });
+      ui.go();
+      await ui.settle();
+      expectStart(basic);
+    });
+
+    it("stops Go on a refusal that arrives while its check is read, then times out", async () => {
+      const ui = pairUi();
+      await ui.settle();
+      expect(access()).toBe("granted");
+      const held = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+      ui.go();
+      await ui.advance();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      held.reject(rpcError("TIMEOUT", "The provider did not answer"));
+      await ui.settle();
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("No access");
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.message()).toBe("No access");
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
     });
 
-    it("lets no answer from before a refusal grant access again", async () => {
-      const { state } = reads();
-      state.check = { dataUpdatedAt: 0, errorUpdatedAt: 0, fetchStatus: "fetching" };
+    it("asks again when Go's check answers after a newer refusal", async () => {
       const ui = pairUi();
       await ui.settle();
-      // The tree is refused while the branch check is still in flight.
-      state.tree = refused("BAD_REQUEST", 3, "Tree refused");
+      const held = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+      ui.go();
       await ui.advance();
-      expect(fakes.cancelCheck.mock.calls).toEqual([[checkInput]]);
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      held.resolve(answer);
+      await ui.settle();
+      // The answer was asked before the refusal: the barrier checks again,
+      // and that answer, asked after it, grants.
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+      expect(access()).toBe("granted");
+      expect(fakes.errorToast).not.toHaveBeenCalled();
+      expectStart(basic);
+    });
+
+    it("queues no start when a refusal lands between the verdict and the queue", async () => {
+      const ui = pairUi();
+      await ui.settle();
+      fakes.actions.mockImplementationOnce(() => {
+        refuseAtOnce(treeInput, "No access");
+        return { availableActions: [startAction] };
+      });
+      ui.go();
+      await ui.settle();
+      // The barrier starts over: its second check, asked after the refusal,
+      // grants, and only then is the start queued.
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+      const [, second] = fakes.checkBranch.mock.invocationCallOrder;
+      const [queued] = fakes.enqueue.mock.invocationCallOrder;
+      expect(queued).toBeGreaterThan(second ?? Infinity);
+      expectStart(basic);
+    });
+
+    it("checks again once when a tree grants after a refused check; Retry asks after that", async () => {
+      const branchRefused = () => rpcError("BAD_REQUEST", "Branch refused");
+      fakes.mountedCheck.mockRejectedValueOnce(branchRefused());
+      const ui = pairUi();
+      await ui.settle();
       expect(ui.goDisabled()).toBe(true);
-      expect(ui.message()).toBe("Tree refused");
-      // An answer stamped no later than the refusal grants nothing.
-      state.check = { data: answer, dataUpdatedAt: 3, errorUpdatedAt: 0 };
-      await ui.advance();
-      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      fakes.checkBranch.mockRejectedValueOnce(branchRefused());
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await ui.settle();
+      // The automatic check is refused again: denied.
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      expect(access()).toBe("denied");
       expect(ui.goDisabled()).toBe(true);
-      state.check = { data: answer, dataUpdatedAt: 4, errorUpdatedAt: 0 };
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      // A tree granting again asks no further check; the refusal stays shown.
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.message()).toBe("Branch refused");
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+      expect(ui.goDisabled()).toBe(false);
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      expect(ui.message()).toBeNull();
+    });
+
+    it("lets a missing-branch answer asked before a refusal block nothing", async () => {
+      const held = Promise.withResolvers<object>();
+      fakes.mountedCheck.mockImplementationOnce(() => held.promise);
+      const ui = pairUi();
+      await ui.settle();
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      held.resolve({ ...answer, exists: false });
+      await ui.settle();
+      expect(ui.message()).toBe("No access");
+      // Access comes back: the check is read once more on its own.
+      const recheck = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => recheck.promise);
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      expect(ui.message()).toBeNull();
+      expect(ui.goDisabled()).toBe(false);
+      recheck.resolve(answer);
+      await ui.settle();
+      expect(ui.message()).toBeNull();
+      expect(ui.goDisabled()).toBe(false);
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers Retry on a check left stale once its automatic read is spent", async () => {
+      fakes.mountedCheck.mockResolvedValueOnce({ ...answer, exists: false });
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.message()).toBe('Branch "main" does not exist on another.');
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      const recheck = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => recheck.promise);
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      // Refused again while the automatic read is out: its answer is stale.
+      await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+      recheck.resolve(answer);
+      await ui.settle();
+      expect(ui.goDisabled()).toBe(true);
+      await heldRead("listRepoFiles", treeInput).resolve(listed);
+      for (let pass = 0; pass < 3; pass += 1) await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
+      expect(ui.message()).toBe("Branch not checked");
+      expect(ui.goDisabled()).toBe(false);
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
+      expect(ui.message()).toBeNull();
+      expect(ui.retry("check")).toBeNull();
+    });
+
+    it.each([
+      ["still on Retry", true],
+      ["moved on", false],
+    ])("hands focus to the Base branch control only when it is %s", async (_where, stays) => {
+      fakes.mountedCheck.mockRejectedValueOnce(
+        rpcError("INTERNAL_SERVER_ERROR", "Provider failed"),
+      );
+      const ui = pairUi();
+      await ui.settle();
+      ui.baseRow();
+      const held = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+      ui.focus.activeElement = retryButton;
+      const retrying = ui.pressRetry("check");
       await ui.advance();
+      if (!stays) ui.focus.activeElement = { other: true };
+      held.resolve(answer);
+      await retrying;
+      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
+    });
+
+    it("counts no grant from before a repository signal", async () => {
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.editor()).toMatchObject({ fileLinks: live });
+      const held = Promise.withResolvers<object>();
+      fakes.mountedCheck.mockImplementationOnce(() => held.promise);
+      await signal();
+      await ui.settle();
+      expect(fakes.mountedCheck).toHaveBeenCalledTimes(2);
+      expect(access()).toBe("unknown");
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+      held.resolve(answer);
+      await ui.settle();
+      expect(access()).toBe("granted");
       expect(ui.editor()).toMatchObject({ fileLinks: live });
       expect(ui.goDisabled()).toBe(false);
     });
 
-    it("holds Go on a signed-commit rule while links and the listed tree stay", async () => {
-      const { state, recheck } = reads();
-      const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
-      state.check = refused("BAD_REQUEST", 2, signed);
-      state.tree = { data: listed, dataUpdatedAt: 3, errorUpdatedAt: 0 };
-      const ui = pairUi();
-      for (let pass = 0; pass < 5; pass += 1) await ui.settle();
-      expect(ui.message()).toBe(signed);
-      expect(ui.goDisabled()).toBe(true);
-      expect(ui.editor()).toMatchObject({ fileLinks: live });
-      expect(recheck).not.toHaveBeenCalled();
-      expect(fakes.resetTree).not.toHaveBeenCalled();
-      expect(fakes.cancelCheck).not.toHaveBeenCalled();
-    });
-
-    it("checks again once when a check and a tree disagree", async () => {
-      const { state, recheck } = reads();
-      state.check = refused("BAD_REQUEST", 2);
+    it.each([
+      ["lifted", true],
+      ["standing", false],
+    ])("keeps a %s refusal through a signal and a timeout", async (_refusal, lifted) => {
+      fakes.mountedCheck.mockRejectedValueOnce(refused());
       const ui = pairUi();
       await ui.settle();
-      state.tree = { data: listed, dataUpdatedAt: 3, errorUpdatedAt: 0 };
-      await ui.advance();
-      expect(recheck).toHaveBeenCalledTimes(1);
-      // The check refuses again and the tree is listed again: no further check.
-      state.check = refused("BAD_REQUEST", 4);
-      await ui.advance();
-      expect(fakes.resetTree).toHaveBeenCalledTimes(2);
-      state.tree = { data: listed, dataUpdatedAt: 5, errorUpdatedAt: 0 };
-      for (let pass = 0; pass < 5; pass += 1) await ui.settle();
-      expect(recheck).toHaveBeenCalledTimes(1);
-      expect(fakes.resetTree).toHaveBeenCalledTimes(2);
-      expect(ui.goDisabled()).toBe(true);
+      if (lifted) {
+        await ui.pressRetry("check");
+        await ui.settle();
+        expect(access()).toBe("granted");
+      }
+      fakes.mountedCheck.mockRejectedValueOnce(rpcError("TIMEOUT", "The provider did not answer"));
+      await signal();
+      await ui.settle();
+      expect(access()).toBe(lifted ? "unknown" : "denied");
+      expect(ui.goDisabled()).toBe(!lifted);
+      expect(ui.message()).toBe(lifted ? "The provider did not answer" : "No access");
+    });
+
+    it.each([
+      ["denied", true],
+      ["granted", false],
+    ])("forgets a %s pair at an auth reset", async (_state, denied) => {
+      if (denied) fakes.mountedCheck.mockRejectedValueOnce(refused());
+      const ui = pairUi();
+      await ui.settle();
+      expect(access()).toBe(denied ? "denied" : "granted");
+      const late = heldRead("listRepoFiles", treeInput);
+      fakes.mountedCheck.mockRejectedValueOnce(rpcError("TIMEOUT", "The provider did not answer"));
+      resetAuth();
+      await ui.settle();
+      // An answer asked for the previous user counts for nobody.
+      if (denied) await late.resolve(listed);
+      else await late.fail("FORBIDDEN", "No access");
+      await ui.settle();
+      expect(access()).toBe("unknown");
+      expect(ui.goDisabled()).toBe(false);
+      expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
     });
   });
 
@@ -3020,35 +3511,90 @@ describe("project home Getting started", () => {
 
 describe("scoped repository reads", () => {
   const pair = { remoteId: "r-origin", baseBranch: "main" };
-  const read = (error: Error | null, data?: object) => ({
-    data,
-    error,
-    dataUpdatedAt: 1,
-    errorUpdatedAt: 2,
+  const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
+  const checkInput = {
+    projectId: "project",
+    branch: "main",
+    scope: { taskId: "task", expectedCardChangeSeq: 5, remoteId: "r-origin" },
+  };
+  const treeInput = { projectId: "project", scope: checkInput.scope, ref: "main" };
+  const key = repositoryAccessKey("project", "task", pair);
+  const ledger = () => repositoryAccessLedger(queryClient);
+  const grant = { exists: true, ...pair };
+
+  it("classifies each answer: a policy and a matching answer grant, a refusal denies", () => {
+    const answer = (data: object) => repositoryDataOutcome(data, pair);
+    expect(answer({ exists: true, ...pair })).toBe("grant");
+    expect(answer({ exists: false, ...pair })).toBe("grant");
+    expect(answer({ exists: true, ...pair, remoteId: "x" })).toBe(null);
+    const failed = (code: string, message?: string) =>
+      repositoryErrorOutcome(rpcError(code, message), "main");
+    expect(failed("BAD_REQUEST", signed)).toBe("grant");
+    for (const code of [
+      "BAD_REQUEST",
+      "UNAUTHORIZED",
+      "FORBIDDEN",
+      "NOT_FOUND",
+      "PRECONDITION_FAILED",
+    ])
+      expect(failed(code, "No access")).toBe("refusal");
+    for (const code of ["TIMEOUT", "CONFLICT", "INTERNAL_SERVER_ERROR"])
+      expect(failed(code)).toBe(null);
+    expect(repositoryErrorOutcome(new Error("Failed to fetch"), "main")).toBe(null);
   });
 
-  it("reads access from an answer: a policy grants, a refusal denies, a timeout says nothing", () => {
-    expect(repositoryAccessAnswer(read(null, { exists: true, ...pair }), pair)).toEqual({
-      at: 1,
-      granted: true,
-      message: null,
-    });
-    expect(repositoryAccessAnswer(read(null, { exists: true, ...pair, remoteId: "x" }), pair)).toBe(
-      null,
-    );
-    const signed = 'Branch "main" requires signed commits. unc cannot push to it.';
-    expect(repositoryAccessAnswer(read(rpcError("BAD_REQUEST", signed)), pair)).toEqual({
-      at: 2,
-      granted: true,
-      message: null,
-    });
-    expect(repositoryAccessAnswer(read(rpcError("FORBIDDEN", "No access")), pair)).toEqual({
-      at: 2,
-      granted: false,
-      message: "No access",
-    });
-    expect(repositoryAccessAnswer(read(rpcError("TIMEOUT")), pair)).toBe(null);
-    expect(repositoryAccessAnswer(read(rpcError("CONFLICT")), pair)).toBe(null);
+  it("lets no grant asked before a refusal lift it, whenever it arrives", async () => {
+    const early = heldRead("checkBranchExists", checkInput);
+    const refused = heldRead("listRepoFiles", treeInput);
+    await refused.fail("FORBIDDEN", "No access");
+    expect(ledger().pair(key)).toEqual({ state: "denied", message: "No access" });
+    await early.resolve(grant);
+    expect(ledger().pair(key)).toEqual({ state: "denied", message: "No access" });
+    expect(ledger().read("checkBranchExists", checkInput)).toBe("stale");
+    await heldRead("listRepoFiles", treeInput).resolve(grant);
+    expect(ledger().pair(key)).toEqual({ state: "granted", message: null });
+    // An answer that says nothing about access leaves the grant standing.
+    for (const code of ["TIMEOUT", "INTERNAL_SERVER_ERROR", "CONFLICT"]) {
+      await heldRead("checkBranchExists", checkInput).fail(code);
+      expect(ledger().pair(key).state).toBe("granted");
+    }
+    await heldRead("checkBranchExists", checkInput).fail("BAD_REQUEST", signed);
+    expect(ledger().pair(key).state).toBe("granted");
+    expect(ledger().read("checkBranchExists", checkInput)).toBe("usable");
+  });
+
+  it("expires grants at a repository signal, and keeps a standing refusal", async () => {
+    await heldRead("checkBranchExists", checkInput).resolve(grant);
+    bumpRepositorySignal("project");
+    expect(ledger().pair(key).state).toBe("unknown");
+    expect(ledger().read("checkBranchExists", checkInput)).toBe("stale");
+    // A grant asked before the signal and answered after it grants nothing.
+    const early = heldRead("checkBranchExists", checkInput);
+    bumpRepositorySignal("project");
+    await early.resolve(grant);
+    expect(ledger().pair(key).state).toBe("unknown");
+    await heldRead("listRepoFiles", treeInput).fail("NOT_FOUND", "Gone");
+    bumpRepositorySignal("project");
+    expect(ledger().pair(key)).toEqual({ state: "denied", message: "Gone" });
+    await heldRead("checkBranchExists", checkInput).fail("TIMEOUT");
+    expect(ledger().pair(key).state).toBe("denied");
+  });
+
+  it("forgets every pair at an auth reset, and ignores answers asked before it", async () => {
+    await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
+    const late = heldRead("checkBranchExists", checkInput);
+    resetClientCacheGeneration();
+    expect(ledger().pair(key).state).toBe("unknown");
+    await late.resolve(grant);
+    expect(ledger().pair(key).state).toBe("unknown");
+    await heldRead("checkBranchExists", checkInput).resolve(grant);
+    const lateRefusal = heldRead("listRepoFiles", treeInput);
+    resetClientCacheGeneration();
+    expect(ledger().pair(key).state).toBe("unknown");
+    await lateRefusal.fail("FORBIDDEN", "No access");
+    expect(ledger().pair(key).state).toBe("unknown");
+    await heldRead("checkBranchExists", checkInput).fail("TIMEOUT");
+    expect(ledger().pair(key).state).toBe("unknown");
   });
 
   it("retries transient failures only", () => {

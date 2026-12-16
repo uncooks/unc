@@ -26,7 +26,8 @@ export function readRepositorySignal(projectId: string): number {
   return everyProject + (perProject.get(projectId) ?? 0);
 }
 
-function subscribe(listener: () => void): () => void {
+/** Listen to every signal, for any project, as it is recorded. */
+export function subscribeRepositorySignal(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -35,7 +36,7 @@ function subscribe(listener: () => void): () => void {
 
 export function useRepositorySignal(projectId: string): number {
   return useSyncExternalStore(
-    subscribe,
+    subscribeRepositorySignal,
     () => readRepositorySignal(projectId),
     () => 0,
   );

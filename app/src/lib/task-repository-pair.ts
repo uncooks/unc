@@ -193,35 +193,55 @@ export function repositoryResponseMatches(
   );
 }
 
-/** One scoped read's latest state, as a TanStack query reports it. */
-export interface RepositoryReadState {
-  data: object | undefined;
-  error: { message: string } | null;
-  dataUpdatedAt: number;
-  errorUpdatedAt: number;
+/**
+ * Errors that say the viewer cannot read the pair: a provider refusal, an
+ * unauthorized or forbidden viewer, a repository or branch that is gone.
+ * Anything else (a timeout, a stale card revision, an unexpected failure)
+ * says nothing about access.
+ */
+const REFUSAL_READ_CODES = new Set([
+  "BAD_REQUEST",
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "PRECONDITION_FAILED",
+]);
+
+/** What one scoped read says about access to its pair, or nothing. */
+export type RepositoryReadOutcome = "grant" | "refusal" | null;
+
+/**
+ * What a failed scoped read for `branch` says about access. A branch that
+ * requires signed commits is a push policy the provider could only report on
+ * a readable repository: it holds Go back through the branch check, and
+ * grants access.
+ */
+export function repositoryErrorOutcome(
+  error: { message: string },
+  branch: string,
+): RepositoryReadOutcome {
+  if (error.message === signedCommitsBaseMessage(branch)) return "grant";
+  const code = repositoryErrorCode(error);
+  return code !== undefined && REFUSAL_READ_CODES.has(code) ? "refusal" : null;
+}
+
+/** What a successful scoped read says: access, when it answered for `pair`. */
+export function repositoryDataOutcome(
+  data: object | undefined,
+  pair: RepositoryPair,
+): RepositoryReadOutcome {
+  return repositoryResponseMatches(data, pair) ? "grant" : null;
 }
 
 /**
- * What a scoped read's latest answer says about access to `pair`: granted,
- * refused, or nothing. A timeout or a stale card revision says nothing. A
- * branch that requires signed commits is a push policy the provider could
- * only report on a readable repository: it holds Go back through the branch
- * check, and grants access.
+ * Whether a failed branch check offers Retry: every failure but a stale card
+ * revision, which reads the setup again on its own, and the signed-commit
+ * policy, which a new read only repeats.
  */
-export function repositoryAccessAnswer(
-  read: RepositoryReadState,
-  pair: RepositoryPair,
-): { at: number; granted: boolean; message: string | null } | null {
-  if (read.error) {
-    const code = repositoryErrorCode(read.error);
-    if (code === "TIMEOUT" || code === "CONFLICT") return null;
-    if (read.error.message === signedCommitsBaseMessage(pair.baseBranch))
-      return { at: read.errorUpdatedAt, granted: true, message: null };
-    return { at: read.errorUpdatedAt, granted: false, message: read.error.message };
-  }
-  return repositoryResponseMatches(read.data, pair)
-    ? { at: read.dataUpdatedAt, granted: true, message: null }
-    : null;
+export function repositoryCheckRetryable(error: { message: string }, branch: string): boolean {
+  return (
+    repositoryErrorCode(error) !== "CONFLICT" && error.message !== signedCommitsBaseMessage(branch)
+  );
 }
 
 /**

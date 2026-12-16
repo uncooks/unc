@@ -41,6 +41,7 @@ import {
 } from "@/components/mention-rows";
 import type { UploadScope } from "@/hooks/use-file-uploader";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { useRepositoryReadFreshness } from "@/lib/repository-access-ledger";
 import { useNow } from "@/hooks/use-now";
 import { useCommentLayer } from "@/components/comments/comment-layers";
 
@@ -157,23 +158,49 @@ export function MentionPopover({
     { projectId },
     { enabled: atOpen && !!projectId && !taskId },
   );
+  const treeInput = repoFiles
+    ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
+    : null;
   const {
     data: filesData,
     isFetching: filesFetching,
     isError: filesError,
-  } = trpc.project.listRepoFiles.useQuery(
-    repoFiles
-      ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
-      : { projectId },
-    { enabled: referenceOpen && hasRepo, ...(repoFiles ? { retry: retryRepositoryRead } : {}) },
-  );
-  // A scoped answer names the pair it listed; one for another pair is dropped,
-  // and a refused refresh hides the paths an earlier answer listed.
+    refetch: refetchFiles,
+  } = trpc.project.listRepoFiles.useQuery(treeInput ?? { projectId }, {
+    enabled: referenceOpen && hasRepo,
+    ...(repoFiles ? { retry: retryRepositoryRead } : {}),
+  });
+  // A scoped tree lists only an answer for its pair that the access ledger
+  // still counts: asked after the pair's latest refusal and under the latest
+  // repository signal. A refused or failed refresh hides what it listed.
+  const treeFreshness = useRepositoryReadFreshness("listRepoFiles", treeInput);
   const repoFileRows =
     !scopedFiles ||
-    (repoFiles && !filesError && repositoryResponseMatches(filesData, repoFiles.pair))
+    (repoFiles &&
+      !filesError &&
+      treeFreshness === "usable" &&
+      repositoryResponseMatches(filesData, repoFiles.pair))
       ? (filesData?.files ?? [])
       : [];
+  // An opening on a cached tree that no longer counts reads it again, once:
+  // a read the query starts by itself on opening is that one read, and its
+  // refusal or failure does not ask again until `#` opens anew.
+  const treeReadThisOpening = useRef(false);
+  const treeOutdated =
+    filesData !== undefined && (treeFreshness === "stale" || treeFreshness === "none");
+  useEffect(() => {
+    if (!referenceOpen) {
+      treeReadThisOpening.current = false;
+      return;
+    }
+    if (filesFetching) {
+      treeReadThisOpening.current = true;
+      return;
+    }
+    if (!repoFiles || treeReadThisOpening.current || !treeOutdated) return;
+    treeReadThisOpening.current = true;
+    void refetchFiles();
+  }, [referenceOpen, filesFetching, repoFiles, treeOutdated, refetchFiles]);
   const uploadListInput = uploadScope
     ? uploadScope.type === "task"
       ? { projectId, taskId: uploadScope.taskId }
