@@ -156,6 +156,7 @@ vi.mock("@/components/command-draft-provider", () => ({
     trayNotes: {
       isEmpty: () => !mocks.feedback,
       isUploading: () => false,
+      commit: () => mocks.feedback,
       flush: () => mocks.feedback,
     },
   }),
