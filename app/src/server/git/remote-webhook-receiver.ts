@@ -116,6 +116,7 @@ export async function receiveRemoteWebhook(
     .where(
       and(
         eq(projects.id, route.projectId),
+        isNull(projects.gitUpgrade),
         isNull(projects.canvasDeletionStartedAt),
         isNull(accounts.deletionStartedAt),
       ),

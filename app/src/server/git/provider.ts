@@ -729,6 +729,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           if (
             !(publication && op.type === "createPullRequest") &&
             attempt === 0 &&
+            maintenance?.kind !== "upgrade" &&
             credential.expiresAt !== null &&
             (!this.snapshot.remote || credential.principal === "github_app") &&
             (!this.snapshot.baseProvision || op.type !== "pushBranch") &&
@@ -849,6 +850,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       );
     return reply;
   }
+  verifySavedApp(expectedRepositoryId: string) {
+    return this.run({ type: "probe", expectedRepositoryId }, providerOpResultSchemas.probe, {
+      readOnly: true,
+    });
+  }
   /** Setup callers inspect denied replies without losing the attested repository. */
   probeRepositoryIdentity() {
     return this.run(
@@ -861,7 +867,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.probe,
     );
   }
-  async verifyGitPatRepository(expectedRepositoryId?: string, strict = false) {
+  async verifyGitPatRepository(
+    expectedRepositoryId?: string,
+    strict = false,
+    savedBot?: NonNullable<RemoteAnchor["grant"]>,
+  ) {
     if (
       !this.snapshot.repoUrl.startsWith("https://") ||
       (!this.snapshot.verificationEnvelope && !this.snapshot.remote)
@@ -880,15 +890,17 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       {
         type: "verifyGitPatRepository",
         ...(strict ? { cutoverExpiry: true as const } : {}),
-        ...(this.snapshot.remote?.grant
-          ? {
-              bot: {
-                kind: this.snapshot.remote.grant.kind,
-                path: this.snapshot.remote.grant.path,
-                userId: this.snapshot.remote.grant.userId,
-              },
-            }
-          : {}),
+        ...(savedBot
+          ? { bot: { kind: savedBot.kind, path: savedBot.path, userId: savedBot.userId } }
+          : this.snapshot.remote?.grant
+            ? {
+                bot: {
+                  kind: this.snapshot.remote.grant.kind,
+                  path: this.snapshot.remote.grant.path,
+                  userId: this.snapshot.remote.grant.userId,
+                },
+              }
+            : {}),
         ...(expectedRepositoryId !== undefined ? { expectedRepositoryId } : {}),
       },
       providerOpResultSchemas.verifyGitPatRepository,
@@ -1745,7 +1757,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
     nonWaiting: z.literal(true).optional(),
   }),
   async (
-    { db, authority },
+    { db, authority, command },
     {
       runtime,
       maintenance,
@@ -1769,6 +1781,10 @@ const providerDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
+            if (maintenance?.kind === "upgrade") {
+              const { assertUpgradeDispatch } = await import("./upgrade-source");
+              await assertUpgradeDispatch(tx, maintenance, command);
+            }
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
             if (snapshot.setupActor)
               await lockSetupDispatch(tx, snapshot.accountId, snapshot.setupActor);

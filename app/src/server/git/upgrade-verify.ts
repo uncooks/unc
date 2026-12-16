@@ -1,0 +1,430 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { and, eq, sql } from "drizzle-orm";
+import type { AppDb } from "../db/client";
+import { githubAppInstallationConfigSchema } from "../db/json-types";
+import { accountIntegrations, projects, projectGitRemotes } from "@/server/db/schema";
+import { readyRuntimeSessions } from "../runtime/connection";
+import { upgradeRun, withMaintenanceRead, type UpgradeScope } from "../runtime/maintenance";
+import { checkUpgrade, type UpgradeReceipt, type UpgradeState } from "./upgrade-state";
+import { lockedAttempt, lockUpgradeOwner, upgradeInput, type UpgradeInput } from "./upgrade-source";
+import { observerClock } from "./observer-inventory";
+import { digest, matchesClone } from "./legacy-authority";
+import { createGitProviderForSnapshot } from "./provider";
+import { getForgeTokenMinter } from "./forge-token-minter";
+import { githubAppCoverageSource } from "./github-app/coverage-source";
+import { hasPushPermissions } from "./github-app/operation-permissions";
+import {
+  earliestPatExpiry,
+  GIT_PAT_PROOF_TTL_MS,
+  verifyPatRepositories,
+  type PatProof,
+} from "./pat-verification";
+import { planPat } from "./backfill-pat";
+import { verifiedPatCoverage } from "./pat-storage";
+import { requireEvidence, type Evidence, type Tx } from "./backfill-evidence";
+import { planForgeAdoption } from "./backfill-forge";
+import { GitProviderError } from "./errors";
+
+async function save(tx: Tx, id: string, state: UpgradeState) {
+  await tx.update(projects).set({ gitUpgrade: state }).where(eq(projects.id, id));
+}
+
+type Outcome =
+  | { status: "verified"; deadline: number; pat?: PatProof }
+  | { status: "conflict" | "denied" | "retry" };
+function failure(denied: string): Outcome {
+  if (denied === "repository_identity_mismatch") return { status: "conflict" };
+  if (["unverified", "transient", "git_pat_runtime_required"].includes(denied))
+    return { status: "retry" };
+  return { status: "denied" };
+}
+
+async function observe(
+  db: AppDb,
+  input: UpgradeInput,
+  scope: UpgradeScope,
+  start: number,
+  at: number,
+): Promise<Outcome> {
+  const { repo, accountId, forgeRepoId, pat, native } = input;
+  const deadline = at + GIT_PAT_PROOF_TTL_MS;
+  const endpoint = {
+    accountId,
+    provider: repo.gitProvider,
+    repoUrl: repo.repoUrl,
+    forgeRepoId,
+    actor: null,
+  };
+  const limit = (...dates: (string | null | undefined)[]) =>
+    Math.min(deadline, ...dates.map((d) => (d == null ? Infinity : Date.parse(d))));
+  if (pat) {
+    const result = await verifyPatRepositories(db, {
+      accountId,
+      gitProvider: repo.gitProvider,
+      origin: repo.origin,
+      repositories: [repo],
+      expected: { repoUrlKey: repo.repoUrlKey, forgeRepoId },
+      held: [],
+      token: { envelope: pat.stored.envelope, last4: pat.slot.last4 },
+      start,
+      verifiedAt: new Date(at),
+    });
+    if (result.repositoryObservations.some((r) => r.repoId !== forgeRepoId))
+      return { status: "conflict" };
+    if ("denied" in result) return failure(result.denied);
+    const proof = result.proof;
+    proof.expiresAt = earliestPatExpiry(pat.config?.expiresAt ?? null, proof.expiresAt);
+    return {
+      status: "verified",
+      pat: proof,
+      deadline: limit(proof.expiresAt, proof.coverage[0]?.membershipExpiresAt),
+    };
+  }
+  const { anchor, candidate, envelope } = native;
+  if (anchor.kind === "gitlab_bot" && anchor.grant && envelope) {
+    const provider = await createGitProviderForSnapshot(db, { ...endpoint, envelope });
+    const result = await provider.verifyGitPatRepository(forgeRepoId, true, anchor.grant);
+    if ("denied" in result) return failure(result.denied);
+    if (result.repoId !== forgeRepoId || !matchesClone(repo, result.repoUrl, result.gitProvider))
+      return { status: "conflict" };
+    if (result.owner.userId !== anchor.grant.userId) return { status: "denied" };
+    return {
+      status: "verified",
+      deadline: limit(anchor.expiresAt, result.expiresAt, result.membershipExpiresAt),
+    };
+  }
+  if (!anchor.installationId || !candidate || anchor.kind !== "github_app")
+    return { status: "denied" };
+  const config = githubAppInstallationConfigSchema.parse(native.config);
+  const mintFence = (send: () => void) =>
+    db.transaction(async (tx) => {
+      await lockedAttempt(tx, scope);
+      send();
+    });
+  const live = await getForgeTokenMinter().getInstallation(
+    Number(anchor.installationId),
+    undefined,
+    mintFence,
+  );
+  if (
+    !live ||
+    String(live.id) !== anchor.installationId ||
+    live.targetLogin !== config.targetLogin ||
+    live.targetType !== config.targetType ||
+    live.suspendedAt !== null ||
+    live.suspensionExplicit === false ||
+    !hasPushPermissions(live.permissions)
+  )
+    return { status: "denied" };
+  const credential = await githubAppCoverageSource.issueCredential(db, candidate, {
+    op: "push",
+    operation: "push",
+    fresh: true,
+    requirePush: true,
+    actor: null,
+    mintFence,
+  });
+  const expires = credential.expiresAt?.getTime();
+  if (!expires || expires <= Date.now()) return { status: "retry" };
+  await db.transaction(async (tx) => {
+    const { state } = await lockedAttempt(tx, scope);
+    await save(tx, scope.projectId, {
+      ...state,
+      mint: digest([credential.envelope]),
+      until: Math.min(deadline, expires),
+    });
+  });
+  const provider = await createGitProviderForSnapshot(db, { ...endpoint, credential });
+  const proof = await provider.verifySavedApp(forgeRepoId);
+  if ("denied" in proof) return failure(proof.denied);
+  if (!proof.repoId || !proof.repoUrl) return { status: "retry" };
+  if (proof.repoId !== forgeRepoId || !matchesClone(repo, proof.repoUrl, proof.gitProvider))
+    return { status: "conflict" };
+  return { status: "verified", deadline: Math.min(deadline, expires) };
+}
+
+async function settlePat(
+  tx: Tx,
+  input: UpgradeInput,
+  project: typeof projects.$inferSelect,
+  proof: PatProof,
+  at: number,
+) {
+  const { accountId, projectId, pat, repo, forgeRepoId, source } = input;
+  requireEvidence(pat, "missing PAT", projectId);
+  const { stored, slot, config, integration } = pat;
+  const { kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4 } = slot;
+  const [entry] = proof.coverage;
+  requireEvidence(
+    entry?.forgeRepoId === forgeRepoId &&
+      entry.repoUrl === repo.repoUrl &&
+      proof.coverage.length === 1,
+    "coverage changed",
+    projectId,
+  );
+  if (integration) {
+    requireEvidence(
+      config && isDeepStrictEqual(config.owner, proof.owner),
+      "PAT owner changed",
+      projectId,
+    );
+    const [updated] = await tx
+      .update(accountIntegrations)
+      .set({
+        config: { ...config, expiresAt: proof.expiresAt, refreshSeq: config.refreshSeq + 1 },
+        coverage: proof.coverage,
+        lifecycleRevision: integration.lifecycleRevision + 1,
+      })
+      .where(
+        and(
+          eq(accountIntegrations.id, source.id),
+          eq(accountIntegrations.accessRevision, integration.accessRevision),
+          eq(accountIntegrations.lifecycleRevision, integration.lifecycleRevision),
+        ),
+      )
+      .returning({ id: accountIntegrations.id });
+    requireEvidence(updated, "PAT changed", projectId);
+  } else {
+    const evidence: Evidence = {
+      accountId,
+      projectId,
+      code: [],
+      current: {
+        repoUrl: repo.repoUrl,
+        origin: repo.origin,
+        gitProvider: repo.gitProvider,
+        forgeRepoId,
+        verifiedAt: new Date(at).toISOString(),
+        webhookId: null,
+        pat: {
+          slot: "project/git_token",
+          secretId: slot.id,
+          updatedAt: stored.secretUpdatedAt,
+          sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4]),
+          owner: proof.owner,
+          expiresAt: proof.expiresAt,
+          membershipExpiresAt: entry.membershipExpiresAt,
+          tokenRepository: true,
+          tokenWrite: true,
+          principalPush: true,
+        },
+      },
+    };
+    const move = await planPat(tx, evidence, false, project.gitTokenLogin, project.gitTokenEmail);
+    requireEvidence(
+      move && move.hookWitness.integrationId === source.id,
+      "PAT move changed",
+      projectId,
+    );
+    await move.write();
+  }
+  requireEvidence(
+    isDeepStrictEqual(await verifiedPatCoverage(tx, accountId, source.id), proof.coverage),
+    "PAT readback",
+    projectId,
+  );
+}
+
+async function finish(tx: Tx, scope: UpgradeScope, result: Outcome, start: number, at: number) {
+  const { state, project, input } = await lockedAttempt(tx, scope);
+  const { accountId, projectId, remote, forgeRepoId } = input;
+  delete state.mint;
+  delete state.attempt;
+  delete state.until;
+  delete state.verifiedAt;
+  state.status = result.status;
+  if (result.status === "verified") {
+    if (result.pat) {
+      await settlePat(tx, input, project, result.pat, at);
+      state.moved = input.source.id;
+    }
+    if (remote.state === "quarantined") {
+      const [attached] = await tx
+        .update(projectGitRemotes)
+        .set({ state: "attached", isDefault: true })
+        .where(and(eq(projectGitRemotes.id, remote.id), eq(projectGitRemotes.state, "quarantined")))
+        .returning({ id: projectGitRemotes.id });
+      requireEvidence(attached, "attachment changed", projectId);
+    }
+    // Only existing proved activation can supply routing state. Never activate a pending hook.
+    if (!state.hook && !state.work.length && !state.observers.length && remote.forgeAutomation) {
+      const adoption = await planForgeAdoption(tx, [
+        {
+          accountId,
+          projectId,
+          code: [],
+          current: {
+            repoUrl: remote.repoUrl,
+            gitProvider: remote.gitProvider,
+            origin: remote.origin,
+            forgeRepoId,
+            pat: null,
+            webhookId: null,
+            verifiedAt: new Date(at).toISOString(),
+          },
+        },
+      ]);
+      await adoption.write();
+    }
+    const final = await upgradeInput(tx, project, state.moved);
+    requireEvidence(
+      final?.remote.state === "attached" &&
+        final.remote.isDefault &&
+        final.source.id === input.source.id &&
+        (!result.pat || isDeepStrictEqual(final.pat?.stored, input.pat?.stored)),
+      "settlement changed",
+      projectId,
+    );
+    state.source = final.source;
+    state.until = result.deadline;
+    state.verifiedAt = at;
+  }
+  await save(tx, projectId, state);
+  const now = await observerClock(tx);
+  if (result.status === "verified")
+    requireEvidence(
+      now >= at && now < result.deadline && performance.now() - start < GIT_PAT_PROOF_TTL_MS,
+      "proof expired",
+      projectId,
+    );
+  return state;
+}
+
+const remedy = {
+  pending: "Waiting for a matched runtime; retry is automatic.",
+  unavailable:
+    "Missing original authority. Restore matching configuration or keep this connection disabled.",
+  checking: "Verification in progress; interrupted checks retry automatically.",
+  verified: "Connection verified. Separate release holds remain.",
+  changed: "Original authority changed. Restore the matching configuration before retry.",
+  denied: "Access denied. Check the original grant; dependent work remains disabled.",
+  conflict: "Repository identity conflicts. Keep this connection disabled.",
+  retry: "Verification incomplete. Check runtime and provider availability; retry is automatic.",
+};
+const last = new Map<string, string>();
+function report(id: string, state: UpgradeState, status = state.status) {
+  const message = `${remedy[status]} Holds: tasks=${state.tasks.length}, work=${state.work.length}, hook=${state.hook}, signing=${state.signing.length}, observers=${state.observers.length}.`;
+  if (last.get(id) !== message) console.info("[git-upgrade]", JSON.stringify(id), message);
+  last.set(id, message);
+}
+
+async function verifyOne(
+  db: AppDb,
+  receipt: UpgradeReceipt,
+  id: string,
+  accountId: string,
+  ready: boolean,
+) {
+  const start = performance.now();
+  const claim = await db.transaction(async (tx) => {
+    const project = await lockUpgradeOwner(tx, accountId, id, receipt.issuer);
+    const state = project.gitUpgrade;
+    if (
+      !state?.source ||
+      state.run !== receipt.run ||
+      state.status === "conflict" ||
+      state.status === "denied"
+    )
+      return;
+    const at = await observerClock(tx);
+    if (state.status === "checking" && state.until && state.until > at) return;
+    const input = await upgradeInput(tx, project, state.moved);
+    if (!input || !isDeepStrictEqual(input.source, state.source)) {
+      state.status = "changed";
+      delete state.until;
+      delete state.attempt;
+      await save(tx, id, state);
+      report(id, state);
+      return;
+    }
+    if (
+      state.status === "verified" &&
+      state.verifiedAt &&
+      at >= state.verifiedAt &&
+      state.until &&
+      state.until > at
+    )
+      return;
+    if (!ready) {
+      if (state.status !== "pending") await save(tx, id, { ...state, status: "pending" });
+      report(id, state, "pending");
+      return;
+    }
+    const scope: UpgradeScope = {
+      kind: "upgrade",
+      accountId,
+      projectId: id,
+      runId: receipt.run,
+      attempt: randomUUID(),
+      source: input.source.kind,
+      repoUrl: input.repo.repoUrl,
+      forgeRepoId: input.forgeRepoId,
+    };
+    await save(tx, id, {
+      ...state,
+      status: "checking",
+      attempt: scope.attempt,
+      until: at + GIT_PAT_PROOF_TTL_MS,
+    });
+    return { input, scope, at };
+  });
+  if (!claim) return;
+  const { input, scope, at } = claim;
+  const result = await withMaintenanceRead(scope, () => observe(db, input, scope, start, at)).catch(
+    (error: Error): Outcome => ({
+      status:
+        error instanceof GitProviderError && [401, 403, 404, 422].includes(error.statusCode ?? 0)
+          ? "denied"
+          : "retry",
+    }),
+  );
+  const settled = await db.transaction((tx) => finish(tx, scope, result, start, at));
+  report(id, settled);
+}
+
+export async function verifyUpgradeConnections(db: AppDb) {
+  const receipt = await checkUpgrade(db);
+  if (!receipt.converted || receipt.run !== upgradeRun()) return;
+  const ready = readyRuntimeSessions(receipt.run).length > 0;
+  const rows = await db
+    .select({ id: projects.id, accountId: projects.accountId, state: projects.gitUpgrade })
+    .from(projects)
+    .where(sql`${projects.gitUpgrade} is not null`);
+  for (const { id, accountId, state } of rows) {
+    if (!state) continue;
+    if (!state.source || state.status === "denied" || state.status === "conflict") {
+      report(id, state);
+      continue;
+    }
+    try {
+      await verifyOne(db, receipt, id, accountId, ready);
+      if (!last.has(id)) report(id, state);
+    } catch {
+      report(id, state, "retry");
+    }
+  }
+}
+
+export function startUpgradeVerification(db: AppDb) {
+  let running = false;
+  const tick = () => {
+    if (running) return;
+    running = true;
+    void verifyUpgradeConnections(db)
+      .catch(() => {
+        console.warn(
+          "[git-upgrade] Check the matched database and issuer; verification will retry.",
+        );
+      })
+      .finally(() => {
+        running = false;
+      });
+  };
+  tick();
+  const timer = setInterval(tick, 15_000);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+  };
+}

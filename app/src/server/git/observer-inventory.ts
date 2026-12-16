@@ -122,7 +122,7 @@ export async function observerClock(tx: Tx) {
 }
 
 /** Short DB-only boundaries. The activation app serializes scans, not provider I/O under SQL locks. */
-export async function observerInventory(tx: Tx) {
+export async function observerInventory(tx: Tx, includeQuarantine = false) {
   await tx.execute(sql`LOCK TABLE accounts, account_integrations, account_integration_projects,
      project_git_remotes, secrets, account_keys, instance_settings, github_app_installation_reconciles IN SHARE MODE NOWAIT`);
   await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
@@ -138,7 +138,11 @@ export async function observerInventory(tx: Tx) {
       marker: projectGitRemotes.repositoryConflictRevision,
     })
     .from(projectGitRemotes)
-    .where(eq(projectGitRemotes.state, "attached"))
+    .where(
+      includeQuarantine
+        ? inArray(projectGitRemotes.state, ["attached", "quarantined"])
+        : eq(projectGitRemotes.state, "attached"),
+    )
     .orderBy(projectGitRemotes.id);
   const routes = digest(attachments.map(({ marker: _marker, ...remote }) => remote));
   const integrations = await tx

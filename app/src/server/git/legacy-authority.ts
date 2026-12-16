@@ -4,7 +4,7 @@ import type { GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { verifiedPatCoverage } from "./pat-storage";
 import { readProjectRemote } from "./project-remotes";
-import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 
 export function digest(value: object) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -76,7 +76,11 @@ export async function originalPatAuthority(
     !coverage.some(
       (entry) =>
         entry.forgeRepoId === witness.forgeRepoId &&
-        matchesClone(remote, entry.repoUrl, witness.provider),
+        matchesClone(
+          repositoryCoordinates(effectiveGitRepoUrl(remote.repoUrl)),
+          entry.repoUrl,
+          witness.provider,
+        ),
     )
   )
     return null;

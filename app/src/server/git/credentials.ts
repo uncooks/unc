@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { withReadConnection } from "@/server/db/read-connection";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { and, eq, sql } from "drizzle-orm";
@@ -279,6 +280,7 @@ export async function resolveOptionalGitCredential(
   db: AppDbOrTx,
   input: GitCredentialRequest,
 ): Promise<ResolvedGitCredential | null> {
+  if (await projectUpgradeHeld(db, input.projectId)) throw new RepoRequiredError(input.projectId);
   if (resolverForTests) return resolverForTests(db, input);
   if (input.op === "fetch") {
     const prepared = await withReadConnection(db, async (reader) => {

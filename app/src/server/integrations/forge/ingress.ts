@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, accountIntegrationProjects, projects } from "@/server/db/schema";
@@ -39,6 +40,7 @@ export async function prepareForgeIngress(
   input: ProjectWebhookIngestInput,
 ): Promise<PreparedForgeIngress> {
   const empty: PreparedForgeIngress = { authority: null, occurrences: [] };
+  if (await projectUpgradeHeld(db, input.project.id)) throw new ForgeIngressChangedError();
   if (!input.project.repoUrl) return empty;
   const repository = forgeObservedRepository(
     input.project.gitProvider,
@@ -91,6 +93,7 @@ export async function lockForgeIngress(
   input: ProjectWebhookIngestInput,
   prepared: PreparedForgeIngress,
 ) {
+  if (await projectUpgradeHeld(tx, input.project.id)) throw new ForgeIngressChangedError();
   const frozen = prepared.authority;
   const targetOnly =
     input.route === "app" &&

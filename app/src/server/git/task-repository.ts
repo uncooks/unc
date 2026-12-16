@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { TRPCError } from "@trpc/server";
 import { eq, desc, sql, and, type SQL, type SQLWrapper } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
@@ -33,6 +34,7 @@ export async function taskRepositoryMode(tx: Tx, projectId: string) {
     .where(eq(remotes.projectId, projectId))
     .orderBy(desc(eq(remotes.state, "attached")))
     .limit(1);
+  if (await projectUpgradeHeld(tx, projectId)) return "history";
   return !row ? "legacy" : row.state === "attached" ? "attached" : "history";
 }
 
@@ -70,16 +72,13 @@ function legacyTaskRowLaunchAllowedSql(task: SQL) {
 
 /** Reuse the gate when the demand arm has already loaded the task row. */
 export function taskRowRepositoryLaunchAllowedSql(task: SQL) {
-  return taskRepositoryExecutionEnabled()
-    ? sql<boolean>`true`
-    : legacyTaskRowLaunchAllowedSql(task);
+  const held = sql`exists(select from projects gu where gu.id=${task}.project_id and gu.git_upgrade is not null)`;
+  return sql<boolean>`not ${held} and ${taskRepositoryExecutionEnabled() ? sql`true` : legacyTaskRowLaunchAllowedSql(task)}`;
 }
 
 /** @public Shared claim/demand gate; validated selection still owns each converted send. */
 export function taskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
-  return taskRepositoryExecutionEnabled()
-    ? sql<boolean>`true`
-    : legacyTaskRepositoryLaunchAllowedSql(taskId);
+  return sql<boolean>`not exists(select from tasks pin where pin.id=${taskId} and not (${taskRowRepositoryLaunchAllowedSql(sql`pin`)}))`;
 }
 
 export type TaskExecutionRepositoryInput = Pick<
@@ -137,7 +136,7 @@ export async function projectHasRepositoryRows(db: AppDbOrTx, projectId: string)
     .from(remotes)
     .where(eq(remotes.projectId, projectId))
     .limit(1);
-  return row !== undefined;
+  return row !== undefined || (await projectUpgradeHeld(db, projectId));
 }
 
 async function executionProject(db: AppDbOrTx, projectId: string, project?: ExecutionProject) {
@@ -157,6 +156,7 @@ export async function readTaskExecutionRepository(
   task: TaskExecutionRepositoryInput,
   project?: ExecutionProject,
 ): Promise<TaskExecutionRepository> {
+  if (await projectUpgradeHeld(db, task.projectId)) throw new TaskRepositoryExecutionHeld();
   const target = task.codeTarget;
   const needsGit = target !== null || task.deliveryCode === "required";
   if (task.remoteId === null) {

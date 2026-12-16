@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
@@ -1055,6 +1056,8 @@ export async function driveGitPush(
   pushId: string,
   options: DriveGitPushOptions,
 ): Promise<GitPushRequestRow | null> {
+  const owner = await loadGitPushRequest(db, pushId);
+  if (owner && (await projectUpgradeHeld(db, owner.projectId))) return owner;
   const witness = createSendWitness();
   return withUnsentDispatchContention(
     "GitPush preparation",
@@ -2698,6 +2701,7 @@ export async function claimGitPushDeadlines(
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];
     for (const row of rows) {
+      if (await projectUpgradeHeld(tx, row.projectId)) continue;
       const [claimed] = await tx
         .update(gitPushRequests)
         .set({

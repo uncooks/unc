@@ -273,7 +273,7 @@ export const instanceSettings = pgTable(
   (t) => [
     check(
       "instance_settings_key_check",
-      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts')`,
+      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade')`,
     ),
     check(
       "instance_settings_private_forge_hosts_shape",
@@ -688,6 +688,7 @@ function repositoryHookColumns() {
 export const projects = pgTable(
   "projects",
   {
+    gitUpgrade: jsonb("git_upgrade").$type<import("../git/upgrade-state").UpgradeState>(),
     id: text("id").primaryKey(),
     slug: text("slug").notNull(),
     accountId: text("account_id")

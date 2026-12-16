@@ -26,6 +26,15 @@ async function registerNodeOnce(): Promise<void> {
   assertGithubAppEnv();
   getMcpJwtSecret();
   await ensureE2ePgliteBeforeDb();
+  if (process.env.E2E_DB !== "pglite") {
+    const { getDb } = await import("@/server/db/client");
+    const { checkUpgrade } = await import("@/server/git/upgrade-state");
+    const receipt = await checkUpgrade(getDb());
+    if (receipt.converted) {
+      const { installUpgradeHold } = await import("@/server/runtime/maintenance");
+      installUpgradeHold(receipt.run);
+    }
+  }
 
   // Dev only (DEV_SEED=1, set by `pnpm dev:pglite`): populate the in-memory DB
   // with a known user + realistic projects/workflows/memories/tasks/events so

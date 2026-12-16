@@ -271,6 +271,7 @@ export class GithubAppClient {
   async getInstallation(
     installationId: number,
     signal?: AbortSignal,
+    fence?: SendFence,
   ): Promise<GithubAppInstallation | null> {
     assertInstallationId(installationId);
     try {
@@ -280,6 +281,7 @@ export class GithubAppClient {
         `/app/installations/${String(installationId)}`,
         undefined,
         signal,
+        fence,
       );
       return parseGithubAppInstallation(json);
     } catch (error) {

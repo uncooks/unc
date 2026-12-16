@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
@@ -109,7 +109,16 @@ export const outstandingTaskWork = sql<boolean>`exists(select from task_effects 
    or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
    or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`;
 
-export async function planPins(tx: Tx, evidence: Evidence, current: Root | null) {
+export async function planPins(
+  tx: Tx,
+  evidence: Evidence,
+  current: Root | null,
+  onlyTask?: string,
+) {
+  const scope = and(
+    eq(tasks.projectId, evidence.projectId),
+    onlyTask !== undefined ? eq(tasks.id, onlyTask) : undefined,
+  );
   const { accountId, projectId } = evidence;
   const rows = await tx
     .select({
@@ -135,7 +144,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     })
     .from(tasks)
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .where(eq(tasks.projectId, projectId))
+    .where(scope)
     .orderBy(tasks.id);
   const executions = await tx
     .select({
@@ -147,7 +156,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     })
     .from(agents)
     .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .where(eq(tasks.projectId, projectId))
+    .where(scope)
     .orderBy(agents.id);
   const requests = await tx
     .select({
@@ -163,7 +172,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     })
     .from(pushes)
     .innerJoin(tasks, eq(tasks.id, pushes.taskId))
-    .where(eq(tasks.projectId, projectId))
+    .where(scope)
     .orderBy(pushes.id);
   const refs = await tx
     .select({
@@ -177,7 +186,7 @@ export async function planPins(tx: Tx, evidence: Evidence, current: Root | null)
     })
     .from(artifacts)
     .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(eq(tasks.projectId, projectId))
+    .where(scope)
     .orderBy(artifacts.id);
   const proofs = new Map(evidence.code.map((p) => [p.taskId, p]));
   requireEvidence(proofs.size === evidence.code.length, "duplicate task", projectId);

@@ -1,4 +1,4 @@
-import { maintenanceMode, maintenanceRead } from "@/server/runtime/maintenance";
+import { maintenanceMode, maintenanceRead, upgradeRun } from "@/server/runtime/maintenance";
 import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
 import { gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
@@ -71,7 +71,14 @@ export async function mintCoverageInstallationToken(
         maintenanceMode() === "activation" &&
         scope?.kind === "signing" &&
         scope.runId === process.env.UNC_OBSERVER_RUN;
-      if (!heldSigning)
+      const heldUpgrade =
+        operation === "push" &&
+        scope?.kind === "upgrade" &&
+        scope.source === "github_app" &&
+        scope.runId === upgradeRun() &&
+        !!mintFence &&
+        scope.forgeRepoId === String(input.repoId);
+      if (!heldSigning && !heldUpgrade)
         await db.transaction((tx) =>
           bumpInstallationReconcile(tx, installationId, { inlineReconcile: false }),
         );

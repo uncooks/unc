@@ -29,7 +29,7 @@ export async function checkPending(tx: Tx) {
   for (const row of pending.rows) requireEvidence(false, "unresolved " + row.kind, row.id);
 }
 
-export function pendingWork(tx: Tx, scope = sql.empty()) {
+export function pendingWork(tx: Tx, scope = sql.empty(), all = false) {
   return tx.execute<{ kind: string; id: string }>(sql`${scope}
 
  select 'hook cleanup' kind,id from project_hook_cleanups
@@ -50,7 +50,7 @@ export function pendingWork(tx: Tx, scope = sql.empty()) {
  or (manual_block is not null and (manual_block->>'generation') is distinct from (manual_resolution->>'generation'))
  union all select 'delivery recovery',id from webhook_deliveries
  where status<>'done' or recovery_claim_token is not null or lease_until>now() or recovery_claim_until>now()
- union all select 'installation target admission',receipt_id from webhook_installation_targets
+ union all select 'installation target admission',jsonb_build_array(receipt_id,remote_id)::text from webhook_installation_targets
  where outcome is null or claim_token is not null or claim_until is not null
  union all select 'forge delivery',d.id::text from integration_inbox_deliveries d
  join integration_inbox i on i.id=d.inbox_id where i.provider in ('github','gitlab') and d.status<>'settled'
@@ -77,7 +77,7 @@ export function pendingWork(tx: Tx, scope = sql.empty()) {
  where state in ('pending','reconciling') or provider_dispatch_lease_until>now()
  union all select 'PR operation',id::text from forge_self_operations
  where pr_evidence is not null and pr_evidence->>'completedAt' is null and pr_evidence->>'knownUnsent' is distinct from 'true'
- limit 1`);
+ ${all ? sql.empty() : sql`limit 1`}`);
 }
 
 // A drained queue still owns receipts, dispatch fences and recovery witnesses.

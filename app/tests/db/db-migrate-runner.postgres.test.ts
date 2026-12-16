@@ -1,3 +1,13 @@
+import { sealTestSecret } from "../helpers/secrets";
+import { gitTokenBinding, gitTransportTokenBinding } from "@/lib/sealed-secret";
+import { putSealedSecret } from "@/server/kbs/secrets-store";
+import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GithubAppApiError } from "@/server/git/github-app/client";
+import { checkUpgrade } from "@/server/git/upgrade-state";
+import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
+import * as connection from "@/server/runtime/connection";
+import * as maintenance from "@/server/runtime/maintenance";
 import { POST as postProjectWebhook } from "@/app/api/webhooks/[projectId]/route";
 import { setTestDb } from "@/server/db/client";
 import { RuntimeGitProvider } from "@/server/git/provider";
@@ -224,6 +234,469 @@ describePostgres("migration runner", () => {
     120_000,
   );
 
+  it("uses deployment provenance for pre-project Git setup, onboarding and ordinary restart", async () => {
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const first = await checkUpgrade(db);
+    expect(first.converted).toBe(false);
+    const { id: accountId } = await seedAccount(db, { slug: "fresh" });
+    await db.insert(accountIntegrations).values({
+      id: "installation",
+      accountId,
+      provider: "github_app",
+      displayName: "App",
+      externalId: "52",
+      config: {
+        targetLogin: "team",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: "2025-01-01T00:00:00Z",
+      },
+      coverage: [],
+    });
+    expect(await checkUpgrade(db)).toEqual(first);
+    expect(await cli().done).toMatchObject({ code: 0 });
+    await db.insert(projects).values({
+      id: "new",
+      accountId,
+      slug: "repo",
+      gitProvider: "github",
+      repoUrl: "https://github.com/team/repo",
+      defaultBranch: "main",
+      forgeRepoId: "42",
+    });
+    await seedProjectGitToken(db, { accountId, projectId: "new" });
+    expect(await checkUpgrade(db)).toEqual(first);
+    expect(await cli().done).toMatchObject({ code: 0 });
+    expect(await checkUpgrade(db)).toEqual(first);
+  }, 120_000);
+
+  it("distinguishes a legacy installation without any project from fresh setup", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "fresh" });
+    await db.insert(accountIntegrations).values({
+      id: "installation",
+      accountId,
+      provider: "github_app",
+      displayName: "App",
+      externalId: "52",
+      config: {
+        targetLogin: "team",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: "2025-01-01T00:00:00Z",
+      },
+      coverage: [],
+    });
+    await expect(checkUpgrade(db)).rejects.toThrow("Stop all writers");
+    expect(await cli().done).toMatchObject({ code: 0 });
+    expect(await checkUpgrade(db)).toMatchObject({
+      converted: true,
+      projects: [],
+      observers: [{ id: "installation" }],
+    });
+  }, 120_000);
+
+  it("atomically converts stopped PATs and renews only exact evidence after authenticated readiness", async () => {
+    const prefix = join(directory, "legacy-pat");
+    for (const name of migrations.slice(
+      0,
+      migrations.indexOf("20261215125225_project_git_remotes"),
+    ))
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    await runMigrations({ databaseUrl, migrationsFolder: prefix });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "upgrade" });
+    const projectId = "old";
+    const repoUrl = "https://github.com/team/repo";
+    const hook = encryptAppSecret(
+      { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId },
+      "signed",
+    );
+    await client.query(
+      `insert into projects(id,account_id,slug,git_provider,repo_url,default_branch,forge_repo_id,webhook_id,webhook_secret_ciphertext)
+    values ($1,$2,'repo','github',$3,'main','42','123',$4)`,
+      [projectId, accountId, repoUrl, hook],
+    );
+    await client.query(
+      "insert into project_branch_rules(project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at) values ($1,$2,'github','topic',true,'2025-01-01 00:00:00.123456Z')",
+      [projectId, repoUrl],
+    );
+    await seedProjectGitToken(db, { accountId, projectId });
+    const sealed = async () =>
+      (
+        await client.query<Record<string, string>>(
+          "select id,updated_at::text,kid,ciphertext,bind_target from secrets",
+        )
+      ).rows;
+    const before = await sealed();
+    const wrong = await cli(MASTER, { APP_SECRETS_KEYRING: "wrong:" + "aa".repeat(32) }).done;
+    expect(wrong.code).not.toBe(0);
+    expect(wrong.output).not.toContain(hook);
+    await expect(checkUpgrade(db)).rejects.toThrow("Stop all writers");
+    expect((await client.query("select id from project_git_remotes")).rows).toEqual([]);
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const receipt = await checkUpgrade(db);
+    expect(receipt.converted).toBe(true);
+    expect(await cli().done).toMatchObject({ code: 0 });
+    expect(await checkUpgrade(db)).toEqual(receipt);
+    const state = async () => (await db.select({ s: projects.gitUpgrade }).from(projects))[0]?.s;
+    expect(await state()).toMatchObject({
+      status: "pending",
+      hook: true,
+      signing: [{ requires_signed_commits: true, checked_at: "2025-01-01T00:00:00.123456+00:00" }],
+    });
+    setTestDb(db);
+    const ready = vi.spyOn(connection, "readyRuntimeSessions").mockReturnValue([]);
+    vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+      .mockResolvedValue({
+        gitProvider: "github",
+        repoId: "42",
+        repoUrl,
+        owner: { login: "owner", userId: "1", email: null },
+        expiresAt: null,
+        membershipExpiresAt: null,
+      });
+    try {
+      const payload = githubWebhookPayload("pull_request", {
+        repoId: 42,
+        fullName: "team/repo",
+        action: "opened",
+      });
+      const late = await postProjectWebhook(
+        signGithubWebhook({
+          event: "pull_request",
+          projectId,
+          payload,
+          secret: "signed",
+        }).request(),
+        { params: Promise.resolve({ projectId }) },
+      );
+      expect(late.status).toBe(503);
+      await verifyUpgradeConnections(db);
+      expect(probe).not.toHaveBeenCalled();
+      ready.mockReturnValue([
+        { runtimeId: "runtime", connectionId: "session", activeConnectionSeq: 1 },
+      ]);
+      await verifyUpgradeConnections(db);
+      expect(probe).toHaveBeenCalledWith("42", true);
+      expect(await state()).toMatchObject({
+        status: "verified",
+        hook: true,
+        observers: [expect.any(String)],
+      });
+      const original = await state();
+      expect(await sealed()).toEqual(before);
+      const grants = async () =>
+        (
+          await client.query<{ project_id: string }>(
+            "select project_id from account_integration_projects",
+          )
+        ).rows;
+      expect(await grants()).toEqual([{ project_id: "old" }]);
+      await verifyUpgradeConnections(db);
+      expect(probe).toHaveBeenCalledTimes(1);
+      await client.query("update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1')");
+      await verifyUpgradeConnections(db);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(await state()).toMatchObject({ status: "verified", moved: original?.moved });
+      expect(await grants()).toEqual([{ project_id: "old" }]);
+      expect(await sealed()).toEqual(before);
+      await client.query("delete from account_integration_projects");
+      await verifyUpgradeConnections(db);
+      expect((await state())?.status).toBe("changed");
+      expect(probe).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+      setTestDb(null);
+    }
+  }, 120_000);
+
+  it("accounts for each pending installation target without extending the hold to a sibling", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "fanout" });
+    await client.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at)
+    values ('receipt','installation','52','delivery',repeat('a',64),'pull_request','done',now())`);
+    for (const [index, id] of ["A", "B", "C"].entries()) {
+      await db.insert(projects).values({ id, accountId, slug: id.toLowerCase() });
+      await client.query(
+        `insert into project_git_remotes (id,account_id,project_id,name,repo_url,repo_url_key,default_branch,git_provider,origin,forge_repo_id,state,is_default) values
+     ($1,$2,$3,'origin','https://github.com/team/repo','github.com/team/repo','main','github','https://github.com','42','attached',true)`,
+        ["r" + id, accountId, id],
+      );
+      if (index < 2)
+        await client.query(
+          `insert into webhook_installation_targets(receipt_id,installation_id,remote_id,account_id,project_id,target,source)
+     values ('receipt','52',$1,$2,$3,$4,'{"kind":"installation","installationId":"52"}')`,
+          ["r" + id, accountId, id, { accountId, projectId: id, remoteId: "r" + id }],
+        );
+    }
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const states = await db.select().from(projects).orderBy(projects.id);
+    expect(
+      states.map((r) =>
+        r.gitUpgrade?.work
+          .filter((w) => w.kind === "installation target admission")
+          .map((w) => z.array(z.string()).parse(JSON.parse(w.id))),
+      ),
+    ).toEqual([[["receipt", "rA"]], [["receipt", "rB"]], []]);
+    await client.query(
+      `update projects set git_upgrade=jsonb_set(git_upgrade,'{work}','[]') where id='B'`,
+    );
+    await expect(checkUpgrade(db)).rejects.toThrow("Incomplete");
+    expect((await cli().done).code).not.toBe(0);
+  }, 120_000);
+
+  it("reads a frozen legacy bot and stale App without changing shared coverage or clearing denials", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "native" });
+    const old = "2025-01-01T00:00:00Z";
+    const permissions = { contents: "write", workflows: "write", metadata: "read" };
+    for (const id of ["bot", "denied", "app", "revoked", "refused"]) {
+      const bot = id === "bot" || id === "denied";
+      const repoId = bot ? "40" : id === "app" ? "42" : id === "revoked" ? "43" : "44";
+      await db.insert(projects).values({
+        id,
+        slug: id,
+        accountId,
+        repoUrl: bot ? "https://gitlab.example/team/repo" : "https://github.com/team/" + id,
+        gitProvider: bot ? "gitlab" : "github",
+        forgeRepoId: repoId,
+        defaultBranch: "main",
+      });
+      if (bot) {
+        await seedGitlabBot(db, {
+          accountId,
+          grants: [id],
+          botUserId: id === "bot" ? "901" : "902",
+          healthError: id === "denied" ? "token_invalid" : null,
+          memberships: [{ kind: "project", path: "team/repo", accessLevel: 40, projectId: repoId }],
+        });
+      } else {
+        await db.insert(accountIntegrations).values({
+          id,
+          accountId,
+          externalId: repoId,
+          displayName: "App",
+          provider: "github_app",
+          accessMode: "all_projects",
+          config: {
+            targetLogin: "team",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: old,
+            capabilities: { checkedAt: old, events: null, appPermissions: null, permissions },
+          },
+          coverage: [{ repoId, fullName: "team/" + id, key: "team/" + id }],
+        });
+      }
+    }
+    const shared = async () =>
+      (
+        await client.query<Record<string, object>>(
+          "select id,config,coverage,health_error from account_integrations order by id",
+        )
+      ).rows;
+    const before = await shared();
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const receipt = await checkUpgrade(db);
+    setTestDb(db);
+    try {
+      vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
+      vi.spyOn(connection, "readyRuntimeSessions").mockReturnValue([
+        { runtimeId: "runtime", connectionId: "session", activeConnectionSeq: 1 },
+      ]);
+      const minter = getForgeTokenMinter();
+      vi.spyOn(minter, "getInstallation").mockImplementation(async (id, _signal, fence) => {
+        await fence?.(() => undefined);
+        return {
+          id,
+          targetLogin: "team",
+          targetType: "Organization",
+          repositorySelection: "selected",
+          suspendedAt: null,
+          permissions: id === 43 ? {} : permissions,
+        };
+      });
+      vi.spyOn(minter, "mintInstallationToken").mockImplementation(async (id, options) => {
+        await options?.mintFence?.(() => undefined);
+        if (id === 44) throw new GithubAppApiError("mint", 403);
+        return {
+          token: "synthetic",
+          expiresAt: new Date(Date.now() + 300000),
+          permissions,
+          repositoryIds: [id],
+          repositorySelection: "selected",
+        };
+      });
+      const appRead = vi.spyOn(RuntimeGitProvider.prototype, "verifySavedApp").mockResolvedValue({
+        gitProvider: "github",
+        repoUrl: "https://github.com/team/app",
+        repoId: "42",
+        defaultBranch: "main",
+      });
+      const botRead = vi
+        .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+        .mockResolvedValue({
+          gitProvider: "gitlab",
+          repoUrl: "https://gitlab.example/team/repo",
+          repoId: "40",
+          owner: { userId: "901", login: "bot", email: null },
+          expiresAt: null,
+          membershipExpiresAt: null,
+        });
+      await verifyUpgradeConnections(db);
+      const states = await db.select().from(projects).orderBy(projects.id);
+      expect(states.map((r) => [r.id, r.gitUpgrade?.status])).toEqual([
+        ["app", "verified"],
+        ["bot", "verified"],
+        ["denied", "unavailable"],
+        ["refused", "denied"],
+        ["revoked", "denied"],
+      ]);
+      expect(appRead).toHaveBeenCalledTimes(1);
+      expect(botRead).toHaveBeenCalledTimes(1);
+      expect(await shared()).toEqual(before);
+      expect((await client.query("select * from github_app_installation_reconciles")).rows).toEqual(
+        [],
+      );
+    } finally {
+      vi.restoreAllMocks();
+      setTestDb(null);
+    }
+  }, 120_000);
+  it("pins corroborated PR bases, retains unresolved sends and refuses ambiguous task history", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "pins" });
+    const repoUrl = "https://github.com/team/repo";
+    await db.insert(projects).values({
+      id: "p",
+      slug: "repo",
+      accountId,
+      gitProvider: "github",
+      repoUrl,
+      defaultBranch: "today",
+      forgeRepoId: "42",
+    });
+    await db.insert(users).values({ id: "user", name: "User", email: "user@example.test" });
+    for (const [index, id] of ["exact", "missing", "replaced"].entries()) {
+      const target = {
+        kind: "trigger_pr_head",
+        repository: { repoUrl, provider: "github", forgeRepoId: id === "replaced" ? "41" : "42" },
+        branch: "topic",
+        baseBranch: "release/1",
+        initialHeadSha: "a".repeat(40),
+      };
+      await client.query(
+        `insert into tasks(id,project_id,slug,number,title,content,execution_policy,created_by,delivery_code,code_target)
+       values ($1,'p',$1,$2,'test','','{}','user','required',$3)`,
+        [id, index + 1, id === "missing" ? null : target],
+      );
+    }
+    await client.query(
+      `insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,state,send_attempts)
+    values ('unknown','exact','p','runtime',1,$1,'github','42','main','topic','ssh',60,now(),'awaiting_result',1)`,
+      [repoUrl],
+    );
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const [project] = await db.select().from(projects);
+    expect(project?.gitUpgrade?.tasks).toEqual(["missing", "replaced"]);
+    expect(project?.gitUpgrade?.work).toContainEqual({ kind: "push:counted", id: "unknown" });
+    expect(
+      (
+        await client.query(
+          "select id,base_branch,remote_id is not null pinned from tasks order by id",
+        )
+      ).rows,
+    ).toEqual([
+      { id: "exact", base_branch: "release/1", pinned: true },
+      { id: "missing", base_branch: null, pinned: false },
+      { id: "replaced", base_branch: null, pinned: false },
+    ]);
+    expect((await client.query("select state,send_attempts from git_push_requests")).rows).toEqual([
+      { state: "awaiting_result", send_attempts: 1 },
+    ]);
+  }, 120_000);
+  it("retains the logical GitLab alias and dispatches only with its precise TLS binding", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "aliases" });
+    const repoUrl = "http://gitlab.example:80/team/repo";
+    const effective = "https://gitlab.example:80/team/repo";
+    for (const id of ["exact", "wrong", "plain"]) {
+      await db.insert(projects).values({
+        id,
+        slug: id,
+        accountId,
+        gitProvider: "gitlab",
+        repoUrl,
+        defaultBranch: "main",
+        forgeRepoId: "42",
+      });
+      const bind =
+        id === "plain"
+          ? gitTokenBinding(repoUrl)
+          : gitTransportTokenBinding(id === "wrong" ? repoUrl.replace(":80", "") : repoUrl);
+      const sealed = await sealTestSecret(db, accountId, "synthetic", bind);
+      await putSealedSecret(db, {
+        accountId,
+        scope: "project",
+        scopeId: id,
+        name: "git_token",
+        ...sealed,
+      });
+    }
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const receipt = await checkUpgrade(db);
+    setTestDb(db);
+    try {
+      vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
+      vi.spyOn(connection, "readyRuntimeSessions").mockReturnValue([
+        { runtimeId: "runtime", connectionId: "session", activeConnectionSeq: 1 },
+      ]);
+      const probe = vi
+        .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+        .mockResolvedValue({
+          gitProvider: "gitlab",
+          repoId: "42",
+          repoUrl: effective,
+          owner: { login: "owner", userId: "1", email: null },
+          expiresAt: null,
+          membershipExpiresAt: "2099-01-01T00:00:00Z",
+        });
+      await verifyUpgradeConnections(db);
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await client.query(
+            "select id,git_upgrade->>'status' status,repo_url from projects order by id",
+          )
+        ).rows,
+      ).toEqual([
+        { id: "exact", status: "verified", repo_url: repoUrl },
+        { id: "plain", status: "unavailable", repo_url: repoUrl },
+        { id: "wrong", status: "unavailable", repo_url: repoUrl },
+      ]);
+      expect(
+        (await client.query("select coverage->0->>'repoUrl' url from account_integrations")).rows,
+      ).toEqual([{ url: effective }]);
+    } finally {
+      vi.restoreAllMocks();
+      setTestDb(null);
+    }
+  }, 120_000);
   it("upgrades populated Git storage without changing legacy authority", async () => {
     const prefix = join(directory, "before-remotes");
     const pivot = migrations.indexOf("20261215125225_project_git_remotes");
@@ -236,18 +709,11 @@ describePostgres("migration runner", () => {
     const projectId = "legacy-project";
     const ref = { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId };
     const webhookSecret = encryptAppSecret(ref, "legacy-hook");
-    await db.insert(projects).values({
-      id: projectId,
-      accountId,
-      slug: "repo",
-      gitProvider: "github",
-      repoUrl: "https://github.com/team/repo",
-      defaultBranch: "main",
-      forgeRepoId: "42",
-      webhookId: "123",
-      webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
-      webhookSecret,
-    });
+    await client.query(
+      `insert into projects(id,account_id,slug,git_provider,repo_url,default_branch,forge_repo_id,webhook_id,webhook_events_version,webhook_secret_ciphertext)
+    values ($1,$2,'repo','github','https://github.com/team/repo','main','42','123',$3,$4)`,
+      [projectId, accountId, WEBHOOK_EVENTS_VERSION, webhookSecret],
+    );
     await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.test" });
     await db.insert(members).values({
       id: randomUUID(),
@@ -267,7 +733,7 @@ describePostgres("migration runner", () => {
     const snapshot = async () =>
       (
         await client.query<Record<string, object>>(`
-      SELECT to_jsonb(p) AS project,to_jsonb(i) AS integration,to_jsonb(s) AS secret,to_jsonb(t)-'remote_id' AS task
+      SELECT to_jsonb(p)-'git_upgrade' AS project,to_jsonb(i) AS integration,to_jsonb(s) AS secret,to_jsonb(t)-'remote_id' AS task
       FROM projects p CROSS JOIN account_integrations i CROSS JOIN secrets s CROSS JOIN tasks t
     `)
       ).rows;
@@ -289,7 +755,7 @@ describePostgres("migration runner", () => {
     const capture = await offlineSignedPolicy(db, [affirmative], "capture");
     const before = await snapshot();
     expect(before).toHaveLength(1);
-    await runMigrations({ databaseUrl });
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     expect(await snapshot()).toEqual(before);
     expect(await db.select().from(remoteBranchRules)).toEqual([]);
     expect(await offlineSignedPolicy(db, [affirmative], "capture")).toEqual(capture);
@@ -352,7 +818,10 @@ describePostgres("migration runner", () => {
     const { id: accountId } = await seedAccount(db, { slug: "attached" });
     const projectId = "bound-project";
     const repoUrl = "https://github.com/team/repo";
-    await db.insert(projects).values({ id: projectId, accountId, slug: "repo" });
+    await client.query("insert into projects(id,account_id,slug) values ($1,$2,'repo')", [
+      projectId,
+      accountId,
+    ]);
     await client.query(
       `INSERT INTO project_git_remotes
          (id, account_id, project_id, name, repo_url, repo_url_key, default_branch,
@@ -383,7 +852,7 @@ describePostgres("migration runner", () => {
       ],
       "capture",
     );
-    await runMigrations({ databaseUrl });
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     const transfer = await offlineSignedPolicy(db, { kind: "attached", capture }, "preflight");
     await offlineSignedPolicy(db, transfer, "apply");
     expect(await offlineSignedPolicy(db, transfer, "verify")).toEqual({ verified: 1 });
