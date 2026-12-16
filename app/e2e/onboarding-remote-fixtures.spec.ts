@@ -227,6 +227,10 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     const denied = only(probesAfter(fixtures, from), "refused probe");
     expect(denied.input.gitToken?.last4).toBe(last4(refused));
     expect((await answered(denied.call)).kind).toBe("error");
+    // The refusal refreshes the URL's coverage before anything else is sent.
+    await expect
+      .poll(() => fixtures.callsTo("projectRemotes.coverage", denied.call.seq).length)
+      .toBeGreaterThan(0);
 
     await token.fill(corrected);
     await expect(gitContinue).toBeEnabled();
