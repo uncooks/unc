@@ -1482,10 +1482,13 @@ const providerOperationValueSchemas = {
         .max(2000),
       repositoryObservations: botRepositoryObservationsSchema.optional(),
     }),
-    z.strictObject({
-      denied: z.enum(["unverified", "transient"]),
-      repositoryObservations: botRepositoryObservationsSchema.min(1),
-    }),
+    z
+      .strictObject({
+        denied: z.enum(["unverified", "transient"]),
+        observationsAccounted: z.literal(true).optional(),
+        repositoryObservations: botRepositoryObservationsSchema,
+      })
+      .refine((reply) => reply.observationsAccounted ?? reply.repositoryObservations.length > 0),
   ]),
   gitlabBotProjects: z
     .object({

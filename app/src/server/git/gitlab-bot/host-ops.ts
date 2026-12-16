@@ -37,6 +37,7 @@ export interface GitlabHostOps {
       }
     | {
         denied: "transient" | "unverified";
+        observationsAccounted?: true;
         repositoryObservations: RepositoryObservation[];
       }
   >;
@@ -110,13 +111,15 @@ export interface GitlabBotProbe {
 /** Identity, bot check, then direct memberships. Nothing is stored. */
 export async function probeGitlabBot(
   ops: GitlabHostOps,
-  observe?: (observations: readonly RepositoryObservation[]) => void,
+  observe?: (observations: readonly RepositoryObservation[], accounted?: boolean) => void,
   strict = false,
 ): Promise<GitlabBotProbe> {
   const identity = await ops.identity();
   if (!identity.bot) throw new GitlabNotABotError();
   const result = await ops.coverage(identity.userId, strict);
-  if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
+  if (strict && "denied" in result && result.observationsAccounted)
+    observe?.(result.repositoryObservations, true);
+  else if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
   if ("denied" in result)
     throw new GitProviderError(
       "Incomplete bot coverage evidence",

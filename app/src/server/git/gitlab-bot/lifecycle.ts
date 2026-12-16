@@ -290,7 +290,11 @@ async function readSnapshot(db: AppDb, integrationId: string): Promise<RefreshSn
   return { ...row, config };
 }
 
-type Fetched = ({ ok: true; probe: GitlabBotProbe } | { ok: false } | { failure: Error }) & {
+type Fetched = (
+  | { ok: true; probe: GitlabBotProbe }
+  | { ok: false }
+  | { failure: Error; accounted: boolean }
+) & {
   slot: { secretId: string; updatedAt: string };
   envelope: SealedEnvelope;
   observations: readonly RepositoryObservation[];
@@ -322,7 +326,10 @@ async function fetchState(
       },
     },
   });
-  let observations: readonly RepositoryObservation[] = [];
+  const evidence: { observations: readonly RepositoryObservation[]; accounted: boolean } = {
+    observations: [],
+    accounted: false,
+  };
   try {
     const identity = await ops.identity();
     if (identity.userId !== snapshot.config.botUserId || !identity.bot)
@@ -330,19 +337,20 @@ async function fetchState(
     observer?.beginEnumeration();
     const probe = await probeGitlabBot(
       { ...ops, identity: () => Promise.resolve(identity) },
-      (observed) => {
-        observations = observed;
+      (observed, accounted) => {
+        evidence.observations = observed;
+        evidence.accounted = accounted === true;
       },
       !!observer,
     );
-    return { ok: true, probe, slot, envelope, observations };
+    return { ok: true, probe, slot, envelope, observations: evidence.observations };
   } catch (error) {
     if (error instanceof RuntimeRequiredError && error.mutationUnsent) await observer?.observe([]);
     if (error instanceof CoverageChangedError) return "stale";
     if (error instanceof Error && isGitlabTokenRejected(error))
-      return { ok: false, slot, envelope, observations };
-    if (observations.length && error instanceof Error)
-      return { failure: error, slot, envelope, observations };
+      return { ok: false, slot, envelope, observations: evidence.observations };
+    if ((evidence.observations.length || evidence.accounted) && error instanceof Error)
+      return { failure: error, slot, envelope, ...evidence };
     throw error;
   }
 }
@@ -357,7 +365,8 @@ async function settleBotObservations(
   const observations = hostObservations(snapshot.config.host, fetched.observations);
   await observer?.observe(
     observations,
-    "ok" in fetched && fetched.ok && observations.length === fetched.observations.length,
+    ("failure" in fetched ? fetched.accounted : fetched.ok) &&
+      observations.length === fetched.observations.length,
   );
   if (observer && observations.length !== fetched.observations.length)
     throw new GitlabBotError("conflict");

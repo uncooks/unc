@@ -3903,7 +3903,13 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it.each(["crash", "dropped reply", "no ready runtime", "disconnect after identity"] as const)(
+  it.each([
+    "crash",
+    "dropped reply",
+    "no ready runtime",
+    "disconnect after identity",
+    "group failure",
+  ] as const)(
     "distinguishes unsent and interrupted bot reads across restart and omission on the effective port: %s",
     async (failure) => {
       const { db } = first;
@@ -3951,16 +3957,17 @@ describePostgres("project remote storage", () => {
       if (failure === "no ready runtime") {
         expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 0 });
         await expect(release()).rejects.toThrow();
-      } else if (failure === "dropped reply" || failure === "disconnect after identity") {
+      } else if (failure !== "crash") {
         const replica = await activationReplica(transfer, failure);
         try {
-          const dispatched = failure === "dropped reply";
           expect(await replica.scan(scan)).toMatchObject({
             status: "incomplete",
-            unresolved: dispatched ? 1 : 0,
+            unresolved: failure === "dropped reply" ? 1 : 0,
           });
           expect(replica.ops.map((op) => op.type)).toEqual(
-            dispatched ? ["gitlabBotIdentity", "gitlabBotCoverage"] : ["gitlabBotIdentity"],
+            failure === "disconnect after identity"
+              ? ["gitlabBotIdentity"]
+              : ["gitlabBotIdentity", "gitlabBotCoverage"],
           );
           await expect(release()).rejects.toThrow();
         } finally {
@@ -3976,7 +3983,7 @@ describePostgres("project remote storage", () => {
       }
       pin = await freezeObservers(db, directory, transfer, original);
       vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
-      if (failure === "no ready runtime" || failure === "disconnect after identity") {
+      if (failure !== "crash" && failure !== "dropped reply") {
         const replica = await activationReplica(transfer);
         try {
           expect(await replica.scan(scan)).toMatchObject({ status: "complete", unresolved: 0 });
@@ -4081,6 +4088,8 @@ describePostgres("project remote storage", () => {
               requests.push(url);
               if (mode === "unauthorized") return new Response(null, { status: 401 });
               if (mode === "forbidden") return new Response(null, { status: 403 });
+              if (mode === "limited") return new Response(null, { status: 429 });
+              if (mode === "unavailable") return new Response(null, { status: 503 });
               if (mode === "truncated") return new Response('{"repositories":[');
               if (mode === "duplicate")
                 return Response.json({
@@ -4195,7 +4204,7 @@ describePostgres("project remote storage", () => {
       await release();
       await restart();
       expect(pin.observers[0]).toMatchObject({ lastReportedSize: 0 });
-      for (const refusal of ["unauthorized", "forbidden"]) {
+      for (const refusal of ["unauthorized", "forbidden", "limited", "unavailable"]) {
         mode = refusal;
         expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 0 });
         await expect(release()).rejects.toThrow();
@@ -4260,7 +4269,7 @@ describePostgres("project remote storage", () => {
 
   async function activationReplica(
     transfer: object,
-    failure?: "dropped reply" | "disconnect after identity",
+    failure?: "dropped reply" | "disconnect after identity" | "group failure",
   ) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -4316,7 +4325,10 @@ describePostgres("project remote storage", () => {
           accepted: true,
           result: {
             ok: true,
-            value: activationReply(command.op, observed),
+            value:
+              failure === "group failure" && command.op.type === "gitlabBotCoverage"
+                ? { denied: "transient", observationsAccounted: true, repositoryObservations: [] }
+                : activationReply(command.op, observed),
           },
         };
       },

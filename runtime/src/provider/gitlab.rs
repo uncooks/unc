@@ -436,7 +436,7 @@ async fn held_listing(
     path: &str,
     query: &[(&str, &str)],
     cap: usize,
-    mut observe: impl FnMut(&Value) -> Result<()>,
+    mut observations: Option<&mut BotObservations>,
 ) -> Result<Vec<Value>> {
     let bad = || ProviderError::invalid("incomplete GitLab cutover inventory");
     let mut out = Vec::new();
@@ -457,18 +457,32 @@ async fn held_listing(
                 params.push(("skip_groups[]", id.as_str()));
             }
         }
+        // Only a project page can hide a repository observation. Failures
+        // during token and group prerequisites have no such outstanding read.
+        if let Some(scan) = observations.as_deref_mut() {
+            scan.pending_page = true;
+        }
         let reply = t
             .request(Method::GET, path, &params, None, true, None, false)
             .await?;
         if reply.status.as_u16() != 200 {
+            if !reply.truncated
+                && (reply.status.is_client_error() || reply.status.is_server_error())
+            {
+                if let Some(scan) = observations.as_deref_mut() {
+                    scan.pending_page = false;
+                }
+            }
             reply.check()?;
             return Err(bad());
         }
         let headers = reply.headers.clone();
         let data = reply.json()?;
         let rows = array(&data)?;
-        for row in rows {
-            observe(row)?;
+        if let Some(scan) = observations.as_deref_mut() {
+            for row in rows {
+                scan.observe(t, row)?;
+            }
         }
         let header = |key: &str| {
             let mut values = headers.get_all(key).iter();
@@ -510,6 +524,9 @@ async fn held_listing(
             ids.push(key.to_string());
             out.push(row.clone());
         }
+        if let Some(scan) = observations.as_deref_mut() {
+            scan.pending_page = false;
+        }
         if remaining <= 100 {
             return Ok(out);
         }
@@ -525,10 +542,10 @@ async fn root_listing(
     cap: usize,
     over_cap: &str,
     strict: bool,
-    mut observe: impl FnMut(&Value) -> Result<()>,
+    mut observations: Option<&mut BotObservations>,
 ) -> Result<Vec<Value>> {
     if strict {
-        return held_listing(t, path, query, cap, observe).await;
+        return held_listing(t, path, query, cap, observations).await;
     }
     let mut page = 1;
     let mut out = Vec::new();
@@ -553,7 +570,9 @@ async fn root_listing(
             if out.len() == cap {
                 return Err(ProviderError::invalid(over_cap));
             }
-            observe(entry)?;
+            if let Some(scan) = observations.as_deref_mut() {
+                scan.observe(t, entry)?;
+            }
             out.push(entry.clone());
         }
         let Some(next) = next? else { return Ok(out) };
@@ -602,6 +621,7 @@ struct BotObservations {
     entries: Vec<Value>,
     bytes: usize,
     incomplete: bool,
+    pending_page: bool,
 }
 
 impl BotObservations {
@@ -610,6 +630,7 @@ impl BotObservations {
             entries: Vec::new(),
             bytes: 2,
             incomplete: false,
+            pending_page: false,
         }
     }
 
@@ -648,7 +669,9 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool, strict: bool
             value["paginationComplete"] = json!(true);
         }
     }
-    if observations.entries.is_empty() {
+    let accounted =
+        strict && result.is_err() && !observations.pending_page && !observations.incomplete;
+    if observations.entries.is_empty() && !accounted {
         return result;
     }
     let mut value = result.unwrap_or_else(|error| {
@@ -658,6 +681,9 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool, strict: bool
         };
         denial.value()
     });
+    if accounted {
+        value["observationsAccounted"] = json!(true);
+    }
     value["repositoryObservations"] = json!(observations.entries);
     Ok(value)
 }
@@ -695,7 +721,7 @@ async fn collect_bot_coverage(
         2000,
         "the bot can see more than 2000 groups",
         strict,
-        |_| Ok(()),
+        None,
     )
     .await?;
     let groups = groups
@@ -745,13 +771,7 @@ async fn collect_bot_coverage(
         BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
         strict,
-        |project| {
-            if evidence {
-                observations.observe(t, project)
-            } else {
-                Ok(())
-            }
-        },
+        evidence.then_some(&mut *observations),
     )
     .await?;
     if observations.incomplete {

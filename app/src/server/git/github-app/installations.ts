@@ -293,7 +293,9 @@ async function listInstallationRepositoryObjects(
       observer &&
       error instanceof GithubOperationFailedError &&
       error.reason === "http" &&
-      (error.status === 401 || error.status === 403)
+      error.status !== null &&
+      error.status >= 400 &&
+      error.status < 600
     )
       await observer.observe([]);
     if (!progress.harvested && observations.length === 0) throw error;

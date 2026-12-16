@@ -324,7 +324,10 @@ admin session to POST /api/trpc/reconcileObserver with application/json:
   PAT requires every configured path. Absence from a complete enumeration
   does not verify a route.
 - Incomplete: investigate access, expiry, provider support and runtime
-  availability; retry under the hold. `unresolved` counts interrupted routes
+  availability; retry under the hold. A received rate-limit refusal or a
+  confirmed bot prerequisite failure before any project read needs a fresh
+  complete scan. Neither adds nor clears a lost-response veto.
+  `unresolved` counts interrupted routes
   requiring fresh positive evidence. `unresolvedMarkers` lists attachments
   still needing a fresh contradictory observation and committed marker.
   Denied: repeat the scan. Only two
