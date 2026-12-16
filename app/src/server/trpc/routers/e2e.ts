@@ -6971,6 +6971,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ctx.db
           .select({
             id: integrationOutbox.id,
+            op: integrationOutbox.op,
             idempotencyKey: integrationOutbox.idempotencyKey,
             externalMessageId: integrationOutbox.providerMessageId,
             status: integrationOutbox.status,
@@ -7018,6 +7019,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           .map(({ id }) => ({ id })),
         outboundReservations: reservations.map((row) => ({
           id: row.id,
+          op: row.op,
           idempotencyKey: row.idempotencyKey,
           purpose: outboundPurpose(row.idempotencyKey),
           status:

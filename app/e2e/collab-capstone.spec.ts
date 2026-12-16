@@ -263,7 +263,8 @@ let uniqueSuffixSequence = 0;
 
 function uniqueSuffix(): string {
   uniqueSuffixSequence += 1;
-  return `fixture${String(uniqueSuffixSequence).padStart(2, "0")}`;
+  const repeat = test.info().repeatEachIndex;
+  return `fixture${String(uniqueSuffixSequence).padStart(2, "0")}${repeat ? `-r${String(repeat)}` : ""}`;
 }
 
 function slackSignature(body: string, timestamp: string, secret = SIGNING_SECRET): string {
@@ -1127,6 +1128,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     expect(assignment).toContain("Draft the product spec.");
     expect(assignment).toContain("UNTRUSTED");
     expect(assignment).toContain("<<<slack-thread");
+    const beforePosts = new Set((await collabState()).outboundReservations.map((row) => row.id));
     await expectToolError(
       "post_to_channel",
       { text: "must not post", channel: CHANNEL },
@@ -1138,26 +1140,21 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       /invalid|unrecognized|argument/i,
     );
 
-    const beforePosts = new Set((await collabState()).outboundReservations.map((row) => row.id));
     const postedText = await mcp.callToolText("post_to_channel", {
       text: "I captured the constraints and drafted the product spec.",
       channel: sourceMainRefId,
     });
     expect(postedText).toBe("posted");
-    const posted = (await collabState()).outboundReservations.filter(
-      (row) => !beforePosts.has(row.id) && row.purpose === "agent-message",
-    );
-    expect(posted).toHaveLength(1);
-    const postId = posted[0]?.id;
-    if (!postId) throw new Error("Missing server-owned post reservation");
+    // Delivery also enqueues a status snapshot that marks the Slack receipt
+    // answered. Count actual replies whether or not that update has landed.
+    const newPosts = async () =>
+      (await collabState()).outboundReservations.filter(
+        (row) => !beforePosts.has(row.id) && row.op === "post" && row.purpose === "agent-message",
+      );
     await client.e2e.runSlackResultCardPass.mutate({ projectId: sourceProjectId, limit: 32 });
     await expect
-      .poll(
-        async () =>
-          (await collabState()).outboundReservations.find((row) => row.id === postId)?.status,
-      )
-      .toBe("delivered");
-    const state = await collabState();
+      .poll(async () => (await newPosts()).map((row) => row.status))
+      .toEqual(["delivered"]);
     const thread = await client.e2e.getSlackConversationState.query({
       projectId: sourceProjectId,
       taskId: sourceTaskId,
@@ -1169,9 +1166,9 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
         (message) => message.text === "I captured the constraints and drafted the product spec.",
       ),
     ).toHaveLength(1);
-    expect(
-      state.outboundReservations.find((row) => row.id === postId)?.idempotencyKey,
-    ).toBeTruthy();
+    const posted = await newPosts();
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.idempotencyKey).toBeTruthy();
   });
 
   test("real MCP document write is mirrored only after the explicit production canvas sweep", async ({

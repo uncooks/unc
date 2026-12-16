@@ -66,9 +66,6 @@ const QUERY_CHANNELS = {
   "project.repositoryCoverage": resource(
     "Repository forms change the query key after the typed URL settles for 400ms.",
   ),
-  "task.resolveHandoffArtifact": immutable(
-    "A confirmed handoff artifact resolves one exact repository snapshot.",
-  ),
   "account.listDeletionOutcomes": resource("Account settings fetch deletion outcomes on mount."),
   "project.listDeletionOutcomes": resource(
     "Organization project settings fetch deletion outcomes on mount.",
