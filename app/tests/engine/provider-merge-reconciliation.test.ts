@@ -10667,18 +10667,7 @@ describe("two conversational Code deliveries", () => {
         });
         await db
           .update(agents)
-          .set({
-            sessionId: "two-delivery-session",
-            executionProjectId: f.project.id,
-            executionRepo: {
-              kind: "git",
-              projectId: f.project.id,
-              repoUrl: must(f.project.repoUrl, "repo missing"),
-              defaultBranch: must(f.project.defaultBranch, "base missing"),
-              gitProvider: "github",
-              readOnly: false,
-            },
-          })
+          .set({ sessionId: "two-delivery-session" })
           .where(eq(agents.id, agent.id));
         await db.transaction((tx) =>
           appendAndProjectAgentLifecycle(tx, {
