@@ -1936,10 +1936,19 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     return join(process.env.E2E_EVIDENCE_DIR ?? test.info().outputPath("evidence"), name);
   }
 
-  async function shot(page: Page, name: string, viewport: Viewport) {
+  /**
+   * Captures the page, or at 390px the given section whole: there the modal
+   * scrolls, and the viewport would cut the section off.
+   */
+  async function shot(page: Page, name: string, viewport: Viewport, section?: Locator) {
     const file = evidencePath(`${name}-${viewport}.png`);
     await mkdir(dirname(file), { recursive: true });
-    await page.screenshot({ path: file, animations: "disabled", caret: "hide" });
+    await (section && viewport === "390" ? section : page).screenshot({
+      path: file,
+      animations: "disabled",
+      caret: "hide",
+      style: "[data-sonner-toaster]{display:none !important;}",
+    });
   }
 
   function focused(page: Page): Promise<string> {
@@ -2020,7 +2029,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await openSettings(page, project.id, viewport);
       const section = await remotesSection(page);
       await expect(section.getByTestId("project-repo-less-note")).toBeVisible();
-      await shot(page, "settings-no-git", viewport);
+      await shot(page, "settings-no-git", viewport, section);
 
       const attach = await openAttach(page);
       // The first remote needs no name, and no form here takes a Git token.
@@ -2034,7 +2043,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       });
       await expect(section.getByTestId("project-remote-branch-input")).toHaveValue("main");
       await expect(section.getByTestId("settings-connection-label")).toHaveText(APP.label);
-      await shot(page, "settings-single", viewport);
+      await shot(page, "settings-single", viewport, section);
 
       await section.getByTestId("project-remote-edit").click();
       const subview = page.getByTestId("settings-subview-content");
@@ -2056,7 +2065,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
         timeout: UI_TIMEOUT,
       });
       await expect(section.getByTestId("project-remote-row-origin")).toContainText("Default");
-      await shot(page, "settings-multi", viewport);
+      await shot(page, "settings-multi", viewport, section);
 
       await section.getByTestId("project-remote-add-open").click();
       await expect(page.getByTestId("settings-subview-title")).toHaveText("Add remote");
