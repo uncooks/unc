@@ -32,6 +32,7 @@ import {
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
 import {
+  recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
   type RemoteHookCleanupWorker,
@@ -121,6 +122,7 @@ async function liveRemote(tx: Tx, ref: RemoteRef, lock: "share" | "no key update
         eq(projects.id, ref.projectId),
         eq(projects.accountId, ref.accountId),
         isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
       ),
     )
     .for(lock);
@@ -174,7 +176,13 @@ async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) 
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
-    .where(and(eq(projects.accountId, accountId), isNull(projects.canvasDeletionStartedAt)))
+    .where(
+      and(
+        eq(projects.accountId, accountId),
+        isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
+      ),
+    )
     .orderBy(asc(projects.id))
     .for("share");
   if (!owners.length) return 0;
@@ -348,6 +356,7 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
         and(
           eq(remotes.state, "attached"),
           isNull(projects.canvasDeletionStartedAt),
+          isNull(projects.gitUpgrade),
           isNull(accounts.deletionStartedAt),
           isNull(reconciles.retryGaveUpAt),
           or(
@@ -402,6 +411,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
         and(
           inArray(remotes.state, ["attached", "retiring"]),
           isNull(projects.canvasDeletionStartedAt),
+          isNull(projects.gitUpgrade),
           isNull(accounts.deletionStartedAt),
           isNull(cleanups.deletionRequestId),
           isNull(cleanups.manualBlock),
@@ -652,6 +662,7 @@ async function prepareReconcile(
       .where(and(liveClaim(row, now), eq(reconciles.demandGeneration, row.demandGeneration)))
       .for("update");
     if (!current) return null;
+    if (await recoverHookAttempt(tx, remote)) return null;
     const desired = await desiredHook(tx, remote, target);
     if (desired.kind === "register")
       return (await retainPatHook(tx, remote, target, desired.credential)).kind === "retained"
@@ -1151,6 +1162,7 @@ async function lockCleanupOwner(tx: Tx, ref: RemoteRef) {
         eq(projects.id, ref.projectId),
         eq(projects.accountId, ref.accountId),
         isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
       ),
     )
     .for("share");

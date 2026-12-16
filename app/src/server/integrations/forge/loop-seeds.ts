@@ -197,6 +197,7 @@ export async function listRemoteForgeSeedTargets(
   db: AppDb,
   provider: ForgeProvider,
   input: Parameters<NonNullable<IntegrationProvider["listSeedTargets"]>>[1],
+  held?: (id: string) => void,
 ): ReturnType<NonNullable<IntegrationProvider["listSeedTargets"]>> {
   const limit = Math.max(1, Math.min(500, input.limit));
   const r = projectGitRemotes;
@@ -241,7 +242,10 @@ export async function listRemoteForgeSeedTargets(
   for (const row of page) {
     if (!row.forgeAutomation) continue;
     const frozen = await prepareForgeRemoteAuthority(db, row);
-    if (!frozen || !isForgeRemoteActivated(row, frozen)) continue;
+    if (!frozen || !isForgeRemoteActivated(row, frozen)) {
+      held?.(row.remoteId);
+      continue;
+    }
     targets.push({
       connection: {
         accountId: row.accountId,

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   accounts,
+  members,
+  users,
   hardDeletionRequests,
   projectGitRemotes,
   projectHookCleanups,
@@ -14,6 +16,8 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import {
   cancelRestoredRemoteHookCleanup,
@@ -236,6 +240,72 @@ describePostgres("remote hook cleanup and retirement", () => {
     await seedHook(b);
   }, 180_000);
   afterEach(async () => env.destroy());
+
+  it.each(["takeover", "expiry", "unknown"])(
+    "retains in-flight deletion proof across %s",
+    async (mode) => {
+      const db = owner.db;
+      await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
+      await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.org" });
+      await db.insert(members).values({
+        id: "m",
+        userId: "owner",
+        organizationId: accountId,
+        role: "owner",
+        createdAt: new Date(),
+      });
+      const services = (connection: typeof db) =>
+        createRemoteDeletion(connection, {
+          pending: () => Promise.resolve(false),
+          claim: () => Promise.resolve(null),
+          reconcile: () => Promise.resolve(null),
+          settle: () => Promise.resolve({ kind: "settled" as const }),
+          settled: () => Promise.resolve(true),
+        });
+      const direct = services(db);
+      const input = {
+        actorUserId: "owner",
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      };
+      const target = { kind: "project" as const, projectId, accountId };
+      const next = mode === "expiry" ? target : { kind: "account" as const, accountId };
+      const send = vi.spyOn(remoteHookDispatch, "send").mockImplementation(async () => {
+        await actor.db
+          .update(projectHookCleanups)
+          .set({
+            providerDispatchStartedAt: new Date(Date.now() - 2000),
+            providerDispatchLeaseUntil: new Date(Date.now() - 1000),
+          })
+          .where(cleanupForA());
+        if (mode !== "expiry")
+          expect(await services(actor.db).remove({ ...input, target: next })).toEqual({
+            status: "deleting",
+          });
+        await actor.db
+          .update(hardDeletionRequests)
+          .set({ claimUntil: new Date(Date.now() - 1) })
+          .where(eq(hardDeletionRequests.id, projectId));
+        if (mode === "unknown") throw new Error("transport interrupted");
+        return null;
+      });
+      try {
+        expect(await direct.remove({ ...input, target })).toEqual({ status: "deleting" });
+        expect((await readCleanupForA())?.outcome).toBe(mode === "unknown" ? null : "deleted");
+        await db.update(hardDeletionRequests).set({ retryNotBefore: null });
+        await db
+          .update(projectHookCleanups)
+          .set({ claimUntil: new Date(Date.now() - 1) })
+          .where(sql`claim_token is not null`);
+        expect(await direct.remove({ ...input, target: next })).toEqual({
+          status: mode === "unknown" ? "deleting" : "deleted",
+        });
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        send.mockRestore();
+      }
+    },
+  );
 
   it("keeps a denied bot hook installed while a sibling with the same hook ID remains runnable", async () => {
     await owner.db.transaction((tx) => service.beginRetirement(tx, a.target));

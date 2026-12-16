@@ -4,6 +4,9 @@ import { gitTokenBinding } from "@/lib/sealed-secret";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   accountIntegrations,
+  hardDeletionRequests,
+  users,
+  members,
   projectGitRemotes,
   projectHookCleanups,
   projects,
@@ -306,6 +309,42 @@ describe("remote hook dispatch", () => {
             operation: { ...register, expectedRepositoryId: "12" },
           }),
         ).rejects.toMatchObject({ mutationUnsent: true });
+        const userId = crypto.randomUUID();
+        await db.insert(users).values({ id: userId, email: "actor@example.test", name: "actor" });
+        await db.insert(members).values({
+          id: userId,
+          userId,
+          organizationId: accountId,
+          role: "admin",
+          createdAt: new Date(),
+        });
+        const { lockRemoteSettings } = await import("@/server/git/remote-settings-lock");
+        for (const change of ["actor", "version"]) {
+          const { version } = await db.transaction((tx) =>
+            lockRemoteSettings(tx, { accountId, projectId }),
+          );
+          transport.mockImplementationOnce(async (...args) => {
+            if (change === "actor")
+              await db.update(members).set({ role: "member" }).where(eq(members.id, userId));
+            else
+              await db
+                .update(projectGitRemotes)
+                .set({ updatedAt: new Date(1000) })
+                .where(eq(projectGitRemotes.id, a.remoteId));
+            return originalTransport(...args);
+          });
+          await expect(
+            remoteHookDispatch.send(db, {
+              fence: { ...fence, settings: { userId, memberId: userId, version } },
+              operation: register,
+            }),
+          ).rejects.toMatchObject({ mutationUnsent: true });
+          await db.update(members).set({ role: "admin" }).where(eq(members.id, userId));
+          await db
+            .update(projectWebhookRegistrations)
+            .set({ providerDispatchLeaseUntil: null, providerDispatchStartedAt: null })
+            .where(eq(projectWebhookRegistrations.id, fence.attemptId));
+        }
         const relay = await socketOwnerTestReplicas(db, runtimeId);
         replicas = relay;
         await vi.waitFor(() => {
@@ -560,6 +599,62 @@ describe("remote hook dispatch", () => {
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.id, cleanup.cleanupId));
         expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
+        if (provider === "gitlab" && renewed?.witness) {
+          const deletionClaim = crypto.randomUUID();
+          const fence = {
+            ...cleanup,
+            credentialWitness: renewed.witness,
+            deletionRequestId: projectId,
+            deletionClaim,
+          };
+          const before = [...received];
+          const long = sql`clock_timestamp()+interval '3 minutes'`,
+            short = sql`clock_timestamp()+interval '2 seconds'`;
+          await db
+            .update(projects)
+            .set({ canvasDeletionStartedAt: new Date() })
+            .where(eq(projects.id, projectId));
+          await db.insert(hardDeletionRequests).values({
+            id: projectId,
+            kind: "project",
+            accountId,
+            projectId,
+            claimToken: deletionClaim,
+            claimUntil: long,
+          });
+          for (const parent of [true, false]) {
+            await db
+              .update(hardDeletionRequests)
+              .set({ claimUntil: long })
+              .where(eq(hardDeletionRequests.id, projectId));
+            await db
+              .update(projectHookCleanups)
+              .set({
+                deletionRequestId: projectId,
+                claimUntil: long,
+                providerDispatchLeaseUntil: sql`clock_timestamp()-interval '1 second'`,
+              })
+              .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+            transport.mockImplementationOnce(async (...args) => {
+              if (parent)
+                await db
+                  .update(hardDeletionRequests)
+                  .set({ claimUntil: short })
+                  .where(eq(hardDeletionRequests.id, projectId));
+              else
+                await db
+                  .update(projectHookCleanups)
+                  .set({ claimUntil: short })
+                  .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+              return originalTransport(...args);
+            });
+            await expect(
+              remoteHookDispatch.send(db, { fence, operation: del }),
+            ).rejects.toMatchObject({ mutationUnsent: true });
+            await socketCheckpoint(ws);
+            expect(received).toEqual(before);
+          }
+        }
 
         if (provider === "github") {
           const appId = crypto.randomUUID();

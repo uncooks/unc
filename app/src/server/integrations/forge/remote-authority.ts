@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { applicableForgeAutomation, forgeAutomationSchema } from "@/lib/forge-automation";
@@ -161,6 +162,7 @@ export async function prepareForgeRemoteAuthority(
       expectedAnchor.purpose !== "automation")
   )
     return null;
+  if (await projectUpgradeHeld(db, ref.projectId)) return null;
   try {
     const { anchor } = expectedAnchor
       ? await currentRemoteSelection(db, expectedAnchor, options)

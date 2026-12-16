@@ -17,6 +17,13 @@ export const REMOTE_SURFACE_GROUPS = {
     "add",
     "setDefault",
   ],
+  hooks: ["hookStatus", "registerHook", "retryHook", "acknowledgeHook"],
+  forge: [
+    "forgeAutomation",
+    "connectForgeAutomation",
+    "disconnectForgeAutomation",
+    "setForgeRoutingDefault",
+  ],
   removal: ["removalPreflight", "remove"],
   branchEditing: ["updateBranch"],
   recovery: ["reverify"],
@@ -29,6 +36,8 @@ export function remoteSurfaces(procedures: Readonly<Record<string, object>>): Re
   const served = (group: readonly string[]) =>
     group.every((name) => Object.hasOwn(procedures, `projectRemotes.${name}`));
   return {
+    hooks: served(REMOTE_SURFACE_GROUPS.hooks),
+    forge: served(REMOTE_SURFACE_GROUPS.forge),
     remotes: served(REMOTE_SURFACE_GROUPS.remotes),
     removal: served(REMOTE_SURFACE_GROUPS.removal),
     recovery: served(REMOTE_SURFACE_GROUPS.recovery),

@@ -5313,6 +5313,40 @@ describePostgres("project remote storage", () => {
     });
   });
 
+  it("requires independent callback and original registrar evidence after conversion", async () => {
+    const { db } = first;
+    const { proof: rawProof, manifest } = await populated();
+    const { evidenceSchema } = await import("@/server/git/backfill-evidence");
+    const proof = evidenceSchema.shape.projects.element.parse(rawProof);
+    if (!proof.current) throw new Error("Missing current repository");
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const { inspectOriginalHook } = await import("@/server/git/backfill-hook");
+    await db
+      .update(projects)
+      .set({ webhookCutoverIntegrationId: null })
+      .where(eq(projects.id, owner.projectId));
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookCutoverIntegrationId: null })
+      .where(eq(projectGitRemotes.projectId, owner.projectId));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(verifiedAt) + 3600000);
+    try {
+      expect(
+        await inspectOriginalHook(db, {
+          ...proof,
+          current: { ...proof.current, webhook: undefined },
+        }),
+      ).toEqual({ kind: "held" });
+      expect(await inspectOriginalHook(db, proof)).toMatchObject({
+        kind: "proved",
+        hookId: "17",
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("audits hard deletion of a revoked hook registrar without waking a compatible runtime", async () => {
     const { db } = first;
     const { accountId, projectId } = owner;

@@ -1,3 +1,4 @@
+import { lockRemoteActor, canRecover } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import { and, eq, isNull } from "drizzle-orm";
 import { projects, projectGitRemotes as remotes } from "@/server/db/schema";
@@ -79,4 +80,23 @@ export async function lockBranchTarget(
   if (row?.state !== "attached" || !row.forgeRepoId || row.repositoryConflictRevision !== null)
     throw new CoverageChangedError();
   return row;
+}
+
+export async function checkHookActor(
+  tx: Tx,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  settings: { userId: string; memberId: string; version: string },
+  dispatch = false,
+) {
+  const actor = await lockRemoteActor(tx, ref.accountId, settings.userId, false, {
+    memberId: settings.memberId,
+    version: settings.version,
+  });
+  if (!canRecover(actor.role)) throw new TRPCError({ code: "FORBIDDEN" });
+  const locked = await lockRemoteSettings(tx, ref, settings.version, dispatch);
+  if (
+    locked.project.gitUpgrade ||
+    !locked.rows.some((r) => r.id === ref.remoteId && r.state === "attached")
+  )
+    stale();
 }

@@ -1,3 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
+import { decryptAppSecret } from "@/server/app-secrets";
+import { planPat } from "./backfill-pat";
+import { evidenceSchema, BackfillBlock, validateRoot } from "./backfill-evidence";
+import { originalWebhookRemote } from "./legacy-authority";
 import { and, eq, sql } from "drizzle-orm";
 import { bindingMatches, gitTokenBinding } from "@/lib/sealed-secret";
 import { accountIntegrations, accountKeys, projects, secrets } from "@/server/db/schema";
@@ -214,4 +219,109 @@ export async function planLegacyHook(
       ]),
     },
   };
+}
+
+/** Stopped writers only. The caller supplies independent provider evidence,
+ * including an explicit absence observation. Never releases an upgrade hold. */
+export async function inspectOriginalHook(db: import("@/server/db/client").AppDb, raw: Evidence) {
+  const evidence = evidenceSchema.shape.projects.element.safeParse(raw);
+  if (!evidence.success) return { kind: "held" } as const;
+  try {
+    return await db.transaction((tx) => inspectLockedHook(tx, evidence.data), {
+      isolationLevel: "repeatable read",
+    });
+  } catch (error) {
+    if (error instanceof BackfillBlock) return { kind: "held" } as const;
+    throw error;
+  }
+}
+async function inspectLockedHook(tx: Tx, evidence: Evidence) {
+  const { accountId, projectId, current } = evidence;
+  const held = { kind: "held" } as const;
+  const [project] = await tx
+    .select()
+    .from(projects)
+    .where(and(eq(projects.accountId, accountId), eq(projects.id, projectId)))
+    .for("share");
+  const remote = await originalWebhookRemote(tx, evidence);
+  if (
+    !project ||
+    !remote ||
+    !current ||
+    remote.state !== "attached" ||
+    current.webhookId !== project.webhookId ||
+    remote.webhookId !== project.webhookId ||
+    current.forgeRepoId !== remote.forgeRepoId ||
+    current.repoUrl !== remote.repoUrl ||
+    current.gitProvider !== remote.gitProvider ||
+    current.origin !== remote.origin ||
+    project.repoUrl !== current.repoUrl ||
+    project.gitProvider !== current.gitProvider ||
+    project.forgeRepoId !== current.forgeRepoId ||
+    remote.webhookReplacementPendingAt ||
+    project.webhookReplacementPendingAt ||
+    remote.webhookBotDenied ||
+    project.webhookBotDenied ||
+    remote.webhookCutoverIntegrationId ||
+    project.webhookCutoverIntegrationId
+  )
+    return held;
+  const pending = await tx.execute(sql`
+    select id from project_webhook_registrations where project_id=${projectId}
+      and (state<>'retired' or provider_dispatch_lease_until>clock_timestamp() or
+        (manual_block is not null and manual_resolution is null))
+    union all select id from project_hook_cleanups where project_id=${projectId}
+      and (completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>clock_timestamp())
+    limit 1`);
+  if (pending.rows.length) return held;
+  const root = validateRoot(current, remote.defaultBranch, projectId);
+  if (!current.webhookId) {
+    if (
+      current.webhook ||
+      remote.webhookSecret ||
+      project.webhookSecret ||
+      remote.webhookIntegrationId ||
+      project.webhookIntegrationId ||
+      remote.webhookInstalledGeneration ||
+      remote.webhookCredentialWitness
+    )
+      return held;
+    return { kind: "absent" } as const;
+  }
+  const now = Date.now(),
+    stamp = Date.parse(current.verifiedAt);
+  if (
+    !current.webhook ||
+    !Number.isFinite(stamp) ||
+    stamp > now ||
+    now - stamp > 24 * 3600000 ||
+    !remote.webhookSecret ||
+    !project.webhookSecret
+  )
+    return held;
+  const column = "webhook_secret_ciphertext";
+  if (
+    decryptAppSecret({ table: "projects", column, rowId: projectId }, project.webhookSecret) !==
+    decryptAppSecret(
+      { table: "project_git_remotes", column, rowId: remote.id },
+      remote.webhookSecret,
+    )
+  )
+    return held;
+  const pat =
+    current.webhook.registrar.kind === "git_pat"
+      ? await planPat(tx, evidence, true, project.gitTokenLogin, project.gitTokenEmail)
+      : null;
+  const plan = await planLegacyHook(tx, evidence, root, current, project, pat?.hookWitness ?? null);
+  if (plan.getBotExpiryBlocker?.(now)) return held;
+  const metadata = plan.metadata;
+  if (
+    remote.webhookInstalledGeneration &&
+    (remote.webhookInstalledGeneration !== metadata.webhookInstalledGeneration ||
+      remote.webhookCallbackUrl !== metadata.webhookCallbackUrl ||
+      remote.webhookIntegrationId !== metadata.webhookIntegrationId ||
+      !isDeepStrictEqual(remote.webhookCredentialWitness, metadata.webhookCredentialWitness))
+  )
+    return held;
+  return { kind: "proved", remoteId: remote.id, hookId: current.webhookId, metadata } as const;
 }

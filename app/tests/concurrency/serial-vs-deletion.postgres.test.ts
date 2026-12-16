@@ -1,3 +1,7 @@
+import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { prepareHardDelete } from "@/server/engine/hard-delete";
+import * as slackTeardown from "@/server/integrations/slack/teardown";
 import { ulid } from "ulid";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -11,6 +15,10 @@ import {
   documents,
   taskDocumentAttachments,
   integrationActionReceipts,
+  integrationActionReceiptSteps,
+  members,
+  hardDeletionRequests,
+  projectHookCleanups,
   projectArtifactSerials,
   projectSerials,
   projects,
@@ -22,6 +30,7 @@ import {
   wave1TaskRetentionUnpinnedSql,
 } from "@/server/db/wave1-deletion";
 import { createDocumentAsHuman, mcpCreateDocument } from "@/server/engine/documents";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
 import { allocateProjectOwnedSerial } from "@/server/engine/serials";
 import * as authorityGates from "@/server/runtime/authority-gate";
@@ -80,8 +89,185 @@ describePostgres("entity serial writers against project deletion", () => {
     await env.destroy();
   });
 
+  it("takes Canvas advisory locks before deletion coverage during an observation commit", async () => {
+    const { accountId, projectId, taskId } = await scaffoldTask(seeder.db, { withWorker: false });
+    const observer = await env.session("Canvas observer");
+    const deletion = await env.session("remote deletion");
+    const entered = barrier(),
+      release = barrier();
+    const observation = observer.db.transaction(async (tx) => {
+      await lockCanvasTaskInTransaction(tx, taskId);
+      entered.release();
+      await release.wait;
+      await tx.execute(sql`select id from accounts where id=${accountId} for share nowait`);
+    });
+    await entered.wait;
+    let covered = false;
+    const preparing = deletion.db.transaction((tx) =>
+      prepareHardDelete(tx, {
+        taskIds: [],
+        projectIds: [projectId],
+        afterCanvasLocks: async (locked) => {
+          await lockRemoteCoverage(locked, accountId, { deletionOwned: true });
+          covered = true;
+        },
+      }),
+    );
+    const settled = Promise.allSettled([observation, preparing]);
+    try {
+      await env.waitUntilBlockedBy([deletion], observer);
+      expect(covered).toBe(false);
+    } finally {
+      release.release();
+      for (const result of await settled) expectNoDeadlock(result);
+    }
+    expect(covered).toBe(true);
+  });
+
+  it.each(["account", "project"] as const)(
+    "reconciles an unknown receipt before %s readiness and rechecks at cascade",
+    async (kind) => {
+      const db = seeder.db;
+      using revoke = vi
+        .spyOn(slackTeardown, "revokeSlackAccountInstallationsForDeletion")
+        .mockResolvedValue({ abandoned: [], shared: [] });
+      void revoke;
+      const fixture = await scaffoldTask(db, { withWorker: false });
+      const { projectId, accountId, userId } = fixture;
+      await db.execute(
+        sql`update agents set worktree_path='', runtime_id=null, session_id=null, pid=null, turn_incarnation_id=null where task_id=${fixture.taskId}`,
+      );
+      const target = kind === "account" ? { kind, accountId } : { kind, projectId, accountId };
+      const requestId = kind === "account" ? accountId : projectId;
+      const input = {
+        target,
+        actorUserId: userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      };
+      const slack = await seedSlackIntegration(db, fixture);
+      const id = ulid(),
+        hash = "b".repeat(64);
+      await db.insert(integrationActionReceipts).values({
+        id,
+        accountId,
+        projectId,
+        accountIntegrationId: slack.integration.id,
+        projectIntegrationId: slack.binding.id,
+        authorizingUserId: userId,
+        providerOperation: "fixture",
+        target: "external",
+        targetKind: "external",
+        preparedPayloadHash: hash,
+        idempotencyKey: id,
+        state: "ambiguous",
+      });
+      await db.insert(integrationActionReceiptSteps).values({
+        id,
+        projectId,
+        receiptId: id,
+        sequence: 1,
+        logicalRegionKind: "fixture",
+        logicalRegionId: id,
+        logicalIntentHash: hash,
+        logicalStepKey: hash,
+        state: "dispatch_unknown",
+        providerPayload: {},
+        providerPayloadHash: hash,
+        dispatchedAt: new Date(1),
+        providerDispatchStartedAt: new Date(1),
+        providerDispatchLeaseUntil: new Date(2),
+      });
+      let proof = false,
+        ready = false;
+      const service = createRemoteDeletion(db, {
+        pending: () => Promise.resolve(false),
+        claim: async (tx) =>
+          (
+            await tx
+              .select()
+              .from(integrationActionReceiptSteps)
+              .where(eq(integrationActionReceiptSteps.id, id))
+          )[0]?.state,
+        reconcile: () => Promise.resolve(proof),
+        async settle(tx, _claim, state, confirmed) {
+          if (!confirmed) return { kind: "pending", notBefore: new Date(1) };
+          if (state === "dispatch_unknown")
+            await tx
+              .update(integrationActionReceiptSteps)
+              .set({ state: "confirmed", confirmedAt: new Date() })
+              .where(eq(integrationActionReceiptSteps.id, id));
+          return { kind: "settled" };
+        },
+        settled: () => Promise.resolve(ready),
+      });
+      const read = async () =>
+        (
+          await db.select().from(hardDeletionRequests).where(eq(hardDeletionRequests.id, requestId))
+        )[0];
+      await db.update(members).set({ role: "member" }).where(eq(members.userId, userId));
+      await expect(service.remove(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(await read()).toBeUndefined();
+      await db.update(members).set({ role: "owner" }).where(eq(members.userId, userId));
+      expect(await service.remove(input)).toMatchObject({ status: "deleting" });
+      expect(await read()).toMatchObject({ claimToken: null, claimUntil: null });
+      const [crashed] = await service.job.claim(db, { limit: 1 });
+      if (!crashed) throw new Error("Missing scheduled retry");
+      expect(await service.remove(input)).toMatchObject({ status: "deleting" });
+      expect((await read())?.claimToken).toBe(crashed.row.claimToken);
+      await db
+        .update(hardDeletionRequests)
+        .set({ claimUntil: new Date(1), blockedReason: "failed" })
+        .where(eq(hardDeletionRequests.id, requestId));
+      expect(await service.remove(input)).toMatchObject({ status: "deleting" });
+      const replacement = await read();
+      proof = true;
+      await service.job.complete(crashed, await service.job.run(crashed));
+      expect(await read()).toEqual(replacement);
+      expect(
+        (
+          await db
+            .select()
+            .from(integrationActionReceiptSteps)
+            .where(eq(integrationActionReceiptSteps.id, id))
+        )[0]?.state,
+      ).toBe("dispatch_unknown");
+      expect(await service.remove(input)).toMatchObject({ status: "deleting" });
+      expect(
+        (
+          await db
+            .select()
+            .from(integrationActionReceiptSteps)
+            .where(eq(integrationActionReceiptSteps.id, id))
+        )[0]?.state,
+      ).toBe("confirmed");
+      ready = true;
+      await db.insert(projectHookCleanups).values({
+        id,
+        accountId,
+        projectId,
+        provider: "github",
+        repoUrl: "https://github.com/acme/legacy",
+        hookId: "17",
+      });
+      expect(await service.remove(input)).toMatchObject({ status: "deleting" });
+      expect(
+        (await db.select().from(projectHookCleanups).where(eq(projectHookCleanups.id, id)))[0],
+      ).toMatchObject({ completedAt: null, remoteId: null });
+      await db
+        .update(projectHookCleanups)
+        .set({ completedAt: new Date(), outcome: "deleted" })
+        .where(eq(projectHookCleanups.id, id));
+      expect(await service.remove(input)).toMatchObject({ status: "deleted" });
+      expect(await read()).toBeUndefined();
+    },
+  );
+
   it("rolls back an account deletion on a held runtime gate and retries without a driver error", async () => {
     const fixture = await scaffoldTask(seeder.db, { withWorker: false });
+    await seeder.db.execute(
+      sql`update agents set worktree_path='', runtime_id=null, session_id=null, pid=null, turn_incarnation_id=null where task_id=${fixture.taskId}`,
+    );
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: fixture.accountId });
     const holder = await env.session("account deletion gate holder");
     const deleter = await env.session("account deletion worker");

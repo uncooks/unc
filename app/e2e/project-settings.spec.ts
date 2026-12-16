@@ -1805,7 +1805,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     integrationId: "int_fixture_app",
     label: "GitHub App · acme-rf",
   } as const;
-  const SURFACES_OFF = { remotes: false, removal: false, recovery: false, branchEditing: false };
+  const SURFACES_OFF = {
+    remotes: false,
+    removal: false,
+    recovery: false,
+    branchEditing: false,
+    hooks: false,
+    forge: false,
+  };
   const NO_REMOTE_TO_ADD_BESIDE =
     "This project has no remote to add beside. Close this form and attach a repository.";
   const UNCONFIRMED_REMOTE_CHANGE =
@@ -2033,7 +2040,16 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     expect(surfaces.status()).toBe(200);
     expect(await surfaces.json()).toEqual({
       result: {
-        data: { json: { remotes: false, removal: false, recovery: false, branchEditing: false } },
+        data: {
+          json: {
+            remotes: false,
+            removal: false,
+            recovery: false,
+            branchEditing: false,
+            hooks: false,
+            forge: false,
+          },
+        },
       },
     });
     for (const [path, input] of [
@@ -2937,7 +2953,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       const panel = page.getByTestId("project-repo-attach-panel");
       await panel.getByTestId("project-repo-attach-url").fill(url);
       await panel.getByTestId("project-repo-attach-token").fill("glpat-held-open-fixture");
-      f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+      f.surfaces = {
+        remotes: true,
+        removal: true,
+        recovery: true,
+        branchEditing: true,
+        hooks: false,
+        forge: false,
+      };
       await panel.getByTestId("project-repo-attach-next").click();
       await expect(page.getByTestId("stale-repository-form")).toContainText(STALE_FORM, {
         timeout: UI_TIMEOUT,
@@ -2948,7 +2971,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await create.getByTestId("new-project-slug").fill(uniqueSlug("held"));
       await create.getByTestId("new-project-repo").fill(url);
       await create.getByTestId("new-project-token").fill("glpat-held-open-fixture");
-      f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+      f.surfaces = {
+        remotes: true,
+        removal: true,
+        recovery: true,
+        branchEditing: true,
+        hooks: false,
+        forge: false,
+      };
       await create.getByTestId("new-project-save").click();
       await expect(create.getByTestId("new-project-path-changed")).toHaveText(PATH_CHANGED, {
         timeout: UI_TIMEOUT,
@@ -3815,11 +3845,25 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     {
       label: "the scalar contract to remotes",
       opened: { ...SURFACES_OFF },
-      moved: { remotes: true, removal: true, recovery: true, branchEditing: true },
+      moved: {
+        remotes: true,
+        removal: true,
+        recovery: true,
+        branchEditing: true,
+        hooks: false,
+        forge: false,
+      },
     },
     {
       label: "remotes back to the scalar contract",
-      opened: { remotes: true, removal: true, recovery: true, branchEditing: true },
+      opened: {
+        remotes: true,
+        removal: true,
+        recovery: true,
+        branchEditing: true,
+        hooks: false,
+        forge: false,
+      },
       moved: { ...SURFACES_OFF },
     },
   ]) {
@@ -3881,7 +3925,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await expect
       .poll(() => inputsOf(f, "project.repositoryCoverage"), { timeout: UI_TIMEOUT })
       .toContainEqual(expect.objectContaining({ repoUrl: credentialUrl }));
-    f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+    f.surfaces = {
+      remotes: true,
+      removal: true,
+      recovery: true,
+      branchEditing: true,
+      hooks: false,
+      forge: false,
+    };
     await page.evaluate(() => {
       document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
     });

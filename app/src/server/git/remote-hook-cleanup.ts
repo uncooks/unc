@@ -6,6 +6,7 @@ import {
 } from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
 import {
+  accounts,
   hardDeletionRequests as requests,
   projectGitRemotes as remotes,
   projectHookCleanups as cleanups,
@@ -32,7 +33,7 @@ import { asError } from "@/server/tracing";
 import { GitProviderError } from "./errors";
 import { legacyOriginId } from "./legacy-authority";
 import { retireProjectRemote } from "./project-remotes";
-import type { RemoteRef } from "./remote-connection";
+import { frozenRemoteHookSelection, lockRemoteCoverage, type RemoteRef } from "./remote-connection";
 import {
   remoteHookCallbackSchema,
   remoteHookCredentialWitnessSchema,
@@ -55,6 +56,7 @@ export type RemoteHookCleanupRow = typeof cleanups.$inferSelect;
 type Remote = typeof remotes.$inferSelect;
 type Registration = typeof registrations.$inferSelect;
 interface DeletionScope {
+  deletionClaim?: string;
   accountId: string;
   projectId: string;
   requestId: string;
@@ -62,10 +64,16 @@ interface DeletionScope {
 
 export interface RemoteHookCleanupAdmission {
   hasPending(tx: Tx, ref: RemoteRef): Promise<boolean>;
-  cancelForDeletion(tx: Tx, ref: RemoteRef): Promise<void>;
+  cancelForDeletion(
+    tx: Tx,
+    ref: RemoteRef & { requestId: string; deletionClaim?: string },
+  ): Promise<void>;
 }
 
 export interface RemoteHookHardDeletion {
+  deletionClaim?: string;
+  prefix?: (tx: Tx) => Promise<void>;
+  drain?: () => Promise<void>;
   teardownForDeletion(
     db: AppDb,
     input: DeletionScope,
@@ -359,12 +367,19 @@ async function lockDeletionRequest(
       and(
         eq(requests.id, input.requestId),
         eq(requests.accountId, input.accountId),
+        isNull(requests.blockedReason),
+        input.deletionClaim
+          ? and(
+              eq(requests.claimToken, input.deletionClaim),
+              sql`${requests.claimUntil} > clock_timestamp()`,
+            )
+          : isNull(requests.claimToken),
         or(
           and(
             eq(requests.kind, "project"),
             eq(requests.projectId, input.projectId),
             eq(requests.id, input.projectId),
-            sql`${clocks.projectDeleting}::boolean`,
+            sql`${clocks.projectDeleting && !clocks.accountDeleting}::boolean`,
           ),
           and(
             eq(requests.kind, "account"),
@@ -383,7 +398,25 @@ async function lockDeletionRequest(
 async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: DeletionScope) {
   const ref = refOf(remote);
   const installed = installedTarget(remote);
-  if (installed) await recordRemoteHookCleanupTarget(tx, installed, deletion?.requestId);
+  if (installed) {
+    await recordRemoteHookCleanupTarget(tx, installed, deletion?.requestId);
+    if (deletion) {
+      // Only the current request consumes an exact late acknowledgement.
+      const [proof] = await tx
+        .select()
+        .from(cleanups)
+        .where(
+          and(
+            cleanupOwner(ref),
+            eq(cleanups.hookId, installed.hookId),
+            eq(cleanups.outcome, "deleted"),
+            isNotNull(cleanups.deletionRequestId),
+            isNotNull(cleanups.completedAt),
+          ),
+        );
+      if (proof) await clearInstalled(tx, ref, proof);
+    }
+  }
   const rows = await tx
     .select()
     .from(registrations)
@@ -447,7 +480,12 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
         and(
           cleanupOwner(ref),
           isNull(cleanups.completedAt),
-          isNull(cleanups.deletionRequestId),
+          or(
+            isNull(cleanups.deletionRequestId),
+            deletion.requestId === ref.accountId
+              ? eq(cleanups.deletionRequestId, ref.projectId)
+              : undefined,
+          ),
           expired(cleanups.claimUntil),
           expired(cleanups.providerDispatchLeaseUntil),
         ),
@@ -719,6 +757,7 @@ export function createRemoteHookCleanup(deps: {
     row: RemoteHookCleanupRow,
     now: Date,
     expired = false,
+    deletionClaim?: string,
   ): Promise<CleanupOutcome> {
     if (!row.claimToken) throw new Error("Cleanup claim required");
     const exhausted =
@@ -743,6 +782,7 @@ export function createRemoteHookCleanup(deps: {
       cleanupId: row.id,
       claimToken: row.claimToken,
       deletionRequestId: row.deletionRequestId,
+      deletionClaim,
       credentialWitness: input.credentialWitness,
     };
     // Let dispatch reverify the original registrar before gating its actual generation.
@@ -803,6 +843,7 @@ export function createRemoteHookCleanup(deps: {
     row: RemoteHookCleanupRow,
     outcome: CleanupOutcome,
     now: Date,
+    deletionClaim?: string,
   ) {
     if (!row.claimToken) return;
     const token = row.claimToken;
@@ -811,15 +852,21 @@ export function createRemoteHookCleanup(deps: {
       const account = await lockAccountDeletionAuthority(tx, ref.accountId);
       const owner = await lockRemote(tx, ref);
       if (!owner) return;
-      const deletion = row.deletionRequestId ? { ...ref, requestId: row.deletionRequestId } : null;
+      const deletion = row.deletionRequestId
+        ? { ...ref, requestId: row.deletionRequestId, deletionClaim }
+        : null;
+      let evidenceOnly = false;
       if (deletion) {
         if (
           !(await lockDeletionRequest(tx, deletion, {
             projectDeleting: owner.projectDeleting,
             accountDeleting: account.deletionStartedAt !== null,
           }))
-        )
-          return;
+        ) {
+          if (!deletionClaim || "retryable" in outcome || outcome.next || row.registrationId)
+            return;
+          evidenceOnly = true;
+        }
       } else if (
         (owner.projectDeleting || account.deletionStartedAt) &&
         ("retryable" in outcome || outcome.next || row.registrationId)
@@ -833,7 +880,7 @@ export function createRemoteHookCleanup(deps: {
             cleanupOwner(ref),
             eq(cleanups.id, row.id),
             eq(cleanups.claimToken, token),
-            sql`${cleanups.claimUntil} > clock_timestamp()`,
+            evidenceOnly ? undefined : sql`${cleanups.claimUntil} > clock_timestamp()`,
             isNull(cleanups.completedAt),
             sql`${cleanups.deletionRequestId} IS NOT DISTINCT FROM ${row.deletionRequestId}::text`,
           ),
@@ -841,6 +888,32 @@ export function createRemoteHookCleanup(deps: {
         .for("update");
       if (!current) return;
       const live = and(eq(cleanups.id, row.id), eq(cleanups.claimToken, token));
+      if (evidenceOnly) {
+        if (
+          !current.providerDispatchStartedAt ||
+          current.registrationId ||
+          current.hookId !== row.hookId ||
+          current.callbackUrl !== row.callbackUrl ||
+          current.repoUrl !== row.repoUrl ||
+          current.forgeRepoId !== row.forgeRepoId ||
+          current.installedGeneration !== row.installedGeneration ||
+          current.credentialWitness?.integrationId !== row.credentialWitness?.integrationId ||
+          current.credentialWitness?.kind !== row.credentialWitness?.kind
+        )
+          return;
+        await tx
+          .update(cleanups)
+          .set({
+            outcome: "deleted",
+            completedAt: clock,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+            updatedAt: clock,
+          })
+          .where(live);
+        return;
+      }
       const at = await dueWorkTime(tx, now);
       const input = frozenTarget(owner.remote, current);
       const key = remoteHookFailureKey(
@@ -881,6 +954,17 @@ export function createRemoteHookCleanup(deps: {
         } else {
           await clearInstalled(tx, ref, current);
         }
+        if (
+          !deletion &&
+          !owner.projectDeleting &&
+          !account.deletionStartedAt &&
+          owner.remote.state === "attached" &&
+          !current.registrationId &&
+          !current.installedGeneration
+        ) {
+          const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
+          await armRemoteHookReconcile(tx, ref);
+        }
         const success = outcome.externalSuccess;
         if (success && externalCauseKeyIdentity(success.key) === externalCauseKeyIdentity(key))
           await clearExternalFailureCause(tx, success, at);
@@ -895,6 +979,28 @@ export function createRemoteHookCleanup(deps: {
             retryNotBefore: null,
             retryLastError: null,
             manualBlock: null,
+            updatedAt: clock,
+          })
+          .where(live);
+        return;
+      }
+      if (
+        deletionClaim &&
+        !current.registrationId &&
+        current.providerDispatchStartedAt &&
+        current.providerDispatchStartedAt.getTime() !== row.providerDispatchStartedAt?.getTime() &&
+        (outcome.retryable === "hook_cleanup_unconfirmed" ||
+          (outcome.error &&
+            !("mutationUnsent" in outcome.error && outcome.error.mutationUnsent) &&
+            !(outcome.error instanceof GitProviderError && outcome.error.statusCode)))
+      ) {
+        await tx
+          .update(cleanups)
+          .set({
+            claimToken: null,
+            claimUntil: null,
+            dueAt: null,
+            retryLastError: "deletion_dispatch_unknown",
             updatedAt: clock,
           })
           .where(live);
@@ -1014,6 +1120,12 @@ export function createRemoteHookCleanup(deps: {
           and(
             cleanupOwner(ref),
             eq(cleanups.deletionRequestId, input.requestId),
+            // Interrupted DELETEs need original-authority readback before another send.
+            input.deletionClaim
+              ? sql`(${cleanups.registrationId} is not null or
+              (${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown' and
+              (${cleanups.claimToken} is null or ${cleanups.providerDispatchStartedAt} is null)))`
+              : undefined,
             isNull(cleanups.completedAt),
             expired(cleanups.claimUntil),
             expired(cleanups.providerDispatchLeaseUntil),
@@ -1043,7 +1155,7 @@ export function createRemoteHookCleanup(deps: {
 
   async function teardownForDeletion(db: AppDb, input: DeletionScope) {
     const refs = await db.transaction(async (tx) => {
-      const account = await lockAccountDeletionAuthority(tx, input.accountId);
+      const account = await lockRemoteCoverage(tx, input.accountId, { deletionOwned: true });
       const [project] = await tx
         .select({ deletionStarted: projects.canvasDeletionStartedAt })
         .from(projects)
@@ -1066,7 +1178,11 @@ export function createRemoteHookCleanup(deps: {
       const now = await dueWorkTime(tx);
       for (const remote of rows) {
         const ref = refOf(remote);
-        await deps.admission.cancelForDeletion(tx, ref);
+        await deps.admission.cancelForDeletion(tx, {
+          ...ref,
+          requestId: input.requestId,
+          deletionClaim: input.deletionClaim,
+        });
         await transferHooks(tx, remote, now, input);
       }
       return rows.map(refOf);
@@ -1086,8 +1202,8 @@ export function createRemoteHookCleanup(deps: {
                   ? MARKER_UNCONFIRMED
                   : "hook_cleanup_exhausted",
             }
-          : await run(db, row, now);
-        await complete(db, row, outcome, now);
+          : await run(db, row, now, false, input.deletionClaim);
+        await complete(db, row, outcome, now, input.deletionClaim);
       }
       const status = await db.transaction(async (tx): Promise<RemoteHookRetirementStatus> => {
         await lockAccountDeletionAuthority(tx, ref.accountId);
@@ -1196,4 +1312,114 @@ export async function expireRemoteHookCleanup(
     )
     .returning();
   return rows.length > 0;
+}
+
+const expiredAttempt = and(
+  eq(registrations.purpose, "register"),
+  ne(registrations.state, "retired"),
+  isNull(registrations.manualResolution),
+  sql`coalesce(${registrations.providerDispatchLeaseUntil},${registrations.createdAt}+interval '180 seconds') <= clock_timestamp()`,
+);
+
+/** Owner and coverage are locked. Recovery only transfers custody, never creates a hook. */
+export async function recoverHookAttempt(
+  tx: Tx,
+  remote: Remote,
+  retry?: { attemptId: string; generation: string },
+) {
+  const ref = refOf(remote);
+  const [attempt] = await tx
+    .select()
+    .from(registrations)
+    .where(
+      and(
+        attemptOwner(ref),
+        expiredAttempt,
+        retry
+          ? and(
+              eq(registrations.id, retry.attemptId),
+              sql`${registrations.manualBlock}->>'generation'=${retry.generation} and ${registrations.manualBlock}->>'code'='credential_unavailable'`,
+            )
+          : isNull(registrations.manualBlock),
+      ),
+    )
+    .orderBy(registrations.createdAt)
+    .limit(1)
+    .for("update");
+  if (!attempt) return false;
+  const uncertain = attempt.state === "unknown" || !!attempt.providerDispatchStartedAt;
+  if (!attempt.webhookId && !uncertain && !attempt.providerDispatchLeaseUntil) {
+    await retireAttempt(tx, ref, attempt);
+    return true;
+  }
+  const frozen = targetForAttempt(remote, attempt);
+  const selection = await frozenRemoteHookSelection(
+    tx,
+    frozen.target,
+    frozen.credentialWitness,
+    remote.projectId,
+    false,
+  );
+  const { remoteHookWitness } = await import("./remote-credentials");
+  const witness = selection && remoteHookWitness(selection.anchor);
+  if (!witness || (!attempt.webhookId && remote.gitProvider !== "gitlab")) {
+    if (retry) return false;
+    await tx
+      .update(registrations)
+      .set({
+        state: "unknown",
+        manualBlock: block(
+          !attempt.webhookId && remote.gitProvider !== "gitlab"
+            ? "registration_unconfirmed"
+            : "credential_unavailable",
+        ),
+        updatedAt: clock,
+      })
+      .where(eq(registrations.id, attempt.id));
+    return true;
+  }
+  await recordRemoteHookCleanupTarget(tx, { ...frozen, credentialWitness: witness });
+  await retireAttempt(tx, ref, attempt);
+  return true;
+}
+
+/** A browser action may have no reconcile row. Scan durable journal demand directly. */
+export async function recoverHookJournals(db: AppDb, limit: number) {
+  const rows = await db
+    .select({ accountId: remotes.accountId, projectId: remotes.projectId, remoteId: remotes.id })
+    .from(registrations)
+    .innerJoin(
+      remotes,
+      and(eq(registrations.remoteId, remotes.id), eq(registrations.projectId, remotes.projectId)),
+    )
+    .innerJoin(projects, eq(projects.id, remotes.projectId))
+    .innerJoin(accounts, eq(accounts.id, remotes.accountId))
+    .where(
+      and(
+        expiredAttempt,
+        isNull(registrations.manualBlock),
+        isNull(projects.gitUpgrade),
+        isNull(accounts.deletionStartedAt),
+        isNull(projects.canvasDeletionStartedAt),
+        inArray(remotes.state, ["attached", "retiring"]),
+      ),
+    )
+    .orderBy(registrations.createdAt, registrations.id)
+    .limit(limit);
+  let worked = false;
+  for (const ref of rows) {
+    const changed = await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, ref.accountId);
+      const owner = await lockRemote(tx, ref);
+      if (!owner || owner.projectDeleting || !["attached", "retiring"].includes(owner.remote.state))
+        return false;
+      return recoverHookAttempt(tx, owner.remote);
+    });
+    if (changed) {
+      worked = true;
+      const { publishProjectChanged } = await import("@/server/engine/user-signals");
+      await publishProjectChanged(db, ref.projectId);
+    }
+  }
+  return worked;
 }

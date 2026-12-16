@@ -11,6 +11,7 @@ import {
   projects,
   projectWebhookRegistrations,
   remoteHookReconciles,
+  hardDeletionRequests,
   runtimes,
   secrets,
 } from "@/server/db/schema";
@@ -937,8 +938,55 @@ describe("remote hook jobs", () => {
     },
   );
 
+  it("wakes only the capable idle runtime for a deletion-owned hook", async () => {
+    const { db, credentialWitness } = await setupVerifiedPat();
+    const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+    const { idle, jobs } = createRemoteAutomation(db, {
+      pending: () => Promise.resolve(false),
+      claim: () => Promise.resolve(null),
+      reconcile: () => Promise.resolve(null),
+      settle: () => Promise.resolve({ kind: "settled" as const }),
+      settled: () => Promise.resolve(true),
+    });
+    expect(jobs.changes.name).toBe("remote-hook-change-consumer");
+    const { accountId, projectId } = owner;
+    const now = new Date();
+    await db.update(projects).set({ canvasDeletionStartedAt: now });
+    await db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await db.insert(projectHookCleanups).values({
+      id: "cleanup",
+      accountId,
+      projectId,
+      remoteId: a.remoteId,
+      remoteProjectId: projectId,
+      repoUrl: a.repoUrl,
+      provider: a.provider,
+      forgeRepoId: a.forgeRepoId,
+      callbackUrl: "https://unc.example/api/webhooks/project/a",
+      credentialWitness,
+      hookId: "17",
+      deletionRequestId: projectId,
+      dueAt: past,
+    });
+    for (const id of ["old", "ready"])
+      await db.insert(runtimes).values({
+        id,
+        name: id,
+        accountId,
+        apiKeyHash: id,
+        type: "unc_cloud",
+        status: "idle",
+        capabilities: id === "old" ? [] : [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      });
+    expect(await idle.hasRuntimeDueWork(db, "old", now)).toBe(false);
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    expect(await idle.isRuntimeQuiet(db, "ready", now)).toBe(false);
+  });
+
   it("parks a permanent operation failure without suppressing a sibling or rotated generation", async () => {
-    const { db } = instance;
+    const { db, credentialWitness: witness } = await setupVerifiedPat();
     const input = { target: a, credential: witness, operation: "registerWebhook" as const };
     const deps = dependencies();
     deps.registration.register.mockImplementationOnce(async () =>
@@ -959,7 +1007,7 @@ describe("remote hook jobs", () => {
     expect(
       await remoteHookFailureBlocked(db, {
         ...input,
-        credential: { ...witness, lifecycleRevision: 2 },
+        credential: { ...witness, lifecycleRevision: witness.lifecycleRevision + 1 },
       }),
     ).toBe(false);
     expect(remoteHookFailureKey(a, witness, "deleteWebhook").workKind).not.toBe(failure?.workKind);
