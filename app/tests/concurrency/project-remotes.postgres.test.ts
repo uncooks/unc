@@ -113,7 +113,11 @@ import {
 import { consumeGithubAppCutovers } from "@/server/git/github-app/project-cutover";
 import { consumeGitlabBotChanges } from "@/server/git/project-webhook-reconcile";
 import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
-import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import {
+  expireRemoteHookDeliveries,
+  recoverRemoteHookDeliveries,
+  remoteHookDelivery,
+} from "@/server/git/remote-hook-delivery";
 import {
   remoteHookDispatch,
   resolveRemoteHookCleanupWitness,
@@ -898,13 +902,20 @@ describePostgres("project remote storage", () => {
         forgeRepoId: "42",
       };
       const consumer = createForgeRemoteIngress();
+      let legacy = true;
       const send = (id: string, event: string, body: JsonValue, key = signingKey) =>
         receiveRemoteWebhook(
           signedRepositoryEvent(provider, url, JSON.stringify(body), key, id, event),
           { kind: "legacy", projectId: owner.projectId },
           {
             db,
-            delivery: remoteHookDelivery,
+            delivery: {
+              ingest(db, input, handler) {
+                // Exercise an authenticated GitLab receipt persisted without message evidence.
+                if (isGitlab && id === "tag" && legacy) delete input.signedGitlabMessage;
+                return remoteHookDelivery.ingest(db, input, handler);
+              },
+            },
             consumer,
             upgrade: vi.fn().mockResolvedValue(undefined),
           },
@@ -921,7 +932,13 @@ describePostgres("project remote storage", () => {
         checkout_sha: headSha,
         event_created_at: observedAt.toISOString(),
       };
-      const tag = { ...push, ref: "refs/tags/v1" };
+      const tag = {
+        ...repoFields,
+        before: "0".repeat(40),
+        after: headSha,
+        checkout_sha: headSha,
+        ref: "refs/tags/v1",
+      };
       const tagEvent = isGitlab ? "Tag Push Hook" : "push";
       const invalidKey = isGitlab
         ? `whsec_${Buffer.alloc(32, 8).toString("base64")}`
@@ -929,6 +946,7 @@ describePostgres("project remote storage", () => {
       expect((await send("bad-tag", tagEvent, tag, invalidKey)).status).toBe(401);
       expect(await db.$count(integrationInbox)).toBe(0);
       expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "admitted" });
+      legacy = false;
       expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
       expect(
         await (
@@ -1081,10 +1099,57 @@ describePostgres("project remote storage", () => {
             await Promise.resolve();
           }),
         );
+      const expireTransport = () =>
+        expireRemoteHookDeliveries(db, { now: new Date(Date.now() + 25 * 3600000) });
+      const preflight = () =>
+        first.query(readFileSync("scripts/gitlab-tag-replay-preflight.sql", "utf8"));
+      const retryLegacy = async () => {
+        await expireTransport();
+        expect(await preflight()).toEqual([]);
+        expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
+      };
+      if (isGitlab) {
+        expect(await preflight()).toEqual([]);
+        await first.query("update webhook_deliveries set status='failed' where delivery_id='tag'");
+        expect(await preflight()).toHaveLength(1);
+        await first.query("update webhook_deliveries set status='done' where delivery_id='tag'");
+        await retryLegacy();
+      }
       await expect(handoff(true)).rejects.toThrow("force handoff rollback");
       expect(await handoff(false)).toBe(true);
       expect(await handoff(false)).toBe(false);
-      expect(await (await send("tag-copy", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
+      if (isGitlab) await retryLegacy();
+      else
+        expect(await (await send("tag-copy", tagEvent, tag)).json()).toEqual({
+          status: "duplicate",
+        });
+      expect(
+        (
+          await send("delete", tagEvent, {
+            ...tag,
+            deleted: true,
+            before: headSha,
+            after: "0".repeat(40),
+            checkout_sha: null,
+          })
+        ).status,
+      ).toBe(200);
+      const recreated = isGitlab
+        ? tag
+        : {
+            ...tag,
+            repository: {
+              id: 42,
+              html_url: remote.repoUrl,
+              pushed_at: new Date(observedAt.getTime() + 2000).toISOString(),
+            },
+          };
+      const recreate = async () => (await send("recreate", tagEvent, recreated)).json();
+      expect(await recreate()).toEqual({ status: "admitted" });
+      expect(await recreate()).toEqual({ status: "duplicate" });
+      await expireTransport();
+      expect(await recreate()).toEqual({ status: "duplicate" });
+      expect(await db.$count(integrationInbox)).toBe(4);
 
       const cancel = () =>
         db.transaction((tx) =>
@@ -1103,10 +1168,10 @@ describePostgres("project remote storage", () => {
       });
       await cancel();
       const settled = await db.select().from(integrationInbox).orderBy(integrationInbox.eventType);
-      expect(settled).toHaveLength(3);
-      for (const [i, row] of settled.entries())
+      expect(settled).toHaveLength(4);
+      for (const row of settled)
         expect(row.accessTarget.frozen).toMatchObject({
-          completion: { kind: i === 2 ? "handed_off" : "deletion_cancelled" },
+          completion: { kind: row.id === storedTag.id ? "handed_off" : "deletion_cancelled" },
         });
       await cancel();
       expect(await db.select().from(integrationInbox).orderBy(integrationInbox.eventType)).toEqual(
@@ -1121,7 +1186,9 @@ describePostgres("project remote storage", () => {
             now: new Date(Date.now() + 25 * 60 * 60_000),
           })
         ).deleted,
-      ).toBe(3);
+      ).toBe(4);
+      await expireTransport();
+      expect(await db.$count(webhookDeliveries, eq(webhookDeliveries.deliveryId, "tag"))).toBe(0);
     },
   );
 

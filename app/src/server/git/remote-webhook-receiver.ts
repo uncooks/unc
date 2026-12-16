@@ -168,6 +168,7 @@ export async function receiveRemoteWebhook(
         request.headers.get("x-gitlab-event-uuid"));
   const input = remoteHookRetryEnvelopeSchema.safeParse({
     version: 1,
+    ...(provider === "gitlab" && secret.startsWith("whsec_") ? { signedGitlabMessage: true } : {}),
     deliveryId:
       id ?? createHash("sha256").update(`${provider}:${event}:`).update(body).digest("hex"),
     event,

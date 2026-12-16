@@ -469,7 +469,14 @@ async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
   });
   let admitted = false;
   for (const occurrence of facts)
-    if ((await stageForgeRepositoryFact(tx, { target, source, occurrence })) === "admitted")
+    if (
+      (await stageForgeRepositoryFact(tx, {
+        target,
+        source,
+        occurrence,
+        signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
+      })) === "admitted"
+    )
       admitted = true;
   return { admitted, hasFacts: facts.length > 0 };
 }

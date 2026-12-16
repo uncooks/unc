@@ -1,3 +1,4 @@
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
@@ -781,6 +782,19 @@ export async function expireRemoteHookDeliveries(
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),
           sql`${receipts.completedAt} <= ${cutoff}`,
+          // A timestamp-free legacy tag has no message identity outside its receipt.
+          sql`not exists (
+            select from integration_inbox i
+            where webhook_deliveries.scope='remote'
+              and remote_retry#>>'{target,provider}'='gitlab'
+              and remote_retry->>'signedGitlabMessage' is null
+              and i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
+              and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
+              and i.access_target#>'{frozen,target}'=remote_retry->'target'
+              and i.access_target#>>'{frozen,source,installedGeneration}'=remote_retry#>>'{source,installedGeneration}'
+              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}'
+              and i.payload->>'headSha'=lower(remote_retry#>>'{payload,checkout_sha}')
+          )`,
           sql`NOT EXISTS (SELECT 1 FROM webhook_installation_targets t WHERE t.receipt_id = webhook_deliveries.id AND t.outcome IS NULL)`,
         ),
       )

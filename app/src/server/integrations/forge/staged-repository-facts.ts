@@ -68,6 +68,7 @@ interface RepositoryFactInput {
   target: RemoteHookTarget;
   source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
+  signedGitlabId?: string;
 }
 
 function ownership(ref: RemoteRef) {
@@ -111,7 +112,7 @@ async function liveTarget(tx: Tx, target: RemoteHookTarget) {
 /** Transport owns authentication, the full account prefix and the exact attachment lock. */
 export async function stageForgeRepositoryFact(
   tx: Tx,
-  { target, source, occurrence }: RepositoryFactInput,
+  { target, source, occurrence, signedGitlabId }: RepositoryFactInput,
 ): Promise<"admitted" | "duplicate"> {
   assertRemoteCoverageHeld(tx, target.accountId);
   if (!(await liveTarget(tx, target))) throw new Error("Staged Forge fact target changed");
@@ -126,6 +127,31 @@ export async function stageForgeRepositoryFact(
   )
     throw new Error("Staged Forge fact repository mismatch");
 
+  const semanticKeyFor = (key: string) =>
+    digest([target.accountId, target.provider, target.origin, target.forgeRepoId, key]);
+  const rowKey = (semanticKey: string) => digest([target.projectId, target.remoteId, semanticKey]);
+  const contentHash = (key: string) => digest([key, canonicalJson(payload)]);
+  let key = occurrence.occurrenceId;
+  if (payload.kind === "tag") {
+    if (payload.providerTime) {
+      // A retained SHA-only key proves replay only when its body also proves the revision.
+      const [legacy] = await tx
+        .select({ hash: inbox.payloadHash })
+        .from(inbox)
+        .where(
+          and(
+            ownership(target),
+            eq(inbox.provider, target.provider),
+            eq(inbox.occurrenceId, rowKey(semanticKeyFor(key))),
+          ),
+        );
+      if (legacy?.hash === contentHash(key)) return "duplicate";
+      key = JSON.stringify([key, "push", payload.providerTime]);
+    } else if (target.provider === "gitlab" && source.kind === "direct" && signedGitlabId) {
+      // Message identity is local to this signed hook, not a cross-hook push ID.
+      key = JSON.stringify([key, "gitlab-message", source.installedGeneration, signedGitlabId]);
+    }
+  }
   const frozen = frozenSchema.parse({
     version: 1,
     target,
@@ -141,19 +167,12 @@ export async function stageForgeRepositoryFact(
             installationId: source.installationId,
             integrationId: source.integrationId,
           },
-    occurrence: occurrence.occurrenceId,
-    semanticKey: digest([
-      target.accountId,
-      target.provider,
-      target.origin,
-      target.forgeRepoId,
-      occurrence.occurrenceId,
-    ]),
+    occurrence: key,
+    semanticKey: semanticKeyFor(key),
     completion: null,
   });
-  const occurrenceId = digest([target.projectId, target.remoteId, frozen.semanticKey]);
-  // Use normalized evidence, independent of delivery headers and the authentication path.
-  const payloadHash = digest([occurrence.occurrenceId, canonicalJson(payload)]);
+  const occurrenceId = rowKey(frozen.semanticKey);
+  const payloadHash = contentHash(key);
   const [inserted] = await tx
     .insert(inbox)
     .values({

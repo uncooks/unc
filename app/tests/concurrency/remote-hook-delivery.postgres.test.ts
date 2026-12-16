@@ -20,7 +20,11 @@ import {
   disconnectRemoteForgeAutomation,
   getRemoteForgeAutomationStatus,
 } from "@/server/integrations/forge/automation";
-import { forgeConnectionKey, forgeSeedSystemKey } from "@/server/integrations/forge/contracts";
+import {
+  forgeOccurrenceKey,
+  forgeConnectionKey,
+  forgeSeedSystemKey,
+} from "@/server/integrations/forge/contracts";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
 import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
@@ -85,7 +89,9 @@ import {
   recoverRemoteHookDeliveries,
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
-import { legacyOriginId } from "@/server/git/legacy-authority";
+import { canonicalJson } from "@/server/task-state/effective-launch";
+import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
+import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import type {
   RemoteHookConsumer,
   RemoteHookInstallationEnvelope,
@@ -1183,6 +1189,8 @@ describePostgres("remote webhook transport", () => {
     }
 
     it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
       const row = await remote("a", "ra", "shared", "gitlab");
       await first.db.insert(credentialAccounts).values({
         id: "gitlab-writer",
@@ -2423,6 +2431,76 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
     });
 
+    it("matches retained tag revisions across signed direct and native copies", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const { target } = await activate(row);
+      const tag = (pushed_at: number) => ({
+        repository: { ...itemRepo, pushed_at },
+        sender: actor,
+        ref: "refs/tags/v1",
+        after: headSha,
+        before: "0".repeat(40),
+      });
+      const facts = () =>
+        first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.eventType, "github.tag.state"));
+      const original = tag(1792490400);
+      expect((await signedDirect(row, "initial", original, "push")).status).toBe(200);
+      const fact = must((await facts())[0], "direct tag");
+      // Seed the retained SHA-only identity using the exact authenticated body.
+      const key = forgeOccurrenceKey(
+        { host: "github.com", id: repoId },
+        "refs/tags/v1:state",
+        "pushed",
+        headSha,
+      );
+      const semanticKey = digest([accountId, "github", origin, repoId, key]);
+      const frozen = fact.accessTarget.frozen;
+      if (!frozen || typeof frozen !== "object" || Array.isArray(frozen))
+        throw new Error("Missing tag evidence");
+      await first.db
+        .update(integrationInbox)
+        .set({
+          occurrenceId: digest([target.projectId, target.remoteId, semanticKey]),
+          payloadHash: digest([key, canonicalJson(fact.payload)]),
+          accessTarget: {
+            ...fact.accessTarget,
+            frozen: { ...frozen, occurrence: key, semanticKey },
+          },
+        })
+        .where(eq(integrationInbox.id, fact.id));
+      for (const stage of ["pending", "completed"]) {
+        if (stage === "completed")
+          expect(
+            await first.db.transaction((tx) =>
+              handoffStagedForgeRepositoryFact(tx, target, fact.id, async () => {
+                await Promise.resolve();
+              }),
+            ),
+          ).toBe(true);
+        expect((await signedNative(stage, original, 42, "push")).status).toBe(200);
+        expect(await facts()).toMatchObject([{ id: fact.id }]);
+      }
+      expect(
+        (
+          await signedDirect(
+            row,
+            "delete",
+            { ...original, before: headSha, after: "0".repeat(40), deleted: true },
+            "push",
+          )
+        ).status,
+      ).toBe(200);
+      const next = tag(1792490500);
+      expect((await signedNative("new", next, 42, "push")).status).toBe(200);
+      expect(await facts()).toHaveLength(2);
+      expect((await signedDirect(row, "new-copy", next, "push")).status).toBe(200);
+      expect(await facts()).toHaveLength(2);
+    });
+
     it("tracks direct and native attempts independently on the same App key across an activation change", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
@@ -2776,13 +2854,8 @@ describePostgres("remote webhook transport", () => {
           .select()
           .from(integrationInbox)
           .where(eq(integrationInbox.id, original.inboxId));
-        expect(inbox?.accessTarget.frozen).toMatchObject({
-          routing: {
-            destinations: expect.arrayContaining([
-              expect.objectContaining({ anchor: expect.objectContaining({ projectId: "b" }) }),
-            ]),
-          },
-        });
+        const evidence = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+        expect(evidence.routing.destinations.map((d) => d.anchor.projectId)).toContain("b");
         if (mode !== "existing") {
           expect(original.createProjectId).toBe("a");
           await create();

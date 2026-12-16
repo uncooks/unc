@@ -253,6 +253,8 @@ export const remoteHookInstallationEnvelopeSchema = fanoutInput.extend({
 export type RemoteHookInstallationEnvelope = z.infer<typeof remoteHookInstallationEnvelopeSchema>;
 export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
   deliveryId: z.string().min(1).max(1024),
+  /** Standard Webhooks authenticates the GitLab message ID together with the body. */
+  signedGitlabMessage: z.literal(true).optional(),
   target: remoteHookTargetSchema,
   source: remoteHookDeliverySourceSchema,
   /** Written by first binding, never accepted from the webhook caller. */
