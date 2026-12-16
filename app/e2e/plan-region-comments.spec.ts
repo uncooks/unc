@@ -15,7 +15,7 @@ import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gotoResolved } from "./helpers/nav";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 
-import { gateCommandProcedure } from "./helpers/command-outbox";
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import {
   expectNoCommandNotices,
   expectTranscriptTail,
@@ -110,18 +110,21 @@ test.describe("Plan region comments — select to comment", () => {
   let taskId = "";
   let planId = "";
   let drawerTaskId = "";
+  let drawerPlanId = "";
   let diagramTaskId = "";
   let mentionToken = "";
   let documentRef = "";
   let mentionTaskRef = "";
   let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
+  let expectedDiagnostics: RegExp[];
 
   test.beforeEach(({ page }) => {
     backgroundErrors = captureBackgroundErrors(page);
+    expectedDiagnostics = [];
   });
 
   test.afterEach(async () => {
-    await backgroundErrors.expectNone();
+    await backgroundErrors.expectOnly(expectedDiagnostics);
     backgroundErrors.dispose();
   });
 
@@ -231,9 +234,26 @@ test.describe("Plan region comments — select to comment", () => {
       approvalStatus: "pending",
     });
     planId = pending.planId;
+    const validator = await client.role.create.mutate({
+      projectId,
+      name: "Plan-reviewer",
+      description: "Validates plans",
+      systemPrompt: "Review the plan",
+      isValidator: true,
+      agent: { type: "claude", model: "claude" },
+    });
+    if (!validator) throw new Error("Failed to create validator role");
+    const drawerWorkflow = await client.workflow.create.mutate({
+      projectId,
+      name: "With-reviewer",
+      coordinatorRoleId: coordinatorResult.id,
+      roleIds: [validator.id],
+      defaultValidatorRoleId: validator.id,
+    });
+    if (!drawerWorkflow) throw new Error("Failed to create drawer workflow");
     const drawerTask = await client.task.create.mutate({
       projectId,
-      workflowId: workflowResult.id,
+      workflowId: drawerWorkflow.id,
       slug: `drawer-planrc-${unique.slice(0, 12)}`,
       title: "Drawer rejection",
       content: "Review this plan",
@@ -246,11 +266,11 @@ test.describe("Plan region comments — select to comment", () => {
       taskId: drawerTaskId,
       preset: "plan_authoring",
     });
-    await client.e2e.injectPendingPlan.mutate({
+    ({ planId: drawerPlanId } = await client.e2e.injectPendingPlan.mutate({
       projectId,
       taskId: drawerTaskId,
       content: PLAN_BODY,
-    });
+    }));
     const diagramTask = await client.task.create.mutate({
       projectId,
       workflowId: workflowResult.id,
@@ -282,7 +302,7 @@ test.describe("Plan region comments — select to comment", () => {
     const before = await prose.innerHTML();
     await commentOnFirstParagraph(page, "Batch size, please.");
     await expect(page.getByTestId("region-comment-list")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Comment", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
     const ranges = await highlightRanges(page);
     expect(ranges).toHaveLength(1);
     expect(ranges[0]?.collapsed).toBe(false);
@@ -642,9 +662,7 @@ test.describe("Plan region comments — select to comment", () => {
   });
 
   /**
-   * The whole point of the split. Clicking Comment must send the comments and
-   * leave the plan approvable — the button it replaced rejected the plan, and a
-   * test that only checks the label would not notice if it still did.
+   * Keep native selection active throughout a held drag.
    */
   test("a held mouse drag shows nothing until it is released, then only the chip", async ({
     page,
@@ -746,7 +764,7 @@ test.describe("Plan region comments — select to comment", () => {
     await page.getByRole("textbox", { name: "What should change?" }).press("Backspace");
     await elsewhere.click();
     await expect(popup).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Comment", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 
     // Reading: the same.
     await page.mouse.click(...(await firstHighlightPoint(page)));
@@ -928,7 +946,7 @@ test.describe("Plan region comments — select to comment", () => {
     expect(polls, "self-rescheduling frame callbacks reading the anchor scroll root").toBe(0);
   });
 
-  test("Comment sends the comments without rejecting the plan", async ({ page }) => {
+  test("Send delivers the comments without rejecting the plan", async ({ page }) => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
@@ -937,12 +955,11 @@ test.describe("Plan region comments — select to comment", () => {
     await commentOnFirstParagraph(page, "Which batch size?");
     const gate = await gateCommandProcedure(page, "task.commentOnPlan");
     try {
-      // The list attaches to the whole Comment split, so Comment stays
-      // pressable over it: one press closes the list and sends, once.
       await page.getByRole("button", { name: "1 comment", exact: true }).click();
       const listed = page.locator("[data-comment-id]", { hasText: "Which batch size?" });
       await expect(listed).toBeVisible();
-      await page.getByRole("button", { name: "Comment", exact: true }).click();
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(listed).toBeHidden();
       await expect.poll(() => gate.calls.length).toBe(1);
       await expect(page.getByText("Select any part of the plan to comment on it.")).toHaveCount(0);
@@ -971,10 +988,10 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeVisible({
       timeout: UI_TIMEOUT,
     });
-    await expect(page.getByRole("button", { name: "Comment", exact: true })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
   });
 
-  test("Mod-Enter saves a comment; on the plan it sends Comment, never Reject nor past an open card or list", async ({
+  test("Mod-Enter saves a comment; on the plan it sends comments, never Reject nor past an open card or list", async ({
     page,
   }) => {
     const origin = projectBaseURL();
@@ -1025,13 +1042,6 @@ test.describe("Plan region comments — select to comment", () => {
     await page.keyboard.press("Escape");
     await expect(listed).toBeHidden();
 
-    // Reject's own list also holds the shortcut.
-    await page.getByRole("button", { name: "1 comment sent with rejection" }).click();
-    await expect(listed).toBeVisible();
-    await page.keyboard.press("ControlOrMeta+Enter");
-    await expect(listed).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(listed).toBeHidden();
     expect(decisions).toHaveLength(0);
 
     // Collapsed into the chat and reopened, the plan takes the shortcut without a click.
@@ -1066,9 +1076,9 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(reject).toBeEnabled();
 
     const footerButtons = page.locator("[data-plan-owner-id] button").filter({
-      hasText: /^(Approve|Reject|Discuss|Comment)/,
+      hasText: /^(Approve|Reject|Discuss|Send)/,
     });
-    await expect(footerButtons).toHaveText([/^Approve$/, /^Reject/, /^Discuss$/, /^Comment/]);
+    await expect(footerButtons).toHaveText([/^Send/, /^Discuss$/, /^Reject/, /^Approve$/]);
     const requests: string[] = [];
     page.on("request", (request) => {
       if (request.method() === "POST" && request.url().includes("task.rejectPlan"))
@@ -1080,12 +1090,200 @@ test.describe("Plan region comments — select to comment", () => {
         "aria-selected",
         "true",
       );
-      await expect(page.getByRole("button", { name: "Comment", exact: true })).toBeHidden();
+      await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+      await expect(page.getByTestId("comment-list-trigger")).toHaveCount(0);
       await reject.click();
       await expect(page.getByTestId("content-mode-new")).toHaveAttribute("aria-selected", "true");
       await expect(reject).toBeEnabled();
       expect(requests).toHaveLength(0);
     }
+  });
+
+  test("the general comment survives Discuss and can Send immediately from Changes", async ({
+    page,
+  }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
+    await suppressToastPointerEvents(page);
+    const note = page.getByRole("textbox", { name: "General comment", exact: true });
+    const send = page.getByRole("button", { name: "Send", exact: true });
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    const gate = await gateCommandProcedure(page, "task.commentOnPlan");
+    try {
+      await note.fill("A");
+      await expect(approve).toBeDisabled();
+      await page.getByRole("button", { name: "Discuss", exact: true }).click();
+      await page.getByTestId("plan-review-open-primary").click();
+      await expect(note).toHaveText("A");
+      await page.getByTestId("content-mode-changes").click();
+      await note.press("ControlOrMeta+a");
+      await note.pressSequentially("General only from Changes");
+      await page.keyboard.press("ControlOrMeta+Enter");
+      await expect.poll(() => gate.calls.length).toBe(1);
+      expect(gate.calls[0]?.input.comments).toEqual([
+        { quote: "", body: "General only from Changes" },
+      ]);
+      gate.release("refuse");
+      await expect(page.getByText(REFUSAL_MESSAGE)).toBeVisible();
+      expectedDiagnostics.push(
+        /tRPC error CONFLICT: .*refused by the test gate.*task\.commentOnPlan/,
+      );
+      await expect(note).toHaveText("General only from Changes");
+      await expect(send).toBeEnabled();
+      await expect(page.getByTestId("content-mode-changes")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await send.click();
+      await expect.poll(() => gate.calls.length).toBe(2);
+      expect(gate.calls[1]?.input.commandId).toBe(gate.calls[0]?.input.commandId);
+      expectedDiagnostics.push(
+        /tRPC error CONFLICT: .*refused by the test gate.*task\.commentOnPlan/,
+      );
+      await expect(send).toBeEnabled();
+      await note.fill("Edited after refusal");
+      const root = page.locator("[data-plan-owner-id]");
+      await root.focus();
+      await root.press("ControlOrMeta+Enter");
+      await expect.poll(() => gate.calls.length).toBe(3);
+      expect(gate.calls[2]?.input.commandId).not.toBe(gate.calls[0]?.input.commandId);
+      await expect(send).toBeEnabled();
+      expectedDiagnostics.push(
+        /tRPC error CONFLICT: .*refused by the test gate.*task\.commentOnPlan/,
+      );
+    } finally {
+      await gate.dispose();
+    }
+  });
+
+  for (const dismiss of ["Discuss", "Escape", "backdrop", "touch X"] as const) {
+    test.describe(dismiss, () => {
+      if (dismiss === "touch X") test.use({ hasTouch: true });
+      test(`an anchored upload survives ${dismiss}, but holds the mode switch`, async ({
+        page,
+      }) => {
+        await page.setViewportSize({ width: dismiss === "touch X" ? 390 : 1120, height: 844 });
+        await loginViaApi(page, { email: seed.email, password: seed.password });
+        await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
+        await suppressToastPointerEvents(page);
+        const drawer = page.locator('[data-slot="drawer-content"]').last();
+        const scope = dismiss === "Discuss" ? page : drawer;
+        const send = scope.getByRole("button", { name: "Send", exact: true });
+        const openDrawer = async () => {
+          await page.evaluate((id) => {
+            const url = new URL(location.href);
+            url.searchParams.set("planId", id);
+            history.pushState(null, "", url.href);
+          }, planId);
+          await expect(drawer.getByTestId("plan-comment-content")).toBeVisible();
+        };
+        if (scope === drawer) await openDrawer();
+        let release = () => undefined;
+        const held = new Promise<void>((resolve) => {
+          release = () => {
+            resolve();
+            return undefined;
+          };
+        });
+        await page.route("**/api/upload", async (route) => {
+          await held;
+          await route.continue();
+        });
+        try {
+          const input = await openPlanRegionComment(page, "Stream rows in batches", scope);
+          await input.fill("Keep the log:");
+          const file = scope
+            .getByTestId("comment-editor")
+            .locator('input[type="file"]:not([data-testid="slash-file-input"])');
+          await file.setInputFiles({
+            name: "held-plan.log",
+            mimeType: "text/plain",
+            buffer: Buffer.from("Evidence for this anchor"),
+          });
+          await expect(input.getByTestId("prose-upload-pending")).toBeVisible();
+          await expect(send).toBeDisabled();
+          await scope.getByTestId("content-mode-changes").click();
+          await expect(scope.getByTestId("content-mode-new")).toHaveAttribute(
+            "aria-selected",
+            "true",
+          );
+          switch (dismiss) {
+            case "Discuss":
+              await page.getByRole("button", { name: "Discuss", exact: true }).click();
+              await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
+              await page.getByTestId("plan-review-open-primary").click();
+              break;
+            case "Escape":
+              await page.keyboard.press("Escape");
+              if (await drawer.isVisible()) await page.keyboard.press("Escape");
+              break;
+            case "backdrop":
+              await page
+                .locator('[data-slot="drawer-overlay"]')
+                .last()
+                .click({ position: { x: 4, y: 30 } });
+              break;
+            case "touch X":
+              await drawer.getByRole("button", { name: "Close", exact: true }).tap();
+              break;
+          }
+          if (scope === drawer) {
+            await expect(drawer).toBeHidden();
+            await openDrawer();
+          }
+          await expect(send).toBeDisabled();
+          await expect(scope.getByRole("button", { name: "Reject", exact: true })).toBeDisabled();
+          release();
+          await expect(send).toBeEnabled();
+          await scope.getByTestId("comment-list-trigger").click();
+          await expect(page.getByRole("dialog", { name: "Comments" })).toContainText(
+            "held-plan.log",
+          );
+        } finally {
+          release();
+          await page.unroute("**/api/upload");
+        }
+      });
+    });
+  }
+
+  test.describe("touch decision row", () => {
+    test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+    test("Plan decisions fit inside a collapsed 288px drawer", async ({ page }) => {
+      await loginViaApi(page, { email: seed.email, password: seed.password });
+      await gotoResolved(page, `${projectBaseURL()}/api/go/task/${drawerTaskId}`);
+      await page.evaluate((id) => {
+        const url = new URL(location.href);
+        url.searchParams.set("planId", id);
+        history.pushState(null, "", url.href);
+      }, drawerPlanId);
+      const drawer = page.locator('[data-slot="drawer-content"]').last();
+      const decisions = drawer.locator(".comment-bar-decisions");
+      const validate = decisions.getByRole("button", { name: /Validate plan/ });
+      await expect(validate).toBeVisible();
+      const bounds = await drawer.boundingBox();
+      if (!bounds) throw new Error("drawer geometry unavailable");
+      expect(Math.round(bounds.width)).toBe(288);
+      for (const control of [
+        validate,
+        ...["Discuss", "Reject", "Approve"].map((name) =>
+          decisions.getByRole("button", { name, exact: true }),
+        ),
+      ]) {
+        await expect(control).toBeInViewport();
+        await control.click({ trial: true });
+        const box = await control.boundingBox();
+        if (!box) throw new Error("decision control geometry unavailable");
+        expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1);
+      }
+      const approve = await decisions
+        .getByRole("button", { name: "Approve", exact: true })
+        .boundingBox();
+      const row = await decisions.boundingBox();
+      if (!approve || !row) throw new Error("decision row geometry unavailable");
+      expect(Math.abs(approve.x + approve.width - row.x - row.width)).toBeLessThan(2);
+    });
   });
 
   test("drawer Reject sends the anchored comment without a second confirmation", async ({

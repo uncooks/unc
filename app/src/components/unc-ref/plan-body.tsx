@@ -165,7 +165,7 @@ export function PlanBody({
         bodyMode={bodyMode}
         onBodyModeChange={setBodyMode}
         switchGuardRef={switchGuardRef}
-        // Approve/Reject/Comment only exist while a plan is pending — the
+        // Approve/Reject/Send only exist while a plan is pending — the
         // server refuses them otherwise, so offering them on an already-decided
         // plan would be a button that only ever errors.
         mode={plan.id === data?.pendingPlan?.id ? "approve" : "readonly"}
@@ -177,6 +177,7 @@ export function PlanBody({
         repoUrl={project?.repoUrl}
         defaultBranch={data?.task.baseBranch ?? project?.defaultBranch}
         onOpenValidation={openValidation}
+        onDiscuss={onClose}
         onDecide={onClose}
         onCommentsSent={onClose}
         approveTestIdPrefix="plan-approve-drawer"

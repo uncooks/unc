@@ -65,6 +65,7 @@ export function useProseUploads({
     onFallback?: (markdown: string) => void;
     batch?: TrayUploadBatch;
     canInsert?: () => boolean;
+    beforeFinish?: () => void;
   };
   uploadScope?: UploadScope | null;
   insertRef: RefObject<InsertRef | null>;
@@ -132,8 +133,12 @@ export function useProseUploads({
         try {
           for (const placeholder of placeholders) placeholder.cancel();
         } finally {
-          batch?.finish();
-          setInFlight((count) => count - 1);
+          try {
+            if (current()) destination.beforeFinish?.();
+          } finally {
+            batch?.finish();
+            setInFlight((count) => count - 1);
+          }
         }
       }
     },
@@ -163,6 +168,8 @@ export interface ProseInputProps {
    * `value`). The owner's own validation decides; see `required`.
    */
   onSubmit?: (markdown: string) => void;
+  /** A tray owns the live read, validation and upload gate for its submit. */
+  onSubmitLive?: () => void;
   /** Escape with no popover open. The press stops here. */
   onEscape?: () => void;
   onBlur?: (markdown: string) => void;
@@ -241,6 +248,7 @@ export function ProseInput({
   uploadScope,
   uploads: sharedUploads,
   onSubmit,
+  onSubmitLive,
   onEscape,
   onBlur,
   onDocumentSelect,
@@ -281,12 +289,14 @@ export function ProseInput({
 
   const valueRef = useRef(value);
   const onSubmitRef = useRef(onSubmit);
+  const onSubmitLiveRef = useRef(onSubmitLive);
   const onBlurRef = useRef(onBlur);
   const onChangeRef = useRef(onChange);
   const disabledRef = useRef(disabled);
   useEffect(() => {
     valueRef.current = value;
     onSubmitRef.current = onSubmit;
+    onSubmitLiveRef.current = onSubmitLive;
     onBlurRef.current = onBlur;
     onChangeRef.current = onChange;
     disabledRef.current = disabled;
@@ -348,7 +358,8 @@ export function ProseInput({
     [required],
   );
   const submitEditor = useCallback(() => {
-    submitText(handle.current?.getMarkdown() ?? valueRef.current);
+    if (onSubmitLiveRef.current) onSubmitLiveRef.current();
+    else submitText(handle.current?.getMarkdown() ?? valueRef.current);
   }, [handle, submitText]);
 
   const handleReady = useCallback(() => {
@@ -357,10 +368,11 @@ export function ProseInput({
   }, [autoFocus, handle, onReady]);
 
   const onPlainKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && onSubmit) {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && (onSubmit || onSubmitLive)) {
       event.preventDefault();
       event.stopPropagation();
-      submitText(event.currentTarget.value);
+      if (onSubmitLive) onSubmitLive();
+      else submitText(event.currentTarget.value);
     }
   };
 
@@ -450,7 +462,7 @@ export function ProseInput({
         uploadScope={uploads.scope ?? undefined}
         repoUrl={repoUrl}
         defaultBranch={defaultBranch}
-        onMetaEnter={onSubmit ? submitEditor : undefined}
+        onMetaEnter={onSubmit || onSubmitLive ? submitEditor : undefined}
         enterSubmits={enterSubmits}
         onEscape={onEscape}
         onBlur={() => onBlurRef.current?.(handle.current?.getMarkdown() ?? valueRef.current)}

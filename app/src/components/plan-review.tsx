@@ -39,6 +39,7 @@ import { useIsNarrow } from "@/hooks/use-mobile";
 import { selectionSourceLines, type SourceLines } from "@/lib/comment-source-line";
 import { cn } from "@/lib/utils";
 import type { PlanComment } from "@/lib/plan-comments";
+import type { BeginTrayUpload } from "@/lib/tray-note-runtime";
 
 export type { PlanComment } from "@/lib/plan-comments";
 
@@ -64,6 +65,10 @@ export function PlanReview({
   className,
   ref,
   uploadGate,
+  beginUpload,
+  uploading,
+  holdSwitch,
+  onAppendUpload,
   selectionLines,
   returnFocus,
   pending = false,
@@ -83,6 +88,10 @@ export function PlanReview({
   className?: string;
   ref?: Ref<PlanReviewHandle>;
   uploadGate?: CommentUploadGate;
+  beginUpload?: BeginTrayUpload;
+  uploading?: boolean;
+  holdSwitch?: () => boolean;
+  onAppendUpload?: (id: string, markdown: string) => void;
   /** Source lines of a committed selection; defaults to locating it in `content`'s Markdown blocks. */
   selectionLines?: (range: Range, quote: string) => SourceLines | null;
   /** The host's review root: focus returns there when a comment closes. */
@@ -99,7 +108,14 @@ export function PlanReview({
   } | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const localGate = useCommentUploadGate();
-  const gate = uploadGate ?? localGate;
+  const gate = useMemo(
+    () => ({
+      ...(uploadGate ?? localGate),
+      ...(uploading === undefined ? {} : { uploading }),
+      ...(holdSwitch === undefined ? {} : { holdSwitch }),
+    }),
+    [holdSwitch, localGate, uploadGate, uploading],
+  );
   const narrow = useIsNarrow();
   const keyboardInset = useKeyboardInset();
   const liveText = useRef("");
@@ -285,6 +301,7 @@ export function PlanReview({
             edit: (id, body) => {
               onEditComment?.(id, body);
             },
+            appendUpload: onAppendUpload,
             draft: (id, body) => {
               liveText.current = body;
               onEditComment?.(id, body);
@@ -306,6 +323,7 @@ export function PlanReview({
       rangeOf,
       anchorNew,
       onEditComment,
+      onAppendUpload,
       onRemoveComment,
       gate.holdSwitch,
       gate.uploading,
@@ -325,6 +343,12 @@ export function PlanReview({
       if (activeComment) onRemoveComment?.(activeComment.id);
       close();
     },
+    onAppendUpload:
+      onAppendUpload && activeComment
+        ? (markdown: string) => {
+            onAppendUpload(activeComment.id, markdown);
+          }
+        : undefined,
     onDraftChange: (body: string) => {
       liveText.current = body;
       if (activeComment) onEditComment?.(activeComment.id, body);
@@ -332,7 +356,7 @@ export function PlanReview({
   };
   const railHost = scrollRoot?.parentElement;
   return (
-    <CommentUploadsProvider value={gate.report}>
+    <CommentUploadsProvider value={gate.report} beginBatch={beginUpload}>
       <CommentProseProvider value={prose}>
         <div
           ref={mountContent}

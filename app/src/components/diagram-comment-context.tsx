@@ -19,6 +19,7 @@ export interface DiagramCommentHost {
    */
   add: (range: Range, quote: string) => string | null;
   edit: (id: string, body: string) => void;
+  appendUpload?: (id: string, markdown: string) => void;
   /** A keystroke-level body change: also the live text the host's upload ownership reads. */
   draft: (id: string, body: string) => void;
   remove: (id: string) => void;

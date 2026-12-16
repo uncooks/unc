@@ -16,7 +16,7 @@ import { CommandDraftStore } from "@/lib/command-drafts";
 import { normalizeLegacyPlanRejectDraft } from "@/lib/plan-comments";
 import { commandOverlay } from "@/lib/command-overlay";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
-import { jsonValueSchema } from "@/lib/json-value";
+import { isJsonObject, jsonValueSchema } from "@/lib/json-value";
 import { useUncLink } from "@/contexts/unc-link";
 import { trpc } from "@/components/providers";
 
@@ -51,9 +51,15 @@ export function CommandDraftProvider({ children }: { children: ReactNode }) {
       // Refused chat messages stay in the transcript as failed rows; this only
       // sees the commands whose refusal hands the source back to its editor.
       outbox.onRefused((entry) => {
-        store.restore(
-          entry.kind === "rejectPlan" ? normalizeLegacyPlanRejectDraft(entry.draft) : entry.draft,
-        );
+        const draft =
+          entry.kind === "rejectPlan" ? normalizeLegacyPlanRejectDraft(entry.draft) : entry.draft;
+        store.restore(draft);
+        const values = draft?.values;
+        if (entry.kind === "rejectPlan" && values && isJsonObject(values)) {
+          const host = values.rejectDialog;
+          if (host === "inline" || host === "drawer")
+            store.planApproval(entry.ownerRef).setRejectHost(host);
+        }
         store.forget(entry.commandId);
         const reopen = entry.draft?.reopen;
         if (typeof reopen === "string") uncLink?.openUncRef(reopen, { projectId: entry.projectId });
@@ -95,6 +101,7 @@ export function CommandDraftProvider({ children }: { children: ReactNode }) {
           return;
         }
         store.settle(entry.commandId, entry.draft);
+        if (entry.surface === "plan") store.settlePlanApproval(entry.ownerRef, entry.commandId);
         // Event evidence settles the row independently of the source slices.
         if (
           entry.taskId &&
