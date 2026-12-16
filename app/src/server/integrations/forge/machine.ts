@@ -29,7 +29,7 @@ import { deliverMachineCi, writeMachineCi } from "./machine-receipts";
 import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import { createForgeRemoteIngress, type VerifiedStage } from "./remote-ingress";
 import { requestsFor } from "./request-fence";
-import { armRequest, pollRequest } from "./request-work";
+import { armRequest, pollRequest, retireSupersededRequests } from "./request-work";
 import { recoverMachineFacts } from "./staged-repository-facts";
 
 /** @public Only the exclusive scheduler owns this adapter. No timers or startup side effects. */
@@ -56,6 +56,7 @@ export function createForgeMachine(
           if (id) live.push(id);
         }
       }
+      await retireSupersededRequests(tx, taskId);
       const removed = await tx
         .update(inbox)
         .set({

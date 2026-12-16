@@ -7448,11 +7448,18 @@ describePostgres("account Git PAT authority races", () => {
           });
         }
         let machineRead = false,
+          withdrawn = false,
           red = false;
         function respond({ command, commandId }: ControlPlaneToRuntimeMessage) {
           if (machineRead && command.type === "ProviderOp") {
             expect(command.repoUrl).toBe(transport);
             const op = command.op;
+            if (withdrawn) {
+              // Restart can still discover independent branch evidence.
+              expect(op.type).toBe("readCommitChecks");
+              expect(op).not.toHaveProperty("pullRequestNumber");
+              expect(op).not.toHaveProperty("expectedPullRequestId");
+            }
             const ack = (value: object) => ({
               v: RUNTIME_PROTOCOL_VERSION,
               kind: "commandAck" as const,
@@ -7472,6 +7479,10 @@ describePostgres("account Git PAT authority races", () => {
               });
             if (op.type === "readCommitChecks") {
               if (gh) return ack(scenario === "linked-result" ? empty : inventory());
+              if (withdrawn) {
+                expect(op.separatePipelines).toBe(true);
+                return ack({ ...empty, commonPipelineIds: [] });
+              }
               expect(op).toMatchObject({
                 expectedPullRequestId: "500",
                 pullRequestNumber: 3,
@@ -9702,6 +9713,61 @@ describePostgres("account Git PAT authority races", () => {
                   "review:" + taskId,
                 ]),
               ).toHaveLength(1);
+              const requestWork = () =>
+                writer.query<{
+                  id: string;
+                  status: string;
+                  due_at: Date | null;
+                  claim_token: string | null;
+                }>(
+                  "select d.id,d.status,d.due_at,d.claim_token from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where i.task_id=$1 and i.connection_key='forge_machine:request:v1'",
+                  [taskId],
+                );
+              const original = (await requestWork())[0];
+              if (!original) throw Error("missing linked work");
+              await coverage(false);
+              await machine().committed(taskId);
+              await pollAgain();
+              expect(await requestWork()).toMatchObject([{ id: original.id, status: "pending" }]);
+              await coverage(true);
+              await pollAgain();
+              expect(await ready()).toBe(true);
+              const wake = async () =>
+                (
+                  await db.execute(
+                    sql`select ${machine().demand(runtimeId, new Date("2002-01-01"), "exact")} as demand`,
+                  )
+                ).rows[0]?.demand;
+              await writer.query(
+                "update integration_inbox_deliveries set due_at='2001-01-01' where id=$1",
+                [original.id],
+              );
+              expect(await wake()).toBe(true);
+              await db
+                .update(resultAttempts)
+                .set({ state: "changes_requested" })
+                .where(eq(resultAttempts.id, attemptId));
+              expect(await wake()).toBe(false);
+              withdrawn = true;
+              if (gh) await machine().drain();
+              else await machine().restart();
+              expect(await requestWork()).toMatchObject([
+                { id: original.id, status: "settled", due_at: null, claim_token: null },
+              ]);
+              await machine().restart();
+              expect(await requestWork()).toMatchObject([{ id: original.id, status: "settled" }]);
+              await db
+                .update(resultAttempts)
+                .set({ state: "submitted" })
+                .where(eq(resultAttempts.id, attemptId));
+              withdrawn = false;
+              await machine().committed(taskId);
+              expect(await requestWork()).toMatchObject([{ id: original.id, status: "pending" }]);
+              await machine().restart();
+              expect(await requestWork()).toMatchObject([
+                { id: original.id, status: "pending", due_at: expect.any(Date) as Date },
+              ]);
+              expect(await ready()).toBe(true);
               machineRead = false;
             }
             await archive();

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { isCiRefDataKey } from "@/lib/ci-status";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -33,6 +34,45 @@ import {
 import { lockedCiTask, pinnedSource } from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
+
+/** Invalidate even a leased read if its immutable owner has been displaced.
+ * A missing reader alone is never evidence of displacement. */
+export async function retireSupersededRequests(tx: Tx, taskId: string) {
+  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  const retired = await tx
+    .update(work)
+    .set({
+      status: "settled",
+      decision: "ignored",
+      settledAt: await dueWorkTime(tx),
+      claimToken: null,
+      claimUntil: null,
+      dueAt: null,
+    })
+    .where(
+      and(
+        eq(work.taskId, taskId),
+        eq(work.status, "pending"),
+        sql`EXISTS (SELECT 1 FROM integration_inbox i
+      WHERE i.id = ${work.inboxId} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
+        AND i.access_target#>>'{frozen,mode}' = ${MACHINE_MODE} AND NOT ${liveRequestOwnerSql(sql`i`)})`,
+      ),
+    )
+    .returning({ id: work.inboxId });
+  if (!retired.length) return;
+  await tx
+    .update(inbox)
+    .set({
+      accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+    })
+    .where(
+      inArray(
+        inbox.id,
+        retired.map((r) => r.id),
+      ),
+    );
+  await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+}
 
 export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
   const owner = await lockedCiTask(tx, r.taskId, r.sha);
@@ -301,11 +341,7 @@ export async function pollRequest(db: AppDb, id: string) {
     return true;
   } catch (error) {
     await db.transaction(async (tx) => {
-      await tx
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(eq(tasks.id, r.taskId))
-        .for(TASK_ROW_LOCK);
+      await retireSupersededRequests(tx, r.taskId);
       const [item] = await tx
         .update(work)
         .set({

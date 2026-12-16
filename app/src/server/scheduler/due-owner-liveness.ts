@@ -71,6 +71,30 @@ export function forgeCiHeadHasOwnerSql(): SQL<boolean> {
   return sql<boolean>`EXISTS (${forgeCiHeadOwnerLinksSql(sql`WHERE ${livePending}`)})`;
 }
 
+/** Frozen request owners, independent of the current credential or runtime. */
+export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
+  const sha = sql`${i}.payload->>'sha'`;
+  return sql<boolean>`(
+    (${i}.payload->>'artifactId' IS NULL OR EXISTS (
+      SELECT 1 FROM artifacts pr WHERE pr.task_id = ${i}.task_id AND pr.type = 'pr'
+        AND pr.id = ${i}.payload->>'artifactId' AND ${artifactHeadShaSql(sql`pr`)} = ${sha}
+    )) AND
+    (${i}.payload->>'designationId' IS NULL OR EXISTS (
+      SELECT 1 FROM result_attempt_publications rp
+      WHERE rp.id = ${i}.payload->>'designationId' AND rp.task_id = ${i}.task_id
+        AND rp.submitted_head_sha = ${sha}
+        AND ${liveCiAttemptSql(
+          {
+            attemptId: sql`rp.attempt_id`,
+            taskId: sql`rp.task_id`,
+            projectId: sql`rp.project_id`,
+          },
+          sha,
+        )}
+    ))
+  )`;
+}
+
 /** Lowercased head of a `pr` or `branch-pushed` artifact; matches `artifacts_forge_head_sha_idx`. */
 export function artifactHeadShaSql(alias: SQL): SQL {
   return sql`lower(CASE WHEN ${alias}.type = 'pr' THEN ${alias}.ref_data->>'headSha' ELSE ${alias}.ref_data->>'sha' END)`;
