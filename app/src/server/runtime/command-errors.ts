@@ -39,13 +39,16 @@ export class CommandAckLostError extends SessionSupersededError {
 /** The command was rejected before `ws.send`; retrying the same identity is safe. */
 export class CommandNotDispatchedError extends Error {
   readonly missingCapabilities?: readonly string[];
+  /** A vanished socket or relay route, before any possible write. */
+  readonly sessionUnavailable?: true;
 
   constructor(
     message: string,
-    options?: ErrorOptions & { missingCapabilities?: readonly string[] },
+    options?: ErrorOptions & { missingCapabilities?: readonly string[]; sessionUnavailable?: true },
   ) {
     super(message, options);
     this.name = "CommandNotDispatchedError";
+    if (options?.sessionUnavailable) this.sessionUnavailable = true;
     if (options?.missingCapabilities) this.missingCapabilities = options.missingCapabilities;
   }
 }

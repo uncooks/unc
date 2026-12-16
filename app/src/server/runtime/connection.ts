@@ -2274,7 +2274,9 @@ export async function sendCommandWithAckLocal(
   assertRuntimeIoOutsideTransaction(message.command.type);
   const ws = socketsByRuntimeId.get(runtimeId);
   if (!ws || isSocketInvalidated(ws) || ws.readyState !== WebSocket.OPEN) {
-    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`);
+    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+      sessionUnavailable: true,
+    });
   }
   // A draining runtime drops commands without an ACK; the work waits for the
   // next instance's ready snapshot instead.

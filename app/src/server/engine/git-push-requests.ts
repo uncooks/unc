@@ -122,7 +122,7 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
-import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   agents,
   gitPushRequests,
@@ -1350,6 +1350,7 @@ async function driveGitPushInner(
   if (!task || !project || !coordinator) return fenceFailed(GIT_PUSH_OBSOLETE_REASON);
   const resolution = await resolveRepoRuntimeTarget(db, task, coordinator);
   if (resolution.outcome !== "available") {
+    if (pin && row.command && resolution.outcome === "unavailable") return row;
     return fenceFailed(
       resolution.outcome === "unreachable" ? "runtime-unreachable" : RUNTIME_DISCONNECTED_REASON,
     );
@@ -1957,9 +1958,22 @@ async function driveGitPushInner(
       await notStarted(reportRuntimeDispatchFailure(error, "git-push"), "transient");
       return loadGitPushRequest(db, pushId);
     }
-    if (error instanceof UnsentDispatchContentionError || pausedBeforeDispatch) {
+    // The repository wrapper classifies ACK loss separately, including relay
+    // reply loss. Only a pre-write session refusal can re-arm this command.
+    const sessionLostBeforeDispatch =
+      pin &&
+      error instanceof RepoRuntimeTargetError &&
+      error.outcome === "unavailable" &&
+      ((error.cause instanceof SessionSupersededError &&
+        !(error.cause instanceof CommandAckLostError)) ||
+        (error.cause instanceof CommandNotDispatchedError && error.cause.sessionUnavailable));
+    if (
+      error instanceof UnsentDispatchContentionError ||
+      pausedBeforeDispatch ||
+      sessionLostBeforeDispatch
+    ) {
       await refundSend();
-      if (pausedBeforeDispatch) return loadGitPushRequest(db, pushId);
+      if (pausedBeforeDispatch || sessionLostBeforeDispatch) return loadGitPushRequest(db, pushId);
       throw error;
     }
     if (error instanceof UserCredentialChangedError) {

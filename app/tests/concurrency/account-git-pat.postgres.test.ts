@@ -1194,7 +1194,122 @@ describePostgres("SSH final permission against repository replacement and signed
     expect(sent).toHaveLength(1);
   });
 
-  it.each(["current", "displaced", "manual"])(
+  async function replaceSession(f: SshFixture) {
+    f.authority = registerStubRuntimeSocket(f.runtimeId, [
+      "repository-bound-reads-v1",
+      "pinned_push_v1",
+    ]);
+    await connectTestRuntime(writer.db, f.runtimeId, { session: f.authority });
+  }
+
+  it.each(["local", "relay", "no socket", "no route", "lost ACK"])(
+    "pinned token counts only the automatic send after session loss (%s)",
+    async (mode) => {
+      const f = await pinnedFixture();
+      const { pushCoordinatorIfDirty } = await import("@/server/engine/push");
+      const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+      const { effectRetryClock } = await import("../helpers/effect-retry-clock");
+      const { socketOwnerTestReplicas } = await import("../helpers/replica");
+      const { sendCommandWithAckLocal, CommandAckLostError } =
+        await import("@/server/runtime/connection");
+      const pair =
+        mode === "relay" || mode === "no route"
+          ? await socketOwnerTestReplicas(request.db, f.runtimeId)
+          : undefined;
+      try {
+        if (pair) await vi.waitFor(() => expect(pair.caller.remote(f.runtimeId)).toBeDefined());
+        atStartBoundary = async (args) => {
+          const [runtimeId, command, , authority, commandId, , dispatchFence] = args;
+          if (!commandId || command.type !== "GitPush") throw new Error("Missing start");
+          expect(
+            await driveGitPush(writer.db, commandId, { credential: { kind: "token" } }),
+          ).toMatchObject({ state: "dispatching", sendAttempts: 1 });
+          if (mode === "lost ACK") {
+            await physicalBoundary(args, request.db, false);
+            await replaceSession(f);
+            throw new CommandAckLostError({
+              runtimeId,
+              commandId,
+              commandType: "GitPush",
+              dispatchedAt: new Date(),
+              message: "Socket replaced",
+            });
+          }
+          const message = {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "command",
+            commandId,
+            command,
+          } as const;
+          if (pair) {
+            // Keep the advertised socket while another replica wins the durable session.
+            await writer.db
+              .update(runtimes)
+              .set({
+                activeConnectionId: randomUUID(),
+                activeConnectionSeq: f.authority.activeConnectionSeq + 1,
+              })
+              .where(eq(runtimes.id, runtimeId));
+            const router = mode === "relay" ? pair.caller : pair.owner;
+            await router.send({
+              runtimeId,
+              message,
+              authority,
+              dispatchFence,
+              timeoutMs: 10000,
+              requiredCapabilities: ["pinned_push_v1"],
+            });
+          } else if (mode === "no socket") {
+            resetRuntimeConnectionsForTests();
+            await sendCommandWithAckLocal(
+              runtimeId,
+              message,
+              10000,
+              [],
+              authority,
+              undefined,
+              dispatchFence,
+            );
+          } else {
+            await replaceSession(f);
+            await physicalBoundary(args, request.db, false);
+          }
+        };
+        expect(await pushCoordinatorIfDirty(seed.db, f.taskId)).toEqual({ started: true });
+        const [row] = await seed.db
+          .select()
+          .from(gitPushRequests)
+          .where(eq(gitPushRequests.taskId, f.taskId));
+        if (!row?.ownerEffectId) throw new Error("Missing owner");
+        const lost = mode === "lost ACK";
+        expect(row).toMatchObject({
+          state: lost ? "awaiting_result" : "dispatching",
+          sendAttempts: lost ? 1 : 0,
+        });
+        expect(sent).toHaveLength(lost ? 1 : 0);
+        if (pair) expect(pair.admitted).toHaveLength(0);
+        if (pair || mode === "no socket") await replaceSession(f);
+        atStartBoundary = undefined;
+        const effectIds = [row.ownerEffectId];
+        await runEffectSweep(seed.db, {
+          effectIds,
+          kinds: ["git_push"],
+          limit: 1,
+          now: await effectRetryClock(seed.db, { effectIds }),
+        });
+        expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
+          state: lost ? "awaiting_result" : "running",
+          sendAttempts: 1,
+          command: row.command,
+        });
+        expect(sent).toMatchObject([{ type: "GitPush", pushId: row.id }]);
+      } finally {
+        await pair?.close();
+      }
+    },
+  );
+
+  it.each(["current", "displaced", "manual", "takeover"])(
     "pinned token reached goal holds the same no-report reservation (%s)",
     async (mode) => {
       const f = await pinnedFixture();
@@ -1212,6 +1327,12 @@ describePostgres("SSH final permission against repository replacement and signed
       });
       const current = await resolveTaskState(seed.db, f.taskId);
       if (!current) throw new Error("Missing lifecycle state");
+      if (mode === "takeover") {
+        atStartBoundary = async (args) => {
+          await replaceSession(f);
+          await physicalBoundary(args, request.db, false);
+        };
+      }
       await mcpSetTaskProgress(
         seed.db,
         session,
@@ -1249,7 +1370,20 @@ describePostgres("SSH final permission against repository replacement and signed
         .from(gitPushRequests)
         .where(eq(gitPushRequests.ownerEffectId, effect.id));
       if (!row) throw new Error("Missing goal push");
-      expect(row).toMatchObject({ state: "running", repoUrl: REPO });
+      if (mode === "takeover") {
+        expect(row).toMatchObject({ state: "dispatching", sendAttempts: 0 });
+        expect(sent).toEqual([]);
+        atStartBoundary = undefined;
+        await sweep();
+        expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
+          state: "running",
+          sendAttempts: 1,
+          command: row.command,
+        });
+        expect(sent).toMatchObject([{ type: "GitPush", pushId: row.id }]);
+      } else {
+        expect(row).toMatchObject({ state: "running", repoUrl: REPO });
+      }
       await writer.db
         .update(gitPushRequests)
         .set({ deadlineAt: new Date(0) })

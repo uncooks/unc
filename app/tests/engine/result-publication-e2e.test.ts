@@ -2313,6 +2313,7 @@ describe("exact Result publication outbox", () => {
     "manual-resume",
     "ssh",
     "refund",
+    "takeover",
     "resume",
   ])(
     "pinned Result (%s) claims and retries the B code target independently of retained PR blocks",
@@ -2464,13 +2465,29 @@ describe("exact Result publication outbox", () => {
             .update(agents)
             .set({ turnIncarnationId: incarnation })
             .where(eq(agents.id, seeded.coordinator.id));
-        if (mode === "refund") {
-          vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(
-            new UnsentDispatchContentionError("repository runtime dispatch fence", "55P03"),
-          );
-          expect(await runPublication(db, taskId)).toMatchObject({
-            outcome: "contention_deferred",
-          });
+        if (mode === "refund" || mode === "takeover") {
+          if (mode === "takeover") {
+            const write = vi.fn();
+            vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+              const [counted] = await db.select().from(gitPushRequests);
+              expect(counted).toMatchObject({ id: args[4], state: "dispatching", sendAttempts: 1 });
+              const authority = registerStubRuntimeSocket(runtimeId, ["pinned_push_v1"]);
+              publicationAuthorities.set(runtimeId, authority);
+              await connectTestRuntime(db, runtimeId, { session: authority });
+              await args[6]?.(write);
+              throw new Error("Superseded Result dispatch returned");
+            });
+            expect(await runPublication(db, taskId)).toMatchObject({ outcome: "retry_scheduled" });
+            expect(write).not.toHaveBeenCalled();
+            expect((await effect(db, taskId)).resultPublishPushSequence).toBe(0);
+          } else {
+            vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(
+              new UnsentDispatchContentionError("repository runtime dispatch fence", "55P03"),
+            );
+            expect(await runPublication(db, taskId)).toMatchObject({
+              outcome: "contention_deferred",
+            });
+          }
           const [frozen] = await db.select().from(gitPushRequests);
           expect(frozen).toMatchObject({
             sendAttempts: 0,
@@ -2488,6 +2505,7 @@ describe("exact Result publication outbox", () => {
           vi.mocked(sendRuntimeCommand).mockClear();
           await runPublication(db, taskId);
           const [sent] = await db.select().from(gitPushRequests);
+          expect(sent?.id).toBe(frozen?.id);
           expect(sent?.command).toEqual(frozen?.command);
           expect(sent).toMatchObject({
             sendAttempts: 1,
