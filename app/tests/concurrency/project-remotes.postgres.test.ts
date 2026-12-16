@@ -62,6 +62,7 @@ import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authorit
 import {
   createIntegrationDeliveryJob,
   processIntegrationDelivery,
+  processStagedForgeDelivery,
 } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -1832,7 +1833,7 @@ describePostgres("project remote storage", () => {
       )
       .orderBy(integrationInboxDeliveries.id);
     for (const { id } of pending) {
-      await processIntegrationDelivery(db, id);
+      await processStagedForgeDelivery(db, id);
       if (settlement) {
         const [settled] = await db
           .select()
@@ -2361,7 +2362,7 @@ describePostgres("project remote storage", () => {
           .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
           .where(eq(integrationInbox.eventType, `github.comment.${action}`));
         const mutationId = must(mutation, "signed mutation attempt").id;
-        await processIntegrationDelivery(db, mutationId);
+        await processStagedForgeDelivery(db, mutationId);
         const [settled] = await db
           .select()
           .from(integrationInboxDeliveries)
