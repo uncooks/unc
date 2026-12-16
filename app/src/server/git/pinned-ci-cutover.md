@@ -1,0 +1,21 @@
+# Pinned CI polling: pre-activation handoff
+
+The server entry points under integrations/forge are for **isolated disposable databases only**. Keep the scalar scheduler, producers, delivery workers, wake registrations and routing stopped. Both lanes share the same physical head, lease and failure ledger. Never run them side by side. There is no live registration, deploy switch, signed ingress or production receipt writer here.
+
+- In a fresh READ COMMITTED transaction call demandPinnedCi before task locks with a task and SHA, plus the exact artifact or submitted attempt ID when applicable. Without either ID this requires the latest successful landing on the current coordinator branch. A later landing displaces only push ownership. Current PR evidence (including external advances) and the frozen current Result can independently own the old SHA.
+- Drive pinnedCiJob by head ID, including blocked heads and parked rows with no deadline. Run rearm on reconnect. Claim before run, then complete with that claim's outcome. The head's authority projects the reader for retry accounting only. Never pass it to scalar credential resolution. Only live pinned evidence and current remote coverage can authorize a physical read. One claim never tries a second credential after denial.
+- Settlement needs a transaction-local receipt writer. It must admit exactly the supplied CI occurrence, preserving head incarnation, generation, attempts, summary and task-owned upload references, and signal refusal on conflict. Verify admission before committing. A failure rolls back the aggregate, artifact events and upload ownership together. The test writer inserts only an inbox fixture; it is **not** a production ingress. Do not route from transport coverage. At activation, enforce repository-specific authorization and optional Forge policy at admission and again before delivery, and keep logs restricted to their authorized task.
+- readPinnedArtifactCi and engine/review-readiness.readPinnedReviewReadiness are explicit checks for a PR and a published attempt respectively, not notification commands. Start before task locks. Missing designation cannot release an exact attempt. Green badges are not coverage. Only verified empty can use the dwell rule.
+
+## Required before enabling the lane
+
+Quiesce and drain scalar writers, claims, wakes and deliveries. Reconcile retained head, authority, pending attempt, failure and receipt state against current pins. Refresh coverage and installation evidence. Replace claim, retry, retention, projection and wake ownership together, never by starting a second consumer. Switch only with matching app and runtime versions.
+
+For pinned GitLab inventory require gitlab-ci-empty-proof-v1 at runtime selection **and** physical dispatch, including relay and reconnect. Use the same capability filter for the claim hold and wake recipient **before** preferring connected runtimes. Rehearse an older connected peer and a compatible idle hosted peer: only the compatible peer receives the wake, connects and settles the existing demand. Assert no send to the old peer and no second producer request, unrelated activity or hook. Keep this integrated fleet rehearsal, wake registration and deployment deferred.
+
+For both GitHub and GitLab rehearse a task on B, switch the default to A, resume, push and adopt one PR/MR on B. Use identical SHA, branch and PR number on A. Verify all of the following together:
+
+1. Branch and PR producers demand from the exact successful landing and authorized artifact, including retries. Withhold a hook and show polling alone recovers B.
+2. Signed machine facts apply atomically with staged fact settlement. Replay the signed fact without duplicate application, logs, receipts, or notifications; no scalar replay.
+3. Mergeability reads and rechecks use only the selected repository and current PR head. A conflict or checking state holds review.
+4. Result publication designates the exact current snapshot, repository, PR and attempt. Release review only after validation, publication and authoritative CI gates pass. Prove a replaced attempt cannot receive a decision or notification. A remains untouched and unrelated automation stays idle.

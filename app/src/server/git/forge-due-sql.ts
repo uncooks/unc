@@ -242,7 +242,7 @@ export function forgeDueKeyProjection(
         CASE WHEN ${authority}->'config'->>'via' <> 'pat' THEN ${authority}->'config'->>'integrationId' END,
         ${authority}->'lifecycleRevision', ${authority}->'accessRevision',
         ${authority}->>'secretId',
-        to_char((${authority}->>'secretUpdatedAt')::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) AS credential_fingerprint) forge_credential`
+        ${credentialTimestamp(sql`(${authority}->>'secretUpdatedAt')::timestamptz`, sql`${authority}->>'secretUpdatedAt'`)}) AS credential_fingerprint) forge_credential`
       }`,
     };
   }
@@ -403,20 +403,28 @@ export function forgeDueObservationSql(
   return forgeOwnerCauseSql(table, sql`${id}`, ownerInScope, externalCauseHasFailureSql);
 }
 
+// Remote secret slots retain PostgreSQL microseconds; scalar credentials use JS milliseconds.
+function credentialTimestamp(value: SQL, witness: SQL) {
+  return sql`to_char(${value} AT TIME ZONE 'UTC',
+    CASE WHEN (${witness}) ~ '[.][0-9]{6}Z$' THEN 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+         ELSE 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"' END)`;
+}
+
 /** Compare a held send credential's revision inside the admission statement. */
 export function forgeHeldCredentialCurrentSql(key: string, fingerprint: string): SQL<boolean> {
+  const updatedAt = credentialTimestamp(sql`s.updated_at`, sql`${fingerprint}::jsonb->>5`);
   const id = key.slice(key.indexOf(":") + 1);
   if (key.startsWith("pat:"))
     return sql<boolean>`EXISTS (SELECT 1 FROM secrets s WHERE s.id = ${id}
     AND s.account_id = external_key.account_id AND jsonb_build_array('pat', NULL, NULL, NULL, s.id,
-      to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) = ${fingerprint}::jsonb)`;
+      ${updatedAt}) = ${fingerprint}::jsonb)`;
   if (key.startsWith("app:") || key.startsWith("gitlab_bot:")) {
     const bot = key.startsWith("gitlab_bot:");
     return sql<boolean>`EXISTS (SELECT 1 FROM account_integrations ai LEFT JOIN secrets s
       ON ${bot} AND s.account_id = ai.account_id AND s.scope = 'account' AND s.scope_id = ai.id AND s.name = 'gitlab_bot_token'
       WHERE ai.id = ${id} AND ai.account_id = external_key.account_id AND ai.provider = ${bot ? "gitlab_bot" : "github_app"}
       AND jsonb_build_array(${bot ? "gitlab_bot" : "github_app"}, ai.id, ai.lifecycle_revision, ai.access_revision,
-        ${bot ? sql`s.id` : sql`NULL::text`}, ${bot ? sql`to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')` : sql`NULL::text`}) = ${fingerprint}::jsonb)`;
+        ${bot ? sql`s.id` : sql`NULL::text`}, ${bot ? updatedAt : sql`NULL::text`}) = ${fingerprint}::jsonb)`;
   }
   return sql<boolean>`false`;
 }

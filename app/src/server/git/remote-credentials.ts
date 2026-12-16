@@ -161,6 +161,15 @@ async function issue(
   };
 }
 
+export async function pinnedCiProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
+) {
+  await currentRemoteSelection(db, anchor);
+  return provider(db, anchor, undefined, undefined, undefined, fence);
+}
+
 // The provider closes over the original authority; a retry cannot switch to a new winner.
 function provider(
   db: AppDb,
@@ -168,11 +177,13 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
   historicalRead?: true,
+  ciRead?: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
 ) {
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      ciRead,
       setupActor,
       accountId: anchor.accountId,
       projectId: anchor.projectId ?? undefined,

@@ -319,10 +319,18 @@ async fn bind_operation(
             ..
         } => expected_repository_id,
         ReadCommitChecks {
+            verify_empty_commit,
             expected_repository_id,
             sha,
             pull_request_number,
         } => {
+            if verify_empty_commit.is_some()
+                && (*verify_empty_commit != Some(true) || t.provider != GitProviderKind::Gitlab)
+            {
+                return Err(transport::ProviderError::invalid(
+                    "invalid commit proof request",
+                ));
+            }
             commit_checks::validate_sha(sha)?;
             if *pull_request_number == Some(0) {
                 return Err(transport::ProviderError::invalid(

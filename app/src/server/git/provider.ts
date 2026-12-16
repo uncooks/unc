@@ -59,6 +59,11 @@ import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
 import { WebhookRegistrationChangedError } from "@/server/git/errors";
 import {
+  ciReadFenceSchema,
+  assertCiRead,
+  type CiReadFence,
+} from "@/server/integrations/forge/ci-pinned-fence";
+import {
   remoteAnchorSchema,
   lockRemoteCoverage,
   finishRemoteFence,
@@ -164,6 +169,7 @@ export interface HookCleanupLeaseOwner {
   deletion?: boolean;
 }
 interface ProviderSnapshot {
+  ciRead?: CiReadFence;
   remote?: RemoteAnchor;
   setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
@@ -359,7 +365,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         (this.snapshot.projectId ?? null) !== remote.projectId
       )
         throw new CoverageChangedError();
-      checkRemoteOperation(remote, op);
+      checkRemoteOperation(remote, op, this.snapshot.ciRead);
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -473,6 +479,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ? remoteDispatchPolicy.fence(context, {
               ...common,
               anchor: remote,
+              ciRead: this.snapshot.ciRead,
               setupActor: this.snapshot.setupActor,
               historicalRead: options.historicalRead,
               kid: credential.envelope.kid,
@@ -1017,7 +1024,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
   }
   readCommitChecks(input: { sha: string; pullRequestNumber?: number }) {
     return this.run(
-      { type: "readCommitChecks", expectedRepositoryId: this.expectedRepositoryId(), ...input },
+      {
+        type: "readCommitChecks",
+        expectedRepositoryId: this.expectedRepositoryId(),
+        ...input,
+        ...(this.snapshot.ciRead && this.snapshot.provider === "gitlab"
+          ? { verifyEmptyCommit: true as const }
+          : {}),
+      },
       providerOpResultSchemas.readCommitChecks,
       { resultFeatures: ["missing_commit"] },
       90_000,
@@ -1743,8 +1757,24 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
   if (!current) throw new RuntimeRequiredError();
 }
 
-function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation) {
+function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, ci?: CiReadFence) {
   if (anchor.purpose !== "automation") throw new CoverageChangedError();
+  if (ci) {
+    if (
+      anchor.remoteId &&
+      anchor.forgeRepoId &&
+      ((op.type === "readCommitChecks" &&
+        op.sha === ci.sha &&
+        (anchor.provider !== "gitlab" || op.verifyEmptyCommit)) ||
+        (op.type === "getPullRequestTarget" && anchor.provider === "gitlab") ||
+        op.type === "readFailedJobDetails" ||
+        op.type === "listCiJobArtifacts" ||
+        op.type === "uploadCiArtifacts") &&
+      op.expectedRepositoryId === anchor.forgeRepoId
+    )
+      return;
+    throw new CoverageChangedError();
+  }
   if (anchor.remoteId === null) {
     if (
       op.type === "probe" &&
@@ -1789,6 +1819,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   z.strictObject({
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
+    ciRead: z.lazy(() => ciReadFenceSchema).optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: z.literal(true).optional(),
     kid: z.string(),
@@ -1799,11 +1830,22 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   }),
   async (
     { db, authority },
-    { runtime, anchor, setupActor, historicalRead, kid, expiresAt, op, deadlineAt, nonWaiting },
+    {
+      runtime,
+      anchor,
+      ciRead,
+      setupActor,
+      historicalRead,
+      kid,
+      expiresAt,
+      op,
+      deadlineAt,
+      nonWaiting,
+    },
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op);
+    checkRemoteOperation(anchor, op, ciRead);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     return withUnsentDispatchContentionRetry(
@@ -1829,6 +1871,17 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)));
             if (!key || key.status === "retired" || key.retireRequestedAt)
               throw new CoverageChangedError();
+            if (ciRead)
+              await assertCiRead(
+                tx,
+                anchor,
+                ciRead,
+                op.type === "getPullRequestTarget"
+                  ? op.number
+                  : op.type === "readCommitChecks"
+                    ? op.pullRequestNumber
+                    : undefined,
+              );
             const now = await finishRemoteFence(
               tx,
               anchor,

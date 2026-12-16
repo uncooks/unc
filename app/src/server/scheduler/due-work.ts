@@ -132,6 +132,7 @@ export interface ClaimDueRowsOptions<
   now?: Date;
   leaseMs?: number;
   extraPredicate?: SQL;
+  lockedOwnersChecked?: true;
 }
 
 const clockSql = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
@@ -161,6 +162,7 @@ type ClaimShape = Pick<
   | "rowLock"
 > & {
   extraPredicate?: DueClaimSql;
+  lockedOwnersChecked?: true;
   externalObservation?: DueClaimSql;
   externalSuppressed?: DueClaimSql;
   limitOrderedRanges?: boolean;
@@ -283,7 +285,9 @@ function claimSql(shape: ClaimShape, inputs: ClaimInputs, variant: ClaimVariant)
   const extraPredicate = part(shape.extraPredicate);
   const { now, token, limit, leaseSecs } = inputs;
   // Rows whose owners all closed are claimed past any hold, then retired unrun.
-  const ownersClosed = dueOwnersClosedSql(getTableName(shape.table));
+  const ownersClosed = shape.lockedOwnersChecked
+    ? null
+    : dueOwnersClosedSql(getTableName(shape.table));
   const extra = extraPredicate
     ? ownersClosed
       ? sql`AND (owner_policy.closed OR (${extraPredicate}))`

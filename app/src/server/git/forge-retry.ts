@@ -261,6 +261,7 @@ function sameAdmissionKey(left: ExternalAdmission, right?: ExternalAdmission): b
   return !!right && externalCauseKeyIdentity(left.key) === externalCauseKeyIdentity(right.key);
 }
 export interface ForgeDueAttemptOptions {
+  pinnedInventory?: true;
   cache?: ExternalAttemptCache;
   leaseToken?: string;
   generation?: string | number;
@@ -380,6 +381,7 @@ export async function forgeDueCall<T>(
   operation?: string,
   failure?: (value: T) => Error | null,
   credential?: { key: string; fingerprint: string },
+  binderSend = false,
 ): Promise<T> {
   const context = scope.getStore();
   const op = operation ?? (context ? descriptor(context.table).operation : undefined);
@@ -430,6 +432,14 @@ export async function forgeDueCall<T>(
     }
     return value;
   } catch (error) {
+    // The pinned union classifies disappearing children after a bound diagnostic read.
+    if (
+      binderSend &&
+      context?.attempt.pinnedInventory &&
+      error instanceof GitProviderError &&
+      (error.statusCode === 404 || error.errorClass === "not_found")
+    )
+      throw error;
     if (error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof ExternalAdmissionSupersededError) throw error;
     if (context && admission && error instanceof Error) {
@@ -528,6 +538,7 @@ export async function runForgeDueUnit(
               operation,
               undefined,
               resolvedCredentialIdentity(credential) ?? undefined,
+              true,
             );
           },
         };

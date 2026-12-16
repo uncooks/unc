@@ -164,8 +164,8 @@ import {
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 
 export const FORGE_CI_LEASE_MS = 300_000;
-const CI_PENDING_SAFETY_MS = 120_000;
-const CI_TERMINAL_DEBOUNCE_MS = 30_000;
+export const CI_PENDING_SAFETY_MS = 120_000;
+export const CI_TERMINAL_DEBOUNCE_MS = 30_000;
 /** An unsettled read whose key has not changed this long stops safety polling until new demand. */
 export const CI_PENDING_STALL_MS = 24 * 60 * 60_000;
 export const forgeCiColumns = {
@@ -208,7 +208,7 @@ interface PreparedLogs {
   detailsFailure: string | null;
 }
 /** The claim, lease or demand moved under this read; the attempt is void and the head re-arms. */
-class StaleCiRead extends Error {
+export class StaleCiRead extends Error {
   constructor() {
     super("CI read is stale: claim, lease or demand moved");
     this.name = "StaleCiRead";
@@ -299,18 +299,79 @@ async function readHeadInventory(
     undefined,
     numbers.length ? "getPullRequestTarget" : "readCommitChecks",
   );
+  const inventory = await collectCiInventory(db, row, provider, numbers);
+  if (inventory.status === "ok") await recoverChecks(db, row, inventory, witnesses);
+  return inventory;
+}
+
+/** Collect the full union without applying partial facts. */
+export async function collectCiInventory(
+  db: AppDb,
+  row: ForgeCiHeadState,
+  provider: Awaited<ReturnType<typeof prepareForgeRuntimeProvider>>,
+  numbers: number[],
+  pinned?: (typeof artifacts.$inferSelect)[],
+): Promise<CommitChecks> {
+  function inventoryCall<T>(
+    run: () => Promise<T>,
+    success: (value: T) => boolean,
+    probe: (() => Promise<object>) | undefined,
+    operation: string,
+    failure?: (value: T) => Error | null,
+  ) {
+    return forgeDueCall(
+      async () => {
+        try {
+          return await run();
+        } catch (error) {
+          if (
+            !pinned ||
+            !(error instanceof GitProviderError) ||
+            (error.statusCode !== 404 && error.errorClass !== "not_found")
+          )
+            throw error;
+          try {
+            await provider.readCommitChecks({ sha: row.headSha });
+          } catch (diagnostic) {
+            if (
+              !(diagnostic instanceof GitProviderError) ||
+              (diagnostic.statusCode !== 404 && diagnostic.errorClass !== "not_found")
+            )
+              throw diagnostic;
+          }
+          throw new GitProviderError("Inventory changed during read", 503, "transient");
+        }
+      },
+      success,
+      probe,
+      operation,
+      failure,
+    );
+  }
   const validated: number[] = [];
   for (const number of numbers) {
     if (
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
     )
       throw new StaleCiRead();
-    const target = await forgeDueCall(
+    const target = await inventoryCall(
       () => provider.getPullRequestTarget({ number }),
       () => true,
-      () => provider.probe(),
+      pinned ? undefined : () => provider.probe(),
       "getPullRequestTarget",
     );
+    if (
+      pinned &&
+      (target.number !== number ||
+        target.headSha.toLowerCase() !== row.headSha ||
+        pinned.some(
+          (a) =>
+            a.prNumber === number &&
+            a.refData.providerId !== undefined &&
+            a.refData.providerId !== target.id,
+        ))
+    )
+      throw new GitProviderError("MR witness changed", 503, "transient");
     if (target.headSha.toLowerCase() === row.headSha) validated.push(number);
   }
   const reads: InventoryRead[] = [];
@@ -321,14 +382,14 @@ async function readHeadInventory(
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
     )
       throw new StaleCiRead();
-    const read = await forgeDueCall(
+    const read = await inventoryCall(
       () =>
         provider.readCommitChecks({
           sha: row.headSha,
           ...(prNumber ? { pullRequestNumber: prNumber } : {}),
         }),
       (read) => read.status !== "unknown",
-      () => provider.probe(),
+      pinned ? undefined : () => provider.probe(),
       "readCommitChecks",
       (read) =>
         read.status === "unknown"
@@ -360,8 +421,6 @@ async function readHeadInventory(
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  // MR-specific synthetic pipelines are incomplete until every witnessed read is unioned.
-  await recoverChecks(db, row, inventory, witnesses);
   return inventory;
 }
 
@@ -400,20 +459,24 @@ async function lockOwners(tx: Tx, taskIds: string[], artifactIds: string[]): Pro
  * and stop 24h later; new demand still gets a read. An ownerless head never
  * safety-polls: webhooks and owner producers demand its reads.
  */
-async function scheduleUnsettledHead(
+export async function scheduleUnsettledHead(
   tx: Tx,
   current: ForgeCiHeadState,
   key: string,
   baseMs: number,
+  pinnedOwner?: boolean,
 ): Promise<{ next: Date | null }> {
   const now = await dueWorkTime(tx);
   const since =
     current.pendingFingerprint === key && current.pendingSince ? current.pendingSince : now;
-  const [head] = await tx
-    .execute<{ owned: boolean }>(sql`
+  const [head] =
+    pinnedOwner !== undefined
+      ? [{ owned: pinnedOwner }]
+      : await tx
+          .execute<{ owned: boolean }>(sql`
     SELECT ${forgeCiHeadHasOwnerSql()} AS owned
     FROM ${forgeCiHeadStates} WHERE ${forgeCiHeadStates.id} = ${current.id}`)
-    .then((r) => r.rows);
+          .then((r) => r.rows);
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Head scheduling metadata on the locked aggregate row.
   await tx
     .update(forgeCiHeadStates)
@@ -437,7 +500,7 @@ async function lockCurrentRead(tx: Tx, sampled: ForgeCiHeadState): Promise<Forge
 }
 
 /** GitLab's single presentation watermark cannot invalidate independent pipeline inventory. */
-function inventoryLagsProgress(
+export function inventoryLagsProgress(
   refData: ArtifactRefData,
   read: InventoryRead,
   provider: "github" | "gitlab",
@@ -697,15 +760,15 @@ const CI_OVERFLOW_FILES = {
  * under its final upload id; any staging failure fails the settlement, so no
  * notice goes out missing an attachment.
  */
-async function prepareFailureLogs(
+export async function prepareFailureLogs(
   db: AppDb,
   row: ForgeCiHeadState,
   read: InventoryRead,
   authority: ForgeFrozenAuthority,
   projectId: string,
+  client = () => prepareForgeRuntimeProvider(db, authority, { projectId }),
 ): Promise<PreparedLogs> {
-  const client = () => prepareForgeRuntimeProvider(db, authority, { projectId }),
-    storage = getFileStorage();
+  const storage = getFileStorage();
   const staged: StagedLog[] = [];
   const stage = async (filename: string, body: Buffer, uploadId = randomUUID()) => {
     const blob = await reserveBlob(db, {
@@ -947,7 +1010,7 @@ async function decideSubmittedAttempts(
 }
 
 /** Existing settled occurrences preserve once-only routing across fingerprint upgrades. */
-async function settledGeneration(
+export async function settledGeneration(
   db: AppDb | Tx,
   row: ForgeCiHeadState,
   outcome: CiSettledOutcome,

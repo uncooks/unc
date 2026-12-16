@@ -6230,6 +6230,68 @@ async fn github_commit_status_failure_episodes_keep_numeric_revisions() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_checks_require_positive_proof_only_for_pinned_empty() {
+    for (pinned, feature, status, id, expected) in [
+        (false, true, 404, "", "ok"),
+        (true, true, 200, "b", "ok"),
+        (true, true, 404, "", "missing_commit"),
+        (true, false, 404, "", "unknown"),
+        (true, true, 200, "c", "unknown"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (mut t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" {
+                return response(200, json!({"id":17}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            assert_eq!(
+                e.uri,
+                format!("/api/v4/projects/17/repository/commits/{}", "b".repeat(40))
+            );
+            *seen.lock().unwrap() += 1;
+            response(
+                status,
+                if status == 404 {
+                    json!({"message":"404 Commit Not Found"})
+                } else {
+                    json!({"id":id.repeat(40)})
+                },
+            )
+        })
+        .await;
+        if feature {
+            t.result_features = vec![ProviderResultFeature::MissingCommit];
+        }
+        let mut op = commit_checks_op(None);
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], expected);
+        assert_eq!(*calls.lock().unwrap(), i32::from(pinned));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_vanished_pipeline_is_not_empty_or_missing_commit() {
+    let (mut t,task)=fake(GitProviderKind::Gitlab,|e|{
+   if e.uri=="/api/v4/projects/g%2Fp"{return response(200,json!({"id":17}));}
+   if e.uri.starts_with("/api/v4/projects/17/pipelines?"){return response(200,json!([{"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"failed"}]));}
+   assert!(e.uri.starts_with("/api/v4/projects/17/pipelines/11/jobs?"));
+   response(404,json!({"message":"404 Pipeline Not Found"}))
+ }).await;
+    t.result_features = vec![ProviderResultFeature::MissingCommit];
+    let mut op = commit_checks_op(None);
+    op["verifyEmptyCommit"] = json!(true);
+    assert_eq!(gl(&t, op).await.unwrap_err().class, "not_found");
+    task.abort();
+}
+
+#[tokio::test]
 async fn gitlab_commit_checks_choose_latest_pipeline_per_ref_and_source_and_current_job_ids() {
     for (job_id, job_status) in [(101, "running"), (102, "failed"), (103, "success")] {
         let (t, task) = fake(GitProviderKind::Gitlab, move |e| {

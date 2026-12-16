@@ -969,6 +969,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("readCommitChecks"),
+      verifyEmptyCommit: z.literal(true).optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),
@@ -1041,8 +1042,10 @@ export function repositoryHookCapability(op: ProviderOperation) {
   return undefined;
 }
 
+export const GITLAB_CI_EMPTY_PROOF = "gitlab-ci-empty-proof-v1";
 /** Shared by runtime preference and the last physical-socket check. */
 export function repositoryReadCapability(op: ProviderOperation) {
+  if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_EMPTY_PROOF;
   if (
     (op.type === "checkBranch" || op.type === "listRepoFiles") &&
     op.expectedRepositoryId !== undefined

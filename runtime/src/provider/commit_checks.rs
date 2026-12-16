@@ -212,13 +212,18 @@ impl<'a> Inventory<'a> {
     }
 }
 
-pub(super) async fn read(t: &Transport, sha: &str, pr: Option<u64>) -> Result<Value> {
+pub(super) async fn read(
+    t: &Transport,
+    sha: &str,
+    pr: Option<u64>,
+    verify_empty: bool,
+) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
-        GitProviderKind::Gitlab => read_gitlab(&mut inventory, &sha, pr).await,
+        GitProviderKind::Gitlab => read_gitlab(&mut inventory, &sha, pr, verify_empty).await,
     };
     match result {
         Ok(()) => Ok(inventory.finish()),
@@ -482,7 +487,12 @@ async fn read_github_jobs<'a>(
     Ok(())
 }
 
-async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Result<()> {
+async fn read_gitlab(
+    i: &mut Inventory<'_>,
+    sha: &str,
+    pr: Option<u64>,
+    verify_empty: bool,
+) -> Result<()> {
     let pipelines = i
         .pages(
             "/pipelines",
@@ -614,6 +624,31 @@ async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Resul
         }
         if let Some(settlement) = settlement {
             i.settlements.push(settlement);
+        }
+    }
+    // A SHA filter on pipelines does not prove that the commit exists.
+    if verify_empty && i.items.is_empty() {
+        let reply = i
+            .request(&format!("/repository/commits/{sha}"), &[])
+            .await?;
+        if reply.status.as_u16() == 404
+            && serde_json::from_slice::<Value>(&reply.bytes)
+                .ok()
+                .is_some_and(|body| body["message"] == "404 Commit Not Found")
+        {
+            if i.t
+                .result_features
+                .contains(&ProviderResultFeature::MissingCommit)
+            {
+                return Err(ProviderError::class(
+                    MISSING_COMMIT_CLASS,
+                    "commit not found",
+                ));
+            }
+            return Err(incomplete());
+        }
+        if reply.json()?["id"] != sha {
+            return Err(incomplete());
         }
     }
     Ok(())
