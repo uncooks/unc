@@ -6,6 +6,13 @@ import { forgePayloadSchema, forgeRemoteAuthoritySchema } from "./contracts";
 const id = z.string().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 
+export const forgeMutationDestinationSchema = z.strictObject({
+  projectId: id,
+  remoteId: id,
+  activationEpoch: id,
+});
+export type ForgeMutationDestination = z.infer<typeof forgeMutationDestinationSchema>;
+
 const candidateSchema = z.strictObject({
   subscriptionId: z.uuid(),
   projectId: id,

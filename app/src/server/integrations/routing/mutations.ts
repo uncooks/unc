@@ -14,6 +14,10 @@ import { integrationActorSchema } from "./actor-schema";
 import { routePassiveContextMutation } from "./passive-context";
 import { readMutationOrigin } from "./mutation-origin";
 import { readForgeRoutingSubject } from "../forge/remote-routing-owner";
+import {
+  forgeMutationDestinationSchema,
+  type ForgeMutationDestination,
+} from "../forge/remote-ingress-contracts";
 import { completeDeliveryMessage } from "./message-render";
 import { lockRoutingAccountPrefix } from "./access-fence";
 import { lockDecisionGroup } from "./decision-lock";
@@ -101,6 +105,59 @@ import { formatForAgent, render } from "./template-language/render";
 import { withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 
 type Subject = typeof integrationSubjects.$inferSelect;
+const provisionalMutationSchema = z.strictObject({
+  winningRevision: z.string(),
+  winningContent: z.record(z.string(), z.json()),
+  reopenAuthority: z.boolean(),
+  tombstone: z.boolean(),
+});
+type ProvisionalMutation = z.infer<typeof provisionalMutationSchema>;
+
+/** The current and alternate candidates share one canonical repository subject row. */
+function provisionalMutations(slot: Subject | undefined): ProvisionalMutation[] {
+  const { otherForgeMutations, ...winningContent } = slot?.winningContent ?? {};
+  const current = provisionalMutationSchema.safeParse({
+    winningContent,
+    winningRevision: slot?.winningRevision,
+    reopenAuthority: slot?.reopenAuthority,
+    tombstone: slot?.tombstone,
+  }).data;
+  const others = Array.isArray(otherForgeMutations)
+    ? otherForgeMutations.flatMap((entry) => {
+        const parsed = provisionalMutationSchema.safeParse(entry).data;
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  return (current ? [current, ...others] : others).filter(
+    (candidate) =>
+      forgeMutationDestinationSchema.safeParse(candidate.winningContent.stagingAuthority).success,
+  );
+}
+
+function sameMutationDestination(
+  candidate: ProvisionalMutation,
+  destination: ForgeMutationDestination,
+) {
+  const marker = forgeMutationDestinationSchema.safeParse(
+    candidate.winningContent.stagingAuthority,
+  ).data;
+  return (
+    marker?.projectId === destination.projectId &&
+    marker.remoteId === destination.remoteId &&
+    marker.activationEpoch === destination.activationEpoch
+  );
+}
+
+function retainOtherForgeMutations(
+  slot: Subject,
+  destination: ForgeMutationDestination,
+): JsonObject {
+  const otherForgeMutations = provisionalMutations(slot).filter(
+    (candidate) => !sameMutationDestination(candidate, destination),
+  );
+  return otherForgeMutations.length ? { otherForgeMutations } : {};
+}
+
 const stagedSenderSchema = integrationActorSchema;
 const stagedSourceSchema = z.object({
   stagedSender: stagedSenderSchema,
@@ -293,6 +350,17 @@ export async function checkStagedMutationAuthority(
 }
 
 /** A taskless Forge edit or retraction can affect only its exact frozen destination. */
+async function readOriginalForgeDestination(tx: Tx, original: InboxOccurrence, projectId?: string) {
+  const remote = remoteRoutingEvidence(original);
+  if (!remote) return undefined;
+  if (projectId === undefined) {
+    const owner = await readFrozenForgeOwner(tx, original);
+    if (owner && "refused" in owner) return undefined;
+    projectId = owner?.task.projectId ?? remote.routing.createProjectId ?? undefined;
+  }
+  return projectId ? frozenForgeDestination(remote, projectId) : undefined;
+}
+
 async function checkStagedOriginalDestination(
   tx: Tx,
   original: InboxOccurrence,
@@ -300,19 +368,13 @@ async function checkStagedOriginalDestination(
   authority: JsonValue | null,
   projectId?: string,
 ): Promise<boolean> {
-  const remote = remoteRoutingEvidence(original);
-  if (remote) {
-    if (projectId === undefined) {
-      const owner = await readFrozenForgeOwner(tx, original);
-      if (owner && "refused" in owner) return false;
-      projectId = owner?.task.projectId ?? remote.routing.createProjectId ?? undefined;
-    }
-    if (!projectId) return false;
+  if (remoteRoutingEvidence(original)) {
+    const destination = await readOriginalForgeDestination(tx, original, projectId);
+    if (!destination) return false;
+    projectId = destination.anchor.projectId;
     const stagedRemote = remoteRoutingEvidence(staged);
-    const destination = frozenForgeDestination(remote, projectId);
     const stagedDestination = stagedRemote && frozenForgeDestination(stagedRemote, projectId);
     if (
-      !destination ||
       !stagedDestination ||
       stagedDestination.anchor.remoteId !== destination.anchor.remoteId ||
       stagedDestination.activationEpoch !== destination.activationEpoch
@@ -365,13 +427,41 @@ export async function readOriginalSubjectProjection(
   let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
   if (provisional) {
     // A provisional original cannot lend its recipient-specific parse or revoke
-    // another attempt's reopen authority. Only an accepted edit is shared here.
-    slot.canonicalDeliveryId = null;
-    if (!slot.tombstone && slot.winningContent?.stagedSender === undefined) {
-      slot.winningRevision = original.subjectRevision;
-      slot.winningContent = content(original);
-      slot.reopenAuthority = original.reopenAuthority;
+    // another attempt's authority. Project only this destination's accepted mutation.
+    const candidates = provisionalMutations(subject);
+    const destination = candidates.length
+      ? await readOriginalForgeDestination(tx, original, projectId)
+      : undefined;
+    if (destination) projectId = destination.anchor.projectId;
+    const selected =
+      destination &&
+      candidates.find((candidate) =>
+        sameMutationDestination(candidate, {
+          ...destination.anchor,
+          activationEpoch: destination.activationEpoch,
+        }),
+      );
+    const retainedIdentityRetraction =
+      subject.tombstone &&
+      subject.handoff === "awaiting_identity" &&
+      subject.canonicalDeliveryId === deliveryId &&
+      subject.winningContent?.stagedSender === undefined;
+    if (selected) {
+      slot = {
+        ...slot,
+        ...selected,
+        reopenAuthority: selected.reopenAuthority && original.reopenAuthority,
+      };
+    } else if (!retainedIdentityRetraction) {
+      slot = {
+        ...slot,
+        winningRevision: original.subjectRevision,
+        winningContent: content(original),
+        reopenAuthority: original.reopenAuthority,
+        tombstone: false,
+      };
     }
+    slot.canonicalDeliveryId = null;
   }
   const passive = subjectChannelContext(subject);
   if (
@@ -456,6 +546,7 @@ export async function readOriginalSubjectProjection(
         ...slot,
         winningRevision: original.subjectRevision,
         winningContent: content(original),
+        ...(provisional ? { reopenAuthority: original.reopenAuthority } : {}),
         tombstone: false,
       };
       staged = null;
@@ -746,6 +837,8 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
       .from(integrationInboxDeliveries)
       .where(eq(integrationInboxDeliveries.id, originalId));
     if (originalSnapshot?.identityKey) {
+      const selected = originalSnapshot.destinationProjectId ?? originalSnapshot.createProjectId;
+      if (remoteRoutingEvidence(inbox) && selected !== delivery.createProjectId) return false;
       await db.transaction(async (tx) => {
         await prepareForgeRoutingWinner(tx, inbox, delivery);
         const staging = inbox.isDelete
@@ -782,8 +875,22 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         const slot = await readSubject(tx, inbox);
         if (slot?.canonicalDeliveryId !== originalId || slot.handoff !== "awaiting_identity")
           throw new RoutingRetry("subject_changed");
+        const heldDestination =
+          origin && remoteRoutingEvidence(inbox)
+            ? await readOriginalForgeDestination(tx, source, origin)
+            : undefined;
+        const marker = heldDestination && {
+          projectId: heldDestination.anchor.projectId,
+          remoteId: heldDestination.anchor.remoteId,
+          activationEpoch: heldDestination.activationEpoch,
+        };
+        const prior = marker
+          ? provisionalMutations(slot).find((candidate) =>
+              sameMutationDestination(candidate, marker),
+            )
+          : slot;
         if (retired) {
-          if (!slot.tombstone) throw new RoutingRetry("subject_changed");
+          if (!prior?.tombstone) throw new RoutingRetry("subject_changed");
           await settleRoutingDelivery(tx, live, "ignored", "deleted_before_identity", {
             destinationProjectId: origin,
             canonicalDeliveryId: originalId,
@@ -793,8 +900,9 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
         if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
         if (
-          slot.winningRevision !== null &&
-          type.compareSubjectRevision(inbox.subjectRevision ?? "", slot.winningRevision) <= 0
+          prior?.winningRevision !== null &&
+          prior?.winningRevision !== undefined &&
+          type.compareSubjectRevision(inbox.subjectRevision ?? "", prior.winningRevision) <= 0
         ) {
           await settleRoutingDelivery(tx, live, "ignored", "stale_revision");
           return;
@@ -813,9 +921,15 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
                     stagedType: inbox.eventType,
                   }
                 : {}),
+              ...(marker
+                ? {
+                    ...(inbox.isDelete ? { stagingAuthority: marker } : {}),
+                    ...retainOtherForgeMutations(slot, marker),
+                  }
+                : {}),
             },
             tombstone: inbox.isDelete,
-            reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
+            reopenAuthority: (prior?.reopenAuthority ?? true) && inbox.reopenAuthority,
             updatedAt: dbNow(),
           })
           .where(subjectWhere(inbox, slot));
@@ -1019,12 +1133,21 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (!sameSlot(slot)) throw new RoutingRetry("subject_changed");
     const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
     if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
+    const stagedDestination =
+      remoteRoutingEvidence(inbox) && !owner
+        ? forgeMutationDestinationSchema.safeParse(stagingAuthority).data
+        : undefined;
+    const priorMutation = stagedDestination
+      ? provisionalMutations(slot).find((candidate) =>
+          sameMutationDestination(candidate, stagedDestination),
+        )
+      : slot;
     if (
-      slot?.winningRevision !== null &&
-      slot?.winningRevision !== undefined &&
-      type.compareSubjectRevision(inbox.subjectRevision ?? "", slot.winningRevision) <= 0
+      priorMutation?.winningRevision !== null &&
+      priorMutation?.winningRevision !== undefined &&
+      type.compareSubjectRevision(inbox.subjectRevision ?? "", priorMutation.winningRevision) <= 0
     ) {
-      await settleRoutingDelivery(tx, live, "ignored", "stale_revision", { taskId: slot.taskId });
+      await settleRoutingDelivery(tx, live, "ignored", "stale_revision", { taskId: slot?.taskId });
       return;
     }
     if (owner) {
@@ -1059,20 +1182,20 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     }
     if (!slot) throw new RoutingRetry("subject_changed");
     if (owner && !sourceAuthorization) throw new RoutingRetry("subject_changed");
-    const previousChannelContext = subjectPreviousChannelContext(slot);
+    const previousChannelContext = stagedDestination ? null : subjectPreviousChannelContext(slot);
     await tx
       .update(integrationSubjects)
       .set({
-        reopenAuthority: slot.reopenAuthority && inbox.reopenAuthority,
+        reopenAuthority: (priorMutation?.reopenAuthority ?? true) && inbox.reopenAuthority,
         winningRevision: inbox.subjectRevision,
         winningContent: {
           ...content(inbox),
           ...(!inbox.isDelete && previousChannelContext
             ? { previousChannelContext: { ...previousChannelContext } }
             : {}),
-          ...(slot.winningContent?.wakeBotInput === true ? { wakeBotInput: true } : {}),
-          ...(slot.winningContent?.routingBasis
-            ? { routingBasis: slot.winningContent.routingBasis }
+          ...(priorMutation?.winningContent?.wakeBotInput === true ? { wakeBotInput: true } : {}),
+          ...(priorMutation?.winningContent?.routingBasis
+            ? { routingBasis: priorMutation.winningContent.routingBasis }
             : {}),
           stagedSender: {
             ...inbox.actor,
@@ -1081,8 +1204,9 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           stagedAccessTarget: { ...inbox.accessTarget },
           stagedType: inbox.eventType,
           ...(stagingAuthority ? { stagingAuthority } : {}),
-          materializedOriginal: slot.winningContent?.materializedOriginal === true,
-          correction: slot.winningContent?.correction === true,
+          materializedOriginal: priorMutation?.winningContent?.materializedOriginal === true,
+          correction: priorMutation?.winningContent?.correction === true,
+          ...(stagedDestination ? retainOtherForgeMutations(slot, stagedDestination) : {}),
         },
         tombstone: inbox.isDelete,
         updatedAt: dbNow(),
