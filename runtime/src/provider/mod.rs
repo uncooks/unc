@@ -23,6 +23,18 @@ use transport::{ProviderError, Transport};
 
 pub(crate) const HOOK_CALLBACK_MISMATCH: &str = "HOOK_CALLBACK_MISMATCH";
 
+fn verify_branch(reply: transport::Reply, branch: &str, commit_key: &str) -> transport::Result<()> {
+    if reply.truncated {
+        return Err(ProviderError::invalid("incomplete branch response"));
+    }
+    let data = reply.json()?;
+    if data["name"] != branch {
+        return Err(ProviderError::invalid("unexpected branch name"));
+    }
+    branch_source_commit(&data["commit"], commit_key)?;
+    Ok(())
+}
+
 fn hook_callback_mismatch() -> ProviderError {
     // Keep an internal discriminator so a provider error body cannot forge the marker.
     ProviderError::class(HOOK_CALLBACK_MISMATCH, HOOK_CALLBACK_MISMATCH)
