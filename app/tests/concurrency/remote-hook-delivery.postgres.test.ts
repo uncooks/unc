@@ -3020,48 +3020,65 @@ describePostgres("remote webhook transport", () => {
       return must(added[0], id);
     }
 
-    it.each(["late", "existing", "control", "deleted", "edited"])(
-      "projects signed changes at an eligible conversation owner (%s)",
-      async (mode) => {
-        const ra = await remote("a", "ra", "shared");
-        const rb = await remote("b", "rb", "shared");
-        await installApp(["a", "b"]);
-        const a = await activate(ra);
-        const b = await activate(rb);
-        const create = async () => {
-          const root = await directAttempt(b, "root", comment(55, 500, "@unc b implement root"));
-          await settleDestinationCopy(root.id, first.db, "created", null);
-        };
-        if (mode === "existing") await create();
-        const raw = comment(55, 501, "@unc a implement followup");
-        const original = await directAttempt(a, "second", raw);
-        const [inbox] = await first.db
-          .select()
-          .from(integrationInbox)
-          .where(eq(integrationInbox.id, original.inboxId));
-        const evidence = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
-        expect(evidence.routing.destinations.map((d) => d.anchor.projectId)).toContain("b");
-        const beforeOwner = mode === "deleted" || mode === "edited";
-        if (mode !== "existing") {
-          expect(original.createProjectId).toBe("a");
-          if (!beforeOwner) await create();
-        }
-        const edited = mode === "edited";
-        const change = {
-          ...raw,
-          action: edited ? "edited" : "deleted",
-          ...(edited ? { changes: { body: { from: "@unc a implement followup" } } } : {}),
-          comment: {
-            id: 501,
-            body: edited ? "@unc a implement revised" : "@unc a implement followup",
-            updated_at: "2026-10-20T10:01:00.000Z",
-            user: actor,
-          },
-        };
-        if (mode !== "control") {
-          const mutation = await directAttempt(a, "mutation", change);
-          const projectId = beforeOwner ? "a" : "b";
-          expect(mutation.createProjectId).toBe(projectId);
+    it.each([
+      ["existing owner", "deleted"],
+      ["existing owner", "edited"],
+      ["before mutation admission", "deleted"],
+      ["before mutation admission", "edited"],
+      ["before mutation processing", "deleted"],
+      ["before mutation processing", "edited"],
+      ["after mutation processing", "deleted"],
+      ["after mutation processing", "edited"],
+      ["before mutation admission", "control"],
+      ["separate grant", "deleted"],
+      ["separate grant", "edited"],
+    ] as const)("projects signed changes when B wins (%s, %s)", async (timing, action) => {
+      const separate = timing === "separate grant";
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(separate ? ["a"] : ["a", "b"]);
+      if (separate) await installPat(rb);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      const create = async () => {
+        const root = await directAttempt(b, "root", comment(55, 500, "@unc b implement root"));
+        await settleDestinationCopy(root.id, first.db, "created", null);
+      };
+      if (timing === "existing owner") await create();
+      const raw = comment(55, 501, "@unc a implement followup");
+      const original = await directAttempt(a, "second", raw);
+      const [inbox] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, original.inboxId));
+      const evidence = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+      expect(evidence.routing.destinations.some((d) => d.anchor.projectId === "b")).toBe(!separate);
+      if (timing !== "existing owner") expect(original.createProjectId).toBe("a");
+      if (timing === "before mutation admission") await create();
+      const edited = action === "edited";
+      const change = {
+        ...raw,
+        action,
+        ...(edited ? { changes: { body: { from: "@unc a implement followup" } } } : {}),
+        comment: {
+          id: 501,
+          body: edited ? "@unc a implement revised" : "@unc a implement followup",
+          updated_at: "2026-10-20T10:01:00.000Z",
+          user: actor,
+        },
+      };
+      if (action !== "control") {
+        const mutation = await directAttempt(a, "mutation", change);
+        const alreadyOwned = timing === "existing owner" || timing === "before mutation admission";
+        const projectId = alreadyOwned ? "b" : "a";
+        expect(mutation.createProjectId).toBe(projectId);
+        if (timing === "before mutation processing" || separate) await create();
+        if (separate) {
+          await settleDestinationCopy(mutation.id, first.db, "refused", "owner_unauthorized");
+          expect(
+            (await first.db.select().from(integrationSubjects)).filter((s) => !s.taskId),
+          ).toEqual([]);
+        } else {
           await settleDestinationCopy(
             mutation.id,
             first.db,
@@ -3075,24 +3092,25 @@ describePostgres("remote webhook transport", () => {
             winningContent: { stagingAuthority: { projectId } },
           });
         }
-        if (beforeOwner) await create();
-        if (mode !== "control" && !edited)
-          await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
-        else await processStagedForgeDelivery(first.db, original.id);
-        if (beforeOwner) {
-          expect((await signedDirect(a, "mutation", change)).status).toBe(200);
-          expect((await signedDirect(a, "second", raw)).status).toBe(200);
-          await processPending();
-          expect(await deliveries()).toHaveLength(3);
-        }
-        const mail = await first.db.select().from(taskInputMailbox);
-        if (mode === "control" || edited) {
-          expect(mail).toMatchObject([{ deliveryId: original.id }]);
-          expect(mail[0]?.payload).toContain(edited ? "implement revised" : "implement followup");
-        } else expect(mail).toEqual([]);
-        expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
-      },
-    );
+        if (timing === "after mutation processing") await create();
+      }
+      if (separate)
+        await settleDestinationCopy(original.id, first.db, "refused", "owner_unauthorized");
+      else if (action === "deleted")
+        await settleDestinationCopy(original.id, first.db, "ignored", "tombstoned");
+      else await settleDestinationCopy(original.id, first.db, "followup", null);
+      if (action !== "control")
+        expect((await signedDirect(a, "mutation", change)).status).toBe(200);
+      expect((await signedDirect(a, "second", raw)).status).toBe(200);
+      await processPending();
+      expect(await deliveries()).toHaveLength(action === "control" ? 2 : 3);
+      const mail = await first.db.select().from(taskInputMailbox);
+      if (!separate && action !== "deleted") {
+        expect(mail).toMatchObject([{ deliveryId: original.id }]);
+        expect(mail[0]?.payload).toContain(edited ? "implement revised" : "implement followup");
+      } else expect(mail).toEqual([]);
+      expect(await first.db.select().from(tasks)).toMatchObject([{ projectId: "b" }]);
+    });
 
     function destinationCopies(b: Remote) {
       return async (projectId: "a" | "b", key: string, payload: JsonObject) => {
@@ -3109,7 +3127,7 @@ describePostgres("remote webhook transport", () => {
     async function settleDestinationCopy(
       id: string,
       db: AppDb,
-      decision: "followup" | "ignored" | "created" | "deduped",
+      decision: "followup" | "ignored" | "created" | "deduped" | "refused",
       reason: string | null,
     ) {
       await processStagedForgeDelivery(db, id);

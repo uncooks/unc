@@ -1059,23 +1059,25 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     slot?.canonicalDeliveryId === snapshot?.canonicalDeliveryId;
   const result = await db.transaction(async (tx) => {
     await prepareForgeRoutingWinner(tx, inbox, delivery);
-    if (remoteRoutingEvidence(inbox)) {
+    const remote = remoteRoutingEvidence(inbox);
+    if (remote) {
       if (!sameSlot(await readSubject(tx, inbox))) throw new RoutingRetry("subject_changed");
       const origin = await readMutationOrigin(tx, inbox);
       if (origin && origin !== delivery.createProjectId) throw new RoutingRefusal("owner_changed");
+      const canonical = await readFrozenForgeOwner(tx, inbox);
+      if (canonical && "refused" in canonical) throw new RoutingRefusal(canonical.refused);
+      if (owner) {
+        if (canonical?.taskId !== owner.id || canonical.task.projectId !== delivery.createProjectId)
+          throw new RoutingRefusal("owner_changed");
+      } else if (canonical && canonical.task.projectId !== delivery.createProjectId) {
+        // A conversation can acquire an owner while the mutation waits. Recheck
+        // that owner, but stage at the frozen attachment until the comment routes.
+        const access = await checkFrozenForgeDestination(tx, remote, {
+          projectId: canonical.task.projectId,
+        });
+        if ("refused" in access) throw new RoutingRefusal(access.refused);
+      }
     }
-    const canonical = await readFrozenForgeOwner(tx, inbox);
-    if (
-      remoteRoutingEvidence(inbox) &&
-      ((canonical && "refused" in canonical) ||
-        // Conversation ownership selects the provisional destination; only a
-        // committed comment subject authorizes a mutation of the task itself.
-        (owner && canonical?.taskId !== owner.id) ||
-        (canonical && canonical.task.projectId !== delivery.createProjectId))
-    )
-      throw new RoutingRefusal(
-        canonical && "refused" in canonical ? canonical.refused : "owner_changed",
-      );
     if (owner && !inbox.isDelete)
       await prepareRoutingHumanDocumentRefParticipants(tx, [
         {
@@ -1181,14 +1183,14 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     let slot = await readSubject(tx, inbox);
     const origin = await readMutationOrigin(tx, inbox);
     if (origin && origin !== delivery.createProjectId) {
-      if (remoteRoutingEvidence(inbox)) throw new RoutingRefusal("owner_changed");
+      if (remote) throw new RoutingRefusal("owner_changed");
       throw new RoutingRetry("subject_changed");
     }
     if (!sameSlot(slot)) throw new RoutingRetry("subject_changed");
     const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
     if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
     const stagedDestination =
-      remoteRoutingEvidence(inbox) && !owner
+      remote && !owner
         ? forgeMutationDestinationSchema.safeParse(stagingAuthority).data
         : undefined;
     const priorMutation = stagedDestination
@@ -1396,7 +1398,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
             notificationId: null,
           });
         await tx.delete(taskInputMailbox).where(eq(taskInputMailbox.id, mailbox.id));
-        if (!remoteRoutingEvidence(inbox)) wakeDueWorkJobs(["integration-mailbox-drain"]);
+        if (!remote) wakeDueWorkJobs(["integration-mailbox-drain"]);
         await tx
           .update(integrationSubjects)
           .set({ mailboxEntryId: null })
