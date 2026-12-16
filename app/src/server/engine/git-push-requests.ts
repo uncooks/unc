@@ -535,9 +535,14 @@ async function checkoutOwnerMatches(
 
 function sameSshExecution(a: SshPushExecution, b: SshPushExecution): boolean {
   return (
+    sameCheckoutGeneration(a, b) && a.expectedSpawnIncarnationId === b.expectedSpawnIncarnationId
+  );
+}
+
+function sameCheckoutGeneration(a: SshPushExecution, b: SshPushExecution): boolean {
+  return (
     a.worktreePath === b.worktreePath &&
     a.expectedExecutionGeneration === b.expectedExecutionGeneration &&
-    a.expectedSpawnIncarnationId === b.expectedSpawnIncarnationId &&
     a.verifiedOwner.provider === b.verifiedOwner.provider &&
     a.verifiedOwner.forgeOrigin === b.verifiedOwner.forgeOrigin &&
     a.verifiedOwner.repositoryId === b.verifiedOwner.repositoryId
@@ -1494,10 +1499,14 @@ async function driveGitPushInner(
       .limit(1);
     if (prior) {
       const witness = pinnedFence(prior);
+      // A Result spans same-generation resumes. Each reservation independently
+      // fences its exact incarnation at count, dispatch, renewal and landing.
+      const checkoutMatches =
+        row.origin === "publication" ? sameCheckoutGeneration : sameSshExecution;
       if (
         !witness ||
         witness.actorId !== pin.actorId ||
-        !sameSshExecution(witness.checkout, pin.checkout) ||
+        !checkoutMatches(witness.checkout, pin.checkout) ||
         !isDeepStrictEqual(witness.generation, pin.generation) ||
         !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
       )

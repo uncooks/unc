@@ -2309,6 +2309,8 @@ describe("exact Result publication outbox", () => {
     "original-first",
     "newer",
     "direct-newer",
+    "direct-resume",
+    "manual-resume",
     "ssh",
     "refund",
     "resume",
@@ -2511,6 +2513,8 @@ describe("exact Result publication outbox", () => {
             "original-first",
             "newer",
             "direct-newer",
+            "direct-resume",
+            "manual-resume",
             "ssh",
           ].includes(mode)
         ) {
@@ -2524,7 +2528,7 @@ describe("exact Result publication outbox", () => {
           };
           const manualSha = mode === "different" ? "e".repeat(40) : headSha;
           let recoveryId: string | undefined;
-          if (mode === "direct-newer") {
+          if (mode === "direct-newer" || mode === "direct-resume") {
             expect((await settleGitPush(db, oldReport)).settled).toBe(true);
           } else {
             await db
@@ -2590,8 +2594,16 @@ describe("exact Result publication outbox", () => {
             ).toBe(true);
             if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
           }
-          const superseded = mode === "newer" || mode === "direct-newer";
-          if (superseded) {
+          const resumed = mode === "direct-resume" || mode === "manual-resume";
+          const newerPush = mode === "newer" || mode === "direct-newer";
+          const superseded = resumed || newerPush;
+          if (resumed) {
+            await db
+              .update(agents)
+              .set({ turnIncarnationId: incarnation })
+              .where(eq(agents.id, seeded.coordinator.id));
+          }
+          if (newerPush) {
             await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, taskId));
             const next = await startCoordinatorPush(db, { taskId, origin: "auto" });
             if (!next.started) throw new Error(next.reason);
@@ -2628,7 +2640,8 @@ describe("exact Result publication outbox", () => {
             state: "failed",
             retryable: true,
           });
-          expect(sendRuntimeCommand).toHaveBeenCalledTimes(mode === "newer" ? 3 : 2);
+          const starts = 1 + Number(!!recoveryId) + Number(newerPush);
+          expect(sendRuntimeCommand).toHaveBeenCalledTimes(starts);
           expect(await retryResultPublication(db, input)).toMatchObject({ status: "queued" });
           if (superseded) {
             await runPublication(db, taskId);
@@ -2646,13 +2659,17 @@ describe("exact Result publication outbox", () => {
             expect(retried).toMatchObject({
               state: "running",
               sendAttempts: 1,
-              expectedRemoteHeadSha: "c".repeat(40),
+              expectedRemoteHeadSha: newerPush ? "c".repeat(40) : headSha,
+              credentialIdentity: row.credentialIdentity,
             });
-            expect(sendRuntimeCommand).toHaveBeenCalledTimes(mode === "newer" ? 4 : 3);
+            expect(sendRuntimeCommand).toHaveBeenCalledTimes(starts + 1);
             expect(vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[1]).toMatchObject({
               type: "GitPush",
               pushId: retried?.id,
-              pinned: { sourceSha: headSha },
+              pinned: {
+                sourceSha: headSha,
+                ...(resumed ? { expectedSpawnIncarnationId: incarnation } : {}),
+              },
             });
             expect(await db.select().from(externalFailureBlockedWork)).toEqual(links);
             return;

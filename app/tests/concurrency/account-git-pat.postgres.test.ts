@@ -1359,7 +1359,7 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it.each(["generation", "revoke", "signed", "conflict", "link"])(
+  it.each(["generation", "incarnation", "revoke", "signed", "conflict", "link"])(
     "pinned token blocks %s after count",
     async (change) => {
       const f = await pinnedFixture();
@@ -1371,6 +1371,11 @@ describePostgres("SSH final permission against repository replacement and signed
           await seedTestUserCredentialFence(writer.db, f.userId);
           await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
         }
+        if (change === "incarnation")
+          await writer.db
+            .update(agents)
+            .set({ turnIncarnationId: randomUUID() })
+            .where(eq(agents.id, f.coordinator.id));
         if (change === "generation")
           await writer.db
             .update(agents)
