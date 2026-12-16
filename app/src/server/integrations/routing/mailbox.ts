@@ -1021,7 +1021,7 @@ export async function appendMachineInput(
     coordinator.wireName,
     notificationId,
   );
-  if (!inserted.row) throw new RoutingRetry("machine_input_collision");
+  if (!inserted.row) throw new RoutingRetry("mailbox_input_conflict");
   if (first)
     await tx
       .update(taskInputMailbox)
