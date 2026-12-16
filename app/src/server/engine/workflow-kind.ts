@@ -1,3 +1,7 @@
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
 import { TRPCError } from "@trpc/server";
 import { and, count, eq, isNull, ne, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -7,7 +11,6 @@ import {
   integrationInboxDeliveries,
   projectIntegrations,
   projectLinks,
-  projects,
   tasks,
   workflows,
   type TaskKind,
@@ -124,12 +127,16 @@ export async function countChildPoliciesBlockingWorkflowKindChange(
   const nextKind = resolveTaskKindForWorkflow(nextFlags);
   if (nextKind === "regular") return 0;
   const [workflow] = await db
-    .select({ projectId: workflows.projectId, repoUrl: projects.repoUrl })
+    .select({ projectId: workflows.projectId })
     .from(workflows)
-    .innerJoin(projects, eq(projects.id, workflows.projectId))
     .where(eq(workflows.id, workflowId))
     .limit(1);
-  const collabBlocks = nextKind !== "goal" || workflow?.repoUrl === null;
+  const collabBlocks =
+    nextKind !== "goal" ||
+    !workflow ||
+    !(await projectRepositoryMetadata(db, [workflow.projectId], mountedMetadataMode)).get(
+      workflow.projectId,
+    )?.hasRepository;
   const childKeyPattern = `${workflowId}:%`;
   const rows = await db
     .select({ n: count() })

@@ -1,3 +1,10 @@
+import * as remoteConnection from "@/server/git/remote-connection";
+import {
+  projectRepositoryMetadata,
+  defaultRepositoryConnections,
+} from "@/server/git/project-repository-metadata";
+import { projectRouter } from "@/server/trpc/routers/project";
+import { playbookRouter } from "@/server/trpc/routers/playbook";
 import { createHash, createHmac } from "node:crypto";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
@@ -444,6 +451,171 @@ describePostgres("project remote storage", () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.destroy();
+  });
+
+  async function metadataFixture(session: PostgresSession) {
+    await first.db
+      .insert(users)
+      .values({ id: "reader", name: "Reader", email: "reader@example.test" });
+    await first.db.insert(members).values({
+      id: "member",
+      userId: "reader",
+      organizationId: owner.accountId,
+      role: "member",
+      createdAt: new Date(),
+    });
+    const remote = await first.db.transaction((tx) => insertProjectRemote(tx, repo));
+    const ctx = { db: session.db, session: { user: { id: "reader" }, session: {} } } as never;
+    return {
+      remote,
+      browser: projectRouter.createCaller(ctx),
+      library: playbookRouter.createCaller(ctx),
+    };
+  }
+
+  it("rechecks playbook eligibility after waiting for last removal", async () => {
+    const installer = await env.session("installer");
+    const { remote, library } = await metadataFixture(installer);
+    await first.db
+      .update(projects)
+      .set({ repoUrl: repo.repoUrl, defaultBranch: "main", gitProvider: "github" })
+      .where(eq(projects.id, owner.projectId));
+    const { operation } = await first.db.transaction(async (tx) => {
+      await retireProjectRemote(tx, remote, "retiring");
+      await retireProjectRemote(tx, remote, "retired");
+      const operation = library.install({ projectId: owner.projectId, playbookId: "solo" });
+      expect(await env.waitUntilBlocked(installer, { operation })).toContain(first.pid);
+      return { operation };
+    });
+    await expect(operation).rejects.toThrow("needs a repository");
+    expect(await first.query("select id from workflows union all select id from roles")).toEqual(
+      [],
+    );
+  });
+
+  it("holds install membership through role writes", async () => {
+    const installer = await env.session("installer");
+    const revoker = await env.session("revoker");
+    const { library } = await metadataFixture(installer);
+    await first.query(
+      "insert into roles(id,project_id,name,description,system_prompt,agent) values ('role','one','role','','','{}')",
+    );
+    const { operation, revoke } = await first.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from roles for update`);
+      const operation = library.install({ projectId: owner.projectId, playbookId: "solo" });
+      expect(await env.waitUntilBlocked(installer, { operation })).toContain(first.pid);
+      const revoke = revoker.db.delete(members).where(eq(members.id, "member")).execute();
+      expect(await env.waitUntilBlocked(revoker, { operation: revoke })).toContain(installer.pid);
+      return { operation, revoke };
+    });
+    await expect(operation).resolves.toEqual({ installed: ["solo"] });
+    await revoke;
+    await expect(library.listForProject({ projectId: owner.projectId })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("keeps the default and readiness in one snapshot and blocks conflicting identity despite healthy coverage", async () => {
+    const reader = await env.session("reader");
+    const { browser, remote, library } = await metadataFixture(reader);
+    const { db } = first;
+    const pat = await seedGithubPat([
+      {
+        repoUrl: remote.repoUrl,
+        repoUrlKey: remote.repoUrlKey,
+        forgeRepoId: repo.forgeRepoId,
+        verifiedAt: new Date().toISOString(),
+      },
+    ]);
+    await db.insert(accountIntegrationProjects).values({ ...owner, accountIntegrationId: pat.id });
+    const get = () => browser.get({ id: owner.projectId });
+    async function check(conflict: boolean) {
+      const views = [
+        await get(),
+        ...(await browser.list()),
+        ...(await browser.listForAccount({ accountId: owner.accountId })),
+      ].filter((v) => v.id === owner.projectId);
+      expect(views).toHaveLength(3);
+      for (const row of views) {
+        expect(row).toMatchObject({
+          repoUrl: remote.repoUrl,
+          defaultBranch: remote.defaultBranch,
+          connection: { kind: "pat", ready: !conflict },
+        });
+        expect(row.connection?.problems.map((p) => p.code)).toEqual(
+          conflict ? ["repository_identity_conflict"] : [],
+        );
+        if (conflict)
+          expect(row.connection?.problems[0]?.message).toMatch(
+            /restore the original repository.*reverify/,
+          );
+        expect(JSON.stringify(row)).not.toMatch(
+          /github-token|ciphertext|verifiedSecret|coverageFence|sshReady|webhookSecret|repositoryConflictRevision|add a .*token/i,
+        );
+      }
+    }
+    await check(false);
+    const sibling = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...other, defaultBranch: "trunk" }),
+    );
+    await db.transaction((tx) => setDefaultProjectRemote(tx, sibling));
+    expect(await get()).toMatchObject({
+      repoUrl: sibling.repoUrl,
+      defaultBranch: "trunk",
+      connection: { ready: false },
+    });
+    expect((await browser.list()).find((row) => row.id === owner.projectId)).toMatchObject({
+      repoUrl: sibling.repoUrl,
+      connection: { ready: false },
+    });
+    await db.transaction((tx) => setDefaultProjectRemote(tx, remote));
+    await recordRepositoryObservations(db, owner.accountId, [
+      { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
+    ]);
+    await check(true);
+    const meta = await projectRepositoryMetadata(db, [owner.projectId], "remote-only");
+    expect((await defaultRepositoryConnections(db, meta)).get(owner.projectId)).toMatchObject({
+      ready: false,
+      sshReady: false,
+    });
+    expect(
+      (await library.listForProject({ projectId: owner.projectId })).some((p) => p.id === "solo"),
+    ).toBe(true);
+    await db
+      .update(projectGitRemotes)
+      .set({ repositoryConflictRevision: null })
+      .where(eq(projectGitRemotes.id, remote.id));
+    await check(false);
+
+    const resolve = remoteConnection.remoteConnections;
+    const spy = vi
+      .spyOn(remoteConnection, "remoteConnections")
+      .mockImplementationOnce(async (...args) => {
+        await db.transaction(async (tx) => {
+          await tx
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "next" })
+            .where(eq(projectGitRemotes.id, remote.id));
+          await tx.insert(remoteBranchRules).values({
+            projectId: owner.projectId,
+            remoteId: remote.id,
+            forgeRepoId: repo.forgeRepoId,
+            branch: "next",
+            requiresSignedCommits: true,
+            checkedAt: new Date(),
+          });
+        });
+        return resolve(...args);
+      });
+    try {
+      expect(await get()).toMatchObject({
+        defaultBranch: remote.defaultBranch,
+        connection: { ready: true },
+      });
+      expect(await get()).toMatchObject({ defaultBranch: "next", connection: { ready: false } });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("latches exact authenticated observations without grants and preserves frozen identity", async () => {
