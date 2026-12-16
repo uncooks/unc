@@ -73,10 +73,16 @@ const CHANGED_FILES = [
   },
 ];
 
-/** Open the commit drawer from its transcript row. */
-async function openCommitDrawer(page: Page): Promise<void> {
+/**
+ * Open the commit drawer from its transcript row. The transcript is windowed:
+ * scroll to its top until the row mounts.
+ */
+async function openCommitDrawer(
+  page: Page,
+  message = "feat: e2e commit under review",
+): Promise<void> {
   const viewport = page.locator('.chat-transcript-scroll [data-slot="scroll-area-viewport"]');
-  const commit = page.getByText("feat: e2e commit under review", { exact: false }).first();
+  const commit = page.getByText(message, { exact: false }).first();
   await expect
     .poll(async () => {
       await viewport.evaluate((element) => {
@@ -1729,10 +1735,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit past the size cap", { exact: false }).first().click();
-    await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
-      timeout: 20_000,
-    });
+    await openCommitDrawer(page, "feat: e2e commit past the size cap");
     await enterReview(page);
 
     // The file list survived the cap, so the tree is real.
@@ -1750,10 +1753,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit with a large file", { exact: false }).first().click();
-    await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
-      timeout: 20_000,
-    });
+    await openCommitDrawer(page, "feat: e2e commit with a large file");
     await enterReview(page);
 
     const pane = page.getByTestId("diff-content-padding");
