@@ -1,5 +1,4 @@
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
-import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { appRouter } from "@/server/trpc/router";
 import * as appSync from "@/server/git/github-app/installation-sync";
 import { setGitlabHostOpsForTests } from "@/server/git/gitlab-bot/host-ops";
@@ -239,7 +238,11 @@ import {
   type PostgresSession,
 } from "../helpers/postgres";
 import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../helpers/secrets";
-import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
+import {
+  createFakeGithubApp,
+  FAKE_GITHUB_APP_CREDENTIALS,
+  stubFakeGithubAppEnv,
+} from "../helpers/fake-github-app";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
