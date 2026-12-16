@@ -1,4 +1,7 @@
-import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
+import {
+  executionFetchCredentialWitnessSchema,
+  remoteAnchorSchema,
+} from "@/server/git/remote-credential-contract";
 import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import {
   assertExecutionCredentialFences,
@@ -28,7 +31,6 @@ import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   lockRemoteCoverage,
   finishRemoteFence,
-  remoteAnchorSchema,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
 import { assertCoverageFence } from "@/server/git/connection";
