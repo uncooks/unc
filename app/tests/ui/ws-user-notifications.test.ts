@@ -116,7 +116,7 @@ async function retainAfterCleanup(
     runtimeId,
     executionGeneration: 2,
     turnIncarnationId: crypto.randomUUID(),
-    worktreePath: `/repos/agents/${agentId}/worktree`,
+    worktreePath: `/repos/worktrees/github.com-o-r/${agentId}`,
     sessionId: `session-${agentId}`,
   };
   await seedVerifiedGitCoordinator(db, f);
