@@ -99,6 +99,7 @@ import {
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
+  type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
 import { setTestDb } from "@/server/db/client";
 import { eq, sql } from "drizzle-orm";
@@ -1515,6 +1516,18 @@ describePostgres("project remote storage", () => {
       expect(await action()).toMatchObject({ status: "denied" });
       const old = must((await action()).receiptId, "proof");
       await expect(release()).rejects.toThrow("incomplete");
+      const confirmed = readFileSync(current);
+      // A retry can lose its process before any observer mutation commits.
+      await withObserverJournal(directory, pin, "use", async (state, save) => {
+        state.pending = { id: pat.id, attempt: crypto.randomUUID(), routes: [remote.id] };
+        await save();
+      });
+      writeFileSync(current, confirmed);
+      await expect(action(old)).rejects.toThrow("differs");
+      rmSync(current);
+      await expect(release()).rejects.toThrow();
+      writeFileSync(current, "tampered");
+      await expect(release()).rejects.toThrow("differs");
       pin = await freezeObservers(db, directory, transfer, pin);
       vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
       expect(await action()).toMatchObject({ status: "denied" });
@@ -1600,6 +1613,7 @@ describePostgres("project remote storage", () => {
     const pin = await freezeObservers(db, directory, transfer, original);
     vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
     let visible = false;
+    let proven = false;
     setGitlabHostOpsForTests(() => ({
       identity: () =>
         Promise.resolve({ userId: "901", bot: true, username: "svc", tokenExpiresAt: null }),
@@ -1607,7 +1621,7 @@ describePostgres("project remote storage", () => {
         Promise.resolve({
           memberships: [],
           writeEvidence: { canPush: true, tokenExpiresAt: null },
-          paginationComplete: true as const,
+          ...(proven ? { paginationComplete: true as const } : {}),
           repositoryObservations: visible
             ? [
                 {
@@ -1636,6 +1650,12 @@ describePostgres("project remote storage", () => {
     try {
       expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
       await expect(release()).rejects.toThrow();
+      visible = true;
+      expect(await scan()).toMatchObject({ status: "incomplete" });
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+      proven = true;
+      visible = false;
+      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
       visible = true;
       expect(await scan()).toMatchObject({ status: "complete" });
       expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
@@ -1823,6 +1843,33 @@ describePostgres("project remote storage", () => {
     }
   });
 
+  function activationReply(op: ProviderOperation, observed: boolean | null) {
+    switch (op.type) {
+      case "verifyGitPatRepository":
+        return {
+          gitProvider: "github",
+          repoUrl: root.repoUrl,
+          repoId: "42",
+          owner: { userId: "1", login: "member", email: null },
+          expiresAt: null,
+          membershipExpiresAt: null,
+        };
+      case "gitlabBotIdentity":
+        return { userId: "901", bot: true, username: "svc", tokenExpiresAt: null };
+      case "gitlabBotCoverage":
+        return {
+          memberships: [],
+          writeEvidence: { canPush: true, tokenExpiresAt: null },
+          paginationComplete: true,
+          repositoryObservations: [],
+        };
+      case "branch_rules":
+        return { requiresSignedCommits: observed };
+      default:
+        throw new Error("unexpected command");
+    }
+  }
+
   async function activationReplica(transfer: Awaited<ReturnType<typeof offlineSignedPolicy>>) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -1870,26 +1917,7 @@ describePostgres("project remote storage", () => {
           accepted: true,
           result: {
             ok: true,
-            value:
-              command.op.type === "verifyGitPatRepository"
-                ? {
-                    gitProvider: "github",
-                    repoUrl: root.repoUrl,
-                    repoId: "42",
-                    owner: { userId: "1", login: "member", email: null },
-                    expiresAt: null,
-                    membershipExpiresAt: null,
-                  }
-                : command.op.type === "gitlabBotIdentity"
-                  ? { userId: "901", bot: true, username: "svc", tokenExpiresAt: null }
-                  : command.op.type === "gitlabBotCoverage"
-                    ? {
-                        memberships: [],
-                        writeEvidence: { canPush: true, tokenExpiresAt: null },
-                        paginationComplete: true,
-                        repositoryObservations: [],
-                      }
-                    : { requiresSignedCommits: observed },
+            value: activationReply(command.op, observed),
           },
         };
       },
@@ -1968,7 +1996,7 @@ describePostgres("project remote storage", () => {
 
     const scratch = mkdtempSync(join(tmpdir(), "signed-policy-release-"));
     const botId = await seedGitlabBot(db, { ...owner, memberships: [], grants: [] });
-    const pin = await startObservers(transferSchema.parse(transfer), scratch);
+    let pin = await startObservers(transferSchema.parse(transfer), scratch);
     const replica = await activationReplica(transfer);
     const release = (receipts: JsonValue) => {
       const file = join(scratch, "release.json");
@@ -2067,6 +2095,8 @@ describePostgres("project remote storage", () => {
     }
 
     let observed: boolean | null = null;
+    pin = await freezeObservers(db, scratch, transferSchema.parse(transfer), pin);
+    vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
     // Redis-free: the opt-in app signal enters the same worker that physically
     // owns the admitted runtime WebSocket, and publishes only completed receipts.
     const { runtimeId: localRuntimeId, apiKey } = await createTestRuntime(db, owner);
@@ -2078,6 +2108,7 @@ describePostgres("project remote storage", () => {
     writeFileSync(join(directory, "transfer.json"), JSON.stringify(transfer), { mode: 0o600 });
     const dispose = await installSignedPolicyActivationSignal(db, directory);
     const localOps: ProviderOperation[] = [];
+    const sent: ControlPlaneToRuntimeMessage[] = [];
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
       await new Promise<void>((resolve, reject) => {
@@ -2136,6 +2167,7 @@ describePostgres("project remote storage", () => {
           JSON.parse(bytes.toString("utf8")),
         );
         if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        sent.push(frame.data);
         localOps.push(frame.data.command.op);
         ws.send(
           JSON.stringify({
@@ -2143,10 +2175,36 @@ describePostgres("project remote storage", () => {
             kind: "commandAck",
             commandId: frame.data.commandId,
             accepted: true,
-            result: { ok: true, value: { requiresSignedCommits: observed } },
+            result: { ok: true, value: activationReply(frame.data.command.op, observed) },
           }),
         );
       });
+      for (const row of pin.observers) {
+        expect(
+          await runObserverAction(db, "observer", {
+            action: "scan",
+            accountId: row.accountId,
+            integrationId: row.id,
+            original: pin.original,
+            runId: pin.runId,
+          }),
+        ).toMatchObject({ status: "complete" });
+      }
+      expect(
+        localOps
+          .splice(0)
+          .map((op) => op.type)
+          .sort(),
+      ).toEqual(["gitlabBotCoverage", "gitlabBotIdentity", "verifyGitPatRepository"]);
+      const staleSend = () =>
+        runtimeConnections.sendCommandWithAckLocal(
+          localRuntimeId,
+          must(sent[0], "observed provider frame"),
+          1000,
+          undefined,
+          authority,
+        );
+      await expect(staleSend()).rejects.toThrow("Ordinary dispatch held");
       const localActivate = async (required: boolean | null) => {
         observed = required;
         rmSync(receiptFile, { force: true });
@@ -2186,20 +2244,7 @@ describePostgres("project remote storage", () => {
         runtimeConnections.localRuntimePresence().find((p) => p.runtimeId === localRuntimeId)
           ?.maintenanceRun,
       ).toBeUndefined();
-      await expect(
-        runtimeConnections.sendCommandWithAckLocal(
-          localRuntimeId,
-          {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "command",
-            commandId: crypto.randomUUID(),
-            command: { type: "StopAgent", agentId: "1" },
-          } as never,
-          1000,
-          undefined,
-          authority,
-        ),
-      ).rejects.toThrow(/draining/i);
+      await expect(staleSend()).rejects.toThrow(/draining/i);
       expect(localOps).toEqual(
         Array.from({ length: 3 }, () => ({
           type: "branch_rules",

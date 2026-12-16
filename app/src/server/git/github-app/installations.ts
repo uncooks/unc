@@ -122,7 +122,12 @@ async function paginate<T>(input: {
     } catch {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     }
-    if (input.single && response.headers.has("link"))
+    if (
+      input.single &&
+      (response.status !== 200 ||
+        response.headers.has("link") ||
+        response.headers.has("content-range"))
+    )
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     const next = parseNextLink(response.headers.get("link"));
     if (next !== null && new URL(next).origin !== origin) {

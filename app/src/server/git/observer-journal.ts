@@ -229,6 +229,11 @@ export async function freezeObservers(
       return {
         original: state.original,
         runId: state.runId,
+        attachments: live.attachments.map(({ id, accountId, projectId }) => ({
+          id,
+          accountId,
+          projectId,
+        })),
         observers: live.observers.map(({ id, accountId, provider, size, candidates }) => ({
           id,
           accountId,

@@ -93,8 +93,13 @@ export async function runObserverAction(
       checkInventory(state, live);
       const source = live.observers[index];
       requireEvidence(source, "observer changed", integrationId);
-      return { membership, source, live };
+      return { membership, source };
     };
+    const missingMarkers = (row: Observer) =>
+      row.candidates.filter(
+        (r) =>
+          Object.hasOwn(state.markers, r.id) && (!r.marker || r.marker === state.markers[r.id]),
+      );
     if (input.action === "retire")
       return db.transaction(async (tx) => {
         const { membership, source } = await current(tx);
@@ -106,6 +111,7 @@ export async function runObserverAction(
             duty.last &&
             duty.first.attempt !== duty.last.attempt &&
             duty.first.vector === duty.last.vector &&
+            missingMarkers(source).length === 0 &&
             duty.unknown.length === 0,
           "stale confirmation",
           integrationId,
@@ -180,9 +186,21 @@ export async function runObserverAction(
     };
     let committed = false;
     try {
-      await withMaintenanceRead({ kind: "observer", accountId, integrationId, runId }, () =>
-        refresh(db, source, userId, hooks),
-      );
+      const scan = () => refresh(db, source, userId, hooks);
+      if (source.provider === "github_app") await scan();
+      else
+        await withMaintenanceRead(
+          {
+            kind: "observer",
+            accountId,
+            integrationId,
+            runId,
+            provider: source.provider,
+            accessRevision: source.accessRevision,
+            lifecycleRevision: source.lifecycleRevision,
+          },
+          scan,
+        );
       committed = !!result.row;
     } catch {
       // Only a returned transaction can advance the admitted generation. Keep
@@ -194,20 +212,12 @@ export async function runObserverAction(
       requireEvidence(membership === settled.membership, "admin changed", integrationId);
       delete state.pending;
       duty.status = "incomplete";
+      const unresolvedMarkers = missingMarkers(settled.source).map((r) => r.id);
       const deadline = result.deadline ?? null;
       const at = await observerClock(tx);
       if (committed && result.outcome !== "incomplete" && (deadline === null || at < deadline)) {
         duty.unknown = duty.unknown.filter((id) => !seen.has(id));
-        if (
-          !duty.unknown.length &&
-          source.candidates.every(
-            (remote) =>
-              !Object.hasOwn(state.markers, remote.id) ||
-              settled.source.candidates.some(
-                (r) => r.id === remote.id && r.marker && r.marker !== state.markers[remote.id],
-              ),
-          )
-        ) {
+        if (!duty.unknown.length && !unresolvedMarkers.length) {
           const last = {
             actor: userId,
             attempt,
@@ -234,7 +244,12 @@ export async function runObserverAction(
         }
       }
       await save();
-      return { status: duty.status, receiptId: duty.receiptId, unresolved: duty.unknown.length };
+      return {
+        status: duty.status,
+        receiptId: duty.receiptId,
+        unresolved: duty.unknown.length,
+        unresolvedMarkers,
+      };
     });
   });
 }

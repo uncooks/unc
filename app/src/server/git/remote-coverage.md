@@ -303,12 +303,19 @@ admin session to POST /api/trpc/reconcileObserver with application/json:
   PAT requires every configured path. Absence from a complete enumeration
   does not verify a route.
 - Incomplete: investigate access, expiry, provider support and runtime
-  availability; retry under the hold. Denied: repeat the scan. Only two
+  availability; retry under the hold. `unresolved` counts interrupted routes
+  requiring fresh positive evidence. `unresolvedMarkers` lists attachments
+  still needing a fresh contradictory observation and committed marker.
+  Denied: repeat the scan. Only two
   consecutive independently completed PAT vectors with identical exact
   identities and definitive write denial or identity mismatch, and current
   deadline evidence, permit confirm. GitLab denials without authenticated
   deadlines are ineligible. Review both protected attempt digests, scope,
-  markers and the returned receiptId. Only then have a current admin repeat
+  markers and the returned receiptId. With the writer idle, read the private
+  journal as the service user (the first 64 characters are its authentication
+  tag; the rest is JSON). Match the current run, account and integration duty,
+  distinct first/last attempts, equal path identity digests and outcomes, and
+  current deadline. Do not copy the journal into the request. Only then have a current admin repeat
   the POST with action "retire" and that exact "receiptId" added. Preserve
   the actor, time, run, generations and proofs in private history. This retires
   only the run duty, not access, integration, or marker. No waiver for unknowns.
@@ -496,7 +503,7 @@ jq -n --slurpfile transfer "$TRANSFER" \
   --slurpfile receipts "$CUTOVER_DIR/activation-false-receipts.json" \
   '{transfer:$transfer[0],receipts:$receipts[0]}' > "$CUTOVER_DIR/release.json"
 observer_cli release \
-  < "$CUTOVER_DIR/release.json"
+  < "$CUTOVER_DIR/release.json" > "$CUTOVER_DIR/checked-$UNC_OBSERVER_RUN.json"
 ```
 
 This checks unchanged routes, the original exact tuples, and either retained
@@ -528,9 +535,11 @@ base_compose -f "$CUTOVER_DIR/fenced.yml" up -d --no-deps --force-recreate app
 ```
 
 Verify private health and that observer POST and ordinary work are unavailable.
-Keep all writers fenced until the ingress boundary. The deployment switch must
-check trusted UTC plus clock uncertainty and maximum switch duration strictly
-before validUntil. If late or uncertain, do not switch; stop and restart
+Keep all writers fenced until the ingress boundary. Require the protected
+check output for the pinned original and active run; reject missing, malformed
+or mismatched output. At the actual switch require trusted UTC at or after
+checkedAt, and trusted UTC plus clock uncertainty and maximum switch duration
+strictly before validUntil (unless explicitly null). If late or uncertain, do not switch; stop and restart
 reconciliation under the original obligations. Only at that boundary enable
 normal traffic and scheduled writers by rolling in matched apps without the
 fence (Compose: `base_compose up -d --no-deps --force-recreate app`). Require

@@ -545,7 +545,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               : providerDispatchPolicy.fence(context, {
                   ...common,
                   snapshot: this.snapshot,
-                  coverageFence: credential.coverageFence,
+                  coverageFence:
+                    maintenance?.kind === "observer" && maintenance.provider === "git_pat"
+                      ? {
+                          integrationId: maintenance.integrationId,
+                          lifecycleRevision: maintenance.lifecycleRevision,
+                          accessRevision: maintenance.accessRevision,
+                        }
+                      : credential.coverageFence,
                   dispatchLease: options.dispatchLease,
                   readOnly: options.readOnly,
                   callBudgetMs: deadlineMs,
@@ -1798,13 +1805,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             if (send)
-              scopedProviderSend(
-                maintenance,
-                snapshot.accountId,
-                op,
-                coverageFence?.integrationId,
-                send,
-              );
+              scopedProviderSend(maintenance, snapshot, op, coverageFence?.integrationId, send);
           }),
         ),
       dispatch,
@@ -2026,13 +2027,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             if (send)
-              scopedProviderSend(
-                maintenance,
-                anchor.accountId,
-                op,
-                anchor.remoteId ?? undefined,
-                send,
-              );
+              scopedProviderSend(maintenance, anchor, op, anchor.remoteId ?? undefined, send);
           }),
         ),
       dispatch,

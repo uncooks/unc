@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
+import { effectiveGitRepoUrl } from "../git/repo-url";
 import { z } from "zod";
 import type { ProviderOperation, RuntimeCommandBody } from "./protocol";
 import { CommandNotDispatchedError } from "./command-errors";
@@ -31,7 +32,14 @@ export function maintenanceHttp(
 
 const common = { runId: z.uuid(), accountId: z.string().min(1) };
 export const maintenanceReadSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ ...common, kind: z.literal("observer"), integrationId: z.string().min(1) }),
+  z.strictObject({
+    ...common,
+    kind: z.literal("observer"),
+    integrationId: z.string().min(1),
+    provider: z.enum(["git_pat", "gitlab_bot"]),
+    lifecycleRevision: z.number().int(),
+    accessRevision: z.number().int(),
+  }),
   z.strictObject({
     ...common,
     kind: z.literal("signing"),
@@ -40,13 +48,17 @@ export const maintenanceReadSchema = z.discriminatedUnion("kind", [
     forgeRepoId: z.string(),
   }),
 ]);
+type HeldCommand = Pick<
+  Extract<RuntimeCommandBody, { type: "ProviderOp" }>,
+  "provider" | "repoUrl" | "op"
+>;
 type Scope = z.infer<typeof maintenanceReadSchema>;
 const shared = globalThis as {
   __heldProviderRead?: AsyncLocalStorage<Scope>;
-  __heldSend?: AsyncLocalStorage<ProviderOperation>;
+  __heldSend?: AsyncLocalStorage<HeldCommand>;
 };
 const reads = (shared.__heldProviderRead ??= new AsyncLocalStorage<Scope>());
-const sends = (shared.__heldSend ??= new AsyncLocalStorage<ProviderOperation>());
+const sends = (shared.__heldSend ??= new AsyncLocalStorage<HeldCommand>());
 export function withMaintenanceRead<T>(scope: Scope, work: () => Promise<T>) {
   return reads.run(scope, work);
 }
@@ -56,7 +68,7 @@ export function maintenanceRead() {
 
 export function scopedProviderSend(
   scope: Scope | undefined,
-  accountId: string,
+  route: { accountId: string; provider: "github" | "gitlab"; repoUrl: string },
   op: ProviderOperation,
   target: string | undefined,
   dispatch: () => void,
@@ -71,18 +83,31 @@ export function scopedProviderSend(
         op.branch === scope.branch &&
         op.expectedRepositoryId === scope.forgeRepoId &&
         target === scope.remoteId
-      : (op.type === "verifyGitPatRepository" && op.cutoverExpiry === true && !op.bot) ||
-        (target === scope.integrationId &&
-          (op.type === "gitlabBotIdentity" ||
-            (op.type === "gitlabBotCoverage" && op.includeEvidence && op.cutoverPagination)));
+      : target === scope.integrationId &&
+        (scope.provider === "git_pat"
+          ? op.type === "verifyGitPatRepository" &&
+            op.cutoverExpiry === true &&
+            !op.bot &&
+            !!op.expectedRepositoryId
+          : route.provider === "gitlab" &&
+            (op.type === "gitlabBotIdentity" ||
+              (op.type === "gitlabBotCoverage" && op.includeEvidence && op.cutoverPagination)));
   if (
     !valid ||
-    scope.accountId !== accountId ||
+    scope.accountId !== route.accountId ||
     maintenanceMode() !== "activation" ||
     scope.runId !== process.env.UNC_OBSERVER_RUN
   )
     throw new CommandNotDispatchedError("Maintenance scope changed");
-  sends.run(op, dispatch);
+  const endpoint = new URL(effectiveGitRepoUrl(route.repoUrl));
+  sends.run(
+    {
+      op,
+      provider: route.provider,
+      repoUrl: endpoint.pathname === "/" ? endpoint.origin : endpoint.href,
+    },
+    dispatch,
+  );
 }
 
 /** Only an executing, validated provider policy can enter this synchronous send. */
@@ -91,7 +116,10 @@ export function requireMaintenanceSend(command: RuntimeCommandBody, ready: boole
     maintenanceMode() !== "activation" ||
     !ready ||
     command.type !== "ProviderOp" ||
-    !isDeepStrictEqual(command.op, sends.getStore())
+    !isDeepStrictEqual(
+      { op: command.op, repoUrl: command.repoUrl, provider: command.provider },
+      sends.getStore(),
+    )
   )
     throw new CommandNotDispatchedError("Ordinary dispatch held");
 }
