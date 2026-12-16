@@ -4783,6 +4783,133 @@ mod tests {
         assert!(artifacts_marker.exists());
     }
 
+    struct SocketRepo {
+        forge: crate::git_transport::test_forge::TestForge,
+        binding: crate::repo::RepoBinding,
+        layout: crate::repo::RepoLayout,
+        access: serde_json::Value,
+    }
+
+    impl SocketRepo {
+        async fn new(engine: &RuntimeEngine) -> Self {
+            use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
+            let stores = engine.repo_store().unwrap().clone();
+            crate::blocking::run_blocking(move || {
+                let forge = TestForge::start(ForgeOptions::default());
+                let name = "team/repo";
+                seed_repo(&forge, name);
+                forge.set_repository_identity(1, name);
+                let url = forge.url(name);
+                let origin = crate::kbs::envelope::canonical_origin(&url).unwrap();
+                let owner = crate::types::VerifiedRepoOwner {
+                    provider: crate::types::GitProviderKind::Gitlab,
+                    forge_origin: origin.clone(),
+                    repository_id: "1".into(),
+                };
+                let binding = crate::engine::repo_binding_for_command(&url, &owner).unwrap();
+                let layout = stores.provisional(&binding).unwrap();
+                let scheme = crate::types::GitAuthScheme::GitlabPrivateToken;
+                let transport = crate::repo::RepoTransport::from_binding(
+                    &binding,
+                    TOKEN,
+                    Some(scheme),
+                    None,
+                    Some(&forge.ca_path()),
+                )
+                .unwrap();
+                stores
+                    .initialize(&layout, &binding, |stage| {
+                        transport.clone_into(stage, crate::git_transport::NETWORK_RETRY, None)
+                    })
+                    .unwrap();
+                let token = test_kbs::sealed_for(
+                    TOKEN,
+                    crate::kbs::envelope::SecretBinding::new("git-token", &origin, ""),
+                );
+                let access = serde_json::json!({
+                    "repoUrl": url, "verifiedOwner": owner, "gitToken": token, "authScheme": scheme
+                });
+                Self {
+                    forge,
+                    binding,
+                    layout,
+                    access,
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        fn envelope(&self, id: &str, mut command: serde_json::Value) -> serde_json::Value {
+            command
+                .as_object_mut()
+                .unwrap()
+                .extend(self.access.as_object().unwrap().clone());
+            serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":id,"command":command})
+        }
+
+        fn message(&self, id: &str, command: serde_json::Value) -> ControlPlaneMessage {
+            serde_json::from_value(self.envelope(id, command)).unwrap()
+        }
+
+        async fn check_owner_refusals(
+            &self,
+            client: &WsClient,
+            keys: &AccountKeyStore,
+            tunnels: &Arc<std::sync::Mutex<TunnelMap>>,
+            command: &serde_json::Value,
+            error: &str,
+        ) {
+            let before = self.forge.events().len();
+            let mut missing = self.envelope("missing-owner", command.clone());
+            missing["command"]
+                .as_object_mut()
+                .unwrap()
+                .remove("verifiedOwner");
+            assert!(serde_json::from_value::<ControlPlaneMessage>(missing).is_err());
+            let mut wrong = self.envelope("wrong-owner", command.clone());
+            wrong["command"]["verifiedOwner"]["repositoryId"] = "2".into();
+            let mut message: ControlPlaneMessage = serde_json::from_value(wrong).unwrap();
+            message.command.open_secrets(keys).unwrap();
+            let ack = client
+                .handle_command_message("", Some(Box::new(message)), tunnels, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(!ack.accepted);
+            assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Permanent));
+            assert!(ack.error.as_deref().unwrap().contains(error), "{ack:?}");
+            assert_eq!(self.forge.events().len(), before);
+        }
+
+        fn assert_transport(&self, before: usize, status: u16) {
+            use crate::git_transport::test_forge::{Event, Fault};
+            let events = self.forge.events();
+            let events = &events[before..];
+            assert!(matches!(
+                events.first(),
+                Some(Event::Probe { status: 200, .. })
+            ));
+            assert!(
+                events.iter().any(|e| match e {
+                    Event::Fault {
+                        fault: Fault::Status(code),
+                        ..
+                    } => *code == status,
+                    Event::Served { status: 200, .. } => status == 200,
+                    _ => false,
+                }),
+                "missing Git response for {status}"
+            );
+        }
+
+        fn upstream(&self) -> crate::mcp_proxy::public_transport::PublicTransportOptions {
+            crate::mcp_proxy::public_transport::PublicTransportOptions {
+                allow_private_upstreams: true,
+                ca_bundle: Some(self.forge.ca_path()),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn full_outbox_fork_spawn_reconnect_replays_result_without_duplicate_spawn() {
         // Transcript creation and fork lookup must resolve the same config root.
@@ -4791,6 +4918,26 @@ mod tests {
         let broker = test_kbs::FakeKbs::default();
         let port = listener.local_addr().unwrap().port();
         let incarnation = Uuid::new_v4();
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let workdir = tempfile::tempdir().unwrap();
+        let repos_dir = workdir.path().join("repos");
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos_dir.clone())));
+        let repo = SocketRepo::new(&engine).await;
+        let source_worktree = repo.layout.worktree_path("901").unwrap();
+        crate::worktree::worktree_add_branch(
+            &repo.layout.bare_path(),
+            &source_worktree,
+            "source-branch",
+            "HEAD",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut git = repo.access.clone();
+        git["worktree"] = serde_json::json!({
+            "type":"Branch", "parentBranch":"source-branch", "branch":"destination",
+            "localStartPoint":true
+        });
         let spawn_command = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION,
             "kind": "command",
@@ -4798,6 +4945,7 @@ mod tests {
             "command": {
                 "type": "SpawnAgent", "taskId": "1",
                 "agentId": "902",
+                "sessionId": Uuid::new_v4(),
                 "executionGeneration": 2,
                 "spawnIncarnationId": incarnation,
                 "adapterType": "claude",
@@ -4813,6 +4961,7 @@ mod tests {
                 "mcpConfig": { "servers": {} },
                 "projectSlug": "unc",
                 "files": [],
+                "gitConfig": git,
                 "forkFrom": {
                     "sessionId": "source-session",
                     "agentId": "901",
@@ -4821,18 +4970,16 @@ mod tests {
             }
         })
         .to_string();
-        let workdir = tempfile::tempdir().unwrap();
-        let source_worktree = workdir.path().join("source");
-        std::fs::create_dir_all(&source_worktree).unwrap();
         let transcript =
             crate::adapter::claude_jsonl::jsonl_path_for(&source_worktree, "source-session");
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(&transcript, "{}\n").unwrap();
 
-        let repos_dir = workdir.path().join("repos");
-        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos_dir.clone())));
+        let launch = Arc::new(crate::blocking::DelayGate::default());
+        let release = crate::blocking::ReleaseGateOnDrop(launch.clone());
+        engine.hold_launch_for_test(launch.clone());
         engine
-            .install_fork_source_for_test(AgentId::new("901"), source_worktree, "claude")
+            .install_verified_agent_for_test(AgentId::new("901"), &repo.binding, "claude")
             .await;
         let durable = Arc::new(
             DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
@@ -4854,6 +5001,9 @@ mod tests {
             .unwrap();
         durable.force_count_quota_full().unwrap();
 
+        let before_capture = durable.publication_barrier().await.unwrap();
+        let server_store = durable.clone();
+        let server_launch = launch.clone();
         let server_command = spawn_command.clone();
         let server_engine = engine.clone();
         let server = tokio::spawn(async move {
@@ -4904,13 +5054,13 @@ mod tests {
             // worker has reserved the spawn. Replace the socket only once the
             // reservation is in the reconnect inventory.
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !server_engine
-                    .active_agents()
-                    .await
-                    .iter()
-                    .any(|record| record.id == AgentId::new("902"))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                while !server_engine.active_agents().await.iter().any(|record| {
+                    record.id == AgentId::new("902")
+                        && record.execution_generation == Some(2)
+                        && record.spawn_incarnation_id == Some(incarnation)
+                        && record.state == crate::types::AgentState::Starting
+                }) {
+                    tokio::task::yield_now().await;
                 }
             })
             .await
@@ -4925,11 +5075,12 @@ mod tests {
                 let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(frame["signal"]["type"], expected);
                 if expected == "ActiveAgents" {
-                    assert!(frame["signal"]["agents"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|agent| agent["agentId"] == "902" && agent["state"] == "starting"));
+                    assert!(frame["signal"]["agents"].as_array().unwrap().iter().any(
+                        |agent| agent["agentId"] == "902"
+                            && agent["state"] == "starting"
+                            && agent["executionGeneration"] == 2
+                            && agent["spawnIncarnationId"] == incarnation.to_string()
+                    ));
                 }
             }
             second
@@ -4951,7 +5102,9 @@ mod tests {
 
             let mut capture_count = 0;
             let mut ack_count = 0;
-            while capture_count == 0 || ack_count == 0 {
+            let mut capture_id = None;
+            let mut barrier_sent = false;
+            loop {
                 let message = tokio::time::timeout(Duration::from_secs(3), second.next())
                     .await
                     .expect("replacement did not drain capture/retry")
@@ -4961,27 +5114,28 @@ mod tests {
                     tungstenite::Message::Text(text) => {
                         let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                         match frame["kind"].as_str() {
+                            Some("commandAck") if frame["commandId"] == "after-retry" => {
+                                assert!(barrier_sent);
+                                break;
+                            }
                             Some("commandAck") => {
                                 assert_eq!(frame["commandId"], "fork-across-reconnect");
                                 assert_eq!(frame["accepted"], true);
                                 ack_count += 1;
                             }
+                            Some("signal") if frame["signal"]["type"] == "SpawnProgress" => {
+                                assert_eq!(frame["signal"]["agentId"], "902");
+                                assert_eq!(frame["signal"]["executionGeneration"], 2);
+                                assert_eq!(
+                                    frame["signal"]["spawnIncarnationId"],
+                                    incarnation.to_string()
+                                );
+                            }
                             Some("signal") => {
                                 assert_eq!(frame["signal"]["type"], "ForkContextCaptured");
                                 assert_eq!(frame["signal"]["attemptId"], "fork-capacity-attempt");
                                 capture_count += 1;
-                                second
-                                    .send(tungstenite::Message::Text(
-                                        serde_json::json!({
-                                            "v": crate::wire::PROTOCOL_VERSION,
-                                            "kind": "signalAck",
-                                            "signalId": frame["signalId"],
-                                        })
-                                        .to_string()
-                                        .into(),
-                                    ))
-                                    .await
-                                    .unwrap();
+                                capture_id = Some(frame["signalId"].clone());
                             }
                             other => panic!("unexpected replacement text kind: {other:?}"),
                         }
@@ -4994,9 +5148,33 @@ mod tests {
                     }
                     other => panic!("unexpected replacement frame: {other:?}"),
                 }
+                if !barrier_sent && capture_count > 0 && ack_count > 0 {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        server_launch.wait_for_entries(1),
+                    )
+                    .await
+                    .expect("fork did not reach launch");
+                    // Fence the retry on the destination's ordered command lane.
+                    second.send(tungstenite::Message::Text(serde_json::json!({
+                        "v":wire::PROTOCOL_VERSION, "kind":"command", "commandId":"after-retry",
+                        "command":{"type":"WorktreeStatus", "agentId":"902"}
+                    }).to_string().into())).await.unwrap();
+                    barrier_sent = true;
+                }
             }
             assert_eq!(capture_count, 1);
             assert_eq!(ack_count, 1);
+            // Durable publication runs independently of the command ACK lane.
+            assert_eq!(
+                server_store.publication_barrier().await.unwrap(),
+                before_capture + 1
+            );
+            let pending = server_store.pending().await.unwrap().unwrap();
+            assert_eq!(capture_id.unwrap(), pending.signal_id.to_string());
+            second.send(tungstenite::Message::Text(serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "signalAck", "signalId": pending.signal_id,
+            }).to_string().into())).await.unwrap();
             second
                 .send(tungstenite::Message::Close(None))
                 .await
@@ -5017,7 +5195,7 @@ mod tests {
                 mcp_url: None,
                 allow_stdio_mcp: false,
                 stdio_mcp_launchers: Default::default(),
-                upstream_transport: Default::default(),
+                upstream_transport: repo.upstream(),
                 workdir: workdir.path().to_path_buf(),
                 repos_dir: Some(repos_dir),
                 codex_home: workdir.path().join("codex-home"),
@@ -5047,8 +5225,13 @@ mod tests {
         .await
         .expect("first session deadlocked")
         .unwrap();
+        // Cancel before releasing the pre-CLI gate, including on panic.
+        let destination = AgentId::new("902");
+        let (cancel, mut completion) = engine
+            .guard_spawn_for_test(&destination, 2, incarnation)
+            .await;
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             client.connect_and_run_session(
                 &mut sig_rx,
                 &mut persisted_rx,
@@ -5061,6 +5244,21 @@ mod tests {
         .expect("replacement session deadlocked")
         .unwrap();
         server.await.unwrap();
+        assert_eq!(launch.entered(), 1);
+        let agents = engine.active_agents().await;
+        let mut matches = agents.iter().filter(|record| record.id == destination);
+        let reserved = matches.next().unwrap();
+        assert_eq!(reserved.execution_generation, Some(2));
+        assert_eq!(reserved.spawn_incarnation_id, Some(incarnation));
+        assert_eq!(reserved.state, crate::types::AgentState::Starting);
+        assert!(matches.next().is_none());
+        drop(cancel);
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(10), completion.wait_for(|done| *done))
+            .await
+            .expect("fork cancellation did not finish")
+            .unwrap();
+        assert_eq!(launch.entered(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5317,27 +5515,14 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_repo_handler_ack_classifies_only_typed_fetch_rejections() {
-        use crate::git_transport::test_forge::{seed_repo, Fault, ForgeOptions, TestForge, TOKEN};
+        use crate::git_transport::test_forge::Fault;
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let workdir = tempfile::tempdir().unwrap();
         let root = workdir.path().join("repos");
-        let clone_root = root.clone();
-        let forge = crate::blocking::run_blocking(move || {
-            let forge = TestForge::start(ForgeOptions::default());
-            seed_repo(&forge, "repo");
-            crate::repo::ensure_bare_clone(
-                &clone_root,
-                &forge.url("repo"),
-                TOKEN,
-                Some(crate::types::GitAuthScheme::GithubToken),
-            )
-            .unwrap();
-            forge
-        })
-        .await
-        .unwrap();
-        let bare_path = crate::repo::bare_clone_dir_for(&root, &forge.url("repo"));
-        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(root)));
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(root.clone())));
+        let repo = SocketRepo::new(&engine).await;
+        let forge = &repo.forge;
+        let bare_path = repo.layout.bare_path();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -5352,9 +5537,9 @@ mod tests {
                 mcp_url: None,
                 allow_stdio_mcp: false,
                 stdio_mcp_launchers: Default::default(),
-                upstream_transport: Default::default(),
+                upstream_transport: repo.upstream(),
                 workdir: workdir.path().into(),
-                repos_dir: None,
+                repos_dir: Some(root),
                 codex_home: workdir.path().join("codex-home"),
                 ping_interval: Duration::from_secs(60),
                 connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -5366,6 +5551,15 @@ mod tests {
         let mut keys = AccountKeyStore::default();
         keys.insert(test_kbs::KID.into(), test_kbs::account_private())
             .unwrap();
+        let command = serde_json::json!({"type":"FetchRepo","agentId":"1"});
+        repo.check_owner_refusals(
+            &client,
+            &keys,
+            &tunnels,
+            &command,
+            "Git store owner differs",
+        )
+        .await;
         for (status, class) in [
             (401, Some(crate::types::ErrorClass::AuthRejected)),
             (404, Some(crate::types::ErrorClass::Permanent)),
@@ -5377,21 +5571,15 @@ mod tests {
             } else {
                 forge.set_faults([]);
             }
-            let token = test_kbs::sealed_for(
-                TOKEN,
-                crate::kbs::envelope::SecretBinding::new(
-                    "git-token",
-                    &crate::kbs::envelope::canonical_origin(&forge.url("repo")).unwrap(),
-                    "",
-                ),
-            );
-            let mut message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":format!("fetch-{status}"),"command":{"type":"FetchRepo","agentId":"1","repoUrl":forge.url("repo"),"gitToken":token,"authScheme":"github_token"}})).unwrap();
+            let before = forge.events().len();
+            let mut message = repo.message(&format!("fetch-{status}"), command.clone());
             message.command.open_secrets(&keys).unwrap();
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
                 .unwrap();
-            assert_eq!(ack.error_class, class);
+            repo.assert_transport(before, status);
+            assert_eq!(ack.error_class, class, "{ack:?}");
             assert_eq!(ack.accepted, status == 200);
             let mut cache = CommandResultCache::new();
             let command_id = ack.command_id.clone();
@@ -5407,22 +5595,19 @@ mod tests {
         forge.set_faults([Fault::Hold]);
         let _release = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
         for (id, budget_ms, accepted) in [
-            ("bounded-stall", 200, false),
+            // Allow the verified identity probe to finish before the Git request stalls.
+            ("bounded-stall", 2_000, false),
             ("bounded-after", 15_000, true),
         ] {
-            let token = test_kbs::sealed_for(
-                TOKEN,
-                crate::kbs::envelope::SecretBinding::new(
-                    "git-token",
-                    &crate::kbs::envelope::canonical_origin(&forge.url("repo")).unwrap(),
-                    "",
-                ),
-            );
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
-            let mut message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":id,"command":{"type":"FetchRepo","agentId":"1","repoUrl":forge.url("repo"),"gitToken":token,"authScheme":"github_token","branch":"main","deadlineMs":now_ms+budget_ms}})).unwrap();
+            let before = forge.events().len();
+            let mut bounded = command.clone();
+            bounded["branch"] = "main".into();
+            bounded["deadlineMs"] = (now_ms + budget_ms).into();
+            let mut message = repo.message(id, bounded);
             message.command.open_secrets(&keys).unwrap();
             let start = std::time::Instant::now();
             let ack = client
@@ -5431,9 +5616,12 @@ mod tests {
                 .unwrap();
             assert_eq!(ack.accepted, accepted, "{ack:?}");
             assert!(start.elapsed() < Duration::from_secs(10));
-            if !accepted {
+            if accepted {
+                repo.assert_transport(before, 200);
+            } else {
                 assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Transient));
                 assert!(ack.error.as_deref().unwrap().contains("deadline elapsed"));
+                assert_eq!(forge.hold_gate.entered(), 1);
                 forge.hold_gate.release();
                 forge.set_faults([]);
             }
@@ -5443,15 +5631,7 @@ mod tests {
         let bare = git2::Repository::open_bare(&bare_path).unwrap();
         bare.find_reference(origin_head).unwrap().delete().unwrap();
         std::fs::write(bare_path.join(format!("{origin_head}.lock")), "").unwrap();
-        let token = test_kbs::sealed_for(
-            TOKEN,
-            crate::kbs::envelope::SecretBinding::new(
-                "git-token",
-                &crate::kbs::envelope::canonical_origin(&forge.url("repo")).unwrap(),
-                "",
-            ),
-        );
-        let mut message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"fetch-warning","command":{"type":"FetchRepo","agentId":"1","repoUrl":forge.url("repo"),"gitToken":token,"authScheme":"github_token"}})).unwrap();
+        let mut message = repo.message("fetch-warning", command);
         message.command.open_secrets(&keys).unwrap();
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
@@ -5463,7 +5643,7 @@ mod tests {
             serde_json::json!([{"substep":"origin_head","cause":"git_command_failed"}])
         );
 
-        let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"other","command":{"type":"ListBranchCommits","agentId":"1","repoUrl":"https://github.com/missing/repo","branch":"main","baseBranch":"main","limit":10}})).unwrap();
+        let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"other","command":{"type":"ListBranchCommits","agentId":"1","repoUrl":"https://github.com/missing/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"1"},"branch":"main","baseBranch":"main"}})).unwrap();
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
             .await
@@ -5474,32 +5654,19 @@ mod tests {
 
     #[tokio::test]
     async fn worktree_handlers_ack_classifies_typed_rejections() {
-        use crate::git_transport::test_forge::{seed_repo, Fault, ForgeOptions, TestForge, TOKEN};
+        use crate::git_transport::test_forge::Fault;
         use crate::types::{RuntimeFailureCause, RuntimeFailureScope, RuntimeOperation};
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let workdir = tempfile::tempdir().unwrap();
         let root = workdir.path().join("repos");
-        let clone_root = root.clone();
-        let worktree = workdir.path().join("manager-worktree");
-        let clone_worktree = worktree.clone();
-        let (forge, bare_path) = crate::blocking::run_blocking(move || {
-            let forge = TestForge::start(ForgeOptions::default());
-            seed_repo(&forge, "repo");
-            let bare_path = crate::repo::ensure_bare_clone(
-                &clone_root,
-                &forge.url("repo"),
-                TOKEN,
-                Some(crate::types::GitAuthScheme::GithubToken),
-            )
-            .unwrap();
-            crate::worktree::worktree_add_detached(&bare_path, &clone_worktree, "main").unwrap();
-            (forge, bare_path)
-        })
-        .await
-        .unwrap();
-        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(root)));
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(root.clone())));
+        let repo = SocketRepo::new(&engine).await;
+        let forge = &repo.forge;
+        let bare_path = repo.layout.bare_path();
+        let worktree = repo.layout.worktree_path("1").unwrap();
+        crate::worktree::worktree_add_detached(&bare_path, &worktree, "main").unwrap();
         engine
-            .install_worktree_agent_for_test(AgentId::new("1"), bare_path, worktree.clone())
+            .install_verified_agent_for_test(AgentId::new("1"), &repo.binding, "test")
             .await;
         let store = Arc::new(
             DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
@@ -5526,9 +5693,9 @@ mod tests {
                 mcp_url: None,
                 allow_stdio_mcp: false,
                 stdio_mcp_launchers: Default::default(),
-                upstream_transport: Default::default(),
+                upstream_transport: repo.upstream(),
                 workdir: workdir.path().into(),
-                repos_dir: None,
+                repos_dir: Some(root),
                 codex_home: workdir.path().join("codex-home"),
                 ping_interval: Duration::from_secs(60),
                 connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -5540,6 +5707,10 @@ mod tests {
         let mut keys = AccountKeyStore::default();
         keys.insert(test_kbs::KID.into(), test_kbs::account_private())
             .unwrap();
+        let command =
+            serde_json::json!({"type":"RefreshWorktree","agentId":"1","defaultBranch":"main"});
+        repo.check_owner_refusals(&client, &keys, &tunnels, &command, "Git store does not own")
+            .await;
         for (status, class) in [
             (401, Some(crate::types::ErrorClass::AuthRejected)),
             (403, Some(crate::types::ErrorClass::AuthRejected)),
@@ -5552,21 +5723,15 @@ mod tests {
             } else {
                 forge.set_faults([]);
             }
-            let token = test_kbs::sealed_for(
-                TOKEN,
-                crate::kbs::envelope::SecretBinding::new(
-                    "git-token",
-                    &crate::kbs::envelope::canonical_origin(&forge.url("repo")).unwrap(),
-                    "",
-                ),
-            );
-            let mut message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":format!("refresh-{status}"),"command":{"type":"RefreshWorktree","agentId":"1","repoUrl":forge.url("repo"),"gitToken":token,"authScheme":"github_token","defaultBranch":"main"}})).unwrap();
+            let before = forge.events().len();
+            let mut message = repo.message(&format!("refresh-{status}"), command.clone());
             message.command.open_secrets(&keys).unwrap();
             let ack = client
                 .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
                 .await
                 .unwrap();
-            assert_eq!(ack.error_class, class);
+            repo.assert_transport(before, status);
+            assert_eq!(ack.error_class, class, "{ack:?}");
             assert_eq!(ack.accepted, status == 200);
             let mut cache = CommandResultCache::new();
             let command_id = ack.command_id.clone();
@@ -5578,15 +5743,10 @@ mod tests {
             );
         }
         // Missing agent ownership fails before issuing any fetch.
-        let token = test_kbs::sealed_for(
-            TOKEN,
-            crate::kbs::envelope::SecretBinding::new(
-                "git-token",
-                &crate::kbs::envelope::canonical_origin(&forge.url("repo")).unwrap(),
-                "",
-            ),
-        );
-        let mut message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"refresh-unknown","command":{"type":"RefreshWorktree","agentId":"missing","repoUrl":forge.url("repo"),"gitToken":token,"authScheme":"github_token","defaultBranch":"main"}})).unwrap();
+        let before = forge.events().len();
+        let mut unknown = command;
+        unknown["agentId"] = "missing".into();
+        let mut message = repo.message("refresh-unknown", unknown);
         message.command.open_secrets(&keys).unwrap();
         let ack = client
             .handle_command_message("", Some(Box::new(message)), &tunnels, Duration::ZERO)
@@ -5595,13 +5755,16 @@ mod tests {
         assert!(!ack.accepted);
         assert_eq!(ack.error_class, Some(crate::types::ErrorClass::Permanent));
         assert!(ack.error.as_deref().unwrap().contains("unknown agent"));
+        assert_eq!(forge.events().len(), before);
         let mut cache = CommandResultCache::new();
         cache.insert(ack.command_id.clone(), [8; 32], ack);
         let replay = serde_json::to_value(cache.get("refresh-unknown", &[8; 32]).unwrap()).unwrap();
         assert_eq!(replay["errorClass"], "permanent");
 
         // A broken local Git probe has a dedicated class, including on replay.
-        std::fs::remove_file(worktree.join(".git")).unwrap();
+        let index =
+            crate::git_transport::test_forge::git(&worktree, &["rev-parse", "--git-path", "index"]);
+        std::fs::write(worktree.join(index), b"invalid index").unwrap();
         for (agent_id, class) in [("1", Some("worktree_git_failed")), ("missing", None)] {
             let command_id = format!("status-{agent_id}");
             let message: ControlPlaneMessage = serde_json::from_value(serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":command_id,"command":{"type":"WorktreeStatus","agentId":agent_id}})).unwrap();
