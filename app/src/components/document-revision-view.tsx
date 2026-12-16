@@ -3,6 +3,12 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { History } from "lucide-react";
 import { DocumentSkeleton } from "@/components/document-skeleton";
+import {
+  DocumentFallbackHeader,
+  documentRefOfRevision,
+  useDocumentHeaderSlot,
+} from "@/components/document-header-slot";
+import { RefHeader } from "@/components/ref-header/ref-header";
 import { CreateTaskFromCommentsDialog } from "@/components/create-task-from-comments-dialog";
 import { DocumentProviderDetailsView } from "@/components/document-provider-details";
 import { DocumentSectionStrip } from "@/components/document-section-strip";
@@ -81,15 +87,26 @@ export function DocumentRevisionView({
     },
     { enabled: snapshot === undefined },
   );
+  const slot = useDocumentHeaderSlot();
   const data = snapshot ?? revision.data;
   // A revision picked inside a document that is already up, page or drawer:
   // the column loads as a skeleton of itself, not as a page that is absent.
-  if (snapshot === undefined && revision.isLoading) return <DocumentSkeleton />;
+  if (snapshot === undefined && revision.isLoading) {
+    return (
+      <>
+        {slot ? <DocumentFallbackHeader slot={slot} /> : null}
+        <DocumentSkeleton />
+      </>
+    );
+  }
   if (!data) {
     return (
-      <p role="alert" className="p-6 text-sm text-destructive">
-        {revision.error?.message ?? "Revision not found"}
-      </p>
+      <>
+        {slot ? <DocumentFallbackHeader slot={slot} /> : null}
+        <p role="alert" className="p-6 text-sm text-destructive">
+          {revision.error?.message ?? "Revision not found"}
+        </p>
+      </>
     );
   }
   return (
@@ -221,6 +238,7 @@ function LoadedRevision({
   // Create task once no comment, list, picker or the dialog is open.
   const { root: reviewRoot, rootRef: reviewRootRef } = useReviewRoot();
   const layers = useCommentLayerScope();
+  const slot = useDocumentHeaderSlot();
   useCommentLayer(createOpen, layers);
   const { runPrimary, onRootKeyDown } = useCommentActionModEnter(reviewRoot, layers.isOpen, {
     run: openCreate,
@@ -238,22 +256,51 @@ function LoadedRevision({
             className="flex min-h-0 min-w-0 flex-1 flex-col outline-none"
             data-testid="document-revision-view"
           >
-            {/* Same box as the editor's header, so switching to Edit moves nothing.
-              In a right drawer the header can be its top row, under the
-              overlaid expand glyph, so it reserves that corner there. */}
-            <header className="relative flex items-center gap-2 border-b border-line px-5 py-4 group-data-[vaul-drawer-direction=right]/drawer-content:pr-12">
-              {current ? null : <History className="size-4 shrink-0 text-t3" aria-hidden />}
-              <h1
-                className="min-w-0 flex-1 truncate text-16 font-semibold text-t1"
-                data-testid="document-view-title"
-              >
-                {snapshot.title}
-              </h1>
-              {current ? null : <Badge variant="secondary">Historical revision</Badge>}
-              {action}
-              {/* The body's sections, standing on the divider under the title. */}
-              <DocumentSectionStrip content={body} className="absolute bottom-0 left-4" />
-            </header>
+            {slot ? (
+              <>
+                <RefHeader
+                  surface="drawer"
+                  kind="document"
+                  kindLabel="Document"
+                  title={
+                    <span data-testid="document-view-title">
+                      {snapshot.title || "Untitled document"}
+                    </span>
+                  }
+                  lead={current ? undefined : <History className="size-4 text-t3" aria-hidden />}
+                  badges={
+                    current ? undefined : <Badge variant="secondary">Historical revision</Badge>
+                  }
+                  // A live drawer names the document while it shows the current
+                  // revision, and the exact revision it holds otherwise.
+                  refValue={
+                    current && !slot.exactRevision
+                      ? documentRefOfRevision(snapshot.resultRef)
+                      : snapshot.resultRef
+                  }
+                  actions={action}
+                >
+                  {/* The body's sections, standing on the header's bottom rule. */}
+                  <DocumentSectionStrip content={body} className="absolute bottom-0 left-4" />
+                </RefHeader>
+                {slot.belowHeader}
+              </>
+            ) : (
+              // Same box as the editor's header, so switching to Edit moves nothing.
+              <header className="relative flex items-center gap-2 border-b border-line px-5 py-4">
+                {current ? null : <History className="size-4 shrink-0 text-t3" aria-hidden />}
+                <h1
+                  className="min-w-0 flex-1 truncate text-16 font-semibold text-t1"
+                  data-testid="document-view-title"
+                >
+                  {snapshot.title}
+                </h1>
+                {current ? null : <Badge variant="secondary">Historical revision</Badge>}
+                {action}
+                {/* The body's sections, standing on the divider under the title. */}
+                <DocumentSectionStrip content={body} className="absolute bottom-0 left-4" />
+              </header>
+            )}
             {notice}
 
             <ScrollArea className="min-h-0 flex-1">

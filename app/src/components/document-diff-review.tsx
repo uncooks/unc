@@ -34,6 +34,7 @@ export function DocumentDiffReview({
   onRequestView,
   switchGuardRef,
   onSubmitted,
+  onSectionsRoot,
 }: {
   projectId: string;
   taskId: string;
@@ -45,6 +46,8 @@ export function DocumentDiffReview({
   switchGuardRef?: DocumentDiffSwitchGuard;
   /** The comments reached the coordinator. A drawer host closes itself here. */
   onSubmitted?: () => void;
+  /** Receives the rendered body, for the host header's section strip. */
+  onSectionsRoot?: (root: HTMLElement | null) => void;
 }) {
   // The drafts are the view's state, so their uploads belong to this instance.
   const instanceId = useId();
@@ -179,6 +182,7 @@ export function DocumentDiffReview({
           submit,
         }}
         onSubmitted={onSubmitted}
+        onSectionsRoot={onSectionsRoot}
         holdText={holdText}
         onCleared={discardUploads}
       />

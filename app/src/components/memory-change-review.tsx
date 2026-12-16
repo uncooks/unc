@@ -1,12 +1,12 @@
 "use client";
 
 import { useMemo } from "react";
-import type { ContentMode } from "@/components/content-mode-switcher";
+import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import { createTwoFilesPatch } from "diff";
 import { trpc } from "@/components/providers";
-import { DrawerHeader, DrawerTitle, DrawerDescription } from "@/components/ui/drawer";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { CopyableRef } from "@/components/copyable-ref";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { useRouteEntities } from "@/contexts/route-entities";
 import {
   FieldDiffSection,
   RenderedFieldDiffSection,
@@ -87,10 +87,14 @@ export function MemoryChangeFieldDiffs({
 export function MemoryChangeReview({
   entry,
   mode = "changes",
+  onModeChange,
 }: {
   entry: MemoryDiffDrawerEntry;
   mode?: ContentMode;
+  /** Switches Old/Changes/New. Offered collapsed only: expanded shows the line diff. */
+  onModeChange?: (mode: ContentMode) => void;
 }) {
+  const { projectId: routeProjectId } = useRouteEntities();
   const query = trpc.memory.taskChanges.useQuery({
     projectId: entry.projectId,
     taskId: entry.taskId,
@@ -105,30 +109,33 @@ export function MemoryChangeReview({
   if (query.isPending)
     return (
       <>
-        <DrawerHeader className="pr-28 @2xl/drawer:pr-72">
-          <DrawerTitle>Loading memory changes…</DrawerTitle>
-          <DrawerDescription />
-        </DrawerHeader>
+        <RefHeader surface="drawer" kind="memory" kindLabel="Memory" />
         <DiffSkeleton />
       </>
     );
   if (!group)
     return (
-      <DrawerHeader className="pr-28 @2xl/drawer:pr-72">
-        <DrawerTitle>Memory change unavailable</DrawerTitle>
-        <DrawerDescription>This exact memory change cannot be read.</DrawerDescription>
+      <>
+        <RefHeader
+          surface="drawer"
+          kind="memory"
+          kindLabel="Memory"
+          description="This exact memory change cannot be read."
+        />
         {query.isError && (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => {
-              void query.refetch();
-            }}
-          >
-            Retry
-          </button>
+          <div className="flex flex-1 items-center justify-center px-6 text-center">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                void query.refetch();
+              }}
+            >
+              Retry
+            </button>
+          </div>
         )}
-      </DrawerHeader>
+      </>
     );
   const stages = group.changes.filter(
     (change): change is StageMemoryChange => change.source === "stage",
@@ -142,35 +149,42 @@ export function MemoryChangeReview({
   ];
   const oldest = group.changes[group.changes.length - 1];
   const fromDestination = oldest?.source === "stage" && oldest.status === "conflict";
+  // A memory ref carries no project, so it only names a memory that exists in
+  // the project the reader is in.
+  const memoryRef =
+    group.status === "applied" && entry.projectId === routeProjectId
+      ? `memory://${String(group.seq)}`
+      : null;
   return (
     <>
-      <DrawerHeader className="gap-1.5 pr-28 @2xl/drawer:pr-72">
-        <DrawerTitle className="min-w-0 truncate text-14 font-medium text-t1">
-          {group.title}
-        </DrawerTitle>
-        <DrawerDescription asChild>
-          <div className="space-y-1 text-12 text-t3">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="chip">{group.status}</span>
-              {goalApplied && <span>Applied to goal staging.</span>}
-              {query.data?.managerRepairRequired ? (
-                <span role="status">
-                  Manager repair required. Ask the project manager to resolve this task’s memory
-                  conflict.
-                </span>
-              ) : query.data?.waitingForRuntime ? (
-                <span role="status">Waiting for runtime…</span>
-              ) : null}
-              {query.data?.applying && <span role="status">Applying…</span>}
-            </div>
-            <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono">
-              <CopyableRef value={`memory://${String(group.seq)}`} />
-              <span aria-hidden>·</span>
-              <span>{fromDestination ? "current destination → proposal" : "base → proposal"}</span>
-            </div>
-          </div>
-        </DrawerDescription>
-      </DrawerHeader>
+      <RefHeader
+        surface="drawer"
+        kind="memory"
+        kindLabel="Memory"
+        title={group.title}
+        refValue={memoryRef}
+        facts={
+          <>
+            <span className="chip">{group.status}</span>
+            {goalApplied && <span>Applied to goal staging.</span>}
+            {query.data?.managerRepairRequired ? (
+              <span role="status">
+                Manager repair required. Ask the project manager to resolve this task’s memory
+                conflict.
+              </span>
+            ) : query.data?.waitingForRuntime ? (
+              <span role="status">Waiting for runtime…</span>
+            ) : null}
+            {query.data?.applying && <span role="status">Applying…</span>}
+            <span>{fromDestination ? "current destination → proposal" : "base → proposal"}</span>
+          </>
+        }
+        viewControls={
+          onModeChange && !entry.expanded ? (
+            <ContentModeSwitcher mode={mode} onModeChange={onModeChange} />
+          ) : undefined
+        }
+      />
       <ScrollArea className="min-h-0 flex-1">
         <div className="space-y-5 p-4">
           <MemoryChangeFieldDiffs
