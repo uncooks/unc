@@ -40,6 +40,7 @@ import {
 import {
   currentRemoteSelection,
   remoteConnections,
+  remoteHasAppDelivery,
   requireRemoteSelection,
 } from "@/server/git/remote-connection";
 import { purgeRetiredWebhookRegistrations } from "@/server/git/webhook-registration";
@@ -56,6 +57,7 @@ vi.mock("@/server/git/remote-connection", async (actual) => {
     ...connection,
     currentRemoteSelection: vi.fn(),
     remoteConnections: vi.fn(),
+    remoteHasAppDelivery: vi.fn(connection.remoteHasAppDelivery),
     requireRemoteSelection: vi.fn(connection.requireRemoteSelection),
   };
 });
@@ -787,6 +789,94 @@ describe("remote hook registration", () => {
     expect(send.mock.calls.every(([call]) => call.operation.type === "registerWebhook")).toBe(true);
     expect(await installed(second)).toMatchObject({ webhookId: null });
   });
+
+  it.each(["direct", "retiring", "project", "account", "native", "replaced"])(
+    "settles a delayed installed-hook DELETE after replacement demand parks: %s",
+    async (mode) => {
+      const ref = repo("one", mode === "native" ? "github" : "gitlab");
+      await attach(ref, witness(mode === "native" ? "git_pat" : "gitlab_bot"));
+      const actual = createRemoteHookRegistration(dispatch, remoteHookCleanup);
+      const reconcile = createRemoteHookReconcileJob(db, {
+        registration: actual,
+        cleanup: remoteHookCleanup,
+      });
+      send.mockResolvedValueOnce({ id: "old" });
+      expect(await actual.register(db, ref)).toBe("registered");
+      const original = must(prepared.get(ref.remoteId));
+      const pat = { ...witness("git_pat", 2), integrationId: "new-pat" };
+      const next = {
+        ...original,
+        credentialWitness: pat,
+        anchor: {
+          ...original.anchor,
+          kind: "pat" as const,
+          integrationId: pat.integrationId,
+          lifecycleRevision: pat.lifecycleRevision,
+          slot: pat.slot,
+        },
+      };
+      prepared.set(ref.remoteId, next);
+      await expect(actual.register(db, ref)).rejects.toHaveProperty(
+        "name",
+        "RemoteHookRegistrationPendingError",
+      );
+      const job = cleanupJob();
+      const item = must((await job.claim(db, { limit: 1 }))[0]);
+      send.mockResolvedValueOnce(null);
+      const result = await job.run(item);
+      await db.update(projectHookCleanups).set({
+        providerDispatchStartedAt: new Date(1),
+        providerDispatchLeaseUntil: new Date(2),
+        claimUntil: new Date(3),
+      });
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      expect((await actual.status(db, ref)).manualBlock?.code).toBe("cleanup_unconfirmed");
+      await db.transaction((tx) => armRemoteHookReconcile(tx, ref));
+      const demand = async () => must((await db.select().from(remoteHookReconciles))[0]);
+      const run = async () => {
+        vi.mocked(requireRemoteSelection).mockResolvedValueOnce({
+          anchor: next.anchor,
+          candidate: null,
+          envelope: null,
+          nowMs: Date.now(),
+        });
+        const claim = must((await reconcile.claim(db, { limit: 1 }))[0]);
+        await reconcile.complete(claim, await reconcile.run(claim));
+      };
+      if (mode === "native") {
+        await db.update(remoteHookReconciles).set({ dueAt: null });
+        vi.mocked(remoteHasAppDelivery).mockResolvedValueOnce(true);
+      } else await run();
+      expect((await demand()).dueAt).toBeNull();
+      if (mode === "retiring") await db.update(projectGitRemotes).set({ state: "retiring" });
+      if (mode === "account") await db.update(accounts).set({ deletionStartedAt: new Date() });
+      if (mode === "project")
+        await db.update(projects).set({ canvasDeletionStartedAt: new Date() });
+      if (mode === "replaced")
+        await db.update(projectGitRemotes).set({ webhookInstalledGeneration: randomUUID() });
+      await job.complete(item, result);
+      expect((await db.select().from(projectHookCleanups))[0]).toMatchObject({
+        outcome: "deleted",
+        manualBlock: null,
+      });
+      if (mode !== "direct") {
+        expect((await demand()).dueAt).toBeNull();
+        return;
+      }
+      expect((await demand()).dueAt).toBeInstanceOf(Date);
+      send.mockResolvedValueOnce({ id: "new" });
+      await run();
+      expect(await installed(ref)).toMatchObject({
+        webhookId: "new",
+        webhookReplacementPendingAt: null,
+      });
+      expect(send.mock.calls.map(([call]) => call.operation.type)).toEqual([
+        "registerWebhook",
+        "deleteWebhook",
+        "registerWebhook",
+      ]);
+    },
+  );
 
   it("keeps denied old GitLab hook cleanup with its bot across PAT fallback and acknowledgement", async () => {
     const first = repo("one", "gitlab"),

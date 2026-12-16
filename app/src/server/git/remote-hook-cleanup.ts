@@ -34,7 +34,12 @@ import { asError } from "@/server/tracing";
 import { GitProviderError } from "./errors";
 import { legacyOriginId } from "./legacy-authority";
 import { retireProjectRemote } from "./project-remotes";
-import { frozenRemoteHookSelection, lockRemoteCoverage, type RemoteRef } from "./remote-connection";
+import {
+  frozenRemoteHookSelection,
+  lockRemoteCoverage,
+  remoteHasAppDelivery,
+  type RemoteRef,
+} from "./remote-connection";
 import {
   remoteHookCallbackSchema,
   remoteHookCredentialWitnessSchema,
@@ -301,8 +306,8 @@ async function clearInstalled(
   input: { hookId: string; installedGeneration: string | null },
 ) {
   // Compensation and marker recovery must not clear an installed replacement.
-  if (!input.installedGeneration) return;
-  await tx
+  if (!input.installedGeneration) return false;
+  const [cleared] = await tx
     .update(remotes)
     .set({
       webhookId: null,
@@ -321,7 +326,9 @@ async function clearInstalled(
         eq(remotes.webhookId, input.hookId),
         eq(remotes.webhookInstalledGeneration, input.installedGeneration),
       ),
-    );
+    )
+    .returning({ id: remotes.id });
+  return !!cleared;
 }
 
 async function retireAttempt(tx: Tx, ref: RemoteRef, row: Registration) {
@@ -1057,18 +1064,18 @@ export function createRemoteHookCleanup(deps: {
             );
           }
         } else {
-          await clearInstalled(tx, ref, current);
-        }
-        if (
-          !deletion &&
-          !owner.projectDeleting &&
-          !account.deletionStartedAt &&
-          owner.remote.state === "attached" &&
-          !current.registrationId &&
-          !current.installedGeneration
-        ) {
-          const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
-          await armRemoteHookReconcile(tx, ref);
+          const cleared = await clearInstalled(tx, ref, current);
+          const replacing = cleared && owner.remote.webhookReplacementPendingAt !== null;
+          if (
+            !deletion &&
+            !deleting &&
+            owner.remote.state === "attached" &&
+            (!current.installedGeneration || replacing) &&
+            (current.provider !== "github" || !(await remoteHasAppDelivery(tx, ref)))
+          ) {
+            const { armRemoteHookReconcile } = await import("./remote-hook-jobs");
+            await armRemoteHookReconcile(tx, ref);
+          }
         }
         const success = outcome.externalSuccess;
         if (success && externalCauseKeyIdentity(success.key) === externalCauseKeyIdentity(key))
