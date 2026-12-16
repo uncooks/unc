@@ -113,6 +113,7 @@ import {
   taskEffects,
   taskInputMailbox,
   taskStates,
+  taskFollowupCycleOwners,
   taskSubscriptions,
   tasks,
   users,
@@ -1709,15 +1710,21 @@ describePostgres("remote webhook transport", () => {
       ]);
     });
 
-    async function confirmReopenCheckout(taskId: string, head: string) {
+    async function confirmReopenCheckout(
+      taskId: string,
+      head: string,
+      launchEpoch = 1,
+      offset = 0,
+    ) {
       const { handleRuntimeSignal } = await import("@/server/runtime/signals");
       const { activeAgentsSignal, TEST_STREAM_EPOCH } = await import("../helpers/runtime-signal");
       const { installActiveAgentsSnapshot } = await import("@/server/runtime/state-stream-order");
       const authority = must(authorityForRuntime(runtimeId), "runtime");
       const connectionId = authority.connectionId;
-      await first.db.transaction((tx) =>
-        installActiveAgentsSnapshot(tx, authority, activeAgentsSignal([], connectionId)),
-      );
+      if (!offset)
+        await first.db.transaction((tx) =>
+          installActiveAgentsSnapshot(tx, authority, activeAgentsSignal([], connectionId)),
+        );
       const agent = must(
         (await first.db.select().from(agents).where(eq(agents.taskId, taskId)))[0],
         "reopened agent",
@@ -1739,12 +1746,12 @@ describePostgres("remote webhook transport", () => {
         });
       const readTask = async () =>
         (await first.db.select().from(tasks).where(eq(tasks.id, taskId)))[0];
-      expect((await readTask())?.codeTargetAdoptFromSha).toBe(headSha);
+      if (launchEpoch) expect((await readTask())?.codeTargetAdoptFromSha).toBe(headSha);
       await handleRuntimeSignal(
         identifiedRuntimeSignal({
           ...identity,
           type: "AgentSpawned",
-          stateSequence: 1,
+          stateSequence: offset + 1,
           pid: 42,
           worktreePath: agent.worktreePath,
           checkedOutHeadSha: head,
@@ -1754,13 +1761,13 @@ describePostgres("remote webhook transport", () => {
       expect(await readTask()).toMatchObject({
         codeTargetAdoptFromSha: null,
         codeTargetRemoteHeadSha: head,
-        codeTargetEpoch: 1,
+        codeTargetEpoch: launchEpoch,
       });
       await handleRuntimeSignal(
         identifiedRuntimeSignal({
           ...identity,
           type: "AgentStateChanged",
-          stateSequence: 2,
+          stateSequence: offset + 2,
           state: { newState: "idle" },
         }),
         context(),
@@ -1770,7 +1777,7 @@ describePostgres("remote webhook transport", () => {
           identifiedRuntimeSignal({
             ...identity,
             type: "AgentStateChanged",
-            stateSequence,
+            stateSequence: offset + stateSequence,
             turnEpoch: stateSequence - 2,
             state: { newState: "working" },
             startedDeliveryId,
@@ -1784,6 +1791,8 @@ describePostgres("remote webhook transport", () => {
       "open",
       "reopen",
       "post-start edit",
+      "post-start independent reopen",
+      "post-start first reopen",
       "post-start changed head",
       "checkout before drain",
       "checkout before dispatch",
@@ -1843,12 +1852,8 @@ describePostgres("remote webhook transport", () => {
             assignment.targetAgentId,
           );
         });
-        if (mode !== "open") {
+        const closeOwner = async () => {
           const state = must((await first.db.select().from(taskStates))[0], "started");
-          await first.db
-            .update(gitPushRequests)
-            .set({ codeTargetEpoch: 0 })
-            .where(eq(gitPushRequests.taskId, taskId));
           await deferredPostCommitWork.run([], () =>
             runGuardedTerminalCommand(first.db, {
               taskId,
@@ -1863,8 +1868,16 @@ describePostgres("remote webhook transport", () => {
             }),
           );
           await finishClose(taskId);
+        };
+        if (mode !== "open") {
+          await first.db
+            .update(gitPushRequests)
+            .set({ codeTargetEpoch: 0 })
+            .where(eq(gitPushRequests.taskId, taskId));
+          if (mode !== "post-start first reopen") await closeOwner();
         }
-        const postStart = mode === "post-start edit" || mode === "post-start changed head";
+        const originalEpoch = mode === "post-start first reopen" ? 0 : 1;
+        const postStart = mode.startsWith("post-start");
         const text = "@unc implement this follow-up";
         const payload = prComment(702, text);
         expect((await signedDirect(b, "resolver-follow", payload)).status).toBe(200);
@@ -1872,7 +1885,7 @@ describePostgres("remote webhook transport", () => {
         expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
         await assertPinnedPrFollowUp(taskId, revisionId, text);
         expect(await first.db.$count(taskChannels)).toBe(0);
-        if (mode !== "open") {
+        if (mode !== "open" && originalEpoch) {
           const original = must((await first.db.select().from(taskInputMailbox))[0], "original");
           expect(original.presentation?.obligation?.targetProof).toMatchObject({
             slotId: original.id,
@@ -1907,7 +1920,9 @@ describePostgres("remote webhook transport", () => {
           expect(edited[0]?.deliveryId).not.toBe(original.deliveryId);
           expect(edited[0]?.payload).toContain("edited text");
         }
-        const started = postStart ? await confirmReopenCheckout(taskId, headSha) : null;
+        const started = postStart
+          ? await confirmReopenCheckout(taskId, headSha, originalEpoch)
+          : null;
         if (mode === "checkout before drain") await confirmReopenCheckout(taskId, headSha);
         const before = operations.length;
         await drainStagedHead();
@@ -1949,15 +1964,33 @@ describePostgres("remote webhook transport", () => {
           expect(inputFrames[0]).toContain(mode === "open" || postStart ? text : "edited text");
         }
         if (started) {
+          let receipt = started;
           const consume = async (sequence: number) => {
             const [pending] = await first.db.select().from(pendingAgentInputs);
             const guard = pending?.dispatchGuard;
             if (guard?.kind !== "integration_input" || !guard.attempt)
               throw new Error("Missing frame");
-            await started(guard.attempt.attemptId, sequence);
+            await receipt(guard.attempt.attemptId, sequence);
             expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           };
           await consume(3);
+          const independent =
+            mode === "post-start independent reopen" || mode === "post-start first reopen";
+          if (independent) {
+            await closeOwner();
+            const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+            const closed = must((await first.db.select().from(agents))[0], "closed agent");
+            await deferredPendingInputTargets.run(new Set(), () =>
+              deferredPostCommitWork.run([], () =>
+                reopenCompletedTaskForAgent(first.db, taskId, closed, { source: "user", userId }),
+              ),
+            );
+            receipt = await confirmReopenCheckout(taskId, headSha, originalEpoch + 1, 3);
+            await first.db
+              .update(taskEffects)
+              .set({ state: "succeeded" })
+              .where(eq(taskEffects.taskId, taskId));
+          }
           if (mode === "post-start changed head")
             await first.db
               .update(tasks)
@@ -1975,13 +2008,31 @@ describePostgres("remote webhook transport", () => {
           }
           expect(slots, await reportDeliveries()).toHaveLength(2);
           const correction = must(slots[1], "correction");
+          const [current] = await first.db
+            .select({ eventId: taskFollowupCycleOwners.reopenedEventId })
+            .from(taskFollowupCycleOwners)
+            .innerJoin(
+              taskStates,
+              and(
+                eq(taskStates.taskId, taskFollowupCycleOwners.taskId),
+                eq(taskStates.cycle, taskFollowupCycleOwners.cycle),
+              ),
+            )
+            .where(eq(taskStates.taskId, taskId));
           expect(correction.presentation?.obligation?.targetProof).toMatchObject({
             slotId: correction.id,
             originalId: slots[0]?.deliveryId,
             epoch: 0,
-            launchEpoch: 1,
-            eventId: slots[0]?.presentation?.obligation?.targetProof?.eventId,
+            launchEpoch: independent ? originalEpoch + 1 : 1,
+            eventId: must(current, "current reopen").eventId,
           });
+          if (independent) {
+            const original = slots[0]?.presentation?.obligation?.targetProof;
+            expect(original?.launchEpoch).toBe(originalEpoch || undefined);
+            expect(correction.presentation?.obligation?.targetProof?.eventId).not.toBe(
+              original?.eventId,
+            );
+          }
           await drainStagedHead();
           await deferredPostCommitWork.run([], () =>
             dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
@@ -2811,7 +2862,7 @@ describePostgres("remote webhook transport", () => {
           taskId,
           agentId: agent.id,
           previousLifecycleEventId: agent.lastLifecycleEventId,
-          dedupeKey: "close-exit:" + taskId,
+          dedupeKey: "close-exit:" + taskId + ":" + agent.executionGeneration,
           source: "runtime",
           payload: {
             type: "AgentLifecycleExited",
@@ -3189,7 +3240,7 @@ describePostgres("remote webhook transport", () => {
           });
           await protectedActions();
           await holds(true);
-          await admin.checkIfSent(ref);
+          if (result !== "wrong") await admin.checkIfSent(ref);
         }
         markerResult = "found";
         await close();
@@ -3202,7 +3253,7 @@ describePostgres("remote webhook transport", () => {
           .set({ taskDataRetentionDays: 7 })
           .where(eq(projects.id, task.projectId));
         await first.query(
-          "update integration_outbox set reconcile_due_at=null,reconcile_retry_after=null",
+          "update integration_outbox set reconcile_first_failed_at=now()-interval '25 hours'",
         );
         await armForTest(second.db, taskDataRetentionColumns, task.id);
         const retention = await claimRetention(second.db, taskDataRetentionColumns, task.id);
@@ -3212,7 +3263,13 @@ describePostgres("remote webhook transport", () => {
           JSON.stringify(await first.db.select().from(pendingAgentInputs)),
         ).toEqual({ retryable: "integration_outbox_work_pending" });
         expect(await first.db.$count(tasks)).toBe(1);
+        const parked = await journal();
+        expect(parked.reconcileDueAt).toBeNull();
         await admin.checkIfSent(ref);
+        const rearmed = await journal();
+        expect(rearmed.reconcileFirstFailedAt).toBeNull();
+        expect(rearmed.providerCheckpoint).toEqual(parked.providerCheckpoint);
+        expect(rearmed.resendCount).toBe(parked.resendCount);
         if (mode === "uncertain") {
           await disconnect(binding.ref);
           const count = operations.length;

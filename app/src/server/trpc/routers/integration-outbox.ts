@@ -663,6 +663,7 @@ export const integrationOutboxRouter = router({
             reconcileDueAt: dbNow(),
             reconcileRetryAfter: null,
             reconcileAttempts: 0,
+            ...(unresolvedRemoteSend(live) ? { reconcileFirstFailedAt: null } : {}),
             updatedAt: dbNow(),
           })
           .where(eq(integrationOutbox.id, op.id))

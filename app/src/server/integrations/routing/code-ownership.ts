@@ -181,7 +181,7 @@ export async function readCodeOwnershipArtifacts(
 export async function resolveCodeOwnership(
   tx: AppDb | Tx,
   input: CodeOwnershipInput,
-  retained?: import("@/server/db/schema").ForgeMailObligation["targetProof"],
+  retained?: import("@/server/db/schema").ForgeTargetAdoption,
 ): Promise<CodeOwnershipResult> {
   const repository = repositoryIdentityKey(input.repoUrl, input.provider);
   if (

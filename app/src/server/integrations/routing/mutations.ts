@@ -778,6 +778,7 @@ export async function handoffOriginalSubject(
     pendingInputId?: string | null;
     mailboxId?: string | null;
     materialized?: boolean;
+    resolverEpoch?: number;
     originalUserId?: string;
     claimId?: string | null;
   },
@@ -795,6 +796,9 @@ export async function handoffOriginalSubject(
     ...(prepared
       ? {
           originalId: input.delivery.id,
+          ...(input.resolverEpoch !== undefined && input.mailboxId
+            ? { resolverEpoch: input.resolverEpoch }
+            : {}),
           ...(input.originalUserId ? { originalUserId: input.originalUserId } : {}),
           reopen: inbox.reopenAuthority,
           claimId: input.claimId ?? null,
@@ -1608,6 +1612,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           delivery: live,
           originalId: slot.canonicalDeliveryId,
           correctionSource,
+          targetAdoption: basis.targetAdoption,
           originalUserId: basis.originalUserId,
           reopen: basis.reopen,
           replace: removed ? pending?.dispatchGuard : null,

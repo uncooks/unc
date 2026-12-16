@@ -2271,6 +2271,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
               await recordMailAdoption(
                 ownerTx,
                 taskId,
+                state.cycle,
                 codeTargetLaunch.epoch,
                 adoptFromSha,
                 event.id,

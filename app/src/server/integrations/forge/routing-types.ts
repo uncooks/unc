@@ -191,7 +191,7 @@ export const resolveForgeFollowUpOwner: NonNullable<EventTypeSpec["resolveFollow
 export async function resolveRetainedForgeOwner(
   ...[tx, inbox, resolver, retained]: [
     ...Parameters<NonNullable<EventTypeSpec["resolveFollowUpOwner"]>>,
-    retained?: import("@/server/db/schema").ForgeMailObligation["targetProof"],
+    retained?: import("@/server/db/schema").ForgeTargetAdoption,
   ]
 ) {
   if (resolver && resolver !== FORGE_OWNER_RESOLVER)

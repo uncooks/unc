@@ -534,6 +534,8 @@ export async function commitRoutingOwnerInput(
       })) ?? []);
   await handoffOriginalSubject(tx, context.inbox, {
     originalUserId: userId,
+    resolverEpoch:
+      !profile.claim && profile.task.codeTarget ? profile.task.codeTargetEpoch : undefined,
     taskId: profile.task.id,
     delivery: live,
     revisionId: profile.revision.id,

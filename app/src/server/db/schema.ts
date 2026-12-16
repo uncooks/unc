@@ -12741,6 +12741,22 @@ export const integrationChannelContext = pgTable(
   ],
 );
 
+/** Canonical same-head checkout for one resolver-selected subject. */
+export interface ForgeTargetAdoption {
+  taskId: string;
+  originalId: string;
+  remoteId: string;
+  projectId: string;
+  pushId: string;
+  branch: string;
+  head: string;
+  artifactId: string;
+  number: number;
+  epoch: number;
+  launchEpoch: number;
+  eventId: string;
+}
+
 /** Private admission evidence; never part of a transcript or client presentation. */
 export interface ForgeMailObligation {
   originalId: string;
@@ -12751,21 +12767,7 @@ export interface ForgeMailObligation {
   acceptedAt: string;
   acceptedCycle: number;
   originalUserId: string;
-  targetProof?: {
-    taskId: string;
-    slotId: string;
-    originalId: string;
-    remoteId: string;
-    projectId: string;
-    pushId: string;
-    branch: string;
-    head: string;
-    artifactId: string;
-    number: number;
-    epoch: number;
-    launchEpoch: number;
-    eventId: string;
-  };
+  targetProof?: ForgeTargetAdoption & { slotId: string };
   cycle: number;
   expiresAt?: string;
   claim?: {
