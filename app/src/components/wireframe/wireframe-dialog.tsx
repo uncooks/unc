@@ -3,7 +3,7 @@ import { PendingIcon } from "@/components/ui/pending-icon";
 import { Check, RotateCcw } from "lucide-react";
 
 import { errorText } from "@/lib/error-text";
-import { useState, type CSSProperties } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
 import { trpc } from "@/components/providers";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
@@ -52,6 +52,7 @@ function WireframeEditorSession({
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
+  const popupRef = useRef<HTMLDivElement>(null);
   const [saveAttempt, setSaveAttempt] = useState<{ signature: string; commandId: string } | null>(
     null,
   );
@@ -157,6 +158,13 @@ function WireframeEditorSession({
         }}
       >
         <DialogContent
+          ref={popupRef}
+          // The editor, not its first control: a header control's tooltip
+          // opens on keyboard focus and would take the first Escape, and the
+          // editor's own keys (undo, nudge, delete) work from the start.
+          initialFocus={() =>
+            popupRef.current?.querySelector<HTMLElement>("[data-wireframe-editor]") ?? null
+          }
           data-testid="wireframe-editor"
           showCloseButton={false}
           style={size}
@@ -259,11 +267,18 @@ export function WireframeDialog({
     { projectId, ref: initialRef ?? "" },
     { enabled: open && Boolean(initialRef) },
   );
+  const loadingRef = useRef<HTMLDivElement>(null);
   if (!open) return null;
   if (initialRef && !initial.data) {
     return (
       <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent className="flex flex-col gap-0 p-0" showCloseButton={false}>
+        <DialogContent
+          ref={loadingRef}
+          // Not the X: its tooltip opens on keyboard focus and takes the first Escape.
+          initialFocus={loadingRef}
+          className="flex flex-col gap-0 p-0"
+          showCloseButton={false}
+        >
           <RefHeader
             surface="dialog"
             kind="wireframe"

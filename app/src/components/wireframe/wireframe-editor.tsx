@@ -158,6 +158,9 @@ export function WireframeEditor({
   return (
     <div
       className={styles.editor}
+      // A host focuses this on open, so undo, nudge and delete work at once.
+      tabIndex={-1}
+      data-wireframe-editor=""
       onKeyDown={(event) => {
         if (
           event.target instanceof HTMLElement &&

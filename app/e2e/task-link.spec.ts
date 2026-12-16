@@ -1187,6 +1187,14 @@ test.describe("unc:// task refs resolve to the real task", () => {
     await page.getByRole("link", { name: "the screenshot", exact: true }).click();
     await expect(dialog.getByRole("heading", { name: "Artifact", exact: true })).toBeVisible();
     await expect(dialog.getByTestId("unc-ref-loading")).toBeVisible();
+    // The href it was opened from names the artifact until it resolves.
+    const header = dialog.locator('[data-slot="ref-header"]');
+    await expect(
+      header.getByText(`unc://${projectASlug}/artifact/1`, { exact: true }),
+    ).toBeVisible();
+    // A dialog's own X, never a drawer's expand.
+    await expect(header.getByRole("button", { name: "Close", exact: true })).toBeVisible();
+    await expect(header.locator('[data-slot="drawer-expand"]')).toHaveCount(0);
     release();
     const image = dialog.getByRole("img", { name: artifactTitle });
     await expect(image).toBeVisible();
@@ -1202,6 +1210,9 @@ test.describe("unc:// task refs resolve to the real task", () => {
     // A missing ref reports in the same modal, never in a drawer.
     await page.getByRole("link", { name: "missing screenshot", exact: true }).click();
     await expect(dialog.getByTestId("unc-ref-missing")).toBeVisible();
+    await expect(
+      header.getByText(`unc://${projectASlug}/artifact/9999`, { exact: true }),
+    ).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     expect(await monitor.evaluate(({ mounts }) => mounts.length)).toBe(0);
@@ -1241,6 +1252,9 @@ test.describe("unc:// task refs resolve to the real task", () => {
     const backgroundMounts = await monitor.evaluate(({ mounts }) => mounts.length);
     await drawer.getByRole("link", { name: "nested screenshot", exact: true }).click();
     await expect(dialog.getByRole("img", { name: artifactTitle })).toBeVisible();
+    // Opened over a drawer, it takes none of the drawer's controls.
+    await expect(header.locator('[data-slot="drawer-expand"]')).toHaveCount(0);
+    await expect(header.getByRole("button", { name: "Close", exact: true })).toHaveCount(1);
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(drawer).toBeVisible();
@@ -2104,6 +2118,10 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await expect(view.getByRole("link", { name: "Download", exact: true })).toHaveAttribute(
       "href",
       `/api/artifact-file/${ids.markdown}?download=1`,
+    );
+    await expect(view.getByRole("link", { name: "Download", exact: true })).toHaveAttribute(
+      "download",
+      /.+/,
     );
     await expect(view.getByText("Open in new tab", { exact: true })).toHaveCount(0);
     await expect(view.getByText(`unc://${slug}/artifact/1`, { exact: true })).toBeVisible();
