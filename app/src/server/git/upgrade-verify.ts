@@ -6,6 +6,7 @@ import {
   checkpoint,
   saveCheckpoint,
   serializeUpgrade,
+  withUpgradeRead,
 } from "./upgrade-checkpoint";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -418,22 +419,22 @@ async function verifyOne(
   });
   if (!claim) return;
   const { input, scope, at } = claim;
-  const result = await withMaintenanceRead(scope, () => observe(db, input, scope, start, at)).catch(
-    (error: Error): Outcome => {
-      if (error instanceof GitProviderError && error.errorClass === "rate_limited")
-        return { status: "retry", retryAfterMs: 60_000 };
-      if (error instanceof GithubAppApiError && error.retryAfterMs !== null)
-        return { status: "retry", retryAfterMs: error.retryAfterMs };
-      const status =
-        error instanceof GithubAppApiError
-          ? error.status
-          : error instanceof GitProviderError
-            ? error.statusCode
-            : null;
-      if ([401, 403, 404, 422].includes(status ?? 0)) return { status: "denied" };
-      return { status: "retry" };
-    },
-  );
+  const result = await withUpgradeRead(db, receipt, at + GIT_PAT_PROOF_TTL_MS, () =>
+    withMaintenanceRead(scope, () => observe(db, input, scope, start, at)),
+  ).catch((error: Error): Outcome => {
+    if (error instanceof GitProviderError && error.errorClass === "rate_limited")
+      return { status: "retry", retryAfterMs: 60_000 };
+    if (error instanceof GithubAppApiError && error.retryAfterMs !== null)
+      return { status: "retry", retryAfterMs: error.retryAfterMs };
+    const status =
+      error instanceof GithubAppApiError
+        ? error.status
+        : error instanceof GitProviderError
+          ? error.statusCode
+          : null;
+    if ([401, 403, 404, 422].includes(status ?? 0)) return { status: "denied" };
+    return { status: "retry" };
+  });
   const settled = await db.transaction((tx) => finish(tx, scope, result, start, at));
   report(id, settled);
 }

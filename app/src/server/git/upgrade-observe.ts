@@ -18,12 +18,13 @@ import {
   checkpoint,
   checkCustody,
   saveCheckpoint,
-  UPGRADE_CONCURRENCY,
+  withUpgradeRead,
   type Clearance,
   type ScanAttempt,
 } from "./upgrade-checkpoint";
 import { observerClock, observerInventory, type Observer } from "./observer-inventory";
 import { matchesRepositoryRoute } from "./repository-conflict";
+import { repositoryCoordinates } from "./repo-url";
 import { GitProviderError } from "./errors";
 import { RuntimeRequiredError } from "./runtime-required";
 import {
@@ -189,6 +190,17 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
     o.provider === "github_app" ? Infinity : (o.expires ?? Infinity),
   );
   requireEvidence(until > at, "expired observer", id);
+  // The frozen PAT binding includes every configured pin, independently
+  // of whether any project is attached or granted access to that route.
+  const pins =
+    auth.provider === "git_pat"
+      ? auth.coverage.map(({ repoUrl, forgeRepoId }) => ({
+          ...repositoryCoordinates(repoUrl),
+          id: "pat:" + hash([o.binding, repoUrl, forgeRepoId]),
+          forgeRepoId,
+        }))
+      : [];
+  const watched = [...o.candidates, ...pins];
   const p = {
     id,
     attempt: crypto.randomUUID(),
@@ -198,34 +210,18 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
     // waiter (35s grace) after the caller stops awaiting the scan.
     drain: until + 155_000,
     replaced: false,
-    routes: o.candidates.map((r) => r.id),
+    routes: watched.map((r) => r.id),
   };
   c.pending.push(p);
   scan.proof = null;
   c.signing = null;
   await saveCheckpoint(tx, c);
-  return { p, o, auth, uses, run: c.run };
+  return { p, o, auth, uses, run: c.run, base, watched };
 }
 
 type Reservation = NonNullable<Awaited<ReturnType<typeof reserve>>>;
 
-// Native scans issue sequential reads. PATs share these same slots per
-// repository, not per batch. A caller timeout does not free an active slot.
-let available = UPGRADE_CONCURRENCY;
-const waiting: (() => void)[] = [];
-async function admit<T>(read: () => Promise<T>): Promise<T> {
-  if (available) available--;
-  else await new Promise<void>((resolve) => waiting.push(resolve));
-  try {
-    return await read();
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else available++;
-  }
-}
-
-async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
+async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) {
   let accounted = true;
   let complete = false;
   let rows: readonly RepositoryObservation[] = [];
@@ -356,7 +352,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
             );
             enumerate();
             const result = await verifyPatRepositories(db, {
-              admit,
+              admit: (read) => withUpgradeRead(db, base, p.until, read, p.drain),
               accountId,
               token,
               gitProvider: config.provider,
@@ -399,7 +395,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run }: Reservation) {
 // may earn credit; replaced replies can still add a veto before handoff.
 async function settle(
   tx: Tx,
-  { p, o, run, uses }: Reservation,
+  { p, o, run, uses, watched }: Reservation,
   result: Awaited<ReturnType<typeof collect>>,
 ) {
   await serializeUpgrade(tx);
@@ -420,7 +416,7 @@ async function settle(
   if (!pending || !scan || c.run !== run) return;
   const at = await observerClock(tx);
   const seen: string[] = [];
-  for (const route of o.candidates) {
+  for (const route of watched) {
     for (const row of result.rows) {
       if (!matchesRepositoryRoute(route, row)) continue;
       if (route.forgeRepoId !== row.repoId) {
@@ -461,9 +457,12 @@ export async function scanObserver(db: AppDb, id: string, renew: boolean) {
   const job = await db.transaction((tx) => reserve(tx, id, renew));
   if (!job) return;
   const read = () => collect(db, job);
-  const result = (job.auth.provider === "git_pat" ? read() : admit(read)).then((r) =>
-    db.transaction((tx) => settle(tx, job, r)),
-  );
+  // Native probes are sequential. PATs acquire slots per repository.
+  const result = (
+    job.auth.provider === "git_pat"
+      ? read()
+      : withUpgradeRead(db, job.base, job.p.until, read, job.p.drain)
+  ).then((r) => db.transaction((tx) => settle(tx, job, r)));
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([

@@ -1,4 +1,5 @@
 import { checkpoint } from "@/server/git/upgrade-checkpoint";
+import * as observers from "@/server/git/upgrade-observe";
 import * as installations from "@/server/git/github-app/installations";
 import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { startUpgradeVerification } from "@/server/git/upgrade-verify";
@@ -569,11 +570,11 @@ describePostgres("migration runner", () => {
     setTestDb(null);
   }
 
-  it("shares four runtime reads across concurrent account PAT inventories", async () => {
+  async function patInventories(count: number) {
     await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     const db = drizzle({ client: appPool, relations: appRelations });
     const { id: accountId } = await seedAccount(db, { slug: "pat-batches" });
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= count; i++) {
       const pat = unverifiedPat(accountId);
       const config = { ...pat.config, provider: "github" as const, origin: "https://github.com" };
       await db.insert(accountIntegrations).values({ ...pat, config, displayName: "PAT " + i });
@@ -610,52 +611,125 @@ describePostgres("migration runner", () => {
     await runMigrations({ databaseUrl });
     const baseline = await checkUpgrade(db);
     boot(baseline.run);
-    const start = await db.transaction(observerClock);
-    let at = start;
-    vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
-    // Let all four inventories request their first batch together.
-    const ready = Promise.withResolvers<boolean>();
-    let jobs = 0;
-    const verify = patVerification.verifyPatRepositories;
-    vi.spyOn(patVerification, "verifyPatRepositories").mockImplementation(async (...args) => {
-      if (++jobs === 4) ready.resolve(true);
-      await ready.promise;
-      return verify(...args);
-    });
-    let active = 0;
-    let peak = 0;
-    let wave = Promise.withResolvers<boolean>();
+    return { db, baseline };
+  }
+
+  it("retains a PAT path contradiction without a project through a matching retry", async () => {
+    const { db, baseline } = await patInventories(1);
     const probe = vi
       .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
-      .mockImplementation(async function (this: RuntimeGitProvider, id) {
-        peak = Math.max(peak, ++active);
-        const wait = wave.promise;
-        if (active % 4 === 0) {
-          at += 17000;
-          wave.resolve(true);
-          wave = Promise.withResolvers<boolean>();
-        }
-        await wait;
-        active--;
-        return {
+      .mockImplementation(function (this: RuntimeGitProvider, id) {
+        return Promise.resolve({
+          gitProvider: this.repository.provider,
           repoId: id ?? "",
           repoUrl: this.repository.repoUrl,
-          gitProvider: this.repository.provider,
           owner: { login: "private-owner", userId: "1", email: null },
           expiresAt: null,
           membershipExpiresAt: null,
-        };
+        });
+      })
+      .mockImplementationOnce(function (this: RuntimeGitProvider) {
+        return Promise.resolve({
+          denied: "repository_identity_mismatch" as const,
+          repositoryObservation: {
+            gitProvider: this.repository.provider,
+            repoId: "71",
+            repoUrl: this.repository.repoUrl,
+          },
+        });
       });
     try {
+      expect(baseline.projects).toEqual([]);
       await mounted(db);
-      expect(probe).toHaveBeenCalledTimes(16);
-      expect(peak).toBe(4);
-      expect(at - start).toBe(68000);
-      expect((await participant(db))?.until).toBe(start + 120000);
+      expect(await participant(db)).toBeNull();
+      const read = () => db.transaction((tx) => checkpoint(tx, baseline));
+      const conflicts = (await read()).scans[0]?.conflicts;
+      expect(conflicts).toEqual([expect.stringMatching(/^pat:/)]);
+      await runMigrations({ databaseUrl });
+      await mounted(db);
+      expect(probe).toHaveBeenCalledTimes(4);
+      expect((await read()).scans[0]?.conflicts).toEqual(conflicts);
+      expect(await participant(db)).toBeNull();
     } finally {
       resetBoot();
     }
   }, 120000);
+
+  it.each([1, 2])(
+    "shares four runtime reads across concurrent account PAT inventories on %i driver(s)",
+    async (drivers) => {
+      const { db, baseline } = await patInventories(4);
+      const pool = new Pool({ connectionString: databaseUrl });
+      const replica = drizzle({ client: pool, relations: appRelations });
+      if (drivers === 2) {
+        // Force split ownership, not two drivers racing for identical work.
+        const scan = observers.scanObserver;
+        vi.spyOn(observers, "scanObserver").mockImplementation((owner, id, renew) => {
+          const index = baseline.observers.findIndex((o) => o.id === id);
+          return (index % 2 === 0) === (owner === db) ? scan(owner, id, renew) : Promise.resolve();
+        });
+      }
+      const start = await db.transaction(observerClock);
+      let at = start;
+      vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
+      // Let all four inventories request their first batch together.
+      const ready = Promise.withResolvers<boolean>();
+      let jobs = 0;
+      const verify = patVerification.verifyPatRepositories;
+      vi.spyOn(patVerification, "verifyPatRepositories").mockImplementation(async (...args) => {
+        if (++jobs === 4) ready.resolve(true);
+        await ready.promise;
+        return verify(...args);
+      });
+      let active = 0;
+      let peak = 0;
+      const full = Promise.withResolvers<boolean>();
+      const release = Promise.withResolvers<boolean>();
+      let wave = Promise.withResolvers<boolean>();
+      const probe = vi
+        .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+        .mockImplementation(async function (this: RuntimeGitProvider, id) {
+          peak = Math.max(peak, ++active);
+          const wait = wave.promise;
+          if (active % 4 === 0) {
+            full.resolve(true);
+            await release.promise;
+            at += 17000;
+            wave.resolve(true);
+            wave = Promise.withResolvers<boolean>();
+          }
+          await wait;
+          active--;
+          return {
+            repoId: id ?? "",
+            repoUrl: this.repository.repoUrl,
+            gitProvider: this.repository.provider,
+            owner: { login: "private-owner", userId: "1", email: null },
+            expiresAt: null,
+            membershipExpiresAt: null,
+          };
+        });
+      try {
+        const startup = Promise.all([mounted(db), drivers === 2 ? mounted(replica) : null]);
+        await full.promise;
+        const inFlight = await replica.transaction((tx) => checkpoint(tx, baseline));
+        release.resolve(true);
+        await startup;
+        expect(inFlight.reads).toHaveLength(4);
+        expect(inFlight.pending).toHaveLength(4);
+        expect((await replica.transaction((tx) => checkpoint(tx, baseline))).reads).toEqual([]);
+        expect(probe).toHaveBeenCalledTimes(16);
+        expect(peak).toBe(4);
+        expect(at - start).toBe(68000);
+        expect((await participant(db))?.until).toBe(start + 120000);
+      } finally {
+        release.resolve(true);
+        await pool.end();
+        resetBoot();
+      }
+    },
+    120000,
+  );
 
   it.each(["pat", "shared bot"])(
     "overlaps 13 colliding %s reads and 25 signing probes through the startup renewal point",

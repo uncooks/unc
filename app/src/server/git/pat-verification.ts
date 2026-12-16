@@ -159,6 +159,8 @@ function attestationDenial(repo: Repository, value: RepositoryObservation): Deni
   return null;
 }
 
+type Admission = <T>(read: () => Promise<T>) => Promise<T>;
+
 async function verifyRepository(
   db: AppDb,
   input: {
@@ -166,6 +168,7 @@ async function verifyRepository(
     token: SealedSecretInput;
     setupActor?: SetupActor;
     held?: HeldPath[];
+    admit?: Admission;
   },
   repo: Repository,
   expectedRepositoryId: string | undefined,
@@ -179,7 +182,8 @@ async function verifyRepository(
       actor: null,
       setupActor: input.setupActor,
     });
-    const result = await provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
+    const read = () => provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
+    const result = await (input.admit ? input.admit(read) : read());
     // Do not turn malformed replies or outer command failures into evidence
     // of permission loss.
     const decoded = providerOpResultSchemas.verifyGitPatRepository.safeParse({
@@ -217,7 +221,7 @@ export async function verifyPatRepositories(
     origin: string;
     repositories: readonly Repository[];
     held?: HeldPath[];
-    admit?: <T>(read: () => Promise<T>) => Promise<T>;
+    admit?: Admission;
     retained?: Coverage;
     expected?: { repoUrlKey: string; forgeRepoId: string };
     refresh?: { knownTokenExpiry: string | null };
@@ -250,10 +254,10 @@ export async function verifyPatRepositories(
       break;
     }
     const batch = await Promise.all(
-      input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => {
-        const read = () => verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey));
-        return { repo, result: await (input.admit ? input.admit(read) : read()) };
-      }),
+      input.repositories.slice(offset, offset + PROBE_CONCURRENCY).map(async (repo) => ({
+        repo,
+        result: await verifyRepository(db, input, repo, expectedIds.get(repo.repoUrlKey)),
+      })),
     );
     for (const { repo, result } of batch) {
       const expectedId = expectedIds.get(repo.repoUrlKey);

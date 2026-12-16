@@ -7,7 +7,12 @@ import { hashTaskStatePayload as hash } from "@/server/task-state/payload-hash";
 import { upgradeRun, withMaintenanceRead } from "../runtime/maintenance";
 import type { RuntimeCommandBody } from "../runtime/protocol";
 import { requireEvidence, type Tx } from "./backfill-evidence";
-import { boundedReads, saveCheckpoint, type SigningFact } from "./upgrade-checkpoint";
+import {
+  boundedReads,
+  saveCheckpoint,
+  withUpgradeRead,
+  type SigningFact,
+} from "./upgrade-checkpoint";
 import { assertScanSend, dutyScope, lockedEvidence, type AutomaticScope } from "./upgrade-observe";
 import type { UpgradeReceipt, UpgradeState } from "./upgrade-state";
 import { upgradeInput } from "./upgrade-source";
@@ -172,7 +177,7 @@ async function evidence(tx: Tx, input?: BootInput) {
     holds,
     targets.map((t) => t.key),
   ]);
-  return { c, targets, scope, until, now };
+  return { c, targets, scope, until, now, base };
 }
 
 type SigningScope = Extract<AutomaticScope, { kind: "signing" }>;
@@ -322,18 +327,18 @@ async function exact(tx: Tx, targets: Target[], facts: SigningFact[]) {
 
 export async function signUpgrade(db: AppDb) {
   const job = await db.transaction(async (tx) => {
-    const { c, scope, until, targets, now } = await evidence(tx);
+    const { c, scope, until, targets, now, base } = await evidence(tx);
     ensure(c.run === upgradeRun() && now < until);
     if (c.signing && c.signing.until > now) return;
     const attempt = randomUUID();
     c.signing = { attempt, scope, at: now, until, facts: [], complete: null, mint: [] };
     await saveCheckpoint(tx, c);
-    return { targets, attempt, run: c.run };
+    return { targets, attempt, base, until };
   });
   if (!job) return null;
   await boundedReads(job.targets, async (t) => {
     try {
-      await probe(db, t, job.run, job.attempt);
+      await withUpgradeRead(db, job.base, job.until, () => probe(db, t, job.base.run, job.attempt));
     } catch {
       console.warn("[git-upgrade] Signing read incomplete; retaining branch policy.");
     }
@@ -369,6 +374,7 @@ export async function verifyUpgradeClearance(tx: Tx, input: BootInput) {
       const pass = c.signing;
       ensure(
         !c.pending.length &&
+          !c.reads.some((r) => r.drain > now) &&
           pass &&
           pass.complete !== null &&
           pass.scope === scope &&

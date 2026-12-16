@@ -1,11 +1,18 @@
 import { bindingMatches, gitTransportTokenBinding } from "@/lib/sealed-secret";
+import { setTimeout as delay } from "node:timers/promises";
+import type { AppDb } from "@/server/db/client";
 import { getEnvelopeWithIdentity, SECRET_NAMES } from "../kbs/secrets-store";
 import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { instanceSettings, projects } from "@/server/db/schema";
 import { hashTaskStatePayload as hash } from "@/server/task-state/payload-hash";
 import { type Tx, requireEvidence } from "./backfill-evidence";
-import { observerInventory, type Inventory, type Observer } from "./observer-inventory";
+import {
+  observerClock,
+  observerInventory,
+  type Inventory,
+  type Observer,
+} from "./observer-inventory";
 import { upgradeCandidates } from "./remote-connection";
 import { upgradeState, type UpgradeReceipt, type UpgradeState } from "./upgrade-state";
 import { legacyOriginId } from "./legacy-authority";
@@ -68,6 +75,7 @@ const signing = z.strictObject({
   complete: z.number().nullable(),
   mint: z.array(z.strictObject({ key: digest, token: digest })),
 });
+const UPGRADE_CONCURRENCY = 4;
 const schema = z.strictObject({
   run: z.uuid(),
   database: z.string(),
@@ -77,6 +85,7 @@ const schema = z.strictObject({
   facts: z.array(fact),
   scans: z.array(scan),
   pending: z.array(pending),
+  reads: z.array(z.strictObject({ id: z.uuid(), drain: z.number() })).max(UPGRADE_CONCURRENCY),
   signing: signing.nullable(),
 });
 export type Clearance = z.infer<typeof schema>;
@@ -198,6 +207,7 @@ export async function freezeClearance(tx: Tx, base: UpgradeReceipt, live: Invent
     facts: [],
     scans: base.observers.map(({ id }) => ({ id, unknown: [], conflicts: [], proof: null })),
     pending: [],
+    reads: [],
     signing: null,
   });
   await tx.insert(instanceSettings).values({ key: "git_upgrade_clearance", value });
@@ -298,7 +308,47 @@ export async function serializeUpgrade(tx: Tx) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('git_upgrade_clearance',0))`);
 }
 
-export const UPGRADE_CONCURRENCY = 4;
+// All replicas share four slots. A crashed caller's reservation survives the
+// last possible send plus authenticated ACK drain, never extending its proof.
+export async function withUpgradeRead<T>(
+  db: AppDb,
+  base: UpgradeReceipt,
+  until: number,
+  read: () => Promise<T>,
+  drain = until + 60_000,
+) {
+  const id = crypto.randomUUID();
+  for (let pause = 25; ; pause = Math.min(250, pause * 2)) {
+    const admitted = await db.transaction(async (tx) => {
+      await serializeUpgrade(tx);
+      const c = await checkpoint(tx, base);
+      const now = await observerClock(tx);
+      requireEvidence(now < until, "read deadline", "database");
+      c.reads = c.reads.filter((r) => r.drain > now);
+      if (c.reads.length >= UPGRADE_CONCURRENCY) return false;
+      c.reads.push({ id, drain });
+      await saveCheckpoint(tx, c);
+      return true;
+    });
+    if (admitted) break;
+    await delay(pause);
+  }
+  try {
+    return await read();
+  } finally {
+    // A failed slot release must not discard an authenticated contradiction.
+    await db
+      .transaction(async (tx) => {
+        await serializeUpgrade(tx);
+        const c = await checkpoint(tx, base);
+        c.reads = c.reads.filter((r) => r.id !== id);
+        await saveCheckpoint(tx, c);
+      })
+      .catch(() => {
+        console.warn("[git-upgrade] Read slot held until drain.");
+      });
+  }
+}
 
 export async function boundedReads<T>(work: T[], read: (input: T) => Promise<void>) {
   let next = 0;
