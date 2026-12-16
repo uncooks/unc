@@ -333,6 +333,10 @@ function earliest(a: string | null, b: string | null) {
   return b === null || Date.parse(a) <= Date.parse(b) ? a : b;
 }
 
+function allowsLogicalHttp(purpose: RemoteAnchor["purpose"]) {
+  return purpose === "recovery" || purpose === "publication" || purpose === "held_signing";
+}
+
 function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   const first = rows[0];
   if (!first) return null;
@@ -359,7 +363,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
   // only for the actual HTTPS endpoint, preserving even an explicit :80.
   const legacy =
-    (purpose === "recovery" || purpose === "publication") &&
+    allowsLogicalHttp(purpose) &&
     remoteId &&
     provider === "gitlab" &&
     savedUrl.startsWith("http://");
@@ -440,7 +444,7 @@ async function resolve(
     requests,
     withDefaultRules,
     undefined,
-    purpose === "recovery" || purpose === "publication",
+    allowsLogicalHttp(purpose),
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -616,8 +620,12 @@ export async function frozenRemoteHookSelection(
 }
 
 /** An absent API credential is distinct from an absent target or ambiguous authority. */
-export async function remoteBranchRuleSelection(db: AppDbOrTx, ref: RemoteRef) {
-  const [result] = await resolve(db, [ref], "automation");
+export async function remoteBranchRuleSelection(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+  purpose: "automation" | "held_signing" = "automation",
+) {
+  const [result] = await resolve(db, [ref], purpose);
   if (!result?.target.forgeRepoId || !result.target.defaultBranch) throw new CoverageChangedError();
   return {
     forgeRepoId: result.target.forgeRepoId,

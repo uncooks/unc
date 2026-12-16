@@ -280,7 +280,7 @@ export async function refreshTransferredBranchRule(
   const target = await db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, ref.accountId);
     await lockRemoteFenceTarget(tx, ref);
-    const scope = await remoteBranchRuleSelection(tx, ref);
+    const scope = await remoteBranchRuleSelection(tx, ref, "held_signing");
     if (scope.forgeRepoId !== expected.forgeRepoId || branch !== expected.branch)
       throw new CoverageChangedError();
     if (scope.anchor) return { ...scope, anchor: scope.anchor };

@@ -1,4 +1,5 @@
 import {
+  maintenanceMode,
   maintenanceRead,
   maintenanceReadSchema,
   scopedProviderSend,
@@ -415,7 +416,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       } else if (this.snapshot.baseProvision) {
         if (this.snapshot.setupActor) throw new CoverageChangedError();
         checkBaseProvisionOperation(remote, this.snapshot.baseProvision.recipe, op);
-      } else checkRemoteOperation(remote, op, this.snapshot.setupActor, this.snapshot.ciRead);
+      } else
+        checkRemoteOperation(
+          remote,
+          op,
+          this.snapshot.setupActor,
+          this.snapshot.ciRead,
+          maintenanceRead(),
+        );
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -1969,7 +1977,25 @@ function checkRemoteOperation(
   op: ProviderOperation,
   actor?: SetupActor,
   ci?: CiReadFence,
+  maintenance?: ReturnType<typeof maintenanceRead>,
 ) {
+  if (anchor.purpose === "held_signing") {
+    if (
+      !actor &&
+      !ci &&
+      maintenanceMode() === "activation" &&
+      maintenance?.kind === "signing" &&
+      maintenance.runId === process.env.UNC_OBSERVER_RUN &&
+      maintenance.accountId === anchor.accountId &&
+      maintenance.remoteId === anchor.remoteId &&
+      maintenance.forgeRepoId === anchor.forgeRepoId &&
+      op.type === "branch_rules" &&
+      op.branch === maintenance.branch &&
+      op.expectedRepositoryId === anchor.forgeRepoId
+    )
+      return;
+    throw new CoverageChangedError();
+  }
   if (
     actor?.branchEdit &&
     (actor.onboarding || actor.recovery || !anchor.remoteId || op.type !== "checkBranch")
@@ -2092,7 +2118,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op, setupActor, ciRead);
+    checkRemoteOperation(anchor, op, setupActor, ciRead, maintenance);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand =

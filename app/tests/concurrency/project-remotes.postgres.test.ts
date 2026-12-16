@@ -4296,6 +4296,7 @@ describePostgres("project remote storage", () => {
       | "disconnect after identity"
       | "group failure"
       | "secret unavailable",
+    gitlabProject?: string,
   ) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -4319,6 +4320,7 @@ describePostgres("project remote storage", () => {
     const network = replicaTestNetwork();
     const socketOwnerTransport = new ReplicaTransport(network.endpoint().io);
     const ops: ProviderOperation[] = [];
+    const signingUrls: string[] = [];
     let stealReservation = false;
     let observed: boolean | null = null;
     const ownerReplica = new RuntimeReplicaRouter(db, socketOwnerTransport, {
@@ -4337,6 +4339,7 @@ describePostgres("project remote storage", () => {
         } finally {
           ready.mockRestore();
         }
+        if (command.op.type === "branch_rules") signingUrls.push(command.repoUrl);
         if (stealReservation && command.op.type === "branch_rules")
           await first.query(
             "update remote_branch_rules set checked_at=checked_at+interval '1 second'",
@@ -4367,7 +4370,24 @@ describePostgres("project remote storage", () => {
             value:
               failure === "group failure" && command.op.type === "gitlabBotCoverage"
                 ? { denied: "transient", observationsAccounted: true, repositoryObservations: [] }
-                : activationReply(command.op, observed),
+                : gitlabProject && command.op.type === "gitlabBotCoverage"
+                  ? {
+                      memberships: [
+                        {
+                          kind: "project",
+                          path: "team/repo",
+                          projectId: "42",
+                          accessLevel: 40,
+                          membershipExpiresAt: null,
+                        },
+                      ],
+                      writeEvidence: { canPush: true, tokenExpiresAt: null },
+                      paginationComplete: true,
+                      repositoryObservations: [
+                        { gitProvider: "gitlab", repoUrl: gitlabProject, repoId: "42" },
+                      ],
+                    }
+                  : activationReply(command.op, observed),
           },
         };
       },
@@ -4376,6 +4396,7 @@ describePostgres("project remote storage", () => {
     await ownerReplica.start();
     return {
       ops,
+      signingUrls,
       async scan(work: () => Promise<object>) {
         const transport = new ReplicaTransport(network.endpoint().io);
         const client = new RuntimeReplicaRouter(db, transport, {
@@ -4944,6 +4965,113 @@ describePostgres("project remote storage", () => {
       rmSync(scratch, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it.each(["converted HTTP", "attached HTTP", "attached HTTPS"] as const)(
+    "signs the exact GitLab pin over HTTPS without rewriting it: %s",
+    async (entry) => {
+      const { db } = first;
+      const converted = entry === "converted HTTP";
+      const secure = entry === "attached HTTPS";
+      const origin = secure ? "https://forge.example:444" : "http://forge.example:444";
+      const repoUrl = origin + "/Team/Repo.git";
+      const effective = "https://forge.example:444/Team/Repo.git";
+      const identity = { repoUrl, gitProvider: "gitlab" as const, forgeRepoId: "42" };
+      const integrationId = await seedGitlabBot(db, {
+        ...owner,
+        host: "forge.example:444",
+        memberships: [],
+        grants: [owner.projectId],
+      });
+      const prepareTransfer = async () => {
+        if (converted) {
+          await db
+            .update(projects)
+            .set({ ...identity, defaultBranch: repo.defaultBranch })
+            .where(eq(projects.id, owner.projectId));
+          await db.insert(projectBranchRules).values({
+            ...legacyAffirmative,
+            repoUrl,
+            gitProvider: identity.gitProvider,
+            branch: repo.defaultBranch,
+          });
+          const capture = await offlineSignedPolicy(
+            db,
+            [{ ...originalProof, ...identity, branch: repo.defaultBranch }],
+            "capture",
+          );
+          const current = { ...identity, origin, verifiedAt, webhookId: null, pat: null };
+          const manifest = {
+            snapshotId: "http-backup",
+            snapshotAt: verifiedAt,
+            projects: [{ ...owner, current, code: [] }, empty],
+          };
+          const { baseline } = await offlineBackfill(db, manifest, dry);
+          await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+          await offlineBackfill(db, manifest, { mode: "verify", baseline });
+          return { kind: "legacy", capture, manifest, manifestBaseline: baseline };
+        }
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, { ...repo, ...identity, origin }),
+        );
+        await db.insert(remoteBranchRules).values({
+          projectId: owner.projectId,
+          remoteId: remote.id,
+          branch: repo.defaultBranch,
+          forgeRepoId: "42",
+          requiresSignedCommits: true,
+          checkedAt: legacyAffirmative.checkedAt,
+        });
+        return { kind: "attached", capture: await offlineSignedPolicy(db, [], "capture") };
+      };
+      const transfer = transferSchema.parse(
+        await offlineSignedPolicy(db, await prepareTransfer(), "preflight"),
+      );
+      await offlineSignedPolicy(db, transfer, "apply");
+      await offlineSignedPolicy(db, transfer, "verify");
+      const remote = must((await db.select().from(projectGitRemotes))[0], "transferred remote");
+      const ref = { ...owner, remoteId: remote.id };
+      const directory = mkdtempSync(join(tmpdir(), "held-http-"));
+      const pin = await startObservers(transfer, directory);
+      const replica = await activationReplica(transfer, undefined, effective);
+      try {
+        expect(
+          await replica.scan(() =>
+            runObserverAction(db, "observer", {
+              action: "scan",
+              accountId: owner.accountId,
+              integrationId,
+              original: pin.original,
+              runId: pin.runId,
+            }),
+          ),
+        ).toMatchObject({ status: "complete" });
+        const ordinary = remoteConnection.remoteBranchRuleSelection(db, ref);
+        if (secure) expect((await ordinary).anchor?.purpose).toBe("automation");
+        else await expect(ordinary).rejects.toThrow();
+        const receipts = await replica.activate(converted);
+        expect(replica.signingUrls).toEqual([effective]);
+        expect(replica.ops.at(-1)).toMatchObject({
+          type: "branch_rules",
+          branch: repo.defaultBranch,
+          expectedRepositoryId: "42",
+        });
+        if (converted) {
+          expect(receipts).toEqual([]);
+          expect((await db.select().from(remoteBranchRules))[0]?.requiresSignedCommits).toBe(true);
+        } else
+          expect(receipts).toMatchObject([
+            { ...ref, branch: repo.defaultBranch, forgeRepoId: "42", requiresSignedCommits: false },
+          ]);
+        const allowed = await stoppedRelease(directory, transfer)(receipts);
+        expect(allowed.status, allowed.stderr).toBe(0);
+        expect((await readProjectRemote(db, remote))?.repoUrl).toBe(repoUrl);
+      } finally {
+        await replica.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 
   it("holds release for an unreadable second remote with no scalar rule until exact settlement", async () => {
     const { db } = first;
