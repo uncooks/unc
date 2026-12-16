@@ -1936,9 +1936,7 @@ describe("project remotes contract", () => {
       const held = dialog();
       expect(
         find(held, (props) => props["data-testid"] === "project-remote-remove-blockers").children,
-      ).toEqual([
-        expect.objectContaining({ props: expect.objectContaining({ children: blocker }) }),
-      ]);
+      ).toMatchObject([{ props: { children: blocker } }]);
       expect(removeButton().disabled).toBe(true);
       expect(child<{ open?: boolean }>(row(), (props) => props.open === true)).toBeDefined();
       expect(mocks.libraryInvalidate).toHaveBeenCalledWith({ projectId: owner.projectId });
@@ -1986,11 +1984,15 @@ describe("project remotes contract", () => {
     });
 
     it.each([
-      ["a refusal", trpcFailure("CONFLICT", "Repository setup changed. Reload and verify again.")],
-      ["an uncertain outcome", trpcFailure("INTERNAL_SERVER_ERROR", "boom")],
+      [
+        "a refusal",
+        trpcFailure("CONFLICT", "Repository setup changed. Reload and verify again."),
+        "refused",
+      ],
+      ["an uncertain outcome", trpcFailure("INTERNAL_SERVER_ERROR", "boom"), "uncertain"],
     ])(
       "invalidates the library on %s of add and remove without replaying",
-      async (_label, error) => {
+      async (_label, error, expected) => {
         const fake = {
           client: {
             projectRemotes: {
@@ -2013,7 +2015,6 @@ describe("project remotes contract", () => {
           preview: PREVIEW as never,
         });
         const removed = await removeRemote(fake as never, target);
-        const expected = error.data?.code === "CONFLICT" ? "refused" : "uncertain";
         expect(added.kind).toBe(expected);
         expect(removed.kind).toBe(expected);
         expect(fake.client.projectRemotes.add.mutate).toHaveBeenCalledOnce();

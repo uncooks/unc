@@ -265,6 +265,7 @@ import {
   publishCommittedTaskMutation,
   publishCommittedTaskMutationWithoutPreImage,
   publishNoticesToConnectedMembers,
+  publishProjectChanged,
   publishProjectListChanged,
 } from "@/server/engine/user-signals";
 import { passReportPayload } from "@/server/engine/validation-rounds";
@@ -7953,6 +7954,29 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         createdAt: new Date(),
       });
       return { userId };
+    }),
+  /**
+   * Publishes one real user signal frame through the production publishers, so
+   * a spec can assert what an open view refetches for exactly that frame kind.
+   */
+  publishUserSignal: protectedProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("projectListChanged"), accountId: z.string().min(1) }),
+        z.strictObject({ kind: z.literal("projectChanged"), projectId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled())
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      if (input.kind === "projectListChanged") {
+        await assertMemberOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        await publishProjectListChanged(ctx.db, input.accountId);
+      } else {
+        await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+        await publishProjectChanged(ctx.db, input.projectId);
+      }
+      return { published: input.kind };
     }),
   /** A bound GitHub App installation row in one of its UI states. */
   seedGithubAppInstallation: protectedProcedure

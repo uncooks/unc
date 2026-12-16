@@ -3,6 +3,13 @@ import { FAKE_GITLAB_BOT_TOKEN, type FakeGitLabProvider } from "./fake-gitlab";
 import type { JsonValue } from "@/lib/json-value";
 import type { FakeProviderOpResults } from "./fake-runtime";
 
+/**
+ * Capabilities a fake runtime answering GitLab bot operations advertises: a
+ * bot probe asks for coverage with write evidence, which the server only
+ * dispatches to a runtime serving repository-bound reads.
+ */
+export const FAKE_GITLAB_RUNTIME_CAPABILITIES = ["repository-bound-reads-v1"];
+
 /** Checked operations used by browser fixtures. Customer tokens stay sealed in commands. */
 export function fakeGitLabRuntimeResults(provider: FakeGitLabProvider): FakeProviderOpResults {
   const origin = new URL(provider.repoUrl).origin;
@@ -81,6 +88,7 @@ export function fakeGitLabRuntimeResults(provider: FakeGitLabProvider): FakeProv
       };
     },
     gitlabBotCoverage: async (command) => {
+      const evidence = command.op.includeEvidence === true;
       const groups = z
         .array(z.object({ id: z.number(), full_path: z.string() }))
         .parse(await botGet(command.repoUrl, "/groups?min_access_level=10"));
@@ -88,40 +96,77 @@ export function fakeGitLabRuntimeResults(provider: FakeGitLabProvider): FakeProv
         kind: "group" | "project";
         path: string;
         accessLevel: number;
+        membershipExpiresAt?: string | null;
         projectId?: string;
       }[] = [];
+      // With evidence, like the runtime: active direct members only, each
+      // with its membership deadline.
+      const memberRow = z
+        .object({
+          access_level: z.number(),
+          state: z.string().optional(),
+          expires_at: z.string().nullable().optional(),
+        })
+        .nullable();
+      const evidenced = (member: z.infer<typeof memberRow>) =>
+        !member || !evidence
+          ? member && { accessLevel: member.access_level }
+          : member.state === "active"
+            ? { accessLevel: member.access_level, membershipExpiresAt: member.expires_at ?? null }
+            : null;
       for (const group of groups) {
-        const member = z
-          .object({ access_level: z.number() })
-          .nullable()
-          .parse(
+        const member = evidenced(
+          memberRow.parse(
             await botGet(
               command.repoUrl,
               `/groups/${String(group.id)}/members/${command.op.userId}`,
             ),
-          );
+          ),
+        );
         if (member)
-          memberships.push({
-            kind: "group",
-            path: group.full_path.toLowerCase(),
-            accessLevel: member.access_level,
-          });
+          memberships.push({ kind: "group", path: group.full_path.toLowerCase(), ...member });
       }
       const projects = z
         .array(projectRow)
         .parse(await botGet(command.repoUrl, "/projects?membership=true&simple=false"));
       for (const project of projects) {
         const direct = project.permissions?.project_access;
-        if (direct)
+        if (!direct) continue;
+        const member = evidence
+          ? evidenced(
+              memberRow.parse(
+                await botGet(
+                  command.repoUrl,
+                  `/projects/${String(project.id)}/members/${command.op.userId}`,
+                ),
+              ),
+            )
+          : { accessLevel: direct.access_level };
+        if (member)
           memberships.push({
             kind: "project",
             path: project.path_with_namespace.toLowerCase(),
-            accessLevel: direct.access_level,
             projectId: String(project.id),
+            ...member,
           });
       }
       memberships.sort((a, b) => a.path.localeCompare(b.path) || a.kind.localeCompare(b.kind));
-      return { ok: true, value: { memberships } };
+      if (!evidence) return { ok: true, value: { memberships } };
+      // Write evidence: the token's expiry and whether its scopes can push.
+      const token = z
+        .object({ expires_at: z.string().nullable(), scopes: z.array(z.string()) })
+        .parse(await botGet(command.repoUrl, "/personal_access_tokens/self"));
+      const scoped = (scope: string) => token.scopes.includes(scope);
+      return {
+        ok: true,
+        value: {
+          memberships,
+          writeEvidence: {
+            canPush: scoped("api") || (scoped("read_api") && scoped("write_repository")),
+            tokenExpiresAt: token.expires_at,
+          },
+        },
+      };
     },
     gitlabBotProjects: async (command) => {
       const rows = z

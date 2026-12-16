@@ -231,14 +231,26 @@ function botAnswer(requestPath: string, repoUrl: string): object | null {
   const pathname = new URL(requestPath, "https://127.0.0.1").pathname;
   if (pathname === "/api/v4/user")
     return { id: FAKE_GITLAB_BOT_USER_ID, username: FAKE_GITLAB_BOT_LOGIN, bot: true };
-  if (pathname === "/api/v4/personal_access_tokens/self") return { expires_at: null };
+  if (pathname === "/api/v4/personal_access_tokens/self")
+    return {
+      user_id: FAKE_GITLAB_BOT_USER_ID,
+      active: true,
+      revoked: false,
+      expires_at: null,
+      scopes: ["api", "write_repository"],
+    };
   if (pathname === "/api/v4/groups")
     return BOT_GROUPS.map(({ id, full_path }) => ({ id, full_path }));
   const member = /^\/api\/v4\/groups\/(\d+)\/members\/(\d+)$/.exec(pathname);
   if (member) {
     const group = BOT_GROUPS.find((entry) => String(entry.id) === member[1]);
     return group && member[2] === String(FAKE_GITLAB_BOT_USER_ID)
-      ? { id: FAKE_GITLAB_BOT_USER_ID, access_level: group.access_level }
+      ? {
+          id: FAKE_GITLAB_BOT_USER_ID,
+          access_level: group.access_level,
+          state: "active",
+          expires_at: null,
+        }
       : null;
   }
   const project = {
