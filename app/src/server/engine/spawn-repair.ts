@@ -711,6 +711,7 @@ export async function armAgentSpawnRepairInTransaction(
     taskId: string;
     restartBudget?: "charge" | "manual_reset" | "none";
     purpose?: AgentSpawnRequestPurpose;
+    coordinatorWakeId?: string;
     invalidationBinding?: string;
     /** A newly created request resumes the failed turn; an adopted owner is unchanged. */
     continueTurn?: true;
@@ -737,15 +738,23 @@ export async function armAgentSpawnRepairInTransaction(
   const target = agentSpawnRepairTarget(input);
   const wireOwner = await readCompetingSpawnOwner(tx, input);
   const existing = await readLiveClaim(tx, input.taskId, target);
-  if (input.invalidationBinding) {
-    if (wireOwner !== null || agent.errorType !== EXECUTION_REPO_INVALIDATED) return null;
+  if (input.invalidationBinding || input.coordinatorWakeId) {
+    if (
+      wireOwner !== null ||
+      (input.invalidationBinding && agent.errorType !== EXECUTION_REPO_INVALIDATED)
+    )
+      return null;
     if (existing !== null) {
       const [claim] = await tx
         .select()
         .from(taskEffects)
         .where(eq(taskEffects.id, existing))
         .for("update");
-      if (!claim || requestMarkers(claim).invalidationBinding !== input.invalidationBinding)
+      if (
+        !claim ||
+        requestMarkers(claim).invalidationBinding !== input.invalidationBinding ||
+        requestMarkers(claim).coordinatorWakeId !== input.coordinatorWakeId
+      )
         return null;
       return { effectId: existing, agentId: agent.id, publish: null };
     }
@@ -754,7 +763,11 @@ export async function armAgentSpawnRepairInTransaction(
     return await adoptExistingSpawnOwner(tx, input);
   }
 
-  if (!input.invalidationBinding && input.restartBudget === "manual_reset") {
+  if (
+    !input.invalidationBinding &&
+    !input.coordinatorWakeId &&
+    input.restartBudget === "manual_reset"
+  ) {
     const effectId = await rearmCatalogRefusedFirstStart(tx, agent);
     if (effectId !== null)
       return collectArmedSpawnPublication(tx, {
@@ -784,6 +797,7 @@ export async function armAgentSpawnRepairInTransaction(
               payload: {
                 restartBudget: input.restartBudget ?? automaticRestartBudget(agent),
                 purpose: input.purpose ?? "pending_input",
+                ...(input.coordinatorWakeId ? { coordinatorWakeId: input.coordinatorWakeId } : {}),
                 ...(input.invalidationBinding
                   ? { invalidationBinding: input.invalidationBinding }
                   : {}),
@@ -810,7 +824,8 @@ export async function armAgentSpawnRepairInTransaction(
       // Throwing unwinds the savepoint and the claim with it.
       const competitor = await readCompetingSpawnOwner(inner, input);
       if (competitor !== null) {
-        if (input.invalidationBinding) throw new CompetingSpawnOwnerError(competitor);
+        if (input.invalidationBinding || input.coordinatorWakeId)
+          throw new CompetingSpawnOwnerError(competitor);
         await inner
           .update(taskEffects)
           .set({
@@ -829,7 +844,7 @@ export async function armAgentSpawnRepairInTransaction(
     });
   } catch (error) {
     if (
-      input.invalidationBinding &&
+      (input.invalidationBinding || input.coordinatorWakeId) &&
       (error instanceof CompetingSpawnOwnerError ||
         (error instanceof Error && isLiveClaimUniqueViolation(error)))
     )
@@ -977,11 +992,15 @@ export async function dispatchAgentSpawnRepair(db: AppDb, effectId: string): Pro
 /** Preserve exact request obligations across budget and purpose rewrites. */
 function requestMarkers({ payload }: Pick<typeof taskEffects.$inferSelect, "payload">): {
   continueTurn?: true;
+  coordinatorWakeId?: string;
   invalidationBinding?: string;
 } {
   if (!payload || typeof payload !== "object") return {};
   return {
     ...("continueTurn" in payload && payload.continueTurn === true ? { continueTurn: true } : {}),
+    ...("coordinatorWakeId" in payload && typeof payload.coordinatorWakeId === "string"
+      ? { coordinatorWakeId: payload.coordinatorWakeId }
+      : {}),
     ...("invalidationBinding" in payload && typeof payload.invalidationBinding === "string"
       ? { invalidationBinding: payload.invalidationBinding }
       : {}),
@@ -1772,11 +1791,74 @@ async function checkInvalidatedStart(
   return { outcome: "ready" as const, snapshot: resolved.value.snapshot };
 }
 
-async function preflightInvalidatedStart(
+export async function checkInvalidatedCoordinator(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  binding: string,
+) {
+  const identity = {
+    taskId: task.id,
+    agentId: agent.id,
+    executionGeneration: agent.executionGeneration,
+  };
+  if (
+    agent.wireName !== "coordinator" ||
+    !agent.runtimeId ||
+    !(await isRuntimeEligibleForTask(tx, agent.runtimeId, task.id)) ||
+    (await readCompetingSpawnOwner(tx, identity)) ||
+    (await readLiveClaim(tx, task.id, agentSpawnRepairTarget(identity)))
+  )
+    return { outcome: "refused" as const, reason: "Invalidated coordinator owner changed" };
+  return checkInvalidatedStart(tx, task, agent, binding);
+}
+
+/** A dependent worker can convert only through the coordinator repair admitted with it. */
+async function coordinatorWakeGate(tx: Tx, effect: typeof taskEffects.$inferSelect) {
+  const parentId = requestMarkers(effect).coordinatorWakeId;
+  if (!parentId) return null;
+  const [parent] = await tx
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.id, parentId),
+        eq(taskEffects.taskId, effect.taskId),
+        eq(taskEffects.originCycle, effect.originCycle),
+        eq(taskEffects.effectKind, "db_repair"),
+        sql`${taskEffects.payload} ? 'invalidationBinding'`,
+      ),
+    );
+  if (parent?.result && "childEffectId" in parent.result) {
+    const [child] = await tx
+      .select()
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.id, parent.result.childEffectId),
+          eq(taskEffects.taskId, effect.taskId),
+          eq(taskEffects.effectKind, "runtime_wake"),
+          eq(taskEffects.agentId, parent.target),
+          eq(taskEffects.executionGeneration, parent.result.executionGeneration),
+          eq(taskEffects.spawnIncarnationId, parent.result.spawnIncarnationId),
+        ),
+      );
+    if (child && child.state !== "dead") return null;
+    return { outcome: "refused" as const, reason: child?.lastError ?? "Coordinator wake failed" };
+  }
+  if (parent && (parent.state === "pending" || parent.state === "leased"))
+    return { outcome: "retryable" as const, reason: "Waiting for coordinator wake" };
+  return {
+    outcome: "refused" as const,
+    reason: parent?.lastError ?? "Coordinator wake did not start",
+  };
+}
+
+async function preflightBoundStart(
   db: AppDb,
   effect: typeof taskEffects.$inferSelect,
   identity: AgentSpawnRepairIdentity,
-  binding: string,
+  binding: string | undefined,
   fence?: EffectExecutionFence,
 ): Promise<AgentSpawnRecovery | null> {
   return runEffectOwnerTransaction(db, effect, async (tx) => {
@@ -1797,13 +1879,17 @@ async function preflightInvalidatedStart(
     )
       return { outcome: "retryable", reason: "spawn request lease changed" };
     const [task] = await tx.select().from(tasks).where(eq(tasks.id, effect.taskId));
+    const parent = await coordinatorWakeGate(tx, effect);
+    if (!parent && !binding) return null;
     const block =
+      parent ??
+      (binding &&
       task &&
       agent &&
       agent.executionGeneration === identity.executionGeneration &&
       (await readCompetingSpawnOwner(tx, { ...identity, taskId: task.id })) === null
         ? await checkInvalidatedStart(tx, task, agent, binding)
-        : { outcome: "refused" as const, reason: "Invalidated execution owner changed" };
+        : { outcome: "refused" as const, reason: "Invalidated execution owner changed" });
     if (block.outcome === "ready") return null;
     if (block.outcome === "retryable") return block;
     if (!fence) return settleSpawnRequestWithoutChild(tx, effect, block.reason);
@@ -1946,6 +2032,9 @@ async function convertLeasedSpawnRequest(
         if (state.phase === "closed") {
           return settleWithoutChild("task is closed");
         }
+        const parent = await coordinatorWakeGate(tx, effect);
+        if (parent)
+          return parent.outcome === "refused" ? settleWithoutChild(parent.reason) : parent;
         // Acceptance and ownership conversion serialize on the task/state locks.
         if (state.rolloverActive) {
           return {
@@ -2520,8 +2609,8 @@ export async function recoverAgentSpawn(
   },
 ): Promise<AgentSpawnRecovery> {
   const binding = requestMarkers(input.effect).invalidationBinding;
-  if (binding) {
-    const blocked = await preflightInvalidatedStart(
+  if (binding || requestMarkers(input.effect).coordinatorWakeId) {
+    const blocked = await preflightBoundStart(
       db,
       input.effect,
       input.identity,

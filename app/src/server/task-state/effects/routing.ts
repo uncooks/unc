@@ -714,6 +714,7 @@ async function handleDbRepair(
         lease: { id: effect.id, leaseToken: effect.leaseToken },
       });
       if (typeof recovered === "object") {
+        if ("refused" in recovered) return { outcome: "compensated", error: recovered.refused };
         const [deferred] = await rearmEffect(context.db, effect.id, {
           availableAt: recovered.waitForRetryAt,
           predicate: and(
@@ -725,6 +726,12 @@ async function handleDbRepair(
         return deferred ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
       }
       switch (recovered) {
+        case "waiting_cleanup":
+          return {
+            outcome: "waiting",
+            reason: "Waiting for invalidated execution cleanup",
+            diagnosticOwner: { agentId: targetAgentId },
+          };
         case "retryable_no_runtime":
           return {
             outcome: "waiting",

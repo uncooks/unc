@@ -18,6 +18,7 @@ import { handleRuntimeSignal } from "@/server/runtime/signals";
 import {
   identifiedRuntimeSignal,
   testSignalContext,
+  activeAgentsSignal,
   TEST_STREAM_EPOCH,
 } from "../helpers/runtime-signal";
 import { expectTaskParticipation } from "../helpers/task-participation";
@@ -2094,6 +2095,308 @@ describe("task.respawnAgent", () => {
 
       const a = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
       expect(a[0]?.state).toBe("errored");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  async function dormantInvalidation(db: TestDb, worker: boolean) {
+    const { caller, accountId } = await adminCaller(db);
+    const { project, task, agent, runtimeId, authority } = await setupPendingInvalidation(
+      db,
+      caller,
+      accountId,
+    );
+    const anchor = new Date("2026-07-02T11:59:00Z");
+    await updateTaskPolicy(db, task.id, {
+      kind: "collab",
+      deliveryCode: "required",
+      origin: "channel",
+      runtimeId,
+      dormancyStartedAt: anchor,
+    });
+    await installTaskStateFixturePreset(db, { taskId: task.id, preset: "executing" });
+    let agentId = agent.id;
+    if (worker) {
+      const [teammate] = await db
+        .insert(agents)
+        .values({
+          ...verifiedGitExecution(project.id),
+          taskId: task.id,
+          runtimeId,
+          roleId: agent.roleId,
+          state: "unknown",
+          agentConfig: { type: "claude", model: "opus" },
+          worktreePath: "/worker",
+          branchName: "worker",
+          wireName: "worker_1",
+          instanceIndex: 2,
+          turnIncarnationId: crypto.randomUUID(),
+        })
+        .returning();
+      agentId = must(teammate, "worker").id;
+      await seedAgentLifecycleProjection(db, agentId);
+    }
+    await seedAgentLifecycleProjection(db, agent.id);
+    const parkedAgents = await db.select().from(agents).where(eq(agents.taskId, task.id));
+    expect(
+      await applyDormancyPark(db, {
+        taskId: task.id,
+        now: new Date("2026-07-02T12:00:00Z"),
+        anchor,
+        agents: parkedAgents,
+      }),
+    ).toMatchObject({ parked: true });
+    const input = {
+      taskId: task.id,
+      projectId: project.id,
+      agentId,
+      commandId: crypto.randomUUID(),
+    };
+    const start = async (commandId = input.commandId) => {
+      const result = await caller.task.respawnAgent({ ...input, commandId });
+      await flushBackgroundWork();
+      expect(result.ok).toBe(true);
+    };
+    const connect = async () => {
+      await connectTestRuntime(db, runtimeId);
+      vi.mocked(isRuntimeConnected).mockReturnValue(true);
+      vi.mocked(authorityForRuntime).mockReturnValue(authority);
+    };
+    const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, task.id));
+    const current = async () =>
+      must((await db.select().from(agents).where(eq(agents.id, agent.id)))[0], "coordinator");
+    const offline = async () => {
+      vi.mocked(isRuntimeConnected).mockReturnValue(false);
+      await db.update(runtimes).set({ status: "disconnected" }).where(eq(runtimes.id, runtimeId));
+    };
+    const sweep = async (
+      kind: "db_repair" | "agent_spawn_request" | "runtime_stop" | "runtime_wake" | "runtime_spawn",
+    ) => {
+      const ids = (await effects())
+        .filter((e) => e.effectKind === kind && e.state === "pending")
+        .map((e) => e.id);
+      for (const id of ids) await rearmEffect(db, id, { clearRetryGate: true });
+      if (ids.length) await runEffectSweep(db, { kinds: [kind], effectIds: ids });
+    };
+    return {
+      start,
+      connect,
+      effects,
+      current,
+      task,
+      agent,
+      runtimeId,
+      project,
+      offline,
+      sweep,
+      authority,
+    };
+  }
+
+  it.each([false, true])(
+    "replaces the invalidated dormant coordinator once through Start (worker %s)",
+    async (worker) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await dormantInvalidation(db, worker);
+        await f.connect();
+        await f.start();
+        await f.start();
+        const effects = await f.effects();
+        expect(effects.filter((e) => e.effectKind === "runtime_wake")).toHaveLength(1);
+        expect(effects.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(
+          worker ? 1 : 0,
+        );
+        const current = await f.current();
+        expect(current).toMatchObject({
+          runtimeId: f.runtimeId,
+          executionGeneration: 2,
+          errorType: null,
+          executionRepo: {
+            defaultBranch: "replacement",
+            verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+          },
+        });
+        expect(current.turnIncarnationId).not.toBe(f.agent.turnIncarnationId);
+        expect(effects.find((e) => e.effectKind === "runtime_wake")).toMatchObject({
+          executionGeneration: 2,
+          spawnIncarnationId: current.turnIncarnationId,
+          payload: { firstStartParentBranch: "replacement" },
+        });
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, cmd]) => cmd.type)).toEqual([
+          "StopAgent",
+          "RemoveWorktree",
+          "PurgeAgentSession",
+          "SpawnAgent",
+          ...(worker ? ["SpawnAgent"] : []),
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["ready", "checkout", "incarnation", "manual"] as const)(
+    "recovers a pinned invalidated dormant worker Start through scheduler claims: %s",
+    async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await dormantInvalidation(db, true);
+        await f.offline();
+        const unbound = await db.transaction((tx) =>
+          wakeConversationalTaskInTransaction(tx, f.task.id, new Date()),
+        );
+        expect(unbound.attemptId).toBeTruthy();
+        await f.start();
+        await f.start();
+        const initial = await f.effects();
+        const repair = must(
+          initial.find((e) => e.effectKind === "db_repair" && e.id !== unbound.attemptId),
+          "manual wake",
+        );
+        const worker = must(
+          initial.find((e) => e.effectKind === "agent_spawn_request"),
+          "worker request",
+        );
+        expect(repair.state).toBe("pending");
+        expect(worker).toMatchObject({
+          state: "pending",
+          payload: { coordinatorWakeId: repair.id },
+        });
+        expect(await f.current()).toMatchObject({
+          turnIncarnationId: f.agent.turnIncarnationId,
+          executionGeneration: 1,
+          sessionId: "old-session",
+          worktreePath: "/old-worktree",
+        });
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        if (scenario === "manual") {
+          await db
+            .update(taskEffects)
+            .set({ state: "ambiguous", attemptState: "dispatched" })
+            .where(eq(taskEffects.effectKind, "runtime_stop"));
+        } else {
+          await f.connect();
+          await f.sweep("runtime_stop");
+          expect(await f.current()).toMatchObject({
+            turnIncarnationId: f.agent.turnIncarnationId,
+            executionGeneration: 1,
+            sessionId: null,
+            worktreePath: "",
+          });
+          await f.offline();
+          if (scenario === "checkout")
+            await db
+              .update(projects)
+              .set({ forgeRepoId: "456" })
+              .where(eq(projects.id, f.project.id));
+          if (scenario === "incarnation")
+            await db
+              .update(agents)
+              .set({ turnIncarnationId: crypto.randomUUID() })
+              .where(eq(agents.id, f.agent.id));
+        }
+        await f.sweep("db_repair");
+        await f.sweep("agent_spawn_request");
+        if (scenario === "ready") {
+          expect((await f.effects()).find((e) => e.id === repair.id)?.state).toBe("pending");
+          await f.connect();
+          await f.sweep("db_repair");
+          await f.sweep("runtime_wake");
+          await f.sweep("agent_spawn_request");
+          await f.sweep("runtime_spawn");
+          await f.start();
+          const final = await f.effects();
+          expect(final.filter((e) => e.effectKind === "runtime_wake")).toHaveLength(1);
+          expect(final.filter((e) => e.effectKind === "runtime_spawn")).toHaveLength(1);
+          expect(final.find((e) => e.id === unbound.attemptId)?.result).toBeNull();
+          expect(await f.current()).toMatchObject({
+            executionGeneration: 2,
+            runtimeId: f.runtimeId,
+          });
+          expect(
+            vi.mocked(sendRuntimeCommand).mock.calls.filter(([, c]) => c.type === "SpawnAgent"),
+          ).toHaveLength(2);
+        } else {
+          await f.start();
+          const final = await f.effects();
+          const refused = must(
+            final.find((e) => e.id === repair.id),
+            "refused wake",
+          );
+          expect(refused).toMatchObject({ state: "dead", result: null });
+          expect(refused.lastError).toMatch(/cleanup|checkout|owner/i);
+          expect(final.find((e) => e.id === worker.id)).toMatchObject({
+            result: null,
+            lastError: refused.lastError,
+          });
+          expect(
+            final.filter(
+              (e) => e.effectKind === "runtime_wake" || e.effectKind === "runtime_spawn",
+            ),
+          ).toHaveLength(0);
+          expect(await resolveTaskState(db, f.task.id)).toMatchObject({ assessMode: "dormant" });
+          expect(await resolveAgentCommandAttempts(db, f.task.id, [worker.id])).toMatchObject([
+            { state: "dead", reason: refused.lastError },
+          ]);
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("keeps a refused invalidated dormant Start immutable when reconnect proves cleanup and a new command succeeds", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await dormantInvalidation(db, false);
+      await f.connect();
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args);
+        throw new CommandAckLostError({
+          runtimeId: f.runtimeId,
+          commandId: String(args[4]),
+          commandType: "StopAgent",
+          dispatchedAt: new Date(),
+          message: "lost",
+        });
+      });
+      await f.start();
+      const refused = must(
+        (await f.effects()).find((e) => e.effectKind === "db_repair"),
+        "manual repair",
+      );
+      expect(refused).toMatchObject({ state: "dead", result: null });
+      await handleRuntimeSignal(
+        activeAgentsSignal(
+          [
+            {
+              agentId: String(f.agent.id),
+              spawnIncarnationId: must(f.agent.turnIncarnationId ?? undefined, "incarnation"),
+              executionGeneration: 0,
+              state: "working",
+              pid: 42,
+              worktreePath: "/old-worktree",
+            },
+          ],
+          f.authority.connectionId,
+        ),
+        testSignalContext({
+          runtimeId: f.runtimeId,
+          connectionId: f.authority.connectionId,
+          sessionAuthority: f.authority,
+        }),
+      );
+      expect(await f.current()).toMatchObject({ worktreePath: "", sessionId: null });
+      await f.start(crypto.randomUUID());
+      await f.start();
+      const final = await f.effects();
+      expect(final.find((e) => e.id === refused.id)).toEqual(refused);
+      expect(final.filter((e) => e.effectKind === "runtime_wake")).toHaveLength(1);
+      expect(await resolveAgentCommandAttempts(db, f.task.id, [refused.id])).toMatchObject([
+        { state: "failed" },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
