@@ -364,7 +364,18 @@ async function repairPendingReceipt(
         )
         .for("update")
         .limit(1);
-      if (!effect) {
+      if (effect && !(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state))
+        return { changed: false, value: "live" as const };
+      // Recheck the claim's closed-owner policy under the receipt/task locks.
+      const [state] =
+        effect && closedTaskReceiptFenced(receipt)
+          ? await tx
+              .select({ phase: taskStates.phase })
+              .from(taskStates)
+              .where(eq(taskStates.taskId, taskId))
+              .limit(1)
+          : [];
+      if (!effect || state?.phase === "closed") {
         await tx
           .update(providerEventReceipts)
           .set({ resolution: "ignored", resolvedAt: new Date() })
@@ -372,9 +383,6 @@ async function repairPendingReceipt(
         return { changed: true, value: "settled" as const };
       }
       const settled = inArray(taskEffects.state, [...SETTLED_EFFECT_STATES]);
-      if (!(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state)) {
-        return { changed: false, value: "live" as const };
-      }
       // A given-up episode would refuse the rearm; the revival starts a fresh one.
       await tx
         .update(taskEffects)
