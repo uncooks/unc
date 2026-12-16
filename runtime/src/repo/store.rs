@@ -2798,6 +2798,9 @@ mod tests {
         );
         git(&bare, &["remote", "set-url", "origin", frozen]);
         let cwd = add_checkout(&volume, &bare, bucket, "17", "validator");
+        let second = add_checkout(&volume, &bare, bucket, "18", "validator-two");
+        let original = PinnedRoot::admit(&second, false).unwrap();
+        fs::write(second.join("notes"), "keep").unwrap();
         let store = open(&volume);
         let layout = store.provisional(&binding).unwrap();
         assert_eq!(layout.bucket(), bucket);
@@ -2827,8 +2830,35 @@ mod tests {
                 |candidate| store.verify_workspace(candidate, &cwd).map(|_| ()),
             )
             .unwrap();
+        // The new worker selects the marked legacy alias through the canonical route.
+        let worker = store
+            .initialize(&layout, &binding, |_| panic!("unexpected clone"))
+            .unwrap();
+        let worker_path = add_checkout(&volume, &bare, worker.layout().bucket(), "19", "worker");
+        store.verify_workspace(&worker, &worker_path).unwrap();
+
         let reopened = open(&volume);
+        let second_park = crate::types::LegacyPark {
+            spawn_incarnation_id: uuid::Uuid::new_v4(),
+            worktree_path: second.clone(),
+            ..park
+        };
+        let selected = reopened.provisional(&binding).unwrap();
+        assert_eq!(selected.worktree_path("18").unwrap(), second);
+        reopened
+            .adopt_parked(
+                &selected,
+                &binding,
+                &second_park,
+                &transport,
+                &preparation,
+                |candidate| reopened.verify_workspace(candidate, &second).map(|_| ()),
+            )
+            .unwrap();
         let resolved = reopened.lookup(&binding).unwrap().unwrap();
+        let pinned = reopened.verify_workspace(&resolved, &second).unwrap();
+        assert_eq!(pinned.identity().unwrap(), original.identity().unwrap());
+        assert_eq!(fs::read(second.join("notes")).unwrap(), b"keep");
         assert_eq!(resolved.marker().origin_url, frozen);
         assert_eq!(resolved.layout().worktree_path("17").unwrap(), cwd);
         assert!(reopened.lookup(&gitlab(frozen, "12")).is_err());

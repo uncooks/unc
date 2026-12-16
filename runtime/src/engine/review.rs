@@ -386,6 +386,7 @@ impl Resume {
         key: SessionExecutionKey,
         selection: &SpawnRepoSelection,
         path: &Path,
+        prior: Option<ReviewProof>,
     ) -> Result<Self> {
         let store = engine.signal_tx.durable_store().ok_or_else(mismatch)?;
         let execution = SessionExecution {
@@ -394,7 +395,6 @@ impl Resume {
             cwd: Some(path.to_str().ok_or_else(mismatch)?.to_owned()),
         };
         let id = &execution.key.agent_id;
-        let prior = store.review_proof(id.clone()).await?;
         let recorded = store.session_execution(id.clone()).await?;
         for address in recorded.iter().chain(prior.iter().map(|p| &p.execution)) {
             if address.key.task_id != execution.key.task_id

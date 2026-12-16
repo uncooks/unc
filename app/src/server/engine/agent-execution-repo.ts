@@ -531,12 +531,20 @@ export async function legacyValidatorResume(
   for (const { repo } of siblings) {
     if (
       repo?.kind !== "git" ||
-      repo.repoUrl !== old.repoUrl ||
       repo.gitProvider !== old.gitProvider ||
-      repo.projectId !== old.projectId ||
-      (repo.verifiedOwner && !gitOwnersMatch(repo.verifiedOwner, pin.verifiedOwner))
+      repo.projectId !== old.projectId
     )
       return null;
+    // A v35 sibling has only its literal route. A matched sibling can carry
+    // the canonical spelling while occupying the same registered bucket.
+    if (repo.verifiedOwner === undefined && repo.effectiveRepoUrl === undefined) {
+      if (repo.repoUrl !== old.repoUrl) return null;
+    } else if (
+      repo.effectiveRepoUrl !== pin.repoUrl ||
+      !pinnedRepositoryMatchesSnapshot(pin, repo)
+    ) {
+      return null;
+    }
   }
   const pushes = await tx
     .select()
@@ -557,7 +565,7 @@ export async function legacyValidatorResume(
     if (
       push.taskId === task.id &&
       (push.projectId !== task.projectId ||
-        push.repoUrl !== old.repoUrl ||
+        (push.repoUrl !== old.repoUrl && push.repoUrl !== pin.savedUrl) ||
         push.gitProvider !== old.gitProvider ||
         (push.forgeRepoId !== null && push.forgeRepoId !== pin.verifiedOwner.repositoryId) ||
         (push.command?.verifiedOwner &&

@@ -13980,25 +13980,32 @@ async fn perform_spawn_inner(
         let legacy = engine
             .legacy_spawn_park(&agent_id, &spawn, &selection, &replacement_path)
             .await?;
-        if legacy.is_some()
-            && (fork_from.is_some()
-                || !matches!(
-                    &gc.worktree,
-                    WorktreeKind::Branch {
-                        start_point_sha: None,
-                        expected_remote_head_sha: None,
-                        adopt_remote_head: false,
-                        adopt_local_expected_sha: None,
-                        ..
-                    }
-                ))
-        {
+        let ordinary_branch = fork_from.is_none()
+            && matches!(
+                &gc.worktree,
+                WorktreeKind::Branch {
+                    start_point_sha: None,
+                    expected_remote_head_sha: None,
+                    adopt_remote_head: false,
+                    adopt_local_expected_sha: None,
+                    ..
+                }
+            );
+        if legacy.is_some() && !ordinary_branch {
             return Err(review::mismatch());
         }
+        // After the first Plan wake settles, the journal retains the checkout
+        // proof across parks, including a detached HEAD from a Result pass.
+        let prior_review = match engine.signal_tx.durable_store() {
+            Some(store) if ordinary_branch || review_target.is_some() => {
+                store.review_proof(agent_id.0.clone()).await?
+            }
+            _ => None,
+        };
         let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
-        // A parked validator can retain detached HEAD between Result and Plan passes.
-        let parked_validator = spawn.legacy_park.is_some();
-        let review = if review_target.is_some() || parked_validator {
+        let review_checkout =
+            review_target.is_some() || spawn.legacy_park.is_some() || prior_review.is_some();
+        let review = if review_checkout {
             let key = crate::ws_client::SessionExecutionKey {
                 agent_id: agent_id.0.clone(),
                 task_id: task_id.clone(),
@@ -14006,7 +14013,8 @@ async fn perform_spawn_inner(
                 incarnation: spawn.spawn_incarnation_id.ok_or_else(review::mismatch)?,
             };
             Some(Arc::new(
-                review::Resume::load(&engine, key, &selection, &replacement_path).await?,
+                review::Resume::load(&engine, key, &selection, &replacement_path, prior_review)
+                    .await?,
             ))
         } else {
             None
@@ -14014,7 +14022,6 @@ async fn perform_spawn_inner(
         let healthy_to_reuse = move |path: &std::path::Path, kind: &WorktreeKind| match kind {
             WorktreeKind::Branch {
                 branch,
-                review_head_sha,
                 preserve_existing_branch,
                 expected_remote_head_sha,
                 adopt_remote_head,
@@ -14022,7 +14029,7 @@ async fn perform_spawn_inner(
             } => {
                 !adopt_remote_head
                     && expected_remote_head_sha.is_none()
-                    && if review_head_sha.is_some() || parked_validator {
+                    && if review_checkout {
                         worktree::worktree_is_healthy_for_review(path, branch)
                     } else {
                         (is_resume || *preserve_existing_branch)

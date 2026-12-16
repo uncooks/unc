@@ -1232,21 +1232,32 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
     let binding = repo_binding_for_command(&url, &owner).unwrap();
     let case = Box::pin(async {
         let mut predecessor = park;
-        for token in [EXPIRED, TOKEN] {
+        for (token, handoff) in [(EXPIRED, true), (TOKEN, true), (TOKEN, false)] {
             loop {
                 let record = store
                     .exited_agent((id.0.clone(), Some(1), Some(predecessor)))
                     .await
-                    .unwrap()
                     .unwrap();
-                if record.phase.is_acknowledged()
-                    && record.service_disposition == ExitedAgentDisposition::Cleaned
-                {
+                if let Some(ack) = record.filter(|r| {
+                    r.phase.is_acknowledged()
+                        && r.service_disposition == ExitedAgentDisposition::Cleaned
+                }) {
+                    assert!(ack.envelope_json.is_none());
+                    if !handoff {
+                        assert!(ack.superseded.contains(&(Some(1), Some(park))));
+                    }
                     break;
                 }
                 tokio::task::yield_now().await;
             }
             drop(engine.claim_agent_operation(&id).await);
+            if !handoff {
+                assert!(store.legacy_review(id.0.clone()).await.unwrap().is_none());
+                let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
+                assert!(proof.installed);
+                assert_eq!(proof.execution.key.incarnation, predecessor);
+                assert_eq!(proof.workspace.target_inode, inode);
+            }
             // Identity probe succeeds; Git rejects the expired credential.
             forge.set_read_token(token);
             predecessor = Uuid::new_v4();
@@ -1254,7 +1265,7 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
             let Command::SpawnAgent { spawn, git, .. } = &mut command else {
                 unreachable!()
             };
-            spawn.legacy_park = Some(crate::types::LegacyPark {
+            spawn.legacy_park = handoff.then(|| crate::types::LegacyPark {
                 frozen_repo_url: frozen.clone(),
                 runtime_id: RUNTIME.into(),
                 execution_generation: 1,
@@ -1262,12 +1273,16 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                 worktree_path: path.clone(),
                 published_heads: vec![],
             });
+            let mut config = tests::git_for_expected_parent(false, None);
+            if let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree {
+                *parent_branch = "main".into();
+            }
             *git = Some(GitConfig {
                 repo_url: url.clone(),
                 verified_owner: owner.clone(),
                 git_token: token.into(),
                 auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
-                ..tests::git_for_expected_parent(false, None)
+                ..config
             });
             engine.review_command(command).await.unwrap();
             loop {
@@ -1305,12 +1320,27 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
             assert!(worktree::review_head_matches(&path, &head));
             assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+            if token == TOKEN && handoff {
+                fs::write(path.join("plan-notes"), "second wake").unwrap();
+                engine
+                    .review_command(Command::StopAgent {
+                        agent_id: id.clone(),
+                        reason: None,
+                        keep_worktree: true,
+                        expected_execution_generation: Some(1),
+                        expected_spawn_incarnation_id: Some(predecessor),
+                    })
+                    .await
+                    .unwrap();
+            } else if !handoff {
+                assert_eq!(fs::read(path.join("plan-notes")).unwrap(), b"second wake");
+            }
         }
     });
     tokio::time::timeout(Duration::from_secs(30), case)
         .await
         .unwrap();
-    engine.stop_all_agents().await;
+    Box::pin(engine.stop_all_agents()).await;
 }
 
 async fn legacy_review_transition(transition: Attempt) {
