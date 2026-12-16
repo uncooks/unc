@@ -248,6 +248,8 @@ export const forgeCiPayloadSchema = z.strictObject({
     .strictObject({
       headStateId: z.uuid(),
       generation: z.number().int().positive(),
+      /** Pinned catch-up only: first occurrence of this uninterrupted terminal outcome. */
+      episodeStart: z.number().int().positive().optional(),
       attempts: z.array(z.strictObject({ taskId: z.string(), attemptId: z.string() })).max(128),
     })
     .optional(),

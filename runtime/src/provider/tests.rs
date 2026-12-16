@@ -6509,6 +6509,124 @@ async fn github_commit_status_failure_episodes_keep_numeric_revisions() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_checks_revalidate_the_bound_mr_after_target_read() {
+    for (field, changed, pinned, status) in [
+        ("sha", json!("c".repeat(40)), true, "unknown"),
+        ("id", json!(5), true, "unknown"),
+        ("iid", json!(3), true, "unknown"),
+        ("id", json!(1), true, "ok"),
+        ("sha", json!("c".repeat(40)), false, "ok"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" || e.uri == "/api/v4/projects/17" {
+                return response(200, json!({"id":17,"path_with_namespace":"g/p"}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/repository/commits/") {
+                return response(200, json!({"id":"b".repeat(40)}));
+            }
+            assert_eq!(e.uri, "/api/v4/projects/17/merge_requests/2");
+            let mut mr = pull();
+            mr["head_pipeline"] = Value::Null;
+            let mut count = seen.lock().unwrap();
+            *count += 1;
+            if *count == 2 {
+                mr[field] = changed.clone();
+            }
+            response(200, mr)
+        })
+        .await;
+        let target = gl(
+            &t,
+            json!({"type":"getPullRequestTarget","number":2,"expectedRepositoryId":"17"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target["headSha"], "b".repeat(40));
+        let mut op = commit_checks_op(Some(2));
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+            op["expectedPullRequestId"] = target["id"].clone();
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], status, "{field}");
+        if pinned && status == "ok" {
+            assert_eq!(result.get("mrPipelineId"), Some(&Value::Null));
+        } else {
+            assert!(result.get("mrPipelineId").is_none());
+        }
+        assert_eq!(*calls.lock().unwrap(), 2);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_require_positive_proof_only_for_pinned_empty() {
+    for (pinned, feature, status, id, expected) in [
+        (false, true, 404, "", "ok"),
+        (true, true, 200, "b", "ok"),
+        (true, true, 404, "", "missing_commit"),
+        (true, false, 404, "", "unknown"),
+        (true, true, 200, "c", "unknown"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (mut t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" {
+                return response(200, json!({"id":17}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            assert_eq!(
+                e.uri,
+                format!("/api/v4/projects/17/repository/commits/{}", "b".repeat(40))
+            );
+            *seen.lock().unwrap() += 1;
+            response(
+                status,
+                if status == 404 {
+                    json!({"message":"404 Commit Not Found"})
+                } else {
+                    json!({"id":id.repeat(40)})
+                },
+            )
+        })
+        .await;
+        if feature {
+            t.result_features = vec![ProviderResultFeature::MissingCommit];
+        }
+        let mut op = commit_checks_op(None);
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], expected);
+        assert_eq!(*calls.lock().unwrap(), i32::from(pinned));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_vanished_pipeline_is_not_empty_or_missing_commit() {
+    let (mut t,task)=fake(GitProviderKind::Gitlab,|e|{
+   if e.uri=="/api/v4/projects/g%2Fp"{return response(200,json!({"id":17}));}
+   if e.uri.starts_with("/api/v4/projects/17/pipelines?"){return response(200,json!([{"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"failed"}]));}
+   assert!(e.uri.starts_with("/api/v4/projects/17/pipelines/11/jobs?"));
+   response(404,json!({"message":"404 Pipeline Not Found"}))
+ }).await;
+    t.result_features = vec![ProviderResultFeature::MissingCommit];
+    let mut op = commit_checks_op(None);
+    op["verifyEmptyCommit"] = json!(true);
+    assert_eq!(gl(&t, op).await.unwrap_err().class, "not_found");
+    task.abort();
+}
+
+#[tokio::test]
 async fn gitlab_commit_checks_choose_latest_pipeline_per_ref_and_source_and_current_job_ids() {
     for (job_id, job_status) in [(101, "running"), (102, "failed"), (103, "success")] {
         let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
@@ -6702,6 +6820,48 @@ async fn commit_checks_bound_unicode_names_and_status_keys_without_losing_revisi
     }
     assert_eq!(result["settlements"][1]["statusRevision"], 2);
     task.abort();
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_prove_only_the_bound_head_alongside_push_pipelines() {
+    for case in ["valid", "wrong-parent", "displaced", "missing"] {
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
+            assert!(e.uri.starts_with("/api/v4/projects/17/"));
+            if e.uri.contains("/pipelines?") {
+                return response(200, json!([{"id":13,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"}]));
+            }
+            if e.uri.ends_with("/merge_requests/2") {
+                let mut mr = pull();
+                if case == "displaced" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"});
+                } else if case != "missing" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"a".repeat(40),"ref":"refs/merge-requests/2/merge","source":"merge_request_event","status":"success"});
+                }
+                return response(200,mr);
+            }
+            if e.uri.contains("/repository/commits/") {
+                let parent = if case == "wrong-parent" {"d"} else {"b"};
+                return response(200,json!({"id":"a".repeat(40),"parent_ids":["c".repeat(40),parent.repeat(40)]}));
+            }
+            assert!(e.uri.contains("/jobs?") || e.uri.contains("/bridges?"));
+            response(200,json!([]))
+        }).await;
+        let mut op = commit_checks_op(Some(2));
+        op["verifyEmptyCommit"] = json!(true);
+        op["expectedPullRequestId"] = json!("1");
+        let result = gl(&t, op).await.unwrap();
+        if case == "valid" {
+            assert_eq!(result["mrPipelineId"], "11");
+            assert_eq!(result["items"].as_array().unwrap().len(), 2);
+            let scalar = gl(&t, commit_checks_op(Some(2))).await.unwrap();
+            assert!(scalar.get("mrPipelineId").is_none());
+            assert_eq!(scalar["items"], result["items"]);
+        } else {
+            assert_eq!(result, json!({"status":"unknown"}), "{case}");
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]

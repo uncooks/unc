@@ -1480,10 +1480,21 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(items.iter().map(|i|json!({"number":i["iid"],"targetBranch":i["target_branch"],"mergeStatus":merge_status(i)})).collect::<Vec<_>>()))
         }
         ReadCommitChecks {
+            verify_empty_commit,
+            expected_pull_request_id,
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number).await,
+        } => {
+            super::commit_checks::read(
+                t,
+                &sha,
+                pull_request_number,
+                verify_empty_commit == Some(true),
+                expected_pull_request_id.as_deref(),
+            )
+            .await
+        }
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,

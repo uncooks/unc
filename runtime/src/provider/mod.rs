@@ -357,10 +357,24 @@ async fn bind_operation(
             ..
         } => expected_repository_id,
         ReadCommitChecks {
+            verify_empty_commit,
+            expected_pull_request_id,
             expected_repository_id,
             sha,
             pull_request_number,
         } => {
+            if expected_pull_request_id.is_some()
+                != (verify_empty_commit == &Some(true) && pull_request_number.is_some())
+            {
+                return Err(transport::ProviderError::invalid("invalid MR witness"));
+            }
+            if verify_empty_commit.is_some()
+                && (*verify_empty_commit != Some(true) || t.provider != GitProviderKind::Gitlab)
+            {
+                return Err(transport::ProviderError::invalid(
+                    "invalid commit proof request",
+                ));
+            }
             commit_checks::validate_sha(sha)?;
             if *pull_request_number == Some(0) {
                 return Err(transport::ProviderError::invalid(
