@@ -2,7 +2,7 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 /* eslint-disable @typescript-eslint/no-restricted-types -- Proxy forwards typed adapter calls without inspecting provider payloads. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -35,8 +35,8 @@ import {
 } from "@/server/external-failure";
 import type { SlackAccountIntegrationRuntime } from "../slack/provider-storage";
 import type { ForgeRoutingClientFactory, ForgeRoutingClient } from "../forge/client";
-import type { ForgeFrozenAuthority } from "../forge/contracts";
-import { inboxForgeAuthority } from "../forge/sender";
+import type { ForgeRoutingAuthority } from "../forge/contracts";
+import { inboxForgeRoutingAuthority } from "../forge/sender";
 import type { InboxOccurrence, InboxDelivery } from "./registry";
 import { RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { lockRoutingAccountPrefix } from "./access-fence";
@@ -82,13 +82,33 @@ const kinds = [
   "slack_inbound_file",
   "slack_inbound_metadata",
 ];
-function forgeInboundKey(frozen: ForgeFrozenAuthority, operation: string): ExternalCauseKey {
+function forgeInboundKey(frozen: ForgeRoutingAuthority, operation: string): ExternalCauseKey {
   const kind =
     operation === "resolveTagCommit"
       ? "forge_inbound_tag_read"
       : ["getCollaboratorPermission", "getMemberAccessLevel"].includes(operation)
         ? "forge_inbound_permission"
         : "forge_inbound_pr_read";
+  const workKind = `${kind}:${operation}`;
+  if ("mode" in frozen) {
+    const remote = frozen.anchor;
+    return {
+      accountId: frozen.accountId,
+      system: frozen.provider,
+      scopeKey: `forge-remote:${JSON.stringify([new URL(frozen.repository.url).origin, frozen.repository.id])}`,
+      credentialKey: `forge-remote:${createHash("sha256")
+        .update(
+          JSON.stringify([
+            remote.integrationId,
+            remote.lifecycleRevision,
+            remote.accessRevision,
+            remote.slot,
+          ]),
+        )
+        .digest("hex")}`,
+      workKind,
+    };
+  }
   return {
     accountId: frozen.accountId,
     system: frozen.provider,
@@ -97,7 +117,7 @@ function forgeInboundKey(frozen: ForgeFrozenAuthority, operation: string): Exter
       frozen.config.via === "pat"
         ? `pat:${frozen.secretId ?? "none"}`
         : `${frozen.provider === "github" ? "app" : "gitlab_bot"}:${frozen.config.integrationId}`,
-    workKind: `${kind}:${operation}`,
+    workKind,
   };
 }
 const slackOperations: Record<string, string> = {
@@ -351,7 +371,7 @@ function matches(inbox: InboxOccurrence, key: ExternalCauseKey, prepared: boolea
       ? inbox.payload.kind
       : null;
   if (payloadKind !== "pr") return false;
-  const frozen = inboxForgeAuthority(inbox);
+  const frozen = inboxForgeRoutingAuthority(inbox);
   if (!frozen) return false;
   const candidate = forgeInboundKey(frozen, operation);
   return (
@@ -525,7 +545,7 @@ export function ensureInboundFailureRegistry(): void {
 
 export function inboundForgeClient(
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   factory: ForgeRoutingClientFactory,
   options?: Parameters<ForgeRoutingClientFactory>[2],
 ): ForgeRoutingClient {
@@ -542,11 +562,15 @@ export function inboundForgeClient(
     db,
     client,
     (operation) => forgeInboundKey(frozen, operation),
-    frozen.config.via === "pat"
-      ? { projectId: frozen.config.projectId }
-      : { integrationId: frozen.config.integrationId },
+    "mode" in frozen
+      ? { integrationId: frozen.anchor.integrationId }
+      : frozen.config.via === "pat"
+        ? { projectId: frozen.config.projectId }
+        : { integrationId: frozen.config.integrationId },
     undefined,
-    JSON.stringify([frozen.lifecycleRevision, frozen.accessRevision, frozen.secretUpdatedAt]),
+    "mode" in frozen
+      ? forgeInboundKey(frozen, "getPullRequestTarget").credentialKey
+      : JSON.stringify([frozen.lifecycleRevision, frozen.accessRevision, frozen.secretUpdatedAt]),
   );
 }
 

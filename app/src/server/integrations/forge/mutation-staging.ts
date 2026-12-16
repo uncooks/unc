@@ -1,3 +1,10 @@
+import type { JsonObject } from "@/lib/json-value";
+import {
+  checkFrozenForgeDestination,
+  frozenForgeDestination,
+  lockRemoteRouting,
+  remoteRoutingEvidence,
+} from "./remote-routing";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { projects } from "@/server/db/schema";
@@ -15,10 +22,23 @@ import { hasForgeDestinationActivation, revalidateForgeConnection } from "./auth
 const stagingAuthoritySchema = z.strictObject({
   projectId: z.string().min(1),
   activationEpoch: z.string().min(1),
+  remoteId: z.string().min(1).optional(),
 });
 
 export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStaging"]> = {
-  async prepare(db, { delivery }) {
+  async prepare(db, { inbox, delivery }) {
+    const remote = remoteRoutingEvidence(inbox);
+    if (remote) {
+      const projectId = remote.routing.owner?.projectId ?? remote.routing.createProjectId;
+      const destination = projectId && frozenForgeDestination(remote, projectId);
+      return destination
+        ? {
+            projectId: destination.anchor.projectId,
+            remoteId: destination.anchor.remoteId,
+            activationEpoch: destination.activationEpoch,
+          }
+        : null;
+    }
     if (!delivery.createProjectId) return null;
     const [project] = await db
       .select({ projectId: projects.id, activationEpoch: projects.forgeAutomationEpoch })
@@ -26,7 +46,31 @@ export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStag
       .where(eq(projects.id, delivery.createProjectId));
     return project ?? null;
   },
-  async lock(tx, { inbox, delivery, authority }) {
+  async lock(tx, { inbox, delivery, authority }): Promise<JsonObject> {
+    const remote = remoteRoutingEvidence(inbox);
+    if (remote) {
+      await lockRemoteRouting(tx, inbox);
+      if (remote.routing.ownerRefusal) throw new RoutingRefusal(remote.routing.ownerRefusal);
+      const origin = await readMutationOrigin(tx, inbox);
+      if (origin && origin !== delivery.createProjectId) throw new RoutingRefusal("owner_changed");
+      const marker = stagingAuthoritySchema.safeParse(authority).data;
+      const destination = marker && frozenForgeDestination(remote, marker.projectId);
+      if (
+        !marker ||
+        !destination ||
+        marker.remoteId !== destination.anchor.remoteId ||
+        marker.activationEpoch !== destination.activationEpoch ||
+        marker.projectId !== delivery.createProjectId
+      )
+        throw new RoutingRefusal("forge_automation_not_configured");
+      const checked = await checkFrozenForgeDestination(tx, remote, marker, true);
+      if ("refused" in checked) throw new RoutingRefusal(checked.refused);
+      return {
+        projectId: marker.projectId,
+        remoteId: destination.anchor.remoteId,
+        activationEpoch: marker.activationEpoch,
+      };
+    }
     const origin = await readMutationOrigin(tx, inbox);
     if (origin && origin !== delivery.createProjectId) throw new RoutingRetry("subject_changed");
     const projectId = origin ?? delivery.createProjectId;
@@ -63,6 +107,17 @@ export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStag
   },
   async check(tx, { inbox, authority, projectId }) {
     const marker = stagingAuthoritySchema.safeParse(authority);
+    const remote = remoteRoutingEvidence(inbox);
+    if (remote) {
+      if (!marker.success || (projectId !== undefined && marker.data.projectId !== projectId))
+        return false;
+      const destination = frozenForgeDestination(remote, marker.data.projectId);
+      return (
+        destination?.anchor.remoteId === marker.data.remoteId &&
+        destination?.activationEpoch === marker.data.activationEpoch &&
+        !("refused" in (await checkFrozenForgeDestination(tx, remote, marker.data)))
+      );
+    }
     const frozen = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
     if (
       !marker.success ||

@@ -27,6 +27,8 @@ import type {
 } from "@/server/git/remote-hook-contracts";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { createForgeRoutingRuntimeClient } from "@/server/integrations/forge/runtime-client";
 import { SECRET_NAMES, putSealedSecret } from "@/server/kbs/secrets-store";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import * as commands from "@/server/runtime/commands";
@@ -50,7 +52,7 @@ import { seedAccount, sealTestSecret, unverifiedPat } from "../helpers/secrets";
 
 describe("remote hook dispatch", () => {
   it.each(["github", "gitlab"] as const)(
-    "fences bound hook traffic for %s on the socket and on policy replay",
+    "fences bound hook and Forge read traffic for %s on the socket and on policy replay",
     async (provider) => {
       const { db, pglite } = await createTestDatabase();
       const server = await startRuntimeWsTestServer();
@@ -144,7 +146,7 @@ describe("remote hook dispatch", () => {
               apiKey,
               version: "test",
               availableAdapters: [],
-              capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+              capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY, "repository-bound-reads-v1"],
             }),
           ),
         );
@@ -177,6 +179,65 @@ describe("remote hook dispatch", () => {
             }),
           );
         });
+
+        const frozen = await prepareForgeRemoteAuthority(db, a);
+        if (!frozen) throw new Error("Missing bound Forge authority");
+        const forge = await createForgeRoutingRuntimeClient(db, frozen);
+        const pr = {
+          id: "77",
+          number: 1,
+          state: "open",
+          webUrl: `${left.repoUrl}/pull/1`,
+          mergeable: true,
+          targetBranch: "main",
+          headBranch: "topic",
+          headSha: "a".repeat(40),
+          mergeCommitSha: null,
+          mergedAt: null,
+          headRepository: { id: "11", fullPath: "team/left" },
+        };
+        reply = { ok: true, value: pr };
+        await expect(forge.getPullRequestTarget({ number: 1 })).resolves.toMatchObject(pr);
+        expect(received).toEqual([
+          { type: "getPullRequestTarget", expectedRepositoryId: "11", number: 1 },
+        ]);
+        const permission = (expectedRepositoryId: string) =>
+          provider === "github"
+            ? forge.getCollaboratorPermission({
+                expectedRepositoryId,
+                login: "reporter",
+                userId: "42",
+              })
+            : forge.getMemberAccessLevel({ expectedRepositoryId, userId: "42" });
+        await expect(permission("12")).rejects.toMatchObject({
+          message: "repository_identity_mismatch",
+        });
+        expect(received).toHaveLength(1);
+        const value =
+          provider === "github" ? { permission: "write", userId: "42" } : { accessLevel: 30 };
+        reply = { ok: true, value };
+        await expect(permission("11")).resolves.toEqual(value);
+        expect(received.at(-1)).toMatchObject({
+          type: provider === "github" ? "getCollaboratorPermission" : "getMemberAccessLevel",
+          expectedRepositoryId: "11",
+          userId: "42",
+        });
+        const forgeCall = transport.mock.lastCall;
+        const forgePolicy = forgeCall?.[6]?.policy;
+        const forgeCommand = forgeCall?.[1];
+        if (!forgePolicy || forgeCommand?.type !== "ProviderOp")
+          throw new Error("Missing Forge dispatch descriptor");
+        const forgeReplay = vi.fn();
+        await expect(
+          executeDispatchPolicy(
+            { db, authority, command: { ...forgeCommand, repoUrl: right.repoUrl } },
+            forgePolicy,
+            forgeReplay,
+          ),
+        ).rejects.toMatchObject({ name: "CoverageChangedError" });
+        expect(forgeReplay).not.toHaveBeenCalled();
+        received.length = 0;
+        reply = { ok: true, value: { id: "17" } };
 
         const callback = {
           route: "remote" as const,
@@ -473,6 +534,10 @@ describe("remote hook dispatch", () => {
           .update(accountIntegrations)
           .set({ accessRevision: 7 })
           .where(eq(accountIntegrations.id, pat.id));
+        await expect(
+          executeDispatchPolicy({ db, authority, command: forgeCommand }, forgePolicy, forgeReplay),
+        ).rejects.toMatchObject({ name: "CoverageChangedError" });
+        expect(forgeReplay).not.toHaveBeenCalled();
         reply = {
           ok: false,
           error: { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },

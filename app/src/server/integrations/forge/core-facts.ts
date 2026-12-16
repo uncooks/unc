@@ -7,17 +7,20 @@ import {
   forgePushEvidence,
   id,
   object,
-  occurrence,
+  forgeOccurrenceContent,
+  withForgeOccurrenceAuthority,
   sha,
   text,
+  timestamp,
   type ForgeNormalizationContext,
+  type ForgeObservationContext,
 } from "./normalize";
 
 /** Authoritative cores do not depend on a routable fresh conversational projection. */
-export function normalizeForgeCoreFact(
+function normalizeForgeCoreObservation(
   event: string,
   raw: JsonObject,
-  context: ForgeNormalizationContext,
+  context: ForgeObservationContext,
 ) {
   const { provider, repository } = context.authority;
   const repositoryId =
@@ -148,7 +151,7 @@ export function normalizeForgeCoreFact(
   const digest = createHash("sha256")
     .update(JSON.stringify(canonicalJson(payload)))
     .digest("hex");
-  const fact = occurrence(context, {
+  const fact = forgeOccurrenceContent(context, {
     payload,
     type: `${ci ? "ci" : push ? "push" : "pr"}.state`,
     objectId: `core:${event}`,
@@ -165,6 +168,68 @@ export function normalizeForgeCoreFact(
         ? { subjectKey: forgeStateFactSubjectKey(payload.repository, payload.eventKey) }
         : {}),
     },
+  ];
+}
+
+/** Legacy authority wrapping is separate from signed machine facts. */
+export function normalizeForgeCoreFact(
+  event: string,
+  raw: JsonObject,
+  context: ForgeNormalizationContext,
+) {
+  return normalizeForgeCoreObservation(event, raw, context).map((fact) =>
+    withForgeOccurrenceAuthority(fact, context.authority),
+  );
+}
+
+/** Source verification owns repository identity; staged facts carry no automation credential. */
+export function normalizeCredentiallessForgeFacts(
+  event: string,
+  raw: JsonObject,
+  context: ForgeObservationContext,
+) {
+  const { provider, repository } = context.authority;
+  const facts = normalizeForgeCoreObservation(event, raw, context);
+  const github = provider === "github";
+  const rawRepositoryId = github
+    ? id(object(raw.repository).id)
+    : id(object(raw.project).id) || id(raw.project_id);
+  const ref = text(raw.ref);
+  if (
+    rawRepositoryId !== repository.id ||
+    !ref.startsWith("refs/tags/") ||
+    ref.length <= 10 ||
+    (github
+      ? event !== "push" || raw.deleted === true
+      : !["Push Hook", "Tag Push Hook"].includes(event) || /^0+$/.test(text(raw.after)))
+  )
+    return facts;
+  const headSha = sha(github ? raw.after : raw.checkout_sha);
+  if (!headSha) return facts;
+  const tag = ref.slice(10);
+  return [
+    ...facts,
+    forgeOccurrenceContent(context, {
+      type: "tag.state",
+      objectId: `${ref}:state`,
+      revision: headSha,
+      actorId: "",
+      machine: true,
+      stateFact: true,
+      payload: {
+        repository,
+        action: "pushed",
+        kind: "tag",
+        headSha,
+        branch: null,
+        tag,
+        title: tag,
+        body: "",
+        url: null,
+        publishedAt: null,
+        providerTime: timestamp(github ? object(raw.repository).pushed_at : raw.event_created_at),
+      },
+    }),
   ];
 }
 

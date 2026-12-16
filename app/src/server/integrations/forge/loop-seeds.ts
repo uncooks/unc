@@ -1,9 +1,9 @@
 import type { AppDb } from "@/server/db/client";
-import { seedTargetPendingSql } from "../routing/seed-state";
+import { forgeSeedStorageKeySql, seedTargetPendingSql } from "../routing/seed-state";
 import { sql } from "drizzle-orm";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { and, asc, eq, gt, isNotNull } from "drizzle-orm";
-import { projects } from "@/server/db/schema";
+import { projectGitRemotes, projects } from "@/server/db/schema";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { resolveProjectConnections, resolveProjectRepositoryId } from "@/server/git/connection";
 import { parseGitLabRepoUrl } from "@/server/git/repo-url";
@@ -18,6 +18,13 @@ import {
   type ForgeProvider,
 } from "./contracts";
 import { freezeForgeConnection, revalidateForgeConnection } from "./authority";
+import {
+  forgeRemoteRef,
+  isForgeRemoteActivated,
+  prepareForgeRemoteAuthority,
+  readForgeRemote,
+} from "./remote-authority";
+import { withForgeRemotePublication } from "./remote-publication";
 import { forgeSeedDefinitions } from "./seed-definitions";
 
 /** Advance whenever the authored Forge seed set changes. */
@@ -27,6 +34,37 @@ export function createForgeSeedLoops(
   provider: ForgeProvider,
 ): NonNullable<IntegrationProvider["seedLoops"]> {
   return async (tx, target) => {
+    const remote = target.remoteAuthority;
+    if (remote) {
+      const ref = forgeRemoteRef(remote);
+      if (
+        remote.provider !== provider ||
+        ref.accountId !== target.connection.accountId ||
+        ref.projectId !== target.projectId ||
+        forgeConnectionKey(provider, remote.config) !== target.connection.connectionKey
+      )
+        return "deferred";
+      const row = await readForgeRemote(tx, ref);
+      if (!row?.forgeAutomation || !isForgeRemoteActivated(row, remote)) return "deferred";
+      const choices = row.forgeAutomation;
+      if (choices.runAsUserId !== target.createdBy) return "deferred";
+      await withForgeRemotePublication(tx, remote, () =>
+        seedProjectLoopCatalog(
+          tx,
+          forgeSeedDefinitions(
+            provider,
+            { id: ref.projectId },
+            choices,
+            remote.repository,
+            remote.config,
+            target.connection.connectionKey,
+            target.refreshUntouched,
+          ),
+          choices.runAsUserId,
+        ),
+      );
+      return "published";
+    }
     const config = parseForgeConnectionKey(provider, target.connection.connectionKey);
     const [project] = await tx
       .select({ ...projectRepoSelection(), forgeAutomation: projects.forgeAutomation })
@@ -152,4 +190,68 @@ export function createForgeSeedTargetLister(
     }
     return { targets, nextCursor: rows.length > limit ? (page.at(-1)?.id ?? null) : null };
   };
+}
+
+/** A distinct, opt-in cursor over attached remotes. The scalar lister never scans this lane. */
+export async function listRemoteForgeSeedTargets(
+  db: AppDb,
+  provider: ForgeProvider,
+  input: Parameters<NonNullable<IntegrationProvider["listSeedTargets"]>>[1],
+): ReturnType<NonNullable<IntegrationProvider["listSeedTargets"]>> {
+  const limit = Math.max(1, Math.min(500, input.limit));
+  const r = projectGitRemotes;
+  const rows = await db
+    .select({
+      accountId: r.accountId,
+      projectId: r.projectId,
+      remoteId: r.id,
+      provider: r.gitProvider,
+      origin: r.origin,
+      repoUrl: r.repoUrl,
+      forgeRepoId: r.forgeRepoId,
+      defaultBranch: r.defaultBranch,
+      forgeAutomation: r.forgeAutomation,
+      activationEpoch: r.forgeAutomationEpoch,
+    })
+    .from(r)
+    .where(
+      and(
+        eq(r.gitProvider, provider),
+        eq(r.state, "attached"),
+        isNotNull(r.forgeAutomation),
+        input.projectId ? eq(r.projectId, input.projectId) : undefined,
+        input.cursor ? gt(r.id, input.cursor) : undefined,
+        input.includeSettled
+          ? undefined
+          : seedTargetPendingSql(
+              sql`${r}."project_id"`,
+              provider,
+              forgeSeedStorageKeySql(
+                sql`${r}."forge_automation"->>'connectionKey'`,
+                sql`${r}."id"`,
+              ),
+              FORGE_SEED_CATALOG_VERSION,
+            ),
+      ),
+    )
+    .orderBy(asc(r.id))
+    .limit(limit + 1);
+  const targets = [];
+  const page = rows.slice(0, limit);
+  for (const row of page) {
+    if (!row.forgeAutomation) continue;
+    const frozen = await prepareForgeRemoteAuthority(db, row);
+    if (!frozen || !isForgeRemoteActivated(row, frozen)) continue;
+    targets.push({
+      connection: {
+        accountId: row.accountId,
+        provider,
+        connectionKey: forgeConnectionKey(provider, frozen.config),
+      },
+      projectId: row.projectId,
+      createdBy: row.forgeAutomation.runAsUserId,
+      remoteAuthority: frozen,
+    });
+  }
+  return { targets, nextCursor: rows.length > limit ? (page.at(-1)?.remoteId ?? null) : null };
 }

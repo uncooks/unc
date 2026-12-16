@@ -166,11 +166,30 @@ For either path, run:
 TRANSFER="$CUTOVER_DIR/transfer.json"
 cutover_tsx scripts/git-signed-policy-cutover.ts preflight /dev/stdin --writers-stopped \
   < "$CUTOVER_DIR/entry.json" > "$TRANSFER"
+```
+
+For legacy conversion only, adopt Forge before applying the signed-policy
+transfer. Skip this step for an already-attached installation.
+
+```sh
+cutover_tsx scripts/git-backfill.ts adopt-forge /dev/stdin "$BASELINE" --fenced-and-cutover-ready \
+  < "$MANIFEST" > "$CUTOVER_DIR/manifest-adopt-forge.json"
+```
+
+Then apply and verify the signed-policy transfer for either entry path:
+
+```sh
 cutover_tsx scripts/git-signed-policy-cutover.ts apply /dev/stdin --writers-stopped < "$TRANSFER"
 cutover_tsx scripts/git-signed-policy-cutover.ts verify /dev/stdin --writers-stopped < "$TRANSFER"
 ```
 
-Keep `transfer.json` immutable. Reuse it to resume or verify the exact
+Keep `transfer.json` immutable. Run Forge adoption after the signed-policy
+preflight, which rechecks the original backfill inventory. Finish adoption
+before the signed-policy apply; its branch-rule writes change that inventory.
+Keep the original manifest and baseline for an exact adoption retry before
+policy apply. The already-attached entry path does not adopt legacy Forge data.
+
+Reuse `transfer.json` to resume or verify the exact
 affirmative transfer **before** activation. Do not rerun the legacy verifier
 after transfer; its baseline includes the old remote policy table contents.
 The worklist includes both scalar and already-attached affirmatives. An exact
@@ -554,6 +573,7 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 - Replace project.repositoryCoverage (including useRepositoryCoverage, Git-step queries and all invalidations, including integration/access changes) with coverage({accountId, repoUrl, projectId?}). Use ready, kind, integrationId, label and problems. Discovery is not proof. For ordinary ProjectCreateForm and repository settings remove PAT sealing, token controls and credential assertions. Use probe with the same arguments; include projectId only for attaching. Show Integrations for uncovered/tied URLs. Pass the entire returned preview unchanged (repoUrl, origin, gitProvider, forgeRepoId, defaultBranch). Discard on URL change or conflict. Save repeats verification; never reconstruct server handles.
 - createForAccount({accountId, slug, description?, memoryEnabled?, defaultKinds?, playbookIds?, preview?}) returns {id, slug, accountId}. Omit preview for no Git. On successful create refetch project metadata and settings. Do not retry a completed setup on a lost response: refresh onboarding status/project list.
 - First run only: keep the current screens. Use coverage to populate the existing App/bot selection (kind and integrationId must match); never auto-select a PAT instead. Flush sources, draft.source, integrationId and URL. Use the **revision returned by that flush**, not a captured render revision, in probeOnboarding({accountId, repoUrl, step:"git", revision, gitToken?}). Only the PAT source sends the staged sealed token. Skip → Back may still have connectRepository false at Git. After success save connectRepository true and advance to Project against the flushed revision. Probe again with step:"project" and current saved revision, then createOnboarding with the creation fields, that revision, exact Project preview and same sealed gitToken for PAT only. Skip sets connectRepository false and submits neither token nor preview. Refresh stale progress, never retry against a newer draft automatically. Only PRECONDITION_FAILED with repository_runtime_required signals reconnect, not PAT denial/expiry (BAD_REQUEST); keep the user on Git for correction. The token stays in memory only. Re-read bootstrap status after completion.
+- Forge Connect, Disconnect and `setForgeRoutingDefault` are separate staged writes for an exact attachment. Selecting a Git default is not an automation choice and does not activate Forge. Disconnect even when suspended. After offline verification and while legacy writers remain stopped, use the operator adoption command to copy only verified original seed/default evidence; ordinary catalog reconciliation does not adopt scalar choices.
 - Merge list({accountId}) / get({accountId, projectId}) by projectId with non-Git project metadata. Use defaultRemoteId (null = no Git), attached remotes and their own connection; show non-attached states for recovery only. Send accountId, projectId and returned version on configuration edits. add takes preview and name (required after first). setDefault, updateBranch (+defaultBranch), removalPreflight and remove take remoteId. Preflight blockers are advisory; switch default first if others remain. Refetch both views on successful write, projectChanged or conflict. Never retarget. Do not invalidate pinned work on a default change.
 - Show `conflicted` as a repository identity block, even with working credentials. Only offer “Reverify original repository” on an attached row with a non-null `recoveryVersion` (current account admin/owner). Confirm the displayed name, URL and original provider ID. After restoring that repository at its route, explicitly call `projectRemotes.reverify({accountId, projectId, remoteId: row.id, recoveryVersion: row.recoveryVersion})`. Send the reviewed row’s remote ID and recovery version unchanged. No SSH key or client proof. Existing eligible App, bot or account PAT coverage must prove the original ID. No credential fallback on denial. SSH itself needs no new grant.
 - `{status: "verified"}` clears only that marker and emits projectChanged; refetch list, get and metadata. Signed policy and other admission checks still apply to a **new** operation. Never retry work or reverify automatically. FORBIDDEN: remove the action and refresh access. CONFLICT: reload and review the current row. PRECONDITION_FAILED: verification unresolved; check the original route, Integrations and runtime. Refetch even on failure or lost response: fresh contradictory evidence can advance the marker. Ordinary probes and inventory refresh cannot clear it. Ship the authenticated observation producers and reconcile existing evidence before enabling recovery; upgrade all socket owners together.
@@ -561,4 +581,4 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 
 ### Release blockers
 
-Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Scoped journals must replace conservative project/account blockers. No intermediate retirement commits or background teardown from settings. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
+Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Use the staged hook teardown contract: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.

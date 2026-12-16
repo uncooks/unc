@@ -6,7 +6,7 @@ import {
   forgeSeedSystemKey,
   type ForgeProvider,
   type ForgeRepository,
-  type ForgeAuthorityConfig,
+  type ForgeRemoteAuthorityConfig,
 } from "./contracts";
 import { FORGE_OWNER_RESOLVER } from "./routing-types";
 
@@ -21,7 +21,7 @@ export function forgeSeedDefinitions(
   project: { id: string },
   choices: ForgeAutomation,
   repository: ForgeRepository,
-  config: ForgeAuthorityConfig,
+  config: ForgeRemoteAuthorityConfig,
   connectionKey: string,
   refreshUntouched?: boolean,
 ): ForgeSeedDefinition[] {

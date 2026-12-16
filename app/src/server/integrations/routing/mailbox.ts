@@ -1,3 +1,5 @@
+import { routingSubjectNamespace } from "../forge/remote-routing";
+import { isStagedForgeDelivery, scalarMailboxSql } from "./delivery-lane";
 import { forgeRuntimeWaitCode, mailboxHeadSql } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -317,24 +319,28 @@ export async function insertIntegrationInput(
   input: IntegrationAdmission & { coordinatorId: number | null; started: boolean },
 ): Promise<{ pendingInputId: string | null; mailboxId: string | null; event?: EventRow }> {
   assertRoutingSourceAuthorization(tx, input.taskId, input.deliveryId, input.sourceAuthorization);
-  await recordChannelInputStatus(
-    tx,
-    input.taskId,
-    input.deliveryId,
-    routingSourceChannelIds(tx, input.taskId, input.deliveryId, input.sourceAuthorization),
-  );
+  const staged = isStagedForgeDelivery(input.origin.inbox);
+  if (!staged)
+    await recordChannelInputStatus(
+      tx,
+      input.taskId,
+      input.deliveryId,
+      routingSourceChannelIds(tx, input.taskId, input.deliveryId, input.sourceAuthorization),
+    );
   const composed = await composeIntegrationInputPayload(tx, input);
   input = {
     ...input,
     presentation: composed.presentation,
     payload: await decorateDeliveryAttachmentInput(tx, input.deliveryId, composed.payload),
   };
-  const [backlog] = await tx
-    .select({ id: taskInputMailbox.id })
-    .from(taskInputMailbox)
-    .where(and(eq(taskInputMailbox.taskId, input.taskId), isNull(taskInputMailbox.drainedAt)))
-    .limit(1);
-  if (input.coordinatorId === null || !input.started || backlog) {
+  const [backlog] = staged
+    ? []
+    : await tx
+        .select({ id: taskInputMailbox.id })
+        .from(taskInputMailbox)
+        .where(undrained(input.taskId))
+        .limit(1);
+  if (staged || input.coordinatorId === null || !input.started || backlog) {
     const [entry] = await tx
       .insert(taskInputMailbox)
       .values({
@@ -349,13 +355,13 @@ export async function insertIntegrationInput(
           input.deliveryId,
           input.sourceAuthorization,
         ),
-        dueAt: input.coordinatorId !== null && input.started ? dbNow() : null,
+        dueAt: !staged && input.coordinatorId !== null && input.started ? dbNow() : null,
       })
       .onConflictDoNothing()
       .returning();
     if (entry) await linkDeliveryAttachments(tx, input.deliveryId, { mailboxEntryId: entry.id });
     if (entry?.dueAt) wakeDueWorkJobs(["integration-mailbox-drain"]);
-    if (input.attachmentNotices)
+    if (!staged && input.attachmentNotices)
       await reserveDocumentAttachmentNoticesInTransaction(
         tx,
         input.attachmentNotices.triggers,
@@ -377,7 +383,7 @@ interface MailboxClaim {
   claimToken: string;
 }
 const undrained = (taskId: string) =>
-  and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt));
+  and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt), scalarMailboxSql());
 
 /** Arm only after the initial assignment is durable, under the task lock. */
 export async function armTaskInputMailbox(tx: Tx, taskId: string): Promise<void> {
@@ -454,7 +460,7 @@ async function moveMailboxSubject(
       and(
         eq(integrationSubjects.accountId, inbox.accountId),
         eq(integrationSubjects.provider, inbox.provider),
-        eq(integrationSubjects.connectionKey, inbox.connectionKey),
+        eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
         eq(integrationSubjects.subjectKey, inbox.subjectKey),
         eq(integrationSubjects.mailboxEntryId, mailboxId),
       ),
@@ -735,7 +741,13 @@ function exhaustedMailboxCandidates(db: AppDb) {
   return db
     .select()
     .from(taskInputMailbox)
-    .where(and(isNull(taskInputMailbox.drainedAt), isNotNull(taskInputMailbox.retryGaveUpAt)))
+    .where(
+      and(
+        isNull(taskInputMailbox.drainedAt),
+        isNotNull(taskInputMailbox.retryGaveUpAt),
+        scalarMailboxSql(),
+      ),
+    )
     .orderBy(asc(taskInputMailbox.sequence))
     .limit(32);
 }
@@ -753,6 +765,7 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
           eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
         )
         .where(eq(integrationInboxDeliveries.id, deliveryId));
+      if (origin && isStagedForgeDelivery(origin.inbox)) return;
       if (!origin) {
         await tx
           .update(taskInputMailbox)
@@ -791,6 +804,7 @@ async function reconcileExhaustedMailbox(db: AppDb): Promise<void> {
             eq(taskInputMailbox.id, entry.id),
             isNull(taskInputMailbox.drainedAt),
             isNotNull(taskInputMailbox.retryGaveUpAt),
+            scalarMailboxSql(),
           ),
         )
         .for("update");

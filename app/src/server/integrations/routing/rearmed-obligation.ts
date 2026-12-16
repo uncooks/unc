@@ -1,3 +1,4 @@
+import { routingSubjectNamespace } from "../forge/remote-routing";
 import { assertDecisionGroupLocked } from "./decision-lock";
 import { decisionMembersWhere, decisionRoutingOutcome } from "./decision-group-state";
 import { loadEffectiveInbox } from "./occurrence-preparation";
@@ -26,7 +27,7 @@ export async function lockRearmedObligation(
   const where = and(
     eq(integrationSubjects.accountId, inbox.accountId),
     eq(integrationSubjects.provider, inbox.provider),
-    eq(integrationSubjects.connectionKey, inbox.connectionKey),
+    eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
     eq(integrationSubjects.subjectKey, inbox.subjectKey ?? ""),
   );
   const [snapshot] = await tx.select().from(integrationSubjects).where(where);
