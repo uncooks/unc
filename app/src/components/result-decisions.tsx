@@ -3,7 +3,6 @@
 import { errorDetail } from "@/lib/error-text";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 
-import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
 import { useRef, useState } from "react";
@@ -106,7 +105,6 @@ export function ResultDecisions({
   // The feedback lives in the command draft store under `owner`, so its
   // uploads belong to that owner for as long as the page keeps the draft.
   const uploadOwnership = useComposerUploadOwnership(owner, { storage: "page" });
-  const drafts = useCommandDraftStore();
   const preparePublication = trpc.task.prepareResultDocumentPublication.useMutation();
   const [publicationOpening, setPublicationOpening] = useState<{
     nonce: string;
@@ -139,6 +137,7 @@ export function ResultDecisions({
     context,
     onAccepted: onClose,
     onChangesRequested: onClose,
+    uploadOwnership,
     reopenOnRefusal: onClose !== undefined,
   });
 
@@ -181,11 +180,7 @@ export function ResultDecisions({
     limits: (markdown) =>
       markdown.trim().length > 8192 ? "Feedback must be 8,192 characters or fewer." : null,
     submit: (markdown) => {
-      const send = () => enqueueChanges(markdown);
-      const held = () => drafts.trayNotes.readLive(owner, "feedback");
-      void (uploadOwnership ? uploadOwnership.track(markdown, send, held) : send()).catch(
-        () => undefined,
-      );
+      void enqueueChanges(markdown).catch(() => undefined);
     },
   });
   useRetainTranscriptRow(note.focused || note.uploading);

@@ -2,6 +2,7 @@
 
 import { errorDetail } from "@/lib/error-text";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
+import type { ComposerUploadOwnership } from "@/lib/composer-upload-ownership";
 import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 import { useRef } from "react";
@@ -78,6 +79,7 @@ export function useResultReview({
   context,
   onAccepted,
   onChangesRequested,
+  uploadOwnership,
   reopenOnRefusal = false,
 }: {
   projectId: string;
@@ -89,11 +91,11 @@ export function useResultReview({
   reviewTarget: ResultReviewTarget | null | undefined;
   /** `useTaskHeavySlices` data or an equivalent snapshot slice; null while loading. */
   context: ResultReviewContextSlice | null | undefined;
-  /** Fired when a decision lands — the host empties the widgets that sent it
-   *  (feedback textarea) from the event, not an effect. */
+  /** Fired when an Accept decision is persisted on this device. */
   onAccepted?: () => void;
   reopenOnRefusal?: boolean;
   onChangesRequested?: () => void;
+  uploadOwnership?: ComposerUploadOwnership | null;
 }) {
   const readiness = useTaskDetailReadiness(projectId, taskId);
   const utils = trpc.useUtils();
@@ -104,12 +106,8 @@ export function useResultReview({
       utils.project.getResultView.invalidate({ projectId, resultId: result.id }),
     ]);
   };
-  const command = useTaskCommand(
-    projectId,
-    taskId,
-    "result",
-    `result:${result.id}:${attempt?.id ?? "none"}`,
-  );
+  const owner = `result:${result.id}:${attempt?.id ?? "none"}`;
+  const command = useTaskCommand(projectId, taskId, "result", owner);
   const drafts = useCommandDraftStore();
   const validationRequestRef = useRef<{ request: ValidationRequest; commandId: string } | null>(
     null,
@@ -304,10 +302,10 @@ export function useResultReview({
     ) {
       return Promise.resolve(false);
     }
-    if (command.pending) return Promise.resolve(false);
-    drafts.set(`result:${result.id}:${attempt.id}`, "feedback", feedback);
-    return command
-      .enqueue(
+    if (command.pending || drafts.trayNotes.isUploading(owner)) return Promise.resolve(false);
+    drafts.set(owner, "feedback", feedback);
+    const send = async () => {
+      const saved = await command.enqueue(
         "submitReviewComments",
         {
           projectId,
@@ -325,11 +323,16 @@ export function useResultReview({
         undefined,
         reopenOnRefusal ? { reopen: attempt.ref } : undefined,
         { draftFields: ["feedback"] },
-      )
-      .then((saved) => {
-        if (saved.ok) onChangesRequested?.();
-        return saved.ok;
-      });
+      );
+      return saved.ok;
+    };
+    const persist = uploadOwnership
+      ? uploadOwnership.track(trimmed, send, () => drafts.trayNotes.readLive(owner, "feedback"))
+      : send();
+    return persist.then((saved) => {
+      if (saved) onChangesRequested?.();
+      return saved;
+    });
   };
 
   return {
