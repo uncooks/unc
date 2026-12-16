@@ -1,3 +1,4 @@
+import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { goalChildInputIsCurrent } from "./goal-child-inputs";
 import { draftNoticeIsCurrent } from "./draft-notice";
@@ -22,7 +23,11 @@ import {
 } from "./idle-agent-rest";
 import { quotaAutoResumeForAgent } from "@/server/db/agent-retry";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
-import { completeEffect, type EffectLeaseRef } from "@/server/task-state/effects/lease";
+import {
+  completeEffect,
+  lockActiveEffectLeaseForCommit,
+  type EffectLeaseRef,
+} from "@/server/task-state/effects/lease";
 import { effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { createHash } from "node:crypto";
 import { or, and, asc, eq, inArray, isNull, notExists, sql } from "drizzle-orm";
@@ -66,6 +71,7 @@ import { isRuntimeConnectedDb, isRuntimePlaceableDb } from "@/server/runtime/pre
 import {
   lockRuntimeEligibilityForTask,
   resolveTaskRuntimeCandidates,
+  taskBaseBranch,
 } from "@/server/engine/runtime-pinning";
 import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
 import {
@@ -88,7 +94,7 @@ import {
 import {
   hasPendingStartDemand,
   dispatchAgentSpawnRepair,
-  readLiveSpawnOwner,
+  checkInvalidatedCoordinator,
 } from "@/server/engine/spawn-repair";
 import { reopenConversationalTaskForAgent } from "@/server/engine/review";
 import {
@@ -156,9 +162,9 @@ function hashDormantEventId(dormantEventId: string): string {
 
 function parseConversationWakeRepairKey(
   repairKey: string,
-): { agentId: number; executionGeneration: number; episodeHash: string } | null {
+): { agentId: number; executionGeneration: number; episodeHash: string; binding?: string } | null {
   if (!repairKey.startsWith(CONVERSATION_WAKE_REPAIR_PREFIX)) return null;
-  const [agentIdText, generationText, commandHash, extra] = repairKey
+  const [agentIdText, generationText, commandHash, binding, attempt, extra] = repairKey
     .slice(CONVERSATION_WAKE_REPAIR_PREFIX.length)
     .split(":");
   const agentId = Number(agentIdText);
@@ -166,6 +172,8 @@ function parseConversationWakeRepairKey(
   const episodeHash = commandHash ?? "";
   if (
     extra !== undefined ||
+    (binding !== undefined &&
+      (!/^[0-9a-f]{64}$/.test(binding) || !attempt || !/^[0-9a-f]{64}$/.test(attempt))) ||
     !Number.isSafeInteger(agentId) ||
     agentId <= 0 ||
     !Number.isSafeInteger(executionGeneration) ||
@@ -174,7 +182,7 @@ function parseConversationWakeRepairKey(
   ) {
     return null;
   }
-  return { agentId, executionGeneration, episodeHash };
+  return { agentId, executionGeneration, episodeHash, binding };
 }
 
 export function isConversationWakeRepairKey(repairKey: string): boolean {
@@ -481,6 +489,7 @@ export interface ConversationalWakeResult {
 
 interface WakeOptions {
   commandId?: string;
+  manualInvalidationBinding?: string;
   pendingInputId?: string;
   classifyClaimedInput?: boolean;
   source?: "user" | "system";
@@ -664,11 +673,36 @@ export async function wakeConversationalTaskInTransaction(
       lockedCoordinator.pid === null &&
       (lockedCoordinator.state === "unknown" || lockedCoordinator.state === "errored");
     if (stopOwner || stopped) {
-      const repairKey = conversationWakeRepairKey(
+      let repairKey = conversationWakeRepairKey(
         lockedCoordinator.id,
         lockedCoordinator.executionGeneration,
         episode.dormantEventId,
       );
+      const binding = opts?.manualInvalidationBinding;
+      if (binding) {
+        if (
+          lockedCoordinator.errorType !== EXECUTION_REPO_INVALIDATED ||
+          !opts.commandId ||
+          opts.pendingInputId
+        )
+          return noWake("refused");
+        const [live] = await tx
+          .select({ key: sql<string>`${taskEffects.payload}->>'repairKey'` })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, taskId),
+              eq(taskEffects.target, String(lockedCoordinator.id)),
+              eq(taskEffects.effectKind, "db_repair"),
+              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
+              sql`split_part(${taskEffects.payload}->>'repairKey',':',1)='conversation_wake' AND ${taskEffects.payload} ? 'invalidationBinding'`,
+            ),
+          )
+          .for("update");
+        if (live && !live.key.startsWith(repairKey + ":" + binding + ":")) return noWake("refused");
+        repairKey =
+          live?.key ?? repairKey + ":" + binding + ":" + hashDormantEventId(opts.commandId);
+      }
       const [wakeEffect] = await armOriginKeyEffects(
         tx,
         {
@@ -680,7 +714,7 @@ export async function wakeConversationalTaskInTransaction(
           {
             kind: "db_repair",
             target: String(lockedCoordinator.id),
-            payload: { repairKey },
+            payload: { repairKey, ...(binding ? { invalidationBinding: binding } : {}) },
           },
         ]),
       );
@@ -697,7 +731,7 @@ export async function wakeConversationalTaskInTransaction(
         .where(eq(taskEffects.id, wakeEffect.id));
       // The current episode can outlive a repair that settled with no demand.
       // A repair that armed a runtime wake has a result and is never re-armed.
-      if (wakeEffect.state === "succeeded" && wakeEffect.result === null) {
+      if (!binding && wakeEffect.state === "succeeded" && wakeEffect.result === null) {
         await rearmEffect(tx, wakeEffect.id, {
           reset: true,
           predicate: and(eq(taskEffects.state, "succeeded"), isNull(taskEffects.result)),
@@ -901,8 +935,10 @@ export async function recoverDormantConversationWake(
   | "settled_without_wake"
   | "lost_lease"
   | "already_converged"
+  | "waiting_cleanup"
   | "retryable_no_runtime"
   | "retryable_inadmissible"
+  | { refused: string }
   | { waitForRetryAt: Date }
 > {
   if (await readTaskExecutionPaused(db, { taskId: input.taskId, agentId: input.targetAgentId }))
@@ -911,6 +947,7 @@ export async function recoverDormantConversationWake(
   if (identity?.agentId !== input.targetAgentId) {
     throw new Error("invalid dormant conversation wake repair identity");
   }
+  const binding = identity.binding;
   const [repairOwner] = await db
     .select({
       id: taskEffects.id,
@@ -971,10 +1008,34 @@ export async function recoverDormantConversationWake(
     return completed.outcome === "applied" ? "settled_without_wake" : "lost_lease";
   };
 
+  const ownsBoundRepair = async (tx: Tx) => {
+    if (
+      !input.lease ||
+      repairOwner.id !== input.lease.id ||
+      (await lockActiveEffectLeaseForCommit(tx, input.lease)).outcome === "lost_lease"
+    )
+      return false;
+    const [row] = await tx
+      .select({ id: taskEffects.id })
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.id, repairOwner.id),
+          eq(taskEffects.state, "leased"),
+          eq(taskEffects.leaseToken, input.lease.leaseToken),
+          isNull(taskEffects.result),
+          eq(taskEffects.conversationWakeRequiresPendingInput, false),
+          sql`${taskEffects.payload}->>'invalidationBinding' = ${binding} AND ${taskEffects.payload}->>'repairKey' = ${input.repairKey}`,
+        ),
+      )
+      .for("update");
+    return !!row;
+  };
+
   // Retire stale demand before placement or handing off a reversible stop.
   const prepared = await db.transaction(async (tx) => {
-    await tx
-      .select({ id: tasks.id })
+    const [lockedTask] = await tx
+      .select()
       .from(tasks)
       .where(eq(tasks.id, input.taskId))
       .for(TASK_ROW_LOCK);
@@ -1022,6 +1083,12 @@ export async function recoverDormantConversationWake(
       .limit(1);
     if (!agent || agent.executionGeneration !== identity.executionGeneration)
       return { kind: "obsolete" } as const;
+    if (binding) {
+      if (!lockedTask || !(await ownsBoundRepair(tx))) return { kind: "lost" } as const;
+      const check = await checkInvalidatedCoordinator(tx, lockedTask, agent, binding);
+      if (check.outcome === "refused") return { kind: "refused", reason: check.reason } as const;
+      if (check.outcome === "retryable") return { kind: "cleanup" } as const;
+    } else if (agent.errorType === EXECUTION_REPO_INVALIDATED) return { kind: "obsolete" } as const;
     if (isSpawnFailureFence(agent.errorType)) return { kind: "obsolete" } as const;
     // If the exit beat this attempt's handoff, retry from the stopped owner.
     // Do not switch from replacing an observed process to starting an absent one.
@@ -1050,6 +1117,9 @@ export async function recoverDormantConversationWake(
     }
     return { kind: "ready", agent } as const;
   });
+  if (prepared.kind === "refused") return { refused: prepared.reason };
+  if (prepared.kind === "lost") return "lost_lease";
+  if (prepared.kind === "cleanup") return "waiting_cleanup";
   if (prepared.kind === "no_demand") return prepared.outcome;
   if (prepared.kind === "obsolete") return "already_converged";
   if (prepared.kind === "blocked") return "retryable_inadmissible";
@@ -1080,6 +1150,9 @@ export async function recoverDormantConversationWake(
   let candidates;
   try {
     candidates = await resolveTaskRuntimeCandidates(db, snapshot.task, {
+      ...(binding && snapshot.agent.runtimeId
+        ? { explicitRuntimeId: snapshot.agent.runtimeId }
+        : {}),
       agentId: snapshot.agent.id,
     });
   } catch {
@@ -1135,6 +1208,23 @@ export async function recoverDormantConversationWake(
             ) === "quota_delay"
           )
             return declineAgentLiveTransition("retryable_inadmissible");
+          let replacement;
+          if (binding) {
+            const [task] = await tx.select().from(tasks).where(eq(tasks.id, input.taskId));
+            if (!task || agent.runtimeId !== lockedRuntime.id || !(await ownsBoundRepair(tx)))
+              return declineAgentLiveTransition("lost_lease");
+            const checked = await checkInvalidatedCoordinator(tx, task, agent, binding);
+            if (checked.outcome !== "ready")
+              return declineAgentLiveTransition("retryable_inadmissible");
+            replacement = {
+              snapshot: checked.snapshot,
+              parent:
+                checked.snapshot.kind === "git"
+                  ? taskBaseBranch(task, checked.snapshot)
+                  : undefined,
+            };
+          } else if (agent.errorType === EXECUTION_REPO_INVALIDATED)
+            return declineAgentLiveTransition("dormant_wake_episode_obsolete");
           const lockedStopOwner = await exactDormantStopOwner(tx, {
             taskId: input.taskId,
             dormantEventId: lockedEpisode.dormantEventId,
@@ -1232,7 +1322,20 @@ export async function recoverDormantConversationWake(
           // live row refuses Stop and reconnect would enforce it.
           await tx
             .update(agents)
-            .set({ ...CLEARED_INTENTIONAL_STOP, ...CLEARED_RETRY_MARKER })
+            .set({
+              ...CLEARED_INTENTIONAL_STOP,
+              ...CLEARED_RETRY_MARKER,
+              ...(replacement
+                ? {
+                    executionRepo: replacement.snapshot,
+                    executionProjectId: replacement.snapshot.projectId,
+                    errorType: null,
+                    autoStartCount: 0,
+                    restartAttempts: 0,
+                    turnEpoch: 0,
+                  }
+                : {}),
+            })
             .where(eq(agents.id, agent.id));
           const [wake] = await armLifecycleEffects(
             tx,
@@ -1247,7 +1350,10 @@ export async function recoverDormantConversationWake(
                 target: String(agent.id),
                 payload: {
                   reason: "conversational input",
-                  restartBudget: automaticRestartBudget(agent),
+                  restartBudget: replacement ? "manual_reset" : automaticRestartBudget(agent),
+                  ...(replacement?.snapshot.kind === "git" && !replacement.snapshot.readOnly
+                    ? { firstStartParentBranch: replacement.parent }
+                    : {}),
                 },
                 runtimeOwner: {
                   runtimeId: lockedRuntime.id,
@@ -1408,19 +1514,20 @@ export async function dispatchDormantWakeRepair(
       limit: 1,
       reconciliationProvider: reconcileRuntimeEffectOwner,
     });
-    const [agent] = await root
-      .select({ executionGeneration: agents.executionGeneration })
-      .from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
-      .limit(1);
-    if (agent === undefined) return;
-
-    const owner = await readLiveSpawnOwner(root, {
-      taskId: input.taskId,
-      agentId: input.agentId,
-      executionGeneration: agent.executionGeneration,
-    });
-    if (owner !== null) await dispatchAgentSpawnRepair(root, owner);
+    // A competing or later generation is not a continuation of this repair.
+    const [parent] = await root
+      .select({ result: taskEffects.result })
+      .from(taskEffects)
+      .where(
+        and(
+          eq(taskEffects.id, input.repairEffectId),
+          eq(taskEffects.taskId, input.taskId),
+          eq(taskEffects.effectKind, "db_repair"),
+          eq(taskEffects.target, String(input.agentId)),
+        ),
+      );
+    if (parent?.result && "childEffectId" in parent.result)
+      await dispatchAgentSpawnRepair(root, parent.result.childEffectId);
   } catch (error) {
     console.warn(
       `[dormancy-wake] eager wake repair ${input.repairEffectId} failed; leaving it to the scheduler:`,

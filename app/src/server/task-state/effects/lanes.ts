@@ -28,8 +28,9 @@ const taskOrAgentHost = sql`coalesce((SELECT t.runtime_id FROM tasks t WHERE t.i
 const repairPrefix = sql`split_part(task_effects.payload->>'repairKey', ':', 1)`;
 /** Revive prefers the agent's affinity host; wake does not. Both share one candidate subquery. */
 function conversationHostSql(now?: Date | SQL): SQL {
-  return sql`coalesce((SELECT t.runtime_id FROM tasks t WHERE t.id = task_effects.task_id),
-    ${conversationPlacementSql(now)})`;
+  return sql`CASE WHEN task_effects.payload ? 'invalidationBinding' THEN NULL::text ELSE
+    coalesce((SELECT t.runtime_id FROM tasks t WHERE t.id = task_effects.task_id),
+    ${conversationPlacementSql(now)}) END`;
 }
 const dreamHost = sql`(SELECT a.runtime_id FROM agents a
   WHERE a.id = ${positiveAgentIdSql(sql`task_effects.payload->'dreamWake'->>'agentId'`)} AND a.pid IS NOT NULL)`;
@@ -306,7 +307,7 @@ const dreamRepairArm: CandidateArm = {
   eligible: () => dreamModeSupported,
 };
 
-const conversationRepairScope = sql`${repairPrefix} IN ('conversation_revive', 'conversation_wake')`;
+const conversationRepairScope = sql`${repairPrefix} IN ('conversation_revive', 'conversation_wake') AND NOT (task_effects.payload ? 'invalidationBinding')`;
 const pinnedConversationRepairArm: CandidateArm = {
   owners: runtimeTasks,
   scope: conversationRepairScope,

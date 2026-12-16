@@ -69,6 +69,7 @@ import {
   scaffoldTask,
   type ScaffoldResult,
 } from "../helpers/fixtures";
+import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { commitResultSubmission } from "@/server/engine/results/submission";
@@ -171,10 +172,24 @@ function slug(name: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
-async function fixture(passCount = 2) {
+async function gitValidatorTopology(...args: Parameters<typeof createValidatorTopology>) {
+  const [db, s] = args;
+  const topology = await createValidatorTopology(...args);
+  await seedVerifiedGitAgents(db, s, [
+    s.coordinator.id,
+    ...topology.validators.map(({ agent }) => agent.id),
+  ]);
+  return topology;
+}
+
+async function fixture(passCount = 2, deliveryCode: "required" | "not_required" = "required") {
   const database = await createTestDatabase();
   const s = await scaffoldTask(database.db);
-  const topology = await createValidatorTopology(database.db, s, {
+  if (deliveryCode === "not_required")
+    await updateTaskPolicy(database.db, s.taskId, { deliveryCode, resultRequirement: "optional" });
+  const createTopology =
+    deliveryCode === "required" ? gitValidatorTopology : createValidatorTopology;
+  const topology = await createTopology(database.db, s, {
     count: passCount,
     executionGenerations: Array.from({ length: passCount }, (_, index) => index + 2),
   });
@@ -431,7 +446,7 @@ describe("validation rounds", () => {
           await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
         }
         await db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, s.taskId));
-        const topology = await createValidatorTopology(db, s, { count: 1 });
+        const topology = await gitValidatorTopology(db, s, { count: 1 });
         const validator = topology.validators[0];
         if (!validator) throw new Error("validator missing");
         const planId = ulid();
@@ -516,7 +531,7 @@ describe("validation rounds", () => {
         withWorker: false,
       });
       try {
-        const topology = await createValidatorTopology(db, s, { count: 1 });
+        const topology = await gitValidatorTopology(db, s, { count: 1 });
         const validator = topology.validators[0];
         if (!validator) throw new Error("validator missing");
         let attemptId: string | undefined;
@@ -626,7 +641,7 @@ describe("validation rounds", () => {
             .where(eq(tasks.id, s.taskId));
         }
         const carried = await carryResultFinding(db, s);
-        const topology = await createValidatorTopology(db, s, { count: 1 });
+        const topology = await gitValidatorTopology(db, s, { count: 1 });
         const validator = topology.validators[0];
         if (!validator) throw new Error("validator missing");
         const planId = ulid();
@@ -759,7 +774,7 @@ describe("validation rounds", () => {
         userManaged: true,
       });
       goal.projectId = value.s.projectId;
-      const topology = await createValidatorTopology(value.db, goal, { count: 1 });
+      const topology = await gitValidatorTopology(value.db, goal, { count: 1 });
       const validator = topology.validators[0];
       if (!validator) throw new Error("validator missing");
       const opened = await openRound(value.db, {
@@ -833,7 +848,7 @@ describe("validation rounds", () => {
   it("gives the plan-validation request its own transcript row", async () => {
     const database = await createTestDatabase();
     const s = await scaffoldTask(database.db, { taskStatus: "planning" });
-    const topology = await createValidatorTopology(database.db, s, { count: 1 });
+    const topology = await gitValidatorTopology(database.db, s, { count: 1 });
     const value = { ...database, s, topology };
     try {
       const validatorId = value.topology.validators[0]?.agent.id;
@@ -887,7 +902,7 @@ describe("validation rounds", () => {
   it("terminalizes a plan validation whose frozen document grant is revoked before dispatch", async () => {
     const database = await createTestDatabase();
     const s = await scaffoldTask(database.db, { taskStatus: "planning" });
-    const topology = await createValidatorTopology(database.db, s, { count: 1 });
+    const topology = await gitValidatorTopology(database.db, s, { count: 1 });
     try {
       const validatorId = topology.validators[0]?.agent.id;
       if (validatorId === undefined) throw new Error("missing validator fixture");
@@ -1073,7 +1088,7 @@ describe("validation rounds", () => {
   it("settles a late validation without duplicating an existing publication request", async () => {
     const database = await createTestDatabase();
     const s = await scaffoldTask(database.db, { withWorker: false });
-    const topology = await createValidatorTopology(database.db, s, { count: 1 });
+    const topology = await gitValidatorTopology(database.db, s, { count: 1 });
     try {
       const runtime = await createTestRuntime(database.db, {
         accountId: s.accountId,
@@ -1195,7 +1210,7 @@ describe("validation rounds", () => {
         withWorker: false,
         ...(options.taskNumber === undefined ? {} : { taskNumber: options.taskNumber }),
       });
-      await createValidatorTopology(database.db, s, { count: 1 });
+      await gitValidatorTopology(database.db, s, { count: 1 });
       const runtime = await createTestRuntime(database.db, { accountId: s.accountId });
       // Without an owed review dream, submission opens the round at once.
       if (options.deferred !== true)
@@ -1828,7 +1843,7 @@ describe("validation rounds", () => {
 
   it("applies the writable-snapshot topology to manual Code Results only", async () => {
     for (const deliveryCode of ["required", "not_required"] as const) {
-      const value = await fixture(1);
+      const value = await fixture(1, deliveryCode);
       try {
         // A scoped coordinator runs on a read-only snapshot.
         await value.db
@@ -1837,10 +1852,6 @@ describe("validation rounds", () => {
             executionRepo: { kind: "scratch", projectId: value.s.projectId, readOnly: true },
           })
           .where(eq(agents.id, value.s.coordinator.id));
-        await updateTaskPolicy(value.db, value.s.taskId, {
-          deliveryCode,
-          resultRequirement: deliveryCode === "required" ? "required" : "optional",
-        });
         const { requestValidation } = await import("@/server/engine/validation");
         const request = requestValidation(value.db, {
           taskId: value.s.taskId,

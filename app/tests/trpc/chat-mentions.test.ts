@@ -28,6 +28,7 @@ import {
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
 import { actionCredentials } from "../helpers/action-envelope";
+import { seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { TEST_CONNECTION_ID } from "../helpers/runtime-signal";
@@ -133,6 +134,7 @@ async function world(
       ? { taskStatus: status, coordinatorState: "idle", requirePlanApproval: true, withWorker }
       : { taskStatus: status, withWorker },
   );
+  await seedVerifiedGitTaskAgents(db, s);
   const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
   await db
     .update(runtimes)

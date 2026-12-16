@@ -1,3 +1,4 @@
+import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { LEGACY_PROVISION_WAIT } from "@/lib/task-state/first-start-provision";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
@@ -1522,6 +1523,7 @@ describe("runtime process effect dispatch", () => {
     "recovers an expired dispatched recycle through its continuation: %s",
     async (mode) => {
       const { scaffold, worker, effect } = await armValidatorRecycle();
+      if (mode !== "workspace") await seedVerifiedGitAgents(db, scaffold, [worker.id]);
       const result = mode === "workspace" ? null : await seedSubmittedResultV2(db, scaffold.taskId);
       const opened =
         result &&
@@ -1761,6 +1763,7 @@ describe("runtime process effect dispatch", () => {
 
   it("hands a deferred validation pass to the generation the recycle produced", async () => {
     const { scaffold, worker, effect } = await armValidatorRecycle();
+    await seedVerifiedGitAgents(db, scaffold, [worker.id]);
     const result = await seedSubmittedResultV2(db, scaffold.taskId);
     const opened = await openRound(db, {
       target: {
@@ -4302,23 +4305,14 @@ describe("resume-owned first start launches", () => {
         .update(tasks)
         .set({ baseBranch: "custom-base" })
         .where(eq(tasks.id, f.scaffold.taskId));
-      await db
-        .update(projects)
-        .set({ repoUrl: "https://example.test/repo.git", defaultBranch: "main" })
-        .where(eq(projects.id, f.scaffold.projectId));
-      await db
-        .update(agents)
-        .set({
-          executionRepo: {
-            kind: "git",
-            projectId: f.scaffold.projectId,
-            repoUrl: "https://example.test/repo.git",
-            defaultBranch: "main",
-            gitProvider: "gitlab",
-            readOnly: false,
-          },
-        })
-        .where(eq(agents.id, f.agentId));
+      await seedVerifiedGitAgents(db, f.scaffold, [f.agentId], {
+        repoUrl: "https://example.test/repo.git",
+        verifiedOwner: {
+          provider: "gitlab",
+          forgeOrigin: "https://example.test",
+          repositoryId: "123",
+        },
+      });
       await db.insert(taskEffects).values({
         id: provisionId,
         taskId: f.scaffold.taskId,
