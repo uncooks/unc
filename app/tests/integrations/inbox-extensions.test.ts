@@ -3955,6 +3955,80 @@ describe("forge frozen ownership and enrichment seams", () => {
     if (!row) throw new Error("missing PR artifact");
     return row;
   }
+  it.each(["missing", "pending", "wrong_repository", "wrong_branch", "wrong_head"] as const)(
+    "requires the exact succeeded push for a pinned explicit target, even with a merge record (%s)",
+    async (proof) => {
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          name: "qualifying-owner",
+          gitProvider: "github",
+          origin: "https://github.com",
+          forgeRepoId: "7",
+          defaultBranch: "main",
+          repoUrl: frozen.repository.url,
+          state: "attached",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({
+          remoteId: remote.id,
+          codeTargetEpoch: 1,
+          codeTarget: {
+            kind: "trigger_pr_head",
+            repository: { forgeRepoId: "7", provider: "github", repoUrl: remote.repoUrl },
+            branch: "feature/test",
+            baseBranch: "main",
+            initialHeadSha: fullGitShaSchema.parse(FORGE_SHA),
+          },
+        })
+        .where(eq(tasks.id, s.taskId));
+      await laggingPr();
+      await record({ commitSha: FORGE_SHA });
+      if (proof !== "missing")
+        await push({
+          codeTargetEpoch: 1,
+          ...(proof === "pending" ? { state: "awaiting_result", completedAt: null } : {}),
+          ...(proof === "wrong_repository" ? { forgeRepoId: "8" } : {}),
+          ...(proof === "wrong_branch" ? { branch: "other" } : {}),
+          ...(proof === "wrong_head" ? { headSha: "b".repeat(40) } : {}),
+        });
+      const lookup = {
+        remoteMode: true as const,
+        pullRequestNumber: 1,
+        requireConfirmedPush: true,
+        capturePushOwner: true as const,
+        livePullRequestHead: { prNumber: 1, headSha: FORGE_SHA },
+      };
+      expect(await owner(lookup)).toMatchObject({
+        kind: "stale",
+        reason: proof === "wrong_repository" ? "stale_repository" : "stale_head",
+      });
+      const good = await push({
+        codeTargetEpoch: 1,
+        createdAt: new Date("2026-10-24"),
+      });
+      const pinned = {
+        taskId: s.taskId,
+        projectId: s.projectId,
+        remoteId: remote.id,
+        pushId: good.id,
+        codeTargetEpoch: 1,
+      };
+      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+        kind: "owner",
+        taskId: s.taskId,
+        pushOwner: pinned,
+      });
+      await push({ codeTargetEpoch: 1, createdAt: new Date("2026-10-25") });
+      expect(await owner({ ...lookup, expectedPushOwner: pinned })).toEqual({
+        kind: "stale",
+        reason: "stale_head",
+      });
+    },
+  );
   it("resolves a sibling’s number-only PR and lagging head through the owner’s own pin", async () => {
     const repoUrl = "https://github.com/acme/sibling";
     const remote = await db.transaction((tx) =>
