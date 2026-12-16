@@ -18,7 +18,11 @@ import { freezeForgeProjectConnection } from "./authority";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { forgeCiPayloadSchema, type ForgeFrozenAuthority } from "./contracts";
 import { filterLiveCiAttempts, submittedHeadAttempts } from "./ci-attempt-liveness";
-import { ciOutcomeOccurrenceSql } from "./ci-outcome-occurrence";
+import {
+  ciOutcomeOccurrenceSql,
+  ciOutcomeOccurrenceId,
+  pinnedEpisodeStart,
+} from "./ci-outcome-occurrence";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
 import { wakeDueWorkColumns } from "@/server/scheduler/due-work-poke";
 import {
@@ -203,8 +207,9 @@ async function hasSettledAttempt(
   lane: "scalar" | "pinned",
 ): Promise<boolean> {
   if (current.generation === 0) return false;
+  const start = lane === "pinned" ? await pinnedEpisodeStart(tx, current) : current.generation;
   const rows = await tx
-    .select({ payload: integrationInbox.payload })
+    .select({ payload: integrationInbox.payload, occurrenceId: integrationInbox.occurrenceId })
     .from(integrationInbox)
     .where(
       and(
@@ -222,8 +227,17 @@ async function hasSettledAttempt(
           : ciOutcomeOccurrenceSql(current, current.generation),
       ),
     );
-  return rows.some(({ payload }) => {
+  return rows.some(({ payload, occurrenceId }) => {
     const result = forgeCiPayloadSchema.safeParse(payload);
+    const mark = result.data?.settlement;
+    if (
+      lane === "pinned" &&
+      (!mark ||
+        mark.generation < start ||
+        mark.generation > current.generation ||
+        occurrenceId !== ciOutcomeOccurrenceId(current, mark.generation))
+    )
+      return false;
     return (
       result.success &&
       Boolean(

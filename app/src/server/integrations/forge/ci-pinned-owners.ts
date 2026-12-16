@@ -107,6 +107,7 @@ async function attemptEvidence(
   pin: Coordinates,
   sha: string,
   prs: Artifact[],
+  hints: Artifact[],
   branches: Artifact[],
   pushes: (typeof gitPushRequests.$inferSelect)[],
 ) {
@@ -157,14 +158,18 @@ async function attemptEvidence(
     !pullRequestBelongsToRepository(publication.providerPullRequestUrl, pin.repoUrl, pin.provider)
   )
     return null;
+  const matches = (a: Artifact) =>
+    a.prNumber === publication.providerPullRequestNumber &&
+    a.prUrl === publication.providerPullRequestUrl &&
+    a.refData.headBranch === publication.headBranch;
   const pr = prs.find(
-    (a) =>
-      a.prNumber === publication.providerPullRequestNumber &&
-      a.prUrl === publication.providerPullRequestUrl &&
-      a.refData.providerId === publication.providerPullRequestId &&
-      a.refData.headBranch === publication.headBranch,
+    (a) => matches(a) && a.refData.providerId === publication.providerPullRequestId,
   );
-  return pr ? { link, designation: publication, pr } : null;
+  if (pr) return { link, designation: publication, pr };
+  // An incomplete MR may retain an existing link, never authorize a new one.
+  return pin.provider === "gitlab" && hints.some((a) => matches(a) && a.refData.providerId == null)
+    ? { deferred: link }
+    : null;
 }
 
 export interface PinnedOwner {
@@ -173,7 +178,7 @@ export interface PinnedOwner {
   prs: Artifact[];
   pushId: string | null;
   branches: Artifact[];
-  attempt: Awaited<ReturnType<typeof attemptEvidence>>;
+  attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: unknown }>;
 }
 
 /** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
@@ -339,9 +344,11 @@ export async function lockedCiOwners(
       branch && (!latest || pushId)
         ? branchEvidence.filter((a) => a.refData.branch === branch && a.agentId === agent?.id)
         : [];
-    const attempt = matches
-      ? await attemptEvidence(tx, task.id, pin, sha, prs, branchEvidence, pushes)
+    const candidate = matches
+      ? await attemptEvidence(tx, task.id, pin, sha, prs, hints, branchEvidence, pushes)
       : null;
+    const attempt = candidate && "link" in candidate ? candidate : null;
+    if (candidate && "deferred" in candidate) deferred.push(candidate.deferred);
     if (!prs.length && !branches.length && !pushId && !attempt) continue;
     liveWitness = true;
     if (reader) owners.push({ pin: reader, taskId: task.id, prs, branches, pushId, attempt });

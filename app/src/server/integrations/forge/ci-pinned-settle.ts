@@ -22,7 +22,7 @@ import {
 } from "./ci-aggregate";
 import { applyRecoveredCiSettlements } from "./ci-apply";
 import { cancelledCiNames, formatCiUploadRefs } from "./ci-diagnostics";
-import { ciOutcomeOccurrenceId } from "./ci-outcome-occurrence";
+import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
 import { pinnedSource } from "./ci-pinned-owners";
@@ -58,6 +58,7 @@ async function receipt(
   read: Inventory,
   outcome: CiSettledOutcome,
   generation: number,
+  newEpisode: boolean,
   logs: Logs | null,
   write: PinnedCiReceiptWriter,
 ) {
@@ -75,13 +76,10 @@ async function receipt(
       });
   }
   const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
-  const unchanged =
-    row.lastOutcome === outcome &&
-    row.lastFingerprint === ciGenerationFingerprint(outcome, read.items, branch);
   const attempts = owners.flatMap(({ taskId, attempt }) => {
     if (
       !attempt ||
-      (unchanged && !row.pendingAttempts.some((link) => isDeepStrictEqual(link, attempt.link)))
+      (!newEpisode && !row.pendingAttempts.some((link) => isDeepStrictEqual(link, attempt.link)))
     )
       return [];
     return [{ taskId, attemptId: attempt.link.attemptId }];
@@ -99,7 +97,12 @@ async function receipt(
     url: null,
     outcome,
     failedJobs: outcome === "failed" ? read.failedJobs : [],
-    settlement: { headStateId: row.id, generation, attempts },
+    settlement: {
+      headStateId: row.id,
+      generation,
+      attempts,
+      ...(!newEpisode && { episodeStart: await pinnedEpisodeStart(tx, row) }),
+    },
     failureSummary:
       logs?.summary ??
       (outcome === "cancelled"
@@ -185,11 +188,13 @@ export async function settlePinnedCi(
   const outcome = read.status === "ok" ? aggregateCiOutcome(read.items) : "unknown";
   const terminal =
     outcome === "passed" || outcome === "failed" || outcome === "cancelled" ? outcome : null;
-  const generation =
-    terminal && read.status === "ok"
-      ? await settledGeneration(db, { ...row, pendingAttempts }, terminal, read)
-      : row.generation;
-  const changed = generation !== row.generation;
+  const newEpisode =
+    !!terminal &&
+    read.status === "ok" &&
+    (await settledGeneration(db, { ...row, pendingAttempts: [] }, terminal, read)) !==
+      row.generation;
+  const changed = newEpisode || pendingAttempts.length > 0;
+  const generation = row.generation + 1;
   const lags = (current: Claim["owners"]) =>
     read.status === "ok" &&
     current.some((o) =>
@@ -201,7 +206,7 @@ export async function settlePinnedCi(
     );
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
-    changed &&
+    newEpisode &&
     outcome === "failed" &&
     owners.length === 1 &&
     (await db.transaction(async (tx) => {
@@ -234,7 +239,8 @@ export async function settlePinnedCi(
           ? await apply(tx, { ...claim, owners: current.owners }, read, !!terminal)
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";
-      if (settled && changed) await receipt(tx, claim, read, terminal, generation, logs, write);
+      if (settled && changed)
+        await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write);
       const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pinned aggregate, exact artifact changes and terminal receipt share this transaction.
       await tx
@@ -271,7 +277,7 @@ export async function settlePinnedCi(
           settledDemand: false,
           ...(settled
             ? {
-                generation,
+                generation: changed ? generation : row.generation,
                 lastOutcome: terminal,
                 terminalDemand: false,
                 lastFingerprint: ciGenerationFingerprint(terminal, read.items, branch),

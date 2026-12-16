@@ -1488,6 +1488,7 @@ describePostgres("account Git PAT authority races", () => {
 
   it("pinned CI cannot use an MR number without its immutable identity", async () => {
     const f = await pinnedFixture("gitlab");
+    const original = await f.attempt();
     const data: Partial<typeof f.data> = { ...f.data };
     delete data.providerId;
     await f.db.update(artifacts).set({ refData: data }).where(eq(artifacts.id, f.artifactId));
@@ -1504,6 +1505,9 @@ describePostgres("account Git PAT authority races", () => {
     const attempt = await live.attempt();
     expect(await live.run()).toMatchObject({ inventoryStatus: "passed", dueAt: null });
     expect(live.mrReads).toEqual([8]);
+    expect(await original.ready()).toBe(false);
+    expect(await original.request()).toBe(false);
+    expect((await f.read()).pendingAttempts.map((p) => p.attemptId)).toEqual([original.attemptId]);
     expect(live.sends).toEqual(["getPullRequestTarget", "readCommitChecks"]);
     expect(await attempt.ready()).toBe(true);
     expect(await f.pr()).not.toHaveProperty("ci_build");
@@ -1522,6 +1526,20 @@ describePostgres("account Git PAT authority races", () => {
     await f.job.rearm(f.id);
     expect(await live.run()).toMatchObject({ inventoryStatus: "passed", dueAt: null });
     expect(live.mrReads).toEqual([8, 7, 8]);
+    expect(await original.ready()).toBe(true);
+    expect(await f.read()).toMatchObject({ generation: 2, pendingAttempts: [] });
+    expect((await f.db.select().from(integrationInbox)).map((r) => r.payload)).toContainEqual(
+      expect.objectContaining({
+        settlement: {
+          headStateId: f.id,
+          generation: 2,
+          episodeStart: 1,
+          attempts: [{ taskId: f.taskId, attemptId: original.attemptId }],
+        },
+      }),
+    );
+    await original.request();
+    expect(await live.run()).toMatchObject({ generation: 2, pendingAttempts: [] });
   });
 
   it("pinned CI retains suppression until verified same-slot replacement and retries only the DB save", async () => {
@@ -1654,8 +1672,11 @@ describePostgres("account Git PAT authority races", () => {
     expect(
       await f.db.transaction((tx) => demandPinnedCi(tx, { taskId: f.taskId, sha, attemptId: id })),
     ).toBe(true);
+    const sends = f.sends.length;
     f.replies.push(inventory("failure"));
     expect(await f.run()).toMatchObject({ generation: 2 });
+    expect(f.sends.slice(sends)).toEqual(["readCommitChecks"]);
+    expect(await f.db.select().from(uploads)).toHaveLength(1);
     expect(await f.db.select().from(integrationInbox)).toHaveLength(2);
   });
   it.each([
@@ -1724,6 +1745,7 @@ describePostgres("account Git PAT authority races", () => {
             settlement: {
               headStateId: first.id,
               generation: 2,
+              episodeStart: 1,
               attempts: [{ taskId: first.taskId, attemptId: a.attemptId }],
             },
           }),
@@ -1733,6 +1755,78 @@ describePostgres("account Git PAT authority races", () => {
       await b.request();
       expect(await other.run()).toMatchObject({ generation: 2, pendingAttempts: [], dueAt: null });
       expect(await first.db.select().from(integrationInbox)).toHaveLength(2);
+    },
+  );
+
+  it.each(["pass", "same failure after pass", "different failure"])(
+    "pinned CI gives a restored GitHub attempt only its missing failure after %s",
+    async (history) => {
+      const first = await pinnedFixture();
+      const a = await first.attempt();
+      const other = await pinnedFixture("github", { otherToken: true });
+      const b = await other.attempt();
+      const failed = inventory("failure");
+      let generation = 0;
+      if (history !== "pass") {
+        other.replies.push(
+          history === "different failure"
+            ? { ...failed, items: failed.items.map((item) => ({ ...item, id: "8" })) }
+            : failed,
+        );
+        expect(await other.run()).toMatchObject({
+          generation: ++generation,
+          inventoryStatus: "failed",
+        });
+        await b.request();
+      }
+      if (history !== "different failure") {
+        expect(await other.run()).toMatchObject({
+          generation: ++generation,
+          inventoryStatus: "passed",
+        });
+        await b.request();
+      }
+      const { row } = await snapshot(first.baseline.integrationId);
+      await first.db
+        .update(accountIntegrations)
+        .set({
+          config: {
+            ...gitPatConfigSchema.parse(row?.config),
+            expiresAt: new Date(0).toISOString(),
+          },
+        })
+        .where(eq(accountIntegrations.id, first.baseline.integrationId));
+      other.replies.push(failed, failed, failed);
+      expect(await other.run()).toMatchObject({
+        generation: ++generation,
+        inventoryStatus: "failed",
+        pendingAttempts: [],
+      });
+      const episodeStart = generation;
+      await replaceGitPat(first.db, { ...first.baseline, token: await sign("fresh-pat", ORIGIN) });
+      expect(await a.request()).toBe(true);
+      expect(await other.run()).toMatchObject({
+        generation: ++generation,
+        inventoryStatus: "failed",
+        pendingAttempts: [],
+      });
+      expect(await a.ready()).toBe(false);
+      await a.request();
+      await b.request();
+      expect(await other.run()).toMatchObject({ generation, pendingAttempts: [] });
+      const receipts = await first.db.select().from(integrationInbox);
+      expect(receipts).toHaveLength(generation);
+      expect(receipts.map((r) => r.payload)).toContainEqual(
+        expect.objectContaining({
+          outcome: "failed",
+          settlement: {
+            headStateId: first.id,
+            generation,
+            episodeStart,
+            attempts: [{ taskId: first.taskId, attemptId: a.attemptId }],
+          },
+        }),
+      );
     },
   );
 
