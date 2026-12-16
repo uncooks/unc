@@ -7,6 +7,7 @@ import "@/server/load-env";
 import "next/dist/server/node-environment-baseline";
 // Before any import below loads `pg`: tracing patches it on first require.
 import "@/server/tracing/boot";
+import { maintenanceMode, maintenanceHttp } from "@/server/runtime/maintenance";
 import http from "node:http";
 import { replicaTransport } from "@/server/replica";
 import { startRuntimeReplicas } from "@/server/replica/runtime-start";
@@ -154,6 +155,14 @@ void (async () => {
     }
 
     const server = http.createServer((req, res) => {
+      if (
+        maintenanceMode() &&
+        (!maintenanceHttp(req.method, req.url, req.socket.remoteAddress) ||
+          parsePreviewHost(req.headers.host ?? ""))
+      ) {
+        res.writeHead(503).end();
+        return;
+      }
       stampPeerSource(req, serverEnv().UNC_TRUSTED_PROXY_CIDRS);
       // Preview subdomain routing — must come before Next.js handler.
       const host = req.headers.host ?? "";

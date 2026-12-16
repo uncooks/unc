@@ -5,6 +5,7 @@ import { forgeOAuthEndpoints } from "@/server/auth/forge-oauth-endpoints";
 import type { GithubAppCoverageEntry } from "@/server/db/json-types";
 import { publicFetch } from "@/server/network/public-fetch";
 import { getForgeTokenMinter, type ForgeTokenMinter } from "../forge-token-minter";
+import type { ObserverHooks } from "../observer-scan";
 import { repositoryCoordinates } from "../repo-url";
 import type { RepositoryObservation } from "@/server/runtime/protocol";
 import { GithubAppApiError, githubAppFetchOptions, parseNextLink, type FetchImpl } from "./client";
@@ -42,6 +43,7 @@ export class GithubPartialRepositoryListError extends GithubOperationFailedError
   constructor(
     failure: GithubOperationFailedError,
     repositoryObservations: readonly RepositoryObservation[],
+    readonly accounted: boolean,
   ) {
     super(failure.operation, failure.reason, failure.status);
     this.#repositoryObservations = repositoryObservations;
@@ -82,6 +84,7 @@ async function paginate<T>(input: {
   deps: GithubInstallationsDeps;
   signal: AbortSignal;
   onUnauthorized?: () => Error;
+  single?: boolean;
   observePage?: (page: readonly T[]) => void;
 }): Promise<T[]> {
   const origin = apiOrigin(input.deps);
@@ -103,7 +106,10 @@ async function paginate<T>(input: {
         signal: input.signal,
         redirect: "error",
       });
-      text = await response.text();
+      if (input.single && !response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        text = "";
+      } else text = await response.text();
     } catch {
       throw new GithubOperationFailedError(
         input.operation,
@@ -121,6 +127,13 @@ async function paginate<T>(input: {
     } catch {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     }
+    if (
+      input.single &&
+      (response.status !== 200 ||
+        response.headers.has("link") ||
+        response.headers.has("content-range"))
+    )
+      throw new GithubOperationFailedError(input.operation, "invalid_response");
     const next = parseNextLink(response.headers.get("link"));
     if (next !== null && new URL(next).origin !== origin) {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
@@ -217,6 +230,7 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
+  observer?: ObserverHooks,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -235,13 +249,40 @@ async function listInstallationRepositoryObjects(
       error instanceof GithubAppApiError ? error.status : null,
     );
   }
+  const progress = { harvested: false, accounted: false };
+  const single = !!observer;
+  observer?.beginEnumeration();
   try {
     return await paginate({
       operation: "installation repositories",
       token,
       firstPath: "/installation/repositories?per_page=100",
-      parsePage: (json) => repositoriesPageSchema.parse(json).repositories,
+      single,
+      parsePage: (json) => {
+        if (single) {
+          const { repositories } = z.object({ repositories: z.array(jsonValueSchema) }).parse(json);
+          for (const row of repositories) {
+            const parsed = repositoriesPageSchema.shape.repositories.element.safeParse(row);
+            const observation = parsed.success && exactRepositoryObservation(parsed.data);
+            if (observation) observations.push(observation);
+          }
+          progress.harvested = true;
+          progress.accounted = observations.length === repositories.length;
+          const { total_count: count } = z
+            .object({ total_count: z.number().int().min(0).max(100) })
+            .parse(json);
+          if (
+            count !== repositories.length ||
+            observations.length !== count ||
+            new Set(observations.map((r) => r.repoId)).size !== count ||
+            new Set(observations.map((r) => r.repoUrl.toLowerCase())).size !== count
+          )
+            throw new Error();
+        }
+        return repositoriesPageSchema.parse(json).repositories;
+      },
       observePage: (page) => {
+        if (single) return;
         for (const repo of page) {
           const observation = exactRepositoryObservation(repo);
           if (observation) observations.push(observation);
@@ -251,7 +292,18 @@ async function listInstallationRepositoryObjects(
       signal,
     });
   } catch (error) {
-    if (observations.length === 0) throw error;
+    // A definitive refusal of the sole held request accounts for zero rows.
+    // A lost or undecodable inventory cannot make the same assertion.
+    if (
+      observer &&
+      error instanceof GithubOperationFailedError &&
+      error.reason === "http" &&
+      error.status !== null &&
+      error.status >= 400 &&
+      error.status < 600
+    )
+      await observer.observe([]);
+    if (!progress.harvested && observations.length === 0) throw error;
     throw new GithubPartialRepositoryListError(
       error instanceof GithubOperationFailedError
         ? error
@@ -260,6 +312,7 @@ async function listInstallationRepositoryObjects(
             signal.aborted ? "deadline" : "request_failed",
           ),
       observations,
+      progress.accounted,
     );
   }
 }
@@ -281,11 +334,14 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
+  observer?: ObserverHooks,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
-    (await listInstallationRepositoryObjects(installationId, deps, observations)).map((repo) => ({
-      repoId: String(repo.id),
-      fullName: repo.full_name,
-    })),
+    (await listInstallationRepositoryObjects(installationId, deps, observations, observer)).map(
+      (repo) => ({
+        repoId: String(repo.id),
+        fullName: repo.full_name,
+      }),
+    ),
   );
 }

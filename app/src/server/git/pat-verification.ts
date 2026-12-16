@@ -161,7 +161,12 @@ function attestationDenial(repo: Repository, value: RepositoryObservation): Deni
 
 async function verifyRepository(
   db: AppDb,
-  input: { accountId: string; token: SealedSecretInput; setupActor?: SetupActor },
+  input: {
+    accountId: string;
+    token: SealedSecretInput;
+    setupActor?: SetupActor;
+    held?: HeldPath[];
+  },
   repo: Repository,
   expectedRepositoryId: string | undefined,
 ) {
@@ -174,7 +179,7 @@ async function verifyRepository(
       actor: null,
       setupActor: input.setupActor,
     });
-    const result = await provider.verifyGitPatRepository(expectedRepositoryId);
+    const result = await provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
     // Do not turn malformed replies or outer command failures into evidence
     // of permission loss.
     const decoded = providerOpResultSchemas.verifyGitPatRepository.safeParse({
@@ -194,6 +199,13 @@ async function verifyRepository(
   }
 }
 
+export interface HeldPath {
+  route: string;
+  id: string;
+  outcome: "success" | "write_denied" | "repository_identity_mismatch";
+  deadline: string | null;
+}
+
 /** No database transaction spans ProviderOp I/O. Only complete lists produce a proof. */
 export async function verifyPatRepositories(
   db: AppDb,
@@ -204,6 +216,7 @@ export async function verifyPatRepositories(
     gitProvider: GitProvider;
     origin: string;
     repositories: readonly Repository[];
+    held?: HeldPath[];
     retained?: Coverage;
     refresh?: { knownTokenExpiry: string | null };
     start: number;
@@ -250,6 +263,23 @@ export async function verifyPatRepositories(
       if (observed && !attestationDenial(repo, observed)) {
         const { gitProvider, repoUrl, repoId } = observed;
         repositoryObservations.push({ gitProvider, repoUrl, repoId });
+        if (input.held && expectedId) {
+          if (
+            "denied" in result &&
+            gitProvider === "github" &&
+            "cutoverExpiresAt" in result &&
+            result.cutoverExpiresAt !== undefined &&
+            ((result.denied === "write_denied" && repoId === expectedId) ||
+              (result.denied === "repository_identity_mismatch" && repoId !== expectedId))
+          ) {
+            input.held.push({
+              route: repo.repoUrl,
+              id: repoId,
+              outcome: result.denied,
+              deadline: result.cutoverExpiresAt,
+            });
+          }
+        }
       }
       if ("denied" in result) {
         if (result.denied !== "membership_expired") {
@@ -290,6 +320,13 @@ export async function verifyPatRepositories(
         continue;
       }
       ids.add(result.repoId);
+      if (expectedId === result.repoId)
+        input.held?.push({
+          route: repo.repoUrl,
+          id: result.repoId,
+          outcome: "success",
+          deadline: earliestPatExpiry(result.expiresAt, result.membershipExpiresAt),
+        });
       const observation = {
         forgeRepoId: result.repoId,
         repoUrlKey: repo.repoUrlKey,

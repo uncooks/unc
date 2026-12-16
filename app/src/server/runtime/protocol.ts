@@ -850,6 +850,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .strict(),
   z.strictObject({
     type: z.literal("verifyGitPatRepository"),
+    cutoverExpiry: z.literal(true).optional(),
     bot: z
       .strictObject({
         userId: forgeWireIdSchema,
@@ -1038,6 +1039,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("gitlabBotCoverage"),
+      cutoverPagination: z.literal(true).optional(),
       includeEvidence: z.literal(true).optional(),
       userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
     })
@@ -1372,6 +1374,7 @@ const providerOperationValueSchemas = {
         "unverified",
         "transient",
       ]),
+      cutoverExpiresAt: z.iso.datetime().nullable().optional(),
       repositoryObservation: repositoryObservationSchema.optional(),
     }),
     z.strictObject({
@@ -1469,6 +1472,7 @@ const providerOperationValueSchemas = {
     .strict(),
   gitlabBotCoverage: z.union([
     z.strictObject({
+      paginationComplete: z.literal(true).optional(),
       writeEvidence: z
         .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
         .optional(),
@@ -1490,10 +1494,13 @@ const providerOperationValueSchemas = {
         .max(2000),
       repositoryObservations: botRepositoryObservationsSchema.optional(),
     }),
-    z.strictObject({
-      denied: z.enum(["unverified", "transient"]),
-      repositoryObservations: botRepositoryObservationsSchema.min(1),
-    }),
+    z
+      .strictObject({
+        denied: z.enum(["unverified", "transient"]),
+        observationsAccounted: z.literal(true).optional(),
+        repositoryObservations: botRepositoryObservationsSchema,
+      })
+      .refine((reply) => reply.observationsAccounted ?? reply.repositoryObservations.length > 0),
   ]),
   gitlabBotProjects: z
     .object({
