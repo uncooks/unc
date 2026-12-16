@@ -612,21 +612,21 @@ test.describe("historical branch links — desktop lifecycle", () => {
     expect(calls).toEqual([]);
 
     await page.getByRole("button", { name: "Git actions" }).click();
-    await expect(page.getByRole("menuitem", { name: "Fetch" })).toBeVisible();
-    const fetchItem = await page.getByRole("menuitem", { name: "Fetch" }).elementHandle();
+    // Fetch stays disabled until the task's readiness loads.
+    await expect(page.getByRole("menuitem", { name: "Fetch" })).toBeEnabled();
     const branch = await sidebarBranch(page).elementHandle();
     const before = posts.length;
     // Both clicks in one task: the Fetch mutation is queued for batching first.
-    await page.evaluate(
-      ([fetchControl, branchControl]) => {
-        if (!(fetchControl instanceof HTMLElement) || !(branchControl instanceof HTMLElement)) {
-          throw new Error("controls missing");
-        }
-        fetchControl.click();
-        branchControl.click();
-      },
-      [fetchItem, branch] as const,
-    );
+    await page.getByRole("menuitem", { name: "Fetch" }).evaluate((fetchControl, branchControl) => {
+      if (!(fetchControl instanceof HTMLElement) || !(branchControl instanceof HTMLElement)) {
+        throw new Error("controls missing");
+      }
+      if (fetchControl.getAttribute("aria-disabled") === "true" || !branchControl.isConnected) {
+        throw new Error("controls not ready");
+      }
+      fetchControl.click();
+      branchControl.click();
+    }, branch);
     await expect.poll(() => posts.length - before).toBe(2);
     expect([...posts.slice(before)].sort((x, y) => x.path.localeCompare(y.path))).toEqual([
       { path: "task.gitFetch", batched: true },
