@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Bot, FileText, Plug } from "lucide-react";
 import { MarkdownView } from "@/components/markdown-view";
 import { ChatBubble } from "@/components/chat-message-bubbles";
@@ -8,6 +8,8 @@ import { UserChatRow } from "@/components/chat/user-chat-row";
 import type { ChatRetryKind } from "@/lib/chat-retry-overlay";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
 import { useMemoryRowNavigation } from "@/hooks/use-memory-row-navigation";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
+import { Spinner } from "@/components/ui/spinner";
 import { useDiffDrawerContext } from "@/contexts/diff-drawer";
 import { useUncLink } from "@/contexts/unc-link";
 import { useTranscriptDisclosure } from "@/contexts/transcript-row-state";
@@ -388,6 +390,28 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
             {branchDetail ? <span className="font-mono text-12">{ev.subtitle}</span> : ev.subtitle}
           </>
         );
+      // A pushed branch opens only through a fresh server check of its original
+      // repository; a URL carried by the event (replayed, cached) is never used.
+      if (ev.artifactType === "branch-pushed") {
+        return ev.artifactId && taskId ? (
+          <HistoricalBranchTranscriptRow
+            projectId={projectId}
+            taskId={taskId}
+            eventId={ev.id}
+            icon={artifactIcon}
+            label={artifactLabel}
+            detail={artifactDetail}
+          />
+        ) : (
+          <TranscriptMetaRow
+            icon={artifactIcon}
+            label={artifactLabel}
+            detail={artifactDetail}
+            tier={artifactTier}
+            testId="transcript-historical-branch"
+          />
+        );
+      }
       const taskArtifactId = ev.artifactType === "task" ? ev.taskDbId : undefined;
       if (taskArtifactId && openTaskLink) {
         return (
@@ -726,6 +750,36 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
       );
   }
 });
+
+function HistoricalBranchTranscriptRow({
+  projectId,
+  taskId,
+  eventId,
+  icon,
+  label,
+  detail,
+}: {
+  projectId: string;
+  taskId: string;
+  eventId: string;
+  icon: ReactNode;
+  label: ReactNode;
+  detail: ReactNode;
+}) {
+  const item = useMemo(() => ({ taskId, eventId }), [taskId, eventId]);
+  const branch = useHistoricalBranchOpen(item, projectId);
+  return (
+    <TranscriptMetaRow
+      icon={branch.pending ? <Spinner aria-hidden="true" className="size-3" /> : icon}
+      label={label}
+      detail={detail}
+      tier="outcome"
+      onClick={branch.open ?? undefined}
+      testId="transcript-historical-branch"
+      data={branch.pending ? { "aria-busy": "true" } : undefined}
+    />
+  );
+}
 
 function MemoryArtifactRow({
   seq,

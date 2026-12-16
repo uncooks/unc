@@ -129,6 +129,41 @@ describe("createAppTrpcLinks", () => {
     expect(snapshotRequest?.url).not.toContain("task.agentSlice");
     expect(sliceRequest?.url).toContain("batch=1");
   });
+
+  it("sends a historical branch open alone even beside a mutation from the same tick", async () => {
+    const requests: { url: string; method: string | undefined; body: string }[] = [];
+    const fetchImpl = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === "string" ? init.body : "",
+      });
+      return new Promise<Response>(() => undefined);
+    }) as typeof fetch;
+    const client = createTRPCClient<AppRouter>({
+      links: createAppTrpcLinks("http://test.local/api/trpc", fetchImpl, new Map(), null),
+    });
+    const item = { taskId: "task-a", artifactId: "artifact-a" };
+
+    void client.user.updateUiPrefs.mutate({ chatVerbose: true });
+    void client.task.resolveHistoricalBranchLink.mutate(item);
+    void client.user.updateUiPrefs.mutate({ chatVerbose: false });
+
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    const open = defined(requests.find((r) => r.url.includes("resolveHistoricalBranchLink")));
+    const other = defined(requests.find((r) => r.url.includes("user.updateUiPrefs")));
+    expect(open.method).toBe("POST");
+    expect(new URL(open.url).pathname).toBe("/api/trpc/task.resolveHistoricalBranchLink");
+    expect(open.url).not.toContain("batch=1");
+    expect(JSON.parse(open.body)).toEqual(superjson.serialize(item));
+    expect(other.method).toBe("POST");
+    expect(other.url).toContain("batch=1");
+    expect(new URL(other.url).pathname).toBe("/api/trpc/user.updateUiPrefs,user.updateUiPrefs");
+    expect(other.body).not.toContain("artifact-a");
+  });
 });
 
 describe("batch URL length", () => {

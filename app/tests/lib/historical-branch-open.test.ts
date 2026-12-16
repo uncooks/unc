@@ -1,0 +1,405 @@
+import type { SetStateAction } from "react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
+import {
+  cancelAllHistoricalBranchOpens,
+  cancelHistoricalBranchOpensForProject,
+  closeHistoricalBranchOpens,
+  historicalBranchItemKey,
+  navigateReservedTab,
+  reopenHistoricalBranchOpens,
+  startHistoricalBranchOpen,
+  type HistoricalBranchItem,
+  type HistoricalBranchOpenDeps,
+  type ReservedTab,
+} from "@/lib/historical-branch-open";
+
+const URL_A = "https://github.com/acme/api/tree/fix/retry%2Bmetrics";
+const SIDEBAR: HistoricalBranchItem = { taskId: "task-a", artifactId: "artifact-a" };
+const EVENT: HistoricalBranchItem = { taskId: "task-a", eventId: "event-a" };
+
+interface FakeTab extends ReservedTab {
+  closed: boolean;
+  closes: number;
+}
+
+function fakeTab(document = {} as Document): FakeTab {
+  const tab: FakeTab = {
+    opener: { app: true },
+    closed: false,
+    closes: 0,
+    close() {
+      tab.closes += 1;
+      tab.closed = true;
+    },
+    document,
+  };
+  return tab;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function harness(overrides: Partial<HistoricalBranchOpenDeps> = {}) {
+  const tabs: FakeTab[] = [];
+  const replies: ReturnType<typeof deferred<string | null>>[] = [];
+  const signals: AbortSignal[] = [];
+  const navigate = vi.fn<(tab: ReservedTab, url: string) => void>();
+  const deps: HistoricalBranchOpenDeps = {
+    reserve: () => {
+      const tab = fakeTab();
+      tabs.push(tab);
+      return tab;
+    },
+    resolve: (_item, signal) => {
+      signals.push(signal);
+      const reply = deferred<string | null>();
+      replies.push(reply);
+      return reply.promise;
+    },
+    isCurrent: () => true,
+    navigate,
+    ...overrides,
+  };
+  return { deps, tabs, replies, signals, navigate };
+}
+
+// eslint-disable-next-line typescript/no-restricted-types -- Hook slots hold heterogeneous state, narrowed by slot position.
+type SlotValue = unknown;
+
+const hooks = vi.hoisted(() => ({
+  cursor: 0,
+  slots: new Map<number, SlotValue>(),
+  layout: [] as (() => void)[],
+  cleanups: new Map<number, () => void>(),
+  viewerId: "viewer-a",
+  mutate: vi.fn<(input: object, opts: { signal: AbortSignal }) => Promise<string | null>>(),
+  open: vi.fn<(url: string, target: string) => object | null>(),
+  toast: { error: vi.fn() },
+}));
+
+vi.mock("sonner", () => ({ toast: hooks.toast }));
+vi.mock("@/contexts/viewer", () => ({ useViewer: () => ({ id: hooks.viewerId }) }));
+vi.mock("@/components/providers", () => ({
+  trpc: {
+    useUtils: () => ({
+      client: { task: { resolveHistoricalBranchLink: { mutate: hooks.mutate } } },
+    }),
+  },
+}));
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useLayoutEffect: (effect: () => () => void, deps: readonly SlotValue[]) => {
+    const slot = hooks.cursor;
+    memoSlot(() => {
+      hooks.layout.push(() => {
+        hooks.cleanups.get(slot)?.();
+        hooks.cleanups.set(slot, effect());
+      });
+    }, deps);
+  },
+  useRef: <T>(initial: T) => memoSlot(() => ({ current: initial }), []),
+  useState: <T>(initial: T) => {
+    const slot = hooks.cursor++;
+    if (!hooks.slots.has(slot)) hooks.slots.set(slot, initial);
+    return [
+      hooks.slots.get(slot) as T,
+      (next: SetStateAction<T>) => {
+        const prev = hooks.slots.get(slot) as T;
+        hooks.slots.set(slot, typeof next === "function" ? (next as (prev: T) => T)(prev) : next);
+      },
+    ];
+  },
+}));
+
+function memoSlot<T>(factory: () => T, deps: readonly SlotValue[]): T {
+  const slot = hooks.cursor++;
+  const prev = hooks.slots.get(slot) as { deps: readonly SlotValue[]; value: T } | undefined;
+  if (prev?.deps.length === deps.length && deps.every((dep, i) => Object.is(dep, prev.deps[i]))) {
+    return prev.value;
+  }
+  const value = factory();
+  hooks.slots.set(slot, { deps, value });
+  return value;
+}
+
+/** Render, then run the commit's layout effects, as React does before any passive effect. */
+function commit(item: HistoricalBranchItem | null) {
+  hooks.cursor = 0;
+  const result = useHistoricalBranchOpen(item, "p");
+  for (const run of hooks.layout.splice(0)) run();
+  return result;
+}
+
+function unmount() {
+  for (const cleanup of hooks.cleanups.values()) cleanup();
+  hooks.cleanups.clear();
+}
+
+const pagehide = Object.assign(new EventTarget(), {
+  open: (url: string, target: string) => hooks.open(url, target),
+});
+
+beforeAll(() => {
+  vi.stubGlobal("window", pagehide);
+});
+
+afterEach(() => {
+  cancelAllHistoricalBranchOpens();
+  reopenHistoricalBranchOpens();
+});
+
+describe("historical branch opens", () => {
+  it("keys sidebar artifacts and transcript events apart", () => {
+    expect(historicalBranchItemKey(SIDEBAR)).not.toBe(historicalBranchItemKey(EVENT));
+  });
+
+  it("navigates the reserved tab once, after detaching its opener", async () => {
+    const h = harness();
+    const handle = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    const tab = h.tabs[0];
+    expect(tab?.opener).toBeNull();
+    h.replies[0]?.resolve(URL_A);
+    await expect(handle.outcome).resolves.toBe("navigated");
+    expect(h.navigate).toHaveBeenCalledTimes(1);
+    expect(h.navigate).toHaveBeenCalledWith(tab, URL_A);
+    expect(tab?.closes).toBe(0);
+  });
+
+  it.each([
+    ["no link", null],
+    ["a non-web link", "javascript:alert(1)"],
+  ])("closes the tab and reports a denial for %s", async (_label, reply) => {
+    const h = harness();
+    const handle = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    h.replies[0]?.resolve(reply);
+    await expect(handle.outcome).resolves.toBe("denied");
+    expect(h.tabs[0]?.closes).toBe(1);
+    expect(h.navigate).not.toHaveBeenCalled();
+  });
+
+  it("closes the tab and reports a denial when the call fails", async () => {
+    const h = harness();
+    const handle = startHistoricalBranchOpen(EVENT, "p", h.deps);
+    h.replies[0]?.reject(new Error("FORBIDDEN"));
+    await expect(handle.outcome).resolves.toBe("denied");
+    expect(h.tabs[0]?.closes).toBe(1);
+  });
+
+  it("sends nothing when the browser blocks the tab", async () => {
+    const resolve = vi.fn<HistoricalBranchOpenDeps["resolve"]>();
+    const handle = startHistoricalBranchOpen(SIDEBAR, "p", {
+      reserve: () => null,
+      resolve,
+      isCurrent: () => true,
+    });
+    await expect(handle.outcome).resolves.toBe("blocked");
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("ignores a second click on the item already opening", async () => {
+    const h = harness();
+    const first = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    const second = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    await expect(second.outcome).resolves.toBe("ignored");
+    expect(h.tabs).toHaveLength(1);
+    h.replies[0]?.resolve(URL_A);
+    await expect(first.outcome).resolves.toBe("navigated");
+  });
+
+  it("lets a newer open supersede an older one", async () => {
+    const h = harness();
+    const older = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    const newer = startHistoricalBranchOpen(EVENT, "p", h.deps);
+    expect(h.tabs[0]?.closes).toBe(1);
+    expect(h.signals[0]?.aborted).toBe(true);
+    h.replies[0]?.resolve(URL_A);
+    await expect(older.outcome).resolves.toBe("stale");
+    h.replies[1]?.resolve(URL_A);
+    await expect(newer.outcome).resolves.toBe("navigated");
+    expect(h.navigate).toHaveBeenCalledTimes(1);
+    expect(h.navigate).toHaveBeenCalledWith(h.tabs[1], URL_A);
+  });
+
+  it.each([
+    ["the owner cancels", () => undefined, true],
+    ["the page is hidden for unload", () => pagehide.dispatchEvent(new Event("pagehide")), false],
+    ["every open is cancelled", cancelAllHistoricalBranchOpens, false],
+    ["its project changes", () => cancelHistoricalBranchOpensForProject("p"), false],
+    ["sign-out or auth loss closes opens", closeHistoricalBranchOpens, false],
+  ])("drops a late reply when %s", async (_label, invalidate, viaHandle) => {
+    const h = harness();
+    const handle = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    if (viaHandle) handle.cancel();
+    else invalidate();
+    expect(h.tabs[0]?.closes).toBe(1);
+    expect(h.signals[0]?.aborted).toBe(true);
+    h.replies[0]?.resolve(URL_A);
+    await expect(handle.outcome).resolves.toBe("stale");
+    expect(h.navigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps opens of another project when one project changes", async () => {
+    const h = harness();
+    const handle = startHistoricalBranchOpen(SIDEBAR, "other", h.deps);
+    cancelHistoricalBranchOpensForProject("p");
+    h.replies[0]?.resolve(URL_A);
+    await expect(handle.outcome).resolves.toBe("navigated");
+  });
+
+  it("drops a reply whose owner is no longer current, and a tab the user closed", async () => {
+    let current = true;
+    const h = harness({ isCurrent: () => current });
+    const owned = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    current = false;
+    h.replies[0]?.resolve(URL_A);
+    await expect(owned.outcome).resolves.toBe("stale");
+    expect(h.tabs[0]?.closes).toBe(1);
+
+    current = true;
+    const closedByUser = startHistoricalBranchOpen(EVENT, "p", h.deps);
+    const tab = h.tabs[1];
+    if (tab) tab.closed = true;
+    h.replies[1]?.resolve(URL_A);
+    await expect(closedByUser.outcome).resolves.toBe("stale");
+    expect(h.navigate).not.toHaveBeenCalled();
+  });
+
+  it("refuses opens after sign-out until the next session reopens them", async () => {
+    const h = harness();
+    closeHistoricalBranchOpens();
+    const refused = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    await expect(refused.outcome).resolves.toBe("ignored");
+    expect(h.tabs).toHaveLength(0);
+    expect(h.replies).toHaveLength(0);
+
+    reopenHistoricalBranchOpens();
+    const reopened = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    h.replies[0]?.resolve(URL_A);
+    await expect(reopened.outcome).resolves.toBe("navigated");
+  });
+
+  it("navigates from inside the blank document with no referrer", () => {
+    const appended: { tag: string; props: Record<string, string> }[] = [];
+    const clicks: string[] = [];
+    const element = (tag: string) => {
+      const props: Record<string, string> = {};
+      const node = new Proxy(props, {
+        get: (target, prop) =>
+          prop === "click"
+            ? () => {
+                clicks.push(target.href ?? "");
+              }
+            : target[String(prop)],
+        set: (target, prop, value: string) => {
+          target[String(prop)] = value;
+          return true;
+        },
+      });
+      appended.push({ tag, props });
+      return node;
+    };
+    const container = { append: () => undefined };
+    const doc = { createElement: element, head: container, body: container };
+    navigateReservedTab(fakeTab(doc as object as Document), URL_A);
+    expect(appended).toEqual([
+      { tag: "meta", props: { name: "referrer", content: "no-referrer" } },
+      { tag: "a", props: { href: URL_A, rel: "noreferrer", referrerPolicy: "no-referrer" } },
+    ]);
+    expect(clicks).toEqual([URL_A]);
+  });
+});
+
+describe("useHistoricalBranchOpen", () => {
+  let reply: ReturnType<typeof deferred<string | null>>;
+  let tab: FakeTab;
+  let clicks: string[];
+
+  beforeEach(() => {
+    hooks.slots.clear();
+    hooks.cleanups.clear();
+    hooks.layout.length = 0;
+    hooks.viewerId = "viewer-a";
+    hooks.toast.error.mockReset();
+    hooks.mutate.mockReset();
+    clicks = [];
+    const node = () => ({
+      click() {
+        clicks.push((this as { href?: string }).href ?? "");
+      },
+    });
+    const container = { append: () => undefined };
+    tab = fakeTab({ createElement: node, head: container, body: container } as object as Document);
+    hooks.open.mockReset().mockReturnValue(tab);
+    reply = deferred<string | null>();
+    hooks.mutate.mockReturnValue(reply.promise);
+  });
+
+  afterEach(unmount);
+
+  it("renders text, with no open, for a row without an exact item", () => {
+    expect(commit(null)).toEqual({ open: null, pending: false });
+  });
+
+  it("sends nothing until clicked, then opens once with a no-opener tab", async () => {
+    const first = commit(SIDEBAR);
+    expect(hooks.mutate).not.toHaveBeenCalled();
+    first.open?.();
+    expect(hooks.open).toHaveBeenCalledExactlyOnceWith("about:blank", "_blank");
+    expect(tab.opener).toBeNull();
+    expect(hooks.mutate).toHaveBeenCalledExactlyOnceWith(SIDEBAR, {
+      signal: expect.any(AbortSignal),
+    });
+    expect(commit(SIDEBAR).pending).toBe(true);
+    reply.resolve(URL_A);
+    await vi.waitFor(() => {
+      expect(clicks).toEqual([URL_A]);
+    });
+    expect(commit(SIDEBAR).pending).toBe(false);
+    expect(hooks.toast.error).not.toHaveBeenCalled();
+  });
+
+  it("toasts a denial, closes the tab, and lets an explicit retry send again", async () => {
+    commit(EVENT).open?.();
+    reply.resolve(null);
+    await vi.waitFor(() => {
+      expect(hooks.toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't verify this branch");
+    });
+    expect(tab.closes).toBe(1);
+    expect(clicks).toEqual([]);
+    hooks.mutate.mockReturnValue(new Promise(() => undefined));
+    commit(EVENT).open?.();
+    expect(hooks.mutate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["another item", () => commit(EVENT)],
+    ["removal", () => commit(null)],
+    ["another task", () => commit({ taskId: "task-b", artifactId: "artifact-a" })],
+    [
+      "another viewer",
+      () => {
+        hooks.viewerId = "viewer-b";
+        return commit(SIDEBAR);
+      },
+    ],
+    ["unmount", unmount],
+  ])("drops a reply arriving right after the commit that brings %s", async (_label, next) => {
+    commit(SIDEBAR).open?.();
+    next();
+    // Revoked by the layout commit itself, before any passive effect could run.
+    expect(tab.closes).toBe(1);
+    reply.resolve(URL_A);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(clicks).toEqual([]);
+    expect(hooks.toast.error).not.toHaveBeenCalled();
+  });
+});

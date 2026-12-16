@@ -435,11 +435,14 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByText("2 files ·", { exact: false })).toBeVisible();
     await expect(page.getByText("+13", { exact: false }).first()).toBeVisible();
 
-    // The identity lives in the drawer HEADER, once, and both halves link out.
+    // The identity lives in the drawer HEADER, once. The sha links out; the
+    // branch is history, so it reads as text rather than linking to whatever
+    // the project's current repository holds under that name today.
     await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(/7094b08/);
-    await expect(page.getByTestId("commit-drawer-branch-link")).toContainText(
+    await expect(page.getByTestId("commit-drawer-branch")).toContainText(
       "unc/commit-review-454/coordinator",
     );
+    await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
 
     const modified = page.getByTestId("commit-file-app/src/server/mcp/register-tools.ts");
     const added = page.getByTestId(
@@ -1679,7 +1682,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const titleBox = await title.boundingBox();
     expect(titleBox).not.toBeNull();
     if (titleBox) expect(titleBox.width).toBeGreaterThan(100);
-    const branch = page.getByTestId("commit-drawer-branch-link").first();
+    const branch = page.getByTestId("commit-drawer-branch").first();
     await expect(branch).toBeVisible();
     const branchBox = await branch.boundingBox();
     expect(branchBox).not.toBeNull();

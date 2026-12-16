@@ -33,6 +33,8 @@ import { useAsyncControl, useAsyncWrite, type AsyncState } from "@/hooks/use-asy
 import { useTaskSettingSources } from "@/hooks/use-task-setting-source";
 import { useTaskWorkerOverrides, type WorkerRoleEdit } from "@/hooks/use-task-worker-overrides";
 import { PendingIcon } from "@/components/ui/pending-icon";
+import { Spinner } from "@/components/ui/spinner";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
 import {
   Fragment,
   useCallback,
@@ -1170,6 +1172,19 @@ function repoWebBase(repoUrl: string): string {
   return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
 }
 
+/**
+ * Which Git section the task sidebar draws. Actions, counts and commits need
+ * the project's current repository; a pushed branch is history and stays
+ * readable without it.
+ */
+export function taskSidebarGitSection(input: {
+  hasCodeRepo: boolean;
+  retainedBranch: boolean;
+}): "full" | "retained-branch" | null {
+  if (input.hasCodeRepo) return "full";
+  return input.retainedBranch ? "retained-branch" : null;
+}
+
 function artifactHref(
   gitProvider: GitProvider,
   repoUrl: string,
@@ -1179,13 +1194,11 @@ function artifactHref(
   const base = repoWebBase(repoUrl);
   const sep = gitProvider === "gitlab" ? "/-" : "";
   const sha = artifact.refData.sha;
-  const branch = artifact.refData.branch;
   if (artifact.type === "commit" && typeof sha === "string") {
     return `${base}${sep}/commit/${sha}`;
   }
-  if (artifact.type === "branch-pushed" && typeof branch === "string") {
-    return `${base}${sep}/tree/${encodeURIComponent(branch)}`;
-  }
+  // A pushed branch never links from the current project: its repository may
+  // have been replaced or re-defaulted since. `HistoricalBranchRow` verifies it.
   return null;
 }
 
@@ -2608,6 +2621,10 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
+  const gitSection = taskSidebarGitSection({
+    hasCodeRepo,
+    retainedBranch: partitioned.git.branch != null,
+  });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
   const listedChildIds = new Set(
@@ -3430,7 +3447,7 @@ function TaskRightSidebar() {
         })()}
 
       {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
-      {!!data && hasCodeRepo && (
+      {!!data && gitSection === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             {(() => {
@@ -3688,6 +3705,7 @@ function TaskRightSidebar() {
                 onSelect={setSelectedArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
             {headCommits.map((a) => (
@@ -3730,6 +3748,25 @@ function TaskRightSidebar() {
                   repoUrl={projectGit?.repoUrl ?? null}
                 />
               ))}
+          </div>
+        </section>
+      )}
+
+      {/* History outlives the project's repository: a pushed branch stays
+          readable, and opens only if its original repository still verifies. */}
+      {!!data && gitSection === "retained-branch" && partitioned.git.branch && (
+        <section>
+          <div className="flex items-center justify-between mb-1.5">
+            <h3 className="sect">Git</h3>
+          </div>
+          <div className="flex flex-col gap-0.5">
+            <ArtifactRow
+              artifact={partitioned.git.branch}
+              onSelect={setSelectedArtifact}
+              gitProvider={null}
+              repoUrl={null}
+              historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
+            />
           </div>
         </section>
       )}
@@ -4845,6 +4882,7 @@ export function ArtifactRow({
   prStatus,
   ciProgress = null,
   ciHandoff = null,
+  historicalBranchOwner = null,
 }: {
   artifact: {
     id: string;
@@ -4888,6 +4926,12 @@ export function ArtifactRow({
   ciProgress?: CiProgress | null;
   /** PR-only: this head's failed CI outcome is on its way to the coordinator. */
   ciHandoff?: Pick<CiOutcomeHandoff, "stage"> | null;
+  /**
+   * Branch-only: the task that owns this pushed branch. With it the row opens
+   * the branch after the server verifies its original repository; without it
+   * the row is plain text.
+   */
+  historicalBranchOwner?: { projectId: string; taskId: string } | null;
 }) {
   const viewType = artifact.type;
   const typeLabel = ((): string => {
@@ -5024,9 +5068,9 @@ export function ArtifactRow({
         })()
       : null;
 
-  const inner = (
+  const renderInner = (leading: ReactNode) => (
     <>
-      {icon}
+      {leading}
       {/* A static row is a generic element with no name of its own, so the
           type it does not draw is read out here; an actionable row's
           aria-label overrides this text. */}
@@ -5048,12 +5092,28 @@ export function ArtifactRow({
       {cancelled ? <span className="sr-only"> (cancelled)</span> : null}
     </>
   );
+  const inner = renderInner(icon);
 
   const tooltipContent = (
     <TooltipContent side="left" align="center">
       {tooltipLabel}
     </TooltipContent>
   );
+
+  if (artifact.type === "branch-pushed" && historicalBranchOwner) {
+    return (
+      <HistoricalBranchArtifactRow
+        projectId={historicalBranchOwner.projectId}
+        taskId={historicalBranchOwner.taskId}
+        artifactId={artifact.id}
+        className={cn(rowClass, "cursor-pointer text-left")}
+        ariaLabel={tooltipLabel}
+        tooltip={tooltipContent}
+        idle={inner}
+        pending={renderInner(<Spinner aria-hidden="true" className={iconClass} />)}
+      />
+    );
+  }
 
   if (isViewerArtifact && onOpenViewer) {
     const openViewer = onOpenViewer;
@@ -5205,6 +5265,54 @@ export function ArtifactRow({
         {inner}
       </TooltipTrigger>
       {tooltipContent}
+    </Tooltip>
+  );
+}
+
+/**
+ * A pushed branch from this task's history. Nothing is fetched on render: a
+ * click asks the server whether the branch's original repository is still the
+ * one the task pushed to, and opens it in a new tab only on a fresh yes.
+ */
+function HistoricalBranchArtifactRow({
+  projectId,
+  taskId,
+  artifactId,
+  className,
+  ariaLabel,
+  tooltip,
+  idle,
+  pending,
+}: {
+  projectId: string;
+  taskId: string;
+  artifactId: string;
+  className: string;
+  ariaLabel: string;
+  tooltip: ReactNode;
+  idle: ReactNode;
+  pending: ReactNode;
+}) {
+  const item = useMemo(() => ({ taskId, artifactId }), [taskId, artifactId]);
+  const branch = useHistoricalBranchOpen(item, projectId);
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            onClick={branch.open ?? undefined}
+            className={className}
+            data-artifact-id={artifactId}
+            data-testid="sidebar-historical-branch"
+            aria-label={ariaLabel}
+            aria-busy={branch.pending || undefined}
+          />
+        }
+      >
+        {branch.pending ? pending : idle}
+      </TooltipTrigger>
+      {tooltip}
     </Tooltip>
   );
 }

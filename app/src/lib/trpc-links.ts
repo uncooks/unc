@@ -233,6 +233,10 @@ function observedFetch(
  * Reference target resolution is isolated so Retry can cancel a hung lookup
  * without waiting for unrelated readers in its batch.
  *
+ * `task.resolveHistoricalBranchLink` always travels alone: the server answers
+ * null to any HTTP request carrying more than one operation, so an explicit
+ * branch open must never share a batch with a mutation sent in the same tick.
+ *
  * Batches split at `MAX_BATCH_URL_LENGTH`. A query too long to fit even alone
  * goes out unbatched, because the batch loader would reject it unsent.
  *
@@ -265,6 +269,7 @@ export function createAppTrpcLinks(
         op.path === "mention.forgeItems" ||
         op.path === "task.snapshot" ||
         op.path === "task.getValidationTarget" ||
+        op.path === "task.resolveHistoricalBranchLink" ||
         singletonBatchUrlLength(url, op) > MAX_BATCH_URL_LENGTH,
       true: httpLink(options),
       false: httpBatchLink({ ...options, maxURLLength: MAX_BATCH_URL_LENGTH }),
