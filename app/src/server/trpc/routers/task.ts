@@ -2055,6 +2055,7 @@ const taskCrudRouter = router({
             },
             passes: passRows.map((pass) => ({
               id: pass.id,
+              number: pass.number,
               attempt: pass.attempt,
               purpose: pass.purpose,
               status: pass.status,
