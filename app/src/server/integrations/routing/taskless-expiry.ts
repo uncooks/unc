@@ -63,7 +63,16 @@ function inboxUnleased(now: SQL) {
     SELECT 1 FROM integration_inbox_deliveries d
     WHERE d.inbox_id = integration_inbox.id
       AND ((integration_inbox.access_target#>>'{frozen,mode}' = 'remote_ingress'
-        AND d.status <> 'settled') OR d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
+        AND (d.status <> 'settled' OR EXISTS (
+          SELECT FROM task_input_mailbox m WHERE m.task_id=d.task_id AND
+          (m.delivery_id=d.id OR m.presentation#>>'{obligation,originalId}'=d.id::text) AND
+          (m.drained_at is null OR exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id offset 0))
+        ) OR EXISTS (
+          SELECT FROM tasks t WHERE t.id=d.task_id AND t.inbox_delivery_id=d.id AND
+          (t.auto_start_requested_at IS NOT NULL OR (t.initial_assignment_handed_off_at is null and
+            t.integration_provenance->'forgeAssignment' is not null and
+            t.integration_provenance#>>'{forgeAssignment,refused}' is distinct from 'true'))
+        ))) OR d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
         SELECT 1 FROM integration_outbox o
         WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
           AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}

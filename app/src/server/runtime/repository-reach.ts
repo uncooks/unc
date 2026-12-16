@@ -701,13 +701,11 @@ export function runtimeRepositoryDemandSql(
     const account = routingAccount(table);
     const ranges = dueRowRanges(table, STANDARD_DUE, clock);
     if (candidate) {
-      // A settled delivery can retain a past deadline. Discard local-only work
-      // before the UNION barrier and the mailbox's origin-account lookup.
+      // Screen the due and expired ranges against one open/wait predicate.
       const open =
         table === "integration_inbox_deliveries" ? openDelivery : sql`drained_at IS NULL`;
-      const waits = ranges.map((ready) => sql`${ready} AND ${open} AND ${routingWaitCandidateSql}`);
-      return sql`SELECT ${account} AS account_id FROM ${readyRowsSql(table, waits)}
-        WHERE retry_gave_up_at IS NULL`;
+      return sql`SELECT ${account} FROM ${sql.raw(table)}
+        WHERE (${ranges[0]} OR ${ranges[1]}) AND ${open} AND ${routingWaitCandidateSql} AND retry_gave_up_at IS NULL`;
     }
     return sql`SELECT ${account} AS account_id FROM ${readyRowsSql(table, ranges)}
       WHERE ${sql.raw(table)}.retry_gave_up_at IS NULL AND ${eligible} AND ${routingWaitSql(table, account, clock)}`;

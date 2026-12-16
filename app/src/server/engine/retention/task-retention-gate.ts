@@ -1,3 +1,4 @@
+import { unresolvedRemoteSendSql } from "@/server/integrations/outbound/forge-lane";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
 import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { inArray, sql, type SQL } from "drizzle-orm";
@@ -48,12 +49,12 @@ export type RetentionBlocker = "provider_receipt_work_pending" | "integration_ou
 /**
  * Outbox work that is still live: a send in flight, a live dispatch lease, or
  * an unconfirmed row whose reconcile is scheduled or claimed. An unconfirmed
- * row without either (reconcile spent or unsupported, dismissed, or parked on
+ * scalar row without either (reconcile spent or unsupported, dismissed, or parked on
  * an external cause) has no owner that would settle it, so it expires with its
  * task instead of pinning the group forever.
  */
 export const outboxBlocksSql = (): SQL => sql`(
-  ${integrationOutbox.status} = 'sending'
+  ${unresolvedRemoteSendSql} OR ${integrationOutbox.status} = 'sending'
   OR ${integrationOutbox.providerDispatchLeaseUntil} > clock_timestamp()
   OR (
     ${integrationOutbox.status} = 'unconfirmed'
@@ -69,7 +70,11 @@ const idList = (taskIds: string[]) =>
   );
 
 export function pendingTaskRequestSql(taskIds: string[]) {
-  return sql`exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})`;
+  return sql`(exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
+    or exists(select from pending_agent_inputs p where p.task_id in (${idList(taskIds)})
+      and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
+    or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})
+      and m.drained_at is null and m.presentation->'obligation' is not null))`;
 }
 
 /**

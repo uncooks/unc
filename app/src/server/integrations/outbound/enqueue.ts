@@ -1,3 +1,5 @@
+import { remoteCoordinates } from "./forge-lane";
+import { checkReplyAdmission } from "../forge/reply-authority";
 import { remoteRoutingEvidence } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { admitExternalOutboxEnqueue, outboxEnqueueObservationSql } from "./external-failure";
@@ -251,6 +253,17 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       .where(and(eq(taskChannels.id, subject.channelId), eq(taskChannels.taskId, subject.taskId)))
       .for("update");
     if (!task || !project || !channel) throw new OutboxError("channel_not_found");
+    if (input.actor.kind === "agent" && input.op === "post") checkReplyAdmission(tx, channel);
+    if (remoteCoordinates(channel.coordinates)) {
+      if (
+        input.op !== "post" ||
+        input.actor.kind !== "agent" ||
+        input.payload.notice ||
+        input.payload.automaticResult ||
+        lifecycle
+      )
+        throw new OutboxError("unsupported_op");
+    }
     if (input.disclosure)
       await authorizeDisclosureEnqueue(tx, input.disclosure, task.id, channel.id, {
         op: input.op,

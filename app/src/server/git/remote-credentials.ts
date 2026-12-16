@@ -207,6 +207,7 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   options?:
     | { kind: "publication"; call: PinnedCall }
+    | { kind: "reply"; options: ForgeOperationOptions }
     | {
         kind: "forge";
         branchIndependent?: true;
@@ -251,6 +252,7 @@ function provider(
     db,
     {
       remote: anchor,
+      reply: options?.kind === "reply",
       publication,
       ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
@@ -277,6 +279,7 @@ function provider(
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
               publication ||
+                options?.kind === "reply" ||
                 selected ||
                 operation === "checkUserPushAccess" ||
                 (options?.kind === "forge" && options.branchIndependent)
@@ -287,10 +290,25 @@ function provider(
     },
     {
       ...(options?.kind === "forge" ? options.readOptions : {}),
-      readOnly: publication ? publication.owner.producer.kind === "archive" : !selected?.recipe,
+      ...(options?.kind === "reply" ? options.options : {}),
+      readOnly:
+        options?.kind === "reply"
+          ? false
+          : publication
+            ? publication.owner.producer.kind === "archive"
+            : !selected?.recipe,
       historicalRead,
     },
   );
+}
+
+export function createRemoteReplyProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  options: ForgeOperationOptions,
+) {
+  if (options.dispatchLease?.owner.kind !== "outbox") throw new CoverageChangedError();
+  return provider(db, anchor, undefined, { kind: "reply", options });
 }
 
 export function pinnedProvider(

@@ -1,4 +1,5 @@
 import { isMachineDelivery } from "./delivery-lane";
+import { rotateMailClaim, retireParkedInput } from "./owed-input";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { clearChannelContext } from "./channel-context";
 import {
@@ -41,7 +42,7 @@ function sameEventTypes(left: readonly string[] | null, right: readonly string[]
 }
 
 /**
- * Whether the task holds an unclaimed integration-routed input or an undrained
+ * Whether the task holds a routed input needing a reservation or an undrained
  * mailbox entry: without one, a terminal close has no delivery to rearm.
  */
 export function routedTerminalInputsExistSql(tx: Tx, taskId: string) {
@@ -51,7 +52,7 @@ export function routedTerminalInputsExistSql(tx: Tx, taskId: string) {
     .where(
       and(
         eq(pendingAgentInputs.taskId, taskId),
-        isNull(pendingAgentInputs.dispatchClaimedAt),
+        sql`(${pendingAgentInputs.dispatchClaimedAt} is null or ${pendingAgentInputs.dispatchGuard}->>'staged'='true')`,
         sql`(${pendingAgentInputs.integrationDeliveryId} IS NOT NULL OR EXISTS (${tx
           .select({ accountId: integrationSubjects.accountId })
           .from(integrationSubjects)
@@ -97,6 +98,9 @@ export async function rearmIntegrationInputsOnTerminal(
       .from(sql`(SELECT 1) AS routed_terminal_inputs`);
     if (!routed?.exists) return;
   }
+  // Reserve the entire pending prefix while the owner is locked. A claimed
+  // row retains its pending identity until an exact transport verdict.
+  const mixed = await reserveMixedPrefix(tx, taskId);
   const pending = await tx
     .select()
     .from(pendingAgentInputs)
@@ -131,6 +135,7 @@ export async function rearmIntegrationInputsOnTerminal(
   await lockTaskRoutingKeys(tx, taskId);
   for (const subject of subjects) await lockIntegrationSubject(tx, subject);
   for (const delivery of deliveries) {
+    if (mixed && delivery.inputRearmedAt) continue;
     const inputs = pending.filter((row) => row.integrationDeliveryId === delivery.id);
     const entries = mailbox.filter((row) => row.deliveryId === delivery.id);
     if (!inputs.length && !entries.length) continue;
@@ -161,16 +166,31 @@ export async function rearmIntegrationInputsOnTerminal(
           );
       continue;
     }
-    const reopenAuthority =
-      inbox !== undefined &&
-      inbox.reopenAuthority &&
-      !subjects.some(
-        (subject) =>
-          subject.provider === inbox.provider &&
-          subject.connectionKey === inbox.connectionKey &&
-          subject.subjectKey === inbox.subjectKey &&
-          !subject.reopenAuthority,
-      );
+    const entry = entries[0];
+    const obligation = entry?.presentation?.obligation;
+    if (
+      mixed &&
+      !inputs.length &&
+      delivery.pendingInputId &&
+      (
+        await tx
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.id, delivery.pendingInputId))
+      ).length
+    )
+      continue;
+    const reopenAuthority = obligation
+      ? !!inbox
+      : inbox !== undefined &&
+        inbox.reopenAuthority &&
+        !subjects.some(
+          (subject) =>
+            subject.provider === inbox.provider &&
+            subject.connectionKey === inbox.connectionKey &&
+            subject.subjectKey === inbox.subjectKey &&
+            !subject.reopenAuthority,
+        );
     await tx
       .update(integrationInboxDeliveries)
       .set({
@@ -180,7 +200,11 @@ export async function rearmIntegrationInputsOnTerminal(
         settledAt: reopenAuthority ? null : dbNow(),
         pendingInputId: null,
         inputRearmedAt:
-          reopenAuthority && (inbox.eventClass === "input_mutation" || delivery.decisionSequence)
+          reopenAuthority &&
+          (mixed ||
+            inbox?.eventClass === "input_mutation" ||
+            delivery.decisionSequence ||
+            (inbox?.provider === "slack" && inputs.length > 0 && !entries.length))
             ? dbNow()
             : null,
         dueAt: reopenAuthority ? dbNow() : null,
@@ -200,7 +224,8 @@ export async function rearmIntegrationInputsOnTerminal(
         ],
       })
       .where(eq(integrationInboxDeliveries.id, delivery.id));
-    if (reopenAuthority) wakeDueWorkJobs(["integration-inbox-delivery"]);
+    if (reopenAuthority)
+      wakeDueWorkJobs([obligation ? "staged-forge-inbox-delivery" : "integration-inbox-delivery"]);
     if (delivery.receiptId)
       await tx
         .update(integrationReceipts)
@@ -220,7 +245,11 @@ export async function rearmIntegrationInputsOnTerminal(
         continue;
       await tx
         .update(integrationSubjects)
-        .set({ pendingInputId: null, mailboxEntryId: null, updatedAt: dbNow() })
+        .set({
+          pendingInputId: null,
+          mailboxEntryId: obligation && reopenAuthority ? entry.id : null,
+          updatedAt: dbNow(),
+        })
         .where(
           and(
             eq(integrationSubjects.accountId, subject.accountId),
@@ -229,11 +258,24 @@ export async function rearmIntegrationInputsOnTerminal(
             eq(integrationSubjects.subjectKey, subject.subjectKey),
           ),
         );
-      if (subject.canonicalDeliveryId)
+      // Each mixed obligation clears its own delivery above. Touching the
+      // canonical delivery again can erase a separately claimed predecessor
+      // and recheck its attachment FKs under the terminal task lock.
+      if (!mixed && subject.canonicalDeliveryId && subject.canonicalDeliveryId !== delivery.id)
         await tx
           .update(integrationInboxDeliveries)
           .set({ pendingInputId: null })
           .where(eq(integrationInboxDeliveries.id, subject.canonicalDeliveryId));
+    }
+    if (mixed && entry) {
+      if (!reopenAuthority) await retireParkedInput(tx, delivery.id);
+      else {
+        await tx
+          .update(taskInputMailbox)
+          .set({ dueAt: null, claimUntil: null, claimToken: null })
+          .where(eq(taskInputMailbox.id, entry.id));
+      }
+      continue;
     }
     await tx
       .delete(taskInputMailbox)
@@ -258,6 +300,11 @@ export async function releaseRoutingClaimsOnTerminal(
 ): Promise<void> {
   if (facts?.routedInputs !== false)
     await rearmIntegrationInputsOnTerminal(tx, task.id, facts?.routedInputs === true);
+  if (facts?.routedInputs !== false) {
+    await tx.execute(sql`update task_input_mailbox m set presentation=jsonb_set(presentation,'{obligation,expiresAt}',to_jsonb(to_char((${now.toISOString()}::timestamptz + make_interval(days=>coalesce((r.config#>>'{afterClose,ttlDays}')::int,0))) at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+      from project_loop_revisions r where m.task_id=${task.id} and m.presentation#>>'{obligation,revisionId}'=r.id::text
+      and m.presentation#>>'{obligation,expiresAt}' is null and m.drained_at is null`);
+  }
   if (state.outcome !== "success") await settleAbsentDecisionAssignment(tx, task);
   if (facts?.releasableClaims === false) {
     if (facts.channelContext !== false) await clearChannelContext(tx, { taskId: task.id });
@@ -314,6 +361,7 @@ export async function applyTerminalClosureToClaim(
     state.outcome === "success" &&
     config.afterClose.mode === "reopen" &&
     config.afterClose.ttlDays > 0;
+  if (reopenable) await rotateMailClaim(tx, claim.taskId, claim.id, claim.generation);
   await tx
     .update(taskSubscriptions)
     .set({
@@ -547,6 +595,7 @@ export async function reactivateRoutingClaimsOnReopen(tx: Tx, taskId: string): P
           sql`${taskSubscriptions.taskId} <> ${taskId}`,
         ),
       );
+    if (!other) await rotateMailClaim(tx, taskId, claim.id, claim.generation);
     await tx
       .update(taskSubscriptions)
       .set(
@@ -657,4 +706,67 @@ export async function reactivateRoutingClaimsOnReopen(tx: Tx, taskId: string): P
         .values({ ...base, purpose, keyScope, status: "open" })
         .onConflictDoNothing();
   }
+}
+
+async function reserveMixedPrefix(tx: Tx, taskId: string) {
+  const [mixed] = await tx
+    .select({ id: taskInputMailbox.id })
+    .from(taskInputMailbox)
+    .where(
+      and(
+        eq(taskInputMailbox.taskId, taskId),
+        sql`${taskInputMailbox.presentation}->'obligation' is not null and (drained_at is null or exists(select from pending_agent_inputs where task_id=${taskId} and integration_delivery_id=task_input_mailbox.delivery_id))`,
+      ),
+    )
+    .limit(1);
+  if (!mixed) return false;
+  const prefix = await tx
+    .select()
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.taskId, taskId),
+        eq(pendingAgentInputs.kind, "integration_delivery"),
+      ),
+    )
+    .orderBy(pendingAgentInputs.createdAt, pendingAgentInputs.id);
+  if (!prefix.length) return true;
+  const [first] = await tx
+    .select()
+    .from(taskInputMailbox)
+    .where(and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt)))
+    .orderBy(taskInputMailbox.sequence)
+    .limit(1);
+  let sequence = Math.min(first?.sequence ?? 0, 0) - prefix.length;
+  for (const pending of prefix) {
+    const deliveryId = pending.integrationDeliveryId;
+    if (!deliveryId) continue;
+    const [delivery] = await tx
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(
+        and(
+          eq(integrationInboxDeliveries.id, deliveryId),
+          eq(integrationInboxDeliveries.taskId, taskId),
+        ),
+      );
+    if (delivery?.status !== "settled" || delivery.pendingInputId !== pending.id) continue;
+    const slot = {
+      taskId,
+      deliveryId,
+      sequence: sequence++,
+      drainedAt: null,
+      dueAt: null,
+      claimToken: null,
+      claimUntil: null,
+    };
+    await tx
+      .insert(taskInputMailbox)
+      .values({ ...slot, payload: pending.payload, sender: {} })
+      .onConflictDoUpdate({
+        target: [taskInputMailbox.taskId, taskInputMailbox.deliveryId],
+        set: slot,
+      });
+  }
+  return true;
 }

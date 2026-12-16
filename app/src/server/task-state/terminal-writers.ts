@@ -1,3 +1,4 @@
+import { carryMail } from "@/server/integrations/routing/owed-input";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import {
   EXECUTION_REPO_INVALIDATED,
@@ -1654,6 +1655,7 @@ export async function runGuardedReopenCommand(
         await applyTaskOwnerMutations(ownerTx, task, ownerMutations);
         await input.afterOwnerMutations?.(ownerTx, event);
         await reactivateRoutingClaimsOnReopen(ownerTx, task.id);
+        await carryMail(ownerTx, task.id, state.cycle);
 
         await cancelPriorCycleOpenResultInTransaction(ownerTx, {
           taskId: task.id,

@@ -1,5 +1,4 @@
 import { sql, type SQL } from "drizzle-orm";
-import { scalarMailboxSql } from "./delivery-lane";
 import type { ExternalFailureReport } from "@/server/external-failure/types";
 
 // Only admission identity, never actor data, provider responses or a token value.
@@ -41,10 +40,9 @@ export function routingWaitSql(table: RoutingOwner, account: SQL, clock: SQL): S
 }
 
 export function mailboxHeadSql(): SQL<boolean> {
-  return sql<boolean>`(SELECT task_input_mailbox.drained_at IS NULL AND ${scalarMailboxSql()} AND NOT EXISTS (
+  return sql<boolean>`(SELECT task_input_mailbox.drained_at IS NULL AND NOT EXISTS (
     SELECT 1 FROM task_input_mailbox AS earlier
     WHERE earlier.task_id = task_input_mailbox.task_id AND earlier.drained_at IS NULL
       AND earlier.sequence < task_input_mailbox.sequence
-      AND ${scalarMailboxSql(sql`earlier.delivery_id`)}
     ORDER BY earlier.sequence DESC LIMIT 1 OFFSET 0) OFFSET 0)`;
 }

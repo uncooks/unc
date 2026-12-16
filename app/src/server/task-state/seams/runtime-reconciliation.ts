@@ -1,3 +1,4 @@
+import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   sameVerifiedGitRepository,
@@ -632,6 +633,31 @@ export async function reconcileActiveAgents(
       // A dropped first assignment can close a replacement and therefore needs
       // the goal prefix. The runtime lock stabilizes claim ownership while we
       // discover those exact rows and lock their parents before any child.
+      const receipts = new Map<string, TransportReceipt>();
+      const conflicts = new Set(signal.agents.flatMap((s) => s.pendingDeliveryIds ?? []));
+      for (const snap of signal.agents) {
+        if (!snap.spawnIncarnationId) continue;
+        for (const disposition of snap.deliveryDispositions ?? []) {
+          const receipt: TransportReceipt = {
+            agentId: Number(snap.agentId),
+            runtimeId,
+            executionGeneration: snap.executionGeneration ?? 0,
+            incarnation: snap.spawnIncarnationId,
+            attemptId: disposition.id,
+            verdict: disposition.disposition,
+          };
+          const prior = receipts.get(disposition.id);
+          if (
+            prior &&
+            (prior.verdict !== receipt.verdict ||
+              prior.agentId !== receipt.agentId ||
+              prior.incarnation !== receipt.incarnation ||
+              prior.executionGeneration !== receipt.executionGeneration)
+          )
+            conflicts.add(disposition.id);
+          receipts.set(disposition.id, receipt);
+        }
+      }
       const droppedDeliveryByAttemptId = new Map<
         string,
         { agentId: number; spawnIncarnationId: string }
@@ -671,6 +697,13 @@ export async function reconcileActiveAgents(
         }
       }
 
+      for (const receipt of receipts.values()) {
+        if (receipt.verdict === "dropped" && !conflicts.has(receipt.attemptId))
+          droppedDeliveryByAttemptId.set(receipt.attemptId, {
+            agentId: receipt.agentId,
+            spawnIncarnationId: receipt.incarnation,
+          });
+      }
       const replacementParentLocksByTaskId = new Map<string, ReplacementStartFailureParentLocks>();
       const droppedAttemptIds = [...droppedDeliveryByAttemptId.keys()];
       const firstAssignmentTasks = new Map<string, string | null>();
@@ -778,6 +811,9 @@ export async function reconcileActiveAgents(
           stateByTaskId.set(state.taskId, state);
           if (state.phase === "closed") closedTaskIds.add(state.taskId);
         }
+      }
+      for (const receipt of receipts.values()) {
+        if (!conflicts.has(receipt.attemptId)) await settleTransportReceipt(tx, receipt);
       }
       const excludedCandidateIds = new Set(
         [...excluded.values()].flatMap(({ candidates }) =>
@@ -1441,7 +1477,7 @@ export async function reconcileActiveAgents(
           // flight right now.
           const outstanding = new Set(snap.pendingDeliveryIds ?? []);
           for (const disposition of snap.deliveryDispositions ?? []) {
-            if (outstanding.has(disposition.id)) continue;
+            if (outstanding.has(disposition.id) || conflicts.has(disposition.id)) continue;
             if (disposition.disposition === "started") {
               if (
                 await consumeDeliveredInput(tx, {

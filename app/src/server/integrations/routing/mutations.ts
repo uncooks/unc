@@ -778,6 +778,9 @@ export async function handoffOriginalSubject(
     pendingInputId?: string | null;
     mailboxId?: string | null;
     materialized?: boolean;
+    resolverEpoch?: number;
+    originalUserId?: string;
+    claimId?: string | null;
   },
 ) {
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
@@ -790,9 +793,29 @@ export async function handoffOriginalSubject(
   });
   const basis = {
     revisionId: input.revisionId,
+    ...(prepared
+      ? {
+          originalId: input.delivery.id,
+          ...(input.resolverEpoch !== undefined && input.mailboxId
+            ? { resolverEpoch: input.resolverEpoch }
+            : {}),
+          ...(input.originalUserId ? { originalUserId: input.originalUserId } : {}),
+          reopen: inbox.reopenAuthority,
+          claimId: input.claimId ?? null,
+        }
+      : {}),
     admittedAt: input.delivery.admittedAt.toISOString(),
     sourceChannelId: channel?.id ?? null,
   };
+  if (prepared && input.mailboxId && input.revisionId) {
+    const { retainMailAdmission } = await import("./owed-input");
+    await retainMailAdmission(
+      tx,
+      { ...input, mailboxId: input.mailboxId, revisionId: input.revisionId },
+      inbox,
+      stagedRoutingSource(inbox)?.inbox,
+    );
+  }
   const handoffContent = {
     routingBasis: basis,
     ...(inbox.actor.isBot && !inbox.actor.machine ? { wakeBotInput: true } : {}),
@@ -1063,6 +1086,16 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     });
     return true;
   }
+  const admission = snapshot && subjectRoutingBasis(snapshot);
+  const correctionSource =
+    owner?.codeTarget &&
+    remoteRoutingEvidence(inbox) &&
+    !admission?.claimId &&
+    decisionOriginal &&
+    admission?.originalId === decisionOriginal.id
+      ? await loadEffectiveInboxByDeliveryId(db, decisionOriginal.id)
+      : undefined;
+  const sourceWitness = correctionSource ? await prepareRoutingWitness(db, correctionSource) : null;
   let documentAttachments = emptyHumanTextAttachments();
   const sameSlot = (slot?: Subject) =>
     slot?.connectionKey === snapshot?.connectionKey &&
@@ -1104,7 +1137,27 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     let userId: string | undefined;
     let sourceAuthorization: RoutingSourceAuthorization | undefined;
     let stagingAuthority: JsonObject | undefined;
+    let originalUserId: string | undefined;
     if (owner) {
+      if (correctionSource) {
+        const access = await lockOriginalDestination(tx, {
+          inbox: correctionSource,
+          projectId: owner.projectId,
+          stage: "mutation",
+          machineUserId: owner.createdBy,
+          subscriptionId: decisionOriginal?.selectedSubscriptionId ?? undefined,
+        });
+        if (!("refused" in access)) {
+          const author = await authorizeRoutingActor(
+            tx,
+            correctionSource,
+            owner.projectId,
+            owner.createdBy,
+            sourceWitness,
+          );
+          if (!("refused" in author)) originalUserId = author.userId;
+        }
+      }
       delivery.destinationProjectId = owner.projectId;
       const destination = { inbox, projectId: owner.projectId, stage: "mutation" };
       await lockRoutingAuthorityFences(tx, [
@@ -1410,7 +1463,12 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
             notificationId: null,
           });
         await tx.delete(taskInputMailbox).where(eq(taskInputMailbox.id, mailbox.id));
-        if (!remote) wakeDueWorkJobs(["integration-mailbox-drain"]);
+        wakeDueWorkJobs([
+          "integration-mailbox-drain",
+          "staged-forge-mailbox",
+          "staged-forge-inbox-delivery",
+          "integration-inbox-delivery",
+        ]);
         await tx
           .update(integrationSubjects)
           .set({ mailboxEntryId: null })
@@ -1433,7 +1491,23 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           .set({
             deliveryId: live.id,
             payload,
-            presentation: composed.presentation,
+            presentation: mailbox.presentation?.obligation
+              ? {
+                  ...composed.presentation,
+                  obligation: {
+                    ...mailbox.presentation.obligation,
+                    subjectRevision: inbox.subjectRevision,
+                    stagedSource: inbox.accessTarget,
+                    stagedActor: inbox.actor,
+                  },
+                }
+              : composed.presentation,
+            claimToken: null,
+            claimUntil: null,
+            retryAttempts: 0,
+            retryNotBefore: null,
+            retryGaveUpAt: null,
+            dueAt: dbNow(),
             sender: { userId },
             sourceChannelIds: routingSourceChannelIds(tx, owner.id, live.id, sourceAuthorization),
           })
@@ -1496,11 +1570,22 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
     const message =
       !inbox.isDelete || correctionRequired ? await mutationMessage(correctionRequired) : undefined;
+    const mail = remote && message ? await import("./owed-input") : undefined;
+    const replacementSlot =
+      mail && slot.canonicalDeliveryId && removed && pending
+        ? await mail.lockReplacementSlot(tx, owner.id, pending.dispatchGuard)
+        : undefined;
     if (message !== undefined) {
+      if (remote) context.latestFailureOwner = owner.id;
       const rendered = formatForAgent(message.segments);
       input = await deliverIntegrationFollowUp(tx, {
         task: owner,
         delivery: live,
+        replacementSlot,
+        replacesScalarRequeue:
+          removed &&
+          pending?.dispatchGuard?.kind === "integration_input" &&
+          pending.dispatchGuard.scalarRequeue,
         sourceAuthorization,
         payload: payloadForMutation(correctionRequired, rendered),
         displayBody: message.text,
@@ -1521,6 +1606,30 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           deliveredText: rendered,
         },
       });
+    }
+    if (mail && input?.mailboxId && slot.canonicalDeliveryId) {
+      const basis = subjectRoutingBasis(slot);
+      if (!basis?.revisionId) throw new RoutingRefusal("owner_unauthorized");
+      if (correctionSource && (!originalUserId || originalUserId !== basis.originalUserId))
+        throw new RoutingRefusal("context_only");
+      input.mailboxId = await mail.retainMailAdmission(
+        tx,
+        {
+          taskId: owner.id,
+          mailboxId: input.mailboxId,
+          revisionId: basis.revisionId,
+          claimId: basis.claimId,
+          delivery: live,
+          originalId: slot.canonicalDeliveryId,
+          correctionSource,
+          targetAdoption: basis.targetAdoption,
+          originalUserId: basis.originalUserId,
+          reopen: basis.reopen,
+          replacementSlot,
+        },
+        inbox,
+        inbox,
+      );
     }
     if (removed && !correctionRequired && slot.canonicalDeliveryId)
       await tx

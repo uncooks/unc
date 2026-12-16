@@ -213,6 +213,7 @@ export interface HookCleanupLeaseOwner {
   deletion?: boolean;
 }
 interface ProviderSnapshot {
+  reply?: boolean;
   ciRead?: CiReadFence | RequestFence;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
@@ -429,6 +430,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           this.snapshot.setupActor,
           this.snapshot.ciRead,
           maintenanceRead(),
+          this.snapshot.reply,
         );
     }
     const witness = createSendWitness();
@@ -576,6 +578,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         } as const;
         const remote = this.snapshot.remote;
         const provision = this.snapshot.baseProvision;
+        const replyAttempt =
+          this.snapshot.reply && options.dispatchLease
+            ? { lease: options.dispatchLease, callBudgetMs: deadlineMs }
+            : undefined;
         const permissionAttempt =
           op.type === "checkUserPushAccess" && options.dispatchLease
             ? { lease: options.dispatchLease, callBudgetMs: deadlineMs }
@@ -583,7 +589,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         if (
           remote &&
           !publication &&
-          (!!options.dispatchLease !== !!(provision ?? permissionAttempt) ||
+          (!!options.dispatchLease !== !!(provision ?? permissionAttempt ?? replyAttempt) ||
             (provision && this.snapshot.setupActor))
         )
           throw new CoverageChangedError();
@@ -620,6 +626,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     setupActor: this.snapshot.setupActor,
                     historicalRead: options.historicalRead,
                     permissionAttempt,
+                    replyAttempt,
                     kid: credential.envelope.kid,
                     expiresAt: credential.expiresAt?.getTime() ?? null,
                   })
@@ -1991,6 +1998,10 @@ export async function assertProviderRuntime(
 
 function remoteForgeReadCapability(op: ProviderOperation): "repository-bound-reads-v1" | undefined {
   switch (op.type) {
+    case "getCommentTarget":
+    case "getPostingIdentity":
+    case "postComment":
+    case "findCommentByMarker":
     case "getPullRequestTarget":
     case "listOpenPullRequestsByHead":
     case "getCollaboratorPermission":
@@ -2011,7 +2022,25 @@ function checkRemoteOperation(
   actor?: SetupActor,
   ci?: CiReadFence | RequestFence,
   maintenance?: ReturnType<typeof maintenanceRead>,
+  reply = false,
 ) {
+  if (reply) {
+    if (
+      !actor &&
+      !ci &&
+      !maintenance &&
+      anchor.purpose === "automation" &&
+      anchor.remoteId &&
+      anchor.forgeRepoId &&
+      (op.type === "getCommentTarget" ||
+        op.type === "getPostingIdentity" ||
+        op.type === "postComment" ||
+        op.type === "findCommentByMarker") &&
+      op.expectedRepositoryId === anchor.forgeRepoId
+    )
+      return;
+    throw new CoverageChangedError();
+  }
   if (anchor.purpose === "held_signing") {
     if (
       !actor &&
@@ -2127,6 +2156,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     ciRead: z.lazy(() => z.union([ciReadFenceSchema, requestFenceSchema])).optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: historicalReadSchema.optional(),
+    replyAttempt: z
+      .strictObject({
+        lease: providerDispatchLeaseSchema,
+        callBudgetMs: z.number().int().positive(),
+      })
+      .optional(),
     permissionAttempt: z
       .strictObject({
         lease: providerDispatchLeaseSchema,
@@ -2153,6 +2188,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       setupActor,
       historicalRead,
       permissionAttempt,
+      replyAttempt,
       kid,
       expiresAt,
       op,
@@ -2163,7 +2199,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-    checkRemoteOperation(anchor, op, setupActor, ciRead, maintenance);
+    checkRemoteOperation(anchor, op, setupActor, ciRead, maintenance, !!replyAttempt);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand =
@@ -2212,6 +2248,25 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)));
             if (!key || key.status === "retired" || key.retireRequestedAt)
               throw new CoverageChangedError();
+            if (replyAttempt) {
+              const { lease, callBudgetMs } = replyAttempt;
+              if (
+                !anchor.projectId ||
+                lease.owner.kind !== "outbox" ||
+                historicalRead ||
+                permissionAttempt
+              )
+                throw new CoverageChangedError();
+              const { checkReplyFrame } = await import("@/server/integrations/forge/reply-fence");
+              await checkReplyFrame(tx, anchor, op, lease.owner.id, lease.owner.claimToken);
+              await assertNormalProviderDispatch(tx, anchor.accountId, anchor.projectId);
+              const attempt = await assertProviderDispatchLease(tx, lease, {
+                accountId: anchor.accountId,
+                projectId: anchor.projectId,
+              });
+              if (attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
+                throw new ProviderDispatchLeaseExpired();
+            }
             if (ciRead && "request" in ciRead) {
               if (
                 command?.type !== "ProviderOp" ||
