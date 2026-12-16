@@ -914,6 +914,19 @@ pub struct WireConfigureToolchains {
     repo_retention_days: Vec<WireRepoRetention>,
 }
 
+/// One repository's entry in a `PruneBranches` keep set.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireBranchKeepSet {
+    repo_url: String,
+    keep_branches: Vec<String>,
+}
+
+/// At most this many repo entries in one `PruneBranches` keep set.
+pub const PRUNE_BRANCHES_MAX_REPOS: usize = 1_000;
+/// At most this many branch names across all entries of one `PruneBranches`.
+pub const PRUNE_BRANCHES_MAX_KEEP_BRANCHES: usize = 50_000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireRepoRetention {
@@ -1156,6 +1169,11 @@ pub enum WireCommand {
     ReconcileRetainedMetadata {
         entry: crate::types::RetainedEntry,
         scope: crate::types::RetainedScope,
+    },
+    /// Delete stale local branches of every bare clone. `repos` is the KEEP
+    /// set by repo URL: the branch names that must survive.
+    PruneBranches {
+        repos: Vec<WireBranchKeepSet>,
     },
     /// Read-only worktree enumeration. `repoUrl` is optional: it is absent
     /// when the control plane is hunting orphans left by a deleted project,
@@ -4332,6 +4350,7 @@ impl WireCommand {
             | Self::CleanWorktree { .. }
             | Self::ListRetainedMetadata { .. }
             | Self::ReconcileRetainedMetadata { .. }
+            | Self::PruneBranches { .. }
             | Self::ListWorktrees { .. }
             | Self::WorktreeStatus { .. }
             | Self::InspectGitMerge { .. }
@@ -4897,6 +4916,43 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
                 return Err("invalid retained agent id".into());
             }
             Ok(Command::ReconcileRetainedMetadata { entry, scope })
+        }
+        WireCommand::PruneBranches { repos } => {
+            if repos.len() > PRUNE_BRANCHES_MAX_REPOS {
+                return Err(format!(
+                    "PruneBranches names more than {PRUNE_BRANCHES_MAX_REPOS} repos"
+                ));
+            }
+            let names: usize = repos.iter().map(|repo| repo.keep_branches.len()).sum();
+            if names > PRUNE_BRANCHES_MAX_KEEP_BRANCHES {
+                return Err(format!(
+                    "PruneBranches keeps more than {PRUNE_BRANCHES_MAX_KEEP_BRANCHES} branches"
+                ));
+            }
+            for repo in &repos {
+                if crate::repo::repo_dir_name(&repo.repo_url).is_none() {
+                    return Err(format!(
+                        "PruneBranches repoUrl {:?} names no usable clone",
+                        repo.repo_url
+                    ));
+                }
+                if let Some(name) = repo
+                    .keep_branches
+                    .iter()
+                    .find(|name| !valid_branch_name(name))
+                {
+                    return Err(format!("PruneBranches keeps invalid branch name {name:?}"));
+                }
+            }
+            Ok(Command::PruneBranches {
+                repos: repos
+                    .into_iter()
+                    .map(|repo| crate::types::BranchKeepSet {
+                        repo_url: repo.repo_url,
+                        keep_branches: repo.keep_branches,
+                    })
+                    .collect(),
+            })
         }
         WireCommand::ListWorktrees {
             repo_url,
@@ -9410,5 +9466,126 @@ mod tests {
         let command = wire_command_to_command(message.command).unwrap();
         assert_eq!(command.agent_id(), None);
         assert_eq!(command.kind(), "PrepareRepo");
+    }
+
+    #[test]
+    fn prune_branches_decodes_to_its_keep_sets() {
+        let command = wire_command_to_command(
+            decode_command(serde_json::json!({
+                "type": "PruneBranches",
+                "repos": [
+                    { "repoUrl": "https://example.com/org/a.git", "keepBranches": ["main", "task/1"] },
+                    { "repoUrl": "https://example.com/org/b.git", "keepBranches": [] },
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(command.agent_id(), None);
+        assert_eq!(command.kind(), "PruneBranches");
+        assert_eq!(command.to_log(), "PruneBranches(repos=2, keep_branches=2)");
+        let Command::PruneBranches { repos } = command else {
+            unreachable!()
+        };
+        assert_eq!(
+            repos,
+            vec![
+                crate::types::BranchKeepSet {
+                    repo_url: "https://example.com/org/a.git".into(),
+                    keep_branches: vec!["main".into(), "task/1".into()],
+                },
+                crate::types::BranchKeepSet {
+                    repo_url: "https://example.com/org/b.git".into(),
+                    keep_branches: vec![],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_branches_rejects_malformed_keep_set_entries() {
+        for bad in [
+            serde_json::json!({ "type": "PruneBranches" }),
+            serde_json::json!({
+                "type": "PruneBranches",
+                "repos": [{ "repoUrl": "https://example.com/org/a.git", "keepBranches": [1] }],
+            }),
+            serde_json::json!({
+                "type": "PruneBranches",
+                "repos": [{ "repoUrl": "https://example.com/org/a.git", "keepBranches": [], "extra": 1 }],
+            }),
+            serde_json::json!({
+                "type": "PruneBranches",
+                "repos": [{ "repoUrl": "https://example.com/org/a.git" }],
+            }),
+        ] {
+            assert!(decode_command(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn prune_branches_validates_its_keep_sets() {
+        let prune = |repos: Vec<serde_json::Value>| {
+            wire_command_to_command(
+                decode_command(serde_json::json!({ "type": "PruneBranches", "repos": repos }))
+                    .unwrap(),
+            )
+        };
+        let entry = |url: &str, keep: Vec<String>| serde_json::json!({ "repoUrl": url, "keepBranches": keep });
+        let url = |index: usize| format!("https://example.com/org/repo-{index}.git");
+
+        let at_repo_cap = (0..PRUNE_BRANCHES_MAX_REPOS)
+            .map(|index| entry(&url(index), vec![]))
+            .collect::<Vec<_>>();
+        assert!(prune(at_repo_cap.clone()).is_ok());
+        let mut over_repo_cap = at_repo_cap;
+        over_repo_cap.push(entry(&url(PRUNE_BRANCHES_MAX_REPOS), vec![]));
+        assert!(prune(over_repo_cap)
+            .unwrap_err()
+            .contains("more than 1000 repos"));
+
+        let names = |count: usize, offset: usize| {
+            (offset..offset + count)
+                .map(|index| format!("task/{index}"))
+                .collect::<Vec<_>>()
+        };
+        let half = PRUNE_BRANCHES_MAX_KEEP_BRANCHES / 2;
+        assert!(prune(vec![
+            entry(&url(0), names(half, 0)),
+            entry(&url(1), names(half, half)),
+        ])
+        .is_ok());
+        assert!(prune(vec![
+            entry(&url(0), names(half, 0)),
+            entry(&url(1), names(half + 1, half)),
+        ])
+        .unwrap_err()
+        .contains("more than 50000 branches"));
+
+        for bad_url in ["", "..", "."] {
+            assert!(
+                prune(vec![entry(bad_url, vec![])])
+                    .unwrap_err()
+                    .contains("names no usable clone"),
+                "{bad_url:?}"
+            );
+        }
+        for bad_name in [
+            "",
+            "a..b",
+            "a b",
+            "-x/../y",
+            "x.lock",
+            "refs/heads/../x",
+            "a~1",
+            "x/",
+        ] {
+            assert!(
+                prune(vec![entry(&url(0), vec!["main".into(), bad_name.into()])])
+                    .unwrap_err()
+                    .contains("invalid branch name"),
+                "{bad_name:?}"
+            );
+        }
     }
 }

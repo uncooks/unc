@@ -11,9 +11,14 @@ import {
 } from "@/server/db/schema";
 import { WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { markRuntimeReady, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { PRUNE_BRANCHES_ACK_TIMEOUT_MS, sendRuntimeCommand } from "@/server/runtime/commands";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
+import {
+  markRuntimeReady,
+  resetRuntimeConnectionsForTests,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
+import { PRUNE_BRANCHES_CAPABILITY, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runRuntimePass } from "@/server/scheduler/runtime-pass";
 import type { RuntimeStageResult } from "@/server/scheduler/types";
@@ -101,6 +106,88 @@ describe("runtime pass SQL clock bindings", () => {
       const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
       expect(runtime?.worktreeSweepDueAt).toEqual(nextSweep);
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("schedules the next worktree sweep from completion when the branch prune's ACK times out", async () => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const session = await seedSchedulerRuntime(db, "prune-timeout-runtime", NOW);
+      markRuntimeReady(session.runtimeId, session.connectionId, session.activeConnectionSeq);
+      await requestDispatch(db, session.runtimeId, { lane: "service", now: NOW });
+      const [wakeup] = await claimDueWakeups(db, {
+        lane: "service",
+        localSessions: [session],
+        limit: 1,
+        now: NOW,
+      });
+      if (!wakeup) throw new Error("expected runtime wakeup");
+      vi.mocked(runtimeHasCapability).mockImplementation(
+        (_runtimeId, capability) => capability === PRUNE_BRANCHES_CAPABILITY,
+      );
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+      const orphanPath = "/data/repos/worktrees/r/990001";
+      let now = NOW;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await runSendBoundary(args);
+        const [, command] = args;
+        if (command.type === "PruneBranches") {
+          // The ACK timer fires on a socket that stays current. The pass clock
+          // moves while the prune waits; the next sweep counts from completion.
+          now = new Date(NOW.getTime() + 31_000);
+          throw new CommandAckTimeoutError({
+            runtimeId: session.runtimeId,
+            commandId: "prune-timeout",
+            commandType: command.type,
+            dispatchedAt: NOW,
+            timeoutMs: PRUNE_BRANCHES_ACK_TIMEOUT_MS,
+          });
+        }
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck" as const,
+          commandId: "prune-timeout-clock-test",
+          accepted: true,
+          result:
+            command.type === "ListWorktrees"
+              ? {
+                  entries: [
+                    {
+                      repo: "r",
+                      agentId: 990_001,
+                      path: orphanPath,
+                      hasGitdir: false,
+                      sizeBytes: null,
+                    },
+                  ],
+                  unparsed: [],
+                  nextCursor: null,
+                }
+              : {},
+        };
+      });
+
+      const result = await runRuntimeServicePass(wakeup, { db, now: () => now });
+
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.map(([, command]) =>
+            command.type === "RemoveWorktree"
+              ? `RemoveWorktree ${command.worktreePath}`
+              : command.type,
+          ),
+      ).toEqual(["ListWorktrees", `RemoveWorktree ${orphanPath}`, "PruneBranches"]);
+      const nextSweep = new Date(now.getTime() + WORKTREE_SWEEP_INTERVAL_MS);
+      expect(result).toEqual({ more: false, nextDueAt: nextSweep, selfRearm: false });
+      const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
+      expect(runtime?.worktreeSweepDueAt).toEqual(nextSweep);
+    } finally {
+      vi.mocked(runtimeHasCapability).mockReset();
+      vi.mocked(sendRuntimeCommand).mockReset();
       await destroyTestDatabase(pglite);
     }
   });

@@ -12,9 +12,9 @@ pub use agent::{
     UserQuestion, WorkingActivity, MAX_DELIVERY_DISPOSITIONS,
 };
 pub use command::{
-    AgentFile, Command, ForkSource, GitConfig, LinkedRepo, OpencodeAuthOp, PreviewService,
-    RetainedDirectory, RetainedEntry, RetainedScope, SessionResumePolicy, SpawnFile, TaskRefSource,
-    UploadEntry, WorktreeKind,
+    AgentFile, BranchKeepSet, Command, ForkSource, GitConfig, LinkedRepo, OpencodeAuthOp,
+    PreviewService, RetainedDirectory, RetainedEntry, RetainedScope, SessionResumePolicy,
+    SpawnFile, TaskRefSource, UploadEntry, WorktreeKind,
 };
 pub use config::{
     ContinueInput, HarnessSettings, McpConfig, McpServerEntry, ModelEntry, ModelTier, SpawnConfig,

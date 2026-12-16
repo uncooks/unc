@@ -7,9 +7,10 @@
 
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
@@ -1144,6 +1145,7 @@ pub fn linked_repos_manifest_for(repos_dir: &Path, agent_id: &str) -> PathBuf {
 pub struct RepoLockMap {
     inner: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     progress: Mutex<HashMap<String, tokio::sync::watch::Sender<RepoProgress>>>,
+    spawned: SpawnedBranches,
 }
 
 impl RepoLockMap {
@@ -1247,13 +1249,21 @@ impl RepoLockMap {
         &self,
         bucket: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut map = self.inner.lock().await;
-            map.entry(bucket.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        self.try_lock_normalized(bucket).await.lock_owned().await
+    }
+
+    /// The per-repo mutex of a normalized repo name, for a blocking job that
+    /// takes it with `try_lock_owned` once it runs. Nothing is locked here.
+    pub async fn try_lock_normalized(&self, bucket: &str) -> Arc<Mutex<()>> {
+        let mut map = self.inner.lock().await;
+        map.entry(bucket.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Branches recent spawns used, per bare clone.
+    pub fn spawned(&self) -> &SpawnedBranches {
+        &self.spawned
     }
 
     /// Refreshes never reserve a repo guard while waiting for blocking capacity,
@@ -1309,6 +1319,705 @@ impl RepoLockMap {
         };
         lock.try_lock_owned().ok()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Local branch pruning
+// ---------------------------------------------------------------------------
+
+/// Wall-clock budget of one `PruneBranches` command. No read-only git child
+/// outlives it and no deletion starts after it; a deletion already started
+/// runs under its own [`LOCAL_GIT_TIMEOUT`].
+pub const PRUNE_BRANCHES_BUDGET: Duration = Duration::from_secs(90);
+/// Candidate branches one prune chunk examines.
+pub const PRUNE_BRANCHES_CHUNK: usize = 1000;
+/// How long a branch stays out of pruning after the last spawn that used it
+/// finished its git phase.
+pub const PRUNE_SPAWN_QUARANTINE: Duration = Duration::from_secs(60 * 60);
+/// Bound on re-reading a chunk's refs after its deletion transaction. With the
+/// budget and one full deletion phase it keeps the command's worst case at
+/// 130 s, inside the control plane's 150 s acknowledgement timeout.
+pub const PRUNE_REREAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Default)]
+struct SpawnedBranch {
+    active: usize,
+    last_finished: Option<Instant>,
+}
+
+#[derive(Default)]
+struct CloneSpawns {
+    branches: std::sync::Mutex<HashMap<String, SpawnedBranch>>,
+    /// Read half: a spawn registering a branch. Write half: a prune chunk's
+    /// deletion phase, from its look at the registry through its final ref read.
+    fence: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// Destination branches of running and recent spawns, per bare clone (keyed
+/// by [`normalize_repo_name`]).
+///
+/// A spawn registers its branch before it waits for the repo lock and keeps
+/// the registration through its git phase. The prune deletion phase reads
+/// [`Self::excluded`] under the clone's fence, so a registration either lands
+/// before that read or waits until the deletion has finished.
+#[derive(Clone, Default)]
+pub struct SpawnedBranches {
+    clones: Arc<std::sync::Mutex<HashMap<String, Arc<CloneSpawns>>>>,
+}
+
+/// One spawn's hold on a branch. Dropping it records the finish time, which
+/// starts the branch's [`PRUNE_SPAWN_QUARANTINE`].
+pub struct SpawnRegistration {
+    spawns: Arc<CloneSpawns>,
+    branch: String,
+}
+
+impl Drop for SpawnRegistration {
+    fn drop(&mut self) {
+        let mut branches = self
+            .spawns
+            .branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = branches.get_mut(&self.branch) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.last_finished = Some(Instant::now());
+        }
+    }
+}
+
+impl SpawnedBranches {
+    fn clone_spawns(&self, clone: &str) -> Arc<CloneSpawns> {
+        self.clones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(clone.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Mark `branch` of `clone` as in use by a spawn until the returned
+    /// registration drops. Waits while a prune chunk of the clone is deleting.
+    pub async fn register(&self, clone: &str, branch: &str) -> SpawnRegistration {
+        let spawns = self.clone_spawns(clone);
+        {
+            let _fence = spawns.fence.read().await;
+            let now = Instant::now();
+            let mut branches = spawns
+                .branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Forget names whose quarantine has passed, so the map stays bounded.
+            branches.retain(|_, entry| quarantined(entry, now));
+            branches.entry(branch.to_owned()).or_default().active += 1;
+        }
+        SpawnRegistration {
+            spawns,
+            branch: branch.to_owned(),
+        }
+    }
+
+    /// Names of `clone` that a spawn holds now, or released less than
+    /// [`PRUNE_SPAWN_QUARANTINE`] before `now`.
+    pub fn excluded(&self, clone: &str, now: Instant) -> HashSet<String> {
+        let spawns = self
+            .clones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(clone)
+            .cloned();
+        let Some(spawns) = spawns else {
+            return HashSet::new();
+        };
+        let branches = spawns
+            .branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        branches
+            .iter()
+            .filter(|(_, entry)| quarantined(entry, now))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The clone's fence, whose write half a prune chunk takes for its
+    /// deletion phase.
+    pub fn fence(&self, clone: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.clone_spawns(clone).fence.clone()
+    }
+}
+
+fn quarantined(entry: &SpawnedBranch, now: Instant) -> bool {
+    entry.active > 0
+        || entry.last_finished.is_some_and(|finished| {
+            now.saturating_duration_since(finished) < PRUNE_SPAWN_QUARANTINE
+        })
+}
+
+/// The deadline of one `PruneBranches` command.
+#[derive(Clone)]
+pub struct PruneBudget {
+    deadline: Instant,
+    #[cfg(test)]
+    forced: Arc<tokio::sync::watch::Sender<bool>>,
+    #[cfg(test)]
+    before_deletion: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    deletion_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PruneBudget {
+    pub fn new(budget: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + budget,
+            #[cfg(test)]
+            forced: Arc::new(tokio::sync::watch::channel(false).0),
+            #[cfg(test)]
+            before_deletion: None,
+            #[cfg(test)]
+            deletion_admitted: None,
+        }
+    }
+
+    /// Time left; zero once the deadline has passed.
+    pub fn remaining(&self) -> Duration {
+        #[cfg(test)]
+        if *self.forced.borrow() {
+            return Duration::ZERO;
+        }
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn spent(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Resolves at the deadline.
+    pub async fn expired(&self) {
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline));
+        #[cfg(test)]
+        {
+            let mut forced = self.forced.subscribe();
+            tokio::select! {
+                () = deadline => {}
+                _ = forced.wait_for(|forced| *forced) => {}
+            }
+        }
+        #[cfg(not(test))]
+        deadline.await;
+    }
+
+    /// Spend the budget now: [`Self::remaining`] reads zero and
+    /// [`Self::expired`] resolves.
+    #[cfg(test)]
+    pub fn force_expiry(&self) {
+        self.forced.send_replace(true);
+    }
+
+    /// Run `hook` in the chunk worker as each deletion phase begins: after the
+    /// budget check that precedes the phase and before it takes the clone's
+    /// fence, so the hook can register a spawn.
+    #[cfg(test)]
+    pub fn before_deletion(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_deletion = Some(Arc::new(hook));
+        self
+    }
+
+    /// Run `hook` in the chunk worker when a deletion is admitted: after the
+    /// last budget check passed, with the clone's fence held, right before
+    /// `update-ref` starts. A spawn registration from the hook would wait for
+    /// the fence forever.
+    #[cfg(test)]
+    pub fn on_deletion_admitted(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.deletion_admitted = Some(Arc::new(hook));
+        self
+    }
+
+    fn entering_deletion(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.before_deletion {
+            hook();
+        }
+    }
+
+    fn admitting_deletion(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.deletion_admitted {
+            hook();
+        }
+    }
+}
+
+/// What one prune chunk did to a clone it was allowed to touch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PruneChunk {
+    pub deleted: u64,
+    pub failed: u64,
+    /// Deletions that did not happen; the rest of the pass leaves them alone.
+    pub failed_names: Vec<String>,
+    /// Candidates this chunk examined and kept: not merged, or used by a
+    /// recent spawn. The rest of the pass leaves them alone.
+    pub kept_names: Vec<String>,
+    /// More candidates remain beyond this chunk.
+    pub more: bool,
+}
+
+/// Why a prune chunk left a clone untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PruneSkip {
+    /// A safety rule holds for the whole clone.
+    Rule(String),
+    /// The command's budget ran out before a deletion started.
+    Budget,
+}
+
+/// One ref of a clone, as `git for-each-ref` reports it. Git permits ref
+/// names that are not UTF-8.
+struct ListedRef {
+    /// `None` when the name is not UTF-8. The prune names refs as UTF-8, so
+    /// such a ref is never a candidate.
+    name: Option<String>,
+    oid: String,
+    object_type: String,
+    /// The final target of a symbolic ref, decoded lossily: a target that is
+    /// not UTF-8 holds no branch the prune could delete. Empty for a direct
+    /// ref.
+    symref: String,
+}
+
+/// A git child of the prune worker, with hooks and replace refs disabled and
+/// `bare` named as the git dir, so git never discovers an enclosing repo.
+fn prune_git(
+    bare: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Seek, Write};
+    use std::process::Stdio;
+    let mut git_dir = std::ffi::OsString::from("--git-dir=");
+    git_dir.push(bare);
+    let mut cmd = crate::sandbox::git_command();
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .arg(git_dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match input {
+        // A file, not a pipe: a stalled child cannot block the writer.
+        Some(input) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(input)?;
+            file.rewind()?;
+            cmd.stdin(file);
+        }
+        None => {
+            cmd.stdin(Stdio::null());
+        }
+    }
+    crate::timing::run_with_deadline(cmd.pass_pinned_roots(), timeout)
+}
+
+/// Bound for a read-only child: the budget's remainder, at most
+/// [`LOCAL_GIT_TIMEOUT`].
+fn read_bound(budget: &PruneBudget) -> Result<Duration, PruneSkip> {
+    let remaining = budget.remaining();
+    if remaining.is_zero() {
+        return Err(PruneSkip::Budget);
+    }
+    Ok(remaining.min(LOCAL_GIT_TIMEOUT))
+}
+
+/// A read-only child that failed skips the clone, attributed to the budget
+/// when that is what ran out.
+fn read_failed(budget: &PruneBudget, what: &str, detail: impl std::fmt::Display) -> PruneSkip {
+    if budget.spent() {
+        PruneSkip::Budget
+    } else {
+        PruneSkip::Rule(format!("{what}: {detail}"))
+    }
+}
+
+/// The child's stdout as bytes: ref names in it need not be UTF-8.
+fn git_stdout(
+    bare: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let out = prune_git(bare, args, input, timeout).map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{}: {}", out.status, stderr_tail(&out.stderr)));
+    }
+    Ok(out.stdout)
+}
+
+fn stdout_lines(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+fn list_refs(bare: &Path, timeout: Duration) -> Result<Vec<ListedRef>, String> {
+    let out = git_stdout(
+        bare,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+        ],
+        None,
+        timeout,
+    )?;
+    stdout_lines(&out)
+        .map(|line| {
+            let mut fields = line.split(|&byte| byte == 0);
+            let lossy = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(name), Some(oid), Some(object_type), Some(symref)) => Ok(ListedRef {
+                    name: std::str::from_utf8(name).ok().map(str::to_owned),
+                    oid: lossy(oid),
+                    object_type: lossy(object_type),
+                    symref: lossy(symref),
+                }),
+                _ => Err(format!("unexpected for-each-ref line {:?}", lossy(line))),
+            }
+        })
+        .collect()
+}
+
+/// Every UTF-8 `refs/heads/*` name present, symbolic or not.
+fn present_heads(bare: &Path, timeout: Duration) -> Result<HashSet<String>, String> {
+    let out = git_stdout(
+        bare,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        None,
+        timeout,
+    )?;
+    Ok(stdout_lines(&out)
+        .filter_map(|name| std::str::from_utf8(name).ok())
+        .filter_map(|name| name.strip_prefix("refs/heads/"))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A hold file's content, decoded lossily: a branch name that is not UTF-8
+/// is never a candidate, and a lossy name only holds more.
+fn read_hold_file(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Hold the branch a `HEAD` file names. A detached `HEAD` holds nothing; an
+/// absent or unreadable one, or one that is neither form, is an error.
+fn hold_head(path: &Path, holds: &mut HashSet<String>) -> Result<(), String> {
+    let head = read_hold_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let head = head.trim();
+    if let Some(target) = head.strip_prefix("ref:") {
+        if let Some(branch) = target.trim().strip_prefix("refs/heads/") {
+            holds.insert(branch.to_owned());
+        }
+        return Ok(());
+    }
+    if is_object_id(head) {
+        return Ok(());
+    }
+    Err(format!("{}: unrecognised HEAD", path.display()))
+}
+
+/// A state file that is absent when no operation is in progress.
+fn read_state_file(path: &Path) -> Result<Option<String>, String> {
+    match read_hold_file(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Whether the worktree registration `dir` is stale by git's own rule for an
+/// unlocked registration: its `gitdir` backlink, an absolute
+/// `<checkout>/.git`, names a `<checkout>` that does not exist. An orphan's
+/// `RemoveWorktree` unlinks the checkout and leaves such a registration. A
+/// checkout moved without `git worktree repair` looks the same; git prunes
+/// that registration too, and the runtime never moves checkouts. A missing,
+/// relative or malformed backlink, or an unreadable path, is not stale.
+fn checkout_is_gone(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !absent(&dir.join("locked")) {
+        return false;
+    }
+    let Ok(backlink) = std::fs::read(dir.join("gitdir")) else {
+        return false;
+    };
+    let Some(backlink) = backlink.strip_suffix(b"\n") else {
+        return false;
+    };
+    let backlink = Path::new(std::ffi::OsStr::from_bytes(backlink));
+    if !backlink.is_absolute() || backlink.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return false;
+    }
+    backlink.parent().is_some_and(absent)
+}
+
+/// Branches the bare `HEAD` and every worktree registration hold: a
+/// registration's `HEAD`, the branch a rebase or bisect will return to, and
+/// the branches a rebase updates. A stale registration (see
+/// [`checkout_is_gone`]) holds nothing. Anything unreadable is an error, so the caller leaves
+/// the clone alone.
+fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
+    let mut holds = HashSet::new();
+    hold_head(&bare.join("HEAD"), &mut holds)?;
+    let registrations = match std::fs::read_dir(bare.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(holds),
+        Err(e) => return Err(format!("worktree registrations: {e}")),
+    };
+    for entry in registrations {
+        let dir = entry
+            .map_err(|e| format!("worktree registrations: {e}"))?
+            .path();
+        match std::fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+        if checkout_is_gone(&dir) {
+            continue;
+        }
+        hold_head(&dir.join("HEAD"), &mut holds)?;
+        for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+            if let Some(name) = read_state_file(&dir.join(state))? {
+                if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
+                    holds.insert(branch.to_owned());
+                }
+            }
+        }
+        if let Some(updates) = read_state_file(&dir.join("rebase-merge/update-refs"))? {
+            holds.extend(
+                updates
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
+            let start = start.trim();
+            if !start.is_empty() {
+                holds.insert(
+                    start
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(start)
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(holds)
+}
+
+/// The object id of the default tracking ref as last fetched:
+/// `refs/remotes/origin/HEAD` must be a symbolic ref naming a direct
+/// `refs/remotes/origin/<branch>` commit ref.
+fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, PruneSkip> {
+    let rule = |reason: &str| PruneSkip::Rule(format!("default tracking ref: {reason}"));
+    // A symbolic ref is always a loose file; a packed or absent one is not
+    // symbolic.
+    let head = match std::fs::read_to_string(bare.join("refs/remotes/origin/HEAD")) {
+        Ok(head) => head,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(rule("refs/remotes/origin/HEAD is not a symbolic ref"))
+        }
+        Err(e) => return Err(rule(&e.to_string())),
+    };
+    let Some(target) = head.trim().strip_prefix("ref:").map(str::trim) else {
+        return Err(rule("refs/remotes/origin/HEAD is not a symbolic ref"));
+    };
+    if !target
+        .strip_prefix("refs/remotes/origin/")
+        .is_some_and(|branch| branch != "HEAD" && crate::wire::valid_branch_name(branch))
+    {
+        return Err(rule(&format!("origin/HEAD names {target:?}")));
+    }
+    match refs
+        .iter()
+        .find(|listed| listed.name.as_deref() == Some(target))
+    {
+        Some(listed) if listed.symref.is_empty() && listed.object_type == "commit" => {
+            Ok(listed.oid.clone())
+        }
+        Some(_) => Err(rule(&format!("{target} is not a direct commit ref"))),
+        None => Err(rule(&format!("{target} is missing"))),
+    }
+}
+
+/// Delete up to `chunk` merged local branches of one bare clone. Runs in a
+/// blocking worker while the caller holds the clone's repo lock.
+///
+/// A direct `refs/heads/*` ref is deleted only when its name is not in
+/// `keep` or `excluded_names`, no `HEAD`, worktree operation or symbolic ref
+/// holds it, its tip is reachable from the default tracking ref, and no
+/// running or recent spawn used it. Symbolic refs, tags and remote-tracking
+/// refs are never touched. Every deletion carries its old value, and the
+/// chunk's deletions are one transaction.
+///
+/// The reads run inside `budget`. The transaction starts only while budget
+/// remains, checked last with the fence held, and then runs under its own
+/// [`LOCAL_GIT_TIMEOUT`]; a chunk whose budget ran out before that deletes
+/// nothing and returns [`PruneSkip::Budget`].
+pub fn prune_branches_chunk(
+    bare: &Path,
+    keep: &HashSet<String>,
+    spawned: &SpawnedBranches,
+    excluded_names: &HashSet<String>,
+    budget: &PruneBudget,
+    chunk: usize,
+) -> Result<PruneChunk, PruneSkip> {
+    let Some(clone) = bare
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".git"))
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(PruneSkip::Rule(format!(
+            "{} is not named like a bare clone",
+            bare.display()
+        )));
+    };
+    // Reftable keeps `HEAD` files as placeholders; the hold rules read files.
+    if std::fs::symlink_metadata(bare.join("reftable")).is_ok() {
+        return Err(PruneSkip::Rule("reftable ref storage".into()));
+    }
+    let mut holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
+    let refs =
+        list_refs(bare, read_bound(budget)?).map_err(|e| read_failed(budget, "for-each-ref", e))?;
+    let default_oid = default_tracking_oid(bare, &refs)?;
+    holds.extend(
+        refs.iter()
+            .filter_map(|listed| listed.symref.strip_prefix("refs/heads/"))
+            .map(str::to_owned),
+    );
+    let mut candidates: Vec<(String, String)> = refs
+        .into_iter()
+        .filter(|listed| listed.symref.is_empty() && listed.object_type == "commit")
+        .filter_map(|listed| {
+            let name = listed.name?.strip_prefix("refs/heads/")?.to_owned();
+            Some((name, listed.oid))
+        })
+        .filter(|(name, _)| {
+            !keep.contains(name) && !holds.contains(name) && !excluded_names.contains(name)
+        })
+        .collect();
+    candidates.sort();
+    let more = candidates.len() > chunk;
+    candidates.truncate(chunk);
+    let mut result = PruneChunk {
+        more,
+        ..PruneChunk::default()
+    };
+    if candidates.is_empty() {
+        return Ok(result);
+    }
+
+    // rev-list prints every commit reachable from a candidate tip but not from
+    // the default branch, so a printed tip is not merged. Only these object
+    // ids are walked: no other ref counts as proof.
+    let mut input = format!("^{default_oid}\n");
+    for (_, oid) in &candidates {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let unmerged: HashSet<String> = stdout_lines(
+        &git_stdout(
+            bare,
+            &["rev-list", "--stdin"],
+            Some(input.as_bytes()),
+            read_bound(budget)?,
+        )
+        .map_err(|e| read_failed(budget, "rev-list", e))?,
+    )
+    .map(|line| String::from_utf8_lossy(line).into_owned())
+    .collect();
+    let (merged, unmerged): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|(_, oid)| !unmerged.contains(oid));
+    result
+        .kept_names
+        .extend(unmerged.into_iter().map(|(name, _)| name));
+    if merged.is_empty() {
+        return Ok(result);
+    }
+
+    if budget.spent() {
+        return Err(PruneSkip::Budget);
+    }
+    budget.entering_deletion();
+    let fence = spawned.fence(clone);
+    let _fence = fence.blocking_write();
+    let recent = spawned.excluded(clone, Instant::now());
+    let holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
+    let (doomed, spared): (Vec<_>, Vec<_>) = merged
+        .into_iter()
+        .partition(|(name, _)| !recent.contains(name) && !holds.contains(name));
+    result
+        .kept_names
+        .extend(spared.into_iter().map(|(name, _)| name));
+    if doomed.is_empty() {
+        return Ok(result);
+    }
+    let input: String = doomed
+        .iter()
+        .map(|(name, oid)| format!("delete refs/heads/{name} {oid}\n"))
+        .collect();
+    // Waiting for the fence and re-reading the holds can outlast the budget;
+    // a deletion starts only inside it. Returning drops the fence.
+    if budget.spent() {
+        return Err(PruneSkip::Budget);
+    }
+    budget.admitting_deletion();
+    // The full local timeout, whatever is left of the budget: a deletion that
+    // has started is not cut short.
+    match prune_git(
+        bare,
+        &["update-ref", "--no-deref", "--stdin"],
+        Some(input.as_bytes()),
+        LOCAL_GIT_TIMEOUT,
+    ) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => tracing::warn!(
+            bare = %bare.display(),
+            status = %out.status,
+            stderr = %stderr_tail(&out.stderr),
+            "branch prune transaction failed"
+        ),
+        Err(error) => tracing::warn!(
+            bare = %bare.display(),
+            %error,
+            "branch prune transaction did not complete"
+        ),
+    }
+    // Whatever the child reported, the refs say what happened. An unreadable
+    // result counts every deletion of the chunk as failed.
+    let present = present_heads(bare, PRUNE_REREAD_TIMEOUT)
+        .inspect_err(|error| {
+            tracing::warn!(bare = %bare.display(), %error, "branch prune result unreadable")
+        })
+        .ok();
+    for (name, _) in doomed {
+        if present
+            .as_ref()
+            .is_none_or(|present| present.contains(&name))
+        {
+            result.failed += 1;
+            result.failed_names.push(name);
+        } else {
+            result.deleted += 1;
+        }
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -2146,6 +2855,640 @@ mod tests {
         assert!(https_to_ssh_url("https://github.com/").is_err());
         assert!(https_to_ssh_url("https://github.com").is_err());
     }
+
+    // --- Local branch pruning ---------------------------------------------
+
+    use super::prune_fixture::PruneRepo;
+
+    fn full_budget() -> PruneBudget {
+        PruneBudget::new(PRUNE_BRANCHES_BUDGET)
+    }
+
+    fn names(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn prune(repo: &PruneRepo, keep: &[&str]) -> Result<PruneChunk, PruneSkip> {
+        prune_branches_chunk(
+            &repo.bare,
+            &names(keep),
+            &SpawnedBranches::default(),
+            &HashSet::new(),
+            &full_budget(),
+            PRUNE_BRANCHES_CHUNK,
+        )
+    }
+
+    fn deleted(count: u64) -> PruneChunk {
+        PruneChunk {
+            deleted: count,
+            ..PruneChunk::default()
+        }
+    }
+
+    #[test]
+    fn prune_deletes_only_unkept_merged_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        repo.branch("at-tip", &repo.tip);
+        repo.branch("kept", &repo.base);
+        let ahead = repo.commit(Some(&repo.tip), "ahead");
+        repo.branch("ahead", &ahead);
+        let side = repo.commit(Some(&repo.base), "side");
+        repo.branch("side", &side);
+
+        let result = prune(&repo, &["kept"]).unwrap();
+
+        assert_eq!(
+            result,
+            PruneChunk {
+                deleted: 2,
+                kept_names: vec!["ahead".into(), "side".into()],
+                ..PruneChunk::default()
+            }
+        );
+        assert!(!repo.has_branch("done"));
+        assert!(!repo.has_branch("at-tip"));
+        for name in ["kept", "ahead", "side", "main"] {
+            assert!(repo.has_branch(name), "{name} must survive");
+        }
+    }
+
+    #[test]
+    fn prune_deletes_packed_merged_branches_and_keeps_packed_unmerged_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("packed-done", &repo.base);
+        let ahead = repo.commit(Some(&repo.tip), "ahead");
+        repo.branch("packed-ahead", &ahead);
+        repo.git(&["pack-refs", "--all"]);
+        assert!(!repo.bare.join("refs/heads/packed-done").exists());
+        assert!(!repo.bare.join("refs/remotes/origin/main").exists());
+
+        assert_eq!(prune(&repo, &[]).unwrap().deleted, 1);
+        assert!(!repo.has_branch("packed-done"));
+        assert!(repo.has_branch("packed-ahead"));
+        assert!(repo.has_branch("main"));
+    }
+
+    #[test]
+    fn rejecting_reference_transaction_hooks_do_not_stop_deletion() {
+        let rejecting = |dir: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(dir).unwrap();
+            let hook = dir.join("reference-transaction");
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let in_repo = PruneRepo::init(&dir.path().join("in-repo.git"));
+        in_repo.branch("done", &in_repo.base);
+        rejecting(&in_repo.bare.join("hooks"));
+        // The hook does reject an ordinary deletion.
+        assert!(!in_repo.try_git(&["update-ref", "-d", "refs/heads/done"]));
+        assert_eq!(prune(&in_repo, &[]).unwrap(), deleted(1));
+        assert!(!in_repo.has_branch("done"));
+
+        let configured = PruneRepo::init(&dir.path().join("configured.git"));
+        configured.branch("done", &configured.base);
+        let hooks = dir.path().join("shared-hooks");
+        rejecting(&hooks);
+        configured.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        assert!(!configured.try_git(&["update-ref", "-d", "refs/heads/done"]));
+        assert_eq!(prune(&configured, &[]).unwrap(), deleted(1));
+        assert!(!configured.has_branch("done"));
+    }
+
+    #[test]
+    fn moved_branch_fails_its_whole_chunk_and_only_that_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        for name in ["a", "b", "c"] {
+            repo.branch(name, &repo.base);
+        }
+        let mover = PruneRepo {
+            bare: repo.bare.clone(),
+            base: repo.base.clone(),
+            tip: repo.tip.clone(),
+        };
+        // Still merged, but no longer the value the chunk read: the branch
+        // moves after the chunk's last read, as its deletion is admitted.
+        let budget = full_budget().on_deletion_admitted(move || mover.branch("b", &mover.tip));
+        let spawned = SpawnedBranches::default();
+
+        let first = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &spawned,
+            &HashSet::new(),
+            &budget,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            first,
+            PruneChunk {
+                failed: 2,
+                failed_names: vec!["a".into(), "b".into()],
+                more: true,
+                ..PruneChunk::default()
+            }
+        );
+        assert!(repo.has_branch("a") && repo.has_branch("b") && repo.has_branch("c"));
+
+        let excluded: HashSet<String> = first.failed_names.into_iter().collect();
+        let second = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &spawned,
+            &excluded,
+            &full_budget(),
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(second, deleted(1));
+        assert!(repo.has_branch("a") && repo.has_branch("b"));
+        assert!(!repo.has_branch("c"));
+    }
+
+    #[test]
+    fn unreadable_worktree_metadata_skips_the_whole_clone() {
+        type Case = (&'static str, fn(&Path));
+        let cases: [Case; 5] = [
+            ("absent HEAD", |_| {}),
+            ("unreadable HEAD", |wt| {
+                std::fs::create_dir(wt.join("HEAD")).unwrap();
+            }),
+            ("unreadable rebase-merge", |wt| {
+                std::fs::create_dir_all(wt.join("rebase-merge/head-name")).unwrap();
+            }),
+            ("unreadable rebase-apply", |wt| {
+                std::fs::create_dir_all(wt.join("rebase-apply/head-name")).unwrap();
+            }),
+            ("unreadable BISECT_START", |wt| {
+                std::fs::create_dir(wt.join("BISECT_START")).unwrap();
+            }),
+        ];
+        for (label, damage) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = PruneRepo::init(&dir.path().join("repo.git"));
+            repo.branch("done", &repo.base);
+            let wt = repo.bare.join("worktrees/agent");
+            std::fs::create_dir_all(&wt).unwrap();
+            if label != "absent HEAD" && label != "unreadable HEAD" {
+                std::fs::write(wt.join("HEAD"), format!("{}\n", repo.tip)).unwrap();
+            }
+            damage(&wt);
+
+            let result = prune(&repo, &[]);
+
+            assert!(
+                matches!(&result, Err(PruneSkip::Rule(reason)) if reason.contains("worktrees/agent")),
+                "{label}: {result:?}"
+            );
+            assert!(repo.has_branch("done"), "{label}");
+        }
+    }
+
+    #[test]
+    fn spent_budget_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        let budget = full_budget();
+        budget.force_expiry();
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &SpawnedBranches::default(),
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        );
+
+        assert_eq!(result, Err(PruneSkip::Budget));
+        assert!(repo.has_branch("done"));
+    }
+
+    #[test]
+    fn budget_spent_before_deletion_admission_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        let spawned = SpawnedBranches::default();
+        let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The budget runs out after the read-only work, before the deletion
+        // phase takes the fence and re-reads the holds.
+        let budget = full_budget();
+        let budget = budget
+            .clone()
+            .before_deletion(move || budget.force_expiry())
+            .on_deletion_admitted({
+                let admitted = admitted.clone();
+                move || {
+                    admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &spawned,
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        );
+
+        assert_eq!(result, Err(PruneSkip::Budget));
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(repo.has_branch("done"));
+        assert!(
+            spawned.fence("repo").try_write().is_ok(),
+            "the chunk released the fence"
+        );
+    }
+
+    #[test]
+    fn budget_spent_after_deletion_admission_lets_the_deletion_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        let budget = full_budget();
+        let budget = budget
+            .clone()
+            .on_deletion_admitted(move || budget.force_expiry());
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &SpawnedBranches::default(),
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        )
+        .unwrap();
+
+        assert!(budget.spent());
+        assert_eq!(result, deleted(1));
+        assert!(!repo.has_branch("done"));
+    }
+
+    #[test]
+    fn branch_reachable_only_from_a_stale_feature_tracking_ref_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let feature = repo.commit(Some(&repo.tip), "feature");
+        repo.git(&["update-ref", "refs/remotes/origin/feature", &feature]);
+        repo.branch("feature-copy", &feature);
+
+        let result = prune(&repo, &[]).unwrap();
+
+        assert_eq!(
+            result,
+            PruneChunk {
+                kept_names: vec!["feature-copy".into()],
+                ..PruneChunk::default()
+            }
+        );
+        assert!(repo.has_branch("feature-copy"));
+    }
+
+    #[test]
+    fn unusable_default_tracking_ref_makes_nothing_deletable() {
+        type Case = (&'static str, fn(&PruneRepo));
+        let cases: [Case; 6] = [
+            ("origin/HEAD aimed at a local-only branch", |repo| {
+                repo.branch("local-only", &repo.tip);
+                repo.git(&[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/heads/local-only",
+                ]);
+            }),
+            ("origin/HEAD aimed at a symbolic tracking ref", |repo| {
+                repo.git(&[
+                    "symbolic-ref",
+                    "refs/remotes/origin/alias",
+                    "refs/remotes/origin/main",
+                ]);
+                repo.git(&[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/alias",
+                ]);
+            }),
+            ("origin/HEAD missing", |repo| {
+                repo.git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+            }),
+            ("origin/HEAD not symbolic", |repo| {
+                repo.git(&[
+                    "update-ref",
+                    "--no-deref",
+                    "refs/remotes/origin/HEAD",
+                    &repo.tip,
+                ]);
+            }),
+            ("origin/HEAD aimed at a missing ref", |repo| {
+                repo.git(&[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/gone",
+                ]);
+            }),
+            // A default whose name is not UTF-8 (`é` as the byte 0xE9).
+            ("origin/HEAD aimed at a non-UTF-8 ref", |repo| {
+                let target: &[u8] = b"refs/remotes/origin/caf\xe9";
+                assert!(repo.try_git_bytes(&[b"update-ref", target, repo.base.as_bytes()]));
+                assert!(repo.try_git_bytes(&[
+                    b"symbolic-ref",
+                    b"refs/remotes/origin/HEAD",
+                    target
+                ]));
+            }),
+        ];
+        for (label, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = PruneRepo::init(&dir.path().join("repo.git"));
+            repo.branch("done", &repo.base);
+            setup(&repo);
+
+            let result = prune(&repo, &[]);
+
+            assert!(
+                matches!(&result, Err(PruneSkip::Rule(reason)) if reason.starts_with("default tracking ref")),
+                "{label}: {result:?}"
+            );
+            assert!(repo.has_branch("done"), "{label}");
+        }
+    }
+
+    #[test]
+    fn checked_out_rebasing_bisecting_and_aliased_branches_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let held = [
+            "checked-out",
+            "rebasing",
+            "rebase-updating",
+            "applying",
+            "bisecting",
+            "target",
+        ];
+        for name in held.iter().chain(&["done"]) {
+            repo.branch(name, &repo.base);
+        }
+        let checkout = dir.path().join("checkout");
+        repo.git(&["worktree", "add", checkout.to_str().unwrap(), "checked-out"]);
+        assert!(repo.bare.join("worktrees/checkout/HEAD").is_file());
+        let registration = |name: &str, head: &str, files: &[(&str, String)]| {
+            let wt = repo.bare.join("worktrees").join(name);
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join("HEAD"), head).unwrap();
+            for (path, content) in files {
+                std::fs::create_dir_all(wt.join(path).parent().unwrap()).unwrap();
+                std::fs::write(wt.join(path), content).unwrap();
+            }
+        };
+        let detached = format!("{}\n", repo.tip);
+        registration(
+            "rebase",
+            &detached,
+            &[
+                ("rebase-merge/head-name", "refs/heads/rebasing\n".into()),
+                (
+                    "rebase-merge/update-refs",
+                    format!("refs/heads/rebase-updating\n{0}\n{0}\n", repo.base),
+                ),
+            ],
+        );
+        registration(
+            "am",
+            &detached,
+            &[("rebase-apply/head-name", "refs/heads/applying\n".into())],
+        );
+        registration(
+            "bisect",
+            &detached,
+            &[("BISECT_START", "bisecting\n".into())],
+        );
+        repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/target"]);
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        assert!(!repo.has_branch("done"));
+        for name in held.iter().chain(&["alias", "main"]) {
+            assert!(repo.has_branch(name), "{name} must survive");
+        }
+    }
+
+    #[test]
+    fn refs_named_in_other_encodings_do_not_stop_the_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        repo.branch("target", &repo.base);
+        // Names migrated from a Latin-1 repository: `é` as the byte 0xE9.
+        let raw: [&[u8]; 3] = [
+            b"refs/tags/caf\xe9",
+            b"refs/heads/caf\xe9",
+            b"refs/heads/al\xe9as",
+        ];
+        assert!(repo.try_git_bytes(&[b"update-ref", raw[0], repo.base.as_bytes()]));
+        assert!(repo.try_git_bytes(&[b"update-ref", raw[1], repo.base.as_bytes()]));
+        assert!(repo.try_git_bytes(&[b"symbolic-ref", raw[2], b"refs/heads/target"]));
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        assert!(!repo.has_branch("done"));
+        assert!(repo.has_branch("target"), "a symbolic ref holds its target");
+        for name in raw {
+            assert!(
+                repo.try_git_bytes(&[b"rev-parse", b"--verify", b"--quiet", name]),
+                "{} must survive",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_registration_whose_checkout_is_provably_gone_stops_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        let checkout = |name: &str| dir.path().join(format!("checkout-{name}"));
+        let names = ["orphaned", "locked", "live", "no-backlink", "bad-backlink"];
+        for name in names {
+            repo.branch(name, &repo.base);
+            repo.git(&["worktree", "add", checkout(name).to_str().unwrap(), name]);
+        }
+        repo.git(&["worktree", "lock", checkout("locked").to_str().unwrap()]);
+        // An orphan's removal unlinks the checkout and leaves its registration.
+        for name in ["orphaned", "locked", "no-backlink"] {
+            std::fs::remove_dir_all(checkout(name)).unwrap();
+        }
+        let registration = |name: &str| repo.bare.join(format!("worktrees/checkout-{name}"));
+        std::fs::remove_file(registration("no-backlink").join("gitdir")).unwrap();
+        // A live checkout whose backlink is malformed keeps its branch and its
+        // metadata.
+        std::fs::write(registration("bad-backlink").join("gitdir"), "").unwrap();
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        assert!(!repo.has_branch("orphaned"));
+        for name in &names[1..] {
+            assert!(repo.has_branch(name), "{name} must survive");
+        }
+        for name in names {
+            assert!(registration(name).join("HEAD").is_file(), "{name}");
+        }
+        assert!(registration("bad-backlink").join("index").is_file());
+    }
+
+    #[test]
+    fn tags_and_remote_tracking_refs_are_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        repo.git(&["update-ref", "refs/tags/v1", &repo.base]);
+        repo.git(&["update-ref", "refs/remotes/origin/old", &repo.base]);
+        repo.git(&["update-ref", "refs/remotes/upstream/done", &repo.base]);
+
+        assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
+
+        for name in [
+            "refs/tags/v1",
+            "refs/remotes/origin/old",
+            "refs/remotes/upstream/done",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ] {
+            assert!(repo.has_ref(name), "{name} must survive");
+        }
+    }
+
+    #[test]
+    fn active_spawn_registration_keeps_its_branch_through_the_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("spawning", &repo.base);
+        repo.branch("done", &repo.base);
+        let spawned = SpawnedBranches::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let registration = runtime.block_on(spawned.register("repo", "spawning"));
+        let run = || {
+            prune_branches_chunk(
+                &repo.bare,
+                &HashSet::new(),
+                &spawned,
+                &HashSet::new(),
+                &full_budget(),
+                PRUNE_BRANCHES_CHUNK,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            run(),
+            PruneChunk {
+                deleted: 1,
+                kept_names: vec!["spawning".into()],
+                ..PruneChunk::default()
+            }
+        );
+        drop(registration);
+        assert_eq!(
+            run(),
+            PruneChunk {
+                kept_names: vec!["spawning".into()],
+                ..PruneChunk::default()
+            }
+        );
+        assert!(repo.has_branch("spawning"));
+    }
+
+    #[test]
+    fn spawn_registered_from_the_pre_deletion_hook_keeps_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("late", &repo.base);
+        repo.branch("done", &repo.base);
+        let spawned = SpawnedBranches::default();
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let budget = full_budget().before_deletion({
+            let spawned = spawned.clone();
+            let held = held.clone();
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                *held.lock().unwrap() = Some(runtime.block_on(spawned.register("repo", "late")));
+            }
+        });
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &spawned,
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        )
+        .unwrap();
+
+        assert!(held.lock().unwrap().is_some());
+        assert_eq!(
+            result,
+            PruneChunk {
+                deleted: 1,
+                kept_names: vec!["late".into()],
+                ..PruneChunk::default()
+            }
+        );
+        assert!(repo.has_branch("late"));
+        assert!(!repo.has_branch("done"));
+    }
+
+    #[tokio::test]
+    async fn spawn_quarantine_ends_an_hour_after_the_last_registration_drops() {
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        let spawned = SpawnedBranches::default();
+        let first = spawned.register("repo", "b").await;
+        let second = spawned.register("repo", "b").await;
+        let now = Instant::now();
+        assert!(spawned.excluded("repo", now + minutes(120)).contains("b"));
+        assert!(spawned.excluded("other", now).is_empty());
+        drop(first);
+        assert!(
+            spawned.excluded("repo", now + minutes(120)).contains("b"),
+            "a second registration still holds the branch"
+        );
+
+        let before = Instant::now();
+        drop(second);
+        let after = Instant::now();
+
+        assert!(spawned.excluded("repo", before + minutes(59)).contains("b"));
+        assert!(!spawned.excluded("repo", after + minutes(61)).contains("b"));
+    }
+
+    #[tokio::test]
+    async fn spawn_registration_waits_for_a_running_deletion_phase() {
+        let spawned = SpawnedBranches::default();
+        let fence = spawned.fence("repo");
+        let deleting = fence.write().await;
+        let mut registering = Box::pin(spawned.register("repo", "b"));
+        assert!(futures_util::poll!(registering.as_mut()).is_pending());
+        assert!(spawned.excluded("repo", Instant::now()).is_empty());
+        drop(deleting);
+        let _registration = registering.await;
+        assert!(spawned.excluded("repo", Instant::now()).contains("b"));
+    }
 }
 
 #[cfg(test)]
@@ -2175,5 +3518,121 @@ mod preparation_tests {
         assert!(result.is_err());
         assert!(!rx.borrow().active);
         assert_eq!(rx.borrow().percent, None);
+    }
+}
+
+/// Bare clones for branch-prune tests.
+#[cfg(test)]
+pub(crate) mod prune_fixture {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A bare clone whose `refs/remotes/origin/HEAD` names
+    /// `refs/remotes/origin/main` at `tip`, a child of `base`. `HEAD` names
+    /// `refs/heads/main`, also at `tip`.
+    pub(crate) struct PruneRepo {
+        pub bare: PathBuf,
+        pub base: String,
+        pub tip: String,
+    }
+
+    fn git_command(bare: Option<&Path>) -> Command {
+        let mut cmd = Command::new("git");
+        if let Some(bare) = bare {
+            let mut git_dir = std::ffi::OsString::from("--git-dir=");
+            git_dir.push(bare);
+            cmd.arg(git_dir);
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        cmd
+    }
+
+    impl PruneRepo {
+        pub(crate) fn init(bare: &Path) -> Self {
+            let out = git_command(None)
+                .args(["init", "--bare", "-q"])
+                .arg(bare)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mut repo = Self {
+                bare: bare.to_owned(),
+                base: String::new(),
+                tip: String::new(),
+            };
+            repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+            repo.base = repo.commit(None, "base");
+            repo.tip = repo.commit(Some(&repo.base.clone()), "tip");
+            repo.branch("main", &repo.tip);
+            repo.git(&["update-ref", "refs/remotes/origin/main", &repo.tip]);
+            repo.git(&[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ]);
+            repo
+        }
+
+        pub(crate) fn try_git(&self, args: &[&str]) -> bool {
+            git_command(Some(&self.bare))
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        /// `args` may hold ref names that are not UTF-8.
+        pub(crate) fn try_git_bytes(&self, args: &[&[u8]]) -> bool {
+            use std::os::unix::ffi::OsStrExt;
+            git_command(Some(&self.bare))
+                .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        pub(crate) fn git(&self, args: &[&str]) -> String {
+            let out = git_command(Some(&self.bare)).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        /// A commit with an empty tree, distinct by `message`.
+        pub(crate) fn commit(&self, parent: Option<&str>, message: &str) -> String {
+            let tree = self.git(&["mktree"]);
+            let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            self.git(&args)
+        }
+
+        pub(crate) fn branch(&self, name: &str, oid: &str) {
+            self.git(&["update-ref", &format!("refs/heads/{name}"), oid]);
+        }
+
+        /// Whether `name` exists, symbolic or direct, loose or packed.
+        pub(crate) fn has_ref(&self, name: &str) -> bool {
+            self.git(&["for-each-ref", "--format=%(refname)", name])
+                .lines()
+                .any(|listed| listed == name)
+        }
+
+        pub(crate) fn has_branch(&self, name: &str) -> bool {
+            self.has_ref(&format!("refs/heads/{name}"))
+        }
     }
 }
