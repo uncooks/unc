@@ -562,7 +562,7 @@ async function runRepoRuntimeDispatchFence(
       await lockOwners?.(tx);
       if (pushAnchor) {
         if ("$client" in tx) throw new CoverageChangedError();
-        await finishRemoteFence(tx, pushAnchor);
+        await finishRemoteFence(tx, pushAnchor, undefined, "read", { branchIndependent: true });
       }
       if (credential) {
         if ("$client" in tx) throw new ProjectRepositoryMismatchError();

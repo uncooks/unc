@@ -1924,6 +1924,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               {
                 branchIndependent:
                   (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                  op.type === "checkUserPushAccess" ||
                   (anchor.remoteId !== null && op.type === "branch_rules")
                     ? true
                     : undefined,

@@ -264,6 +264,7 @@ describePostgres("SSH final permission against repository replacement and signed
   let atPermissionBoundary: ((args: SendArgs) => Promise<void>) | undefined;
   let atRenewalBoundary: ((args: SendArgs) => Promise<void>) | undefined;
   let atStartBoundary: ((args: SendArgs) => Promise<void>) | undefined;
+  let beforeLinkedProbe: (() => Promise<void>) | undefined;
   let atStartAck: (() => Promise<void>) | undefined;
   let atRuleAck: (() => Promise<void>) | undefined;
   let atReplacementAck: (() => Promise<void>) | undefined;
@@ -283,6 +284,7 @@ describePostgres("SSH final permission against repository replacement and signed
     atPermissionBoundary = undefined;
     atRenewalBoundary = undefined;
     atStartBoundary = undefined;
+    beforeLinkedProbe = undefined;
     atStartAck = undefined;
     atRuleAck = undefined;
     atReplacementAck = undefined;
@@ -291,6 +293,8 @@ describePostgres("SSH final permission against repository replacement and signed
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
+      if (command.type === "ProviderOp" && command.op.type === "checkUserPushAccess")
+        await beforeLinkedProbe?.();
       if (command.type === "RenewGitPushCredential" && atRenewalBoundary) {
         await atRenewalBoundary(args);
       } else if (command.type === "SetGitPushSshPermission") {
@@ -327,6 +331,11 @@ describePostgres("SSH final permission against repository replacement and signed
       if (command.op.type === "checkUserPushAccess") {
         expect(command.repoUrl).toBe(command.provider === "github" ? REPO : PINNED_GITLAB);
         return { ...ack, result: { ok: true, value: { allowed: allowLinked } } };
+      }
+      if (command.op.type === "checkBranch") {
+        expect(command.repoUrl).toBe(command.provider === "github" ? REPO : PINNED_GITLAB);
+        expect(command.op).toMatchObject({ branch: "stable/v2", expectedRepositoryId: "41" });
+        return { ...ack, result: { ok: true, value: { exists: true } } };
       }
       if (command.op.type === "branch_rules") {
         expect(command.repoUrl).toBe(REPO);
@@ -390,6 +399,8 @@ describePostgres("SSH final permission against repository replacement and signed
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
     const authority = registerStubRuntimeSocket(runtimeId, [
       "repository-bound-reads-v1",
+      "repository-bound-branches-v1",
+      "settings-branch-proof-v1",
       "pinned_push_v1",
     ]);
     await connectTestRuntime(seed.db, runtimeId, { session: authority });
@@ -1149,6 +1160,9 @@ describePostgres("SSH final permission against repository replacement and signed
       if (!start.started) throw new Error(start.reason);
       const row = await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } });
       expect(row).toMatchObject({ state: "running", credentialPrincipal: "github_app" });
+      await writer.query("UPDATE project_git_remotes SET default_branch='stable/v2' WHERE id=$1", [
+        f.remote.id,
+      ]);
       const input = { pushId: start.pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
       expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
         true,
@@ -1195,6 +1209,7 @@ describePostgres("SSH final permission against repository replacement and signed
       sendAttempts: 0,
     });
     atStartBoundary = undefined;
+    await savePinnedDefault(f);
     expect(
       await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } }),
     ).toMatchObject({ state: "running", sendAttempts: 1 });
@@ -1627,6 +1642,7 @@ describePostgres("SSH final permission against repository replacement and signed
       const { credentialAccountTokenRef } =
         await import("@/server/app-secrets/credential-accounts");
       const link = { providerId: "gitlab", accountId: "1234", userId: f.userId };
+      if (!unlink) beforeLinkedProbe = () => savePinnedDefault(f);
       await writer.db.insert(credentialAccounts).values({
         ...link,
         id: "gl",
@@ -1712,6 +1728,119 @@ describePostgres("SSH final permission against repository replacement and signed
     });
     return { ...f, observer };
   }
+
+  async function savePinnedDefault(f: SshFixture) {
+    const api = settingsCaller(writer.db, f.userId);
+    const target = { accountId: f.accountId, projectId: f.projectId };
+    const { version } = await api.get(target);
+    await api.updateBranch({
+      ...target,
+      version,
+      remoteId: f.remote.id,
+      defaultBranch: "stable/v2",
+    });
+    expect(await readProjectRemote(writer.db, { ...target, id: f.remote.id })).toMatchObject({
+      defaultBranch: "stable/v2",
+      forgeRepoId: "41",
+    });
+    expect(
+      await writer.db
+        .select({ base: tasks.baseBranch, remote: tasks.remoteId })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId)),
+    ).toEqual([{ base: "main", remote: f.remote.id }]);
+  }
+
+  it.each(["admission", "queued", "dispatch", "renewal", "landing"])(
+    "pinned token keeps the original B checkout across a default save at %s",
+    async (stage) => {
+      const f = await pinnedFixture();
+      if (stage === "admission") await savePinnedDefault(f);
+      const start = await startCoordinatorPush(seed.db, {
+        taskId: f.taskId,
+        origin: "manual",
+        actorUserId: f.userId,
+      });
+      if (!start.started) throw new Error(start.reason);
+      if (stage === "queued") await savePinnedDefault(f);
+      if (stage === "dispatch")
+        atStartBoundary = async (args) => {
+          await savePinnedDefault(f);
+          await physicalBoundary(args, request.db, true);
+        };
+      const row = await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } });
+      expect(row).toMatchObject({
+        state: "running",
+        defaultBranch: "main",
+        forgeRepoId: "41",
+        sendAttempts: 1,
+      });
+      expect(sent).toMatchObject([
+        {
+          type: "GitPush",
+          pushId: start.pushId,
+          repoUrl: f.remote.repoUrl,
+          branch: "b1",
+          verifiedOwner: { repositoryId: "41" },
+          pinned: { taskId: f.taskId },
+        },
+      ]);
+      const input = { pushId: start.pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
+      expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
+        true,
+      );
+      if (stage === "renewal")
+        atRenewalBoundary = async (args) => {
+          await savePinnedDefault(f);
+          await runSendBoundary(args, () => undefined);
+        };
+      await sendGitPushCredentialRenewal(seed.db, input);
+      const renewed = await loadGitPushRequest(seed.db, start.pushId);
+      expect(renewed?.renewalDeliveredAt).toBeInstanceOf(Date);
+      expect(renewed?.renewalCommand?.body.gitToken).toEqual(row?.command?.gitToken);
+      if (stage === "landing") await savePinnedDefault(f);
+      const headSha = "c".repeat(40);
+      await signal(f, { type: "GitPushFinished", branch: "b1", pushId: start.pushId, headSha });
+      const landed = await loadGitPushRequest(seed.db, start.pushId);
+      if (!landed) throw new Error("Missing landing");
+      expect(landed).toMatchObject({ state: "succeeded", defaultBranch: "main", headSha });
+      await applyGitPushOutcome(seed.db, landed);
+      expect(
+        await env.readCommitted(
+          "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
+          [f.taskId],
+        ),
+      ).toMatchObject([
+        { ref_data: { branch: "b1", sha: headSha, repository: { forgeRepoId: "41" } } },
+      ]);
+      expect(sent).toHaveLength(1);
+    },
+  );
+
+  it.each(["main", "stable/v2"])(
+    "pinned token checks signing on %s after a default save",
+    async (branch) => {
+      const f = await pinnedFixture();
+      await savePinnedDefault(f);
+      const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
+      if (!start.started) throw new Error(start.reason);
+      atStartBoundary = async (args) => {
+        await writer.db.insert(remoteBranchRules).values({
+          projectId: f.projectId,
+          remoteId: f.remote.id,
+          forgeRepoId: "41",
+          branch,
+          requiresSignedCommits: true,
+          checkedAt: new Date(),
+        });
+        await physicalBoundary(args, request.db, false);
+      };
+      expect(
+        await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } }),
+      ).toMatchObject({ state: "failed" });
+      expect(sent).toEqual([]);
+    },
+  );
 
   it.each([false, true])(
     "pinned token driver keeps B through count, concurrent observer and landing (relay %s)",

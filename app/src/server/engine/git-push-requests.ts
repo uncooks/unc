@@ -208,10 +208,12 @@ export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   return f && "checkout" in f ? f : null;
 }
 
-function generationOf(anchor: RemoteAnchor) {
+// A pinned push carries the checkout base through retries and writer comparisons.
+// The remote default selects a base for future work.
+function generationOf(anchor: RemoteAnchor, baseBranch: string) {
   const { remoteId, ...generation } = anchor;
   if (!remoteId) throw new CoverageChangedError();
-  return generation;
+  return { ...generation, defaultBranch: baseBranch };
 }
 
 function pushAnchor(row: GitPushRequestRow, task: TaskRow) {
@@ -496,7 +498,7 @@ async function checkoutOwnerMatches(
     (options.tokenCheckout &&
       (!route.remoteId ||
         route.repoUrl !== row.repoUrl ||
-        route.defaultBranch !== row.defaultBranch)) ||
+        task.baseBranch !== row.defaultBranch)) ||
     route.gitProvider !== row.gitProvider ||
     (!options.sshCheckoutOnly && route.conflicted)
   )
@@ -524,7 +526,12 @@ async function checkoutOwnerMatches(
   )
     return false;
 
-  const problem = await readSshSignedCommitProblem(db, { ...route, projectId: row.projectId });
+  const policy = { ...route, projectId: row.projectId };
+  const problem =
+    (await readSshSignedCommitProblem(db, policy)) ??
+    (options.tokenCheckout && route.defaultBranch !== row.defaultBranch
+      ? await readSshSignedCommitProblem(db, { ...policy, defaultBranch: row.defaultBranch })
+      : undefined);
   if (problem) {
     if (options.reportSignedPolicy) throw new RepoNotReadyError(project.slug, [problem]);
     return false;
@@ -844,6 +851,7 @@ export async function insertGitPushRequest(
               accountId: input.project.accountId,
             })
           ).anchor,
+          owner.defaultBranch,
         )
       : undefined;
   const timeoutSeconds = input.project.prePushHookTimeoutSeconds;
@@ -1385,14 +1393,15 @@ async function driveGitPushInner(
     if (options.credential.kind !== "token" || row.command !== null) return { credential: null };
     try {
       if (anchor && task.remoteId) {
-        await currentRemoteSelection(db, anchor);
+        await currentRemoteSelection(db, anchor, { branchIndependent: true });
         const prepared = await prepareRemoteCredential(
           db,
           { accountId: project.accountId, projectId: row.projectId, remoteId: task.remoteId },
           "push",
           request.actor,
         );
-        if (!isDeepStrictEqual(anchor, prepared.anchor)) throw new CoverageChangedError();
+        if (!isDeepStrictEqual(anchor, { ...prepared.anchor, defaultBranch: row.defaultBranch }))
+          throw new CoverageChangedError();
         return { credential: prepared.credential };
       }
       return {
@@ -1659,7 +1668,7 @@ async function driveGitPushInner(
         await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
         if (!(await gitPushOwnerMatches(tx, row, true, { nonWaiting: true })))
           throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
-        await finishRemoteFence(tx, anchor);
+        await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       } else await assertCoverageFence(tx, probeCoverage(expectedProbe));
       await assertUserCredentialFence(
         tx,
@@ -3799,7 +3808,7 @@ async function renewPinnedWriter(db: AppDb, row: GitPushRequestRow, anchor: Remo
   const cmd = row.command;
   if (!cmd?.gitToken || !cmd.authScheme || !row.credentialPrincipal || !row.credentialIdentity)
     return null;
-  const { nowMs } = await currentRemoteSelection(db, anchor);
+  const { nowMs } = await currentRemoteSelection(db, anchor, { branchIndependent: true });
   const credential: ResolvedGitCredential = {
     envelope: cmd.gitToken,
     authScheme: cmd.authScheme,
@@ -3899,7 +3908,7 @@ async function resolveGitPushRenewal(
         await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
         await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
         await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
-        await finishRemoteFence(tx, anchor);
+        await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       } else
         await assertCoverageFence(
           tx,
@@ -4253,7 +4262,7 @@ async function assertPinnedSendOwner(tx: AppDbOrTx, row: GitPushRequestRow) {
   if (row.expectedRemoteHeadSha?.toLowerCase() !== task.codeTargetRemoteHeadSha?.toLowerCase())
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
   await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
-  const { nowMs } = await currentRemoteSelection(tx, anchor);
+  const { nowMs } = await currentRemoteSelection(tx, anchor, { branchIndependent: true });
   if (row.credentialExpiresAt && row.credentialExpiresAt.getTime() <= nowMs)
     throw new CoverageChangedError();
   if (await recordedCauseBlocked(tx, row, row.credentialIdentity)) throw new CoverageChangedError();

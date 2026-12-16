@@ -43,6 +43,7 @@ import {
   gitPushRequests,
   integrationOutbox,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   resultAttemptPublications,
   resultAttempts,
@@ -2496,9 +2497,15 @@ describe("exact Result publication outbox", () => {
           }
           const [frozen] = await db.select().from(gitPushRequests);
           expect(frozen).toMatchObject({
+            defaultBranch: "main",
             sendAttempts: 0,
             credentialFence: { episode: { failureRevision: 0 } },
           });
+          if (mode === "takeover")
+            await db
+              .update(projectGitRemotes)
+              .set({ defaultBranch: "stable/v2" })
+              .where(eq(projectGitRemotes.id, remote.id));
           await db
             .update(externalFailureCauses)
             .set({ failureRevision: 1 })
