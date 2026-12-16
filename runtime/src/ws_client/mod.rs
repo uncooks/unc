@@ -4990,49 +4990,61 @@ mod tests {
             .install_durable_signal_store(durable.clone())
             .await
             .unwrap();
-        durable
-            .persist(Signal::AuthRequired {
-                adapter_type: "quota-head".into(),
-                url: None,
-                needs_code: false,
-                code: None,
-            })
-            .await
-            .unwrap();
+        // Drain two slots so a duplicate publication cannot hide behind quota.
+        for adapter in ["quota-head", "quota-tail"] {
+            durable
+                .persist(Signal::AuthRequired {
+                    adapter_type: adapter.into(),
+                    url: None,
+                    needs_code: false,
+                    code: None,
+                })
+                .await
+                .unwrap();
+        }
         durable.force_count_quota_full().unwrap();
 
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = WsClient::new(
+            WsClientConfig {
+                url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
+                runtime_id: "01TEST00000000000000000000".into(),
+                api_key: "test-api-key".into(),
+                attestation_mode: Default::default(),
+                kbs_url: None,
+                version: "test".into(),
+                adapter_catalog: Arc::new(AdapterCatalog::empty()),
+                supports_opencode_auth: false,
+                mcp_url: None,
+                allow_stdio_mcp: false,
+                stdio_mcp_launchers: Default::default(),
+                upstream_transport: repo.upstream(),
+                workdir: workdir.path().to_path_buf(),
+                repos_dir: Some(repos_dir),
+                codex_home: workdir.path().join("codex-home"),
+                ping_interval: Duration::from_secs(60),
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            },
+            engine.clone(),
+            shutdown_rx,
+        );
+        let cache = client.completed_commands.clone();
         let before_capture = durable.publication_barrier().await.unwrap();
         let server_store = durable.clone();
         let server_launch = launch.clone();
         let server_command = spawn_command.clone();
         let server_engine = engine.clone();
-        let server = tokio::spawn(async move {
-            let mut first = test_kbs::accept_from(&listener, &broker).await;
-            let mut retained_id = None;
-            for expected in ["Handshake", "ActiveAgents", "AuthRequired"] {
-                let tungstenite::Message::Text(text) = first.next().await.unwrap().unwrap() else {
-                    panic!("expected first-session text frame");
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(frame["signal"]["type"], expected);
-                if expected == "AuthRequired" {
-                    retained_id = Some(frame["signalId"].clone());
-                }
-            }
-            first
-                .send(tungstenite::Message::Text(server_command.clone().into()))
-                .await
-                .unwrap();
-            first
+        async fn fence_reader(socket: &mut test_kbs::AdmittedSocket) {
+            socket
                 .send(tungstenite::Message::Ping(
                     b"spawn-reader-live".as_slice().into(),
                 ))
                 .await
                 .unwrap();
             loop {
-                match tokio::time::timeout(Duration::from_secs(2), first.next())
+                match tokio::time::timeout(Duration::from_secs(2), socket.next())
                     .await
-                    .expect("first socket reader stalled")
+                    .expect("socket reader stalled")
                     .unwrap()
                     .unwrap()
                 {
@@ -5042,14 +5054,34 @@ mod tests {
                         break;
                     }
                     tungstenite::Message::Ping(payload) => {
-                        first
+                        socket
                             .send(tungstenite::Message::Pong(payload))
                             .await
                             .unwrap();
                     }
-                    other => panic!("unexpected first-session frame: {other:?}"),
+                    other => panic!("unexpected frame before Pong: {other:?}"),
                 }
             }
+        }
+
+        let server = tokio::spawn(async move {
+            let mut first = test_kbs::accept_from(&listener, &broker).await;
+            let mut retained_ids = Vec::new();
+            for expected in ["Handshake", "ActiveAgents", "AuthRequired", "AuthRequired"] {
+                let tungstenite::Message::Text(text) = first.next().await.unwrap().unwrap() else {
+                    panic!("expected first-session text frame");
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(frame["signal"]["type"], expected);
+                if expected == "AuthRequired" {
+                    retained_ids.push(frame["signalId"].clone());
+                }
+            }
+            first
+                .send(tungstenite::Message::Text(server_command.clone().into()))
+                .await
+                .unwrap();
+            fence_reader(&mut first).await;
             // The Pong proves the reader took the command, not that the
             // worker has reserved the spawn. Replace the socket only once the
             // reservation is in the reconnect inventory.
@@ -5067,13 +5099,25 @@ mod tests {
             .expect("fork spawn never reserved agent 902");
             first.send(tungstenite::Message::Close(None)).await.unwrap();
 
+            let id = "fork-across-reconnect";
+            let (fingerprint, first_waiter) = {
+                let cache = cache.lock().unwrap();
+                let (original, waiters) = &cache.inflight[id];
+                assert_eq!(waiters.len(), 1);
+                (*original, waiters[0].clone())
+            };
+
             let mut second = test_kbs::accept_from(&listener, &broker).await;
-            for expected in ["Handshake", "ActiveAgents", "AuthRequired"] {
+            let mut replayed_ids = Vec::new();
+            for expected in ["Handshake", "ActiveAgents", "AuthRequired", "AuthRequired"] {
                 let tungstenite::Message::Text(text) = second.next().await.unwrap().unwrap() else {
                     panic!("expected replacement-session text frame");
                 };
                 let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(frame["signal"]["type"], expected);
+                if expected == "AuthRequired" {
+                    replayed_ids.push(frame["signalId"].clone());
+                }
                 if expected == "ActiveAgents" {
                     assert!(frame["signal"]["agents"].as_array().unwrap().iter().any(
                         |agent| agent["agentId"] == "902"
@@ -5083,22 +5127,37 @@ mod tests {
                     ));
                 }
             }
-            second
-                .send(tungstenite::Message::Text(
-                    serde_json::json!({
-                        "v": crate::wire::PROTOCOL_VERSION,
-                        "kind": "signalAck",
-                        "signalId": retained_id.unwrap(),
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
+            assert_eq!(replayed_ids, retained_ids);
+            // Keep admission blocked until the retry joins the original command.
+            // Engine-level idempotency alone would also yield an accepted ACK.
             second
                 .send(tungstenite::Message::Text(server_command.into()))
                 .await
                 .unwrap();
+            fence_reader(&mut second).await;
+            {
+                let cache = cache.lock().unwrap();
+                let (original, waiters) = &cache.inflight[id];
+                assert_eq!(*original, fingerprint);
+                assert_eq!(waiters.len(), 1);
+                assert!(first_waiter.is_closed());
+                assert!(!waiters[0].same_channel(&first_waiter));
+                assert!(!waiters[0].is_closed());
+            }
+            for signal_id in retained_ids {
+                second
+                    .send(tungstenite::Message::Text(
+                        serde_json::json!({
+                            "v": wire::PROTOCOL_VERSION,
+                            "kind": "signalAck",
+                            "signalId": signal_id,
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
 
             let mut capture_count = 0;
             let mut ack_count = 0;
@@ -5133,6 +5192,7 @@ mod tests {
                             }
                             Some("signal") => {
                                 assert_eq!(frame["signal"]["type"], "ForkContextCaptured");
+                                assert_eq!(frame["signal"]["agentId"], "902");
                                 assert_eq!(frame["signal"]["attemptId"], "fork-capacity-attempt");
                                 capture_count += 1;
                                 capture_id = Some(frame["signalId"].clone());
@@ -5181,30 +5241,6 @@ mod tests {
                 .unwrap();
         });
 
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let client = WsClient::new(
-            WsClientConfig {
-                url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
-                runtime_id: "01TEST00000000000000000000".into(),
-                api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
-                kbs_url: None,
-                version: "test".into(),
-                adapter_catalog: Arc::new(AdapterCatalog::empty()),
-                supports_opencode_auth: false,
-                mcp_url: None,
-                allow_stdio_mcp: false,
-                stdio_mcp_launchers: Default::default(),
-                upstream_transport: repo.upstream(),
-                workdir: workdir.path().to_path_buf(),
-                repos_dir: Some(repos_dir),
-                codex_home: workdir.path().join("codex-home"),
-                ping_interval: Duration::from_secs(60),
-                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            },
-            engine.clone(),
-            shutdown_rx,
-        );
         let mut sig_rx = engine.subscribe_signals();
         let mut persisted_rx = durable.subscribe();
         let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
