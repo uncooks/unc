@@ -236,10 +236,20 @@ const content = {
   command: forgeCommandSchema.nullable(),
 };
 export const forgeIssuePayloadSchema = z.strictObject({ ...content, kind: z.literal("issue") });
+const forgePushOwnerProofSchema = z.strictObject({
+  taskId: z.string().min(1),
+  projectId: z.string().min(1),
+  remoteId: z.string().min(1),
+  pushId: z.string().min(1),
+  codeTargetEpoch: z.number().int().nonnegative(),
+});
+export type ForgePushOwnerProof = z.infer<typeof forgePushOwnerProofSchema>;
+
 /** Set only by live provider enrichment and persisted with the prepared occurrence. */
 const livePullRequestHeadSchema = z.strictObject({
   prNumber: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   headSha: fullGitShaSchema,
+  owner: forgePushOwnerProofSchema.optional(),
   /** Optional for persisted projections that need a fresh observation before reuse. */
   artifactHeads: z
     .array(z.strictObject({ artifactId: z.string().min(1), headSha: z.string().nullable() }))

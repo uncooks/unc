@@ -2,6 +2,7 @@ import {
   checkFrozenForgeDestination,
   frozenForgeDestination,
   remoteRoutingEvidence,
+  forgeRoutingConversation,
 } from "./remote-routing";
 import { readWakeBotPrincipal } from "../routing/wake-bots";
 import { z } from "zod";
@@ -65,7 +66,7 @@ async function resolve(
     const exactTrigger =
       input.channel.triggerOrigin &&
       coordinates.connectionKey === input.inbox.connectionKey &&
-      input.inbox.conversationKey ===
+      forgeRoutingConversation(input.inbox, remote.authority) ===
         `${coordinates.host}:${coordinates.repoId}:${coordinates.targetKind}:${String(coordinates.number)}`;
     if (coordinates.connectionKey !== connectionKey && !exactTrigger)
       return { refused: "destination_access_revoked" };

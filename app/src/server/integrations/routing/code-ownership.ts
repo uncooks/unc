@@ -17,7 +17,7 @@ import {
   repositoryIdentityKey,
   repositoryCoordinates,
 } from "@/server/git/repo-url";
-import type { ForgeLivePullRequestHead } from "../forge/contracts";
+import type { ForgeLivePullRequestHead, ForgePushOwnerProof } from "../forge/contracts";
 import { RoutingRetry } from "./settlement-errors";
 
 /** Re-observe the provider outside the transaction when its artifact witness changes. */
@@ -46,6 +46,10 @@ export interface CodeOwnershipInput {
   livePullRequestHead?: ForgeLivePullRequestHead;
   requireConfirmedPush?: boolean;
   remoteMode?: true;
+  /** First binding may identify a qualifying owner while its PR head still awaits provider proof. */
+  awaitLiveHead?: true;
+  capturePushOwner?: true;
+  expectedPushOwner?: ForgePushOwnerProof;
 }
 export type CodeOwnershipStaleReason =
   | "stale_head"
@@ -54,7 +58,7 @@ export type CodeOwnershipStaleReason =
   | "owner_repository_unverified"
   | "stale_repository";
 export type CodeOwnershipResult =
-  | { kind: "owner"; taskId: string }
+  | { kind: "owner"; taskId: string; pushOwner?: ForgePushOwnerProof }
   | { kind: "none" }
   | { kind: "ambiguous"; reason: "ambiguous_owner" }
   | { kind: "stale"; reason: CodeOwnershipStaleReason };
@@ -201,14 +205,20 @@ export async function resolveCodeOwnership(
     )
     .orderBy(asc(gitPushRequests.createdAt), asc(gitPushRequests.id));
   const pushes = pushRows.filter(
-    ({ push, pin }) =>
+    ({ push, pin, task }) =>
       (!input.remoteMode ||
-        (matchesPin(pin, input) && repositoryOrigin(push.repoUrl) === pin?.origin)) &&
+        (matchesPin(pin, input) &&
+          push.projectId === task.projectId &&
+          repositoryOrigin(push.repoUrl) === pin?.origin)) &&
       repositoryHost(push.repoUrl) === input.host &&
       (push.forgeRepoId === input.repoId ||
         repositoryIdentityKey(push.repoUrl, input.provider) === repository) &&
       push.headSha,
   );
+  const requireRemotePush =
+    input.remoteMode === true &&
+    (input.requireConfirmedPush === true ||
+      (input.pullRequestNumber !== undefined && !input.headSha && !input.branch));
   const repositoryUrlsByTask = new Map<string, Set<string>>();
   for (const { push } of pushes) {
     if (push.forgeRepoId !== input.repoId) continue;
@@ -220,6 +230,7 @@ export async function resolveCodeOwnership(
   const latestByOwnerBranch = new Map<string, typeof gitPushRequests.$inferSelect>();
   for (const { push, task } of pushes)
     latestByOwnerBranch.set(JSON.stringify([task.id, push.branch]), push);
+  const confirmedByOwner = new Map<string, ForgePushOwnerProof>();
   const candidates = new Map<
     string,
     { stale?: CodeOwnershipStaleReason; observationChanged?: boolean }
@@ -227,7 +238,9 @@ export async function resolveCodeOwnership(
   const sha = input.headSha?.toLowerCase();
   const liveHeadMismatch =
     input.livePullRequestHead !== undefined &&
-    input.livePullRequestHead.headSha.toLowerCase() !== sha;
+    (input.livePullRequestHead.headSha.toLowerCase() !== sha ||
+      (input.pullRequestNumber !== undefined &&
+        input.livePullRequestHead.prNumber !== input.pullRequestNumber));
   for (const { push, task } of pushes) {
     if (
       (input.branch && push.branch !== input.branch) ||
@@ -255,13 +268,40 @@ export async function resolveCodeOwnership(
       });
       continue;
     }
+    const target = task.codeTarget;
+    if (
+      input.remoteMode &&
+      target &&
+      (target.branch !== latest.branch ||
+        !matchesPin(
+          {
+            gitProvider: target.repository.provider,
+            forgeRepoId: target.repository.forgeRepoId,
+            origin: repositoryOrigin(target.repository.repoUrl) ?? "",
+          },
+          input,
+        ))
+    ) {
+      candidates.set(task.id, { stale: "stale_repository" });
+      continue;
+    }
     const staleEpoch =
-      (latest.codeTargetEpoch !== null && latest.codeTargetEpoch !== task.codeTargetEpoch) ||
+      (latest.codeTargetEpoch === null
+        ? input.remoteMode === true && target !== null
+        : latest.codeTargetEpoch !== task.codeTargetEpoch) ||
       (input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== task.codeTargetEpoch);
     const staleHead = liveHeadMismatch || Boolean(sha && latest.headSha?.toLowerCase() !== sha);
     candidates.set(task.id, {
       ...(staleEpoch ? { stale: "stale_epoch" } : staleHead ? { stale: "stale_head" } : {}),
     });
+    if (!staleEpoch && !staleHead && task.remoteId)
+      confirmedByOwner.set(task.id, {
+        taskId: task.id,
+        projectId: task.projectId,
+        remoteId: task.remoteId,
+        pushId: latest.id,
+        codeTargetEpoch: task.codeTargetEpoch,
+      });
   }
   for (const { artifact, task } of relevantArtifacts) {
     if (artifact.type !== "pr") continue;
@@ -286,7 +326,10 @@ export async function resolveCodeOwnership(
       live?.prNumber === artifact.prNumber &&
       artifactHead !== live.headSha.toLowerCase() &&
       (!observed || artifactHead !== (observed.headSha?.toLowerCase() ?? null));
-    // Frozen provider evidence can corroborate heads absent from unc's push history.
+    const missingRequiredPush =
+      requireRemotePush &&
+      (!previous || !latest || (sha !== undefined && latest.headSha?.toLowerCase() !== sha));
+    // Frozen provider evidence may corroborate a lagging projection, not substitute a required push.
     const liveArtifactHead =
       sha !== undefined &&
       input.livePullRequestHead?.prNumber === artifact.prNumber &&
@@ -313,7 +356,8 @@ export async function resolveCodeOwnership(
       (sha !== undefined &&
         (typeof head !== "string" || head.toLowerCase() !== sha) &&
         !liveArtifactHead &&
-        !historicalArtifactHead) ||
+        !historicalArtifactHead &&
+        !(input.awaitLiveHead && !missingRequiredPush)) ||
       (input.branch !== undefined && branch !== input.branch);
 
     const immutableRepository =
@@ -325,7 +369,7 @@ export async function resolveCodeOwnership(
           ? { stale: "owner_repository_unverified" }
           : staleEpoch
             ? { stale: "stale_epoch" }
-            : staleHead
+            : missingRequiredPush || staleHead
               ? { stale: "stale_head" }
               : {}),
       observationChanged: previous?.observationChanged === true || observationChanged,
@@ -367,12 +411,26 @@ export async function resolveCodeOwnership(
       owner.taskId,
       input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== owner.epoch
         ? { stale: "stale_epoch" }
-        : {},
+        : requireRemotePush
+          ? (candidates.get(owner.taskId) ?? { stale: "stale_head" })
+          : {},
     );
   if (candidates.size > 1) return { kind: "ambiguous", reason: "ambiguous_owner" };
   const selected = [...candidates.entries()][0];
   if (!selected) return { kind: "none" };
   if (selected[1].stale) return { kind: "stale", reason: selected[1].stale };
+  const pushOwner = confirmedByOwner.get(selected[0]);
+  const expected = input.expectedPushOwner;
+  if (
+    expected &&
+    (!pushOwner ||
+      expected.taskId !== pushOwner.taskId ||
+      expected.projectId !== pushOwner.projectId ||
+      expected.remoteId !== pushOwner.remoteId ||
+      expected.pushId !== pushOwner.pushId ||
+      expected.codeTargetEpoch !== pushOwner.codeTargetEpoch)
+  )
+    return { kind: "stale", reason: "stale_head" };
   if (selected[1].observationChanged) throw new CodeOwnershipObservationChanged();
   if ((input.runId || input.jobId) && !recordTaskIds.has(selected[0])) {
     const runs = relevantArtifacts
@@ -400,7 +458,11 @@ export async function resolveCodeOwnership(
     );
     if (!matches) return { kind: "stale", reason: "stale_run" };
   }
-  return { kind: "owner", taskId: selected[0] };
+  return {
+    kind: "owner",
+    taskId: selected[0],
+    ...(input.capturePushOwner && pushOwner ? { pushOwner } : {}),
+  };
 }
 
 export function codeOwnershipFollowUpOwner(
