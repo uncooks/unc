@@ -2740,7 +2740,8 @@ describe("sweepWorktrees: branch prune", () => {
         repos: [{ repoUrl: PROJECT_REPO_URL, keepBranches: ["live/coordinator", "live/worker"] }],
       });
       expect(call?.[2]).toBe(PRUNE_BRANCHES_ACK_TIMEOUT_MS);
-      expect(call?.[7]).toBe(PRUNE_BRANCHES_CAPABILITY);
+      // The command type alone makes sendRuntimeCommand require the capability.
+      expect(call).toHaveLength(7);
       expect(info.mock.calls.map(([msg]) => String(msg))).toContainEqual(
         expect.stringContaining("7 branch(es) pruned with 2 failed and 1 repo(s) skipped"),
       );

@@ -190,7 +190,6 @@ export async function pruneRuntimeBranches(
       undefined,
       undefined,
       options.dispatchFence,
-      PRUNE_BRANCHES_CAPABILITY,
     );
   } catch (err) {
     if (!(err instanceof CommandNotDispatchedError)) throw err;
