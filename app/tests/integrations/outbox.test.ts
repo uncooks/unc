@@ -5256,115 +5256,170 @@ describe("forge receipt-bearing outbound handlers", () => {
     });
   }
 
-  it("does not dispatch or reconcile staged remote sends through scalar Forge on activation or disconnect", async () => {
-    const repoUrl = coordinates.authority.repository.url;
-    const origin = new URL(repoUrl).origin;
-    const remote = await db.transaction((tx) =>
-      insertProjectRemote(tx, {
+  it.each(["disconnect", "revoke"] as const)(
+    "fences persisted staged remote sends after %s without scalar dispatch or reconciliation",
+    async (mode) => {
+      const repoUrl = coordinates.authority.repository.url;
+      const origin = new URL(repoUrl).origin;
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          repoUrl,
+          name: "staged",
+          gitProvider: "github",
+          origin,
+          state: "attached",
+          forgeRepoId: coordinates.repoId,
+          defaultBranch: "main",
+        }),
+      );
+      const integrationId = crypto.randomUUID();
+      await db.insert(accountIntegrations).values({
+        id: integrationId,
         accountId: s.accountId,
-        projectId: s.projectId,
-        repoUrl,
-        name: "staged",
-        gitProvider: "github",
-        origin,
-        state: "attached",
-        forgeRepoId: coordinates.repoId,
-        defaultBranch: "main",
-      }),
-    );
-    const integrationId = crypto.randomUUID();
-    await db.insert(accountIntegrations).values({
-      id: integrationId,
-      accountId: s.accountId,
-      provider: "github_app",
-      externalId: "424242",
-      displayName: "Staged Forge",
-      accessMode: "all_projects",
-      coverage: [
-        { repoId: coordinates.repoId, fullName: coordinates.repoPath, key: coordinates.repoPath },
-      ],
-      config: {
-        targetLogin: "acme",
-        targetType: "Organization",
-        repositorySelection: "all",
-        boundByUserId: null,
-        suspendedAt: null,
-        coverageSyncedAt: null,
-        capabilities: {
-          checkedAt: new Date().toISOString(),
-          events: null,
-          appPermissions: null,
-          permissions: { contents: "write", workflows: "write", metadata: "read" },
+        provider: "github_app",
+        externalId: "424242",
+        displayName: "Staged Forge",
+        accessMode: "all_projects",
+        coverage: [
+          { repoId: coordinates.repoId, fullName: coordinates.repoPath, key: coordinates.repoPath },
+        ],
+        config: {
+          targetLogin: "acme",
+          targetType: "Organization",
+          repositorySelection: "all",
+          boundByUserId: null,
+          suspendedAt: null,
+          coverageSyncedAt: null,
+          capabilities: {
+            checkedAt: new Date().toISOString(),
+            events: null,
+            appPermissions: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+          },
         },
-      },
-    });
-    const authority = required(
-      await prepareForgeRemoteAuthority(db, {
-        accountId: s.accountId,
-        projectId: s.projectId,
-        remoteId: remote.id,
-      }),
-    );
-    const connectionKey = forgeConnectionKey("github", authority.config);
-    await db
-      .update(projectGitRemotes)
-      .set({
-        forgeAutomation: {
+      });
+      const authority = required(
+        await prepareForgeRemoteAuthority(db, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          remoteId: remote.id,
+        }),
+      );
+      const connectionKey = forgeConnectionKey("github", authority.config);
+      await db
+        .update(projectGitRemotes)
+        .set({
+          forgeAutomation: {
+            provider: "github",
+            host: coordinates.host,
+            repositoryId: coordinates.repoId,
+            connectionKey,
+            runtimeId: null,
+            implementWorkflowId: "code",
+            converseWorkflowId: "conversation",
+            runAsUserId: "member",
+          },
+        })
+        .where(eq(projectGitRemotes.id, remote.id));
+      const stagedCoordinates = { ...coordinates, connectionKey, authority };
+      const value = await operation();
+      const op = {
+        ...value.op,
+        destination: {
+          ...value.op.destination,
+          coordinates: stagedCoordinates,
+          connection: { ...value.op.destination.connection, connectionKey },
+        },
+      };
+      const staged = {
+        op,
+        input: {
+          ...value.input,
+          outboxRow: op,
+          channelRow: { ...value.input.channelRow, coordinates: stagedCoordinates },
+        },
+      };
+      await expect(
+        createForgeSendPreparer(factory)(db, staged.input, { signal }),
+      ).resolves.toMatchObject({
+        refused: "remote_forge_send_unsupported",
+      });
+      await expect(send(staged)).resolves.toMatchObject({
+        rejected: true,
+        code: "remote_forge_send_unsupported",
+      });
+      expect(checkpoint).toBeNull();
+      const wrongCoordinates = { ...stagedCoordinates, repoId: "8" };
+      await expect(
+        createForgeSendPreparer(factory)(
+          db,
+          {
+            ...staged.input,
+            channelRow: { ...staged.input.channelRow, coordinates: wrongCoordinates },
+            outboxRow: { ...op, destination: { ...op.destination, coordinates: wrongCoordinates } },
+          },
+          { signal },
+        ),
+      ).resolves.toMatchObject({ refused: "destination_unauthorized" });
+
+      ensureRoutingProviders();
+      const spec = required(getIntegrationProvider("github").channelKinds?.pr_comment?.outbound);
+      const prepare = vi
+        .spyOn(spec, "prepareSend")
+        .mockImplementation(createForgeSendPreparer(factory));
+      await db.delete(integrationOutbox).where(eq(integrationOutbox.id, op.id));
+      await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
+      await db
+        .update(taskChannels)
+        .set({
           provider: "github",
-          host: coordinates.host,
-          repositoryId: coordinates.repoId,
-          connectionKey,
-          runtimeId: null,
-          implementWorkflowId: "code",
-          converseWorkflowId: "conversation",
-          runAsUserId: "member",
-        },
-      })
-      .where(eq(projectGitRemotes.id, remote.id));
-    const stagedCoordinates = { ...coordinates, connectionKey, authority };
-    const value = await operation();
-    const op = {
-      ...value.op,
-      destination: {
-        ...value.op.destination,
-        coordinates: stagedCoordinates,
-        connection: { ...value.op.destination.connection, connectionKey },
-      },
-    };
-    const staged = {
-      op,
-      input: {
-        ...value.input,
-        outboxRow: op,
-        channelRow: { ...value.input.channelRow, coordinates: stagedCoordinates },
-      },
-    };
-    await expect(
-      createForgeSendPreparer(factory)(db, staged.input, { signal }),
-    ).resolves.toMatchObject({
-      refused: "remote_forge_send_unsupported",
-    });
-    await expect(send(staged)).resolves.toMatchObject({
-      rejected: true,
-      code: "remote_forge_send_unsupported",
-    });
-    expect(checkpoint).toBeNull();
-    await db
-      .update(projectGitRemotes)
-      .set({
-        forgeAutomation: null,
-        forgeAutomationEpoch: crypto.randomUUID(),
-      })
-      .where(eq(projectGitRemotes.id, remote.id));
-    await expect(send(staged)).resolves.toMatchObject({
-      rejected: true,
-      code: "destination_access_revoked",
-    });
-    checkpoint = { original: "evidence" };
-    await expect(reconcile(staged)).resolves.toEqual({ unknown: true });
-    expect(checkpoint).toEqual({ original: "evidence" });
-    expect(factory).not.toHaveBeenCalled();
-  });
+          kind: "pr_comment",
+          coordinates: stagedCoordinates,
+          accessRevision: authority.anchor.accessRevision,
+          bindingRevision: authority.anchor.lifecycleRevision,
+        })
+        .where(eq(taskChannels.id, channelId));
+      const queued = await post("persisted staged post");
+      expect(await row(queued.id)).toMatchObject({
+        status: "pending",
+        destination: { coordinates: stagedCoordinates },
+      });
+      if (mode === "disconnect")
+        await db
+          .update(projectGitRemotes)
+          .set({
+            forgeAutomation: null,
+            forgeAutomationEpoch: crypto.randomUUID(),
+          })
+          .where(eq(projectGitRemotes.id, remote.id));
+      else
+        await db
+          .update(accountIntegrations)
+          .set({
+            accessMode: "selected_projects",
+            accessRevision: authority.anchor.accessRevision + 1,
+          })
+          .where(eq(accountIntegrations.id, integrationId));
+      await dispatch();
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(await row(queued.id)).toMatchObject({
+        status: "failed",
+        lastErrorCode: "destination_access_revoked",
+        sentAt: null,
+        providerCheckpoint: null,
+      });
+      await expect(send(staged)).resolves.toMatchObject({
+        rejected: true,
+        code: "destination_access_revoked",
+      });
+      checkpoint = { original: "evidence" };
+      await expect(reconcile(staged)).resolves.toEqual({ unknown: true });
+      expect(checkpoint).toEqual({ original: "evidence" });
+      expect(factory).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [false, false, false],
