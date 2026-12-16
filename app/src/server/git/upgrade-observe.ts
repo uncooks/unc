@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { hashTaskStatePayload as hash } from "@/server/task-state/payload-hash";
 import { accountIntegrations, secrets, accountKeys } from "@/server/db/schema";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import {
   githubAppInstallationConfigSchema,
   gitlabBotConfigSchema,
@@ -405,9 +406,9 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
     }
     if (
       auth.provider === "gitlab_bot" &&
-      (error instanceof RuntimeRequiredError ||
-        (error instanceof GitProviderError && !error.wireProvider)) &&
-      error.mutationUnsent
+      (error instanceof UnsentDispatchContentionError ||
+        (error instanceof RuntimeRequiredError && error.mutationUnsent) ||
+        (error instanceof GitProviderError && !error.wireProvider && error.mutationUnsent))
     )
       accounted = true;
   }

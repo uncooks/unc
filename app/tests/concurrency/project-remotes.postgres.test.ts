@@ -4388,7 +4388,15 @@ describePostgres("project remote storage", () => {
     120000,
   );
 
-  async function automaticReconnect(stall?: "checkpoint" | "gitlabBotCoverage" | "branch_rules") {
+  it.each(["contention", "lost ACK"] as const)(
+    "accounts for an automatic GitLab inventory across replica %s",
+    (failure) => automaticReconnect(failure),
+    120000,
+  );
+
+  async function automaticReconnect(
+    stall?: "checkpoint" | "gitlabBotCoverage" | "branch_rules" | "contention" | "lost ACK",
+  ) {
     const { db } = first;
     const origin = "http://forge.example:444";
     const repoUrl = origin + "/Team/Repo.git";
@@ -4463,24 +4471,46 @@ describePostgres("project remote storage", () => {
         .mockImplementation(() => Promise.resolve(now));
       const blocker = await env.session("socket-blocker");
       let blocked = false;
-      const target = stall === "checkpoint" ? "gitlabBotCoverage" : stall;
-      const replica = await activationReplica({}, undefined, effective, async (op, dispatch) => {
-        if (blocked || op.type !== target) return dispatch();
-        const { operation } = await blocker.db.transaction(async (tx) => {
-          if (stall === "checkpoint") await serializeUpgrade(tx);
-          else
-            await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
-          const operation = dispatch();
-          const pids = await env.waitUntilBlocked(first, { operation });
-          blocked = pids.includes(blocker.pid);
-          now = startAt + 120000;
-          return { operation };
-        });
-        await operation;
-      });
+      const target = stall === "checkpoint" || stall === "contention" ? "gitlabBotCoverage" : stall;
+      const replica = await activationReplica(
+        {},
+        stall === "lost ACK" ? "dropped reply" : undefined,
+        effective,
+        async (op, dispatch) => {
+          if (blocked || op.type !== target) return dispatch();
+          if (stall === "contention") {
+            return blocker.db.transaction(async (tx) => {
+              await tx.execute(sql`lock table project_git_remotes in share update exclusive mode`);
+              blocked = true;
+              await dispatch();
+            });
+          }
+          const { operation } = await blocker.db.transaction(async (tx) => {
+            if (stall === "checkpoint") await serializeUpgrade(tx);
+            else
+              await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
+            const operation = dispatch();
+            const pids = await env.waitUntilBlocked(first, { operation });
+            blocked = pids.includes(blocker.pid);
+            now = startAt + 120000;
+            return { operation };
+          });
+          await operation;
+        },
+      );
       try {
         replica.setRule(false);
         await replica.scan(start);
+        if (stall === "lost ACK") {
+          expect(replica.ops.map((o) => o.type)).toEqual([
+            "gitlabBotIdentity",
+            "gitlabBotCoverage",
+          ]);
+          const held = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(held.scans[0]?.unknown).toContain(sibling.id);
+          expect(await proof()).toBeNull();
+          return;
+        }
         if (stall) {
           expect(blocked).toBe(true);
           expect(replica.ops.map((o) => o.type)).toEqual(
