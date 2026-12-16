@@ -557,7 +557,15 @@ export function usePopupCover({
   return {
     open,
     positionerRef: setPositioner,
-    positionerProps: showsTwin ? { "data-slot": "popup-cover-positioner" } : {},
+    // The ornament and twin sit in positioner-local coordinates, placed a
+    // frame after the positioner moves and left in place while it closes. An
+    // `absolute` positioner lets a stale one overflow the document, which
+    // widens a phone's layout viewport and shifts the page. A `fixed` one
+    // whose containing block is the viewport (portalled outside any
+    // transformed ancestor) does not add to the document's overflow.
+    positionerProps: showsTwin
+      ? { "data-slot": "popup-cover-positioner", positionMethod: "fixed" as const }
+      : {},
     popupRef,
     popupProps: {
       "data-cover-twin": showsTwin ? "" : undefined,

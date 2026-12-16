@@ -44,7 +44,7 @@ export function CopyableRef({
   value: string;
   display?: string;
   href?: string;
-  linkProps?: Omit<ComponentProps<"a">, "href" | "children">;
+  linkProps?: Omit<ComponentProps<"a">, "href" | "children"> & { "data-testid"?: string };
   copyLabel?: string;
   className?: string;
 }) {

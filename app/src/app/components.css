@@ -3185,6 +3185,11 @@ a.chat-child-transition:hover strong {
     min-width: 0;
     padding-left: 8px;
   }
+  /* A control that has nothing to offer right now (a scope switcher with one
+     scope) renders nothing; its slot must not keep its padding. */
+  .ref-header-view:empty {
+    display: none;
+  }
   .ref-header-cluster {
     grid-area: cluster;
     display: flex;

@@ -1,14 +1,13 @@
 "use client";
 import { PendingIcon } from "@/components/ui/pending-icon";
-import { Check } from "lucide-react";
+import { Check, RotateCcw } from "lucide-react";
 
 import { errorText } from "@/lib/error-text";
 import { useState, type CSSProperties } from "react";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
 import { trpc } from "@/components/providers";
-import { CopyableRef } from "@/components/copyable-ref";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -64,7 +63,8 @@ function WireframeEditorSession({
   const root = node(history.present.elements, ROOT_ID);
   const size = {
     "--wireframe-dialog-width": `${String(Math.max(800, root.w + 448))}px`,
-    "--wireframe-dialog-height": `${String(Math.max(480, root.h + 200))}px`,
+    // The header is a strip plus the title and ref line: ~110px of chrome.
+    "--wireframe-dialog-height": `${String(Math.max(480, root.h + 260))}px`,
   } as CSSProperties;
 
   async function save() {
@@ -147,33 +147,35 @@ function WireframeEditorSession({
     else close();
   }
 
-  const status = error ? (
-    <span className="text-[var(--tone-error)]">{error}</span>
-  ) : baseRef ? (
-    <CopyableRef value={baseRef} />
-  ) : null;
-
   return (
     <>
       <Dialog
         open
         onOpenChange={(next) => {
+          // The header's X lands here too: unsaved changes ask first.
           if (!next) requestClose();
         }}
       >
         <DialogContent
           data-testid="wireframe-editor"
+          showCloseButton={false}
           style={size}
           className="flex h-[100svh] max-h-[100svh] w-full max-w-full flex-col gap-0 overflow-hidden rounded-none p-0 sm:h-[min(var(--wireframe-dialog-height),calc(100svh-2rem))] sm:w-[min(var(--wireframe-dialog-width),calc(100vw-2rem))] sm:max-w-none sm:rounded-[var(--radius-12)]"
         >
           <WireframeEditor
             state={state}
-            status={status}
-            toolbarActions={
+            // A failed save takes the ref's place: it is what needs reading.
+            refValue={error ? null : baseRef}
+            facts={
               <>
+                {error ? (
+                  <span role="alert" className="text-[var(--tone-error)]">
+                    {error}
+                  </span>
+                ) : null}
                 {dirty ? (
                   <span
-                    className="mr-2.5 inline-flex shrink-0 items-center gap-1.5 text-12 text-t3"
+                    className="inline-flex shrink-0 items-center gap-1.5"
                     data-testid="wireframe-unsaved"
                   >
                     <span
@@ -183,20 +185,26 @@ function WireframeEditorSession({
                     Unsaved
                   </span>
                 ) : null}
-                {conflict && (
-                  <Button
-                    variant="outline"
-                    size="sm"
+              </>
+            }
+            actions={
+              <>
+                {conflict ? (
+                  <RefHeaderAction
+                    label="Load latest revision"
+                    icon={<RotateCcw className="size-3.5" aria-hidden="true" />}
                     disabled={pending}
                     onClick={() => void loadLatest()}
-                  >
-                    Load latest revision
-                  </Button>
-                )}
-                <Button size="sm" disabled={pending} onClick={() => void save()}>
-                  <PendingIcon pending={pending} icon={Check} />
-                  {attach ? "Save and attach" : "Save"}
-                </Button>
+                  />
+                ) : null}
+                <RefHeaderAction
+                  label={attach ? "Save and attach" : "Save"}
+                  icon={<PendingIcon pending={pending} icon={Check} className="size-3.5" />}
+                  labelled
+                  variant="primary"
+                  disabled={pending}
+                  onClick={() => void save()}
+                />
               </>
             }
           />
@@ -255,12 +263,22 @@ export function WireframeDialog({
   if (initialRef && !initial.data) {
     return (
       <Dialog open onOpenChange={onOpenChange}>
-        <DialogContent className="flex flex-col gap-3">
-          <DialogTitle>Wireframe</DialogTitle>
-          {initial.isError ? (
-            <p className="text-sm text-[var(--tone-error)]">{initial.error.message}</p>
-          ) : (
-            <SkeletonStatus>
+        <DialogContent className="flex flex-col gap-0 p-0" showCloseButton={false}>
+          <RefHeader
+            surface="dialog"
+            kind="wireframe"
+            kindLabel="Wireframe"
+            refValue={initialRef}
+            description={
+              initial.isError ? (
+                <span role="alert" className="text-[var(--tone-error)]">
+                  {initial.error.message}
+                </span>
+              ) : undefined
+            }
+          />
+          {initial.isError ? null : (
+            <SkeletonStatus className="p-4">
               <Skeleton className="h-48 w-full" />
             </SkeletonStatus>
           )}
