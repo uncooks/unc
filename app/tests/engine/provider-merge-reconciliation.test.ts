@@ -26,6 +26,7 @@ import {
 import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
@@ -248,7 +249,10 @@ async function seedPublishedResult(
     taskSlug: `receipt-result-${String(n)}`,
     coordinatorState: "working",
   });
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
+  await seedVerifiedGitCoordinator(db, seeded, {
+    ...FIXTURE_GIT_ROUTE,
+    verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+  });
   await updateTaskPolicy(db, seeded.taskId, {
     deliveryCode: "required",
     resultRequirement: "required",
@@ -259,20 +263,7 @@ async function seedPublishedResult(
   const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
   await db
     .update(agents)
-    .set({
-      runtimeId: runtime.runtimeId,
-      branchName: branch,
-      executionRepo: {
-        kind: "git",
-        projectId: seeded.projectId,
-        repoUrl: "https://github.com/o/r",
-        effectiveRepoUrl: "https://github.com/o/r",
-        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
-        gitProvider: "github",
-        defaultBranch: "main",
-        readOnly: false,
-      },
-    })
+    .set({ runtimeId: runtime.runtimeId, branchName: branch })
     .where(eq(agents.id, seeded.coordinator.id));
   await db.insert(artifacts).values({
     id: ulid(),
