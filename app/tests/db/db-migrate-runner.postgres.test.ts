@@ -696,17 +696,20 @@ describePostgres("migration runner", () => {
     const { id: accountId } = await seedAccount(db, { slug: "native" });
     const old = "2025-01-01T00:00:00Z";
     const permissions = { contents: "write", workflows: "write", metadata: "read" };
-    for (const id of ["bot", "denied", "app", "revoked", "refused", "blocked"]) {
+    const fresh = new Date(await db.transaction(observerClock)).toISOString();
+    const repos = {
+      bot: "40",
+      denied: "40",
+      app: "42",
+      revoked: "43",
+      refused: "44",
+      blocked: "45",
+      readonly: "46",
+      fresh: "47",
+      missing: "48",
+    };
+    for (const [id, repoId] of Object.entries(repos)) {
       const bot = id === "bot" || id === "denied";
-      const repoId = bot
-        ? "40"
-        : id === "app"
-          ? "42"
-          : id === "revoked"
-            ? "43"
-            : id === "refused"
-              ? "44"
-              : "45";
       await db.insert(projects).values({
         id,
         slug: id,
@@ -743,7 +746,19 @@ describePostgres("migration runner", () => {
             suspendedAt: null,
             boundByUserId: null,
             coverageSyncedAt: old,
-            capabilities: { checkedAt: old, events: null, appPermissions: null, permissions },
+            capabilities:
+              id === "missing"
+                ? undefined
+                : {
+                    checkedAt: old,
+                    permissionsCheckedAt: id === "readonly" || id === "fresh" ? fresh : old,
+                    events: null,
+                    appPermissions: null,
+                    permissions:
+                      id === "readonly" || id === "app"
+                        ? { ...permissions, contents: "read" }
+                        : permissions,
+                  },
           },
           coverage: [{ repoId, fullName: "team/" + id, key: "team/" + id }],
         });
@@ -755,7 +770,7 @@ describePostgres("migration runner", () => {
           "select id,config,coverage,health_error from account_integrations order by id",
         )
       ).rows;
-    for (const projectId of ["app", "revoked"])
+    for (const projectId of ["app", "revoked", "readonly"])
       await seedProjectGitToken(db, { accountId, projectId });
     const slots = async () =>
       (
@@ -767,6 +782,18 @@ describePostgres("migration runner", () => {
     const before = await shared();
     expect(await cli().done).toMatchObject({ code: 0 });
     const receipt = await checkUpgrade(db);
+    const checkHeld = async () => {
+      expect(
+        (
+          await client.query(`select p.git_upgrade->>'status' status, p.git_upgrade->'source' source,
+        r.state,r.is_default from projects p join project_git_remotes r on r.project_id=p.id
+        where p.id='readonly'`)
+        ).rows,
+      ).toEqual([{ status: "unavailable", source: null, state: "quarantined", is_default: false }]);
+    };
+    await checkHeld();
+    expect(await cli().done).toMatchObject({ code: 0 });
+    await checkHeld();
     setTestDb(db);
     try {
       vi.spyOn(maintenance, "upgradeRun").mockReturnValue(receipt.run);
@@ -828,14 +855,21 @@ describePostgres("migration runner", () => {
       const frozen = await readApp();
       const source = frozen?.source;
       expect(source).toMatchObject({ kind: "github_app", id: "app" });
+      let throttleProbe = true;
       const appRead = vi
         .spyOn(RuntimeGitProvider.prototype, "verifySavedApp")
-        .mockRejectedValueOnce(new GitProviderRateLimitedError("throttled", 403))
-        .mockResolvedValue({
-          gitProvider: "github",
-          repoUrl: "https://github.com/team/app",
-          repoId: "42",
-          defaultBranch: "main",
+        .mockImplementation((repoId) => {
+          if (repoId === "42" && throttleProbe) {
+            throttleProbe = false;
+            return Promise.reject(new GitProviderRateLimitedError("throttled", 403));
+          }
+          const project = Object.entries(repos).find(([, id]) => id === repoId)?.[0];
+          return Promise.resolve({
+            gitProvider: "github" as const,
+            repoUrl: "https://github.com/team/" + String(project),
+            repoId,
+            defaultBranch: "main",
+          });
         });
       const botRead = vi
         .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
@@ -898,7 +932,7 @@ describePostgres("migration runner", () => {
             await pool.end();
           }
           expect(sends).toHaveLength(count);
-          expect(appRead).not.toHaveBeenCalled();
+          expect(appRead.mock.calls.map(([id]) => id).sort()).toEqual(["47", "48"]);
           await expireWait();
         }
       }
@@ -911,7 +945,7 @@ describePostgres("migration runner", () => {
       expect(limitedRead?.mint).toBeUndefined();
       expect(limitedRead?.attempt).toBeUndefined();
       await verifyUpgradeConnections(db);
-      expect(appRead.mock.calls).toEqual([["42"]]);
+      expect(appRead.mock.calls.map(([id]) => id).sort()).toEqual(["42", "47", "48"]);
       await expireWait();
       await verifyUpgradeConnections(db);
       const states = await db.select().from(projects).orderBy(projects.id);
@@ -926,6 +960,9 @@ describePostgres("migration runner", () => {
         ["blocked", "denied"],
         ["bot", "verified"],
         ["denied", "unavailable"],
+        ["fresh", "verified"],
+        ["missing", "verified"],
+        ["readonly", "unavailable"],
         ["refused", "denied"],
         ["revoked", "denied"],
       ]);
@@ -942,7 +979,13 @@ describePostgres("migration runner", () => {
       expect(states[2]?.webhookBotDenied).toMatchObject({
         integrationId: "bot-901-gitlab.example",
       });
-      expect(appRead.mock.calls).toEqual([["42"], ["42"]]);
+      expect(appRead.mock.calls.map(([id]) => id).sort()).toEqual(["42", "42", "47", "48"]);
+      expect(sends.filter((s) => /:(46|47|48)$/.test(s)).sort()).toEqual([
+        "GET:48",
+        "POST:47",
+        "POST:48",
+      ]);
+      await checkHeld();
       expect(botRead).toHaveBeenCalledTimes(1);
       expect(await shared()).toEqual(before);
       expect((await client.query("select * from github_app_installation_reconciles")).rows).toEqual(

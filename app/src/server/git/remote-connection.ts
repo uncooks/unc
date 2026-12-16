@@ -215,10 +215,10 @@ function eligible(
   let envelope: SealedEnvelope | null = null;
   if (kind === "github_app") {
     const config = githubAppInstallationConfigSchema.safeParse(row.config);
+    if (!config.success) return null;
+    const permissions = freshInstallationPermissions(config.data.capabilities, row.nowMs);
     if (
-      !config.success ||
-      (!upgradeRead &&
-        !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs))) ||
+      (permissions === null ? !upgradeRead : !hasPushPermissions(permissions)) ||
       !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||

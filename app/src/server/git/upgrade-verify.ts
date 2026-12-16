@@ -15,6 +15,7 @@ import { createGitProviderForSnapshot } from "./provider";
 import { getForgeTokenMinter } from "./forge-token-minter";
 import { GithubAppApiError } from "./github-app/client";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
+import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import {
   earliestPatExpiry,
@@ -105,21 +106,23 @@ async function observe(
       await lockedAttempt(tx, scope);
       send();
     });
-  const live = await getForgeTokenMinter().getInstallation(
-    Number(anchor.installationId),
-    undefined,
-    mintFence,
-  );
-  if (
-    !live ||
-    String(live.id) !== anchor.installationId ||
-    live.targetLogin !== config.targetLogin ||
-    live.targetType !== config.targetType ||
-    live.suspendedAt !== null ||
-    live.suspensionExplicit === false ||
-    !hasPushPermissions(live.permissions)
-  )
-    return { status: "denied" };
+  if (freshInstallationPermissions(config.capabilities, at) === null) {
+    const live = await getForgeTokenMinter().getInstallation(
+      Number(anchor.installationId),
+      undefined,
+      mintFence,
+    );
+    if (
+      !live ||
+      String(live.id) !== anchor.installationId ||
+      live.targetLogin !== config.targetLogin ||
+      live.targetType !== config.targetType ||
+      live.suspendedAt !== null ||
+      live.suspensionExplicit === false ||
+      !hasPushPermissions(live.permissions)
+    )
+      return { status: "denied" };
+  }
   const credential = await githubAppCoverageSource.issueCredential(db, candidate, {
     op: "push",
     operation: "push",
