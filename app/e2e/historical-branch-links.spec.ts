@@ -775,10 +775,16 @@ test.describe("historical branch links — desktop lifecycle", () => {
       forge,
       sidebarBranch(page),
       async () => {
-        await page.context().clearCookies();
-        // Any RPC now answers UNAUTHORIZED.
         await page.getByRole("button", { name: "Git actions" }).click();
-        await page.getByRole("menuitem", { name: "Fetch" }).click();
+        const fetchItem = page.getByRole("menuitem", { name: "Fetch" });
+        await expect(fetchItem).toBeEnabled();
+        await page.context().clearCookies();
+        // Any RPC now answers UNAUTHORIZED. A background request may get there
+        // first and start the held sign-in navigation, so the click must not
+        // wait for the page to settle.
+        await fetchItem.evaluate((control) => {
+          if (control instanceof HTMLElement) control.click();
+        });
         await expect.poll(() => loginRequested).toBe(true);
       },
       false,
