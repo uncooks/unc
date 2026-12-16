@@ -379,6 +379,334 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await sync).toMatchObject({ kind: "synced" });
   });
 
+  const removeIssuer = "DELETE FROM instance_settings WHERE key='github_app'";
+  const lookup = "/app/installations/42";
+  const mandatoryCauses = () =>
+    keeper.query(
+      "SELECT work_kind, failure_count, episode, http_status, blocked_at IS NOT NULL AS blocked FROM external_failure_causes WHERE work_kind IN ('github_app_installation:getInstallation','github_app_installation:listRepositories') ORDER BY work_kind",
+    );
+  const metadata = () =>
+    Response.json({
+      id: FAKE_GITHUB_APP_CREDENTIALS.appId,
+      slug: "unc-test",
+      name: "unc",
+      html_url: "https://github.com/apps/unc-test",
+      owner: null,
+      permissions: {},
+      events: ["push"],
+    });
+  async function storedInstallation() {
+    github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+    await bindSeed();
+    vi.unstubAllEnvs();
+    const app = FAKE_GITHUB_APP_CREDENTIALS;
+    const value = {
+      ...fakeStoredGithubApp("gh-user"),
+      clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+      privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+    };
+    const restore = () => db(keeper).insert(instanceSettings).values({ key: "github_app", value });
+    await restore();
+    github.deps.minter = new InAppForgeTokenMinter({
+      db: db(first),
+      fetch: github.fetch,
+      apiOrigin: FAKE_GITHUB_API,
+    });
+    return restore;
+  }
+
+  async function inline(id: string, connection = db(first)) {
+    const claim = await claimWebhookDelivery(db(keeper), incoming(id, lifecycle("added").sha));
+    if (claim.kind !== "claimed") throw new Error("expected a claim");
+    return processInstallationDelivery(connection, {
+      claim,
+      installationId: 42,
+      event: "installation",
+      github: github.deps,
+    });
+  }
+
+  async function seedLookupFailure() {
+    github.setIntercept(({ path }) =>
+      path === lookup ? new Response("{}", { status: 503 }) : undefined,
+    );
+    expect(await inline("seed")).toBe("failed");
+    expect(await mandatoryCauses()).toMatchObject([
+      { failure_count: 1, episode: 0, http_status: 503 },
+    ]);
+    github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+  }
+
+  async function scheduled(now = new Date(Date.now() + 300_000)) {
+    const job = createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
+    const [item] = await job.claim(db(first), { limit: 1, now });
+    if (!item) throw new Error("missing pending installation");
+    const result = await job.run(item);
+    return { result, complete: () => job.complete(item, result) };
+  }
+
+  it.each(["removal", "settlement"])("serializes mandatory denial (%s first)", async (winner) => {
+    const restore = await storedInstallation();
+    github.setIntercept(async ({ path }) => {
+      if (path !== lookup) return undefined;
+      await second.query("BEGIN");
+      await second.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('github_app_installation|42',0))",
+      );
+      if (winner === "removal") await second.query(removeIssuer);
+      return new Response("{}", { status: 403 });
+    });
+    const attempt = inline("denied");
+    const settled = Promise.allSettled([attempt]);
+    let deletion: ReturnType<PostgresSession["query"]> | undefined;
+    try {
+      expect(await env.waitUntilBlocked(first, { operation: attempt })).toContain(second.pid);
+      if (winner === "settlement") {
+        deletion = third.query(removeIssuer);
+        expect(await env.waitUntilBlocked(third, { operation: deletion })).toContain(first.pid);
+      }
+    } finally {
+      await second.query("COMMIT");
+      await settled;
+      await deletion;
+    }
+    expect(await attempt).toBe("failed");
+    if (winner === "settlement") {
+      expect(await mandatoryCauses()).toMatchObject([{ blocked: true, http_status: 403 }]);
+      return;
+    }
+    await restore();
+    github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+    const before = installationFetches();
+    expect(await inline("restored")).toBe("done");
+    expect({
+      causes: await mandatoryCauses(),
+      requests: installationFetches() - before,
+      health: (await installationRow())?.health_error,
+    }).toEqual({ causes: [], requests: 1, health: null });
+  });
+
+  it("preserves a mandatory episode on scheduled issuer conflict", async () => {
+    await storedInstallation();
+    await seedLookupFailure();
+    const before = await mandatoryCauses();
+    github.setIntercept(async ({ path }) => {
+      if (path !== "/app") return undefined;
+      await keeper.query(removeIssuer);
+      return metadata();
+    });
+    const attempt = await scheduled();
+    await attempt.complete();
+    expect(
+      await keeper.query("SELECT retry_last_error FROM github_app_installation_reconciles"),
+    ).toEqual([{ retry_last_error: "sync_conflict" }]);
+    expect(await mandatoryCauses()).toEqual(before);
+  });
+
+  async function demand() {
+    await keeper.query(
+      "UPDATE github_app_installation_reconciles SET generation=generation+1, due_at=now()",
+    );
+  }
+
+  it.each([
+    ["record", "removal"],
+    ["clear", "removal"],
+    ["record", "settlement"],
+    ["clear", "settlement"],
+    ["record", "takeover"],
+  ])("fences scheduled mandatory %s at completion (%s)", async (operation, winner) => {
+    await storedInstallation();
+    if (operation === "clear") await seedLookupFailure();
+    else {
+      await demand();
+      github.setIntercept(({ path }) =>
+        path === lookup ? new Response("{}", { status: 403 }) : undefined,
+      );
+    }
+    const before = await mandatoryCauses();
+    const sends = installationFetches();
+    const attempt = await scheduled();
+    expect(installationFetches() - sends).toBe(1);
+    expect("retryable" in attempt.result).toBe(operation === "record");
+    if (winner === "takeover") {
+      await keeper.query("UPDATE github_app_installation_reconciles SET claim_token='replacement'");
+      await attempt.complete();
+      expect(await mandatoryCauses()).toEqual(before);
+      expect(
+        await keeper.query("SELECT claim_token FROM github_app_installation_reconciles"),
+      ).toEqual([{ claim_token: "replacement" }]);
+    } else if (winner === "removal") {
+      await keeper.query(removeIssuer);
+      await attempt.complete();
+      expect(await mandatoryCauses()).toEqual(before);
+      if (operation === "record")
+        expect(
+          await keeper.query(
+            "SELECT retry_last_error, retry_gave_up_at, retry_first_failed_at, retry_attempts FROM github_app_installation_reconciles",
+          ),
+        ).toEqual([
+          {
+            retry_last_error: "sync_conflict",
+            retry_gave_up_at: null,
+            retry_first_failed_at: null,
+            retry_attempts: 0,
+          },
+        ]);
+    } else {
+      await second.query("BEGIN");
+      await second.query("SELECT id FROM account_integrations FOR UPDATE");
+      const completion = attempt.complete();
+      const settled = Promise.allSettled([completion]);
+      let deletion: ReturnType<PostgresSession["query"]> | undefined;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: completion })).toContain(second.pid);
+        await keeper.query(
+          "SELECT installation_id FROM github_app_installation_reconciles FOR UPDATE NOWAIT",
+        );
+        deletion = third.query(removeIssuer);
+        expect(await env.waitUntilBlocked(third, { operation: deletion })).toContain(first.pid);
+      } finally {
+        await second.query("ROLLBACK");
+        await settled;
+        await deletion;
+      }
+      await completion;
+      expect(await mandatoryCauses()).toMatchObject([
+        operation === "record"
+          ? { blocked: true, http_status: 403 }
+          : { failure_count: 0, episode: 1 },
+      ]);
+    }
+  });
+
+  it.each(["removal", "settlement"])(
+    "fences inline mandatory clear after publication (%s first)",
+    async (winner) => {
+      await storedInstallation();
+      await seedLookupFailure();
+      const before = await mandatoryCauses();
+      const publication = gateBeforeCommit(first, [], "kind");
+      const attempt = inline("clear", publication.db);
+      const settled = Promise.allSettled([attempt]);
+      let deletion: ReturnType<PostgresSession["query"]> | undefined;
+      try {
+        await Promise.race([
+          publication.entered,
+          attempt.then(() => {
+            throw new Error("publication skipped");
+          }),
+        ]);
+        if (winner === "settlement") {
+          await second.query("BEGIN");
+          await second.query("SELECT id FROM external_failure_causes FOR UPDATE");
+          publication.release();
+          expect(await env.waitUntilBlocked(first, { operation: attempt })).toContain(second.pid);
+        }
+        deletion = third.query(removeIssuer);
+        expect(await env.waitUntilBlocked(third, { operation: deletion })).toContain(first.pid);
+      } finally {
+        publication.release();
+        await second.query("ROLLBACK");
+        await deletion;
+        await settled;
+      }
+      expect(await attempt).toBe("done");
+      expect(await mandatoryCauses()).toMatchObject(
+        winner === "removal" ? before : [{ failure_count: 0, episode: 1 }],
+      );
+    },
+  );
+
+  it("rearms missing issuer without exhausting pending reconciliation", async () => {
+    const restore = await storedInstallation();
+    await demand();
+    await keeper.query(removeIssuer);
+    const start = Date.now() + 1000;
+    const sends = installationFetches();
+    for (const now of [start, start + 25 * 3600000]) {
+      const attempt = await scheduled(new Date(now));
+      await attempt.complete();
+      expect(
+        await keeper.query(
+          "SELECT retry_attempts, retry_first_failed_at, retry_gave_up_at, retry_last_error, due_at FROM github_app_installation_reconciles",
+        ),
+      ).toEqual([
+        {
+          retry_attempts: 0,
+          retry_first_failed_at: null,
+          retry_gave_up_at: null,
+          retry_last_error: "sync_conflict",
+          due_at: new Date(now + 60000),
+        },
+      ]);
+    }
+    expect(installationFetches()).toBe(sends);
+    await restore();
+    const retry = await scheduled(new Date(start + 26 * 3600000));
+    await retry.complete();
+    expect(installationFetches()).toBe(sends + 1);
+    expect((await installationRow())?.health_error).toBeNull();
+  });
+
+  it.each(["inline", "scheduled", "metadata"])(
+    "retries %s settlement with one provider send",
+    async (mode) => {
+      await storedInstallation();
+      await keeper.query(`
+      CREATE SEQUENCE fail_once;
+      CREATE FUNCTION retry_once() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('fail_once')=1 THEN RAISE serialization_failure; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER retry_once BEFORE INSERT ON external_failure_causes FOR EACH ROW EXECUTE FUNCTION retry_once();
+    `);
+      const path = mode === "metadata" ? "/app" : lookup;
+      const sends = () => github.requests.filter((request) => request.path === path).length;
+      const before = sends();
+      github.setIntercept((request) =>
+        request.path === path ? new Response("{}", { status: 503 }) : undefined,
+      );
+      if (mode === "scheduled") {
+        await demand();
+        await (await scheduled()).complete();
+      } else expect(await inline("retry")).toBe(mode === "metadata" ? "done" : "failed");
+      expect(sends() - before).toBe(1);
+      expect(await keeper.query("SELECT last_value::int FROM fail_once")).toEqual([
+        { last_value: 2 },
+      ]);
+      expect(await keeper.query("SELECT failure_count FROM external_failure_causes")).toEqual([
+        { failure_count: 1 },
+      ]);
+    },
+  );
+
+  it.each(["partial", "held"])(
+    "keeps authoritative mandatory evidence on %s fetch",
+    async (mode) => {
+      await storedInstallation();
+      await seedLookupFailure();
+      let lists = 0;
+      github.setIntercept(async ({ path }) => {
+        if (path === "/app") return metadata();
+        if (path !== "/installation/repositories") return undefined;
+        lists++;
+        if (mode === "partial" || lists === 2) return new Response("{}", { status: 503 });
+        await keeper.query("UPDATE account_integrations SET config=config-'capabilities'");
+        return undefined;
+      });
+      expect(await inline("list")).toBe(mode === "partial" ? "failed" : "done");
+      expect(lists).toBe(mode === "partial" ? 1 : 2);
+      expect(await mandatoryCauses()).toMatchObject([
+        { failure_count: 0, episode: 1 },
+        ...(mode === "partial"
+          ? [{ work_kind: "github_app_installation:listRepositories", failure_count: 1 }]
+          : []),
+      ]);
+    },
+  );
+
   it.each([
     ["record", "removal"],
     ["clear", "removal"],

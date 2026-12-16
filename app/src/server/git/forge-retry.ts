@@ -357,20 +357,18 @@ async function operationAdmission(
   context.pending.set(request, preparing);
   return preparing;
 }
-/**
- * Marks the unit's recorded failure before an optional provider retry; `drop`
- * restores it when the unit commits a result that did not use the retry, so
- * the retry's failure never settles the unit.
- */
-export function forgeDueFailureMark(): { drop(): void } {
+/** Restore the exact provider evidence belonging to a selected fetch. */
+export function captureForgeDueEvidence() {
   const context = scope.getStore();
-  const before = context?.failure;
-  return {
-    drop() {
-      if (!context) return;
-      if (before) context.failure = before;
-      else delete context.failure;
-    },
+  const admission = context?.admission ?? null;
+  const failure = context?.failure;
+  const successes = new Map(context?.successes);
+  return () => {
+    if (!context) return;
+    context.admission = admission;
+    context.successes = new Map(successes);
+    if (failure) context.failure = failure;
+    else delete context.failure;
   };
 }
 
