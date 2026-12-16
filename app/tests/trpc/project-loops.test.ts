@@ -5595,7 +5595,7 @@ describe("staged repository-scoped Forge seed recovery", () => {
       ...app,
       id: patId,
       provider: "git_pat",
-      externalId: "pat-for-alpha",
+      externalId: null,
       config: {
         provider: "github",
         origin: a.origin,
