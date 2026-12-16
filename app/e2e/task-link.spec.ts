@@ -2557,6 +2557,11 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await expect(editor).toBeFocused();
     await expect(editor).toContainText("With a log");
 
+    await view.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(view).toBeVisible();
+    await expect(editor).toContainText("With a log");
+    await expect(view.getByTestId("artifact-comments-send")).toBeDisabled();
+
     release();
     await expect(editor.locator('a.md-ref[data-ref-kind="upload"]')).toHaveCount(1, {
       timeout: 15_000,
