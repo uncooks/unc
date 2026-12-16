@@ -36,6 +36,8 @@ import {
   StagedSenderIneligible,
   type RoutingSourceAuthorization,
 } from "./source-channel";
+import { isDeepStrictEqual } from "node:util";
+import { inheritPrivateAccessPreparation } from "./private-access";
 import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -534,6 +536,33 @@ const batchPredicate = (taskId: string, lane: RoutingDeliveryLane) =>
       ? mailboxHeadSql()
       : sql`(${mailboxHeadSql()} or not exists(select from task_input_mailbox m where m.task_id=${taskId} and m.drained_at is null and not (${scalarMailboxSql(sql`m.delivery_id`)})))`,
   );
+/** Share provider reads within one staged snapshot, never the locked verdicts. */
+function stagedMailWitnesses(): typeof prepareRoutingWitness {
+  const reads: { inbox: InboxOccurrence; result: ReturnType<typeof prepareRoutingWitness> }[] = [];
+  return async (db, inbox) => {
+    const hit = reads.find(
+      ({ inbox: other }) =>
+        other.id === inbox.id &&
+        // Projected actors can also carry a linked uncUserId. The provider
+        // proves the numeric actor; locked revalidation checks the user link.
+        other.actor.providerUserId === inbox.actor.providerUserId &&
+        other.actor.isBot === inbox.actor.isBot &&
+        other.actor.machine === inbox.actor.machine &&
+        isDeepStrictEqual(other.accessTarget, inbox.accessTarget) &&
+        isDeepStrictEqual(other.payload, inbox.payload) &&
+        isDeepStrictEqual(other.envelope.subject, inbox.envelope.subject),
+    );
+    if (hit) {
+      const witness = await hit.result;
+      inheritPrivateAccessPreparation(hit.inbox, inbox);
+      return witness;
+    }
+    const result = prepareRoutingWitness(db, inbox);
+    reads.push({ inbox, result });
+    return result;
+  };
+}
+
 async function drainClaim(
   db: AppDb,
   taskId: string,
@@ -548,9 +577,10 @@ async function drainClaim(
       .orderBy(asc(taskInputMailbox.sequence));
     if (!snapshot.length) return;
     const firstEntry = snapshot[0];
+    const prepare = lane === "staged-forge" ? stagedMailWitnesses() : prepareRoutingWitness;
     const authority: Awaited<ReturnType<typeof prepareMailAuthority>> | null =
       lane === "staged-forge" && firstEntry
-        ? await prepareMailAuthority(db, firstEntry).catch((error: Error) => {
+        ? await prepareMailAuthority(db, firstEntry, prepare).catch((error: Error) => {
             if (error instanceof RoutingRefusal) return () => Promise.reject(error);
             throw error;
           })
@@ -582,11 +612,11 @@ async function drainClaim(
             slot?.mailboxEntryId && snapshot.some((e) => e.id === slot.mailboxEntryId)
               ? stagedInbox(inbox, slot)
               : null;
-          const witness = await prepareRoutingWitness(db, inbox);
+          const witness = await prepare(db, inbox);
           if (staged)
             rememberStagedRoutingSource(inbox, {
               inbox: staged,
-              witness: await prepareRoutingWitness(db, staged),
+              witness: await prepare(db, staged),
             });
           const selector = delivery.decisionActivation
             ? withEffectiveActor(inbox, delivery.decisionActivation.actor)

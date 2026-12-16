@@ -499,6 +499,7 @@ export async function materializeIntegrationTask(
         });
       }
       await handoffOriginalSubject(ownerTx, inbox, {
+        originalUserId: principal.userId,
         taskId: task.id,
         materialized: true,
         delivery,

@@ -93,6 +93,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { ulid } from "ulid";
 import { automaticRecoveryRefusal } from "@/server/db/lifecycle";
@@ -2383,6 +2384,11 @@ interface DrainPreflight {
   gate: DeliveryGateRead | null;
 }
 
+// Both the optimistic and locked head must select a rebuilt initial
+// assignment before mail that requires its receipt, regardless of timestamp.
+const forgeAssignmentPriority = (guard: SQL | typeof pendingAgentInputs.dispatchGuard) =>
+  sql`(${guard}->>'kind'='forge_assignment') IS TRUE DESC`;
+
 const dreamInputKindsSql = () =>
   sql.join(
     dreamAgentInputKinds.map((kind) => sql`${kind}`),
@@ -2418,7 +2424,7 @@ async function readDrainPreflight(
     ? sql` AND (c.kind = 'memory_review' OR c.notification_id LIKE 'validation-round:%:settlement')`
     : sql``;
   // A dreaming recipient only takes dream input (`agentInputCapability`).
-  const headId = sql`(SELECT c.id FROM pending_agent_inputs c WHERE c.target_agent_id = ${agents.id} AND c.dispatch_claimed_at IS NULL AND (${agents.dreamingRequestedAt} IS NULL OR c.kind IN (${dreamInputKindsSql()}))${excluded}${exempt} ORDER BY c.created_at, c.id LIMIT 1)`;
+  const headId = sql`(SELECT c.id FROM pending_agent_inputs c WHERE c.target_agent_id = ${agents.id} AND c.dispatch_claimed_at IS NULL AND (${agents.dreamingRequestedAt} IS NULL OR c.kind IN (${dreamInputKindsSql()}))${excluded}${exempt} ORDER BY ${forgeAssignmentPriority(sql`c.dispatch_guard`)}, c.created_at, c.id LIMIT 1)`;
   const gate = input.gate;
   const [row] = await db
     .select({
@@ -3227,7 +3233,11 @@ async function admitPendingInputClaim(
             : undefined,
         ),
       )
-      .orderBy(asc(pendingAgentInputs.createdAt), asc(pendingAgentInputs.id))
+      .orderBy(
+        forgeAssignmentPriority(pendingAgentInputs.dispatchGuard),
+        asc(pendingAgentInputs.createdAt),
+        asc(pendingAgentInputs.id),
+      )
       .limit(1)
       .for("update", { of: pendingAgentInputs });
     if (

@@ -1,3 +1,4 @@
+import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { armForTest, claimRetention, RETENTION_NOW } from "../helpers/retention-due-work";
 import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
 import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
@@ -960,7 +961,7 @@ describePostgres("remote webhook transport", () => {
                             : op.type === "getCollaboratorPermission"
                               ? {
                                   permission: "write",
-                                  userId: String(actor.id),
+                                  userId: op.userId,
                                 }
                               : op.type === "getPullRequestTarget"
                                 ? {
@@ -1500,6 +1501,7 @@ describePostgres("remote webhook transport", () => {
     function publishPinnedPrFollowup(
       b: Awaited<ReturnType<typeof activate>>,
       event: "comment.created" | "pr.updated",
+      resolverOnly = false,
     ) {
       const eventType = `github.${event}`;
       return first.db.transaction(async (tx) => {
@@ -1509,7 +1511,7 @@ describePostgres("remote webhook transport", () => {
           const definition = {
             name: `Attach B ${eventType}`,
             action: "follow_up" as const,
-            runAsUserId: userId,
+            ...(resolverOnly ? {} : { runAsUserId: userId }),
             trigger: {
               provider: "github",
               eventTypes: [eventType],
@@ -1519,8 +1521,10 @@ describePostgres("remote webhook transport", () => {
               ownerResolver: "task_code",
               messages: { [eventType]: "B follow-up: {event.text}" },
               channelReplies: "{event.text}",
-              attachAsChannel: true,
-              afterClose: { mode: "stop" as const, ttlDays: 0 },
+              attachAsChannel: !resolverOnly,
+              afterClose: resolverOnly
+                ? { mode: "reopen" as const, ttlDays: 7 }
+                : { mode: "stop" as const, ttlDays: 0 },
             },
           };
           if (event === "pr.updated") {
@@ -1554,20 +1558,23 @@ describePostgres("remote webhook transport", () => {
       projectId: string,
       artifactId: string,
       artifactSha: string,
+      coordinatorId?: number,
     ) {
-      const [agent] = await ownerTx
-        .insert(agents)
-        .values({
-          taskId,
-          runtimeId,
-          roleId: `${projectId}-coordinator`,
-          state: "unknown",
-          agentConfig: { type: "claude", model: "sonnet" },
-          worktreePath: "",
-          branchName: headBranch,
-          wireName: "coordinator",
-        })
-        .returning();
+      const [agent] = coordinatorId
+        ? [{ id: coordinatorId }]
+        : await ownerTx
+            .insert(agents)
+            .values({
+              taskId,
+              runtimeId,
+              roleId: `${projectId}-coordinator`,
+              state: "unknown",
+              agentConfig: { type: "claude", model: "sonnet" },
+              worktreePath: "",
+              branchName: headBranch,
+              wireName: "coordinator",
+            })
+            .returning();
       const agentId = must(agent, "B coordinator").id;
       await ownerTx.insert(artifacts).values({
         id: artifactId,
@@ -1601,6 +1608,7 @@ describePostgres("remote webhook transport", () => {
     async function preparePinnedPrOwner(
       event: "comment.created" | "pr.updated",
       artifactSha: string,
+      resolverOnly = false,
     ) {
       const row = await remote("project", "b", "shared");
       await installPat(row);
@@ -1622,7 +1630,7 @@ describePostgres("remote webhook transport", () => {
           defaultBranch: "main",
         })
         .where(eq(projects.id, b.target.projectId));
-      const revision = await publishPinnedPrFollowup(b, event);
+      const revision = await publishPinnedPrFollowup(b, event, resolverOnly);
       const taskId = ulid();
       const artifactId = randomUUID();
       await first.db.transaction((tx) =>
@@ -1645,8 +1653,10 @@ describePostgres("remote webhook transport", () => {
           commandId: `fixture:b-owner:${taskId}`,
           ingress: "browser",
           receipt: { scope: "project", scopeId: b.target.projectId },
-          beforeLifecycleEvent: (ownerTx, task) =>
-            insertPrProof(ownerTx, taskId, task.projectId, artifactId, artifactSha),
+          beforeLifecycleEvent: resolverOnly
+            ? undefined
+            : (ownerTx, task) =>
+                insertPrProof(ownerTx, taskId, task.projectId, artifactId, artifactSha),
         }),
       );
       expect(await first.db.select().from(tasks)).toMatchObject([
@@ -1698,6 +1708,152 @@ describePostgres("remote webhook transport", () => {
         },
       ]);
     });
+
+    it.each(["open", "reopen", "unrelated epoch"] as const)(
+      "drains resolver mail without Run as: %s",
+      async (mode) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b, taskId, artifactId, revisionId } = await preparePinnedPrOwner(
+          "comment.created",
+          headSha,
+          true,
+        );
+        if (mode !== "open") {
+          await first.db
+            .update(tasks)
+            .set({
+              codeTarget: taskCodeTargetSchema.parse({
+                kind: "trigger_pr_head",
+                repository: { repoUrl, provider: "github", forgeRepoId: repoId },
+                branch: headBranch,
+                baseBranch,
+                initialHeadSha: headSha,
+              }),
+              codeTargetRemoteHeadSha: headSha,
+            })
+            .where(eq(tasks.id, taskId));
+        }
+        await deferredPostCommitWork.run([], () =>
+          taskOrchestrationRouter.createCaller(browserContext()).startTask({
+            projectId: b.target.projectId,
+            taskId,
+            runtimeId,
+            adapterType: "claude",
+            model: "sonnet",
+            action: { kind: "start_task", ownerKind: "task", ownerId: null },
+            commandId: randomUUID(),
+          }),
+        );
+        const assignment = must(
+          (await first.db.select().from(pendingAgentInputs))[0],
+          "assignment",
+        );
+        await first.db.transaction(async (tx) => {
+          await terminallyRemovePendingInput(tx, {
+            identity: pendingInputTerminalRemovalIdentity(assignment),
+            reason: "consumed",
+          });
+          await insertPrProof(
+            tx,
+            taskId,
+            b.target.projectId,
+            artifactId,
+            headSha,
+            assignment.targetAgentId,
+          );
+        });
+        if (mode !== "open") {
+          const state = must((await first.db.select().from(taskStates))[0], "started");
+          await first.db
+            .update(gitPushRequests)
+            .set({ codeTargetEpoch: 0 })
+            .where(eq(gitPushRequests.taskId, taskId));
+          await deferredPostCommitWork.run([], () =>
+            runGuardedTerminalCommand(first.db, {
+              taskId,
+              commandId: randomUUID(),
+              ingress: "browser",
+              actionOwner: { ownerKind: "task", ownerId: null },
+              proposal: {
+                type: "close",
+                fromPhase: state.phase === "plan" ? "plan" : "execute",
+                closure: { outcome: "success", cause: "user" },
+              },
+            }),
+          );
+          await finishClose(taskId);
+        }
+        const text = "@unc implement this follow-up";
+        const payload = prComment(702, text);
+        expect((await signedDirect(b, "resolver-follow", payload)).status).toBe(200);
+        await deferredPostCommitWork.run([], () => processPending());
+        expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
+        await assertPinnedPrFollowUp(taskId, revisionId, text);
+        expect(await first.db.$count(taskChannels)).toBe(0);
+        if (mode !== "open") {
+          const original = must((await first.db.select().from(taskInputMailbox))[0], "original");
+          expect(original.presentation?.obligation?.targetProof).toMatchObject({
+            slotId: original.id,
+            epoch: 0,
+            launchEpoch: 1,
+          });
+          expect(
+            (
+              await signedDirect(b, "resolver-edit", {
+                ...payload,
+                action: "edited",
+                changes: { body: { from: text } },
+                comment: {
+                  id: 702,
+                  body: "edited text",
+                  updated_at: "2026-10-20T10:01:00.000Z",
+                  user: actor,
+                },
+              })
+            ).status,
+          ).toBe(200);
+          await deferredPostCommitWork.run([], () => processPending());
+          const edited = await first.db.select().from(taskInputMailbox);
+          expect(edited, await reportDeliveries()).toHaveLength(1);
+          expect(edited[0]?.id).toBe(original.id);
+          expect(edited[0]?.deliveryId).not.toBe(original.deliveryId);
+          expect(edited[0]?.payload).toContain("edited text");
+        }
+        const before = operations.length;
+        await drainStagedHead();
+        const mail = await first.db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.kind, "integration_delivery"));
+        expect(mail, await reportDeliveries()).toHaveLength(1);
+        expect(mail[0]?.payload).toContain(mode === "open" ? text : "edited text");
+        expect(
+          operations.slice(before).filter(({ op }) => op.type === "getCollaboratorPermission"),
+        ).toHaveLength(mode === "open" ? 1 : 2);
+        if (mode === "unrelated epoch")
+          await first.db.update(tasks).set({ codeTargetEpoch: 2 }).where(eq(tasks.id, taskId));
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+          .where(eq(agents.taskId, taskId));
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, taskId));
+        await deferredPostCommitWork.run([], () =>
+          dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
+            throwOnDirectFailure: true,
+          }),
+        );
+        if (mode === "unrelated epoch") {
+          expect(inputFrames).toHaveLength(0);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        } else {
+          expect(inputFrames).toHaveLength(1);
+          expect(inputFrames[0]).toContain(mode === "open" ? text : "edited text");
+        }
+      },
+    );
 
     it("freezes an ordinary B owner while awaiting live H2 without an earlier H1 push", async () => {
       const h1 = "e".repeat(40);
@@ -2489,9 +2645,56 @@ describePostgres("remote webhook transport", () => {
         "reopens claimed original and correction " + order + " on %s",
         (provider) => exerciseDrain(provider, order),
       );
+    it.each(["github", "gitlab"] as const)(
+      "rebuilds the missing assignment ahead of drained mail: %s",
+      (provider) => exerciseDrain(provider, "rebuild"),
+    );
+    it("delivers a maintainer deletion after the writer's original", () =>
+      exerciseDrain("github", "maintainer"));
+
+    async function finishClose(taskId: string) {
+      const agent = must((await first.db.select().from(agents))[0], "coordinator");
+      await first.db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId,
+          agentId: agent.id,
+          previousLifecycleEventId: agent.lastLifecycleEventId,
+          dedupeKey: "close-exit:" + taskId,
+          source: "runtime",
+          payload: {
+            type: "AgentLifecycleExited",
+            agentId: agent.id,
+            runtimeId,
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+            exitCode: 0,
+            signal: null,
+            reason: "stopped",
+          },
+        }),
+      );
+      await first.db
+        .update(taskEffects)
+        .set({ state: "succeeded" })
+        .where(eq(taskEffects.taskId, taskId));
+    }
+
+    async function drainStagedHead() {
+      const job = createStagedForgeMailboxJob(second.db);
+      const head = must((await job.claim(second.db, { limit: 1 }))[0], "staged head");
+      await job.complete(
+        head,
+        await deferredPendingInputTargets.run(new Set(), () =>
+          deferredPostCommitWork.run([], () => job.run(head)),
+        ),
+      );
+    }
+
     async function exerciseDrain(
       provider: "github" | "gitlab",
       mode:
+        | "rebuild"
+        | "maintainer"
         | "closeFirst"
         | "clearFirst"
         | "reply"
@@ -2572,6 +2775,9 @@ describePostgres("remote webhook transport", () => {
         expect(result.status).toBe(200);
         if (process) await deferredPostCommitWork.run([], () => processPending());
       };
+      const scheduler = await import("@/server/engine/scheduled-dispatch");
+      const start =
+        mode === "rebuild" ? vi.spyOn(scheduler, "spawnCoordinatorAndDeliverTask") : undefined;
       await post(356, "owner");
       const task = await assertCreated(binding);
       const assignment = must((await first.db.select().from(pendingAgentInputs))[0], "assignment");
@@ -2913,11 +3119,47 @@ describePostgres("remote webhook transport", () => {
           settleTransportReceipt(tx, { ...attempt, verdict: outcome }),
         );
       };
+      if (start) {
+        const opts = must(start.mock.calls[0], "routed first start")[1];
+        start.mockRestore();
+        await post(357, "first");
+        await drainStagedHead();
+        expect(await first.db.$count(pendingAgentInputs)).toBe(2);
+        await first.db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, assignment.id));
+        await deferredPostCommitWork.run([], () =>
+          scheduler.spawnCoordinatorAndDeliverTask(first.db, opts),
+        );
+        const rows = await first.db
+          .select()
+          .from(pendingAgentInputs)
+          .orderBy(pendingAgentInputs.createdAt);
+        expect(rows).toMatchObject([{ kind: "integration_delivery" }, { id: assignment.id }]);
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: incarnation })
+          .where(eq(agents.id, agentId));
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        await dispatch();
+        expect(inputFrames).toEqual([expect.stringContaining("get your assignment")]);
+        await verdict(assignment.id, "started");
+        await dispatch();
+        expect(inputFrames).toEqual([
+          expect.stringContaining("get your assignment"),
+          expect.stringContaining("first"),
+        ]);
+        await verdict(must(rows[0], "follow-up").id, "started");
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        return;
+      }
       const correction = mode === "closeFirst" || mode === "clearFirst";
       const race = mode === "before" || mode === "during" || mode === "after";
       const late = mode === "started" || mode === "dropped" || mode === "snapshot";
       if (
         mode === "send" ||
+        mode === "maintainer" ||
         mode === "refuse" ||
         mode === "assignment" ||
         race ||
@@ -3152,6 +3394,68 @@ describePostgres("remote webhook transport", () => {
         return;
       }
       await post(357, "first");
+      if (mode === "maintainer") {
+        await drainStagedHead();
+        await dispatch();
+        expect(inputFrames[1]).toContain("first");
+        await verdict(
+          must((await first.db.select().from(pendingAgentInputs))[0], "original").id,
+          "started",
+        );
+        const editor = { id: 78, login: "maintainer", type: "User" };
+        await first.db
+          .insert(users)
+          .values({ id: editor.login, name: "Maintainer", email: "maintainer@example.test" });
+        await first.db.insert(members).values({
+          id: "maintainer-member",
+          organizationId: accountId,
+          userId: editor.login,
+          role: "member",
+          createdAt: now(),
+        });
+        await first.db.insert(credentialAccounts).values({
+          id: "maintainer-linked",
+          userId: editor.login,
+          accountId: String(editor.id),
+          providerId: "github",
+          forgeLogin: editor.login,
+        });
+        const deleted = await signedNative("maintainer-delete", {
+          ...comment(65, 357, prefix + "first"),
+          action: "deleted",
+          sender: editor,
+          comment: {
+            id: 357,
+            body: prefix + "first",
+            user: actor,
+            updated_at: "2026-10-20T10:01:00.000Z",
+          },
+        });
+        expect(deleted.status).toBe(200);
+        await deferredPostCommitWork.run([], () => processPending());
+        expect(
+          (await first.db.select().from(taskInputMailbox).orderBy(taskInputMailbox.sequence))[1],
+          await reportDeliveries(),
+        ).toMatchObject({ sender: { userId: editor.login } });
+        const before = operations.length;
+        await drainStagedHead();
+        const reads = operations
+          .slice(before)
+          .filter(({ op }) => op.type === "getCollaboratorPermission");
+        expect(
+          reads
+            .map(({ op }) => (op.type === "getCollaboratorPermission" ? op.userId : null))
+            .sort(),
+        ).toEqual(["77", "78"]);
+        await dispatch();
+        expect(inputFrames[2]).toMatch(/delet/i);
+        await verdict(
+          must((await first.db.select().from(pendingAgentInputs))[0], "correction").id,
+          "started",
+        );
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        return;
+      }
       if (correction) {
         const job = createStagedForgeMailboxJob(second.db);
         const head = must((await job.claim(second.db, { limit: 1 }))[0], "original");
@@ -3226,30 +3530,7 @@ describePostgres("remote webhook transport", () => {
           }
           expect(await removing).toContainEqual(expect.stringContaining("queued Forge mailbox"));
         }
-        const agent = must((await first.db.select().from(agents))[0], "coordinator");
-        await first.db.transaction((tx) =>
-          appendAndProjectAgentLifecycle(tx, {
-            taskId: task.id,
-            agentId: agent.id,
-            previousLifecycleEventId: agent.lastLifecycleEventId,
-            dedupeKey: "close-exit:" + task.id,
-            source: "runtime",
-            payload: {
-              type: "AgentLifecycleExited",
-              agentId: agent.id,
-              runtimeId,
-              executionGeneration: agent.executionGeneration,
-              spawnIncarnationId: agent.turnIncarnationId,
-              exitCode: 0,
-              signal: null,
-              reason: "stopped",
-            },
-          }),
-        );
-        await first.db
-          .update(taskEffects)
-          .set({ state: "succeeded" })
-          .where(eq(taskEffects.taskId, task.id));
+        await finishClose(task.id);
         expect((await rows()).map((x) => x.id)).toEqual(entries.map((x) => x.id));
       }
       if (mode === "revoked") await disconnect(a.ref);

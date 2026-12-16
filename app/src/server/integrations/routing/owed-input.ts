@@ -7,6 +7,7 @@ import {
   taskInputMailbox as mail,
   taskSubscriptions,
   taskStates,
+  tasks,
   pendingAgentInputs,
   projectLoopRevisions,
   type PendingInputDispatchGuard,
@@ -15,7 +16,7 @@ import {
 import { dbNow } from "@/server/db/sql-clock";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import type { IntegrationAccessTarget } from "@/server/db/json-types";
+import { ownerMachineUserId } from "./owner-principal";
 import { getIntegrationProvider, type InboxDelivery, type InboxOccurrence } from "./registry";
 import { loadEffectiveInbox } from "./occurrence-preparation";
 import { RoutingRefusal, RoutingRetry, RoutingDeferred } from "./settlement-errors";
@@ -25,7 +26,7 @@ import {
   lockRemoteRouting,
   remoteRoutingEvidence,
 } from "../forge/remote-routing";
-import { prepareRoutingWitness, authorizeRoutingActor, isEligibleUncUser } from "./eligibility";
+import { prepareRoutingWitness, authorizeRoutingActor, withEffectiveActor } from "./eligibility";
 import { routingCloseEligibility } from "./lifecycle-eligibility";
 
 type Slot = typeof mail.$inferSelect;
@@ -38,12 +39,14 @@ export async function retainMailAdmission(
     revisionId: string;
     claimId?: string | null;
     originalId?: string;
+    originalUserId?: string;
     reopen?: boolean;
     replace?: PendingInputDispatchGuard | null;
   },
   inbox: InboxOccurrence,
-  stagedSource?: IntegrationAccessTarget,
+  staged?: InboxOccurrence,
 ) {
+  if (!input.originalUserId) throw new RoutingRefusal("context_only");
   const originalId = input.originalId ?? input.delivery.id;
   const [original] = input.originalId
     ? await tx.select().from(deliveries).where(eq(deliveries.id, originalId))
@@ -87,6 +90,7 @@ export async function retainMailAdmission(
   const obligation: ForgeMailObligation = {
     ...(previous?.presentation?.obligation ?? {
       originalId,
+      originalUserId: input.originalUserId,
       revisionId: input.revisionId,
       subscriptionId:
         claim?.projectSubscriptionId ??
@@ -110,7 +114,8 @@ export async function retainMailAdmission(
         : {}),
     }),
     subjectRevision: inbox.subjectRevision,
-    stagedSource,
+    stagedSource: staged?.accessTarget,
+    stagedActor: staged?.actor,
   };
   if (previous) {
     // Transfer the new payload into the existing order slot, not the queue tail.
@@ -213,9 +218,19 @@ export async function checkMailPosition(tx: Tx, taskId: string, deliveryId: stri
   return head;
 }
 
-export async function prepareMailAuthority(db: AppDb, entry: Slot) {
+export async function prepareMailAuthority(
+  db: AppDb,
+  entry: Slot,
+  prepare = prepareRoutingWitness,
+) {
   const basis = entry.presentation?.obligation;
-  if (!basis || (basis.targetProof && basis.targetProof.deliveryId !== entry.deliveryId))
+  if (
+    !basis ||
+    (basis.targetProof &&
+      (basis.targetProof.slotId !== entry.id ||
+        basis.targetProof.originalId !== basis.originalId ||
+        basis.targetProof.taskId !== entry.taskId))
+  )
     throw new RoutingRefusal("owner_unauthorized");
   const [original] = await db.select().from(deliveries).where(eq(deliveries.id, basis.originalId));
   const source = original && (await loadEffectiveInbox(db, original));
@@ -223,6 +238,7 @@ export async function prepareMailAuthority(db: AppDb, entry: Slot) {
     throw new RoutingRefusal("owner_unauthorized");
   const projectId = original.destinationProjectId;
   const inputs = [source];
+  let presented = source;
   if (entry.deliveryId !== original.id) {
     const [winner] = await db.select().from(deliveries).where(eq(deliveries.id, entry.deliveryId));
     const edit = winner && (await loadEffectiveInbox(db, winner));
@@ -233,12 +249,16 @@ export async function prepareMailAuthority(db: AppDb, entry: Slot) {
       edit.subjectRevision !== basis.subjectRevision
     )
       throw new RoutingRefusal("subject_changed");
+    presented = edit;
     inputs.push(edit);
   } else if (basis.stagedSource) {
-    inputs.push({ ...source, accessTarget: basis.stagedSource });
+    if (!basis.stagedActor) throw new RoutingRefusal("subject_changed");
+    inputs.push(
+      withEffectiveActor({ ...source, accessTarget: basis.stagedSource }, basis.stagedActor),
+    );
   }
   const actors = await Promise.all(
-    inputs.map(async (inbox) => ({ inbox, witness: await prepareRoutingWitness(db, inbox) })),
+    inputs.map(async (inbox) => ({ inbox, witness: await prepare(db, inbox) })),
   );
   return async (tx: Tx) => {
     for (const actor of actors) await lockRemoteRouting(tx, actor.inbox);
@@ -246,16 +266,12 @@ export async function prepareMailAuthority(db: AppDb, entry: Slot) {
       .select()
       .from(projectLoopRevisions)
       .where(eq(projectLoopRevisions.id, basis.revisionId));
-    if (
-      !revision?.runAsUserId ||
-      revision.projectId !== projectId ||
-      !(await isEligibleUncUser(tx, {
-        accountId: source.accountId,
-        projectId,
-        userId: revision.runAsUserId,
-      }))
-    )
-      throw new RoutingRefusal("run_as_ineligible");
+    const [task] = await tx
+      .select({ createdBy: tasks.createdBy })
+      .from(tasks)
+      .where(and(eq(tasks.id, entry.taskId), eq(tasks.projectId, projectId)));
+    if (!task || !revision || revision.projectId !== projectId)
+      throw new RoutingRefusal("owner_unauthorized");
     const candidate = original.candidates.find(
       (c) => c.revisionId === basis.revisionId && c.subscriptionId === basis.subscriptionId,
     );
@@ -284,10 +300,15 @@ export async function prepareMailAuthority(db: AppDb, entry: Slot) {
         tx,
         inbox,
         projectId,
-        revision.runAsUserId,
+        ownerMachineUserId(inbox, { task, revision, claim: basis.claim }),
         witness,
       );
-      if ("refused" in actor || !actor.userId || actor.userId !== entry.sender.userId)
+      if (
+        "refused" in actor ||
+        !actor.userId ||
+        (inbox === source && actor.userId !== basis.originalUserId) ||
+        (inbox === presented && actor.userId !== entry.sender.userId)
+      )
         throw new RoutingRefusal("context_only");
     }
     return { basis, source, revision };
@@ -438,7 +459,7 @@ export async function recordMailAdoption(
   head: string,
   eventId: string,
 ) {
-  const { tasks, gitPushRequests, artifacts } = await import("@/server/db/schema");
+  const { gitPushRequests, artifacts } = await import("@/server/db/schema");
   const { forgePayloadSchema } = await import("../forge/contracts");
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
   if (!task?.codeTarget || !task.remoteId || task.codeTargetEpoch + 1 !== epoch) return;
@@ -503,7 +524,8 @@ export async function recordMailAdoption(
       taskId,
       projectId: task.projectId,
       remoteId: task.remoteId,
-      deliveryId: row.deliveryId,
+      slotId: row.id,
+      originalId: basis.originalId,
       pushId: push.id,
       branch: push.branch,
       head,

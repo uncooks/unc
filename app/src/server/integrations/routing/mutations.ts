@@ -778,6 +778,7 @@ export async function handoffOriginalSubject(
     pendingInputId?: string | null;
     mailboxId?: string | null;
     materialized?: boolean;
+    originalUserId?: string;
     claimId?: string | null;
   },
 ) {
@@ -794,6 +795,7 @@ export async function handoffOriginalSubject(
     ...(prepared
       ? {
           originalId: input.delivery.id,
+          ...(input.originalUserId ? { originalUserId: input.originalUserId } : {}),
           reopen: inbox.reopenAuthority,
           claimId: input.claimId ?? null,
         }
@@ -807,7 +809,7 @@ export async function handoffOriginalSubject(
       tx,
       { ...input, mailboxId: input.mailboxId, revisionId: input.revisionId },
       inbox,
-      stagedRoutingSource(inbox)?.inbox.accessTarget,
+      stagedRoutingSource(inbox)?.inbox,
     );
   }
   const handoffContent = {
@@ -1462,6 +1464,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
                     ...mailbox.presentation.obligation,
                     subjectRevision: inbox.subjectRevision,
                     stagedSource: inbox.accessTarget,
+                    stagedActor: inbox.actor,
                   },
                 }
               : composed.presentation,
@@ -1572,11 +1575,12 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           claimId: basis.claimId,
           delivery: live,
           originalId: slot.canonicalDeliveryId,
+          originalUserId: basis.originalUserId,
           reopen: basis.reopen,
           replace: removed ? pending?.dispatchGuard : null,
         },
         inbox,
-        inbox.accessTarget,
+        inbox,
       );
     }
     if (removed && !correctionRequired && slot.canonicalDeliveryId)

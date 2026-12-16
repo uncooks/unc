@@ -5,6 +5,7 @@ import type { integrationSubjects } from "@/server/db/schema";
 const routingBasisSchema = z.object({
   revisionId: z.string().nullable(),
   originalId: z.string().optional(),
+  originalUserId: z.string().optional(),
   reopen: z.boolean().optional(),
   claimId: z.string().nullable().optional(),
   admittedAt: z.iso.datetime(),

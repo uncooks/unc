@@ -12750,9 +12750,11 @@ export interface ForgeMailObligation {
   reopen: boolean;
   acceptedAt: string;
   acceptedCycle: number;
+  originalUserId: string;
   targetProof?: {
     taskId: string;
-    deliveryId: string;
+    slotId: string;
+    originalId: string;
     remoteId: string;
     projectId: string;
     pushId: string;
@@ -12773,6 +12775,7 @@ export interface ForgeMailObligation {
     key: string;
     channelId: string | null;
   };
+  stagedActor?: IntegrationActor;
   stagedSource?: import("@/server/db/json-types").IntegrationAccessTarget;
 }
 

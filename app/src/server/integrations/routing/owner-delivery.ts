@@ -533,6 +533,7 @@ export async function commitRoutingOwnerInput(
         requireHeldPrelock: preparedOwnerInputTransactions.has(tx),
       })) ?? []);
   await handoffOriginalSubject(tx, context.inbox, {
+    originalUserId: userId,
     taskId: profile.task.id,
     delivery: live,
     revisionId: profile.revision.id,

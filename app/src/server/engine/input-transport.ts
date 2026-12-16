@@ -191,9 +191,9 @@ export async function retireUnsent(tx: Tx, row: Row) {
 
 export async function blockedByEarlierInput(tx: Tx, row: Row) {
   const guard = transportGuard(row);
-  if (!guard) return false;
-  const scope =
-    guard.kind === "integration_input" && !guard.staged ? await ownership(tx, row) : null;
+  // Rebuilt assignments can have a newer timestamp than mail waiting for them.
+  if (!guard || guard.kind === "forge_assignment") return false;
+  const scope = !guard.staged ? await ownership(tx, row) : null;
   if (scope && !scope.joined) return false;
   const [prior] = await tx
     .select({ id: inputs.id })
@@ -206,12 +206,8 @@ export async function blockedByEarlierInput(tx: Tx, row: Row) {
     )
     .limit(1);
   if (prior) return true;
-  if (guard.kind === "integration_input") {
-    const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
-    if (task?.integrationProvenance?.forgeAssignment && !task.initialAssignmentHandedOffAt)
-      return true;
-  }
-  return false;
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, row.taskId));
+  return !!task?.integrationProvenance?.forgeAssignment && !task.initialAssignmentHandedOffAt;
 }
 
 export async function claimGuard(
