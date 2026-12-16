@@ -2726,7 +2726,8 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.db.select().from(uploads)).toHaveLength(0);
     expect((await f.db.select().from(integrationInbox))[0]?.payload).toMatchObject({
       uploadRefs: "",
-      failureSummary: "",
+      failureSummary: `CI failed on ${sha}: build`,
+      failureSummaryFormat: "markdown",
     });
   });
   const sha = "b".repeat(40);
