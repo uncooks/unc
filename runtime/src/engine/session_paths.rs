@@ -29,7 +29,7 @@ fn key(
     }
 }
 
-fn session_repo(binding: &repo::RepoBinding) -> SessionRepo {
+pub(super) fn session_repo(binding: &repo::RepoBinding) -> SessionRepo {
     SessionRepo {
         endpoint_key: binding.endpoint_key().into(),
         owner: binding.owner().clone(),

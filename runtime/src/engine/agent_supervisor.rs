@@ -2712,6 +2712,7 @@ impl LiveSessionFacts {
 
 pub struct SupervisorHandle {
     pub repo_binding: Option<crate::repo::RepoBinding>,
+    pub store_marker: Option<crate::repo::StoreOwnerMarker>,
     pub workspace_root: Option<crate::safe_remove::PinnedRoot>,
     pub tx: mpsc::UnboundedSender<SupervisorMsg>,
     pub status_rx: watch::Receiver<AgentRecord>,
@@ -11325,6 +11326,7 @@ mod tests {
             super::SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -11564,6 +11566,7 @@ mod tests {
                 super::SupervisorHandle {
                     repo_binding: None,
                     workspace_root: None,
+                    store_marker: None,
                     tx,
                     status_rx,
                     repo_root: Some(harness.dir.path().to_path_buf()),

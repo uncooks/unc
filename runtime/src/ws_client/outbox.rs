@@ -58,7 +58,8 @@ mod retention;
 mod session;
 pub(crate) use retention::RetainedItem;
 pub(crate) use session::{
-    SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo,
+    ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
+    SessionRepo,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

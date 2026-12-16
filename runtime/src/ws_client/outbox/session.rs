@@ -50,10 +50,48 @@ pub(crate) struct SessionPurgeReceipt {
     pub complete: bool,
 }
 
+/// Independent of the latest candidate cwd and of terminal envelope compaction.
+/// Only verified checkout creation and an installed handle can supply this.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewProof {
+    pub execution: SessionExecution,
+    pub workspace: DurableRelativePath,
+    pub bare: DurableRelativePath,
+    pub installed: bool,
+}
+
+impl ReviewProof {
+    pub(crate) fn same_checkout(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.bare == other.bare
+            && self.execution.repo == other.execution.repo
+            && self.execution.cwd == other.execution.cwd
+            && self.execution.key.agent_id == other.execution.key.agent_id
+            && self.execution.key.task_id == other.execution.key.task_id
+    }
+
+    fn valid_for(&self, attempt: &SessionExecutionKey) -> bool {
+        let key = &self.execution.key;
+        valid_execution(&self.execution)
+            && self.execution.cwd.is_some()
+            && self.execution.repo.is_some()
+            && key.agent_id == attempt.agent_id
+            && key.task_id == attempt.task_id
+            && key.generation <= attempt.generation
+            && valid_relative_path(&self.workspace, 2)
+            && self.workspace.target_inode != 0
+            && valid_relative_path(&self.bare, 1)
+            && self.bare.target_inode != 0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSessions {
     attempt: SessionExecutionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<ReviewProof>,
     first: bool,
     execution: Option<SessionExecution>,
 }
@@ -144,6 +182,7 @@ impl SessionJournal {
         match entry {
             Entry::Agent(a) => {
                 if !valid_key(&a.attempt)
+                    || a.review.as_ref().is_some_and(|p| !p.valid_for(&a.attempt))
                     || a.execution.as_ref().is_some_and(|e| {
                         !valid_execution(e)
                             || e.key.agent_id != a.attempt.agent_id
@@ -231,15 +270,85 @@ impl DurableSignalStore {
                     && prior.is_none()
                     && !o.exited.by_agent.contains_key(&key.agent_id)
                     && !o.exited.sidecars.sessions.contains_key(&key.agent_id);
+                let review = prior.and_then(|p| p.review.clone());
                 let execution = prior.and_then(|p| p.execution.clone());
                 o.write_session_entry(Entry::Agent(AgentSessions {
                     attempt: key,
+                    review,
                     first,
                     execution,
                 }))
             })
             .await
             .map_err(|_| redacted_error("session attempt journal unavailable"))?
+    }
+
+    pub(crate) async fn review_proof(&self, agent: String) -> io::Result<Option<ReviewProof>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&agent)
+                    .and_then(|a| a.review.clone())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))
+    }
+
+    pub(crate) async fn record_review(&self, proof: ReviewProof) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let key = &proof.execution.key;
+                let mut agent = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&key.agent_id)
+                    .cloned()
+                    .ok_or_else(|| redacted_error("missing review attempt"))?;
+                if agent.attempt != *key
+                    || !proof.valid_for(key)
+                    || (proof.installed && agent.execution.as_ref() != Some(&proof.execution))
+                    || agent.review.as_ref().is_some_and(|old| {
+                        !old.same_checkout(&proof) || (old.installed && !proof.installed)
+                    })
+                {
+                    return Err(redacted_error("review workspace identity changed"));
+                }
+                if agent.review.as_ref() == Some(&proof) {
+                    return Ok(());
+                }
+                agent.review = Some(proof);
+                o.write_session_entry(Entry::Agent(agent))
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
+    }
+
+    pub(crate) async fn retire_review(&self, proof: ReviewProof) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let Some(mut agent) = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&proof.execution.key.agent_id)
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                if agent.review.as_ref() == Some(&proof) {
+                    agent.review = None;
+                    o.write_session_entry(Entry::Agent(agent))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
     }
 
     pub(crate) async fn record_session_execution(

@@ -13,6 +13,9 @@ mod model_resolution_tests;
 pub mod process_tree;
 pub(super) mod repo_preparation;
 mod retention;
+mod review;
+#[cfg(test)]
+mod review_tests;
 pub mod session_export;
 mod session_paths;
 #[cfg(test)]
@@ -1918,6 +1921,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_phase_gate: Arc<std::sync::Mutex<Option<SpawnPhaseGate>>>,
     #[cfg(test)]
+    pub(crate) fail_next_launch: Arc<AtomicBool>,
+    #[cfg(test)]
     linked_store_lock_blocked: Arc<[tokio::sync::Notify; 3]>,
     #[cfg(test)]
     prewarm_mock: bool,
@@ -1969,6 +1974,7 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    signals: Option<SignalSender>,
     repo_locks: Arc<RepoLockMap>,
     repos: crate::safe_remove::PinnedRoot,
     repo_store: Arc<repo::RepoStore>,
@@ -2079,6 +2085,7 @@ impl CleanupRoots {
         )?);
         Ok(Self {
             repo_locks: Arc::new(RepoLockMap::new()),
+            signals: None,
             worktrees_identity: worktrees.identity()?,
             repos,
             repo_store,
@@ -2815,6 +2822,7 @@ impl RuntimeEngine {
             return Ok(true);
         }
 
+        self.promote_review_on_exit(&store, &key).await?;
         let Some(owned) = self
             .retirement_record_for_owner(
                 TerminalOwner::Installed,
@@ -3223,6 +3231,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -3299,6 +3308,8 @@ impl RuntimeEngine {
             #[cfg(test)]
             spawn_phase_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
+            fail_next_launch: Arc::default(),
+            #[cfg(test)]
             linked_store_lock_blocked: Arc::default(),
             #[cfg(test)]
             prewarm_mock: false,
@@ -3342,6 +3353,7 @@ impl RuntimeEngine {
             // failed, which is not always this one.
             let mut roots = CleanupRoots::admit(&path)?;
             roots.repo_locks = self.repo_locks.clone();
+            roots.signals = Some(self.signal_tx.clone());
             self.repos_dir = Some(roots.repos.path().to_owned());
             self.opencode_auth =
                 crate::adapter::OpencodeAuthState::new(Some(roots.opencode_auth.clone()));
@@ -5452,6 +5464,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5511,6 +5524,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5594,6 +5608,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5701,6 +5716,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -6437,7 +6453,7 @@ impl RuntimeEngine {
         agent_id: &AgentId,
         expected_execution_generation: u64,
         expected_spawn_incarnation_id: uuid::Uuid,
-    ) -> Result<std::path::PathBuf> {
+    ) -> Result<review::LiveReview> {
         let matches = |generation: Option<u64>, incarnation: Option<uuid::Uuid>| {
             generation.unwrap_or(0) == expected_execution_generation
                 && incarnation.unwrap_or_else(uuid::Uuid::nil) == expected_spawn_incarnation_id
@@ -6449,15 +6465,7 @@ impl RuntimeEngine {
                 found_owner = true;
                 let status = handle.status_rx.borrow().clone();
                 if matches(status.execution_generation, status.spawn_incarnation_id) {
-                    return handle
-                        .worktree_path
-                        .clone()
-                        .filter(|_| handle.repo_root.is_some())
-                        .ok_or_else(|| {
-                            RuntimeError::Other(format!(
-                                "ReviewCheckoutFailed: agent {agent_id} has no git worktree"
-                            ))
-                        });
+                    return review::LiveReview::from_handle(handle);
                 }
             }
         }
@@ -6577,6 +6585,14 @@ impl RuntimeEngine {
             worktree_path,
             last_activity: SystemTime::now(),
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn assert_spawn_settled_for_test(&self, id: &AgentId) {
+        assert!(Self::spawn_barrier_open_in(
+            &*self.exited_agents.read().await,
+            id
+        ));
     }
 
     /// Whether no exit record of `agent_id` holds back a new execution: none
@@ -9187,27 +9203,20 @@ impl RuntimeEngine {
                 expected_spawn_incarnation_id,
                 review_head_sha,
             } => {
-                if let Some(sha) = review_head_sha {
-                    let path = self
-                        .review_worktree(
+                let _review_claim = if let Some(sha) = review_head_sha {
+                    Some(
+                        self.check_live_review(
                             &agent_id,
                             expected_execution_generation,
                             expected_spawn_incarnation_id,
+                            sha,
+                            false,
                         )
-                        .await?;
-                    let probe = path.clone();
-                    let expected = sha.clone();
-                    let matches = crate::blocking::run_blocking(move || {
-                        worktree::review_head_matches(&probe, &expected)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !matches {
-                        return Err(RuntimeError::Other(format!(
-                            "ReviewHeadMoved: worktree of agent {agent_id} is not detached at {sha}"
-                        )));
-                    }
-                }
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 self.send_exact_agent_command(
                     &agent_id,
                     expected_execution_generation,
@@ -9227,24 +9236,15 @@ impl RuntimeEngine {
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => {
-                let path = self
-                    .review_worktree(
+                let _claim = self
+                    .check_live_review(
                         &agent_id,
                         expected_execution_generation,
                         expected_spawn_incarnation_id,
+                        sha.clone(),
+                        true,
                     )
                     .await?;
-                let target = sha.clone();
-                crate::blocking::run_blocking(move || {
-                    worktree::checkout_review_commit(&path, &target)
-                })
-                .await
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "ReviewCheckoutFailed: checkout task failed: {error}"
-                    ))
-                })?
-                .map_err(|error| RuntimeError::Other(error.to_string()))?;
                 Ok(Some(
                     serde_json::json!({ "headSha": sha.to_ascii_lowercase() }),
                 ))
@@ -13680,6 +13680,12 @@ async fn perform_spawn_inner(
     // work. A cancel that removes the reused tree would
     // delete work no branch can give back.
     let mut created_git_worktree = false;
+    let review_target = git.as_ref().and_then(|gc| match &gc.worktree {
+        WorktreeKind::Branch {
+            review_head_sha, ..
+        } => review_head_sha.clone(),
+        _ => None,
+    });
     let mut checked_out_head_sha = None;
     let (mut repo_root, mut worktree_path, worktree_name, parent_branch) = if let Some(gc) = git {
         let selection = repo_selection.expect("validated Git spawn has a store reservation");
@@ -13691,6 +13697,19 @@ async fn perform_spawn_inner(
         let replacement_relative = std::path::Path::new("worktrees")
             .join(selection.layout.worktree_relative(&agent_id.0)?);
         let is_resume = fork_from.is_none() && session_id.is_some();
+        let review = if review_target.is_some() {
+            let key = crate::ws_client::SessionExecutionKey {
+                agent_id: agent_id.0.clone(),
+                task_id: task_id.clone(),
+                generation: execution_generation.ok_or_else(review::mismatch)?,
+                incarnation: spawn.spawn_incarnation_id.ok_or_else(review::mismatch)?,
+            };
+            Some(Arc::new(
+                review::Resume::load(&engine, key, &selection, &replacement_path).await?,
+            ))
+        } else {
+            None
+        };
         let healthy_to_reuse = move |path: &std::path::Path, kind: &WorktreeKind| match kind {
             WorktreeKind::Branch {
                 branch,
@@ -13702,11 +13721,11 @@ async fn perform_spawn_inner(
             } => {
                 !adopt_remote_head
                     && expected_remote_head_sha.is_none()
-                    && (is_resume || *preserve_existing_branch)
-                    && if let Some(sha) = review_head_sha.as_deref() {
-                        worktree::review_head_matches(path, sha)
+                    && if review_head_sha.is_some() {
+                        worktree::worktree_is_healthy_for_review(path, branch)
                     } else {
-                        worktree::worktree_is_healthy_on_branch(path, branch)
+                        (is_resume || *preserve_existing_branch)
+                            && worktree::worktree_is_healthy_on_branch(path, branch)
                     }
             }
             WorktreeKind::Detached { .. } => {
@@ -13747,6 +13766,8 @@ async fn perform_spawn_inner(
                 let relative = replacement_relative.clone();
                 let path = wt_path.clone();
                 let worktree_kind = gc.worktree.clone();
+                let review = review.clone();
+                let roots = engine.cleanup_roots.clone();
                 let guard = repo_guard.clone();
                 blocking_phase(move || {
                     let _guard = guard;
@@ -13765,6 +13786,17 @@ async fn perform_spawn_inner(
                         None
                     };
                     let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
+                    if let Some(review) = review {
+                        review.verify(
+                            roots.as_ref().ok_or_else(review::mismatch)?,
+                            &selection,
+                            &path,
+                            prior.is_some(),
+                        )?;
+                        if prior.is_some() && !healthy {
+                            return Err(review::mismatch());
+                        }
+                    }
                     Ok((prior, resolved, healthy))
                 })
                 .await?
@@ -13925,7 +13957,15 @@ async fn perform_spawn_inner(
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_start_point_observed(&bare_path, sha, &preparation)?;
                 }
-                if !healthy {
+                let missing_review = match &gc.worktree {
+                    WorktreeKind::Branch { review_head_sha: Some(sha), .. } if healthy => {
+                        let bare = git2::Repository::open_bare(&bare_path)?;
+                        let odb = bare.odb()?;
+                        !odb.exists(git2::Oid::from_str(sha)?)
+                    }
+                    _ => false,
+                };
+                if !healthy || missing_review {
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_observed(
                         &bare_path,
@@ -14128,13 +14168,13 @@ async fn perform_spawn_inner(
                                     true,
                                 )?;
                             }
-                            if cancelled() {
+                            if cancelled() && review_head_sha.is_none() {
                                 return Ok(None);
                             }
                             if let Some(sha) = review_head_sha.as_deref() {
-                                if !worktree::review_head_matches(&wt_path, sha) {
-                                    worktree::checkout_review_commit(&wt_path, sha)?;
-                                }
+                                review.as_ref().ok_or_else(review::mismatch)?.checkout(
+                                    &cleanup_roots, &checked, prior_workspace.as_ref(), &branch, sha, cancelled,
+                                )?;
                                 if cancelled() {
                                     return Ok(None);
                                 }
@@ -14343,7 +14383,7 @@ async fn perform_spawn_inner(
         // runtime, same as every other teardown path.
         let keep_reused_workspace = keep_worktree_on_cancel.load(Ordering::SeqCst);
         let created_workspace = if git_backed {
-            created_git_worktree
+            created_git_worktree && review_target.is_none()
         } else {
             created_scratch_workspace
         };
@@ -14681,6 +14721,12 @@ async fn perform_spawn_inner(
     SpawnPhase::Launch.set(&phase);
     #[cfg(test)]
     wait_spawn_phase_gate(&engine, SpawnPhase::Launch).await;
+    #[cfg(test)]
+    if engine.fail_next_launch.swap(false, Ordering::SeqCst) {
+        return Err(RuntimeError::Other(
+            "injected adapter launch failure".into(),
+        ));
+    }
     if let (Some(binding), Some(marker), Some(expected), Some(path)) = (
         &repo_binding,
         &store_marker,
@@ -14704,6 +14750,11 @@ async fn perform_spawn_inner(
                 return Err(RuntimeError::Other(
                     "Git checkout changed before adapter launch".into(),
                 ));
+            }
+            if let Some(sha) = review_target {
+                if !worktree::review_head_matches(&expected.descriptor_path(), &sha) {
+                    return Err(review::mismatch());
+                }
             }
             Ok(())
         })
@@ -14861,6 +14912,7 @@ async fn perform_spawn_inner(
                 &agent_id,
                 SupervisorHandle {
                     repo_binding,
+                    store_marker,
                     workspace_root,
                     tx: sup_tx,
                     status_rx,
@@ -15087,6 +15139,7 @@ async fn perform_spawn_inner(
                 &agent_id,
                 SupervisorHandle {
                     repo_binding,
+                    store_marker,
                     workspace_root,
                     tx: sup_tx,
                     status_rx,
@@ -20650,6 +20703,7 @@ esac
         SupervisorHandle {
             repo_binding: None,
             workspace_root: None,
+            store_marker: None,
             tx,
             status_rx,
             repo_root,
@@ -24639,6 +24693,7 @@ esac
         let handle = SupervisorHandle {
             repo_binding: None,
             workspace_root: None,
+            store_marker: None,
             tx,
             status_rx,
             repo_root: None,
@@ -26737,6 +26792,7 @@ esac
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -28469,6 +28525,7 @@ esac
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,

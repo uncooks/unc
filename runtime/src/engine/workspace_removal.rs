@@ -277,6 +277,51 @@ pub(super) fn unlink_git_workspace(
             ));
         }
     }
+    // A terminal receipt identifies a cleanup attempt, not necessarily
+    // the checkout it is allowed to remove. Fence both before unlink.
+    let mut retire = None;
+    if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
+        let id = relative
+            .file_name()
+            .and_then(|p| p.to_str())
+            .ok_or_else(review::mismatch)?;
+        let runtime = tokio::runtime::Handle::current();
+        if let Some(saved) = runtime.block_on(journal.review_proof(id.to_owned()))? {
+            let key = owner.ok_or_else(review::mismatch)?;
+            let address = &saved.execution;
+            let target = proof
+                .as_ref()
+                .map(|p| p.workspace_identity)
+                .or(current_workspace);
+            let exact = |execution: &crate::ws_client::SessionExecutionKey| {
+                key.agent_id.0 == execution.agent_id
+                    && key.execution_generation == Some(execution.generation)
+                    && key.spawn_incarnation_id == Some(execution.incarnation)
+            };
+            if (!exact(&address.key)
+                && !runtime
+                    .block_on(journal.session_attempt(id.to_owned()))?
+                    .as_ref()
+                    .is_some_and(exact))
+                || address.cwd.as_deref() != abs.to_str()
+                || !address.repo.as_ref().is_some_and(|r| {
+                    r.endpoint_key == resolved.marker().endpoint_key
+                        && r.owner == resolved.marker().owner
+                })
+                || saved.workspace
+                    != RuntimeEngine::durable_relative_path(&roots.worktrees, relative, target)?
+                || saved.bare
+                    != RuntimeEngine::durable_relative_path(
+                        &roots.repos,
+                        &resolved.layout().bare_relative(),
+                        Some(resolved.bare().identity()?),
+                    )?
+            {
+                return Err(review::mismatch());
+            }
+            retire = Some((journal, saved));
+        }
+    }
     let tuple = owner.and_then(|key| {
         Some((
             key.agent_id.0.as_str(),
@@ -339,6 +384,10 @@ pub(super) fn unlink_git_workspace(
         store.prune_absent_workspace(&current, &abs)?;
     }
     if let Some(proof) = proof {
+        // Keep the exact pre-unlink witness until proof retirement is durable.
+        if let Some((journal, saved)) = retire {
+            tokio::runtime::Handle::current().block_on(journal.retire_review(saved))?;
+        }
         store.finish_partial_unlink(&proof)?;
     }
     Ok(())
