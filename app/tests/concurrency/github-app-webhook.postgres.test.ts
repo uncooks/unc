@@ -649,6 +649,87 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect((await installationRow())?.health_error).toBeNull();
   });
 
+  it.each(["once", "exhausted"])(
+    "closes scheduled coverage before charging a denial when the outbox fails (%s)",
+    async (failure) => {
+      await storedInstallation();
+      await demand();
+      await keeper.query(`
+        CREATE SEQUENCE close_attempts;
+        CREATE FUNCTION abort_closure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF nextval('close_attempts') = 1 OR TG_ARGV[0] = 'exhausted' THEN
+            RAISE serialization_failure;
+          END IF;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER abort_closure BEFORE INSERT ON integration_change_events
+          FOR EACH ROW WHEN (NEW.kind = 'sync_failed')
+          EXECUTE FUNCTION abort_closure('${failure}');
+      `);
+      github.setIntercept(({ path }) =>
+        path === lookup ? new Response("{}", { status: 403 }) : undefined,
+      );
+      const failures = () =>
+        keeper.query("SELECT kind FROM integration_change_events WHERE kind='sync_failed'");
+      const sends = installationFetches();
+      const job = createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
+      const [item] = await job.claim(db(first), { limit: 1 });
+      if (!item) throw new Error("missing pending installation");
+      await executeDueWorkItem(job, item);
+      expect(installationFetches() - sends).toBe(1);
+      if (failure === "once") {
+        expect(await keeper.query("SELECT last_value::int FROM close_attempts")).toEqual([
+          { last_value: 2 },
+        ]);
+        expect((await installationRow())?.health_error).toBe("sync_failed");
+        expect(await failures()).toEqual([{ kind: "sync_failed" }]);
+        expect(await mandatoryCauses()).toMatchObject([
+          {
+            work_kind: "github_app_installation:getInstallation",
+            failure_count: 1,
+            blocked: true,
+            http_status: 403,
+          },
+        ]);
+        expect(
+          await keeper.query(
+            "SELECT due_at, retry_gave_up_at IS NOT NULL AS parked FROM github_app_installation_reconciles",
+          ),
+        ).toEqual([{ due_at: null, parked: true }]);
+        return;
+      }
+
+      expect(await keeper.query("SELECT last_value > 1 AS retried FROM close_attempts")).toEqual([
+        { retried: true },
+      ]);
+      expect(await mandatoryCauses()).toEqual([]);
+      expect(await failures()).toEqual([]);
+      expect(
+        await keeper.query(
+          "SELECT claim_token, retry_gave_up_at, retry_attempts, retry_first_failed_at, due_at IS NOT NULL AS armed FROM github_app_installation_reconciles",
+        ),
+      ).toEqual([
+        {
+          claim_token: null,
+          retry_gave_up_at: null,
+          retry_attempts: 0,
+          retry_first_failed_at: null,
+          armed: true,
+        },
+      ]);
+      await keeper.query("DROP TRIGGER abort_closure ON integration_change_events");
+      github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+      github.install(42, { repos: [C] });
+      const recovery = await scheduled();
+      await recovery.complete();
+      expect(installationFetches() - sends).toBe(2);
+      expect(await coverageIds()).toEqual([C.id]);
+      expect((await installationRow())?.health_error).toBeNull();
+      expect(await mandatoryCauses()).toEqual([]);
+    },
+  );
+
   it.each(["inline", "scheduled", "metadata"])(
     "retries %s settlement with one provider send",
     async (mode) => {

@@ -1,4 +1,6 @@
+import { isRetryableDbError } from "@/server/db/error";
 import { withDbRetry } from "@/server/db/retry";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { lockInstallationReconcile } from "./reconcile-pending";
 import {
   recordExternalFailure,
@@ -192,7 +194,6 @@ async function reconcilePendingInstallationInner(
       installationId: id,
       reason: error.reason,
     });
-    await recordInstallationSyncFailure(db, { installationId: id });
     // Supplying an error would attribute this local conflict to the last provider admission.
     if (error instanceof InstallationIssuerConflict) return issuerRecheck();
     if (error.reason === "conflict") return { retryable: "sync_conflict" };
@@ -227,6 +228,19 @@ export async function reconcilePendingInstallation(
         deps,
       ),
   );
+  // Keep the health transaction outside provider attribution. A captured denial
+  // can park reconciliation only after coverage has closed.
+  if ("retryable" in outcome) {
+    try {
+      await withDbRetry(() =>
+        recordInstallationSyncFailure(db, { installationId: Number(installationId) }),
+      );
+    } catch (error) {
+      if (!isRetryableDbError(error)) throw error;
+      console.warn("[github-app] installation failure write deferred", { installationId });
+      return { next: new Date((await dueWorkTime(db)).getTime() + 60_000), preserveRetry: true };
+    }
+  }
   if (
     !("retryable" in outcome && outcome.external) &&
     !outcome.externalSuccesses?.some((read) => read.observedFailure)
