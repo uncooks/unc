@@ -69,7 +69,11 @@ const idList = (taskIds: string[]) =>
   );
 
 export function pendingTaskRequestSql(taskIds: string[]) {
-  return sql`exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})`;
+  return sql`(exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
+    or exists(select from pending_agent_inputs p where p.task_id in (${idList(taskIds)})
+      and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
+    or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})
+      and m.drained_at is null and m.presentation->'obligation' is not null))`;
 }
 
 /**

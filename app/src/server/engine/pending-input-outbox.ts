@@ -1,4 +1,10 @@
 import {
+  reclaimExpiredFrames,
+  scalarRecoveryAllowed,
+  afterDisposition,
+  transportGuard,
+} from "./input-transport";
+import {
   childInputAdmission,
   lockLinkedChildInputParent,
   authorizePendingLinkedChildInput,
@@ -247,6 +253,18 @@ async function removePendingInput(
         .limit(1)
     )[0];
   if (!candidate) return { removed: false };
+  const guard = transportGuard(candidate);
+  if (
+    guard?.attempt?.phase === "possible_send" &&
+    candidate.dispatchClaimedAt &&
+    !input.runtimeCopySettled
+  ) {
+    const [recover] = await tx
+      .select({ ok: scalarRecoveryAllowed() })
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, candidate.id));
+    if (!recover?.ok) return { removed: false };
+  }
   if (input.reason === "consumed") {
     const permission = await childInputAdmission(tx, candidate);
     await lockLinkedChildInputParent(tx, permission);
@@ -420,6 +438,8 @@ async function removePendingInput(
 
   await settleDecisionRuntimeInput(tx, candidate);
   const removed = deleted[0];
+  if (removed && transportGuard(removed))
+    await afterDisposition(tx, removed, input.reason === "task_terminal");
   if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason !== "consumed") {
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Terminal disposition of the exact pending assignment.
     await tx
@@ -433,6 +453,17 @@ async function removePendingInput(
           sql`${tasks.integrationProvenance}#>>'{forgeAssignment,pendingId}'=${removed.id}`,
         ),
       );
+  }
+  if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason === "dropped") {
+    const { claimTaskCloseTransition } = await import("./close-transition");
+    await claimTaskCloseTransition(tx, removed.taskId, {
+      status: "failed",
+      cause: "runtime",
+      ingress: "scheduler",
+      commandId: "forge-assignment-refused:" + removed.id,
+      failureReason: "The initial Forge assignment could not be delivered.",
+      reclaimWorktreesOnFailure: true,
+    });
   }
   if (removed && input.restoreCoveredNotices && input.reason !== "consumed") {
     const restored =
@@ -1324,6 +1355,7 @@ export async function unclaimPendingInputsForIncarnation(
     .where(
       and(
         eq(pendingAgentInputs.targetAgentId, agentId),
+        scalarRecoveryAllowed(),
         eq(pendingAgentInputs.sentSpawnIncarnationId, spawnIncarnationId),
       ),
     )
@@ -1485,6 +1517,7 @@ export function lostPendingInputCandidateSql(opts: {
   const { cutoffs } = opts;
   return (
     and(
+      scalarRecoveryAllowed(),
       isNotNull(pendingAgentInputs.dispatchClaimedAt),
       isNotNull(pendingAgentInputs.deliveryAttemptId),
       isNotNull(pendingAgentInputs.sentSpawnIncarnationId),
@@ -1517,6 +1550,7 @@ export function lostPendingInputFutureSql(opts: {
     and(
       opts.runtimeId === undefined ? undefined : sql`${agents.runtimeId} = ${opts.runtimeId}`,
       isNotNull(pendingAgentInputs.dispatchClaimedAt),
+      scalarRecoveryAllowed(),
       eq(pendingAgentInputs.sentSpawnIncarnationId, agents.turnIncarnationId),
       sql`${agents.runtimeObservedState} = 'idle'`,
       eq(agents.runtimeObservedSpawnIncarnationId, pendingAgentInputs.sentSpawnIncarnationId),
@@ -1533,6 +1567,7 @@ export async function sweepLostPendingInputDeliveries(
   opts: { runtimeId?: string; now?: Date } = {},
 ): Promise<RuntimeStageResult> {
   const now = opts.now ?? new Date();
+  await reclaimExpiredFrames(db, opts.runtimeId, opts.now);
   const { claimCutoff, idleCutoff } = lostPendingInputCutoffs(now);
   const candidateGuards = lostPendingInputCandidateSql({
     runtimeId: opts.runtimeId,

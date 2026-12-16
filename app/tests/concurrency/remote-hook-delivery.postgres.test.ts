@@ -1,3 +1,6 @@
+import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
+import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, like, ne } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -133,7 +136,11 @@ import {
 } from "../helpers/fake-github-app";
 import { installTriggerGate } from "../helpers/postgres-lock-probes";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { signalEnvelope } from "../helpers/runtime-signal";
+import {
+  testSignalContext,
+  identifiedRuntimeSignal,
+  signalEnvelope,
+} from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { sealTestSecret } from "../helpers/secrets";
@@ -787,6 +794,7 @@ describePostgres("remote webhook transport", () => {
     let runtimeId: string;
     let closeRuntime: (() => Promise<void>) | undefined;
     let runtimeCommands: string[];
+    let inputFrames: string[];
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
     beforeEach(async () => {
@@ -795,6 +803,7 @@ describePostgres("remote webhook transport", () => {
       consumer = createForgeRemoteIngress();
       operations = [];
       runtimeCommands = [];
+      inputFrames = [];
       await first.db.insert(users).values({
         id: userId,
         name: "Forge Writer",
@@ -851,6 +860,17 @@ describePostgres("remote webhook transport", () => {
         if (!frame.success) return;
         const { command, commandId } = frame.data;
         runtimeCommands.push(command.type);
+        if (command.type === "SendInput" || command.type === "StopAgent") {
+          if (command.type === "SendInput") inputFrames.push(command.text);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId,
+              accepted: true,
+            }),
+          );
+        }
         if (command.type !== "ProviderOp") return;
         operations.push({ repoUrl: command.repoUrl, op: command.op });
         const op = command.op;
@@ -2333,9 +2353,55 @@ describePostgres("remote webhook transport", () => {
     it.each(["ready", "revoked"] as const)("drains the staged FIFO head once: %s", async (mode) => {
       await exerciseDrain("github", mode);
     });
+    it.each(["github", "gitlab"] as const)(
+      "dispatches guarded staged inputs: %s",
+      async (provider) => {
+        await exerciseDrain(provider, "send");
+      },
+    );
+    it.each(["github", "gitlab"] as const)(
+      "refuses guarded staged inputs: %s",
+      async (provider) => {
+        await exerciseDrain(provider, "refuse");
+      },
+    );
+    it.each(["github", "gitlab"] as const)(
+      "refuses guarded staged inputs at assignment: %s",
+      async (provider) => {
+        await exerciseDrain(provider, "assignment");
+      },
+    );
+    for (const timing of ["before", "during", "after"] as const) {
+      it.each(["github", "gitlab"] as const)(
+        "orders a Slack verdict " + timing + " retry against frozen Forge: %s",
+        async (provider) => {
+          await exerciseDrain(provider, timing);
+        },
+      );
+    }
+    for (const outcome of ["started", "dropped", "snapshot"] as const) {
+      it.each(["github", "gitlab"] as const)(
+        "retains guarded assignment across close for late " + outcome + ": %s",
+        async (provider) => {
+          await exerciseDrain(provider, outcome);
+        },
+      );
+    }
     async function exerciseDrain(
       provider: "github" | "gitlab",
-      mode: "ready" | "revoked" | "restart",
+      mode:
+        | "ready"
+        | "revoked"
+        | "restart"
+        | "send"
+        | "refuse"
+        | "assignment"
+        | "started"
+        | "dropped"
+        | "snapshot"
+        | "before"
+        | "during"
+        | "after",
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
@@ -2382,21 +2448,7 @@ describePostgres("remote webhook transport", () => {
       await post(356, "owner");
       const task = await assertCreated(a);
       const assignment = must((await first.db.select().from(pendingAgentInputs))[0], "assignment");
-      await first.db.transaction((tx) =>
-        terminallyRemovePendingInput(tx, {
-          identity: pendingInputTerminalRemovalIdentity(assignment),
-          reason: "consumed",
-        }),
-      );
-      await post(357, "first");
-      await post(358, "second");
-      const rows = () =>
-        first.db.select().from(taskInputMailbox).orderBy(taskInputMailbox.sequence);
-      const entries = await rows();
-      expect(entries, await reportDeliveries()).toHaveLength(2);
-      expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
-      expect(await createIntegrationMailboxJob(first.db).claim(first.db, { limit: 2 })).toEqual([]);
-      if (mode === "restart") {
+      const close = async () => {
         const [state] = await first.db.select().from(taskStates);
         await deferredPostCommitWork.run([], () =>
           runGuardedTerminalCommand(first.db, {
@@ -2411,6 +2463,227 @@ describePostgres("remote webhook transport", () => {
             },
           }),
         );
+      };
+      const agentId = assignment.targetAgentId;
+      const incarnation = randomUUID();
+      const dispatch = () =>
+        deferredPostCommitWork.run([], () =>
+          dispatchPendingInputsForAgent(second.db, agentId, { throwOnDirectFailure: true }),
+        );
+      const verdict = async (id: string, outcome: "started" | "dropped") => {
+        const live = must(
+          (
+            await first.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, id))
+          )[0],
+          "pending",
+        );
+        const guard = live.dispatchGuard;
+        if (guard?.kind !== "integration_input" && guard?.kind !== "forge_assignment")
+          throw new Error("transport guard missing");
+        const attempt = must(guard.attempt, "attempt");
+        expect(attempt.phase).toBe("possible_send");
+        await first.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: outcome }),
+        );
+      };
+      const race = mode === "before" || mode === "during" || mode === "after";
+      const late = mode === "started" || mode === "dropped" || mode === "snapshot";
+      if (mode === "send" || mode === "refuse" || mode === "assignment" || race || late) {
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: incarnation })
+          .where(eq(agents.id, agentId));
+        await first.db
+          .update(taskEffects)
+          .set({ state: "succeeded" })
+          .where(eq(taskEffects.taskId, task.id));
+        if (mode === "assignment") {
+          await disconnect(a.ref);
+          await dispatch();
+          expect(inputFrames).toHaveLength(0);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          expect((await first.db.select().from(tasks))[0]).toMatchObject({
+            initialAssignmentHandedOffAt: null,
+            integrationProvenance: { forgeAssignment: { refused: true } },
+          });
+          expect((await first.db.select().from(taskStates))[0]?.phase).toBe("closed");
+          return;
+        }
+        expect(await dispatch()).toBe("sent");
+        expect(inputFrames).toHaveLength(1);
+        if (late) {
+          await close();
+          const [current] = await first.db.select().from(pendingAgentInputs);
+          const guard = current?.dispatchGuard;
+          if (guard?.kind !== "forge_assignment" || !guard.attempt)
+            throw new Error("Missing guarded assignment");
+          const { executionGeneration, attemptId } = guard.attempt;
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { activeAgentsSignal, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const authority = must(authorityForRuntime(runtimeId), "runtime");
+          const connectionId = authority.connectionId;
+          const context = () =>
+            testSignalContext({
+              runtimeId,
+              sessionAuthority: authority,
+              connectionId,
+              signalId: randomUUID(),
+              deferReceiptEffects: true,
+            });
+          const identity = {
+            agentId: String(agentId),
+            executionGeneration,
+            spawnIncarnationId: incarnation,
+          };
+          await first.db
+            .update(agents)
+            .set({ turnIncarnationId: randomUUID() })
+            .where(eq(agents.id, agentId));
+          const snapshot = activeAgentsSignal(
+            mode === "snapshot"
+              ? [
+                  {
+                    ...identity,
+                    state: "working",
+                    pid: 42,
+                    turnEpoch: 1,
+                    deliveryDispositions: [{ id: attemptId, disposition: "dropped" }],
+                  },
+                ]
+              : [],
+            connectionId,
+            { streamEpoch: TEST_STREAM_EPOCH, stateSequenceHighWater: 10 },
+          );
+          await handleRuntimeSignal(snapshot, context());
+          if (mode !== "snapshot") {
+            expect(await first.db.$count(pendingAgentInputs)).toBe(1);
+            const signal = identifiedRuntimeSignal(
+              mode === "started"
+                ? {
+                    ...identity,
+                    type: "AgentStateChanged",
+                    streamEpoch: TEST_STREAM_EPOCH,
+                    stateSequence: 7,
+                    turnEpoch: 1,
+                    state: { newState: "working" },
+                    startedDeliveryId: attemptId,
+                  }
+                : { ...identity, type: "InputDeliveryDropped", deliveryAttemptIds: [attemptId] },
+            );
+            const ctx = context();
+            await handleRuntimeSignal(signal, ctx);
+            await handleRuntimeSignal(signal, ctx);
+          }
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          expect(inputFrames).toHaveLength(1);
+          const [settled] = await first.db.select().from(tasks);
+          expect(!!settled?.initialAssignmentHandedOffAt).toBe(mode === "started");
+          expect(!!settled?.integrationProvenance?.forgeAssignment?.refused).toBe(
+            mode !== "started",
+          );
+          expect((await first.db.select().from(taskStates))[0]?.outcome).toBe("success");
+          return;
+        }
+        await verdict(assignment.id, "started");
+      } else
+        await first.db.transaction((tx) =>
+          terminallyRemovePendingInput(tx, {
+            identity: pendingInputTerminalRemovalIdentity(assignment),
+            reason: "consumed",
+          }),
+        );
+      if (race) {
+        const id = randomUUID(),
+          deliveryId = randomUUID();
+        await first.db.insert(pendingAgentInputs).values({
+          id,
+          taskId: task.id,
+          targetAgentId: agentId,
+          payload: "Slack predecessor",
+          kind: "integration_delivery",
+          notificationId: "integration:" + deliveryId,
+          integrationDeliveryId: deliveryId,
+          dispatchGuard: { kind: "integration_input", staged: false, slotId: null, deliveryId },
+        });
+        await dispatch();
+        const guard = (
+          await first.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, id))
+        )[0]?.dispatchGuard;
+        if (guard?.kind !== "integration_input" || !guard.attempt)
+          throw new Error("Missing Slack claim");
+        const prior = guard.attempt;
+        const { unclaimPendingInputsForIncarnation } =
+          await import("@/server/engine/pending-input-outbox");
+        await first.db
+          .update(agents)
+          .set({ turnIncarnationId: randomUUID() })
+          .where(eq(agents.id, agentId));
+        expect(await unclaimPendingInputsForIncarnation(first.db, agentId, incarnation)).toBe(1);
+        const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+        const receipt = async () => {
+          const authority = must(authorityForRuntime(runtimeId), "runtime");
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "InputDeliveryDropped",
+              agentId: String(agentId),
+              executionGeneration: prior.executionGeneration,
+              spawnIncarnationId: prior.incarnation,
+              deliveryAttemptIds: [prior.attemptId],
+            }),
+            testSignalContext({
+              runtimeId,
+              sessionAuthority: authority,
+              connectionId: authority.connectionId,
+              signalId: randomUUID(),
+              deferReceiptEffects: true,
+            }),
+          );
+        };
+        await post(357, "first");
+        const frozen = must(
+          (await deliveries()).find((d) => d.decision !== "created"),
+          "frozen",
+        );
+        expect(frozen, await reportDeliveries()).toMatchObject({
+          status: "pending",
+          retryAttempts: 0,
+        });
+        if (mode === "before") await receipt();
+        await dispatchPendingInputsForAgent(second.db, agentId, {
+          onClaimCommitted: mode === "during" ? receipt : undefined,
+        });
+        if (mode === "after") {
+          await receipt();
+          expect(await first.db.$count(pendingAgentInputs)).toBe(1);
+          await verdict(id, "started");
+        }
+        expect(inputFrames.filter((x) => x === "Slack predecessor")).toHaveLength(
+          mode === "after" ? 2 : 1,
+        );
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        await deferredPostCommitWork.run([], () =>
+          processStagedForgeDelivery(second.db, frozen.id),
+        );
+        await deferredPostCommitWork.run([], () =>
+          processStagedForgeDelivery(second.db, frozen.id),
+        );
+        expect(
+          await first.db.select().from(taskInputMailbox),
+          await reportDeliveries(),
+        ).toMatchObject([{ deliveryId: frozen.id }]);
+        return;
+      }
+      await post(357, "first");
+      await post(358, "second");
+      const rows = () =>
+        first.db.select().from(taskInputMailbox).orderBy(taskInputMailbox.sequence);
+      const entries = await rows();
+      expect(entries, await reportDeliveries()).toHaveLength(2);
+      expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
+      expect(await createIntegrationMailboxJob(first.db).claim(first.db, { limit: 2 })).toEqual([]);
+      if (mode === "restart") {
+        await close();
         const agent = must((await first.db.select().from(agents))[0], "coordinator");
         await first.db.transaction((tx) =>
           appendAndProjectAgentLifecycle(tx, {
@@ -2447,7 +2720,9 @@ describePostgres("remote webhook transport", () => {
         const claimed = await job.claim(second.db, { limit: 2 });
         expect(claimed, await reportDeliveries()).toMatchObject([{ id: entry.id }]);
         const head = must(claimed[0], "head");
-        const result = await deferredPostCommitWork.run([], () => job.run(head));
+        const result = await deferredPendingInputTargets.run(new Set(), () =>
+          deferredPostCommitWork.run([], () => job.run(head)),
+        );
         await job.complete(head, result);
       }
       const pending = await first.db
@@ -2459,6 +2734,43 @@ describePostgres("remote webhook transport", () => {
       if (mode !== "revoked") {
         expect(pending[0]?.payload).toContain("first");
         expect(pending[1]?.payload).toContain("second");
+        if (mode === "refuse") {
+          await disconnect(a.ref);
+          await dispatch();
+          expect(inputFrames).toHaveLength(1);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        }
+        if (mode === "send") {
+          const { sweepLostPendingInputDeliveries } =
+            await import("@/server/engine/pending-input-outbox");
+          const expire = () =>
+            sweepLostPendingInputDeliveries(first.db, {
+              runtimeId,
+              now: new Date(Date.now() + 120_000),
+            });
+          const abort = new AbortController();
+          let expired = false;
+          await dispatchPendingInputsForAgent(second.db, agentId, {
+            signal: abort.signal,
+            onClaimCommitted: async ({ row }) => {
+              expect(row.dispatchGuard).toMatchObject({ attempt: { phase: "pre_frame" } });
+              await expire();
+              expired = true;
+              abort.abort();
+            },
+          });
+          expect(expired).toBe(true);
+          expect(inputFrames).toHaveLength(1);
+          await dispatch();
+          await expire();
+          expect(inputFrames).toHaveLength(2);
+          expect(inputFrames[1]).toContain("first");
+          await verdict(must(pending[0], "first").id, "started");
+          await dispatch();
+          expect(inputFrames[2]).toContain("second");
+          await verdict(must(pending[1], "second").id, "dropped");
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        }
       }
       expect(await createStagedForgeMailboxJob(second.db).claim(second.db, { limit: 2 })).toEqual(
         [],
@@ -3393,9 +3705,21 @@ describePostgres("remote webhook transport", () => {
       await removeUnhooked(gitlab);
     });
 
-    it.each(["early", "replacement"] as const)(
+    async function drainEntry(id: string) {
+      const worker = createStagedForgeMailboxJob(second.db);
+      const entry = must((await worker.claim(second.db, { limit: 1 }))[0], "armed mailbox head");
+      expect(entry.id).toBe(id);
+      const result = await deferredPendingInputTargets.run(new Set(), () => worker.run(entry));
+      await worker.complete(entry, result);
+      expect(
+        (await first.db.select().from(taskInputMailbox).where(eq(taskInputMailbox.id, id)))[0]
+          ?.drainedAt,
+      ).toBeInstanceOf(Date);
+    }
+    it.each(["early", "replacement", "pending"] as const)(
       "holds all accepted mailbox sources and only the actual destination (%s edit)",
       async (timing) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const ra = await remote("a", "ra", "shared");
         const rb = await remote("b", "rb", "shared");
         const rc = await remote("c", "rc", "shared");
@@ -3459,11 +3783,36 @@ describePostgres("remote webhook transport", () => {
         for (const row of [a, b, c])
           expect(await blockersFor(row), row.target.projectId).toContainEqual(blocker);
         if (early) {
-          // Simulate the unmounted consumer's terminal write.
-          await first.db
-            .update(taskInputMailbox)
-            .set({ drainedAt: now(), dueAt: null })
-            .where(eq(taskInputMailbox.deliveryId, queued.id));
+          await drainEntry(must(mail, "early mail").id);
+          expect(
+            await first.db.$count(
+              pendingAgentInputs,
+              eq(pendingAgentInputs.kind, "integration_delivery"),
+            ),
+          ).toBe(0);
+        } else if (timing === "pending") {
+          await drainEntry(must(mail, "edited mail").id);
+          const pending = must(
+            (
+              await first.db
+                .select()
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.kind, "integration_delivery"))
+            )[0],
+            "pending mail",
+          );
+          expect(pending.payload).toContain("updated text");
+          const pendingBlocker = "Settle pending Forge agent input before removal.";
+          for (const row of [a, b, c])
+            expect(await blockersFor(row)).toContainEqual(pendingBlocker);
+          await first.db.transaction((tx) =>
+            terminallyRemovePendingInput(tx, {
+              identity: pendingInputTerminalRemovalIdentity(pending),
+              reason: "dropped",
+            }),
+          );
+          for (const row of [a, b, c])
+            expect(await blockersFor(row)).not.toContainEqual(pendingBlocker);
         } else {
           const deletion = await directAttempt(c, "cancel", {
             ...raw,
@@ -3590,6 +3939,7 @@ describePostgres("remote webhook transport", () => {
       "checks signed changes against B's committed comment (%s, %s)",
       async (mode, action) => {
         const separate = mode === "different grant";
+        if (mode === "consumed") vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const staged = mode === "staged before replacement";
         const replaced = staged || mode === "different task";
         const ra = await remote("a", "ra", "shared");
@@ -3672,15 +4022,22 @@ describePostgres("remote webhook transport", () => {
           );
         expect(await subject()).toMatchObject({ taskId, mailboxEntryId: queued.id });
         if (mode === "consumed") {
-          // Model the unmounted consumer after the original has been delivered.
-          await first.db
-            .update(taskInputMailbox)
-            .set({ drainedAt: now(), dueAt: null })
-            .where(eq(taskInputMailbox.id, queued.id));
-          await first.db
-            .update(integrationSubjects)
-            .set({ mailboxEntryId: null, handoff: "routed" })
-            .where(eq(integrationSubjects.mailboxEntryId, queued.id));
+          await drainEntry(queued.id);
+          const originalInput = must(
+            (
+              await first.db
+                .select()
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.integrationDeliveryId, accepted.id))
+            )[0],
+            "original",
+          );
+          await first.db.transaction((tx) =>
+            terminallyRemovePendingInput(tx, {
+              identity: pendingInputTerminalRemovalIdentity(originalInput),
+              reason: "consumed",
+            }),
+          );
         }
         if (staged) {
           expect(queued.payload).toContain(body);
@@ -3751,7 +4108,7 @@ describePostgres("remote webhook transport", () => {
       decision: "followup" | "ignored" | "created" | "deduped" | "refused",
       reason: string | null,
     ) {
-      await processStagedForgeDelivery(db, id);
+      await deferredPostCommitWork.run([], () => processStagedForgeDelivery(db, id));
       const result = must(
         (await deliveries()).find((row) => row.id === id),
         "processed delivery",

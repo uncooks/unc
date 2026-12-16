@@ -7,6 +7,7 @@ import {
   taskInputMailbox as mail,
   taskSubscriptions,
   taskStates,
+  pendingAgentInputs,
   projectLoopRevisions,
   type PendingInputDispatchGuard,
   type ForgeMailObligation,
@@ -179,11 +180,25 @@ export async function wakeMailHead(tx: Tx, taskId: string) {
 
 /** Scalar recovery owns legacy or cleared sends until disposition. */
 export async function deferUnresolvedScalarPrefix(tx: Tx, taskId: string) {
+  const proven = await tx
+    .select()
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.taskId, taskId),
+        sql`coalesce(${pendingAgentInputs.dispatchGuard}#>>'{prior,verdict}',${pendingAgentInputs.dispatchGuard}#>>'{attempt,verdict}') is not null`,
+      ),
+    )
+    .for("update");
+  if (proven.length) {
+    const { applyPriorVerdict } = await import("@/server/engine/input-transport");
+    for (const row of proven) await applyPriorVerdict(tx, row, true);
+  }
   const result = await tx.execute(sql`select 1 from pending_agent_inputs p
  where p.task_id=${taskId} and p.kind='integration_delivery' and p.integration_delivery_id is not null
  and (p.dispatch_guard->>'kind' is distinct from 'integration_input' or
-      (p.dispatch_guard->>'staged'='false' and p.dispatch_claimed_at is null and
-       (p.dispatch_guard#>>'{attempt,phase}'='possible_send' or p.dispatch_guard->'prior' is not null)))
+      (p.dispatch_guard->>'staged'='false' and (p.dispatch_guard->'prior' is not null or
+       (p.dispatch_claimed_at is null and p.dispatch_guard#>>'{attempt,phase}'='possible_send') or (p.dispatch_claimed_at is not null and p.dispatch_guard#>>'{attempt,attemptId}' is distinct from p.delivery_attempt_id))))
  limit 1`);
   if (result.rows.length) throw new RoutingDeferred("scalar_predecessor");
 }

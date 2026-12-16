@@ -41,7 +41,7 @@ function sameEventTypes(left: readonly string[] | null, right: readonly string[]
 }
 
 /**
- * Whether the task holds an unclaimed integration-routed input or an undrained
+ * Whether the task holds a routed input needing a reservation or an undrained
  * mailbox entry: without one, a terminal close has no delivery to rearm.
  */
 export function routedTerminalInputsExistSql(tx: Tx, taskId: string) {
@@ -51,7 +51,7 @@ export function routedTerminalInputsExistSql(tx: Tx, taskId: string) {
     .where(
       and(
         eq(pendingAgentInputs.taskId, taskId),
-        isNull(pendingAgentInputs.dispatchClaimedAt),
+        sql`(${pendingAgentInputs.dispatchClaimedAt} is null or ${pendingAgentInputs.dispatchGuard}->>'staged'='true')`,
         sql`(${pendingAgentInputs.integrationDeliveryId} IS NOT NULL OR EXISTS (${tx
           .select({ accountId: integrationSubjects.accountId })
           .from(integrationSubjects)

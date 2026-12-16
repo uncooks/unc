@@ -1,3 +1,4 @@
+import { preFrameDue } from "@/server/engine/input-transport";
 import {
   agents,
   pendingAgentInputs,
@@ -179,6 +180,7 @@ function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
     claimCutoff: compiledClockArg(args.claimCutoff),
     idleCutoff: compiledClockArg(args.idleCutoff),
   };
+  const checkpointDue = sql`(select min(${preFrameDue()}) from ${pendingAgentInputs} where ${queueOnRuntime} and ${hasClaims} and ${pendingAgentInputs.dispatchGuard}#>>'{attempt,phase}'='pre_frame' and ${pendingAgentInputs.dispatchGuard}#>>'{attempt,runtimeId}'=${runtimeId})`;
   const claimed = sql`EXISTS (SELECT 1 FROM ${pendingAgentInputs} WHERE ${queueOnRuntime} AND ${hasClaims})`;
   const intake = sql`SELECT
       coalesce(bool_or(NOT phase.unclaimed), false) AS ownerless,
@@ -203,13 +205,13 @@ function maintenanceProbeSql(args: SqlArgs<MaintenanceProbeSlots>): SQL {
   return sql`SELECT
     coalesce(work.cancellation_at <= ${now}, false) AS cancellations,
     work.cancellation_at::text AS cancellations_at,
-    ${runtimeInputWorkSql(runtimeId, lostPendingInputCandidateSql({ cutoffs: lostCutoffs }), sql`work.claimed`)} AS lost,
+    coalesce(${checkpointDue}<=${now},false) or ${runtimeInputWorkSql(runtimeId, lostPendingInputCandidateSql({ cutoffs: lostCutoffs }), sql`work.claimed`)} AS lost,
     CASE WHEN work.claimed
-    THEN (SELECT min(lost.due)::text FROM ${agents}
+    THEN least(${checkpointDue},(SELECT min(lost.due) FROM ${agents}
       CROSS JOIN LATERAL (SELECT ${lostPendingInputDueAtSql} AS due FROM ${pendingAgentInputs}
         WHERE ${pendingAgentInputs.targetAgentId} = ${agents.id} AND ${lostPendingInputFutureSql({ now: clock })}
         ORDER BY ${pendingAgentInputs.dispatchClaimedAt} LIMIT 1) lost
-      WHERE ${onRuntime}) END AS lost_at,
+      WHERE ${onRuntime}))::text END AS lost_at,
     intake.ownerless,
     intake.drain,
     EXISTS (SELECT 1 FROM ${agents}

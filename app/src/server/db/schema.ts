@@ -6600,6 +6600,10 @@ export type ReviewReminderOwner =
 
 /** Eligibility facts persisted with a runtime input and checked under owner locks. */
 export interface InputTransportAttempt {
+  taskId: string;
+  agentId: number;
+  deadline: string;
+  verdict?: "started" | "dropped";
   phase: "pre_frame" | "possible_send";
   runtimeId: string;
   executionGeneration: number;
@@ -6614,6 +6618,7 @@ export type PendingInputDispatchGuard =
       slotId: string | null;
       deliveryId: string;
       staged: boolean;
+      prior?: InputTransportAttempt;
       attempt?: InputTransportAttempt;
     }
   | {

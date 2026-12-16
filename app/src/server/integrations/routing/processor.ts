@@ -1037,6 +1037,8 @@ export async function processClaimedIntegrationDelivery(
       const reason = [
         "runtime_offline",
         "blocked_pending_disposition",
+        "scalar_predecessor",
+        "mailbox_predecessor",
         "enrichment_pending",
         "ci_inventory_pending",
       ].includes(error.reason)
@@ -1093,6 +1095,13 @@ async function runIntegrationDeliveryAttempt(
       preserveRetry: !isForgeRuntimeWaitCode(live?.retryLastError ?? null),
     };
   } catch (error) {
+    if (
+      error instanceof RoutingDeferred &&
+      (error.reason === "scalar_predecessor" || error.reason === "mailbox_predecessor")
+    ) {
+      const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
+      return { next: new Date((await dueWorkTime(db)).getTime() + 30_000), preserveRetry: true };
+    }
     if (error instanceof RoutingDeferred)
       return {
         retryable:
