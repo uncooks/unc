@@ -51,9 +51,14 @@ vi.mock("react", async (importOriginal) => {
   return {
     ...actual,
     useEffect: vi.fn(),
-    useInsertionEffect: (effect: () => void) => effect(),
+    useInsertionEffect: (effect: () => void) => {
+      effect();
+    },
     useCallback: <T>(callback: T) => callback,
-    useSyncExternalStore: <T>(_subscribe: unknown, getSnapshot: () => T) => getSnapshot(),
+    useSyncExternalStore: <T>(
+      _subscribe: (listener: () => void) => () => void,
+      getSnapshot: () => T,
+    ) => getSnapshot(),
     useMemo: <T>(factory: () => T) => factory(),
     useId: () => "publication-choice-group",
     useRef: <T>(initial: T) => {
@@ -458,6 +463,24 @@ describe("Result document proposal rows", () => {
       expect(mocks.enqueueAndWait).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps a required feedback field in the tray without autofocus and explains the length limit", () => {
+    const view = { ...result(item()), canMemberAccept: true };
+    mocks.feedback = "x".repeat(8193);
+    const tree = renderDecisions(view);
+    expect(findComponent(tree, "SurfaceNoteField")?.props).toMatchObject({
+      required: true,
+      ariaLabel: "Requested changes",
+    });
+    expect(findComponent(tree, "SurfaceNoteField")?.props).not.toMatchObject({ autoFocus: true });
+    expect(findComponent(tree, "CommentBar")?.props).toMatchObject({
+      disabledReason: "Feedback must be 8,192 characters or fewer.",
+    });
+    expect(findTestId(tree, "result-request-changes-submit")?.props).toMatchObject({
+      disabled: true,
+      "aria-describedby": expect.any(String),
+    });
+  });
 
   it("offers Accept and publish to Canvas only when the view allows it", () => {
     const base = { ...result(item()), canMemberAccept: true };
