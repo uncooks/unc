@@ -31,7 +31,7 @@ import {
   isCurrentCiRead,
 } from "./ci-aggregate";
 import { applyRecoveredCiSettlements } from "./ci-apply";
-import { cancelledCiNames, formatCiUploadRefs } from "./ci-diagnostics";
+import { cancelledCiNames, formatCiUploadRefs, scopedGitlabFailures } from "./ci-diagnostics";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
@@ -134,12 +134,14 @@ async function receipt(
       (outcome === "failed"
         ? formatCiFailureHeader({
             headSha: row.headSha,
-            failedNames: [
-              ...read.items
-                .filter((i) => CI_FAILED_CONCLUSIONS.has(i.conclusion ?? ""))
-                .map((i) => i.name),
-              ...read.failedJobs.map((j) => j.name),
-            ],
+            failedNames: scope
+              ? scopedGitlabFailures(read).map((f) => f.name)
+              : [
+                  ...read.items
+                    .filter((i) => CI_FAILED_CONCLUSIONS.has(i.conclusion ?? ""))
+                    .map((i) => i.name),
+                  ...read.failedJobs.map((j) => j.name),
+                ],
             cancelledNames: cancelledCiNames(read),
           })
         : outcome === "cancelled"
@@ -229,16 +231,6 @@ async function apply(
         // ciRun has one numeric clock, while the badge covers every proven
         // branch job plus this MR (including pipeline-only failures).
         const status = aggregateCiOutcome(sample.items);
-        const failed = new Map<string, string>();
-        if (status === "failed") {
-          for (const s of sample.settlements)
-            if (s.kind === "completed")
-              for (const name of s.failed) failed.set(name, s.errorByCheck?.[name] ?? name);
-          if (!failed.size)
-            for (const item of sample.items)
-              if (CI_FAILED_CONCLUSIONS.has(item.conclusion ?? ""))
-                failed.set(item.name, item.name);
-        }
         const gitlabCiScope = {
           status:
             status === "passed"
@@ -246,9 +238,7 @@ async function apply(
               : status === "failed" || status === "cancelled"
                 ? "failure"
                 : "running",
-          failures: [...failed.keys()]
-            .sort()
-            .map((name) => ({ name, error: failed.get(name) ?? name })),
+          failures: status === "failed" ? scopedGitlabFailures(sample) : [],
         };
         await updateWebhookArtifactInTransaction(
           tx,

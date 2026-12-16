@@ -207,8 +207,13 @@ async function attemptEvidence(
     : null;
 }
 
-export interface PinnedOwner {
+export interface PinnedOwner extends StructuralCiOwner {
   pin: Pin;
+}
+
+/** Exact ownership without authority to read the provider. */
+export interface StructuralCiOwner {
+  pin: Coordinates & { remoteId: string };
   linked?: boolean;
   taskId: string;
   prs: Artifact[];
@@ -263,7 +268,15 @@ export function pinnedMrs(owners: PinnedOwner[]) {
 /** Caller owns account coverage. Acquire pin and task prefixes before locking the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
-  scope: Head | { accountId: string; taskId: string; headSha: string; publication?: true },
+  scope:
+    | Head
+    | {
+        accountId: string;
+        taskId: string;
+        headSha: string;
+        publication?: true;
+        structuralOnly?: true;
+      },
 ) {
   const sha = scope.headSha;
   const candidates = await tx
@@ -311,15 +324,19 @@ export async function lockedCiOwners(
     if ("provider" in scope && !sameForgeSource(scope, pinnedSource(coordinates))) continue;
     pins.set(remoteId, {
       coordinates,
-      reader: await pinFor(tx, ref, "publication" in scope && !!scope.publication),
+      reader:
+        "structuralOnly" in scope && scope.structuralOnly
+          ? null
+          : await pinFor(tx, ref, "publication" in scope && !!scope.publication),
     });
   }
   const owners: PinnedOwner[] = [];
+  let witness: StructuralCiOwner | undefined;
   const deferred: (typeof forgeCiHeadStates.$inferSelect)["pendingAttempts"] = [];
   let liveWitness = false;
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
-  if (!pins.size) return { owners, liveWitness, deferred, taskPin };
+  if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness };
   const locked = await tx
     .select()
     .from(tasks)
@@ -416,20 +433,21 @@ export async function lockedCiOwners(
     if (candidate?.deferred) deferred.push(candidate.link);
     if (!prs.length && !branches.length && !pushId && !attempt) continue;
     liveWitness = true;
-    if (reader)
-      owners.push({
-        pin: reader,
-        linked: !!target,
-        taskId: task.id,
-        prs,
-        branches,
-        pushId,
-        ...(pushId && branch ? { pushBranch: branch } : {}),
-        attempt,
-      });
+    const evidenceOwner = {
+      linked: !!target,
+      taskId: task.id,
+      prs,
+      branches,
+      pushId,
+      ...(pushId && branch ? { pushBranch: branch } : {}),
+      attempt,
+    };
+    if ("taskId" in scope && task.remoteId)
+      witness = { ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } };
+    if (reader) owners.push({ ...evidenceOwner, pin: reader });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred, taskPin };
+  return { owners, liveWitness, deferred, taskPin, witness };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {

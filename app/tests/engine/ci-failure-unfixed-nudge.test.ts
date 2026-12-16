@@ -390,6 +390,31 @@ describe("maybeFireCiFailureUnfixedNudge", () => {
       expect(text).toContain("current error");
       expect(text).not.toMatch(/obsolete|test-app/);
       expect(sent.commands).toContainEqual(expect.objectContaining({ type: "SendInput", text }));
+      const idle = await settle(db, s);
+      await db
+        .update(artifacts)
+        .set({
+          refData: {
+            ...data,
+            gitlabCiScope: {
+              status: "failure",
+              failures: [
+                { name: "current build", error: "current error" },
+                { name: "invalid-config", error: "invalid-config" },
+              ],
+            },
+          },
+        })
+        .where(eq(artifacts.id, prId));
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, idle)).toBe(true);
+      expect(await maybeFireCiFailureUnfixedNudge(db, s.taskId, await settle(db, s))).toBe(false);
+      const mixed = await reminders(db, s.taskId);
+      expect(mixed).toHaveLength(2);
+      expect(
+        mixed
+          .map(textOf)
+          .filter((t) => t.includes("invalid-config") && t.includes("current build")),
+      ).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }

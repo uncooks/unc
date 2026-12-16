@@ -1,11 +1,6 @@
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
-import {
-  ciReaderAuthority,
-  lockedCiOwners,
-  lockedCiTask,
-  type PinnedOwner,
-} from "./ci-pinned-owners";
+import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
 import { requestSchema, requestsFor } from "./request-fence";
 import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
@@ -520,8 +515,13 @@ async function freezeRecipients(
   for (const task of candidates) {
     const shas = new Set((await ownerEvidence(tx, task.id)).map((e) => e.sha));
     for (const sha of shas) {
-      if (typeof sha !== "string") continue;
-      const owner = await lockedCiTask(tx, task.id, sha);
+      if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) continue;
+      const { witness: owner } = await lockedCiOwners(tx, {
+        accountId: target.accountId,
+        taskId: task.id,
+        headSha: sha.toLowerCase(),
+        structuralOnly: true,
+      });
       if (!owner || owner.pin.remoteId !== target.remoteId) continue;
       const matchesCi = (r: { number: number; requestId: string }) => {
         if (!ci) return false;

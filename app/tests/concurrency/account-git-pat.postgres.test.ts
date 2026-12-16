@@ -3486,6 +3486,126 @@ describePostgres("account Git PAT authority races", () => {
       if (merge_conflict === "false") expect(await a.ready()).toBe(true);
     },
   );
+  const failedItem = (id: string, name: string, pipelineId = id, kind = "pipeline") => ({
+    kind,
+    id,
+    name,
+    pipelineId,
+    attempt: null,
+    status: "completed",
+    conclusion: "failure",
+  });
+  it.each([false, true])(
+    "pinned CI prepares a rearmed jobless failure despite stale running=%s",
+    async (stale) => {
+      const f = await pinnedFixture("gitlab");
+      await f.attempt();
+      if (stale)
+        await f.db
+          .update(artifacts)
+          .set({ refData: { ...f.data, ci_old: "running" } })
+          .where(eq(artifacts.id, f.artifactId));
+      const inventory = {
+        ...empty,
+        items: [failedItem("12", "invalid-config")],
+        mrPipelineId: "12",
+        commonPipelineIds: [],
+        excludedTagPipelineIds: [],
+      };
+      f.replies.push(inventory, inventory);
+      await f.run();
+      const { derivePrStatus } = await import("@/lib/pr-status");
+      expect(derivePrStatus((await f.pr()) ?? {}, undefined)).toMatchObject({
+        mark: "red",
+        errorLines: ["invalid-config"],
+      });
+      const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+      const handoff = () =>
+        f.db.transaction(
+          async (tx) =>
+            (
+              await recomputeTaskEntityFields(tx, f.taskId, {
+                entityFields: ["ciOutcomeHandoff"],
+                internalFields: [],
+              })
+            )?.entity.ciOutcomeHandoff,
+        );
+      expect(await handoff()).toBeNull();
+      const { mergeCiHeadDemand } = await import("@/server/integrations/forge/ci-demand");
+      const { authority } = await f.read();
+      await f.db.transaction((tx) =>
+        mergeCiHeadDemand(
+          tx,
+          {
+            authority,
+            sha,
+            projectIds: [f.projectId],
+            prNumber: 7,
+            terminal: true,
+            terminalPipelineId: "12",
+            observation: true,
+            settled: true,
+          },
+          "pinned",
+        ),
+      );
+      expect(await handoff()).toEqual({ headSha: sha, stage: "preparing" });
+      await f.run();
+      expect(await handoff()).toBeNull();
+      expect(await f.db.select().from(integrationInbox)).toHaveLength(1);
+    },
+  );
+
+  it("pinned CI keeps mixed failed jobs, bridges and independent jobless parents through replay", async () => {
+    const f = await pinnedFixture("gitlab");
+    await f.activate("b1");
+    const a = await f.attempt();
+    const mr = pipeline(12, 9, "failure", "build");
+    const initial = {
+      ...mr,
+      commonPipelineIds: [],
+      excludedTagPipelineIds: [],
+      items: [
+        failedItem("12", "mr-parent"),
+        failedItem("9", "build", "12", "job"),
+        failedItem("8", "bridge", "12", "bridge"),
+      ],
+      settlements: mr.settlements.map((s) => ({
+        ...s,
+        failed: ["build", "bridge"],
+        errorByCheck: { build: "build error", bridge: "bridge error" },
+      })),
+    };
+    const mixed = {
+      ...initial,
+      commonPipelineIds: ["15"],
+      items: [...initial.items, failedItem("15", "invalid-config")],
+    };
+    f.replies.push(initial, mixed, mixed);
+    const { ci } = machine();
+    const { derivePrStatus } = await import("@/lib/pr-status");
+    for (const n of [1, 2, 2]) {
+      if (n === 2) await f.demand();
+      const c = await f.claim();
+      await ci.complete(c, await ci.run(c));
+      expect(await a.ready()).toBe(false);
+      expect(derivePrStatus((await f.pr()) ?? {}, undefined)?.errorLines).toEqual([
+        "bridge error",
+        "build error",
+        ...(n === 2 ? ["invalid-config"] : []),
+      ]);
+      expect(await f.db.select().from(integrationInbox)).toHaveLength(n);
+    }
+    await machine().drain();
+    const inputs = (await f.db.select().from(pendingAgentInputs)).filter(
+      (i) => i.integrationDeliveryId,
+    );
+    expect(inputs).toHaveLength(1);
+    const delivered = inputs[0]?.payload;
+    for (const name of ["invalid-config", "bridge", "build"]) expect(delivered).toContain(name);
+    expect(delivered).not.toContain("mr-parent");
+  });
+
   it("pinned CI machine presents a failed branch alongside a green exact MR", async () => {
     const f = await pinnedFixture("gitlab");
     await f.activate("b1");
@@ -5437,6 +5557,7 @@ describePostgres("account Git PAT authority races", () => {
       ) {
         expect(cmd.op.separatePipelines).toBe(true);
         expect(cmd.op.proveTagExclusions).toBe(true);
+        if ("commonPipelineIds" in value) return { ...ack, result: { ok: true, value } };
         const bound = "mrPipelineId" in value ? value.mrPipelineId : undefined;
         const items = (value.items as { kind: string; id: string }[]).map((i) => ({
           ...i,

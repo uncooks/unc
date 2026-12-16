@@ -1133,7 +1133,10 @@ describe("PR row CI progress", () => {
         },
       },
     };
-    const render = (handoff: { headSha: string; stage: "preparing" | "sending" } | null) =>
+    const render = (
+      handoff: { headSha: string; stage: "preparing" | "sending" } | null,
+      data: ArtifactRefData = failedRefData,
+    ) =>
       renderToStaticMarkup(
         createElement(ArtifactRow, {
           artifact: {
@@ -1142,14 +1145,14 @@ describe("PR row CI progress", () => {
             title: "CI",
             prNumber: 1,
             prUrl: MR_URL,
-            refData: failedRefData,
+            refData: data,
           },
           onSelect: vi.fn(),
           gitProvider: "gitlab",
           repoUrl: REPO,
-          prStatus: derivePrStatus(failedRefData, undefined),
-          ciProgress: deriveCiProgress(failedRefData),
-          ciHandoff: prCiHandoff(handoff, failedRefData),
+          prStatus: derivePrStatus(data, undefined),
+          ciProgress: deriveCiProgress(data),
+          ciHandoff: prCiHandoff(handoff, data),
         }),
       );
     const dotLabel = (html: string) =>
@@ -1159,6 +1162,20 @@ describe("PR row CI progress", () => {
         html,
       );
 
+    const rearmed = render(
+      { headSha: "ABCDEF0123456789", stage: "preparing" },
+      {
+        headSha: "ABCDEF0123456789",
+        repository: { provider: "gitlab" },
+        ci_old: "running",
+        gitlabCiScope: {
+          status: "failure",
+          failures: [{ name: "invalid-config", error: "invalid-config" }],
+        },
+      },
+    );
+    expect(dotLabel(rearmed)).toBe("Preparing CI failure for the coordinator");
+    expect(dotClass(rearmed)?.slice(1).join(" ")).toContain("pulse-soft");
     for (const [stage, sentence] of [
       ["preparing", "Preparing CI failure for the coordinator"],
       ["sending", "Sending CI failure to the coordinator"],

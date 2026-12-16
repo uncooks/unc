@@ -348,8 +348,11 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
           OR h.inventory_status IS NULL
           OR h.inventory_status IN ('pending', 'unknown')
         )
-        AND jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("failure")})
-        AND NOT jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("running")})
+        AND CASE WHEN h.provider='gitlab' AND handoff_pr.ref_data#>>'{gitlabCiScope,status}' IN ('success','running','failure')
+          THEN handoff_pr.ref_data#>>'{gitlabCiScope,status}'='failure'
+          ELSE jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("failure")})
+            AND NOT jsonb_path_exists(handoff_pr.ref_data, ${ciKeyHasValue("running")})
+        END
         THEN 'preparing'
     END AS stage
     FROM forge_ci_head_states h

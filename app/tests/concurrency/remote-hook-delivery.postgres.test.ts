@@ -1218,6 +1218,8 @@ describePostgres("remote webhook transport", () => {
 
     it.each([
       ["Pipeline Hook", "direct"],
+      ["Pipeline Hook", "expired-before"],
+      ["Pipeline Hook", "expired-after"],
       ["Pipeline Hook", "retained"],
       ["Pipeline Hook", "ci-only"],
       ["Pipeline Hook", "common"],
@@ -1229,7 +1231,7 @@ describePostgres("remote webhook transport", () => {
       async (event, mode) => {
         const exact = event === "Pipeline Hook" && mode !== "unproved";
         const row = await remote("a", "ra", "shared", "gitlab");
-        await installPat(row);
+        const patId = await installPat(row);
         const binding = await activate(row);
         const add = async (number: number, mr: number) => {
           const id = ulid();
@@ -1307,7 +1309,33 @@ describePostgres("remote webhook transport", () => {
               }),
         };
         const send = () => signedDirect(row, "synthetic", raw, event);
-        if (exact) {
+        const expires = mode === "expired-before" || mode === "expired-after";
+        const expire = () =>
+          first.query(
+            "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+            [patId],
+          );
+        if (expires) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          if (mode === "expired-before") await expire();
+          expect((await send()).status).toBe(200);
+          if (mode === "expired-after") await expire();
+          const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+          await createForgeMachine(first.db, {
+            upgrade: () => Promise.reject(Error("no upgrade")),
+          }).replay();
+          expect(
+            await first.query(
+              "select access_target#>>'{frozen,machine,state}' state, access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+            ),
+          ).toEqual([{ state: "admitted", completion: null }]);
+          expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+          expect(
+            await first.query(
+              "select id from integration_inbox where connection_key='forge_machine:request:v1'",
+            ),
+          ).toEqual([]);
+        } else if (exact) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const current = consumer;
           consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
@@ -1324,10 +1352,20 @@ describePostgres("remote webhook transport", () => {
           consumer = current;
         } else expect((await send()).status).toBe(200);
         await add(3, 12);
-        if (exact) await recover("synthetic");
+        if (expires)
+          await first.query(
+            "update account_integrations set config=jsonb_set(config,'{expiresAt}','null'::jsonb) where id=$1",
+            [patId],
+          );
+        else if (exact) await recover("synthetic");
         expect((await send()).status).toBe(200);
         await recoverMachineFacts(first.db);
         await recoverMachineFacts(first.db);
+        expect(
+          await first.query(
+            "select access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+          ),
+        ).toEqual([{ completion: "handed_off" }]);
         expect(
           await first.query(
             "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",

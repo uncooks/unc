@@ -11,7 +11,7 @@ import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import type { RemoteAnchor } from "@/server/git/remote-connection";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
-import { lockedCiTask, type PinnedOwner } from "./ci-pinned-owners";
+import { lockedCiTask, type StructuralCiOwner } from "./ci-pinned-owners";
 import { REQUEST_KEY } from "./machine-inbox";
 
 export const requestSchema = z.strictObject({
@@ -36,7 +36,7 @@ export const requestFenceSchema = z.strictObject({
 });
 export type RequestFence = z.infer<typeof requestFenceSchema>;
 
-export function requestsFor(owner: PinnedOwner, sha: string, base: string | null) {
+export function requestsFor(owner: StructuralCiOwner, sha: string, base: string | null) {
   const { pin, taskId } = owner;
   const common = {
     taskId,
