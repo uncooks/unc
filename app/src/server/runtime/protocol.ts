@@ -969,6 +969,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("mergePullRequest"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       number: z.number().int().positive(),
       expectedHeadSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       expectedBaseBranch: z.string().min(1),
@@ -1084,6 +1085,7 @@ export function repositoryHookCapability(op: ProviderOperation) {
 export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "mergePullRequest" && op.expectedRepositoryId) return "pinned-merge-v1";
   if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
   const hook = repositoryHookCapability(op);
   if (hook) return hook;
@@ -2286,6 +2288,12 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
+      requestHead: z
+        .strictObject({
+          number: z.number().int().positive(),
+          sha: z.string().regex(/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+        })
+        .optional(),
       branch: z.string().min(1).max(256).optional(),
       deadlineMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     })
@@ -2294,6 +2302,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     .refine(matchingGitProvider, "authScheme does not match provider")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null")
     .refine((command) => {
+      if (command.requestHead && (!command.deadlineMs || command.branch)) return false;
       if (command.branch === undefined) return true;
       const branch = normalizeBranchName(command.branch);
       return branch.ok && branch.value === command.branch;

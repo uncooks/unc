@@ -522,8 +522,9 @@ export async function remoteConnections(
 export async function observeRemoteAutomationAnchor(
   db: AppDbOrTx,
   ref: RemoteRef,
+  purpose: "automation" | "publication" = "automation",
 ): Promise<RemoteAnchor | null> {
-  const [result] = await resolve(db, [ref], "automation");
+  const [result] = await resolve(db, [ref], purpose);
   return result?.selection?.anchor ?? null;
 }
 

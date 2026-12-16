@@ -293,6 +293,10 @@ async fn bind_operation(
             expected_repository_id: Some(expected),
             ..
         }
+        | MergePullRequest {
+            expected_repository_id: Some(expected),
+            ..
+        }
         | PushBranch {
             expected_repository_id: Some(expected),
             ..

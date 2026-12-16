@@ -7,6 +7,14 @@ export const pinnedArchiveProvenanceSchema = z.strictObject({
   remoteId: z.string().min(1),
   accountId: z.string().min(1),
   repository: verifiedGitRepositorySchema,
+  memberCommandId: z.string().optional(),
+  request: z
+    .strictObject({
+      journalId: z.uuid().nullable(),
+      url: z.url(),
+      baseBranch: z.string().min(1),
+    })
+    .optional(),
 });
 export type PinnedArchiveProvenance = z.infer<typeof pinnedArchiveProvenanceSchema>;
 

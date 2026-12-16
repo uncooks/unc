@@ -1,3 +1,4 @@
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { maintenanceMode, requireMaintenanceSend } from "./maintenance";
 import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
 import {
@@ -2363,6 +2364,19 @@ export async function sendCommandWithAckLocal(
   if (message.command.type === "ProviderOp") {
     const capability = providerOperationCapability(message.command.op);
     if (capability !== undefined) required.add(capability);
+  }
+  if (message.command.type === "FetchRepo" && message.command.requestHead) {
+    const policy = dispatchFence?.policy;
+    if (
+      !authority ||
+      policy?.kind !== "repo-runtime" ||
+      !policy.args ||
+      typeof policy.args !== "object" ||
+      !("lineageDigest" in policy.args) ||
+      policy.args.lineageDigest !== hashTaskStatePayload(message.command)
+    )
+      throw new CommandNotDispatchedError("Missing request lineage policy");
+    required.add("pinned-lineage-v1");
   }
   const pinned = pinnedSocketPolicy(message.command, dispatchFence?.policy, !!beforeDispatch);
   if (pinned) {

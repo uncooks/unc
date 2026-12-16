@@ -1,3 +1,5 @@
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { runtimeHasCapability } from "@/server/runtime/connection";
 import { isCommandAckLostError } from "@/server/runtime/command-errors";
 import { isSessionSupersededError } from "@/server/runtime/session-superseded-error";
 import {
@@ -299,9 +301,18 @@ export async function sendRepoRuntimeCommand(
     throw new CoverageChangedError();
   const repositoryAccess = commandRepositoryAccess(command);
   const selected = options.pinnedRepository;
+  if (
+    command.type === "FetchRepo" &&
+    command.requestHead &&
+    (!selected ||
+      !options.lockOwners ||
+      !runtimeHasCapability(target.runtimeId, "pinned-lineage-v1"))
+  )
+    throw new ProjectRepositoryMismatchError();
   const credential = options.executionFetchCredential;
   if (
     credential &&
+    command.type !== "InspectGitMerge" &&
     (command.type !== "FetchRepo" ||
       command.gitToken !== credential.envelope ||
       command.authScheme !== credential.authScheme)
@@ -323,6 +334,9 @@ export async function sendRepoRuntimeCommand(
           : {}),
       }
     : undefined;
+  const lineage =
+    (command.type === "FetchRepo" && command.requestHead !== undefined) ||
+    (command.type === "InspectGitMerge" && selected);
   const sshPolicyFence =
     command.type === "GitPushSsh" || command.type === "SetGitPushSshPermission" ? true : undefined;
   const nonWaiting = sshPolicyFence ?? options.nonWaiting;
@@ -358,6 +372,7 @@ export async function sendRepoRuntimeCommand(
                   coverageFence: options.coverageFence,
                   userCredential: options.userCredential,
                   owners: options.lockOwners?.policy,
+                  ...(lineage ? { lineageDigest: hashTaskStatePayload(command) } : {}),
                   repositoryAccess,
                   pinnedAccess,
                   nonWaiting,
@@ -426,6 +441,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       })
       .optional(),
     owners: dispatchPolicySchema.optional(),
+    lineageDigest: z.string().optional(),
     repositoryAccess: repoAccessSchema.optional(),
     pinnedAccess: pinnedAccessSchema.optional(),
     nonWaiting: z.literal(true).optional(),
@@ -433,8 +449,9 @@ const repoDispatchPolicy = defineDispatchPolicy(
     pushAnchor: remoteAnchorSchema.optional(),
   }),
   async (
-    { db, authority },
+    { db, authority, command },
     {
+      lineageDigest,
       target,
       coverageFence,
       userCredential,
@@ -448,7 +465,14 @@ const repoDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
-
+    if (
+      lineageDigest &&
+      (!command ||
+        hashTaskStatePayload(command) !== lineageDigest ||
+        owners?.kind !== "lineage-owner" ||
+        !pinnedAccess?.credential)
+    )
+      throw new ProjectRepositoryMismatchError();
     return runRepoRuntimeDispatchFence(
       db,
       authority,

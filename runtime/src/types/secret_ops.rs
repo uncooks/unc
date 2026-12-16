@@ -368,6 +368,8 @@ pub enum ProviderOperation {
         number: u64,
     },
     MergePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_repository_id: Option<String>,
         number: u64,
         expected_head_sha: String,
         /// The branch the merge was authorized into. The adapter refuses to

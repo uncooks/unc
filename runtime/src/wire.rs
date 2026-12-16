@@ -951,6 +951,13 @@ pub struct WireGitPushSshPermission {
     allowed: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRequestHead {
+    number: u64,
+    sha: String,
+}
+
 // SpawnAgent carries substantially more data than other variants by design.
 #[allow(clippy::large_enum_variant)]
 #[derive(Deserialize)]
@@ -1321,6 +1328,8 @@ pub enum WireCommand {
         auth_scheme: Option<crate::types::GitAuthScheme>,
     },
     FetchRepo {
+        #[serde(default, rename = "requestHead")]
+        request_head: Option<WireRequestHead>,
         #[serde(default, rename = "deadlineMs")]
         deadline_ms: Option<u64>,
         #[serde(default)]
@@ -5559,6 +5568,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             auth_scheme,
         }),
         WireCommand::FetchRepo {
+            request_head,
             agent_id,
             repo_url,
             verified_owner,
@@ -5576,7 +5586,18 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             if deadline_ms.is_some_and(|value| value == 0 || value > 9_007_199_254_740_991) {
                 return Err("FetchRepo deadline is invalid".into());
             }
+            if let Some(head) = &request_head {
+                if branch.is_some()
+                    || deadline_ms.is_none()
+                    || head.number == 0
+                    || head.number > 9_007_199_254_740_991
+                {
+                    return Err("Invalid request head selector".into());
+                }
+                validate_optional_remote_sha(Some(&head.sha), "requestHead.sha")?;
+            }
             Ok(Command::FetchRepo {
+                request_head: request_head.map(|h| (h.number, h.sha)),
                 agent_id: AgentId::new(agent_id),
                 repo_url,
                 verified_owner,
@@ -9252,6 +9273,23 @@ mod tests {
             } else {
                 assert!(command.is_err());
             }
+        }
+    }
+
+    #[test]
+    fn bounded_fetch_validates_request_head() {
+        for (number, sha, branch, valid) in [
+            (3, "a".repeat(40), None, true),
+            (0, "a".repeat(40), None, false),
+            (3, "0".repeat(40), None, false),
+            (3, "c".repeat(39), None, false),
+            (3, "b".repeat(40), Some("main"), false),
+        ] {
+            let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
+                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},
+                    "gitToken":null,"authScheme":null,"deadlineMs":1000,"branch":branch,"requestHead":{"number":number,"sha":sha}}});
+            let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
+            assert_eq!(wire_command_to_command(msg.command).is_ok(), valid);
         }
     }
 

@@ -76,16 +76,25 @@ export async function sendPinnedTaskFetchRepo(
     selected: PinnedExecutionRepository;
     repository: VerifiedGitRepository;
     credential: ExecutionFetchCredential;
+    requestHead?: { number: number; sha: string };
     branch?: string;
     deferReconcile?: boolean;
   },
-  options: Pick<RepoRuntimeDispatchOptions, "lockOwners">,
+  options: Pick<RepoRuntimeDispatchOptions, "lockOwners" | "timeoutMs" | "nonWaiting">,
 ) {
   const { credential } = input;
   const ack = await sendRepoRuntimeCommand(
     db,
     target,
-    fetchRepoCommand(input.agentId, input.repository, credential, input.branch),
+    {
+      ...fetchRepoCommand(input.agentId, input.repository, credential, input.branch),
+      ...(input.requestHead
+        ? {
+            requestHead: input.requestHead,
+            deadlineMs: Date.now() + (options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
+          }
+        : {}),
+    },
     {
       ...options,
       pinnedRepository: input.selected,

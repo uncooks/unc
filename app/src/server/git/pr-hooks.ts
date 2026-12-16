@@ -1,5 +1,7 @@
 import {
   lockPinnedPublication,
+  operationForCall,
+  pinnedReviewClaim,
   type PinnedFence,
 } from "@/server/engine/results/pinned-publication-fence";
 import { pinnedAction } from "@/server/engine/results/pinned-request";
@@ -166,7 +168,10 @@ export async function onPinnedRequestReady(
   try {
     const link = await db.transaction(async (tx) => {
       const live = await lockPinnedPublication(tx, f);
-      if (!live.automation || !live.actor || live.mode !== "publish") return null;
+      if (!live.actor || !live.review) return null;
+      const op = await operationForCall(tx, f.anchor, f.owner, operationId);
+      const claim = pinnedReviewClaim(live, f.owner, op, number);
+      if (!claim) return null;
       const actor = await findLinkedForgeActor(
         tx,
         {
@@ -177,13 +182,13 @@ export async function onPinnedRequestReady(
         },
         { userId: live.actor },
       );
-      if (!actor) return null;
-      const claim = {
-        projectId: f.owner.projectId,
-        repoUrl: f.anchor.repoUrl,
-        prNumber: number,
-        linkId: actor.id,
-      };
+      if (
+        !actor ||
+        actor.id !== claim.linkId ||
+        actor.accountId !== live.review.accountId ||
+        actor.providerId !== live.review.providerId
+      )
+        return null;
       const inserted = await tx
         .insert(gitReviewRequests)
         .values(claim)

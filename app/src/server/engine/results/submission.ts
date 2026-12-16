@@ -987,7 +987,7 @@ export async function commitResultSubmission(
                     .set({ updatedAt: dbNow() })
                     .where(eq(tasks.id, input.taskId));
                 }
-                if (repository)
+                if (repository && !task.remoteId)
                   await demandResultCi(rawTx, {
                     projectId: input.projectId,
                     taskId: input.taskId,
