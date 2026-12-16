@@ -43,6 +43,7 @@ export class GithubPartialRepositoryListError extends GithubOperationFailedError
   constructor(
     failure: GithubOperationFailedError,
     repositoryObservations: readonly RepositoryObservation[],
+    readonly accounted: boolean,
   ) {
     super(failure.operation, failure.reason, failure.status);
     this.#repositoryObservations = repositoryObservations;
@@ -105,7 +106,10 @@ async function paginate<T>(input: {
         signal: input.signal,
         redirect: "error",
       });
-      text = await response.text();
+      if (input.single && !response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        text = "";
+      } else text = await response.text();
     } catch {
       throw new GithubOperationFailedError(
         input.operation,
@@ -245,7 +249,7 @@ async function listInstallationRepositoryObjects(
       error instanceof GithubAppApiError ? error.status : null,
     );
   }
-  const progress = { harvested: false };
+  const progress = { harvested: false, accounted: false };
   const single = !!observer;
   observer?.beginEnumeration();
   try {
@@ -263,6 +267,7 @@ async function listInstallationRepositoryObjects(
             if (observation) observations.push(observation);
           }
           progress.harvested = true;
+          progress.accounted = observations.length === repositories.length;
           const { total_count: count } = z
             .object({ total_count: z.number().int().min(0).max(100) })
             .parse(json);
@@ -307,6 +312,7 @@ async function listInstallationRepositoryObjects(
             signal.aborted ? "deadline" : "request_failed",
           ),
       observations,
+      progress.accounted,
     );
   }
 }

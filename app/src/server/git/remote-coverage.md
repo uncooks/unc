@@ -284,7 +284,10 @@ export UNC_GIT_MAINTENANCE=activation
 
 Use the **matched** v36 builds with cutover proof support, not just any v36.
 Pass all four UNC variables (directory, both pins and maintenance mode) to the
-activation app. For replicas pass the same run ID to the outbound signing CLI.
+activation app. For replicas pass all four to the outbound signing CLI too.
+Use the same protected, writable journal directory (not a copy), service UID,
+deployment secret and database for the app, CLI and stopped checks. Serialize
+all scans, signing and stopped commands; never remove a live busy guard.
 Keep public traffic closed. Isolate direct listener access to trusted runtime
 and operator sources. Allow only /ws/runtime with existing admission and PoP,
 the single unbatched admin POST below, and required authenticated custody:
@@ -324,9 +327,12 @@ admin session to POST /api/trpc/reconcileObserver with application/json:
   PAT requires every configured path. Absence from a complete enumeration
   does not verify a route.
 - Incomplete: investigate access, expiry, provider support and runtime
-  availability; retry under the hold. A received rate-limit refusal or a
-  confirmed bot prerequisite failure before any project read needs a fresh
-  complete scan. Neither adds nor clears a lost-response veto.
+  availability; retry under the hold. A definitive HTTP refusal at headers
+  (even if its body disconnects), a certified no-execution refusal, or a
+  fully classified page without pagination proof requires a complete retry.
+  None adds or clears a lost-response veto. Keep valid contradictions even
+  on failure. A lost reply, truncated successful inventory or unclassified
+  row requires fresh positive evidence; omission on retry is insufficient.
   `unresolved` counts interrupted routes
   requiring fresh positive evidence. `unresolvedMarkers` lists attachments
   still needing a fresh contradictory observation and committed marker.
@@ -506,16 +512,19 @@ retry, wait for the attempt to finish and move any existing receipt to a
 protected audit file before signaling again. No Redis or storage migration is
 needed for either single-app path.
 
-The output includes only completed exact false receipts, not credentials.
-A retained exact true does not require a receipt; if no captured rules were
-refreshed and all remain true, `[]` is sufficient for the stopped release check.
-Unknown or unselectable authority does not produce a receipt; a credential-less
-route may instead retain its transferred true without acquiring a grant. A
-reservation timestamp or successful inventory is not a completion receipt. If
-the command fails, keep the gate closed and retry under the hold (don't use
-a partial or empty output from a
-failed invocation). Do not run any further branch refresh after collecting
-receipts; another reservation or settlement can invalidate them.
+Run the **entire exact worklist** even when every transferred rule remains
+true. A successful invocation records completion and the ordered false-receipt
+digest in the authenticated journal for this run and transfer. Use only its
+published output, including `[]` when no false receipts resulted. For nonempty
+worklists, writing `[]` yourself without completion cannot pass. A new scan,
+restart or signing attempt invalidates previous completion. On failure, hold
+and rerun the whole list after remediation; never splice attempts.
+
+An exact existing true remains an SSH veto if selection finds only a missing
+credential or a fenced App read establishes missing Administration read.
+Neither grants access or earns false credit. Do not broaden grants. Unknown
+policy, stale authority, settlement loss and partial attempts block completion.
+Do not refresh any branch again before the switch.
 
 Drain and freeze writers again after the **last** activation refresh and
 before opening ingress. Build the final check input using the saved transfer.
@@ -547,6 +556,11 @@ WHERE state = 'attached' AND repository_conflict_revision IS NOT NULL
 ORDER BY account_id, project_id, id;
 ```
 
+**Independent parent gate — currently blocked.** Neither stopped success nor
+staged tests authorize ingress. Require the [production pinned CI and replay
+rehearsal](remote-hook-cutover.md#production-pinned-ci-and-replay-gate) on
+the matched build; leave controls and ingress off without that evidence.
+
 After joint release and SQL audits pass, retain the run-bound checkedAt and
 exclusive validUntil deadline (null only when none). Stop activation, remove
 all activation pins, opt-ins and mounts from serving processes, and start the
@@ -558,7 +572,10 @@ printf '%s\n' 'services:' '  app:' '    environment:' '      UNC_GIT_MAINTENANCE
 base_compose -f "$CUTOVER_DIR/fenced.yml" up -d --no-deps --force-recreate app
 ```
 
-Verify private health and that observer POST and ordinary work are unavailable.
+Require a fresh runtime connection to this fenced app. Verify private health,
+lease and store/key evidence, and that observer POST, provider dispatch and
+ordinary work are unavailable. Neither fenced phase should advance reseal
+demand, consume first-runtime role setup or acknowledge retained work.
 Keep all writers fenced until the ingress boundary. Require the protected
 check output for the pinned original and active run; reject missing, malformed
 or mismatched output. At the actual switch require trusted UTC at or after
@@ -567,7 +584,9 @@ strictly before validUntil (unless explicitly null). If late or uncertain, do no
 reconciliation under the original obligations. Only at that boundary enable
 normal traffic and scheduled writers by rolling in matched apps without the
 fence (Compose: `base_compose up -d --no-deps --force-recreate app`). Require
-normal runtime reconnect and reconciliation. The CLI does not open ingress.
+a fresh normal runtime connection, first-runtime adapter/model repair where
+due, retiring-key reseal demand and exactly-once retained work reconciliation.
+Do not promote a fenced socket in place. The CLI does not open ingress.
 
 ### Historical branch links — required before reopening ingress
 

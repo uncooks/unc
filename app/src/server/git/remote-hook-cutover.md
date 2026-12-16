@@ -68,6 +68,35 @@ Authorize settings reads and mutations before invoking these services. Status an
 
 ## Offline evidence and joint switch
 
+### Production pinned CI and replay gate
+
+**Blocked until integrated.** Before switching ingress or exposing multi-remote
+controls, record evidence on the matched production build, on restored data,
+that the registered producer, worker, readiness and receipt writer replace
+scalar ownership together. Pin a task to non-default B, change the default
+to A, restart and publish on B. Withhold B's webhook: require polling to
+recover exact B repository, PR, head CI and readiness without touching A.
+Queue a B receipt, restart, replay it and redeliver the webhook; verify one
+settlement on B only. Save build, pins, receipt and outcomes with the release
+record. Also require the [pinned CI cutover checks](pinned-ci-cutover.md),
+including authorized replay of queued and catch-up receipts in either order.
+Staged harnesses and stopped policy checks cannot satisfy this gate.
+
+### Joint operator handoff
+
+For a nonempty signing list require the authenticated completion for the
+same run and exact transfer, even with no false receipts. Only a completed
+attempt may retain exact true for missing credentials or confirmed App
+Administration read refusal. Keep that SSH veto; no new grants. On failure
+or expiry keep ingress closed, stop, restart under the original obligations,
+rescan and repeat signing and stopped verification. Roll back only with
+matching stopped database, runtime volumes and key custody; preserve evidence.
+Reconnect fresh for activation, fenced-normal and ordinary startup. Keep
+ordinary roles, reseal and replay deferred through both fences. Bind the
+actual switch to the checked run and exclusive deadline including clock
+uncertainty and switch duration. Verify deferred work and single replay on
+the fresh normal session.
+
 The release that mounts these consumers must also finish settings authorization, pinned task execution and store fencing, repository-scoped Forge routing, and the joint writer/job switch. It must not enable multi-remote controls or Forge automation before these consumers are ready.
 
 1. **Rehearse on restored backups.** Follow [observer compatibility and outage boundary](remote-coverage.md#observer-compatibility-and-outage-boundary). Verify each App size before outage (suspended or cached only means unknown, not a verified fit). No preflight counts grant held credit. Use matching control-plane and runtime builds at protocol 36, including verified execution ownership. Bound hook administration requires `repository-bound-hooks-v1`, bound branch rules require `repository-bound-reads-v1`, bound branch existence and creation require `repository-bound-branches-v1`, and bound repository file listing requires `repository-editor-reads-v1`. The protocol number does not replace these per-operation capability checks. Verify selection and relay/socket-owner fencing. Before release, run disposable GitHub numeric-repository hook create, inspect/update and cleanup against a test repository, and verify a mismatched callback or repository fails without mutation. Rehearse GitLab signing and owned-marker recovery too. Do not use a production repository or an unrelated hook for the smoke test.

@@ -41,6 +41,7 @@ interface Journal {
   original: string;
   runId: string;
   transfer: string;
+  signingReceipts?: string;
   routes: string;
   // A new contradiction must advance even an already present conflict revision.
   markers: Record<string, string | null>;
@@ -209,6 +210,7 @@ export async function freezeObservers(
         requireEvidence(state.transfer === digest(transfer), "transfer changed", "observer");
         checkInventory(state, live, true);
         state.runId = randomUUID();
+        delete state.signingReceipts;
       }
       state.transfer = digest(transfer);
       state.routes = live.routes;

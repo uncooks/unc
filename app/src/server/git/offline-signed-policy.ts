@@ -41,7 +41,7 @@ export const transferSchema = z.strictObject({
   routes: hash,
   tuples: z.array(tupleSchema),
 });
-const receiptSchema = z.strictObject({
+export const receiptSchema = z.strictObject({
   accountId: id,
   projectId: id,
   remoteId: id,
@@ -320,7 +320,7 @@ export async function offlineSignedPolicy(
   // oxlint-disable-next-line typescript/no-restricted-types -- Validate offline operator input before reading it.
   input: unknown,
   run: Run,
-  checkObservers?: (tx: Tx, transfer: Transfer) => Promise<object>,
+  checkObservers?: (tx: Tx, transfer: Transfer, receipts: object[]) => Promise<object>,
 ) {
   if (run === "capture") {
     const parsed = z.array(proofSchema).safeParse(input);
@@ -418,7 +418,7 @@ export async function offlineSignedPolicy(
         );
       }
     }
-    const observers = await checkObservers?.(tx, transfer);
+    const observers = await checkObservers?.(tx, transfer, receipts);
     return { verified: live.tuples.length, ...observers };
   });
 }

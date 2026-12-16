@@ -443,8 +443,9 @@ async function settleInstallationObservations(
   binding: Snapshot["row"],
   credentialGeneration: string | null,
   observations: readonly RepositoryObservation[],
+  accounted = true,
 ) {
-  await input.observer?.observe(observations);
+  await input.observer?.observe(observations, accounted);
   if (
     !binding ||
     (input.bind && input.bind.accountId !== binding.accountId) ||
@@ -572,6 +573,7 @@ export async function syncInstallation(
             snapshot.row,
             credentialGeneration,
             error.repositoryObservations,
+            error.accounted,
           );
         // Credential loading can fail before any provider I/O. Attribute a failed
         // attempt to GitHub only while the issuer that authorized it is still live.

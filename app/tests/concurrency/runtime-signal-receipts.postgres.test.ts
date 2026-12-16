@@ -1,3 +1,4 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { describeDbError } from "@/server/db/error";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import * as runtimeHandshake from "@/server/runtime/signals/handshake";
@@ -26,7 +27,7 @@ import { openRound } from "@/server/engine/validation-rounds";
 import { createLoadMeasurement, LoadOperations } from "../helpers/load-measurement";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { getColumns } from "drizzle-orm";
-import { runtimeStateStreamCursors } from "@/server/db/schema";
+import { accountKeys, roles, runtimeStateStreamCursors } from "@/server/db/schema";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -2233,6 +2234,15 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     const key = `rt_${ulid()}`;
     const { runtimeId, streamEpoch, spawnIncarnationId, turnEpoch } = f;
     const { taskId, coordinator } = f.scaffold;
+    const { accountId, coordinatorRoleId } = f.scaffold;
+    // Simulate deployment-wide first admission in this shared test database.
+    await db.update(runtimes).set({ connectedAt: null });
+    const [retiring] = await db
+      .update(accountKeys)
+      .set({ status: "retiring", resealDueAt: null })
+      .where(eq(accountKeys.accountId, accountId))
+      .returning();
+    const kid = must(retiring, "retiring key").id;
     await db
       .update(runtimes)
       .set({ apiKeyHash: hashApiKey(key) })
@@ -2329,7 +2339,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
             JSON.stringify(
               signalEnvelope({
                 type: "Handshake",
-                store: { encrypted: false, tokenKid: null },
+                store: { encrypted: true, tokenKid: kid },
                 runtimeId,
                 apiKey: key,
                 connectionId,
@@ -2359,6 +2369,17 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
           ws.send(JSON.stringify(invalid));
           await socketCheckpoint(ws);
           await server.settle();
+          const [current] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+          expect(current).toMatchObject({
+            activeConnectionId: connectionId,
+            storeKeyKid: kid,
+            storeEncrypted: true,
+          });
+          expect(current?.connectedAt).toEqual(mode ? null : expect.any(Date));
+          const [keyState] = await db.select().from(accountKeys).where(eq(accountKeys.id, kid));
+          expect(keyState?.resealDueAt).toEqual(mode ? null : expect.any(Date));
+          const [role] = await db.select().from(roles).where(eq(roles.id, coordinatorRoleId));
+          expect(role?.agent.model).toBe(mode ? "sonnet" : "opus");
           if (!mode) {
             expect(acks).toContain(queued.signalId);
             expect(rejects).toContain(invalid.signalId);
@@ -8971,6 +8992,7 @@ describePostgres("runtime socket task-lane commit order", () => {
         withWorker: false,
         taskNumber: child.taskNumber + 1,
       });
+      await seedVerifiedGitCoordinator(rig.db, goal);
       await updateTaskPolicy(rig.db, goal.taskId, { kind: "goal" });
       await updateTaskPolicy(rig.db, child.taskId, {
         projectId: goal.projectId,

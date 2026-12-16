@@ -126,6 +126,7 @@ export async function runObserverAction(
         return { status: duty.status, receiptId: duty.receiptId };
       });
     const { source, membership } = await db.transaction(current);
+    delete state.signingReceipts;
     const attempt = randomUUID();
     const previous = duty.status === "denied" || duty.status === "confirm" ? duty.last : undefined;
     delete duty.receiptId;

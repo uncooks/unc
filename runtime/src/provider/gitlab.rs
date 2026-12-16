@@ -462,13 +462,9 @@ async fn held_listing(
         if let Some(scan) = observations.as_deref_mut() {
             scan.pending_page = true;
         }
-        let reply = t
-            .request(Method::GET, path, &params, None, true, None, false)
-            .await?;
+        let reply = t.inventory_page(path, &params).await?;
         if reply.status.as_u16() != 200 {
-            if !reply.truncated
-                && (reply.status.is_client_error() || reply.status.is_server_error())
-            {
+            if reply.status.is_client_error() || reply.status.is_server_error() {
                 if let Some(scan) = observations.as_deref_mut() {
                     scan.pending_page = false;
                 }
@@ -482,6 +478,19 @@ async fn held_listing(
         if let Some(scan) = observations.as_deref_mut() {
             for row in rows {
                 scan.observe(t, row)?;
+                // Missing classification is not evidence of indirect access.
+                if !row["permissions"]
+                    .get("project_access")
+                    .is_some_and(|access| {
+                        access.is_null() || matches!(access["access_level"].as_u64(), Some(1..=100))
+                    })
+                {
+                    scan.incomplete = true;
+                }
+            }
+            scan.pending_page = false;
+            if scan.incomplete {
+                return Err(bad());
             }
         }
         let header = |key: &str| {
@@ -514,18 +523,9 @@ async fn held_listing(
             if route.is_empty() || !paths.insert(route.to_owned()) {
                 return Err(bad());
             }
-            if projects {
-                let access = row["permissions"].get("project_access").ok_or_else(bad)?;
-                if !access.is_null() && !matches!(access["access_level"].as_u64(), Some(1..=100)) {
-                    return Err(bad());
-                }
-            }
             high = key;
             ids.push(key.to_string());
             out.push(row.clone());
-        }
-        if let Some(scan) = observations.as_deref_mut() {
-            scan.pending_page = false;
         }
         if remaining <= 100 {
             return Ok(out);

@@ -1,3 +1,4 @@
+import { GitProviderError } from "@/server/git/errors";
 import type { ObserverHooks } from "../observer-scan";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
 import {
@@ -345,7 +346,12 @@ async function fetchState(
     );
     return { ok: true, probe, slot, envelope, observations: evidence.observations };
   } catch (error) {
-    if (error instanceof RuntimeRequiredError && error.mutationUnsent) await observer?.observe([]);
+    if (
+      (error instanceof RuntimeRequiredError ||
+        (error instanceof GitProviderError && !error.wireProvider)) &&
+      error.mutationUnsent
+    )
+      await observer?.observe([]);
     if (error instanceof CoverageChangedError) return "stale";
     if (error instanceof Error && isGitlabTokenRejected(error))
       return { ok: false, slot, envelope, observations: evidence.observations };

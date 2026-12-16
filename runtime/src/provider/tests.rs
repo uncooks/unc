@@ -10511,7 +10511,13 @@ async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refu
                 "/api/v4/projects" => {
                     assert_ne!(case, "group failure");
                     if case == "limited" {
-                        return raw(429, "");
+                        // Headers arrive but the error body never finishes.
+                        return raw(
+                            429,
+                            Body::from_stream(futures_util::stream::pending::<
+                                std::io::Result<String>,
+                            >()),
+                        );
                     }
                     assert!(e.uri.contains("page=1") && !e.uri.contains("&page=2"));
                     let after = e.uri.contains("id_after=100");
@@ -10566,6 +10572,11 @@ async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refu
         let reply = gl(&t, json!({
             "type":"gitlabBotCoverage", "userId":"42", "includeEvidence":true, "cutoverPagination":true
         })).await.unwrap();
+        assert_eq!(
+            reply["observationsAccounted"] == true,
+            !matches!(case, "stable" | "classification" | "truncated"),
+            "{case}"
+        );
         if matches!(case, "group failure" | "limited") {
             assert_eq!(reply["observationsAccounted"], true);
             assert_eq!(reply["repositoryObservations"], json!([]));
