@@ -16,6 +16,8 @@ import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import { managerKindSql } from "@/lib/manager-task";
 import { not } from "drizzle-orm";
+import { branchUrlFor } from "@/lib/git-urls";
+import { currentHistoricalBranchArtifactSource } from "@/server/git/source-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
@@ -94,6 +96,7 @@ import {
   taskUpdateContentSchema,
 } from "@/lib/task-schemas";
 import {
+  getTaskForUser,
   getProjectForDeliverable,
   getProjectForUser,
   withProjectReadSnapshot,
@@ -1930,6 +1933,38 @@ const taskCrudRouter = router({
       return typeof taskId === "string" && typeof projectId === "string"
         ? { taskId, projectId, title: projected.title, href: await buildTaskPath(ctx.db, taskId) }
         : null;
+    }),
+
+  // POST only: current proof is for this explicit open, never a cacheable task field.
+  resolveHistoricalBranchLink: protectedProcedure
+    .input(
+      z.union([
+        z.strictObject({ taskId: z.string().min(1), artifactId: z.string().min(1) }),
+        z.strictObject({ taskId: z.string().min(1), eventId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if ((ctx.requestCallCount ?? 1) !== 1) return null;
+      const userId = ctx.session.user.id;
+      const { taskId } = input;
+      const { accountId, task, membershipId } = await getTaskForUser(ctx.db, userId, taskId);
+      const source = await currentHistoricalBranchArtifactSource(
+        ctx.db,
+        { accountId, projectId: task.projectId, taskId, userId, membershipId },
+        input,
+      );
+      // The proof supplies a web base. Never strip a second clone suffix
+      // and accidentally route a literal repository name to its sibling.
+      if (!source || /\.git$/i.test(source.repoUrl)) return null;
+      const current = await getTaskForUser(ctx.db, userId, taskId);
+      if (
+        current.accountId !== accountId ||
+        current.membershipId !== membershipId ||
+        current.task.projectId !== task.projectId ||
+        current.task.remoteId !== task.remoteId
+      )
+        return null;
+      return branchUrlFor(source.gitProvider, source.repoUrl, source.branch);
     }),
 
   listArtifacts: protectedProcedure

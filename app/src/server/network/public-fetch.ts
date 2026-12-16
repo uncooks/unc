@@ -5,7 +5,34 @@ import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { pinnedLookup } from "./public-address";
 import { assertForgeHostAddressesAllowed, type PrivateForgeHosts } from "./private-forge-hosts";
 
+export type SendFence = (send: () => void) => Promise<void>;
+
+/** Initiate under the caller's locks, await the response after release. */
+export async function fencedSend<T>(fence: SendFence, start: () => Promise<T>): Promise<T> {
+  let response: Promise<T> | undefined;
+  await fence(() => {
+    if (response) throw new Error("Duplicate dispatch");
+    response = start();
+    // A fast rejection may precede the transaction commit.
+    void response.catch(() => undefined);
+  });
+  if (!response) throw new Error("Dispatch refused");
+  return response;
+}
+
+/** Fetch can redispatch a reusable POST body on HTTP 421, even with manual redirects. */
+class SingleDispatchAgent extends Agent {
+  private sent = false;
+
+  override dispatch(...args: Parameters<Agent["dispatch"]>): boolean {
+    if (this.sent) throw new Error("Request replay refused");
+    this.sent = true;
+    return super.dispatch(...args);
+  }
+}
+
 export interface PublicFetchOptions {
+  sendFence?: SendFence;
   httpsOnly?: boolean;
   maxBodyBytes?: number;
   /** Includes DNS, connection, headers and response consumption through EOF. */
@@ -154,21 +181,27 @@ export const publicFetch = (async (
   try {
     const pinned = await resolveDestination(url, signal, options);
     signal.throwIfAborted();
-    agent = new Agent({
+    const Transport = options.sendFence ? SingleDispatchAgent : Agent;
+    agent = new Transport({
       connect: { lookup: pinnedLookup(pinned.address, pinned.family), timeout: 10_000 },
       bodyTimeout: 0,
     });
     const request = new Request(url, init);
     request.headers.set("host", url.host);
-    const response = await abortable(
-      undiciFetch(url, {
+    const bodyBytes = request.body ? await abortable(request.arrayBuffer(), signal) : undefined;
+    const dispatch = () => {
+      signal.throwIfAborted();
+      return undiciFetch(url, {
         method: request.method,
         headers: [...request.headers],
-        body: request.body ? await abortable(request.arrayBuffer(), signal) : undefined,
+        body: bodyBytes,
         signal,
         redirect: "manual",
         dispatcher: agent,
-      }),
+      });
+    };
+    const response = await abortable(
+      options.sendFence ? fencedSend(options.sendFence, dispatch) : dispatch(),
       signal,
     );
     if (options.totalDeadlineMs === undefined) clearTimeout(timeout);

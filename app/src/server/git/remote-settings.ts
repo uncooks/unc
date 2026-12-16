@@ -1,4 +1,5 @@
 import { PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
+import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { TRPCError } from "@trpc/server";
@@ -80,7 +81,12 @@ function settingsVersion(projectId: string, rows: Remote[]) {
   ]);
 }
 
-export async function remoteViews(tx: Tx, accountId: string, projectId?: string) {
+export async function remoteViews(
+  tx: Tx,
+  accountId: string,
+  allowRecovery: boolean,
+  projectId?: string,
+) {
   const owners = await tx
     .select({ id: projects.id, slug: projects.slug })
     .from(projects)
@@ -121,8 +127,8 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
       slug: project.slug,
       version: settingsVersion(project.id, all),
       defaultRemoteId: active.find((r) => r.isDefault)?.id ?? null,
-      remotes: active.map(
-        ({
+      remotes: active.map((remote) => {
+        const {
           id,
           name,
           repoUrl,
@@ -132,7 +138,10 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
           defaultBranch,
           state,
           isDefault,
-        }) => ({
+        } = remote;
+        const conflicted = remote.repositoryConflictRevision !== null;
+        const connection = byId.get(id) ?? null;
+        return {
           id,
           name,
           repoUrl,
@@ -142,9 +151,14 @@ export async function remoteViews(tx: Tx, accountId: string, projectId?: string)
           defaultBranch,
           state,
           isDefault,
-          connection: byId.get(id) ?? null,
-        }),
-      ),
+          conflicted,
+          recoveryVersion: allowRecovery ? recoveryVersion(remote) : null,
+          connection:
+            conflicted && connection
+              ? { ...connection, ready: false, sshReady: false }
+              : connection,
+        };
+      }),
     };
   });
 }
