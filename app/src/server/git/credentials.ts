@@ -1,4 +1,3 @@
-import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { withReadConnection } from "@/server/db/read-connection";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { and, eq, sql } from "drizzle-orm";
@@ -232,7 +231,8 @@ function pat(
 export async function readProjectPat(
   db: AppDbOrTx,
   projectId: string,
-  preparation?: Pick<typeof projects.$inferSelect, "id" | "gitProvider">,
+  preparation?: Pick<typeof projects.$inferSelect, "id" | "gitProvider"> &
+    ({ upgradeHeld: boolean } | Pick<typeof projects.$inferSelect, "gitUpgrade">),
 ): Promise<ResolvedGitCredential | null> {
   if (preparation && preparation.id !== projectId)
     throw new Error("PAT project preparation mismatch");
@@ -246,17 +246,31 @@ export async function readProjectPat(
     preparation ??
     (
       await db
-        .select({ gitProvider: projects.gitProvider })
+        .select({
+          gitProvider: projects.gitProvider,
+          upgradeHeld: sql<boolean>`${projects.gitUpgrade} is not null`,
+        })
         .from(projects)
         .where(eq(projects.id, projectId))
         .limit(1)
     )[0];
-  if (!project?.gitProvider) throw new RepoRequiredError(projectId);
+  if (
+    !project?.gitProvider ||
+    ("upgradeHeld" in project ? project.upgradeHeld : project.gitUpgrade)
+  )
+    throw new RepoRequiredError(projectId);
   return pat(stored.envelope, project.gitProvider, {
     kind: "pat",
     secretId: stored.secretId,
     secretUpdatedAt: stored.secretUpdatedAt,
   });
+}
+
+function credentialProjectSelection() {
+  return {
+    ...projectRepoSelection(),
+    upgradeHeld: sql<boolean>`${projects.gitUpgrade} is not null`,
+  };
 }
 
 async function issueSelected(
@@ -280,15 +294,15 @@ export async function resolveOptionalGitCredential(
   db: AppDbOrTx,
   input: GitCredentialRequest,
 ): Promise<ResolvedGitCredential | null> {
-  if (await projectUpgradeHeld(db, input.projectId)) throw new RepoRequiredError(input.projectId);
   if (resolverForTests) return resolverForTests(db, input);
   if (input.op === "fetch") {
     const prepared = await withReadConnection(db, async (reader) => {
       const [project] = await reader
-        .select(projectRepoSelection())
+        .select(credentialProjectSelection())
         .from(projects)
         .where(eq(projects.id, input.projectId))
         .limit(1);
+      if (project?.upgradeHeld) throw new RepoRequiredError(input.projectId);
       if (!project || !hasRepo(project))
         return { credential: await readProjectPat(reader, input.projectId, project) };
       const [connection] = await resolveProjectConnections(reader, [project]);
@@ -306,10 +320,11 @@ export async function resolveOptionalGitCredential(
     return prepared.candidate ? issueSelected(db, prepared.candidate, input) : prepared.credential;
   }
   const [project] = await db
-    .select(projectRepoSelection())
+    .select(credentialProjectSelection())
     .from(projects)
     .where(eq(projects.id, input.projectId))
     .limit(1);
+  if (project?.upgradeHeld) throw new RepoRequiredError(input.projectId);
   // Without repository metadata there is no policy to apply: only a stored PAT
   // can answer, and `resolveGitCredential` names the missing repository.
   if (!project || !hasRepo(project)) return readProjectPat(db, input.projectId);
@@ -419,11 +434,11 @@ export async function currentCredentialAuthority(
   projectId: string,
 ): Promise<GitCredentialAuthority | null> {
   const [project] = await db
-    .select(projectRepoSelection())
+    .select(credentialProjectSelection())
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
-  if (!project || !hasRepo(project)) return null;
+  if (!project || project.upgradeHeld || !hasRepo(project)) return null;
   const [connection] = await resolveProjectConnections(db, [project]);
   if (!connection?.ready) return null;
   if (connection.candidate?.kind === "github_app") {
