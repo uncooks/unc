@@ -1,4 +1,4 @@
-import { publishUserSignal } from "./helpers/remote-fixtures";
+import { installSignalGate, publishUserSignal } from "./helpers/remote-fixtures";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { loginViaApi } from "./helpers/login";
@@ -1255,96 +1255,123 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       .toBe(true);
   });
 
-  test("warm inactive workflow reply cannot move a draft to an archived workflow", async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 1440, height: 2200 });
-    const target = await createProjectWithCoordinator("move-workflow", false);
-    const id = target.projectId;
-    const fallback = await client.workflow.create.mutate({
-      projectId: id,
-      name: "Fallback",
-      coordinatorRoleId: target.coordinatorRoleId,
-    });
-    if (!fallback) throw new Error("Missing fallback workflow");
-    const brief = "Move after archive " + uniqueSuffix();
-    const draft = await client.task.createQuick.mutate({
-      projectId,
-      workflowId,
-      brief,
-      requirePlanApproval: false,
-      deliverable: "answer",
-    });
-    await openPane(page);
-    const workflows = (url: string) =>
-      url.includes("workflow.list") && decodeURIComponent(url).includes(id);
-    const warm = page.waitForResponse((r) => workflows(r.url()));
-    await openQuickCreate(page, id);
-    expect((await warm).ok()).toBe(true);
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("button", { name: "Create & open" })).toBeHidden();
+  for (const timing of ["after flush", "before flush", "before flush without fallback"]) {
+    test(`warm inactive workflow reply cannot move a draft to an archived workflow: ${timing}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 2200 });
+      const gate = timing === "after flush" ? null : await installSignalGate(page);
+      const target = await createProjectWithCoordinator("move-workflow", false);
+      const id = target.projectId;
+      const noFallback = timing === "before flush without fallback";
+      const fallback = noFallback
+        ? null
+        : await client.workflow.create.mutate({
+            projectId: id,
+            name: "Fallback",
+            coordinatorRoleId: target.coordinatorRoleId,
+          });
+      if (!noFallback && !fallback) throw new Error("Missing fallback workflow");
+      const brief = "Move after archive " + uniqueSuffix();
+      const draft = await client.task.createQuick.mutate({
+        projectId,
+        workflowId,
+        brief,
+        requirePlanApproval: false,
+        deliverable: "answer",
+      });
+      await openPane(page);
+      const workflows = (url: string) =>
+        url.includes("workflow.list") && decodeURIComponent(url).includes(id);
+      const warm = page.waitForResponse((r) => workflows(r.url()));
+      await openQuickCreate(page, id);
+      expect((await warm).ok()).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("button", { name: "Create & open" })).toBeHidden();
 
-    const first = Promise.withResolvers<undefined>();
-    const second = Promise.withResolvers<undefined>();
-    const releaseFirst = Promise.withResolvers<undefined>();
-    const releaseSecond = Promise.withResolvers<undefined>();
-    const writes: string[] = [];
-    let reads = 0;
-    await page.route("**/api/trpc/**", async (route) => {
-      const url = route.request().url();
-      if (url.includes("task.createQuick")) writes.push("create");
-      if (url.includes("task.updateStatus")) writes.push("abandon");
-      if (!workflows(url)) return route.continue();
-      const index = ++reads;
-      const response = await route.fetch();
-      const body = await response.text();
-      expect(body).toContain(fallback.id);
-      if (index === 1) {
-        expect(body).toContain(target.workflowId);
-        first.resolve(undefined);
-        await releaseFirst.promise;
-      } else {
-        expect(body).not.toContain(target.workflowId);
-        second.resolve(undefined);
-        await releaseSecond.promise;
+      const first = Promise.withResolvers<undefined>();
+      const second = Promise.withResolvers<undefined>();
+      const releaseFirst = Promise.withResolvers<undefined>();
+      const releaseSecond = Promise.withResolvers<undefined>();
+      const writes: string[] = [];
+      let reads = 0;
+      await page.route("**/api/trpc/**", async (route) => {
+        const url = route.request().url();
+        if (url.includes("task.createQuick")) writes.push("create");
+        if (url.includes("task.updateStatus")) writes.push("abandon");
+        if (!workflows(url)) return route.continue();
+        const index = ++reads;
+        const response = await route.fetch();
+        const body = await response.text();
+        if (fallback) expect(body).toContain(fallback.id);
+        if (index === 1) {
+          expect(body).toContain(target.workflowId);
+          first.resolve(undefined);
+          await releaseFirst.promise;
+        } else {
+          expect(body).not.toContain(target.workflowId);
+          second.resolve(undefined);
+          await releaseSecond.promise;
+        }
+        await route.fulfill({ response });
+      });
+      try {
+        await dragRowToProject(page, draft.id, id);
+        await first.promise;
+        await gate?.hold(id);
+        await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
+        if (gate) await gate.received("workflowChanged");
+        else {
+          // Flush the earlier workflow signal without changing the destination project.
+          const flush = page.waitForRequest((r) => r.url().includes("project.list"));
+          await publishUserSignal(page, { kind: "projectChanged", projectId });
+          await flush;
+        }
+        releaseFirst.resolve(undefined);
+        await second.promise;
+        expect(writes).toEqual([]);
+        expect((await client.task.get.query({ projectId, id: draft.id }))?.state.phase).toBe(
+          "setup",
+        );
+      } finally {
+        releaseFirst.resolve(undefined);
+        releaseSecond.resolve(undefined);
       }
-      await route.fulfill({ response });
+      if (noFallback) {
+        await expect(page.getByText(/has no workflow/).first()).toBeVisible();
+        expect(writes).toEqual([]);
+        expect((await client.task.get.query({ projectId, id: draft.id }))?.state.phase).toBe(
+          "setup",
+        );
+        await gate?.release();
+        return;
+      }
+      await expect
+        .poll(async () => (await client.task.get.query({ projectId, id: draft.id }))?.state)
+        .toMatchObject({ phase: "closed", outcome: "abandoned" });
+      expect(writes).toEqual(["create", "abandon"]);
+      const copies = (await client.task.list.query({ projectId: id })).filter(
+        (row) => row.briefExcerpt === brief,
+      );
+      expect(copies).toHaveLength(1);
+      expect(
+        await client.task.get.query({ projectId: id, id: copies[0]?.id ?? "missing" }),
+      ).toMatchObject({ workflowId: fallback?.id, deliveryCode: "not_required", kind: "regular" });
+      await gate?.release();
     });
-    try {
-      await dragRowToProject(page, draft.id, id);
-      await first.promise;
-      await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
-      // Flush the earlier workflow signal without changing the destination project.
-      const flush = page.waitForRequest((r) => r.url().includes("project.list"));
-      await publishUserSignal(page, { kind: "projectChanged", projectId });
-      await flush;
-      releaseFirst.resolve(undefined);
-      await second.promise;
-      expect(writes).toEqual([]);
-      expect((await client.task.get.query({ projectId, id: draft.id }))?.state.phase).toBe("setup");
-    } finally {
-      releaseFirst.resolve(undefined);
-      releaseSecond.resolve(undefined);
-    }
-    await expect
-      .poll(async () => (await client.task.get.query({ projectId, id: draft.id }))?.state)
-      .toMatchObject({ phase: "closed", outcome: "abandoned" });
-    expect(writes).toEqual(["create", "abandon"]);
-    const copies = (await client.task.list.query({ projectId: id })).filter(
-      (row) => row.briefExcerpt === brief,
-    );
-    expect(copies).toHaveLength(1);
-    expect(
-      (await client.task.get.query({ projectId: id, id: copies[0]?.id ?? "missing" }))?.workflowId,
-    ).toBe(fallback.id);
-  });
+  }
 
-  for (const attach of [true, false]) {
-    test(`warm Code move waits for ${attach ? "first attachment" : "last removal"} before any write`, async ({
+  for (const { attach, beforeFlush } of [
+    { attach: true, beforeFlush: false },
+    { attach: false, beforeFlush: false },
+    { attach: true, beforeFlush: true },
+  ]) {
+    test(`warm Code move waits for ${attach ? "first attachment" : "last removal"} before any write: ${beforeFlush ? "before" : "after"} flush`, async ({
       page,
     }) => {
       // Keep both drag endpoints in view when the target popover takes focus.
       await page.setViewportSize({ width: 1440, height: 2200 });
+      const gate = beforeFlush ? await installSignalGate(page) : null;
       const target = await createProjectWithCoordinator("move", false);
       const id = target.projectId;
       const fallback = await client.workflow.create.mutate({
@@ -1421,8 +1448,13 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
         await dragRowToProject(page, draft.id, id);
         await first.promise;
         // The workflow answer is already in hand while project.get is held.
-        await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
-        const flush = page.waitForRequest((r) => r.url().includes("project.list"));
+        // Isolate the default change before flush; after flush also retire
+        // the workflow to exercise both halves changing together.
+        if (gate) await gate.hold(id);
+        else await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
+        const flush = gate
+          ? gate.received("projectChanged")
+          : page.waitForRequest((r) => r.url().includes("project.list"));
         if (attach)
           await client.e2e.historicalBranchFixture.mutate({ kind: "sibling-default", ...repo });
         else await retire();
@@ -1451,7 +1483,8 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       expect(copies).toHaveLength(1);
       const copy = await client.task.get.query({ projectId: id, id: copies[0]?.id ?? "missing" });
       expect(copy?.deliveryCode).toBe(attach ? "required" : "not_required");
-      expect(copy?.workflowId).toBe(fallback.id);
+      expect(copy?.workflowId).toBe(beforeFlush ? target.workflowId : fallback.id);
+      await gate?.release();
     });
   }
 });

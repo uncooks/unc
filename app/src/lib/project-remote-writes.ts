@@ -75,7 +75,7 @@ function currentData<T>(
       Math.max(retiredErrors.get(query) ?? 0, before?.errorUpdateCount ?? 0)
     )
       return;
-    throw state.error;
+    throw state.error ?? new Error("Destination read failed");
   }
   if (state.isInvalidated || state.dataUpdateCount <= (before?.dataUpdateCount ?? 0)) return;
   if (!state.data) throw new Error("Destination is no longer available");
@@ -105,10 +105,10 @@ export function readWorkflowList(utils: TrpcUtils, client: QueryClient, projectI
   );
 }
 
-type MoveDestination = {
+interface MoveDestination {
   workflows: inferRouterOutputs<AppRouter>["workflow"]["list"];
   destinationProject: inferRouterOutputs<AppRouter>["project"]["get"];
-};
+}
 
 /** Either answer can change while waiting for its peer. Check both again
  * and dispatch in the same turn, with no promise boundary after the check. */

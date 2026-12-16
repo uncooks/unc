@@ -1262,3 +1262,73 @@ export class RemoteFixtures {
     else await route.fulfill({ status, json });
   }
 }
+
+type SignalGateWindow = typeof window & {
+  __signalGate: {
+    hold: (projectId: string) => void;
+    received: (type: "workflowChanged" | "projectChanged") => Promise<void>;
+    release: () => void;
+  };
+};
+
+/** Install before navigation. Keep the 200 ms resource flush behind a gate,
+ * including timers already scheduled at hold time. HTTP batching stays live. */
+export async function installSignalGate(page: Page) {
+  await page.addInitScript(() => {
+    const timeout = window.setTimeout.bind(window);
+    let held: string | undefined;
+    const queued: (() => void)[] = [];
+    const signals = {
+      projectChanged: Promise.withResolvers<undefined>(),
+      workflowChanged: Promise.withResolvers<undefined>(),
+    };
+    window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: string[]) => {
+      if (delay !== 200 || typeof fn !== "function") return timeout(fn, delay, ...args);
+      return timeout(() => {
+        if (held) queued.push(() => fn(...args));
+        else fn(...args);
+      }, delay);
+    }) as typeof window.setTimeout;
+    window.WebSocket = class extends WebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        if (new URL(this.url).pathname !== "/ws/user") return;
+        this.addEventListener("message", (event: MessageEvent<string | Blob | ArrayBuffer>) => {
+          if (!held || typeof event.data !== "string" || !event.data.includes(held)) return;
+          const { type, projectId } = JSON.parse(event.data) as {
+            type?: string;
+            projectId?: string;
+          };
+          if (projectId !== held || (type !== "workflowChanged" && type !== "projectChanged"))
+            return;
+          // Cross a task boundary so the application's message handler has run.
+          timeout(() => {
+            signals[type].resolve(undefined);
+          }, 0);
+        });
+      }
+    };
+    (window as SignalGateWindow).__signalGate = {
+      hold: (id) => {
+        held = id;
+      },
+      received: (type) => signals[type].promise,
+      release: () => {
+        held = undefined;
+        for (const run of queued.splice(0)) run();
+      },
+    };
+  });
+  return {
+    hold: (id: string) =>
+      page.evaluate((id) => {
+        (window as SignalGateWindow).__signalGate.hold(id);
+      }, id),
+    received: (type: "workflowChanged" | "projectChanged") =>
+      page.evaluate((type) => (window as SignalGateWindow).__signalGate.received(type), type),
+    release: () =>
+      page.evaluate(() => {
+        (window as SignalGateWindow).__signalGate.release();
+      }),
+  };
+}

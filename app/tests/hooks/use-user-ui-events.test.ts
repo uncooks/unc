@@ -615,7 +615,7 @@ describe("connection edge during visibility catch-up", () => {
       f.queryClient.setQueryData(key, warm);
       if (outcome === "prior error") {
         await expect(
-          f.queryClient.fetchQuery({
+          f.queryClient.query({
             queryKey: key,
             queryFn: () => Promise.reject(new Error("prior failure")),
           }),
@@ -680,7 +680,7 @@ describe("connection edge during visibility catch-up", () => {
           ?.fetchStatus,
       ).toBe("fetching");
       await expect(
-        f.queryClient.fetchQuery({
+        f.queryClient.query({
           queryKey: key,
           queryFn: () => Promise.reject(new Error("background failure")),
         }),

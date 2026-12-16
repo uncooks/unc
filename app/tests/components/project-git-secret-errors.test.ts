@@ -3051,7 +3051,10 @@ describe("project remotes contract", () => {
         ]);
         expect(fake.projectRemotes.get.invalidate).toHaveBeenCalledWith(owner, replaceColdRead);
         expect(fake.project.get.cancel).toHaveBeenCalledWith({ id: owner.projectId });
-        expect(fake.project.get.invalidate).toHaveBeenCalledWith({ id: owner.projectId });
+        expect(fake.project.get.invalidate).toHaveBeenCalledWith(
+          { id: owner.projectId },
+          { predicate: expect.any(Function) as typeof replaceColdRead.predicate },
+        );
       },
     );
   });

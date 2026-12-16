@@ -11,6 +11,7 @@ import {
   type Locator,
   type Page,
 } from "@playwright/test";
+import { installSignalGate } from "./helpers/remote-fixtures";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { fillMilkdown } from "./helpers/editor";
 import {
@@ -440,6 +441,7 @@ test.describe("Loops settings", () => {
     page,
     request,
   }) => {
+    const gate = await installSignalGate(page);
     const f = await setup(page, request, { repo: true });
     runtime = f.runtime;
     const preview = Promise.withResolvers<undefined>();
@@ -495,6 +497,7 @@ test.describe("Loops settings", () => {
     await expect(save).toBeEnabled();
     await save.click();
     await preview.promise;
+    await gate.hold(f.project.id);
     replacement = true;
     try {
       await f.client.e2e.historicalBranchFixture.mutate({
@@ -503,6 +506,7 @@ test.describe("Loops settings", () => {
         repoUrl: "https://github.com/other/demo",
         forgeRepoId: "782",
       });
+      await gate.received("projectChanged");
       await arrived.promise;
       await expect(save).toBeDisabled();
       await expect(branch).toHaveValue("release");
@@ -513,6 +517,7 @@ test.describe("Loops settings", () => {
     } finally {
       allowPreview.resolve(undefined);
       release.resolve(undefined);
+      await gate.release();
     }
     const missing = page.getByText("Base branch does not exist");
     await expect(missing).toBeVisible();
