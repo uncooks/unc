@@ -92,7 +92,7 @@ const OWNER_WRITE_ALLOWLIST_CEILING = new Set([
   "src/server/trpc/routers/project.ts",
 ]);
 const POSTHOC_PUBLICATION_ALLOWLIST_CEILING = new Map([
-  ["src/server/engine/agent-execution-repo.ts", 3],
+  ["src/server/engine/agent-execution-repo.ts", 2],
   ["src/server/engine/agent-retire.ts", 1],
   ["src/server/engine/archive-failure.ts", 1],
   ["src/server/engine/artifacts.ts", 1],
@@ -347,7 +347,7 @@ export async function run() {
 }
 export const publishMutation = publishCommittedTaskMutationWithoutPreImage;
 let assigned: unknown;
-register((assigned = publishCommittedTaskMutationWithoutPreImage));
+register((assigned = publishCommittedTaskMutationWithoutPreImage)); ${MARKER}
 export const secondAlias = publishCommittedTaskMutationWithoutPreImage; ${MARKER}
 `,
   // Reviewed ceiling 1 with no publication site left: the stale ceiling reports.
@@ -751,7 +751,7 @@ function stringArrayFromPlugin(exportName: string): string[] {
 
 describe("unc/no-owner-write-outside-task-boundary", () => {
   it("lints every fixture and reports the complete diagnostic set", () => {
-    expect(markerLines(MARKER)).toHaveLength(115);
+    expect(markerLines(MARKER)).toHaveLength(116);
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
     expect(reported).toEqual(markerLines(MARKER));
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);
