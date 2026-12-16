@@ -455,7 +455,7 @@ describePostgres("migration runner", () => {
           expectedRepositoryId: "42",
         },
       ] as const) {
-        expect(() =>
+        expect(() => {
           maintenance.scopedProviderSend(
             {
               kind: "upgrade",
@@ -471,16 +471,16 @@ describePostgres("migration runner", () => {
             op,
             undefined,
             dispatch,
-          ),
-        ).toThrow("Maintenance scope changed");
+          );
+        }).toThrow("Maintenance scope changed");
       }
       expect(dispatch).not.toHaveBeenCalled();
-      expect(() =>
+      expect(() => {
         maintenance.requireMaintenanceSend(
           { type: "GetGitPushStatus", agentId: "agent", pushId: randomUUID() },
           true,
-        ),
-      ).toThrow("Ordinary dispatch held");
+        );
+      }).toThrow("Ordinary dispatch held");
       const original = await state();
       expect(await sealed()).toEqual(before);
       const grants = async () =>
@@ -771,38 +771,40 @@ describePostgres("migration runner", () => {
       let reply: (() => Response) | undefined;
       const makeMinter = () =>
         new minters.InAppForgeTokenMinter({
-          loadCredentials: async () => ({
-            source: "db",
-            appId: 1,
-            slug: "app",
-            clientId: "test",
-            clientSecret: "test",
-            privateKey,
-            webhookSecret: null,
-          }),
-          fetch: async (url, init) => {
-            const id = Number(url.split("/")[5]);
-            const method = init.method;
-            sends.push(String(method) + ":" + String(id));
-            if (id === 45 || (id === 44 && method === "POST"))
-              return Response.json({ message: "Forbidden" }, { status: 403 });
-            if (id === 42 && step === method && reply) return reply();
-            return method === "GET"
-              ? Response.json({
-                  id,
-                  account: { login: "team", type: "Organization" },
-                  repository_selection: "selected",
-                  suspended_at: null,
-                  permissions: id === 43 ? {} : permissions,
-                })
-              : Response.json({
-                  token: "synthetic",
-                  expires_at: new Date(Date.now() + 300000).toISOString(),
-                  permissions,
-                  repositories: [{ id }],
-                  repository_selection: "selected",
-                });
-          },
+          loadCredentials: () =>
+            Promise.resolve({
+              source: "db" as const,
+              appId: 1,
+              slug: "app",
+              clientId: "test",
+              clientSecret: "test",
+              privateKey,
+              webhookSecret: null,
+            }),
+          fetch: (url, init) =>
+            Promise.resolve().then(() => {
+              const id = Number(url.split("/")[5]);
+              const method = init.method;
+              sends.push(String(method) + ":" + String(id));
+              if (id === 45 || (id === 44 && method === "POST"))
+                return Response.json({ message: "Forbidden" }, { status: 403 });
+              if (id === 42 && step === method && reply) return reply();
+              return method === "GET"
+                ? Response.json({
+                    id,
+                    account: { login: "team", type: "Organization" },
+                    repository_selection: "selected",
+                    suspended_at: null,
+                    permissions: id === 43 ? {} : permissions,
+                  })
+                : Response.json({
+                    token: "synthetic",
+                    expires_at: new Date(Date.now() + 300000).toISOString(),
+                    permissions,
+                    repositories: [{ id }],
+                    repository_selection: "selected",
+                  });
+            }),
         });
       const minter = vi.spyOn(minters, "getForgeTokenMinter").mockReturnValue(makeMinter());
       const readApp = async () => {
