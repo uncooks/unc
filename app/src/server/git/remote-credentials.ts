@@ -182,6 +182,15 @@ async function issue(
   };
 }
 
+export async function pinnedCiProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
+) {
+  await currentRemoteSelection(db, anchor);
+  return provider(db, anchor, undefined, { kind: "ci", fence });
+}
+
 // The provider closes over the original authority; a retry cannot switch to a new winner.
 function provider(
   db: AppDb,
@@ -189,6 +198,7 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   options?:
     | { kind: "publication"; call: PinnedCall }
+    | { kind: "ci"; fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {
@@ -223,6 +233,7 @@ function provider(
     {
       remote: anchor,
       publication,
+      ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
       taskId: publication?.owner.taskId ?? selected?.taskId,
       ...(selected?.recipe && selected.taskId

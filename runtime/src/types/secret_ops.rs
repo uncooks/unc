@@ -388,6 +388,10 @@ pub enum ProviderOperation {
         user_id: String,
     },
     ReadCommitChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_empty_commit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_pull_request_id: Option<String>,
         expected_repository_id: String,
         sha: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

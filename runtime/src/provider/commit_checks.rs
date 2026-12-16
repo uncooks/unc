@@ -122,6 +122,8 @@ struct Inventory<'a> {
     items: Vec<Value>,
     settlements: Vec<Value>,
     failed_jobs: Vec<Value>,
+    // Only bound MR reads emit evidence. JSON null proves an explicit absence.
+    mr_pipeline_id: Option<Value>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -133,6 +135,7 @@ impl<'a> Inventory<'a> {
             items: vec![],
             settlements: vec![],
             failed_jobs: vec![],
+            mr_pipeline_id: None,
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -208,17 +211,29 @@ impl<'a> Inventory<'a> {
         if self.items.len() > ITEM_CAP {
             return json!({"status":"unknown"});
         }
-        json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs})
+        let mut result = json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs});
+        if let Some(id) = self.mr_pipeline_id {
+            result["mrPipelineId"] = id;
+        }
+        result
     }
 }
 
-pub(super) async fn read(t: &Transport, sha: &str, pr: Option<u64>) -> Result<Value> {
+pub(super) async fn read(
+    t: &Transport,
+    sha: &str,
+    pr: Option<u64>,
+    verify_empty: bool,
+    expected_mr_id: Option<&str>,
+) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
-        GitProviderKind::Gitlab => read_gitlab(&mut inventory, &sha, pr).await,
+        GitProviderKind::Gitlab => {
+            read_gitlab(&mut inventory, &sha, pr, verify_empty, expected_mr_id).await
+        }
     };
     match result {
         Ok(()) => Ok(inventory.finish()),
@@ -482,7 +497,13 @@ async fn read_github_jobs<'a>(
     Ok(())
 }
 
-async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Result<()> {
+async fn read_gitlab(
+    i: &mut Inventory<'_>,
+    sha: &str,
+    pr: Option<u64>,
+    verify_empty: bool,
+    expected_mr_id: Option<&str>,
+) -> Result<()> {
     let pipelines = i
         .pages(
             "/pipelines",
@@ -504,7 +525,23 @@ async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Resul
         let head = mr["diff_refs"]["head_sha"]
             .as_str()
             .or_else(|| mr["sha"].as_str());
+        // The target may advance between witness discovery and this inventory read.
+        if let Some(expected) = expected_mr_id {
+            if numeric_id(&mr)?.to_string() != expected
+                || mr["iid"].as_u64() != Some(number)
+                || head != Some(sha)
+                || (!mr["sha"].is_null() && mr["sha"] != sha)
+            {
+                return Err(incomplete());
+            }
+        }
         let pipeline = &mr["head_pipeline"];
+        if expected_mr_id.is_some() && pipeline.is_null() {
+            if mr.get("head_pipeline").is_none() {
+                return Err(incomplete());
+            }
+            i.mr_pipeline_id = Some(Value::Null);
+        }
         // A stale PR witness cannot lend authority to another head's pipeline.
         if head == Some(sha) && !pipeline.is_null() {
             let accepted = if pipeline["sha"] == sha {
@@ -520,6 +557,12 @@ async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Resul
             } else {
                 false
             };
+            if expected_mr_id.is_some() {
+                if !accepted {
+                    return Err(incomplete());
+                }
+                i.mr_pipeline_id = Some(json!(numeric_id(pipeline)?.to_string()));
+            }
             if accepted {
                 let mut pipeline = pipeline.clone();
                 // The MR snapshot can omit source. Reuse list evidence or read
@@ -538,6 +581,16 @@ async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Resul
                 }
                 select_pipeline(&mut latest, pipeline)?;
             }
+        }
+    }
+    // A newer SHA lane can displace the MR snapshot. Retry rather than certify
+    // a pipeline whose jobs and bridges will not be collected.
+    if let Some(Value::String(id)) = &i.mr_pipeline_id {
+        if !latest
+            .values()
+            .any(|pipeline| numeric_id(pipeline).is_ok_and(|n| n.to_string() == *id))
+        {
+            return Err(incomplete());
         }
     }
     for pipeline in latest.values() {
@@ -614,6 +667,31 @@ async fn read_gitlab(i: &mut Inventory<'_>, sha: &str, pr: Option<u64>) -> Resul
         }
         if let Some(settlement) = settlement {
             i.settlements.push(settlement);
+        }
+    }
+    // A SHA filter on pipelines does not prove that the commit exists.
+    if verify_empty && i.items.is_empty() {
+        let reply = i
+            .request(&format!("/repository/commits/{sha}"), &[])
+            .await?;
+        if reply.status.as_u16() == 404
+            && serde_json::from_slice::<Value>(&reply.bytes)
+                .ok()
+                .is_some_and(|body| body["message"] == "404 Commit Not Found")
+        {
+            if i.t
+                .result_features
+                .contains(&ProviderResultFeature::MissingCommit)
+            {
+                return Err(ProviderError::class(
+                    MISSING_COMMIT_CLASS,
+                    "commit not found",
+                ));
+            }
+            return Err(incomplete());
+        }
+        if reply.json()?["id"] != sha {
+            return Err(incomplete());
         }
     }
     Ok(())
