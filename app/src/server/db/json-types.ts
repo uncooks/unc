@@ -1607,9 +1607,11 @@ export const INSTANCE_SETTING_KEYS = [
   "telemetry",
   "unc_cloud",
   "private_forge_hosts",
+  "git_upgrade",
 ] as const;
 export type InstanceSettingKey = (typeof INSTANCE_SETTING_KEYS)[number];
 export type InstanceSettingValue =
+  | import("../git/upgrade-state").UpgradeReceipt
   | GithubAppSettingValue
   | AuthConfigSettingValue
   | TelemetrySettingValue

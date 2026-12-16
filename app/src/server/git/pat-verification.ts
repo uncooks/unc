@@ -218,6 +218,7 @@ export async function verifyPatRepositories(
     repositories: readonly Repository[];
     held?: HeldPath[];
     retained?: Coverage;
+    expected?: { repoUrlKey: string; forgeRepoId: string };
     refresh?: { knownTokenExpiry: string | null };
     start: number;
     verifiedAt: Date;
@@ -233,6 +234,7 @@ export async function verifyPatRepositories(
 > {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const expectedIds = new Map(input.retained?.map((row) => [row.repoUrlKey, row.forgeRepoId]));
+  if (input.expected) expectedIds.set(input.expected.repoUrlKey, input.expected.forgeRepoId);
   const ids = new Set<string>();
   const coverage: Coverage = [];
   const observedCoverage: MembershipObservation[] = [];

@@ -29,55 +29,55 @@ export async function checkPending(tx: Tx) {
   for (const row of pending.rows) requireEvidence(false, "unresolved " + row.kind, row.id);
 }
 
-export function pendingWork(tx: Tx, scope = sql.empty()) {
-  return tx.execute<{ kind: string; id: string }>(sql`${scope}
+export function pendingWork(tx: Tx, scope = sql.empty(), all = false) {
+  return tx.execute<{ kind: string; id: string; owners: (string | null)[] | null }>(sql`${scope}
 
- select 'hook cleanup' kind,id from project_hook_cleanups
+ select 'hook cleanup' kind,id,array[project_id,remote_project_id]::text[] owners from project_hook_cleanups
  where completed_at is null or outcome='gave_up' or provider_dispatch_lease_until>now() or claim_until>now()
- union all select 'installation reconcile',installation_id from github_app_installation_reconciles
+ union all select 'installation reconcile',installation_id,null from github_app_installation_reconciles
  where generation<>reconciled_generation or due_at is not null or claim_token is not null
  or claim_until is not null or retry_gave_up_at is not null
- union all select 'hook eligibility change',id::text from integration_change_events
+ union all select 'hook eligibility change',id::text,null from integration_change_events
  where ${legacyHookChange} and consumed_at is null
- union all select 'hook reconcile',project_id from project_hook_reconciles
+ union all select 'hook reconcile',project_id,array[project_id] from project_hook_reconciles
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
- union all select 'webhook reconcile',project_id from project_webhook_reconciles
+ union all select 'webhook reconcile',project_id,array[project_id] from project_webhook_reconciles
  where due_at is not null or claim_token is not null or retry_gave_up_at is not null
- union all select 'remote hook reconcile',remote_id from remote_hook_reconciles
+ union all select 'remote hook reconcile',remote_id,array[project_id] from remote_hook_reconciles
  where due_at is not null or claim_token is not null or claim_until is not null or retry_gave_up_at is not null
- union all select 'hook registration',id from project_webhook_registrations
+ union all select 'hook registration',id,array[project_id] from project_webhook_registrations
  where state <> 'retired' or provider_dispatch_lease_until>now()
  or (manual_block is not null and (manual_block->>'generation') is distinct from (manual_resolution->>'generation'))
- union all select 'delivery recovery',id from webhook_deliveries
+ union all select 'delivery recovery',id,array[project_id] from webhook_deliveries
  where status<>'done' or recovery_claim_token is not null or lease_until>now() or recovery_claim_until>now()
- union all select 'installation target admission',receipt_id from webhook_installation_targets
+ union all select 'installation target admission',jsonb_build_array(receipt_id,remote_id)::text,null from webhook_installation_targets
  where outcome is null or claim_token is not null or claim_until is not null
- union all select 'forge delivery',d.id::text from integration_inbox_deliveries d
+ union all select 'forge delivery',d.id::text,array[d.destination_project_id,d.create_project_id,(select t.project_id from tasks t where t.id=d.task_id),(select t.project_id from tasks t where t.id=i.task_id)] from integration_inbox_deliveries d
  join integration_inbox i on i.id=d.inbox_id where i.provider in ('github','gitlab') and d.status<>'settled'
- union all select 'forge send',id::text from integration_outbox
+ union all select 'forge send',id::text,array[project_id,(select t.project_id from tasks t where t.id=integration_outbox.task_id)] from integration_outbox
  where destination->>'provider' in ('github','gitlab') and
  (provider_dispatch_lease_until>now() or (status not in ('sent','superseded') and not (
    status in ('failed','unconfirmed') and resolution is not distinct from 'dismissed'
    and resolved_at is not null and due_at is null and reconcile_due_at is null
    and claim_token is null and reconcile_claim_token is null)))
- union all select 'forge identity prompt',id::text from forge_identity_prompts where state<>'sent'
- union all select 'tag confirmation',id from forge_tag_confirmations where outcome is null or claim_token is not null
- union all select 'forge CI',id::text from forge_ci_head_states
+ union all select 'forge identity prompt',id::text,null from forge_identity_prompts where state<>'sent'
+ union all select 'tag confirmation',id,array[(select t.project_id from tasks t where t.id=forge_tag_confirmations.task_id)] from forge_tag_confirmations where outcome is null or claim_token is not null
+ union all select 'forge CI',id::text,project_ids from forge_ci_head_states
  where due_at is not null or claim_token is not null or pending_attempts <> '[]'::jsonb
  or runtime_unplaceable_since is not null or retry_gave_up_at is not null
  -- Match ci-settle's demandOutstanding; pending_since is a retained stall clock.
  or terminal_demand or covered_demand_revision is distinct from demand_revision
  or inventory_status is null or inventory_status in ('pending','unknown')
- union all select 'PR reconcile',id from pr_reconciles
+ union all select 'PR reconcile',id,array[project_id] from pr_reconciles
  where generation<>reconciled_generation or due_at is not null or claim_token is not null or retry_gave_up_at is not null
- union all select 'provider receipt',id from provider_event_receipts
+ union all select 'provider receipt',id,array[project_id] from provider_event_receipts
  where provider in ('github','gitlab') and (resolution='pending' or repair_due_at is not null
  or repair_claim_token is not null or repair_retry_gave_up_at is not null)
- union all select 'member merge',id from result_member_merge_commands
+ union all select 'member merge',id,array[project_id] from result_member_merge_commands
  where state in ('pending','reconciling') or provider_dispatch_lease_until>now()
- union all select 'PR operation',id::text from forge_self_operations
+ union all select 'PR operation',id::text,array[pr_evidence->>'projectId',(select t.project_id from tasks t where t.id=forge_self_operations.task_id)] from forge_self_operations
  where pr_evidence is not null and pr_evidence->>'completedAt' is null and pr_evidence->>'knownUnsent' is distinct from 'true'
- limit 1`);
+ ${all ? sql.empty() : sql`limit 1`}`);
 }
 
 // A drained queue still owns receipts, dispatch fences and recovery witnesses.

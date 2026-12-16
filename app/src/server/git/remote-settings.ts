@@ -111,7 +111,7 @@ export async function remoteViews(
 }
 
 // The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
-function pendingScope(row: Remote) {
+export function pendingScope(row: Remote) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
   const host = new URL(origin).host;
   const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;

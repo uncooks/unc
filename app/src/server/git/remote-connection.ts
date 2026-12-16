@@ -142,7 +142,7 @@ async function readRows(
  FROM (VALUES ${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
- LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL
+ LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND owner.git_upgrade is null AND r.forge_repo_id IS NOT NULL
  WHERE (v.project_id IS NULL OR owner.id IS NOT NULL) AND (v.remote_id IS NULL OR r.id IS NOT NULL))
  SELECT t.idx,t.account_id "accountId",t.project_id "projectId",t.remote_id "remoteId",t.repo_url "repoUrl",
  t.url_key "repoUrlKey",t.provider,t.origin,t.forge_repo_id "forgeRepoId",t.default_branch "defaultBranch",t.webhook_bot_denied denied,
@@ -184,6 +184,7 @@ function eligible(
   row: Row,
   target: Target,
   purpose: RemoteAnchor["purpose"],
+  upgradeRead = false,
 ): RemoteSelection | null {
   const {
     integrationId,
@@ -214,9 +215,10 @@ function eligible(
   let envelope: SealedEnvelope | null = null;
   if (kind === "github_app") {
     const config = githubAppInstallationConfigSchema.safeParse(row.config);
+    if (!config.success) return null;
+    const permissions = freshInstallationPermissions(config.data.capabilities, row.nowMs);
     if (
-      !config.success ||
-      !hasPushPermissions(freshInstallationPermissions(config.data.capabilities, row.nowMs)) ||
+      (permissions === null ? !upgradeRead : !hasPushPermissions(permissions)) ||
       !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
@@ -276,9 +278,11 @@ function eligible(
       if (!config.success || labelParts.kind !== "gitlab_bot") return null;
       const { writeEvidence, tokenExpiresAt, botUserId } = config.data;
       if (
-        !writeEvidence?.canPush ||
-        writeEvidence.secretId !== secretId ||
-        writeEvidence.updatedAt !== updatedAt
+        writeEvidence
+          ? !writeEvidence.canPush ||
+            writeEvidence.secretId !== secretId ||
+            writeEvidence.updatedAt !== updatedAt
+          : !upgradeRead
       )
         return null;
       const entry = row.coverage?.find(
@@ -288,7 +292,7 @@ function eligible(
         !entry ||
         !("kind" in entry) ||
         entry.accessLevel < 30 ||
-        entry.membershipExpiresAt === undefined
+        (!upgradeRead && entry.membershipExpiresAt === undefined)
       )
         return null;
       if (entry.kind === "project") {
@@ -304,9 +308,9 @@ function eligible(
         kind: entry.kind,
         path: entry.path,
         userId: botUserId,
-        expiry: entry.membershipExpiresAt,
+        expiry: entry.membershipExpiresAt ?? null,
       };
-      anchor.expiresAt = earliest(tokenExpiresAt, entry.membershipExpiresAt);
+      anchor.expiresAt = earliest(tokenExpiresAt, entry.membershipExpiresAt ?? null);
       if (anchor.expiresAt !== null && !(Date.parse(anchor.expiresAt) > row.nowMs)) return null;
     }
   }
@@ -326,6 +330,34 @@ function eligible(
             labelParts,
           },
   };
+}
+
+/** Candidate for a fenced read only; missing capabilities cannot authorize ordinary use. */
+export async function savedUpgradeCandidate(
+  db: AppDbOrTx,
+  request: SetupRequest & { forgeRepoId: string },
+) {
+  const rows = await readRows(db, [request], false);
+  const candidates = rows
+    .filter((r) => r.kind === "github_app" || r.kind === "gitlab_bot")
+    .sort((a, b) => b.specificity - a.specificity);
+  const first = candidates[0];
+  if (
+    !first ||
+    candidates.some(
+      (r) => r.specificity === first.specificity && r.integrationId !== first.integrationId,
+    )
+  )
+    return null;
+  const { accountId, projectId, provider, repoUrl, forgeRepoId } = first;
+  const candidate = eligible(
+    first,
+    { accountId, projectId, provider, repoUrl, forgeRepoId, remoteId: null, defaultBranch: null },
+    "automation",
+    true,
+  );
+  if (!candidate || candidate.anchor.forgeRepoId !== request.forgeRepoId) return null;
+  return { ...candidate, config: first.config };
 }
 
 function earliest(a: string | null, b: string | null) {

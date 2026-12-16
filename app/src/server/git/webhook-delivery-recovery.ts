@@ -123,6 +123,7 @@ function expiredWebhookLeaseCandidatesQuery(
       and(
         sql`${webhookDeliveries.status} = 'claimed'`,
         legacyWebhookDeliverySql(),
+        sql`not exists(select from projects held where held.id=${webhookDeliveries.projectId} and held.git_upgrade is not null)`,
         lt(webhookDeliveries.leaseUntil, now),
         webhookRecoveryFreeSql(now),
       ),
@@ -159,6 +160,7 @@ function failedWebhookRecoveryCandidatesQuery(
       and(
         sql`${webhookDeliveries.status} = 'failed'`,
         legacyWebhookDeliverySql(),
+        sql`not exists(select from projects held where held.id=${webhookDeliveries.projectId} and held.git_upgrade is not null)`,
         isNull(webhookDeliveries.retryGaveUpAt),
         lte(webhookDeliveries.nextAttemptAt, now),
         or(

@@ -331,6 +331,110 @@ describe("InAppForgeTokenMinter", () => {
     expect((second.iat ?? 0) - (first.iat ?? 0)).toBe(300);
   });
 
+  it("distinguishes App mint throttling from permission refusal and retains only the wait", async () => {
+    const limited = (headers: Record<string, string>) => () =>
+      new Response("private", { status: 403, headers });
+    const { minter } = minterWith([
+      limited({ "retry-after": "90" }),
+      limited({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(NOW_MS / 1000 + 120) }),
+      limited({ "x-ratelimit-remaining": "0" }),
+      limited({}),
+      tokenResponse,
+    ]);
+    for (const retryAfterMs of [90_000, 120_000, 60_000, null]) {
+      await expect(minter.mintInstallationToken(7)).rejects.toMatchObject({
+        status: 403,
+        retryAfterMs,
+      });
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
+  it("recognizes a message-only secondary limit without exposing provider text", async () => {
+    const message = "You have exceeded a secondary rate limit. private details";
+    const forbidden = (payload: object) => () =>
+      Response.json(payload, {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "15" },
+      });
+    const { minter } = minterWith([
+      forbidden({ message: "Resource not accessible", other: message }),
+      forbidden({ message: message.repeat(1000) }),
+      forbidden({ message }),
+      tokenResponse,
+    ]);
+    for (const retryAfterMs of [null, null, 60_000]) {
+      const error = await minter.mintInstallationToken(7).catch((e: Error) => e);
+      expect(error).toMatchObject({
+        status: 403,
+        retryAfterMs,
+        message: "GitHub installation token failed with HTTP 403",
+      });
+      expect(JSON.stringify(error)).not.toContain("private details");
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
+  it("distinguishes incomplete installation replies from confirmed denials", async () => {
+    const { minter } = minterWith([
+      ...[401, 403, 404, 422].map(
+        (status) => () => new Response("short", { status, headers: { "content-length": "80" } }),
+      ),
+      () => Response.json({ message: "Forbidden" }, { status: 403 }),
+      () => new Response(null, { status: 404 }),
+    ]);
+    for (const status of [401, 403, 404, 422])
+      await expect(minter.getInstallation(7)).rejects.toMatchObject({
+        status,
+        retryAfterMs: 60000,
+      });
+    await expect(minter.getInstallation(7)).rejects.toMatchObject({
+      status: 403,
+      retryAfterMs: null,
+    });
+    await expect(minter.getInstallation(7)).resolves.toBeNull();
+  });
+
+  it("keeps interrupted 403 mint responses retryable without exposing stream failures", async () => {
+    const headers = { "x-ratelimit-remaining": "15" };
+    const { minter } = minterWith([
+      () =>
+        new Response('{"message":', {
+          status: 403,
+          headers: { ...headers, "content-length": "80" },
+        }),
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"message":'));
+            },
+            pull(controller) {
+              controller.error(new Error("private stream failure"));
+            },
+          }),
+          { status: 403, headers },
+        ),
+      tokenResponse,
+    ]);
+    for (let i = 0; i < 2; i++) {
+      const error = await minter.mintInstallationToken(7).catch((e: Error) => e);
+      expect(error).toMatchObject({
+        status: 403,
+        retryAfterMs: 60_000,
+        message: "GitHub installation token failed with HTTP 403",
+      });
+      expect(JSON.stringify(error)).not.toContain("private stream failure");
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
   it("does not retry a 401 without skew and never leaks the token in errors", async () => {
     const { minter, calls } = minterWith([
       () => new Response("{}", { status: 401, headers: { date: new Date(NOW_MS).toUTCString() } }),
