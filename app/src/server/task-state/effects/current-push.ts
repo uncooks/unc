@@ -40,6 +40,7 @@ export function currentPushSeedSql(kind?: "result_publish" | "goal_reached_publi
     sql`task_effects.id`,
     sql`(SELECT count(*)::int FROM git_push_requests failed_push
     WHERE failed_push.owner_effect_id = task_effects.id AND failed_push.state = 'failed'
+      AND NOT (coalesce(failed_push.credential_fence ? 'checkout',false) AND failed_push.failure_cause IS NOT DISTINCT FROM 'runtime_no_report')
       AND (SELECT 1 FROM git_push_requests child WHERE child.credential_reissue_of = failed_push.id LIMIT 1) IS NULL)`,
   );
   return kind === "goal_reached_publish"

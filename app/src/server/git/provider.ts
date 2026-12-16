@@ -545,7 +545,16 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const common = { runtime: { id: runtime.id }, op, deadlineAt, nonWaiting } as const;
         const remote = this.snapshot.remote;
         const provision = this.snapshot.baseProvision;
-        if (remote && !publication && !!options.dispatchLease !== !!provision)
+        const permissionAttempt =
+          op.type === "checkUserPushAccess" && options.dispatchLease
+            ? { lease: options.dispatchLease, callBudgetMs: deadlineMs }
+            : undefined;
+        if (
+          remote &&
+          !publication &&
+          (!!options.dispatchLease !== !!(provision ?? permissionAttempt) ||
+            (provision && this.snapshot.setupActor))
+        )
           throw new CoverageChangedError();
         const fence =
           remote && publication
@@ -579,6 +588,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                       : {}),
                     setupActor: this.snapshot.setupActor,
                     historicalRead: options.historicalRead,
+                    permissionAttempt,
                     kid: credential.envelope.kid,
                     expiresAt: credential.expiresAt?.getTime() ?? null,
                   })
@@ -2011,6 +2021,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     ciRead: z.lazy(() => ciReadFenceSchema).optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: historicalReadSchema.optional(),
+    permissionAttempt: z
+      .strictObject({
+        lease: providerDispatchLeaseSchema,
+        callBudgetMs: z.number().int().positive(),
+      })
+      .optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -2029,6 +2045,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       ciRead,
       setupActor,
       historicalRead,
+      permissionAttempt,
       kid,
       expiresAt,
       op,
@@ -2113,12 +2130,33 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 branchIndependent:
                   forgeCommand !== null ||
                   (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                  op.type === "checkUserPushAccess" ||
                   (anchor.remoteId !== null && op.type === "branch_rules")
                     ? true
                     : undefined,
                 expectedRecoveryVersion: setupActor?.recovery?.version,
               },
             );
+            if (permissionAttempt) {
+              if (
+                op.type !== "checkUserPushAccess" ||
+                setupActor ||
+                historicalRead ||
+                !anchor.projectId ||
+                permissionAttempt.lease.owner.kind !== "effect"
+              )
+                throw new CoverageChangedError();
+              await assertNormalProviderDispatch(tx, anchor.accountId, anchor.projectId);
+              const attempt = await assertProviderDispatchLease(tx, permissionAttempt.lease, {
+                accountId: anchor.accountId,
+                projectId: anchor.projectId,
+              });
+              if (
+                attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS <
+                permissionAttempt.callBudgetMs
+              )
+                throw new ProviderDispatchLeaseExpired();
+            }
             if (forgeCommand && anchor.kind !== "github_app") {
               const { envelope } = await currentRemoteSelection(tx, anchor, {
                 branchIndependent: true,

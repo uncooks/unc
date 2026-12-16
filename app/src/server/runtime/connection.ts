@@ -62,6 +62,7 @@ import {
   isEphemeralRuntimeTelemetrySignal,
   describeInvalidRuntimeFrame,
   parseInboundFromRuntime,
+  pinnedPushCapability,
   providerOperationCapability,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
@@ -2279,7 +2280,9 @@ export async function sendCommandWithAckLocal(
   assertRuntimeIoOutsideTransaction(message.command.type);
   const ws = socketsByRuntimeId.get(runtimeId);
   if (!ws || isSocketInvalidated(ws) || ws.readyState !== WebSocket.OPEN) {
-    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`);
+    throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+      sessionUnavailable: true,
+    });
   }
   // A draining runtime drops commands without an ACK; the work waits for the
   // next instance's ready snapshot instead.
@@ -2313,6 +2316,8 @@ export async function sendCommandWithAckLocal(
   const required = new Set(
     typeof requiredCapabilities === "string" ? [requiredCapabilities] : requiredCapabilities,
   );
+  const pushCapability = pinnedPushCapability(message.command);
+  if (pushCapability) required.add(pushCapability);
   // The socket owner also derives provider requirements from the message; a
   // relay request cannot omit the capability and downgrade the operation.
   if (message.command.type === "ProviderOp") {
@@ -2385,6 +2390,10 @@ export async function sendCommandWithAckLocal(
       // and ws.send(). This executor is synchronous, so replacement cannot
       // interleave between the server-issued sequence check and dispatch.
       const dispatchAuthority = authorityBySocket.get(ws);
+      if (!isSocketOpen(ws))
+        throw new CommandNotDispatchedError(`Runtime not connected: ${runtimeId}`, {
+          sessionUnavailable: true,
+        });
       if (
         isSocketInvalidated(ws) ||
         socketsByRuntimeId.get(runtimeId) !== ws ||

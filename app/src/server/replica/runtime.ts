@@ -307,7 +307,9 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
     const deadline = Date.now() + request.timeoutMs;
     const route = this.leases.get(request.runtimeId);
     if (!route || route.owner === this.transport.id || !this.transport.isReady)
-      throw new CommandNotDispatchedError("Runtime replica unavailable");
+      throw new CommandNotDispatchedError("Runtime replica unavailable", {
+        sessionUnavailable: true,
+      });
     const expected = request.authority;
     if (
       expected &&
@@ -350,7 +352,9 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
       return response.ack;
     } catch (error) {
       if (error instanceof ReplicaUnavailableError)
-        throw new CommandNotDispatchedError("Runtime replica transport unavailable");
+        throw new CommandNotDispatchedError("Runtime replica transport unavailable", {
+          sessionUnavailable: true,
+        });
       if (error instanceof ReplicaReplyLostError || error instanceof ReplicaRemoteError)
         throw new CommandAckLostError({
           runtimeId: request.runtimeId,

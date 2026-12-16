@@ -1042,6 +1042,7 @@ impl WsClient {
                     PINNED_PUBLICATION_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
+                    "pinned_push_v1".to_owned(),
                     GITLAB_CI_PROOF.to_owned(),
                     SETTINGS_BRANCH_PROOF_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
@@ -3367,6 +3368,7 @@ mod tests {
                     PINNED_PUBLICATION_CAPABILITY,
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
+                    "pinned_push_v1",
                     GITLAB_CI_PROOF,
                     SETTINGS_BRANCH_PROOF_CAPABILITY,
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY

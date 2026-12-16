@@ -1058,6 +1058,12 @@ export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
 
 /** Shared by runtime preference and the last physical-socket check. */
+export function pinnedPushCapability(command: RuntimeCommandBody) {
+  return (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned
+    ? "pinned_push_v1"
+    : undefined;
+}
+
 export function repositoryHookCapability(op: ProviderOperation) {
   if (
     (op.type === "registerWebhook" ||
@@ -1789,6 +1795,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("RenewGitPushCredential"),
+      pinned: z.literal(true).optional(),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
       ...verifiedGitRepositoryFields,
@@ -1935,6 +1942,13 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("GitPush"),
+      pinned: z
+        .strictObject({
+          ...exactTaskExecutionFields,
+          worktreePath: pathStringSchema,
+          sourceSha: remoteHeadShaSchema.optional(),
+        })
+        .optional(),
       credentialExpiresAt: z.iso.datetime({ offset: true }).nullable(),
       agentId: wireAgentIdSchema,
       ...verifiedGitRepositoryFields,
