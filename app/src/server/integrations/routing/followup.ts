@@ -66,6 +66,7 @@ export async function deliverIntegrationFollowUp(
     sender: SystemInputSender;
     origin: IntegrationAdmission["origin"];
     replacesScalarRequeue?: boolean;
+    replacementSlot?: IntegrationAdmission["replacementSlot"];
     createdAt?: Date;
     attachmentNotices?: IntegrationAttachmentNotices;
   },
@@ -80,6 +81,7 @@ export async function deliverIntegrationFollowUp(
   return insertIntegrationInput(tx, {
     sourceAuthorization: input.sourceAuthorization,
     taskId: input.task.id,
+    replacementSlot: input.replacementSlot,
     ...integrationInputIdentity(input.origin.inbox, input.delivery, input.replacesScalarRequeue),
     payload: input.payload,
     displayBody: input.displayBody,

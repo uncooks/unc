@@ -1570,11 +1570,18 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
     if (!sourceAuthorization) throw new RoutingRetry("subject_changed");
     const message =
       !inbox.isDelete || correctionRequired ? await mutationMessage(correctionRequired) : undefined;
+    const mail = remote && message ? await import("./owed-input") : undefined;
+    const replacementSlot =
+      mail && slot.canonicalDeliveryId && removed && pending
+        ? await mail.lockReplacementSlot(tx, owner.id, pending.dispatchGuard)
+        : undefined;
     if (message !== undefined) {
+      if (remote) context.latestFailureOwner = owner.id;
       const rendered = formatForAgent(message.segments);
       input = await deliverIntegrationFollowUp(tx, {
         task: owner,
         delivery: live,
+        replacementSlot,
         replacesScalarRequeue:
           removed &&
           pending?.dispatchGuard?.kind === "integration_input" &&
@@ -1600,13 +1607,12 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         },
       });
     }
-    if (remote && input?.mailboxId && slot.canonicalDeliveryId) {
+    if (mail && input?.mailboxId && slot.canonicalDeliveryId) {
       const basis = subjectRoutingBasis(slot);
       if (!basis?.revisionId) throw new RoutingRefusal("owner_unauthorized");
       if (correctionSource && (!originalUserId || originalUserId !== basis.originalUserId))
         throw new RoutingRefusal("context_only");
-      const { retainMailAdmission } = await import("./owed-input");
-      input.mailboxId = await retainMailAdmission(
+      input.mailboxId = await mail.retainMailAdmission(
         tx,
         {
           taskId: owner.id,
@@ -1619,7 +1625,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
           targetAdoption: basis.targetAdoption,
           originalUserId: basis.originalUserId,
           reopen: basis.reopen,
-          replace: removed ? pending?.dispatchGuard : null,
+          replacementSlot,
         },
         inbox,
         inbox,

@@ -1,4 +1,5 @@
 import {
+  deferUnresolvedScalarPrefix,
   retireParkedInput,
   checkMailPosition,
   prepareMailAuthority,
@@ -136,6 +137,7 @@ interface IntegrationInput {
 }
 
 export type IntegrationAdmission = IntegrationInput & {
+  replacementSlot?: typeof taskInputMailbox.$inferSelect;
   displayBody: string;
   origin: {
     inbox: InboxOccurrence;
@@ -366,6 +368,9 @@ export async function insertIntegrationInput(
 ): Promise<{ pendingInputId: string | null; mailboxId: string | null; event?: EventRow }> {
   assertRoutingSourceAuthorization(tx, input.taskId, input.deliveryId, input.sourceAuthorization);
   const staged = isStagedForgeDelivery(input.origin.inbox);
+  // A locked replacement slot preserves its position. Every new staged input
+  // must wait for scalar recovery, including corrections on an open task.
+  if (staged && !input.replacementSlot) await deferUnresolvedScalarPrefix(tx, input.taskId);
   if (!staged)
     await recordChannelInputStatus(
       tx,

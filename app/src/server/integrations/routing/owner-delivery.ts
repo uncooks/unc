@@ -348,7 +348,6 @@ export async function commitRoutingOwnerInput(
   taskSnapshot?: JsonObject,
 ) {
   context.latestFailureOwner = profile.task.id;
-  if (remoteRoutingEvidence(context.inbox)) await deferUnresolvedScalarPrefix(tx, profile.task.id);
   const headOwner = await readFrozenForgeOwner(tx, context.inbox, { requirePreparedHead: true });
   if (headOwner && ("refused" in headOwner || headOwner.taskId !== profile.task.id))
     throw new RoutingRefusal("refused" in headOwner ? headOwner.refused : "owner_changed");

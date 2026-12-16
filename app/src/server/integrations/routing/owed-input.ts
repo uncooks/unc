@@ -33,6 +33,26 @@ import { subjectRoutingBasis } from "./subject-basis";
 import { routingCloseEligibility } from "./lifecycle-eligibility";
 
 type Slot = typeof mail.$inferSelect;
+export async function lockReplacementSlot(
+  tx: Tx,
+  taskId: string,
+  guard: PendingInputDispatchGuard | null,
+) {
+  if (guard?.kind !== "integration_input" || !guard.slotId) return;
+  const [slot] = await tx
+    .select()
+    .from(mail)
+    .where(
+      and(
+        eq(mail.id, guard.slotId),
+        eq(mail.deliveryId, guard.deliveryId),
+        eq(mail.taskId, taskId),
+      ),
+    )
+    .for("update");
+  return slot;
+}
+
 export async function retainMailAdmission(
   tx: Tx,
   input: {
@@ -44,7 +64,7 @@ export async function retainMailAdmission(
     originalId?: string;
     originalUserId?: string;
     reopen?: boolean;
-    replace?: PendingInputDispatchGuard | null;
+    replacementSlot?: Slot;
     correctionSource?: InboxOccurrence;
     targetAdoption?: ForgeTargetAdoption;
   },
@@ -78,20 +98,7 @@ export async function retainMailAdmission(
         )
     : [];
   if (input.claimId && !claim) throw new RoutingRefusal("owner_unauthorized");
-  const [previous] =
-    input.replace?.kind === "integration_input" && input.replace.slotId
-      ? await tx
-          .select()
-          .from(mail)
-          .where(
-            and(
-              eq(mail.id, input.replace.slotId),
-              eq(mail.deliveryId, input.replace.deliveryId),
-              eq(mail.taskId, input.taskId),
-            ),
-          )
-          .for("update")
-      : [];
+  const previous = input.replacementSlot;
   const obligation: ForgeMailObligation = {
     ...(previous?.presentation?.obligation ?? {
       originalId,

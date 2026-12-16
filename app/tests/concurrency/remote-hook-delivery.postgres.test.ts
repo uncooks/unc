@@ -2911,6 +2911,8 @@ describePostgres("remote webhook transport", () => {
     for (const mode of [
       "scalarSend",
       "scalarEditBeforeClose",
+      "scalarCorrection",
+      "scalarCorrectionRefuse",
       "scalarRefuse",
       "scalarExhaust",
     ] as const)
@@ -2924,6 +2926,8 @@ describePostgres("remote webhook transport", () => {
       mode:
         | "scalarSend"
         | "scalarEditBeforeClose"
+        | "scalarCorrection"
+        | "scalarCorrectionRefuse"
         | "scalarRefuse"
         | "scalarExhaust"
         | "editAuto"
@@ -3713,7 +3717,20 @@ describePostgres("remote webhook transport", () => {
             );
           expect((await lookup(slackId)).status).toBe("pending");
           expect((await lookup(slackId)).inputRearmedAt).toBeInstanceOf(Date);
-          await post(357, "first");
+          const memberReopen = mode === "scalarCorrection" || mode === "scalarCorrectionRefuse";
+          if (memberReopen) {
+            const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+            const [closed] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+            await deferredPendingInputTargets.run(new Set(), () =>
+              deferredPostCommitWork.run([], () =>
+                reopenCompletedTaskForAgent(first.db, task.id, must(closed, "closed agent"), {
+                  source: "user",
+                  userId,
+                }),
+              ),
+            );
+            await post(356, prefix + "owner correction", true, true);
+          } else await post(357, "first");
           const frozen = must(
             (await deliveries()).find((x) => x.id !== slackId && !x.decision),
             await reportDeliveries(),
@@ -3730,11 +3747,21 @@ describePostgres("remote webhook transport", () => {
             });
             expect(await first.db.$count(taskInputMailbox)).toBe(0);
           };
+          const ready = async () => {
+            await first.db
+              .update(agents)
+              .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+              .where(eq(agents.id, agentId));
+            await first.db
+              .update(taskEffects)
+              .set({ state: "succeeded" })
+              .where(eq(taskEffects.taskId, task.id));
+          };
           await deferred();
           expect(
             (await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]
               ?.phase,
-          ).toBe("closed");
+          ).toBe(memberReopen ? "execute" : "closed");
           if (mode === "scalarExhaust") {
             await first.db
               .update(integrationInboxDeliveries)
@@ -3750,7 +3777,7 @@ describePostgres("remote webhook transport", () => {
               await import("@/server/integrations/routing/processor")
             ).settleExhaustedRoutingDeliveries(first.db);
           } else {
-            if (mode === "scalarRefuse")
+            if (mode === "scalarRefuse" || mode === "scalarCorrectionRefuse")
               await first.db
                 .delete(accountIntegrationProjects)
                 .where(eq(accountIntegrationProjects.accountIntegrationId, slack.installation.id));
@@ -3760,7 +3787,11 @@ describePostgres("remote webhook transport", () => {
               ),
             );
           }
-          if (mode === "scalarSend" || mode === "scalarEditBeforeClose") {
+          if (
+            mode === "scalarSend" ||
+            mode === "scalarEditBeforeClose" ||
+            mode === "scalarCorrection"
+          ) {
             const next = must(
               (await first.db.select().from(pendingAgentInputs))[0],
               await reportDeliveries(),
@@ -3783,21 +3814,11 @@ describePostgres("remote webhook transport", () => {
               expect(editedReply.dispatchGuard).toMatchObject({ scalarRequeue: true });
               await retryForge();
             }
-            const [live] = await first.db
-              .update(agents)
-              .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
-              .where(eq(agents.id, next.targetAgentId))
-              .returning();
-            await first.db
-              .update(taskEffects)
-              .set({ state: "succeeded" })
-              .where(eq(taskEffects.taskId, task.id));
-            await deferredPostCommitWork.run([], () =>
-              dispatchPendingInputsForAgent(second.db, must(live, "reopened").id, {
-                throwOnDirectFailure: true,
-              }),
+            await ready();
+            await dispatch();
+            expect(inputFrames[1]).toContain(
+              memberReopen ? "Slack predecessor" : "Edited Slack predecessor",
             );
-            expect(inputFrames[1]).toContain("Edited Slack predecessor");
             await verdict(editedReply.id, "started");
           } else
             expect(await lookup(slackId), await reportDeliveries()).toMatchObject({
@@ -3813,6 +3834,17 @@ describePostgres("remote webhook transport", () => {
             taskId: task.id,
           });
           expect(await first.db.$count(taskInputMailbox)).toBe(1);
+          if (memberReopen) {
+            if (mode === "scalarCorrectionRefuse") await ready();
+            await drainStagedHead();
+            const [appended] = await first.db.select().from(pendingAgentInputs);
+            expect(appended?.integrationDeliveryId).toBe(frozen.id);
+            await dispatch();
+            await verdict(must(appended, "correction input").id, "started");
+            expect(inputFrames).toHaveLength(mode === "scalarCorrection" ? 3 : 2);
+            expect(inputFrames.at(-1)).toContain("owner correction");
+            expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          }
         } finally {
           slack.dispose();
         }
@@ -5459,6 +5491,7 @@ describePostgres("remote webhook transport", () => {
     it.each([
       ["queued", "deleted"],
       ["queued", "edited"],
+      ["pending", "edited"],
       ["consumed", "deleted"],
       ["consumed", "edited"],
       ["different task", "deleted"],
@@ -5469,7 +5502,8 @@ describePostgres("remote webhook transport", () => {
       "checks signed changes against B's committed comment (%s, %s)",
       async (mode, action) => {
         const separate = mode === "different grant";
-        if (mode === "consumed") vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        if (mode === "consumed" || mode === "pending")
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const staged = mode === "staged before replacement";
         const replaced = staged || mode === "different task";
         const ra = await remote("a", "ra", "shared");
@@ -5551,8 +5585,8 @@ describePostgres("remote webhook transport", () => {
             "committed subject",
           );
         expect(await subject()).toMatchObject({ taskId, mailboxEntryId: queued.id });
+        if (mode === "pending" || mode === "consumed") await drainEntry(queued.id);
         if (mode === "consumed") {
-          await drainEntry(queued.id);
           const originalInput = must(
             (
               await first.db
@@ -5608,7 +5642,13 @@ describePostgres("remote webhook transport", () => {
           if (edited) expect(pending[0]?.payload).toContain("implement revised");
         } else if (edited) {
           expect(mail).toMatchObject([
-            { taskId, id: queued.id, deliveryId: mutation.id, drainedAt: null },
+            {
+              taskId,
+              id: queued.id,
+              sequence: queued.sequence,
+              deliveryId: mutation.id,
+              drainedAt: null,
+            },
           ]);
           expect(mail[0]?.payload).toContain("implement revised");
           expect(mail[0]?.payload).not.toContain("implement followup");
