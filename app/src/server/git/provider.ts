@@ -540,7 +540,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
-        ).catch((error: Error) => {
+        ).catch(async (error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
               throw new RuntimeRequiredError();
@@ -579,6 +579,12 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             console.error("[git-provider] command rejected:", error);
             const secretUnavailable = error.ackError === "secret_unavailable";
             const redactionCapacity = error.errorCode === "redaction_capacity_exceeded";
+            if (
+              publication?.operationId &&
+              op.type === "createPullRequest" &&
+              (secretUnavailable || redactionCapacity)
+            )
+              await releasePossible(this.db as AppDb, publication.operationId);
             throw new GitProviderError(
               "Repository operation was rejected",
               null,
@@ -1944,7 +1950,7 @@ const pinnedPolicy = defineDispatchPolicy(
         : !!lease)
     )
       throw new CoverageChangedError();
-    const witness = { entered: false };
+    const witness = { sent: false };
     const run = (promote: boolean) =>
       withLockSite("pinned publication dispatch", () =>
         db.transaction(async (tx) => {
@@ -1974,8 +1980,8 @@ const pinnedPolicy = defineDispatchPolicy(
           if ((expiresAt !== null && now >= expiresAt) || Date.now() >= deadlineAt)
             throw new CoverageChangedError();
           if (!promote) {
-            witness.entered = true;
             dispatch();
+            witness.sent = true;
           }
         }),
       );
@@ -1984,8 +1990,8 @@ const pinnedPolicy = defineDispatchPolicy(
     try {
       await run(false);
     } catch (error) {
-      if (create && !witness.entered && call.operationId)
-        await releasePossible(db, call.operationId);
+      // Only the promotion winner reaches this catch. A commit error after send is ambiguous.
+      if (create && !witness.sent && call.operationId) await releasePossible(db, call.operationId);
       throw error;
     }
   },

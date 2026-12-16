@@ -1,5 +1,14 @@
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
-import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
+import * as connection from "@/server/runtime/connection";
+import { socketOwnerTestReplicas } from "../helpers/replica";
+import { signalEnvelope, TEST_RUNTIME_INSTANCE_ID } from "../helpers/runtime-signal";
+import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import WebSocket from "../helpers/runtime-test-websocket";
+import {
+  controlPlaneToRuntimeMessageSchema,
+  type ControlPlaneToRuntimeMessage,
+} from "@/server/runtime/protocol";
+import type { RuntimeRelayRequest } from "@/server/replica/runtime-port";
 import { recoverTerminalRequest, pinnedBody } from "@/server/engine/results/pinned-request";
 import { preparePinnedFence } from "@/server/engine/results/pinned-publication-fence";
 import { pinnedEvidence, lockPrTask } from "@/server/engine/results/pr-operation-ledger";
@@ -11,7 +20,6 @@ import {
 import { resultAttempts, taskResults, resultItems } from "@/server/db/schema";
 import { classifySelfActivity } from "@/server/integrations/routing/self-activity";
 import { continuePinnedPublication } from "@/server/engine/push";
-import { pinnedSocketPolicy } from "@/server/runtime/dispatch-policy";
 import { insertPendingEffect, loadBaselineLifecycleEvent } from "../helpers/postgres-task-state";
 import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
 import { projectGitRemotes, forgeSelfOperations } from "@/server/db/schema";
@@ -112,7 +120,11 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  runSendBoundary,
+  checkedSpyOn,
+} from "../helpers/runtime-command-mocks";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { scaffoldTask } from "../helpers/fixtures";
 import { testSignalContext } from "../helpers/runtime-signal";
@@ -2403,6 +2415,9 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "terminal"],
     ["github", "goal"],
     ["gitlab", "refusal"],
+    ["github", "secret_unavailable"],
+    ["gitlab", "redaction_capacity_exceeded"],
+    ["github", "drain"],
     ["gitlab", "revoked"],
     ["github", "moved"],
     ["gitlab", "race"],
@@ -2414,10 +2429,7 @@ describePostgres("account Git PAT authority races", () => {
       const gh = provider === "github";
       const repoUrl = gh ? REPO : GITLAB_REPO,
         origin = gh ? ORIGIN : GITLAB_ORIGIN;
-      const { runtimeId } = await createTestRuntime(db, { accountId });
-      await connectTestRuntime(db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, ["pinned-publication-v1"]),
-      });
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
       const s = await scaffoldTask(db, {
         accountId,
         userId: actorUserId,
@@ -2446,7 +2458,67 @@ describePostgres("account Git PAT authority races", () => {
         repositoryIds: [41],
         repositorySelection: "selected",
       });
+      const socket = await env.session("publication socket");
+      setTestDb(socket.db);
+      const server = await startRuntimeWsTestServer();
+      const sender = checkedSpyOn(connection, "sendCommandWithAck");
+      let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
+      const peers: WebSocket[] = [];
+      let frames = 0;
       try {
+        async function connect() {
+          const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+          peers.push(ws);
+          await new Promise<void>((resolve, reject) => {
+            ws.once("open", resolve);
+            ws.once("error", reject);
+          });
+          ws.send(
+            JSON.stringify(
+              signalEnvelope({
+                instanceId: TEST_RUNTIME_INSTANCE_ID,
+                type: "Handshake",
+                store: { encrypted: false, tokenKid: null },
+                connectionId: randomUUID(),
+                runtimeId,
+                apiKey,
+                version: "test",
+                availableAdapters: [],
+                capabilities: ["pinned-publication-v1", "repository-bound-reads-v1"],
+              }),
+            ),
+          );
+          await ws.waitForAdmission();
+          const authority = connection.authorityForRuntime(runtimeId);
+          if (!authority) throw new Error("Missing session");
+          connection.markRuntimeReady(
+            runtimeId,
+            authority.connectionId,
+            authority.activeConnectionSeq,
+          );
+          ws.on("message", (data) => {
+            const bytes = Buffer.isBuffer(data)
+              ? data
+              : Array.isArray(data)
+                ? Buffer.concat(data)
+                : Buffer.from(data);
+            const frame = controlPlaneToRuntimeMessageSchema.safeParse(
+              JSON.parse(bytes.toString("utf8")),
+            );
+            if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+            frames++;
+            const reply = respond(frame.data);
+            if (reply) ws.send(JSON.stringify(reply));
+            else if (scenario === "race") {
+              lost.arrive();
+              void lost.released.then(() => {
+                connection.rejectPendingCommandsForRuntime(runtimeId);
+              });
+            } else connection.rejectPendingCommandsForRuntime(runtimeId);
+          });
+        }
+        await connect();
+        if (!gh) replicas = await socketOwnerTestReplicas(socket.db, runtimeId);
         const target = {
           projectId,
           accountId,
@@ -2591,6 +2663,7 @@ describePostgres("account Git PAT authority races", () => {
         };
         let body = "",
           posts = 0,
+          truncated = false,
           complete = true,
           available = true;
         const lost = makeGate();
@@ -2599,49 +2672,129 @@ describePostgres("account Git PAT authority races", () => {
             "update account_integrations set access_revision=access_revision+1 where account_id=$1",
             [accountId],
           );
-        let captured: Parameters<typeof sendRuntimeCommand> | undefined;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          const command = args[1];
+        let captured: RuntimeRelayRequest | undefined;
+        function send(request: RuntimeRelayRequest) {
+          return replicas
+            ? replicas.caller.send(request)
+            : connection.sendCommandWithAckLocal(
+                request.runtimeId,
+                request.message,
+                request.timeoutMs,
+                request.requiredCapabilities,
+                request.authority,
+                request.beforeDispatch,
+                request.dispatchFence,
+              );
+        }
+        async function checkAdmission(request: RuntimeRelayRequest) {
+          const { message } = request;
+          const { command } = message;
+          if (command.type !== "ProviderOp" || command.op.type !== "createPullRequest")
+            throw new Error("missing CREATE");
+          const before = await journal();
+          const writes = frames;
+          const wrong = Object.assign(
+            (dispatch: () => void) => {
+              dispatch();
+              return Promise.resolve();
+            },
+            { policy: { kind: "session", args: null } },
+          );
+          for (const bad of [
+            { ...request, dispatchFence: undefined },
+            { ...request, dispatchFence: wrong },
+            {
+              ...request,
+              beforeDispatch: Object.assign(() => Promise.resolve(), { policy: wrong.policy }),
+            },
+            ...[
+              { ...command, repoUrl: OTHER_REPO },
+              { ...command, token: { ...command.token, kid: "another-key" } },
+              { ...command, op: { ...command.op, baseBranch: "changed" } },
+            ].map((changed) => ({ ...request, message: { ...message, command: changed } })),
+          ]) {
+            await expect(send(bad)).rejects.toThrow("Pinned publication policy mismatch");
+            expect(frames).toBe(writes);
+            expect(await journal()).toEqual(before);
+          }
+          // No caller capability hint: the socket must derive it from the command.
+          const unsupported = registerStubRuntimeSocket(randomUUID());
+          const other = gh
+            ? undefined
+            : await socketOwnerTestReplicas(socket.db, unsupported.runtimeId);
+          try {
+            const probe = { ...request, runtimeId: unsupported.runtimeId, authority: unsupported };
+            await expect(other ? other.caller.send(probe) : send(probe)).rejects.toThrow(
+              "required capability: pinned-publication-v1",
+            );
+            expect(frames).toBe(writes);
+            expect(await journal()).toEqual(before);
+          } finally {
+            await other?.close();
+          }
+        }
+        const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+          "@/server/runtime/commands",
+        );
+        vi.mocked(sendRuntimeCommand).mockImplementation(actual.sendRuntimeCommand);
+        sender.mockImplementation(
+          async (id, message, timeoutMs, _, authority, beforeDispatch, dispatchFence) => {
+            const request: RuntimeRelayRequest = {
+              runtimeId: id,
+              message,
+              timeoutMs: timeoutMs ?? 5000,
+              authority,
+              beforeDispatch,
+              dispatchFence,
+              requiredCapabilities: [],
+            };
+            const { command } = message;
+            if (command.type !== "ProviderOp" || command.op.type !== "createPullRequest")
+              return send(request);
+            const first = !captured;
+            captured = request;
+            if (scenario === "recover") await checkAdmission(request);
+            if (scenario === "revoked") await rotate();
+            if (scenario === "drain" && first) {
+              if (!authority) throw new Error("no authority");
+              const gate = gateBeforeCommit(socket);
+              setTestDb(gate.db);
+              const attempt = send(request);
+              try {
+                await Promise.race([gate.entered, attempt]);
+                connection.markRuntimeDraining(id, authority.connectionId);
+              } finally {
+                gate.release();
+                setTestDb(socket.db);
+              }
+              return attempt;
+            }
+            if (scenario === "expiry") {
+              await holder.query("begin");
+              await holder.query("select id from tasks where id=$1 for no key update", [taskId]);
+              const attempt = send(request);
+              expect(await env.waitUntilBlocked(socket)).toContain(holder.pid);
+              await holder.query(
+                "update task_effects set lease_expires_at=clock_timestamp()-interval '1 second' where id=$1",
+                [effect.id],
+              );
+              await holder.query("commit");
+              return attempt;
+            }
+            return send(request);
+          },
+        );
+        let creates = 0;
+        function respond({ command, commandId }: ControlPlaneToRuntimeMessage) {
           if (command.type !== "ProviderOp" || !command.pinnedPublication)
             throw new Error("Not pinned");
           expect(command.repoUrl).toBe(repoUrl);
           const op = command.op;
           expect(op).toMatchObject({ expectedRepositoryId: "41" });
-          const policy = args[6]?.policy;
-          if (!policy || !args[3]) throw new Error("no policy");
-          const sent = vi.fn();
-          pinnedSocketPolicy(command, policy);
-          if (op.type === "createPullRequest" && scenario === "revoked") await rotate();
-          if (op.type === "createPullRequest" && scenario === "expiry") {
-            await holder.query("begin");
-            await holder.query("select id from tasks where id=$1 for no key update", [taskId]);
-            const attempt = executeDispatchPolicy(
-              { db, authority: args[3], command },
-              policy,
-              sent,
-            );
-            expect(await env.waitUntilBlocked(reader)).toContain(holder.pid);
-            await holder.query(
-              "update task_effects set lease_expires_at=clock_timestamp()-interval '1 second' where id=$1",
-              [effect.id],
-            );
-            await holder.query("commit");
-            await expect(attempt).rejects.toThrow();
-            expect(sent).not.toHaveBeenCalled();
-            throw new Error("expired lease");
-          }
-          if (gh) await runSendBoundary(args, sent);
-          else
-            await executeDispatchPolicy(
-              { db, authority: args[3], command },
-              dispatchPolicySchema.parse(JSON.parse(JSON.stringify(policy))),
-              sent,
-            );
-          expect(sent).toHaveBeenCalledOnce();
           const ack = {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck" as const,
-            commandId: args[4] ?? "test",
+            commandId,
             accepted: true,
           };
           switch (op.type) {
@@ -2653,7 +2806,17 @@ describePostgres("account Git PAT authority races", () => {
                 baseBranch: "main",
                 expectedHeadSha: source.headSha,
               });
-              captured = args;
+              creates++;
+              if (
+                creates === 1 &&
+                (scenario === "secret_unavailable" || scenario === "redaction_capacity_exceeded")
+              )
+                return {
+                  ...ack,
+                  accepted: false,
+                  error: scenario,
+                  errorCode: scenario === "secret_unavailable" ? undefined : scenario,
+                };
               body = op.body ?? "";
               posts++;
               if (scenario === "refusal" && posts === 1)
@@ -2664,10 +2827,6 @@ describePostgres("account Git PAT authority races", () => {
                     error: { class: "unauthorized", message: "unauthorized", httpStatus: 401 },
                   },
                 };
-              if (scenario === "race") {
-                lost.arrive();
-                await lost.released;
-              }
               if (scenario === "moved") {
                 status.headSha = "b".repeat(40);
                 const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } =
@@ -2680,7 +2839,7 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 };
               }
-              throw new Error("lost ACK");
+              return null;
             case "listForgeItems":
               return {
                 ...ack,
@@ -2696,7 +2855,7 @@ describePostgres("account Git PAT authority races", () => {
                   ok: true,
                   value: {
                     item: { ...item, body, confidential: false, createdAt: "2020-01-01T00:00:00Z" },
-                    truncated: false,
+                    truncated,
                   },
                 },
               };
@@ -2705,7 +2864,7 @@ describePostgres("account Git PAT authority races", () => {
             default:
               throw new Error("unexpected " + op.type);
           }
-        });
+        }
         const resultId = randomUUID(),
           attemptId = randomUUID(),
           primaryItemId = randomUUID();
@@ -2801,7 +2960,7 @@ describePostgres("account Git PAT authority races", () => {
           } finally {
             lost.release();
           }
-          await expect(first).rejects.toThrow("lost ACK");
+          await expect(first).rejects.toThrow("outcome is unconfirmed");
           expect(await publish()).toMatchObject({ kind: "ready" });
           expect(posts).toBe(1);
           return;
@@ -2821,13 +2980,28 @@ describePostgres("account Git PAT authority races", () => {
           ]);
           return;
         }
-        if (scenario === "refusal") {
+        if (
+          scenario === "refusal" ||
+          scenario === "secret_unavailable" ||
+          scenario === "redaction_capacity_exceeded" ||
+          scenario === "drain"
+        ) {
           await expect(publish()).rejects.toThrow();
-          expect(await journal()).toMatchObject([{ prEvidence: { knownUnsent: true } }]);
-          await rotate();
-          await expect(publish()).rejects.toThrow("lost ACK");
-          expect(posts).toBe(2);
-          expect(await journal()).toHaveLength(2);
+          const failed = await journal();
+          expect(failed).toMatchObject([{ prEvidence: { knownUnsent: true } }]);
+          expect(failed[0]?.ownerKey).toBe("pinned-pr-v1:possible:" + failed[0]?.id);
+          expect(creates).toBe(scenario === "drain" ? 0 : 1);
+          if (scenario === "drain") await connect();
+          else await rotate();
+          await expect(publish()).rejects.toThrow("outcome is unconfirmed");
+          expect(posts).toBe(scenario === "refusal" ? 2 : 1);
+          const retry = await journal();
+          expect(retry).toHaveLength(2);
+          const fresh = retry.find((r) => r.id !== failed[0]?.id);
+          if (!fresh) throw new Error("missing fresh operation");
+          expect(body).toContain(fresh.id);
+          expect(await publish()).toMatchObject({ kind: "ready" });
+          expect(posts).toBe(scenario === "refusal" ? 2 : 1);
           return;
         }
         await expect(
@@ -2887,7 +3061,7 @@ describePostgres("account Git PAT authority races", () => {
         );
         expect(siblingBlockers.join(" ")).not.toContain("pending PR operation");
         expect(await human()).toBe(false);
-        await expect(publish()).rejects.toThrow("lost ACK");
+        await expect(publish()).rejects.toThrow("outcome is unconfirmed");
         expect(posts).toBe(1);
         const rows = await journal();
         expect(rows).toHaveLength(2);
@@ -2895,20 +3069,28 @@ describePostgres("account Git PAT authority races", () => {
         expect(await human()).toBe(false);
         if (!row || !captured) throw new Error("missing capture");
         expect(body).toContain(row.id);
-        const replay: Parameters<typeof sendRuntimeCommand> = captured;
-        const policy = replay[6]?.policy;
-        if (!policy || !replay[3]) throw new Error("no authority");
-        const replayed = vi.fn();
-        expect(() => pinnedSocketPolicy(replay[1])).toThrow();
-        expect(() => pinnedSocketPolicy(replay[1], { kind: "session", args: null })).toThrow();
-        expect(() =>
-          pinnedSocketPolicy({ ...replay[1], repoUrl: OTHER_REPO } as RuntimeCommandBody, policy),
-        ).toThrow();
-        await expect(
-          executeDispatchPolicy({ db, authority: replay[3], command: replay[1] }, policy, replayed),
-        ).rejects.toThrow();
-        expect(replayed).not.toHaveBeenCalled();
+        expect(row.ownerKey).toBe("pinned-pr-v1:possible:" + row.id);
+        const sent = frames;
+        await expect(send(captured)).rejects.toThrow();
+        expect(frames).toBe(sent);
         expect(await journal()).toEqual(rows);
+        const operationId = row.id;
+        async function rejectAmbiguousBodies(
+          read: typeof publish | (() => ReturnType<typeof recoverTerminalRequest>),
+          expected: { kind: "unresolved" } | null,
+        ) {
+          const marked = body;
+          const clipped = pinnedBody(operationId, "𐀀".repeat(65536));
+          for (const duplicate of [marked + marked, clipped + marked]) {
+            truncated = Buffer.byteLength(duplicate) > 65536;
+            body = truncated ? clipped : duplicate;
+            expect(await read()).toEqual(expected);
+            expect(await journal()).toEqual(rows);
+            expect(posts).toBe(1);
+          }
+          truncated = false;
+          body = marked;
+        }
         if (scenario === "terminal") {
           const stamp = new Date();
           await writer.query(
@@ -2961,6 +3143,7 @@ describePostgres("account Git PAT authority races", () => {
                 producer: { kind: "cleanup", effect: close },
               }),
             );
+          await rejectAmbiguousBodies(cleanup, null);
           const marked = body;
           body = "human";
           expect(await cleanup()).toBeNull();
@@ -2982,6 +3165,7 @@ describePostgres("account Git PAT authority races", () => {
         complete = false;
         await expect(publish()).resolves.toEqual({ kind: "unresolved" });
         complete = true;
+        await rejectAmbiguousBodies(publish, { kind: "unresolved" });
         const marker = body;
         body = "human";
         await expect(publish()).resolves.toEqual({ kind: "unresolved" });
@@ -3006,7 +3190,11 @@ describePostgres("account Git PAT authority races", () => {
         expect(posts).toBe(1);
         if (gh) expect(mint).toHaveBeenCalled();
       } finally {
+        sender.mockRestore();
         mint.mockRestore();
+        await replicas?.close();
+        for (const ws of peers) ws.terminate();
+        await server.close();
       }
     },
     60000,

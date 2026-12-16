@@ -102,10 +102,11 @@ async function recover(db: AppDb, f: PinnedFence, operationId: string) {
     p.recoverBranch(f.owner.headBranch),
   );
   if (!candidates.recoveryComplete || candidates.nextPage) return null;
+  const marker = prMarker(operationId).trimEnd();
   let found: PullRequestStatus | null = null;
   for (const candidate of candidates.items) {
     if (candidate.targetKind !== "pr") return null;
-    const { item } = await pinnedAction(
+    const { item, truncated } = await pinnedAction(
       db,
       f,
       { operationId, number: candidate.number },
@@ -118,10 +119,15 @@ async function recover(db: AppDb, f: PinnedFence, operationId: string) {
           includeConversation: false,
         }),
     );
-    if (item.targetKind !== "pr" || item.number !== candidate.number || item.url !== candidate.url)
+    if (
+      truncated ||
+      item.targetKind !== "pr" ||
+      item.number !== candidate.number ||
+      item.url !== candidate.url
+    )
       return null;
-    if (!item.body.startsWith(prMarker(operationId).trimEnd())) continue;
-    if (found) return null;
+    if (!item.body.includes(marker)) continue;
+    if (found || !item.body.startsWith(marker) || item.body.lastIndexOf(marker) !== 0) return null;
     found = await inspect(db, f, { ...candidate, operationId });
     if (!found) return null;
   }
