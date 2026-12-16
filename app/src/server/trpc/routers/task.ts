@@ -23,7 +23,6 @@ import {
   readSlackChannelMentionNames,
 } from "@/server/integrations/slack/participants";
 import type { Tx } from "@/server/task-state/tx";
-import { buildTaskPath } from "@/server/routing/task-url";
 import { projectHandoffEvents } from "@/server/engine/handoff-authority";
 import { projectHandoffArtifact } from "@/server/engine/handoff-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -110,7 +109,6 @@ import { executeInteractiveTaskClone, TaskCloneRejectedError } from "@/server/en
 import {
   collabNestedElsewhereIds,
   resolveAgents,
-  resolveArtifacts,
   resolvePendingPlan,
   resolvePendingUserQuestion,
   resolvePreviousPlan,
@@ -1782,39 +1780,6 @@ const taskCrudRouter = router({
       // display "asking @user_<target>" — answer attribution still follows
       // whoever actually clicks Submit (see answerUserQuestion mutation).
       return resolvePendingUserQuestion(ctx.db, input.taskId);
-    }),
-
-  resolveHandoffArtifact: protectedProcedure
-    .input(
-      z.object({
-        projectId: z.string().min(1),
-        taskId: z.string().min(1),
-        handoffId: z.string().min(1),
-      }),
-    )
-    .query(async ({ ctx, input }) => {
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const [viewingTask] = await ctx.db
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(
-          and(
-            taskVisibleToUserSql(ctx.session.user.id),
-            eq(tasks.id, input.taskId),
-            eq(tasks.projectId, input.projectId),
-          ),
-        )
-        .limit(1);
-      if (!viewingTask) return null;
-      const projected = (await resolveArtifacts(ctx.db, input.taskId, ctx.session.user.id)).find(
-        (row) => row.refData.handoff_id === input.handoffId,
-      );
-      if (!projected) return null;
-      const taskId = projected.refData.target_task_id;
-      const projectId = projected.refData.target_project_id;
-      return typeof taskId === "string" && typeof projectId === "string"
-        ? { taskId, projectId, title: projected.title, href: await buildTaskPath(ctx.db, taskId) }
-        : null;
     }),
 
   listArtifacts: protectedProcedure
