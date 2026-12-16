@@ -492,7 +492,7 @@ export async function syncInstallation(
     if (needsFetch) {
       credentialGeneration = await readGithubAppCredentialGeneration(db);
       if (!credentialGeneration) throw new InstallationSyncError("conflict");
-      const optionalRetry = held ? forgeDueFailureMark() : null;
+      const fetchMark = forgeDueFailureMark();
       try {
         fetched = await fetchState(db, input.installationId, deps, snapshot.row);
       } catch (error) {
@@ -504,6 +504,12 @@ export async function syncInstallation(
             credentialGeneration,
             error.repositoryObservations,
           );
+        // Credential loading can fail before any provider I/O. Attribute a failed
+        // attempt to GitHub only while the issuer that authorized it is still live.
+        if ((await readGithubAppCredentialGeneration(db)) !== credentialGeneration) {
+          fetchMark.drop();
+          throw new InstallationSyncError("conflict");
+        }
         const failure = new InstallationSyncError(
           signal.aborted ||
             (error instanceof GithubOperationFailedError && error.reason === "deadline")
@@ -523,11 +529,11 @@ export async function syncInstallation(
             held.credentialGeneration,
             false,
           );
-          optionalRetry?.drop();
+          fetchMark.drop();
           return outcome;
         } catch (commitError) {
           if (commitError instanceof StaleSnapshot) throw failure;
-          optionalRetry?.drop();
+          fetchMark.drop();
           throw commitError;
         }
       }

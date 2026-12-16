@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import {
   externalFailureCauses,
+  instanceSettings,
   integrationLoopSeedDemands,
   integrationLoopSeedStates,
   tasks,
@@ -104,7 +105,7 @@ import { FAKE_GITHUB_SHA, createFakeGithubProvider } from "../helpers/fake-githu
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { openTestSecret, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import * as publicNetwork from "@/server/network/public-fetch";
 
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -142,6 +143,8 @@ vi.mock("@/server/runtime/commands", async (original) => {
 });
 import {
   createFakeGithubApp,
+  fakeStoredGithubApp,
+  FAKE_GITHUB_APP_CREDENTIALS,
   FAKE_GITHUB_API,
   stubFakeGithubAppEnv,
   type FakeGithubApp,
@@ -396,6 +399,53 @@ describe("GitHub App webhook receipt", () => {
 });
 
 describe("GitHub App lifecycle reconcile", () => {
+  it.each([
+    ["inline", "removed"],
+    ["scheduled", "removed"],
+    ["inline", "replaced"],
+    ["scheduled", "replaced"],
+  ])("rejects a first lookup with no outbound request (%s, issuer %s)", async (mode, change) => {
+    vi.unstubAllEnvs();
+    const setting = fakeStoredGithubApp(userId);
+    await db.insert(instanceSettings).values({ key: "github_app", value: setting });
+    const before = github.requests.length;
+    const minter = new InAppForgeTokenMinter({ db, fetch: github.fetch });
+    const lookup = vi
+      .spyOn(github.minter, "getInstallation")
+      .mockImplementationOnce(async (id, signal) => {
+        // The sync has read the stored generation, but the minter has not loaded its key.
+        const app = eq(instanceSettings.key, "github_app");
+        if (change === "removed") await db.delete(instanceSettings).where(app);
+        else
+          await db
+            .update(instanceSettings)
+            .set({ value: { ...setting, privateKeyCiphertext: "as1.replaced" } })
+            .where(app);
+        return minter.getInstallation(id, signal);
+      });
+    const response = await deliver(
+      sign(lifecyclePayload("removed")),
+      {
+        event: mode === "inline" ? "installation_repositories" : "ping",
+      },
+      { loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS) },
+    );
+    if (mode === "inline") {
+      expect(response.status).toBe(500);
+      expect((await receipts())[0]).toMatchObject({ status: "failed", lastError: "sync_conflict" });
+    } else {
+      expect(response.status).toBe(200);
+      expect(await runReconcileJob()).toEqual(["42"]);
+      expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+    }
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(github.requests).toHaveLength(before);
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+    expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+    expect(await isPending()).toBe(true);
+    expect(await db.select().from(externalFailureCauses)).toEqual([]);
+  });
+
   it.each(["inline", "scheduled"])(
     "keeps revoked held coverage out of the provider ledger (%s)",
     async (mode) => {

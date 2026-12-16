@@ -43,6 +43,7 @@ import {
 } from "@/server/git/webhook-delivery-recovery";
 import {
   createFakeGithubApp,
+  fakeStoredGithubApp,
   FAKE_GITHUB_APP_CREDENTIALS,
   stubFakeGithubAppEnv,
   type FakeGithubApp,
@@ -382,22 +383,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       .insert(instanceSettings)
       .values({
         key: "github_app",
-        value: {
-          appId: 4242,
-          slug: "unc-test",
-          name: "unc",
-          clientId: "Iv1.test",
-          ownerLogin: "acme",
-          ownerType: "Organization",
-          htmlUrl: "https://github.com/apps/unc-test",
-          permissions: {},
-          events: [],
-          createdByUserId: "gh-user",
-          createdAt: new Date().toISOString(),
-          clientSecretCiphertext: "as1.fake",
-          privateKeyCiphertext: "as1.fake",
-          webhookSecretCiphertext: null,
-        },
+        value: fakeStoredGithubApp("gh-user"),
       });
     const remote = await pinAppRoute();
     await bindSeed();
