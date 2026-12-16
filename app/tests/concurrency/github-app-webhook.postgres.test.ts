@@ -467,14 +467,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
           "SELECT query FROM pg_stat_activity WHERE pid=$1",
           [first.pid],
         );
+        const waitingQuery = activity?.query.replace(/\s+/g, " ");
         if (winner === "removal") {
-          expect(activity?.query).toMatch(/instance_settings.*for share/is);
+          expect(waitingQuery).toMatch(/instance_settings.*for share/i);
           await second.query("COMMIT");
         } else {
-          expect(activity?.query).toMatch(
+          expect(waitingQuery).toMatch(
             operation === "record"
-              ? /account_integrations.*for key share/is
-              : /external_failure_causes.*for update/is,
+              ? /account_integrations.*for key share/i
+              : /external_failure_causes.*for update/i,
           );
           deletion = third.query(remove);
           expect(await env.waitUntilBlocked(third, { operation: deletion })).toContain(first.pid);
