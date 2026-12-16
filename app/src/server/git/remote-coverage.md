@@ -46,7 +46,10 @@ Keep `db` running and healthy and the serving `app` stopped after draining.
 The one-shot app replaces its normal entrypoint with tsx and receives the
 configured keyring and `DATABASE_URL` on the private Compose network; it
 does not start an HTTP server or its dependencies. The supplied `migrate`
-service runs the schema migration without starting app writers.
+service runs the schema migration without starting app writers. If you use
+the bundled runtime, stop it after draining with
+`base_compose --profile runtime stop runtime`; stop external runtime peers
+through their own service manager.
 
 ```sh
 base_compose() { docker compose -f "$BASE_COMPOSE" "$@"; }
@@ -302,7 +305,9 @@ refresh for the captured tuples:
   ```
 
   Wait for the activation log line and an eligible v36 runtime to be ready
-  on the app. Signal the **container**, never run host `kill` on a PID logged
+  on the app. If you use the bundled runtime, start it after the activation
+  app is healthy using `cutover_compose --profile runtime up -d --no-deps runtime`
+  with the deployment's normal runtime configuration. Signal the **container**, never run host `kill` on a PID logged
   inside it (PID 1 in the supplied image):
 
   ```sh
