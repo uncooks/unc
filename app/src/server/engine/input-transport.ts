@@ -302,10 +302,11 @@ export async function afterDisposition(tx: Tx, row: Row, parked: boolean) {
       sql`update integration_inbox_deliveries set pending_input_id=null where task_id=${row.taskId} and pending_input_id=${row.id}`,
     );
   }
-  await retireParkedInput(tx, row.integrationDeliveryId);
-  await tx.execute(
-    sql`update integration_inbox_deliveries set due_at=date_trunc('milliseconds',now()) where status='pending' and claim_token is null and failure_owner_task_id=${row.taskId} and routing_trace @> '[{"step":"deferred","reason":"scalar_predecessor"}]'::jsonb`,
+  if (guard) await retireParkedInput(tx, row.integrationDeliveryId);
+  const resumed = await tx.execute(
+    sql`update integration_inbox_deliveries set due_at=date_trunc('milliseconds',now()) where status='pending' and claim_token is null and failure_owner_task_id=${row.taskId} and routing_trace @> '[{"step":"deferred","reason":"scalar_predecessor"}]'::jsonb returning id`,
   );
+  if (!guard && !resumed.rows.length) return;
   await wakeMailHead(tx, row.taskId);
   await requestDispatch(tx, transportGuard(row)?.attempt?.runtimeId);
 }

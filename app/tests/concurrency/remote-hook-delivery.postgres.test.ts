@@ -2439,14 +2439,15 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "assignment");
       },
     );
-    for (const timing of ["before", "during", "after"] as const) {
-      it.each(["github", "gitlab"] as const)(
-        "orders a Slack verdict " + timing + " retry against frozen Forge: %s",
-        async (provider) => {
-          await exerciseDrain(provider, timing);
-        },
-      );
-    }
+    for (const result of ["started", "dropped"] as const)
+      for (const timing of ["before", "during", "after"] as const) {
+        it.each(["github", "gitlab"] as const)(
+          "orders a Slack verdict " + result + " " + timing + " retry against frozen Forge: %s",
+          async (provider) => {
+            await exerciseDrain(provider, timing, result);
+          },
+        );
+      }
     for (const outcome of ["started", "dropped", "snapshot"] as const) {
       it.each(["github", "gitlab"] as const)(
         "retains guarded assignment across close for late " + outcome + ": %s",
@@ -2479,9 +2480,20 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "lease");
       },
     );
+    it.each(["github", "gitlab"] as const)(
+      "leaves legacy null claims to scalar recovery ahead of %s",
+      (provider) => exerciseDrain(provider, "after", "legacy"),
+    );
+    for (const order of ["closeFirst", "clearFirst"] as const)
+      it.each(["github", "gitlab"] as const)(
+        "reopens claimed original and correction " + order + " on %s",
+        (provider) => exerciseDrain(provider, order),
+      );
     async function exerciseDrain(
       provider: "github" | "gitlab",
       mode:
+        | "closeFirst"
+        | "clearFirst"
         | "reply"
         | "uncertain"
         | "overlap"
@@ -2498,6 +2510,7 @@ describePostgres("remote webhook transport", () => {
         | "before"
         | "during"
         | "after",
+      result?: "started" | "dropped" | "legacy",
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
@@ -2522,26 +2535,35 @@ describePostgres("remote webhook transport", () => {
       const a = await activate(row, "comment.created", { reopen: true });
       const binding = dest ? await activate(dest, "comment.created", { reopen: true }) : a;
       const prefix = dest ? "@unc b implement " : "@unc implement ";
-      const post = async (id: number, text: string, process = true) => {
+      const post = async (id: number, text: string, process = true, edit = false) => {
+        const updated = "2026-10-20T10:01:00.000Z";
         const result =
           provider === "github"
-            ? dest
-              ? await signedDirect(row, "reply-" + id, comment(65, id, prefix + text))
-              : await signedNative("drain-" + id, comment(65, id, prefix + text))
+            ? edit
+              ? await signedNative("edit-" + id, {
+                  ...comment(65, id, text),
+                  action: "edited",
+                  comment: { id, body: text, updated_at: updated, user: actor },
+                  changes: { body: { from: prefix + "first" } },
+                })
+              : dest
+                ? await signedDirect(row, "reply-" + id, comment(65, id, prefix + text))
+                : await signedNative("drain-" + id, comment(65, id, prefix + text))
             : await signedDirect(
                 row,
-                String(id),
+                (edit ? "edit-" : "") + String(id),
                 {
                   object_kind: "note",
                   project: { id: 100, web_url: row.target.repoUrl },
                   user: { id: actor.id, username: actor.login },
                   issue: { iid: 65, title: "Issue" },
                   object_attributes: {
-                    action: "create",
+                    action: edit ? "update" : "create",
+                    ...(edit ? { updated_at: updated } : {}),
                     noteable_type: "Issue",
                     author_id: actor.id,
                     id,
-                    note: prefix + text,
+                    note: edit ? text : prefix + text,
                     created_at: revisionTime,
                   },
                 },
@@ -2891,9 +2913,17 @@ describePostgres("remote webhook transport", () => {
           settleTransportReceipt(tx, { ...attempt, verdict: outcome }),
         );
       };
+      const correction = mode === "closeFirst" || mode === "clearFirst";
       const race = mode === "before" || mode === "during" || mode === "after";
       const late = mode === "started" || mode === "dropped" || mode === "snapshot";
-      if (mode === "send" || mode === "refuse" || mode === "assignment" || race || late) {
+      if (
+        mode === "send" ||
+        mode === "refuse" ||
+        mode === "assignment" ||
+        race ||
+        late ||
+        correction
+      ) {
         await first.db
           .update(agents)
           .set({ state: "idle", pid: 42, turnIncarnationId: incarnation })
@@ -2999,6 +3029,18 @@ describePostgres("remote webhook transport", () => {
           }),
         );
       if (race) {
+        const authority = must(authorityForRuntime(runtimeId), "runtime");
+        const { activeAgentsSignal } = await import("../helpers/runtime-signal");
+        const { installActiveAgentsSnapshot } = await import("@/server/runtime/state-stream-order");
+        expect(
+          await first.db.transaction((tx) =>
+            installActiveAgentsSnapshot(
+              tx,
+              authority,
+              activeAgentsSignal([], authority.connectionId),
+            ),
+          ),
+        ).toBe(true);
         const id = randomUUID(),
           deliveryId = randomUUID();
         await first.db.insert(pendingAgentInputs).values({
@@ -3026,16 +3068,35 @@ describePostgres("remote webhook transport", () => {
           .where(eq(agents.id, agentId));
         expect(await unclaimPendingInputsForIncarnation(first.db, agentId, incarnation)).toBe(1);
         const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+        if (result === "legacy")
+          await first.db
+            .update(pendingAgentInputs)
+            .set({ dispatchGuard: null })
+            .where(eq(pendingAgentInputs.id, id));
         const receipt = async () => {
           const authority = must(authorityForRuntime(runtimeId), "runtime");
           await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              type: "InputDeliveryDropped",
-              agentId: String(agentId),
-              executionGeneration: prior.executionGeneration,
-              spawnIncarnationId: prior.incarnation,
-              deliveryAttemptIds: [prior.attemptId],
-            }),
+            identifiedRuntimeSignal(
+              result === "started"
+                ? {
+                    type: "AgentStateChanged",
+                    agentId: String(agentId),
+                    executionGeneration: prior.executionGeneration,
+                    spawnIncarnationId: prior.incarnation,
+                    stateSequence: 1,
+                    streamEpoch: (await import("../helpers/runtime-signal")).TEST_STREAM_EPOCH,
+                    turnEpoch: 1,
+                    state: { newState: "working" },
+                    startedDeliveryId: prior.attemptId,
+                  }
+                : {
+                    type: "InputDeliveryDropped",
+                    agentId: String(agentId),
+                    executionGeneration: prior.executionGeneration,
+                    spawnIncarnationId: prior.incarnation,
+                    deliveryAttemptIds: [prior.attemptId],
+                  },
+            ),
             testSignalContext({
               runtimeId,
               sessionAuthority: authority,
@@ -3045,7 +3106,7 @@ describePostgres("remote webhook transport", () => {
             }),
           );
         };
-        await post(357, "first");
+        await post(357, "first", result !== "started");
         const frozen = must(
           (await deliveries()).find((d) => d.decision !== "created"),
           "frozen",
@@ -3061,7 +3122,18 @@ describePostgres("remote webhook transport", () => {
         if (mode === "after") {
           await receipt();
           expect(await first.db.$count(pendingAgentInputs)).toBe(1);
-          await verdict(id, "started");
+          if (result === "legacy") {
+            const pending = must((await first.db.select().from(pendingAgentInputs))[0], "scalar");
+            const { consumeDeliveredInput } = await import("@/server/engine/pending-input-outbox");
+            expect(
+              await consumeDeliveredInput(first.db, {
+                agentId,
+                executionGeneration: prior.executionGeneration,
+                deliveryAttemptId: must(pending.deliveryAttemptId, "delivery"),
+                spawnIncarnationId: must(pending.sentSpawnIncarnationId, "incarnation"),
+              }),
+            ).toBe(true);
+          } else await verdict(id, "started");
         }
         expect(inputFrames.filter((x) => x === "Slack predecessor")).toHaveLength(
           mode === "after" ? 2 : 1,
@@ -3080,15 +3152,80 @@ describePostgres("remote webhook transport", () => {
         return;
       }
       await post(357, "first");
-      await post(358, "second");
+      if (correction) {
+        const job = createStagedForgeMailboxJob(second.db);
+        const head = must((await job.claim(second.db, { limit: 1 }))[0], "original");
+        await job.complete(
+          head,
+          await deferredPendingInputTargets.run(new Set(), () =>
+            deferredPostCommitWork.run([], () => job.run(head)),
+          ),
+        );
+        const { sweepLostPendingInputDeliveries } =
+          await import("@/server/engine/pending-input-outbox");
+        const stop = new AbortController();
+        await dispatchPendingInputsForAgent(second.db, agentId, {
+          signal: stop.signal,
+          onClaimCommitted: async () => {
+            await post(357, "second", true, true);
+            expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(2);
+            if (mode === "closeFirst") await close();
+            await sweepLostPendingInputDeliveries(first.db, {
+              runtimeId,
+              now: new Date(Date.now() + 120000),
+            });
+            if (mode === "clearFirst") await close();
+            stop.abort();
+          },
+        });
+        expect(inputFrames).toHaveLength(1);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+      } else await post(358, "second");
       const rows = () =>
         first.db.select().from(taskInputMailbox).orderBy(taskInputMailbox.sequence);
       const entries = await rows();
       expect(entries, await reportDeliveries()).toHaveLength(2);
       expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
       expect(await createIntegrationMailboxJob(first.db).claim(first.db, { limit: 2 })).toEqual([]);
-      if (mode === "restart") {
-        await close();
+      if (mode === "restart" || correction) {
+        if (!correction) {
+          const keeper = await env.session("local close gate");
+          const gate = await installTriggerGate(
+            keeper,
+            "task_states",
+            "UPDATE",
+            "new.phase='closed' AND old.phase<>'closed'",
+          );
+          await gate.close();
+          const closing = close();
+          let removing: Promise<string[]> | undefined;
+          try {
+            expect(await env.waitUntilBlocked(first, { operation: closing })).toContain(keeper.pid);
+            removing = second.db.transaction(async (tx) => {
+              await lockRemoteCoverage(tx, accountId);
+              const settings = await lockRemoteSettings(tx, a.ref);
+              return removalBlockers(
+                tx,
+                settings,
+                must(
+                  settings.rows.find((r) => r.id === row.target.remoteId),
+                  "closing attachment",
+                ),
+              );
+            });
+            expect(await env.waitUntilBlocked(second, { operation: removing })).toContain(
+              first.pid,
+            );
+          } finally {
+            await gate.open();
+            try {
+              await Promise.all([closing, removing]);
+            } finally {
+              await gate.drop();
+            }
+          }
+          expect(await removing).toContainEqual(expect.stringContaining("queued Forge mailbox"));
+        }
         const agent = must((await first.db.select().from(agents))[0], "coordinator");
         await first.db.transaction((tx) =>
           appendAndProjectAgentLifecycle(tx, {
@@ -3117,7 +3254,7 @@ describePostgres("remote webhook transport", () => {
       }
       if (mode === "revoked") await disconnect(a.ref);
       for (const entry of entries) {
-        if (mode === "restart")
+        if (mode === "restart" || correction)
           await deferredPostCommitWork.run([], () =>
             processStagedForgeDelivery(second.db, entry.deliveryId),
           );
@@ -3139,6 +3276,30 @@ describePostgres("remote webhook transport", () => {
       if (mode !== "revoked") {
         expect(pending[0]?.payload).toContain("first");
         expect(pending[1]?.payload).toContain("second");
+        if (correction) {
+          expect((await first.db.select().from(taskStates))[0]?.cycle).toBe(2);
+          const [current] = await first.db
+            .update(agents)
+            .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+            .where(eq(agents.taskId, task.id))
+            .returning();
+          await first.db
+            .update(taskEffects)
+            .set({ state: "succeeded" })
+            .where(eq(taskEffects.taskId, task.id));
+          for (const input of pending) {
+            await deferredPostCommitWork.run([], () =>
+              dispatchPendingInputsForAgent(second.db, must(current, "reopened").id, {
+                throwOnDirectFailure: true,
+              }),
+            );
+            await verdict(input.id, "started");
+          }
+          expect(inputFrames.slice(1)).toEqual([
+            expect.stringContaining("first"),
+            expect.stringContaining("second"),
+          ]);
+        }
         if (mode === "refuse") {
           await disconnect(a.ref);
           await dispatch();

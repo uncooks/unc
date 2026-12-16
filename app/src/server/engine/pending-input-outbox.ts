@@ -438,7 +438,7 @@ async function removePendingInput(
 
   await settleDecisionRuntimeInput(tx, candidate);
   const removed = deleted[0];
-  if (removed && transportGuard(removed))
+  if (removed && (transportGuard(removed) || removed.integrationDeliveryId))
     await afterDisposition(tx, removed, input.reason === "task_terminal");
   if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason !== "consumed") {
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Terminal disposition of the exact pending assignment.

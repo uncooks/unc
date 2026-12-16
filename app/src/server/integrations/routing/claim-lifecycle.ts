@@ -236,7 +236,10 @@ export async function rearmIntegrationInputsOnTerminal(
             eq(integrationSubjects.subjectKey, subject.subjectKey),
           ),
         );
-      if (subject.canonicalDeliveryId)
+      // Each mixed obligation clears its own delivery above. Touching the
+      // canonical delivery again can erase a separately claimed predecessor
+      // and recheck its attachment FKs under the terminal task lock.
+      if (!mixed && subject.canonicalDeliveryId && subject.canonicalDeliveryId !== delivery.id)
         await tx
           .update(integrationInboxDeliveries)
           .set({ pendingInputId: null })
