@@ -2308,6 +2308,7 @@ describe("exact Result publication outbox", () => {
     "before",
     "original-first",
     "newer",
+    "direct-newer",
     "ssh",
     "refund",
     "resume",
@@ -2502,79 +2503,95 @@ describe("exact Result publication outbox", () => {
             pinned: { expectedSpawnIncarnationId: incarnation },
           });
         if (
-          ["match", "different", "displaced", "before", "original-first", "newer", "ssh"].includes(
-            mode,
-          )
+          [
+            "match",
+            "different",
+            "displaced",
+            "before",
+            "original-first",
+            "newer",
+            "direct-newer",
+            "ssh",
+          ].includes(mode)
         ) {
           const { driveGitPush, startCoordinatorPush } =
             await import("@/server/engine/git-push-requests");
-          await db
-            .update(gitPushRequests)
-            .set({ deadlineAt: new Date(0) })
-            .where(eq(gitPushRequests.id, row.id));
-          await sweepGitPushDeadlines(db);
-          await runPublication(db, taskId);
           const oldReport = {
             runtimeId,
             pushId: row.id,
             authenticatedReport: { branch: row.branch },
             outcome: { state: "succeeded" as const, headSha },
           };
-          if (mode === "displaced") {
-            const newer = "f".repeat(40);
-            await db
-              .update(tasks)
-              .set({ codeTargetRemoteHeadSha: newer })
-              .where(eq(tasks.id, taskId));
-            expect((await settleGitPush(db, oldReport)).settled).toBe(true);
-            expect(
-              (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]
-                ?.codeTargetRemoteHeadSha,
-            ).toBe(newer);
-            expect(
-              await db.select().from(artifacts).where(eq(artifacts.type, "branch-pushed")),
-            ).toHaveLength(0);
-            expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
-            return;
-          }
-          const recovery = await startCoordinatorPush(db, {
-            taskId,
-            origin: mode === "ssh" ? "ssh" : "manual",
-            actorUserId: seeded.userId,
-          });
-          if (!recovery.started) throw new Error(recovery.reason);
-          await driveGitPush(db, recovery.pushId, {
-            credential:
-              mode === "ssh"
-                ? {
-                    kind: "ssh",
-                    privateKey: (
-                      await sealTestSecret(db, accountId, "test-ssh", sshKeyBinding(repoUrl))
-                    ).envelope,
-                  }
-                : { kind: "token" },
-          });
-          if (mode === "original-first") {
-            expect((await settleGitPush(db, oldReport)).settled).toBe(true);
-            expect(await runPublication(db, taskId)).toMatchObject({ outcome: "retry_scheduled" });
-            expect(await effect(db, taskId)).toMatchObject({
-              state: "pending",
-              resultPublishPushSequence: 0,
-            });
-            expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
-          }
           const manualSha = mode === "different" ? "e".repeat(40) : headSha;
-          expect(
-            (
-              await settleGitPush(db, {
-                ...oldReport,
-                pushId: recovery.pushId,
-                outcome: { state: "succeeded", headSha: manualSha },
-              })
-            ).settled,
-          ).toBe(true);
-          if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
-          if (mode === "newer") {
+          let recoveryId: string | undefined;
+          if (mode === "direct-newer") {
+            expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+          } else {
+            await db
+              .update(gitPushRequests)
+              .set({ deadlineAt: new Date(0) })
+              .where(eq(gitPushRequests.id, row.id));
+            await sweepGitPushDeadlines(db);
+            await runPublication(db, taskId);
+            if (mode === "displaced") {
+              const newer = "f".repeat(40);
+              await db
+                .update(tasks)
+                .set({ codeTargetRemoteHeadSha: newer })
+                .where(eq(tasks.id, taskId));
+              expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+              expect(
+                (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]
+                  ?.codeTargetRemoteHeadSha,
+              ).toBe(newer);
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.type, "branch-pushed")),
+              ).toHaveLength(0);
+              expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+              return;
+            }
+            const recovery = await startCoordinatorPush(db, {
+              taskId,
+              origin: mode === "ssh" ? "ssh" : "manual",
+              actorUserId: seeded.userId,
+            });
+            if (!recovery.started) throw new Error(recovery.reason);
+            await driveGitPush(db, recovery.pushId, {
+              credential:
+                mode === "ssh"
+                  ? {
+                      kind: "ssh",
+                      privateKey: (
+                        await sealTestSecret(db, accountId, "test-ssh", sshKeyBinding(repoUrl))
+                      ).envelope,
+                    }
+                  : { kind: "token" },
+            });
+            if (mode === "original-first") {
+              expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+              expect(await runPublication(db, taskId)).toMatchObject({
+                outcome: "retry_scheduled",
+              });
+              expect(await effect(db, taskId)).toMatchObject({
+                state: "pending",
+                resultPublishPushSequence: 0,
+              });
+              expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+            }
+            recoveryId = recovery.pushId;
+            expect(
+              (
+                await settleGitPush(db, {
+                  ...oldReport,
+                  pushId: recovery.pushId,
+                  outcome: { state: "succeeded", headSha: manualSha },
+                })
+              ).settled,
+            ).toBe(true);
+            if (mode === "before") expect((await settleGitPush(db, oldReport)).settled).toBe(true);
+          }
+          const superseded = mode === "newer" || mode === "direct-newer";
+          if (superseded) {
             await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, taskId));
             const next = await startCoordinatorPush(db, { taskId, origin: "auto" });
             if (!next.started) throw new Error(next.reason);
@@ -2590,7 +2607,7 @@ describe("exact Result publication outbox", () => {
             ).toBe(true);
           }
           await runPublication(db, taskId);
-          const retired = mode === "different" || mode === "newer";
+          const retired = mode === "different" || superseded;
           expect((await effect(db, taskId)).resultPublishPushSequence).toBe(retired ? 1 : 0);
           const landings = await db
             .select()
@@ -2613,23 +2630,25 @@ describe("exact Result publication outbox", () => {
           });
           expect(sendRuntimeCommand).toHaveBeenCalledTimes(mode === "newer" ? 3 : 2);
           expect(await retryResultPublication(db, input)).toMatchObject({ status: "queued" });
-          if (mode === "newer") {
+          if (superseded) {
             await runPublication(db, taskId);
             const reservations = await db
               .select()
               .from(gitPushRequests)
               .where(eq(gitPushRequests.ownerEffectId, pending.id));
             expect(reservations).toHaveLength(2);
-            expect(reservations.find((r) => r.id === row.id)).toMatchObject({
-              credentialFence: { recoveredByPushId: recovery.pushId },
-            });
+            expect(reservations.find((r) => r.id === row.id)).toMatchObject(
+              recoveryId
+                ? { credentialFence: { recoveredByPushId: recoveryId } }
+                : { state: "succeeded", headSha, sendAttempts: 1 },
+            );
             const retried = reservations.find((r) => r.id !== row.id);
             expect(retried).toMatchObject({
               state: "running",
               sendAttempts: 1,
               expectedRemoteHeadSha: "c".repeat(40),
             });
-            expect(sendRuntimeCommand).toHaveBeenCalledTimes(4);
+            expect(sendRuntimeCommand).toHaveBeenCalledTimes(mode === "newer" ? 4 : 3);
             expect(vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[1]).toMatchObject({
               type: "GitPush",
               pushId: retried?.id,

@@ -550,7 +550,7 @@ async function settlePublicationFailure(
   reason: string,
   ambiguousCreate: boolean,
   terminal = false,
-  rejectedPushSequence: number | "retire_recovery" | null = null,
+  rejectedPushSequence: number | "retire_pinned_landing" | null = null,
   external?: ExternalFailureReport,
   publicReason?: string,
 ): Promise<"retry_scheduled" | "settled" | "lost_lease"> {
@@ -569,10 +569,10 @@ async function settlePublicationFailure(
     });
     if (lease.outcome === "lost_lease") return { outcome: "lost_lease" as const, changed: false };
     const owner = await loadCurrentPublishOwners(tx, lease.effect, payload);
-    // Only the current Result can retire its recovery reservation. Explicit Retry
+    // Only the current Result can retire its pinned reservation. Explicit Retry
     // then gets a fresh sequence without treating displaced evidence as success.
     const rejectedSequence =
-      rejectedPushSequence === "retire_recovery"
+      rejectedPushSequence === "retire_pinned_landing"
         ? (await loadExactPublishOwners(tx, lease.effect, payload))
           ? effect.resultPublishPushSequence
           : null
@@ -1240,16 +1240,16 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
     pinnedPushId = pin ? row.id : undefined;
     const recovery = await reconcileMissingReport(db, effect, row);
     if (recovery && recovery.outcome !== "recovered") return recovery;
-    const retireRecovery = async () =>
+    const retirePinnedLanding = async (reason: string) =>
       ({
         outcome: await settlePublicationFailure(
           db,
           effect,
           payload,
-          "Manual recovery did not prove the submitted head",
+          reason,
           false,
           true,
-          "retire_recovery",
+          "retire_pinned_landing",
         ),
       }) as const;
     if (recovery) {
@@ -1263,7 +1263,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         manual.expectedRemoteHeadSha !== row.expectedRemoteHeadSha ||
         !recovery.sameCheckout
       )
-        return await retireRecovery();
+        return await retirePinnedLanding("Manual recovery did not prove the submitted head");
       row = manual;
     }
     const outcomeIdentity = recovery ? null : pushOutcomeCredentialIdentity(row);
@@ -1398,10 +1398,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
           );
         },
       });
-      if (artifact === "not-owned") {
-        if (recovery) return await retireRecovery();
-        throw new PublicationOwnerStaleError("Landing displaced");
-      }
+      if (artifact === "not-owned") return await retirePinnedLanding("Landing displaced");
       const admission = await prepareRecordedEffectExternalOperation(
         "push",
         outcomeIdentity,
