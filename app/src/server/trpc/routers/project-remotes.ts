@@ -48,7 +48,14 @@ import {
 } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
-import { lockForgeRemoteMember } from "@/server/integrations/forge/remote-authority";
+import {
+  isForgeRemoteActivated,
+  lockForgeRemoteMember,
+  prepareForgeRemoteAuthority,
+  readForgeRemote,
+} from "@/server/integrations/forge/remote-authority";
+import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/forge-defaults";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import {
   connectRemoteForgeAutomation,
@@ -57,6 +64,7 @@ import {
   disconnectRemoteForgeAutomationInput,
   getRemoteForgeAutomationStatus,
   remoteForgeAutomationRefInput,
+  remoteForgeAuthorityVersion,
 } from "@/server/integrations/forge/automation";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
 import type { Tx } from "@/server/task-state/tx";
@@ -454,6 +462,49 @@ export const projectRemotesRouter = router({
       const result = await disconnectRemoteForgeAutomation(ctx.db, input, ctx.session.user.id);
       await publishProjectChanged(ctx.db, input.projectId);
       return result;
+    }),
+  setForgeRoutingDefault: protectedProcedure
+    .input(
+      disconnectRemoteForgeAutomationInput.extend({
+        expectedAuthorityVersion: connectRemoteForgeAutomationInput.shape.expectedAuthorityVersion,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { accountId, projectId } = input;
+      await ctx.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId, async () => {
+          if (!(await lockForgeRemoteMember(tx, accountId, ctx.session.user.id, true)))
+            throw new TRPCError({ code: "FORBIDDEN" });
+        });
+        const row = await readForgeRemote(tx, input);
+        const frozen = await prepareForgeRemoteAuthority(tx, input);
+        if (
+          !row ||
+          !frozen ||
+          frozen.activationEpoch !== input.expectedEpoch ||
+          remoteForgeAuthorityVersion(frozen) !== input.expectedAuthorityVersion ||
+          !isForgeRemoteActivated(row, frozen)
+        )
+          stale();
+
+        const connection = {
+          accountId,
+          provider: frozen.provider,
+          connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+        };
+        await setForgeRepositoryDefaultProject(
+          tx,
+          connection,
+          {
+            origin: row.origin,
+            id: frozen.repository.id,
+          },
+          projectId,
+          frozen,
+        );
+      });
+      await publishProjectChanged(ctx.db, projectId);
+      return { updated: true as const };
     }),
   list: protectedProcedure
     .input(z.strictObject({ accountId: id }))

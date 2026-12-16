@@ -460,7 +460,7 @@ export const connectRemoteForgeAutomationInput = disconnectRemoteForgeAutomation
   expectedChoices: storedForgeAutomationChoicesSchema.optional(),
 });
 
-function authorityVersion(frozen: ForgeRemoteAuthority): string {
+export function remoteForgeAuthorityVersion(frozen: ForgeRemoteAuthority): string {
   return digest([frozen.anchor, frozen.config, frozen.activationEpoch]);
 }
 
@@ -493,7 +493,7 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
       return {
         status: {
           epoch: row.activationEpoch,
-          authorityVersion: frozen ? authorityVersion(frozen) : null,
+          authorityVersion: frozen ? remoteForgeAuthorityVersion(frozen) : null,
           ready: frozen !== null,
           state: choices
             ? applicable
@@ -545,7 +545,7 @@ export function connectRemoteForgeAutomation(
       if (!frozen) remoteForgeChanged();
       if (
         frozen.activationEpoch !== input.expectedEpoch ||
-        authorityVersion(frozen) !== input.expectedAuthorityVersion
+        remoteForgeAuthorityVersion(frozen) !== input.expectedAuthorityVersion
       )
         remoteForgeChanged();
       const connectionKey = forgeConnectionKey(frozen.provider, frozen.config);
@@ -605,17 +605,20 @@ export function connectRemoteForgeAutomation(
       if (!(await revalidateForgeRemoteAuthority(tx, frozen, { activation: "epoch" })))
         remoteForgeChanged();
 
-      const activationEpoch = randomUUID();
-      const [updated] = await tx
-        .update(projectGitRemotes)
-        .set({
-          forgeAutomation: choices,
-          forgeAutomationEpoch: activationEpoch,
-          updatedAt: dbNow(),
-        })
-        .where(exactAutomationRemote(ref, input.expectedEpoch))
-        .returning({ id: projectGitRemotes.id });
-      if (!updated) remoteForgeChanged();
+      const unchanged = applicable && !changingChoices;
+      const activationEpoch = unchanged ? frozen.activationEpoch : randomUUID();
+      if (!unchanged) {
+        const [updated] = await tx
+          .update(projectGitRemotes)
+          .set({
+            forgeAutomation: choices,
+            forgeAutomationEpoch: activationEpoch,
+            updatedAt: dbNow(),
+          })
+          .where(exactAutomationRemote(ref, input.expectedEpoch))
+          .returning({ id: projectGitRemotes.id });
+        if (!updated) remoteForgeChanged();
+      }
       const active = { ...frozen, activationEpoch };
       await withForgeRemotePublication(tx, active, async () => {
         await adoptForgeLoops(tx, {
@@ -627,7 +630,7 @@ export function connectRemoteForgeAutomation(
         const seedTarget = {
           ...target,
           remoteAuthority: active,
-          refreshUntouched: changingChoices,
+          refreshUntouched: true,
         };
         await seedLoopsForBinding(tx, seedTarget);
         await rebindForgeTaskChannels(tx, { ...migration, accountId, frozen: active });

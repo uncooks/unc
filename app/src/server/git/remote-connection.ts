@@ -494,6 +494,22 @@ export async function requireRemoteSelection(
   return { ...result.selection, nowMs: result.nowMs };
 }
 
+/** Offline inventory derivation only; this read does not authorize live work. */
+export async function readBackfillAutomationAnchor(
+  tx: Tx,
+  ref: RemoteRef,
+  verifiedAt: string,
+): Promise<RemoteAnchor | null> {
+  const nowMs = Date.parse(verifiedAt);
+  const rows = await readRows(tx, [ref], false);
+  return (
+    decide(
+      rows.map((row) => ({ ...row, nowMs })),
+      "automation",
+    )?.selection?.anchor ?? null
+  );
+}
+
 /** Native delivery forbids creating or modifying a direct GitHub hook. */
 export async function remoteHasAppDelivery(db: AppDbOrTx, ref: RemoteRef) {
   const [result] = await resolve(db, [ref], "automation");

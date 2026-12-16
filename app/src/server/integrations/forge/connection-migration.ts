@@ -1,4 +1,7 @@
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { legacyOriginId, matchesClone, originalPatAuthority } from "@/server/git/legacy-authority";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
 import type { JsonObject } from "@/lib/json-value";
 import {
@@ -22,6 +25,7 @@ import { forgeChannelRevisions } from "./authority";
 import { forgePublicCoordinatesSchema } from "./destinations";
 import {
   forgeAuthorityKind,
+  forgeConnectionKey,
   forgeCoordinatesSchema,
   forgeRemoteCoordinatesSchema,
   forgeSeedSystemKey,
@@ -70,7 +74,13 @@ export async function discoverForgeLoopAdoptions(
       runAsUserId: projectLoopRevisions.runAsUserId,
     })
     .from(projectLoops)
-    .innerJoin(projectSubscriptions, eq(projectSubscriptions.loopId, projectLoops.id))
+    .innerJoin(
+      projectSubscriptions,
+      and(
+        eq(projectSubscriptions.loopId, projectLoops.id),
+        eq(projectSubscriptions.projectId, projectLoops.projectId),
+      ),
+    )
     .innerJoin(projectLoopRevisions, eq(projectLoopRevisions.id, projectLoops.currentRevisionId))
     .where(
       and(
@@ -88,6 +98,8 @@ export async function discoverForgeLoopAdoptions(
       ).safeParse(row.authorityConfig);
       if (
         !config.success ||
+        (config.data.via === "pat" && config.data.projectId !== target.projectId) ||
+        forgeConnectionKey(target.provider, config.data) !== row.connectionKey ||
         config.data.repository.host !== target.repository.host ||
         config.data.repository.id !== target.repository.id
       )
@@ -204,33 +216,45 @@ export async function rebindForgeTaskChannels(
     const value = staged ?? forgeCoordinatesSchema.safeParse(coordinates).data;
     if (!value || value.host !== frozen.repository.host || value.repoId !== frozen.repository.id)
       return null;
-    if (remote) {
-      if (
-        new URL(value.authority.repository.url).origin !== new URL(remote.repository.url).origin ||
-        (staged && staged.authority.anchor.remoteId !== remote.anchor.remoteId)
+    if (!remote) return value.connectionKey !== target.connectionKey ? value : null;
+
+    const { authority } = value;
+    if (
+      authority.accountId !== target.accountId ||
+      authority.provider !== target.provider ||
+      authority.repository.id !== value.repoId ||
+      authority.repository.host !== value.host ||
+      authority.repository.fullPath !== value.repoPath ||
+      forgeConnectionKey(authority.provider, authority.config) !== value.connectionKey ||
+      !matchesClone(
+        repositoryCoordinates(remote.repository.url),
+        authority.repository.url,
+        remote.provider,
       )
-        return null;
-      if (value.connectionKey === target.connectionKey) {
-        if (staged) {
-          if (staged.authority.activationEpoch === remote.activationEpoch) return null;
-        } else {
-          // Leave still-valid retained channels on their verified original identity.
-          const legacy = forgeCoordinatesSchema.safeParse(coordinates).data;
-          if (
-            legacy?.authority.lifecycleRevision ===
-              (remote.config.via === "pat" ? null : remote.anchor.lifecycleRevision) &&
-            legacy.authority.accessRevision ===
-              (remote.config.via === "pat" ? null : remote.anchor.accessRevision) &&
-            legacy.authority.secretId === (remote.anchor.slot?.secretId ?? null) &&
-            legacy.authority.secretUpdatedAt ===
-              (remote.anchor.slot ? new Date(remote.anchor.slot.updatedAt).toISOString() : null)
-          )
-            return null;
-        }
-      }
-      return value;
+    )
+      return null;
+    if (staged) {
+      return staged.authority.anchor.remoteId === remote.anchor.remoteId &&
+        staged.authority.anchor.projectId === target.projectId &&
+        !isDeepStrictEqual(staged.authority, remote)
+        ? staged
+        : null;
     }
-    return value.connectionKey !== target.connectionKey ? value : null;
+    // Scalar history is never adopted from a sibling, and matching logical keys
+    // retain their existing witness instead of renewing it onto a new generation.
+    if (
+      "mode" in authority ||
+      value.connectionKey === target.connectionKey ||
+      remote.anchor.remoteId !== legacyOriginId(target) ||
+      authority.config.via !== "pat" ||
+      authority.config.projectId !== target.projectId ||
+      authority.lifecycleRevision !== null ||
+      authority.accessRevision !== null ||
+      authority.secretId === null ||
+      authority.secretUpdatedAt === null
+    )
+      return null;
+    return value;
   };
   const liveStatuses = remote ? (["open", "reopenable"] as const) : CONTINUATION_OPEN;
   const candidates = (
@@ -291,8 +315,33 @@ export async function rebindForgeTaskChannels(
       .from(taskChannels)
       .where(eq(taskChannels.id, snapshot.id))
       .for("update");
-    if (channel?.status !== "active" || !stale(channel.coordinates)) continue;
+    if (channel?.status !== "active") continue;
+    const previous = stale(channel.coordinates);
+    if (!previous) continue;
     if (remote) {
+      const { authority } = previous;
+      const revisions = forgeChannelRevisions(authority);
+      if (
+        channel.accessRevision !== revisions.accessRevision ||
+        channel.bindingRevision !== revisions.bindingRevision ||
+        previous.targetKind !== (channel.kind === "issue_comment" ? "issue" : "pr")
+      )
+        continue;
+      if (!("mode" in authority)) {
+        const mapped =
+          authority.secretId &&
+          authority.secretUpdatedAt &&
+          (await originalPatAuthority(tx, {
+            accountId: target.accountId,
+            projectId: target.projectId,
+            provider: target.provider,
+            repoUrl: authority.repository.url,
+            forgeRepoId: authority.repository.id,
+            secretId: authority.secretId,
+            secretUpdatedAt: authority.secretUpdatedAt,
+          }));
+        if (!mapped || mapped.remoteId !== remote.anchor.remoteId) continue;
+      }
       const [task] = await tx
         .select({ remoteId: tasks.remoteId })
         .from(tasks)
@@ -305,13 +354,23 @@ export async function rebindForgeTaskChannels(
         .where(
           and(
             eq(integrationOutbox.channelId, channel.id),
-            sql`(${integrationOutbox.status} NOT IN ('sent','superseded') AND ${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed')
-             OR ${integrationOutbox.reconcileClaimToken} IS NOT NULL OR ${integrationOutbox.reconcileDueAt} IS NOT NULL`,
+            or(
+              sql`${integrationOutbox.providerDispatchLeaseUntil} > now()`,
+              sql`${integrationOutbox.status} NOT IN ('sent','superseded') AND NOT (
+                ${integrationOutbox.status} IN ('failed','unconfirmed') AND
+                ${integrationOutbox.resolution} IS NOT DISTINCT FROM 'dismissed' AND
+                ${integrationOutbox.resolvedAt} IS NOT NULL AND ${integrationOutbox.dueAt} IS NULL)`,
+              sql`${integrationOutbox.claimToken} IS NOT NULL`,
+              sql`${integrationOutbox.reconcileClaimToken} IS NOT NULL`,
+              sql`${integrationOutbox.reconcileDueAt} IS NOT NULL`,
+            ),
           ),
         )
         .limit(1);
       if (outstanding) continue;
       if (!channel.manual) {
+        const previousKey = keyOf(channel, channel.coordinates);
+        if (!previousKey) continue;
         const [claim] = await tx
           .select({ id: taskSubscriptions.id })
           .from(taskSubscriptions)
@@ -319,6 +378,9 @@ export async function rebindForgeTaskChannels(
             and(
               eq(taskSubscriptions.channelId, channel.id),
               eq(taskSubscriptions.purpose, "continuation"),
+              eq(taskSubscriptions.keyScope, previousKey.scope),
+              eq(taskSubscriptions.key, previousKey.key),
+              eq(taskSubscriptions.triggerConnectionKey, previous.connectionKey),
               inArray(taskSubscriptions.status, [...liveStatuses]),
             ),
           )
@@ -341,7 +403,7 @@ export async function rebindForgeTaskChannels(
             eq(taskSubscriptions.keyScope, nextKey.scope),
             eq(taskSubscriptions.key, nextKey.key),
             inArray(taskSubscriptions.status, [...CONTINUATION_OPEN]),
-            remote ? ne(taskSubscriptions.channelId, channel.id) : undefined,
+            remote ? sql`${taskSubscriptions.channelId} IS DISTINCT FROM ${channel.id}` : undefined,
           ),
         )
         .limit(1);

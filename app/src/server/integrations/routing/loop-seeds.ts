@@ -2,7 +2,6 @@ import { forgeSeedTargetsQuery, listRemoteForgeSeedTargets } from "../forge/loop
 import { forgeConnectionKey } from "../forge/contracts";
 import { lockForgeRemoteAuthority } from "../forge/remote-authority";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
-import { initializeForgeRepositoryDefault } from "./forge-defaults";
 import { slackSeedTargetsQuery } from "../slack/loop-seeds";
 import type {
   TasklessExpiryCandidate,
@@ -55,7 +54,6 @@ export async function seedLoopsForBinding(tx: Tx, target: SeedTarget): Promise<v
   const publish = async () => {
     if ((await provider.seedLoops?.(tx, target)) !== "published")
       throw new SeedPublicationDeferredError();
-    if (remoteAuthority) await initializeForgeRepositoryDefault(tx, remoteAuthority);
   };
   if (version === undefined) {
     await publish();

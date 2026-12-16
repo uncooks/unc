@@ -6,10 +6,14 @@ import type { SeedTarget } from "./registry";
 export const LOOP_SEED_SCHEMA_VERSION = 1;
 
 /** Match unc_forge_seed_storage_key in the migration. Logical connection keys never change. */
+export function forgeSeedStorageKey(connectionKey: string, remoteId: string): string {
+  return JSON.stringify(["forge-remote-seed-v1", connectionKey, remoteId]);
+}
+
 export function seedTargetStorageKey(target: SeedTarget): string {
   const key = target.connection.connectionKey;
   return target.remoteAuthority
-    ? JSON.stringify(["forge-remote-seed-v1", key, target.remoteAuthority.anchor.remoteId])
+    ? forgeSeedStorageKey(key, target.remoteAuthority.anchor.remoteId)
     : key;
 }
 

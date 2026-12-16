@@ -12,6 +12,7 @@ import {
   assertRemoteCoverageHeld,
   currentRemoteSelection,
   lockRemoteCoverage,
+  readBackfillAutomationAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -127,14 +128,18 @@ async function connectionConfig(
   if (ref.remoteId === legacyOriginId(ref) && anchor.slot) {
     // Legacy persisted PAT witnesses encode milliseconds. The winner itself retains
     // the precise account slot timestamp and key so later rechecks cannot round them.
-    const mapped = await originalPatAuthority(db, {
-      ...ref,
-      provider: anchor.provider,
-      repoUrl: repository.url,
-      forgeRepoId: repository.id,
-      secretId: anchor.slot.secretId,
-      secretUpdatedAt: new Date(anchor.slot.updatedAt).toISOString(),
-    });
+    const mapped = await originalPatAuthority(
+      db,
+      {
+        ...ref,
+        provider: anchor.provider,
+        repoUrl: repository.url,
+        forgeRepoId: repository.id,
+        secretId: anchor.slot.secretId,
+        secretUpdatedAt: new Date(anchor.slot.updatedAt).toISOString(),
+      },
+      anchor.slot,
+    );
     if (mapped?.remoteId === ref.remoteId && mapped.integrationId === anchor.integrationId)
       return { via: "pat", projectId: ref.projectId };
   }
@@ -156,35 +161,49 @@ export async function prepareForgeRemoteAuthority(
   )
     return null;
   try {
-    const row = await readForgeRemote(db, ref);
-    if (!row) return null;
-    const repository = repositoryOf(row);
-    if (!repository) return null;
     const { anchor } = expectedAnchor
       ? await currentRemoteSelection(db, expectedAnchor)
       : await requireRemoteSelection(db, ref, "automation");
-    if (
-      anchor.provider !== row.provider ||
-      anchor.repoUrl !== row.repoUrl ||
-      anchor.defaultBranch !== row.defaultBranch ||
-      anchor.forgeRepoId !== repository.id
-    )
-      return null;
-    const config = await connectionConfig(db, ref, anchor, repository);
-    const parsed = forgeRemoteAuthoritySchema.safeParse({
-      mode: "remote",
-      accountId: ref.accountId,
-      provider: row.provider,
-      config,
-      repository,
-      anchor,
-      activationEpoch: row.activationEpoch,
-    } satisfies Omit<ForgeRemoteAuthority, "anchor"> & { anchor: RemoteAnchor });
-    return parsed.data ?? null;
+    return await snapshotForgeRemote(db, ref, anchor);
   } catch (error) {
     if (error instanceof CoverageChangedError) return null;
     throw error;
   }
+}
+
+/** Derive reproducible offline copies using the manifest's verified time, not live permissions. */
+export async function prepareBackfillForgeAuthority(tx: Tx, ref: RemoteRef, verifiedAt: string) {
+  const anchor = await readBackfillAutomationAnchor(tx, ref, verifiedAt);
+  return anchor && snapshotForgeRemote(tx, ref, anchor);
+}
+
+async function snapshotForgeRemote(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+  anchor: RemoteAnchor,
+): Promise<ForgeRemoteAuthority | null> {
+  const row = await readForgeRemote(db, ref);
+  if (!row) return null;
+  const repository = repositoryOf(row);
+  if (
+    !repository ||
+    anchor.provider !== row.provider ||
+    anchor.repoUrl !== row.repoUrl ||
+    anchor.defaultBranch !== row.defaultBranch ||
+    anchor.forgeRepoId !== repository.id
+  )
+    return null;
+  const config = await connectionConfig(db, ref, anchor, repository);
+  const parsed = forgeRemoteAuthoritySchema.safeParse({
+    mode: "remote",
+    accountId: ref.accountId,
+    provider: row.provider,
+    config,
+    repository,
+    anchor,
+    activationEpoch: row.activationEpoch,
+  } satisfies Omit<ForgeRemoteAuthority, "anchor"> & { anchor: RemoteAnchor });
+  return parsed.data ?? null;
 }
 
 export function forgeRemoteRef(frozen: ForgeRemoteAuthority): RemoteRef {
@@ -325,29 +344,41 @@ export async function resolveRetainedForgeRemoteAuthority(
   retained: ForgeFrozenAuthority,
 ): Promise<ForgeRemoteAuthority | null> {
   if (ref.accountId !== retained.accountId || ref.remoteId !== legacyOriginId(ref)) return null;
+  const origin = consistentRepository(retained.repository, retained.provider);
+  if (!origin) return null;
   const live = await prepareForgeRemoteAuthority(db, ref);
   if (
     !live ||
     live.provider !== retained.provider ||
     live.repository.id !== retained.repository.id ||
     live.repository.host !== retained.repository.host ||
-    consistentRepository(retained.repository, retained.provider) !==
-      consistentRepository(live.repository, live.provider) ||
+    origin !== consistentRepository(live.repository, live.provider) ||
     !sameRepositoryUrl(retained.repository.url, live.repository.url, live.provider) ||
     !isDeepStrictEqual(live.config, retained.config)
   )
     return null;
   const { slot } = live.anchor;
   if (retained.config.via === "pat") {
-    if (!slot || retained.secretId === null || retained.secretUpdatedAt === null) return null;
-    const mapped = await originalPatAuthority(db, {
-      ...ref,
-      provider: retained.provider,
-      repoUrl: retained.repository.url,
-      forgeRepoId: retained.repository.id,
-      secretId: retained.secretId,
-      secretUpdatedAt: retained.secretUpdatedAt,
-    });
+    if (
+      !slot ||
+      retained.lifecycleRevision !== null ||
+      retained.accessRevision !== null ||
+      retained.secretId === null ||
+      retained.secretUpdatedAt === null
+    )
+      return null;
+    const mapped = await originalPatAuthority(
+      db,
+      {
+        ...ref,
+        provider: retained.provider,
+        repoUrl: retained.repository.url,
+        forgeRepoId: retained.repository.id,
+        secretId: retained.secretId,
+        secretUpdatedAt: retained.secretUpdatedAt,
+      },
+      slot,
+    );
     if (mapped?.remoteId !== ref.remoteId || mapped.integrationId !== live.anchor.integrationId)
       return null;
   } else if (

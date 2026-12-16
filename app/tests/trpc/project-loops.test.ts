@@ -9631,12 +9631,68 @@ describe("explicit forge automation Connect", () => {
     await expect(staged.connectForgeAutomation(secondForm)).rejects.toMatchObject({
       code: "CONFLICT",
     });
-    const otherRuntime = (await createTestRuntime(db, { accountId: s.accountId })).runtimeId;
-    await staged.connectForgeAutomation({
-      ...(await form(first)),
-      expectedChoices: choices,
-      runtimeId: otherRuntime,
+    const { prepareForgeRemoteAuthority } =
+      await import("@/server/integrations/forge/remote-authority");
+    const channels = [];
+    for (const [ref, number] of [
+      [first, 1],
+      [first, 2],
+      [second, 1],
+    ] as const) {
+      const authority = required(await prepareForgeRemoteAuthority(db, ref));
+      const coordinates = {
+        connectionKey: input.connectionKey,
+        host: "github.com",
+        repoId: authority.repository.id,
+        repoPath: authority.repository.fullPath,
+        targetKind: "issue" as const,
+        number,
+        authority,
+      };
+      const [channel] = await db
+        .insert(taskChannels)
+        .values({
+          taskId: s.taskId,
+          provider: "github",
+          kind: "issue_comment",
+          coordinates,
+          logicalKey: randomUUID(),
+          accessRevision: authority.anchor.accessRevision,
+          bindingRevision: authority.anchor.lifecycleRevision,
+          manual: true,
+        })
+        .returning();
+      channels.push(required(channel));
+    }
+    const [movable, blocked, sibling] = channels.map(required);
+    await db.insert(integrationOutbox).values({
+      accountId: s.accountId,
+      projectId: s.projectId,
+      taskId: s.taskId,
+      channelId: required(blocked).id,
+      destination: {
+        provider: "github",
+        kind: "issue_comment",
+        coordinates: required(blocked).coordinates,
+        connection: {
+          accountId: s.accountId,
+          provider: "github",
+          connectionKey: input.connectionKey,
+        },
+        logicalKey: required(blocked).logicalKey,
+      },
+      op: "post",
+      payload: { op: "post", text: "hello" },
+      idempotencyKey: randomUUID(),
+      status: "unconfirmed",
+      reconcileDueAt: new Date(),
     });
+    const readChannel = async (id: string) =>
+      (await db.select().from(taskChannels).where(eq(taskChannels.id, id)))[0];
+    const previous = await form(first);
+    await staged.disconnectForgeAutomation({ ...first, expectedEpoch: previous.expectedEpoch });
+    const otherRuntime = (await createTestRuntime(db, { accountId: s.accountId })).runtimeId;
+    await staged.connectForgeAutomation({ ...(await form(first)), runtimeId: otherRuntime });
     const live = await rows();
     expect(live).toHaveLength(30);
     expect(live.find((loop) => loop.id === edited.id)).toMatchObject({
@@ -9644,6 +9700,58 @@ describe("explicit forge automation Connect", () => {
       enabled: false,
       seedEnabledOverride: false,
       currentRevisionId: edited.currentRevisionId,
+    });
+    const untouched = required(
+      firstRows.find((loop) => loop.systemKey?.endsWith(":command:pr.updated:implement")),
+    );
+    expect(live.find((loop) => loop.id === untouched.id)?.currentRevisionId).not.toBe(
+      untouched.currentRevisionId,
+    );
+    const identical = { ...(await form(first)), runtimeId: otherRuntime };
+    expect(await readChannel(required(movable).id)).toMatchObject({
+      coordinates: { authority: { activationEpoch: identical.expectedEpoch } },
+    });
+    expect(await readChannel(required(blocked).id)).toEqual(blocked);
+    expect(await readChannel(required(sibling).id)).toEqual(sibling);
+    await expect(staged.connectForgeAutomation(identical)).resolves.toMatchObject({
+      epoch: identical.expectedEpoch,
+    });
+    expect(await rows()).toEqual(live);
+    const defaultForm = {
+      ...first,
+      expectedEpoch: identical.expectedEpoch,
+      expectedAuthorityVersion: identical.expectedAuthorityVersion,
+    };
+    await db.update(members).set({ role: "member" }).where(eq(members.userId, s.userId));
+    await expect(staged.setForgeRoutingDefault(defaultForm)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
+    await expect(
+      staged.setForgeRoutingDefault({
+        ...defaultForm,
+        expectedEpoch: previous.expectedEpoch,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await staged.setForgeRoutingDefault(defaultForm);
+    await db.transaction(async (tx) => {
+      const connection = {
+        accountId: s.accountId,
+        provider: "github",
+        connectionKey: input.connectionKey,
+      };
+      expect(
+        await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, {
+          origin: a.origin,
+          id: "7",
+        }),
+      ).toBe(s.projectId);
+      expect(
+        await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, {
+          origin: b.origin,
+          id: "8",
+        }),
+      ).toBeNull();
     });
     const subscriptions = await db
       .select()
