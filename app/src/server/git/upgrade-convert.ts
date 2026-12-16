@@ -129,7 +129,8 @@ async function deploymentHasGit(tx: Tx) {
   return rows.length > 0;
 }
 
-async function scopedWork(tx: Tx, all: Work[]) {
+async function scopedWork(tx: Tx, pendingRows: Awaited<ReturnType<typeof pendingWork>>["rows"]) {
+  const all = pendingRows.map(({ kind, id }) => ({ kind, id }));
   const global = new Map(all.map((r) => [key(r), r]));
   requireEvidence(global.size === all.length, "duplicate pending key", "work");
   const owners = new Map<string, Map<string, Work>>();
@@ -138,10 +139,23 @@ async function scopedWork(tx: Tx, all: Work[]) {
     rows.set(key(r), r);
     owners.set(id, rows);
   };
-  const matched = new Set<string>();
+  // Direct owners survive a missing or repointed attachment. Only fall back
+  // to route and grant matching for work without durable project ownership.
+  const direct = new Set<string>();
+  for (const { kind, id, owners: projects } of pendingRows) {
+    for (const owner of projects ?? []) {
+      if (!owner) continue;
+      const work = { kind, id };
+      add(owner, work);
+      direct.add(key(work));
+    }
+  }
+  const matched = new Set(direct);
   for (const remote of await tx.select().from(remotes)) {
     const pending = await pendingWork(tx, pendingScope(remote), true);
-    for (const r of pending.rows) {
+    for (const { kind, id } of pending.rows) {
+      const r = { kind, id };
+      if (direct.has(key(r))) continue;
       if (r.kind === fanout) continue;
       requireEvidence(global.has(key(r)), "pending inventory changed", remote.projectId);
       add(remote.projectId, r);
@@ -216,6 +230,13 @@ export async function migrateStoppedGit(tx: Tx) {
   });
   if (converted) {
     result.issuer = await readGithubAppCredentialGeneration(tx);
+    const deleting = new Set(
+      (
+        await tx.execute<{ id: string }>(
+          sql`select id from accounts where deletion_started_at is not null`,
+        )
+      ).rows.map((a) => a.id),
+    );
     const rules = await signing(tx);
     const held = new Map<string, string[]>();
     for (const p of projectRows) held.set(p.id, (await convertRemote(tx, p)) ?? []);
@@ -238,7 +259,9 @@ export async function migrateStoppedGit(tx: Tx) {
     for (const p of projectRows) {
       const id = p.id;
       const work = [...(owners.get(id)?.values() ?? [])];
-      const source = (await upgradeInput(tx, p))?.source ?? null;
+      const source = deleting.has(p.accountId)
+        ? null
+        : ((await upgradeInput(tx, p))?.source ?? null);
       const observers = result.observers
         .filter((o) => o.routes.includes(legacyOriginId({ projectId: id, accountId: p.accountId })))
         .map((o) => digest([o]));
@@ -249,7 +272,12 @@ export async function migrateStoppedGit(tx: Tx) {
         work,
         tasks: held.get(id) ?? [],
         observers,
-        hook: !!(p.webhookId ?? p.webhookSecret ?? p.webhookReplacementPendingAt),
+        hook: !!(
+          p.webhookBotDenied ??
+          p.webhookId ??
+          p.webhookSecret ??
+          p.webhookReplacementPendingAt
+        ),
         signing: rules.filter((r) => r.project_id === id).map((r) => r.rule),
         status: source ? "pending" : "unavailable",
       };

@@ -446,6 +446,48 @@ describePostgres("migration runner", () => {
     }
   }, 120_000);
 
+  it("holds deleting owners and scopes direct work even without a representable remote", async () => {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: deleting } = await seedAccount(db, { slug: "deleting" });
+    const { id: accountId } = await seedAccount(db, { slug: "retained" });
+    for (const id of ["missing", "closing", "healthy"]) {
+      await db.insert(projects).values({
+        id,
+        slug: id,
+        accountId: id === "closing" ? deleting : accountId,
+        repoUrl: "https://github.com/team/" + id,
+        gitProvider: "github",
+        defaultBranch: "main",
+        forgeRepoId: id === "missing" ? null : "42",
+      });
+    }
+    await seedGitlabBot(db, { accountId: deleting, memberships: [] });
+    await seedProjectGitToken(db, { accountId: deleting, projectId: "closing" });
+    await seedProjectGitToken(db, { accountId, projectId: "healthy" });
+    await client.query("update accounts set deletion_started_at=now() where id=$1", [deleting]);
+    await client.query(
+      "insert into project_webhook_reconciles(project_id,due_at) values ('missing',now()),('closing',now()) on conflict(project_id) do update set due_at=now()",
+    );
+    expect(await cli().done).toMatchObject({ code: 0 });
+    const receipt = await checkUpgrade(db);
+    expect(receipt.observers.some((o) => o.accountId === deleting)).toBe(false);
+    expect(receipt.work.some((w) => w.kind === "webhook reconcile")).toBe(false);
+    const rows = await db.select().from(projects).orderBy(projects.id);
+    for (const p of rows) {
+      const state = p.gitUpgrade;
+      if (p.id === "healthy") {
+        expect(state?.status).toBe("pending");
+        expect(state?.work.some((w) => w.kind === "webhook reconcile")).toBe(false);
+      } else {
+        expect(state?.source).toBeNull();
+        expect(state?.work).toContainEqual({ kind: "webhook reconcile", id: p.id });
+      }
+    }
+    expect(await cli().done).toMatchObject({ code: 0 });
+    expect(await checkUpgrade(db)).toEqual(receipt);
+  }, 120_000);
+
   it("accounts for each pending installation target without extending the hold to a sibling", async () => {
     await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     const db = drizzle({ client: appPool, relations: appRelations });
@@ -518,13 +560,17 @@ describePostgres("migration runner", () => {
         defaultBranch: "main",
       });
       if (bot) {
-        await seedGitlabBot(db, {
+        const integrationId = await seedGitlabBot(db, {
           accountId,
           grants: [id],
           botUserId: id === "bot" ? "901" : "902",
           healthError: id === "denied" ? "token_invalid" : null,
-          memberships: [{ kind: "project", path: "team/repo", accessLevel: 40, projectId: repoId }],
+          memberships: [{ kind: "project", path: "team/repo", accessLevel: 30, projectId: repoId }],
         });
+        if (id === "bot")
+          await client.query("update projects set webhook_bot_denied=$1 where id='bot'", [
+            { integrationId, lifecycleRevision: 1 },
+          ]);
       } else {
         await db.insert(accountIntegrations).values({
           id,
@@ -552,6 +598,15 @@ describePostgres("migration runner", () => {
           "select id,config,coverage,health_error from account_integrations order by id",
         )
       ).rows;
+    for (const projectId of ["app", "revoked"])
+      await seedProjectGitToken(db, { accountId, projectId });
+    const slots = async () =>
+      (
+        await client.query<Record<string, string>>(
+          "select id,scope_id,ciphertext from secrets where scope='project' order by id",
+        )
+      ).rows;
+    const fallback = await slots();
     const before = await shared();
     expect(await cli().done).toMatchObject({ code: 0 });
     const receipt = await checkUpgrade(db);
@@ -609,6 +664,12 @@ describePostgres("migration runner", () => {
         ["refused", "denied"],
         ["revoked", "denied"],
       ]);
+      expect(states[0]?.gitUpgrade?.source?.kind).toBe("github_app");
+      expect(await slots()).toEqual(fallback);
+      expect(states[1]?.gitUpgrade).toMatchObject({ hook: true, source: { kind: "gitlab_bot" } });
+      expect(states[1]?.webhookBotDenied).toMatchObject({
+        integrationId: "bot-901-gitlab.example",
+      });
       expect(appRead).toHaveBeenCalledTimes(1);
       expect(botRead).toHaveBeenCalledTimes(1);
       expect(await shared()).toEqual(before);

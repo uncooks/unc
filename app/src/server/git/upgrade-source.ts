@@ -20,6 +20,7 @@ import { getEnvelopeWithIdentity, SECRET_NAMES } from "../kbs/secrets-store";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { legacyOriginId, legacyPatId } from "./legacy-authority";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "./repo-url";
+import { selectProjectConnections } from "./connection";
 import { lockRemoteCoverage, savedUpgradeCandidate } from "./remote-connection";
 import { lockGithubAppCredentialGeneration } from "./github-app/config";
 import type { Tx } from "./backfill-evidence";
@@ -101,6 +102,32 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
         eq(secrets.name, identity.name),
       ),
     );
+  // A project token may exist solely to administer webhooks. Preserve scalar
+  // selection even when the winning native connection cannot be verified.
+  const [selected] = await selectProjectConnections(tx, [{ ...p, hasGitToken: !!slot }]);
+  if (!selected?.kind) return null;
+  if (selected.candidate) {
+    if (moved) return null;
+    const native = await savedUpgradeCandidate(tx, {
+      accountId,
+      projectId,
+      repoUrl: repo.repoUrl,
+      forgeRepoId,
+    });
+    if (
+      !native ||
+      native.anchor.kind !== selected.kind ||
+      native.anchor.integrationId !== selected.integrationId ||
+      native.anchor.kind === "pat"
+    )
+      return null;
+    const source: NonNullable<UpgradeState["source"]> = {
+      kind: native.anchor.kind,
+      id: native.anchor.integrationId,
+      binding: hashTaskStatePayload([...frozen, native]),
+    };
+    return { ...base, source, native, pat: null };
+  }
   if (slot) {
     const stored = await getEnvelopeWithIdentity(tx, identity, { exactTimestamp: true });
     if (
@@ -167,26 +194,7 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
     };
     return { ...base, source, pat: { stored, slot, config, integration }, native: null };
   }
-  if (moved || p.gitTokenLogin || p.gitTokenEmail) return null;
-  const native = await savedUpgradeCandidate(tx, {
-    accountId,
-    projectId,
-    repoUrl: repo.repoUrl,
-    forgeRepoId,
-  });
-  if (
-    !native ||
-    native.anchor.kind === "pat" ||
-    (native.anchor.kind === "gitlab_bot" &&
-      p.webhookBotDenied?.integrationId === native.anchor.integrationId)
-  )
-    return null;
-  const source: NonNullable<UpgradeState["source"]> = {
-    kind: native.anchor.kind,
-    id: native.anchor.integrationId,
-    binding: hashTaskStatePayload([...frozen, native]),
-  };
-  return { ...base, source, native, pat: null };
+  return null;
 }
 export type UpgradeInput = NonNullable<Awaited<ReturnType<typeof upgradeInput>>>;
 

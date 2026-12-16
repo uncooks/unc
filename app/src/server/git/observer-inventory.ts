@@ -152,6 +152,9 @@ export async function observerInventory(tx: Tx, includeQuarantine = false) {
       and(
         inArray(accountIntegrations.provider, ["github_app", "gitlab_bot", "git_pat"]),
         sql`disabled_at IS NULL AND teardown_pending_at IS NULL`,
+        includeQuarantine
+          ? sql`exists(select from accounts ac where ac.id=${accountIntegrations.accountId} and ac.deletion_started_at is null)`
+          : undefined,
       ),
     )
     .orderBy(accountIntegrations.id);
