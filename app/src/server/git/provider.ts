@@ -1,3 +1,4 @@
+import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
 import {
   createSendWitness,
@@ -189,7 +190,7 @@ interface DeadlineOptions {
   /** Read-only reconciliation cannot borrow an effect lease for provider mutation. */
   readOnly?: boolean;
   /** Historical links fall back to text instead of waiting for dispatch admission. */
-  historicalRead?: true;
+  historicalRead?: HistoricalRead;
   /** Internal existing-journal lease; provenance is revalidated beside the actual socket. */
   dispatchLease?: ProviderDispatchLease;
   deadlineAt?: number;
@@ -1790,7 +1791,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
     setupActor: setupActorSchema.optional(),
-    historicalRead: z.literal(true).optional(),
+    historicalRead: historicalReadSchema.optional(),
     kid: z.string(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1813,11 +1814,12 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, {
               sessionGate: async () => {
+                if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
                 if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
-              nonWaiting: historicalRead,
+              nonWaiting: historicalRead ? true : undefined,
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             const [key] = await tx
@@ -1841,7 +1843,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      historicalRead ?? nonWaiting,
+      historicalRead ? true : nonWaiting,
     );
   },
 );

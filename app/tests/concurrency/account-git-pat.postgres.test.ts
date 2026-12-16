@@ -1,3 +1,12 @@
+import { ulid } from "ulid";
+import { branchUrlFor } from "@/lib/git-urls";
+import { jsonValueSchema } from "@/lib/json-value";
+import { createServer } from "node:http";
+import * as network from "@/server/network/public-fetch";
+import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
+import * as trpcContext from "@/server/trpc/context";
+import { taskRouter } from "@/server/trpc/routers/task";
+import { POST } from "@/app/api/trpc/[trpc]/route";
 import { randomUUID } from "node:crypto";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
@@ -18,7 +27,7 @@ import {
   recoverRemoteRepository,
 } from "@/server/git/remote-credentials";
 import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
@@ -41,6 +50,8 @@ import {
   projectHookReconciles,
   projects,
   remoteBranchRules,
+  instanceSettings,
+  roles,
   runtimes,
   secrets,
   taskEffects,
@@ -106,6 +117,16 @@ vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
   return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
+});
+
+const mintLookup = vi.hoisted(() => vi.fn<() => Promise<{ address: string; family: number }[]>>());
+vi.mock("node:dns/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:dns/promises")>();
+  return {
+    ...actual,
+    lookup: (host: string, options: { all: true }) =>
+      host === "mint.test" ? mintLookup() : actual.lookup(host, options),
+  };
 });
 
 const ORIGIN = "https://github.com";
@@ -1861,20 +1882,23 @@ describePostgres("account Git PAT authority races", () => {
     return { call, ctx: { db: reader.db, authority: call[3] }, descriptor: call[6].policy };
   }
   function remoteApi() {
+    return projectRemotesRouter.createCaller(apiContext());
+  }
+  function apiContext(userId = actorUserId) {
     const now = new Date();
-    return projectRemotesRouter.createCaller({
+    return {
       db: reader.db,
       session: {
         session: {
           id: "remote",
-          userId: actorUserId,
+          userId,
           expiresAt: new Date(now.getTime() + 3600000),
           token: "test",
           createdAt: now,
           updatedAt: now,
         },
         user: {
-          id: actorUserId,
+          id: userId,
           email: "pat-admin@fixtures.test",
           name: "admin",
           emailVerified: true,
@@ -1883,7 +1907,7 @@ describePostgres("account Git PAT authority races", () => {
           updatedAt: now,
         },
       },
-    });
+    };
   }
 
   it("rolls back project and origin when proof expires after initial confirmation during role seeding", async () => {
@@ -3083,6 +3107,597 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
+  const v35Id = ulid(),
+    sshId = ulid(),
+    legacyId = ulid(),
+    prId = ulid();
+  async function historicalBranch(branch = "unc/review/coordinator") {
+    const ref = await attachRemote();
+    const taskId = "historical";
+    const artifactId = "branch-artifact";
+    const sha = "a".repeat(40);
+    const repository = { provider: "github" as const, host: "github.com", forgeRepoId: "41" };
+    await writer.db.insert(tasks).values({
+      id: taskId,
+      slug: taskId,
+      number: 1,
+      projectId: PROJECT,
+      remoteId: ref.remoteId,
+      baseBranch: "main",
+      createdBy: actorUserId,
+      title: taskId,
+      content: "",
+      executionPolicy: {
+        version: 1,
+        startMode: "direct",
+        planApproval: false,
+        autonomous: false,
+        deliveryCode: "required",
+        resultRequirement: "required",
+        retention: "standard",
+        dormancy: "disabled",
+      },
+    });
+    const agentConfig = { type: "claude" as const, model: "sonnet" as const };
+    await writer.db.insert(roles).values({
+      id: "coord",
+      projectId: PROJECT,
+      name: "coord",
+      description: "",
+      systemPrompt: "",
+      agent: agentConfig,
+    });
+    const [agent] = await writer.db
+      .insert(agents)
+      .values({
+        taskId,
+        roleId: "coord",
+        state: "idle",
+        agentConfig,
+        worktreePath: "test",
+        branchName: branch,
+        wireName: "coordinator",
+      })
+      .returning();
+    if (!agent) throw new Error("Missing historical coordinator");
+    const agentId = agent.id;
+    const push = {
+      id: "push-a",
+      projectId: PROJECT,
+      taskId,
+      runtimeId: "historical-runtime",
+      coordinatorAgentId: agentId,
+      repoUrl: REPO,
+      forgeRepoId: "41",
+      gitProvider: "github" as const,
+      defaultBranch: "main",
+      branch,
+      origin: "ssh" as const,
+      state: "succeeded" as const,
+      headSha: sha,
+      timeoutSeconds: 60,
+      deadlineAt: new Date(),
+      completedAt: sql`now()`,
+    };
+    const v35ArtifactId = "manual-branch-artifact";
+    const v35Sha = "b".repeat(40);
+    await writer.db
+      .insert(gitPushRequests)
+      .values([{ ...push, id: "manual-push", origin: "manual", headSha: v35Sha }, push]);
+    const artifact = {
+      id: artifactId,
+      taskId,
+      projectId: PROJECT,
+      agentId,
+      type: "branch-pushed" as const,
+      title: branch,
+      refData: { branch, sha, repository },
+    };
+    await writer.db
+      .insert(artifacts)
+      .values([
+        { ...artifact, id: v35ArtifactId, refData: { branch, sha: v35Sha, repository } },
+        artifact,
+      ]);
+    const event = { taskId, agentId, eventType: "ArtifactCreated", source: "system" as const };
+    const payload = {
+      type: "ArtifactCreated" as const,
+      artifactType: "branch-pushed",
+      title: branch,
+      artifactId,
+    };
+    const stale = "https://stale.example/team/app/tree/not-the-branch";
+    await writer.db.insert(events).values([
+      { ...event, id: v35Id, payload: { ...payload, artifactId: v35ArtifactId, url: stale } },
+      { ...event, id: sshId, payload },
+      {
+        ...event,
+        id: legacyId,
+        payload: {
+          type: "ArtifactCreated",
+          artifactType: "branch-pushed",
+          title: branch,
+          url: stale,
+        },
+      },
+      {
+        ...event,
+        id: prId,
+        payload: {
+          type: "ArtifactCreated",
+          artifactType: "pr",
+          title: "PR",
+          url: REPO + "/pull/1",
+        },
+      },
+    ]);
+    const api = taskRouter.createCaller(apiContext());
+    const sidebar = { taskId, artifactId };
+    const items = [sidebar, { taskId, eventId: v35Id }, { taskId, eventId: sshId }];
+    const href = branchUrlFor("github", REPO, branch);
+    const open = () => api.resolveHistoricalBranchLink(sidebar);
+    async function checkAll(expected: string | null) {
+      for (const item of items)
+        expect(await api.resolveHistoricalBranchLink(item), JSON.stringify(item)).toBe(expected);
+    }
+    return { api, ref, sidebar, taskId, branch, href, open, checkAll, push };
+  }
+
+  it("resolves historical sidebar and both event forms lazily, never from defaults or journal URLs", async () => {
+    const { api, ref, taskId, branch, checkAll } = await historicalBranch("fix/retry+metrics");
+    await checkAll(null);
+    await create();
+    const sibling = await writer.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId: PROJECT,
+        name: "sibling",
+        repoUrl: OTHER_REPO,
+        gitProvider: "github",
+        origin: ORIGIN,
+        defaultBranch: "main",
+        forgeRepoId: "43",
+        state: "attached",
+      }),
+    );
+    await writer.db.transaction((tx) =>
+      setDefaultProjectRemote(tx, { accountId, projectId: PROJECT, id: sibling.id }),
+    );
+    await writer.query(
+      "INSERT INTO events(id,task_id,agent_id,event_type,source,payload) SELECT lpad(n::text,26,'0'),task_id,agent_id,event_type,source,payload FROM events CROSS JOIN generate_series(1,500) n WHERE id=$1",
+      [v35Id],
+    );
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    const history = async () => {
+      const rows = await api.loadPreviousSession({
+        projectId: PROJECT,
+        taskId,
+        beforeEventId: "zzz",
+        verbose: true,
+      });
+      expect(rows).toHaveLength(504);
+      for (const row of rows) {
+        if (row.id === prId) expect(row.payload).toMatchObject({ url: REPO + "/pull/1" });
+        else {
+          expect(row.payload).toMatchObject({ title: branch });
+          expect(row.payload).not.toHaveProperty("url");
+        }
+      }
+      expect(await api.listArtifacts({ taskId, projectId: PROJECT })).toMatchObject([
+        { title: branch },
+        { title: branch },
+      ]);
+    };
+    await history();
+    expect(await api.resolveHistoricalBranchLink({ taskId, eventId: legacyId })).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+    await checkAll(REPO + "/tree/fix/retry%2Bmetrics");
+    expect(sends).toHaveBeenCalledTimes(6);
+    exactSetupMismatch();
+    expect(await api.resolveHistoricalBranchLink({ taskId, eventId: v35Id })).toBeNull();
+    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+    sends.mockClear();
+    await checkAll(null);
+    await history();
+    expect(sends).not.toHaveBeenCalled();
+    const [stored] = await writer.db.select().from(events).where(eq(events.id, v35Id));
+    expect(stored?.payload).toMatchObject({
+      url: "https://stale.example/team/app/tree/not-the-branch",
+    });
+    await writer.query(
+      "UPDATE project_git_remotes SET state='retired',repository_conflict_revision=NULL WHERE id=$1",
+      [ref.remoteId],
+    );
+    await writer.db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId: PROJECT,
+        name: "origin",
+        repoUrl: REPO,
+        gitProvider: "github",
+        origin: ORIGIN,
+        defaultBranch: "main",
+        forgeRepoId: "42",
+        state: "attached",
+      }),
+    );
+    await checkAll(null);
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it.each(["fix/../metrics", " fix/retry+metrics", "fix/retry+metrics "])(
+    "rejects invalid or inexact historical branch %j before provider work",
+    async (branch) => {
+      const { checkAll } = await historicalBranch(branch);
+      await create();
+      const sends = vi.mocked(sendRuntimeCommand);
+      sends.mockClear();
+      await checkAll(null);
+      expect(sends).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reveals no historical destination to an authenticated member of another account", async () => {
+    const { sidebar, taskId } = await historicalBranch();
+    await create();
+    const id = "other-account";
+    await seedAccount(writer.db, { id, slug: id });
+    await writer.db.insert(users).values({ id, email: "outsider@fixtures.test", name: "outsider" });
+    await writer.db
+      .insert(members)
+      .values({ id, organizationId: id, userId: id, role: "owner", createdAt: new Date() });
+    const outsider = taskRouter.createCaller(apiContext(id));
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    for (const item of [sidebar, { taskId, eventId: v35Id }, { taskId, eventId: sshId }])
+      await expect(outsider.resolveHistoricalBranchLink(item)).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        message: "Task not found",
+      });
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it("rejects ambiguous or conflicting historical branch evidence before dispatch", async () => {
+    const { api, taskId, checkAll, push, sidebar } = await historicalBranch();
+    await create();
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    await expect(
+      api.resolveHistoricalBranchLink({ ...sidebar, repoUrl: OTHER_REPO } as typeof sidebar),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(
+      taskRouter
+        .createCaller({ ...apiContext(), session: null })
+        .resolveHistoricalBranchLink(sidebar),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await writer.query("UPDATE events SET payload=payload-'artifactId' WHERE id=$1", [v35Id]);
+    expect(await api.resolveHistoricalBranchLink({ taskId, eventId: v35Id })).toBeNull();
+    await writer.query("UPDATE git_push_requests SET forge_repo_id='42'");
+    await checkAll(null);
+    await writer.db.insert(gitPushRequests).values({
+      ...push,
+      id: "other",
+      completedAt: sql`(SELECT created_at FROM artifacts WHERE id = ${sidebar.artifactId})`,
+    });
+    await checkAll(null);
+    await writer.query("UPDATE git_push_requests SET forge_repo_id='41'");
+    await checkAll(null);
+    await writer.query("DELETE FROM git_push_requests");
+    await checkAll(null);
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it("returns no historical link on contention or failed proof and refreshes on next open", async () => {
+    const { open, href } = await historicalBranch();
+    await create();
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM members WHERE user_id=$1 FOR UPDATE", [actorUserId]);
+    try {
+      expect(await open()).toBeNull();
+    } finally {
+      await holder.query("ROLLBACK");
+    }
+    vi.mocked(sendRuntimeCommand)
+      .mockRejectedValueOnce(new Error(TOKEN))
+      .mockRejectedValueOnce(new Error(TOKEN));
+    expect(await open()).toBeNull();
+    expect(await open()).toBe(href);
+  });
+
+  it("limits the historical HTTP POST to one proof even with batched valid inputs", async () => {
+    const { sidebar, href } = await historicalBranch();
+    await create();
+    const ctx = vi
+      .spyOn(trpcContext, "createTRPCContext")
+      .mockImplementation(() => Promise.resolve(apiContext()));
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    const request = async (n: number) => {
+      const paths = Array.from({ length: n }, () => "task.resolveHistoricalBranchLink");
+      const res = await POST(
+        new Request("http://localhost/api/trpc/" + paths.join(",") + "?batch=1", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(Object.fromEntries(paths.map((_, i) => [i, { json: sidebar }]))),
+        }),
+      );
+      return jsonValueSchema.parse(await res.json());
+    };
+    try {
+      expect(await request(8)).toEqual(
+        Array.from({ length: 8 }, () => ({ result: { data: { json: null } } })),
+      );
+      expect(sends).not.toHaveBeenCalled();
+      expect(await request(1)).toEqual([{ result: { data: { json: href } } }]);
+      expect(sends).toHaveBeenCalledTimes(2);
+    } finally {
+      ctx.mockRestore();
+    }
+  });
+
+  async function revokeReader() {
+    await writer.db.delete(members).where(eq(members.userId, actorUserId));
+  }
+
+  function interceptHistorySend(channel: "direct" | "relay", before?: () => Promise<void>) {
+    const command = vi.mocked(sendRuntimeCommand);
+    const original = command.getMockImplementation();
+    if (!original) throw new Error("Missing provider fixture");
+    const sent = vi.fn();
+    command.mockImplementationOnce(async (...args) => {
+      const authority = args[3],
+        fence = args[6];
+      if (!authority || !fence?.policy) throw new Error("Missing dispatch policy");
+      const descriptor = structuredClone(fence.policy);
+      args[6] = async (send) => {
+        await before?.();
+        const dispatch = () => {
+          sent();
+          send();
+        };
+        if (channel === "direct") await fence(dispatch);
+        else {
+          validateDispatchPolicy(descriptor);
+          await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+        }
+      };
+      return original(...args);
+    });
+    return sent;
+  }
+
+  it.each(["direct", "relay"] as const)(
+    "checks historical reader at %s send and rejects a revoked viewer",
+    async (channel) => {
+      const { open, ref } = await historicalBranch();
+      await create();
+      const before = vi.fn(revokeReader);
+      const sent = interceptHistorySend(channel, before);
+      expect(await open()).toBeNull();
+      expect(before).toHaveBeenCalledOnce();
+      expect(sent).not.toHaveBeenCalled();
+      const sends = vi.mocked(sendRuntimeCommand);
+      sends.mockClear();
+      await expect(open()).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(sends).not.toHaveBeenCalled();
+      expect(await conflictRevision(ref.remoteId)).toBeNull();
+    },
+  );
+
+  it("settles a contrary observation received after historical reader removal", async () => {
+    const { open, ref } = await historicalBranch();
+    await create();
+    exactSetupMismatch(revokeReader);
+    expect(await open()).toBeNull();
+    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+  });
+
+  async function appHistory() {
+    const history = await historicalBranch();
+    await app("90");
+    await writer.db
+      .update(accountIntegrations)
+      .set({ accessMode: "selected_projects" })
+      .where(eq(accountIntegrations.id, "90"));
+    await writer.db
+      .insert(accountIntegrationProjects)
+      .values({ accountId, accountIntegrationId: "90", projectId: PROJECT });
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    await connectTestRuntime(writer.db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+    });
+    await writer.db.insert(instanceSettings).values({
+      key: "github_app",
+      value: {
+        appId: 4242,
+        slug: "unc-test",
+        name: "App",
+        clientId: "Iv1.test",
+        ownerLogin: "team",
+        ownerType: "Organization",
+        htmlUrl: "https://github.com/apps/unc-test",
+        permissions: {},
+        events: [],
+        createdByUserId: actorUserId,
+        createdAt: new Date().toISOString(),
+        clientSecretCiphertext: "as1.synthetic",
+        privateKeyCiphertext: "as1.synthetic",
+        webhookSecretCiphertext: null,
+      },
+    });
+    return history;
+  }
+
+  // Keep the App signer, production DNS/body preparation, Undici and dispatch
+  // guards. Substitute only fixture credentials and a local token endpoint.
+  async function withMintServer(
+    status: (count: number) => number,
+    run: (posts: () => number) => Promise<void>,
+    prepare?: (attempt: number) => Promise<void>,
+  ) {
+    let posts = 0,
+      attempts = 0;
+    const server = createServer((req, res) => {
+      req.resume();
+      const code = status(++posts);
+      res.writeHead(code, {
+        "Content-Type": "application/json",
+        Date: new Date(Date.now() + posts * 120_000).toUTCString(),
+      });
+      res.end(
+        JSON.stringify({
+          token: "installation-test",
+          expires_at: new Date(Date.now() + 3600000).toISOString(),
+          permissions: { metadata: "read", contents: "write", workflows: "write" },
+          repository_selection: "selected",
+          repositories: [{ id: 41 }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Missing fixture server");
+    const local = "mint.test";
+    const original = network.publicFetch;
+    const transport = vi.spyOn(network, "publicFetch").mockImplementation((input, init, options) =>
+      original("http://" + local + ":" + String(addr.port) + new URL(input).pathname, init, {
+        ...options,
+        httpsOnly: false,
+        privateHostAllowlist: [{ hostname: local, cidrs: ["127.0.0.0/8"] }],
+      }),
+    );
+    const minter = new InAppForgeTokenMinter({
+      loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
+    });
+    const mint = vi
+      .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+      .mockImplementation(minter.mintInstallationToken.bind(minter));
+    mintLookup.mockImplementation(async () => {
+      await prepare?.(++attempts);
+      return [{ address: "127.0.0.1", family: 4 }];
+    });
+    try {
+      await run(() => posts);
+    } finally {
+      mintLookup.mockReset();
+      mint.mockRestore();
+      transport.mockRestore();
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+
+  it.each(["reader", "grant", "marker"] as const)(
+    "rechecks historical %s during held DNS before a token POST",
+    async (race) => {
+      const { open, ref } = await appHistory();
+      const gate = makeGate();
+      await withMintServer(
+        () => 200,
+        async (posts) => {
+          const pending = open();
+          try {
+            await awaitGateBeforeSettle(gate, pending, "token DNS");
+            if (race === "reader") await revokeReader();
+            if (race === "grant")
+              await writer.db
+                .delete(accountIntegrationProjects)
+                .where(eq(accountIntegrationProjects.accountIntegrationId, "90"));
+            if (race === "marker") await setConflict(ref.remoteId);
+          } finally {
+            gate.release();
+          }
+          expect(await pending).toBeNull();
+          expect(posts()).toBe(0);
+        },
+        async () => {
+          gate.arrive();
+          await gate.released;
+        },
+      );
+    },
+  );
+
+  it("refuses a second historical token POST on 421", async () => {
+    const { open } = await appHistory();
+    await withMintServer(
+      (n) => (n === 1 ? 421 : 200),
+      async (posts) => {
+        expect(await open()).toBeNull();
+        expect(posts()).toBe(1);
+      },
+    );
+  });
+
+  it("rechecks the historical reader between clock skew attempts", async () => {
+    const { open } = await appHistory();
+    let revoked = false;
+    await withMintServer(
+      (n) => (n === 1 ? 401 : 200),
+      async (posts) => {
+        expect(await open()).toBeNull();
+        expect(revoked).toBe(true);
+        expect(posts()).toBe(1);
+      },
+      async (n) => {
+        if (n === 2) {
+          await revokeReader();
+          revoked = true;
+        }
+      },
+    );
+  });
+
+  it("bounds historical App proof at four physical POSTs and two probes with both retries", async () => {
+    const { open, href } = await appHistory();
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    sends.mockImplementationOnce(async (...args) => ({
+      ...(await acceptRuntimeCommand(...args)),
+      result: { ok: false, error: { class: "unauthorized", message: "retry" } },
+    }));
+    await withMintServer(
+      (n) => (n % 2 ? 401 : 200),
+      async (posts) => {
+        expect(await open()).toBe(href);
+        expect(posts()).toBe(4);
+        expect(sends).toHaveBeenCalledTimes(2);
+      },
+    );
+  });
+
+  it.each(["direct", "relay"] as const)(
+    "blocks historical %s probe after App removal following mint",
+    async (channel) => {
+      const { open } = await appHistory();
+      const remove = vi.fn(async () => {
+        await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+      });
+      const sent = interceptHistorySend(channel, remove);
+      await withMintServer(
+        () => 200,
+        async (posts) => {
+          expect(await open()).toBeNull();
+          expect(posts()).toBe(1);
+          expect(remove).toHaveBeenCalledOnce();
+          expect(sent).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it("stops historical work on a new marker before runtime send", async () => {
+    const { open, ref } = await historicalBranch();
+    await create();
+    const sent = interceptHistorySend("relay", async () => {
+      await setConflict(ref.remoteId);
+    });
+    expect(await open()).toBeNull();
+    expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+    expect(sent).not.toHaveBeenCalled();
+  });
+
   async function seedRecoveryGroupBot() {
     const bot = await seedGitlabBot(writer.db, {
       accountId,
@@ -3133,7 +3748,11 @@ describePostgres("account Git PAT authority races", () => {
       const frozen = { gitProvider: "gitlab" as const, repoUrl: GITLAB_REPO, repoId: "41" };
       const invoke = () =>
         entry === "history"
-          ? currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen)
+          ? currentHistoricalRepositorySource(
+              reader.db,
+              { ...ref, taskId, userId: actorUserId, membershipId: "pat-admin-membership" },
+              frozen,
+            )
           : recoverRemoteRepository(reader.db, { ...ref, actorUserId });
 
       expect((await requireRemoteSelection(reader.db, { ...setup, repoUrl })).anchor).toMatchObject(
@@ -3229,37 +3848,19 @@ describePostgres("account Git PAT authority races", () => {
       },
     });
     const frozen = { gitProvider: "github" as const, repoUrl: REPO, repoId: "41" };
-    const read = () => currentHistoricalRepositorySource(reader.db, { ...ref, taskId }, frozen);
+    const read = () =>
+      currentHistoricalRepositorySource(
+        reader.db,
+        { ...ref, taskId, userId: actorUserId, membershipId: "pat-admin-membership" },
+        frozen,
+      );
     await expect(read()).resolves.toBeNull(); // no current proof
     await create();
     await expect(read()).resolves.toEqual(frozen);
 
     const sendCommand = vi.mocked(sendRuntimeCommand);
-    const originalSend = sendCommand.getMockImplementation();
-    if (!originalSend) throw new Error("Missing historical runtime mock");
     for (const channel of ["direct", "relay"] as const) {
-      const sent = vi.fn();
-      const installSendBoundary = () =>
-        sendCommand.mockImplementationOnce(async (...args) => {
-          const authority = args[3];
-          const fence = args[6];
-          if (!authority || !fence?.policy) throw new Error("Missing historical dispatch fence");
-          const descriptor = structuredClone(fence.policy);
-          args[6] = async (send) => {
-            const dispatch = () => {
-              sent();
-              send();
-            };
-            if (channel === "direct") await fence(dispatch);
-            else {
-              validateDispatchPolicy(descriptor);
-              await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
-            }
-          };
-          return originalSend(...args);
-        });
-
-      installSendBoundary();
+      const sent = interceptHistorySend(channel);
       await expect(read(), channel).resolves.toEqual(frozen);
       expect(sent, channel).toHaveBeenCalledOnce();
       for (const query of [
@@ -3270,8 +3871,7 @@ describePostgres("account Git PAT authority races", () => {
       ]) {
         await holder.query("BEGIN");
         await holder.query(query, [accountId]);
-        sent.mockClear();
-        installSendBoundary();
+        const blockedSend = interceptHistorySend(channel);
         const commandCount = sendCommand.mock.calls.length;
         const operation = read();
         try {
@@ -3283,7 +3883,7 @@ describePostgres("account Git PAT authority races", () => {
             ),
           ]);
           expect(outcome, `${channel}: ${query}`).toBeNull();
-          expect(sent, channel).not.toHaveBeenCalled();
+          expect(blockedSend, channel).not.toHaveBeenCalled();
           expect(sendCommand.mock.calls.length - commandCount, channel).toBe(1);
         } finally {
           await holder.query("ROLLBACK");
