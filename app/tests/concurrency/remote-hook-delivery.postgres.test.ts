@@ -2680,6 +2680,155 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    function destinationCopies(b: Remote) {
+      return async (projectId: "a" | "b", key: string, payload: JsonObject) => {
+        const existing = new Set((await deliveries()).map(({ id }) => id));
+        const id = `${key}-${projectId}`;
+        const signed = projectId === "a" ? signedNative(id, payload) : signedDirect(b, id, payload);
+        expect((await signed).status).toBe(200);
+        const admitted = (await deliveries()).filter((row) => !existing.has(row.id));
+        expect(admitted).toMatchObject([{ status: "pending", createProjectId: projectId }]);
+        return must(admitted[0], id);
+      };
+    }
+
+    async function settleDestinationCopy(
+      id: string,
+      db: AppDb,
+      decision: "followup" | "ignored" | "created" | "deduped",
+      reason: string | null,
+    ) {
+      await processStagedForgeDelivery(db, id);
+      const result = must(
+        (await deliveries()).find((row) => row.id === id),
+        "processed delivery",
+      );
+      expect(result).toMatchObject({ status: "settled", decision, reason });
+      return result;
+    }
+
+    it.each(["a", "b"] as const)(
+      "stages each signed retraction before its delayed original (%s retracts first)",
+      async (firstDestination) => {
+        const { b } = await splitCredentials();
+        const send = destinationCopies(b);
+        const secondDestination = firstDestination === "a" ? "b" : "a";
+        const body = "@unc implement before retraction";
+        const raw = comment(991, 990, body);
+        const retraction = {
+          ...raw,
+          action: "deleted",
+          comment: { id: 990, body, updated_at: "2026-10-20T10:01:00.000Z", user: actor },
+        };
+        const firstDelete = await send(firstDestination, "retraction", retraction);
+        await settleDestinationCopy(
+          firstDelete.id,
+          first.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const secondDelete = await send(secondDestination, "retraction", retraction);
+        await settleDestinationCopy(
+          secondDelete.id,
+          second.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: true },
+        ]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const secondOriginal = await send(secondDestination, "delayed-original", raw);
+        const firstOriginal = await send(firstDestination, "delayed-original", raw);
+        await settleDestinationCopy(secondOriginal.id, second.db, "ignored", "tombstoned");
+        await settleDestinationCopy(firstOriginal.id, first.db, "ignored", "tombstoned");
+        expect(await deliveries()).toHaveLength(4);
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: true },
+        ]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["a", "b"] as const)(
+      "applies only the latest signed edit for the destination that wins the original (%s)",
+      async (winner) => {
+        const { a, b } = await splitCredentials();
+        const send = destinationCopies(b);
+        const other = winner === "a" ? "b" : "a";
+        const originalBody = "@unc implement the original checklist";
+        const winnerBody = "@unc implement the winning destination's checklist";
+        const otherBody = "@unc implement the other destination's newer checklist";
+        const staleBody = "@unc implement the winning destination's superseded checklist";
+        const raw = comment(991, 990, originalBody);
+        function edit(body: string, minute: number, previous: string): JsonObject {
+          return {
+            ...raw,
+            action: "edited",
+            comment: { id: 990, body, updated_at: `2026-10-20T10:0${minute}:00.000Z`, user: actor },
+            changes: { body: { from: previous } },
+          };
+        }
+
+        const foreignEdit = await send(
+          other,
+          "newest-foreign-edit",
+          edit(otherBody, 3, winnerBody),
+        );
+        await settleDestinationCopy(
+          foreignEdit.id,
+          first.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const ownEdit = await send(winner, "latest-local-edit", edit(winnerBody, 2, staleBody));
+        const accepted = await settleDestinationCopy(
+          ownEdit.id,
+          second.db,
+          "followup",
+          "staged_awaiting_original",
+        );
+        const acceptedRevision = must(accepted.appliedRevision, "staged local revision");
+        const staleEdit = await send(winner, "stale-local-edit", edit(staleBody, 1, originalBody));
+        await settleDestinationCopy(staleEdit.id, first.db, "ignored", "stale_revision");
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, canonicalDeliveryId: null, tombstone: false },
+        ]);
+        expect(await aliases()).toEqual([]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const copy = await send(other, "original", raw);
+        const original = await send(winner, "original", raw);
+        const created = await settleDestinationCopy(original.id, first.db, "created", null);
+        const task = await assertCreated(winner === "a" ? a : b);
+        expect(created.taskId).toBe(task.id);
+        expect(task.content).toBe(winnerBody);
+        await settleDestinationCopy(copy.id, second.db, "deduped", "forge_semantic_duplicate");
+        expect(await deliveries()).toHaveLength(5);
+        expect(await first.db.select({ id: tasks.id, content: tasks.content }).from(tasks)).toEqual(
+          [{ id: task.id, content: winnerBody }],
+        );
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          {
+            taskId: task.id,
+            canonicalDeliveryId: original.id,
+            winningRevision: acceptedRevision,
+            tombstone: false,
+          },
+        ]);
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
     function arbitrationKey(kind: "conversation" | "subject" | "occurrence", value: string) {
       return JSON.stringify(["forge-routing-v1", accountId, "github", origin, repoId, kind, value]);
     }
