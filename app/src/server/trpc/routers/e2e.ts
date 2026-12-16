@@ -29,8 +29,6 @@ import {
   readCoreFixtureEvidence,
 } from "@/server/e2e/core-channel-fixture";
 import { seedDeliveryFailures } from "@/server/e2e/delivery-failure-fixture";
-import { insertProjectRemote } from "@/server/git/project-remotes";
-import { repositoryCoordinates } from "@/server/git/repo-url";
 import { emailE2eProcedures } from "@/server/e2e/email-fixture";
 import { forgeE2eProcedures } from "@/server/e2e/forge-fixture";
 import { handoffE2eProcedures } from "@/server/e2e/handoff-fixture";
