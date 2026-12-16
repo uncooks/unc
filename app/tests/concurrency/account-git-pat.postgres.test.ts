@@ -2010,6 +2010,91 @@ describePostgres("account Git PAT authority races", () => {
     expect(await a.ready()).toBe(true);
   });
 
+  it("pinned CI keeps MR reconciliation armed for backward job evidence and accepts a fresh replay or retry", async () => {
+    const f = await pinnedFixture("gitlab");
+    const a = await f.attempt();
+    const where = eq(artifacts.id, f.artifactId);
+    const arm = () => f.db.update(artifacts).set({ ciReconcileHead: sha }).where(where);
+    const active = (id: number, status: "queued" | "running") => ({
+      status: "ok",
+      mrPipelineId: "12",
+      items: [
+        {
+          kind: "pipeline",
+          id: "12",
+          attempt: null,
+          name: "build",
+          status: status === "queued" ? "queued" : "in_progress",
+          conclusion: null,
+        },
+      ],
+      settlements: [
+        {
+          kind: "running",
+          running: ["build"],
+          progress: { pipelineId: 12, jobs: [{ key: "build", name: "build", id, status }] },
+        },
+      ],
+      failedJobs: [],
+    });
+    const check = async (id: number, status: string, marker: string | null) => {
+      const [artifact] = await f.db.select().from(artifacts).where(where);
+      expect(artifact).toMatchObject({
+        ciReconcileHead: marker,
+        refData: { ciRun: { pipelineId: 12, jobs: { build: { id, status } } } },
+      });
+    };
+    await f.db
+      .update(artifacts)
+      .set({
+        ciReconcileHead: sha,
+        refData: {
+          ...f.data,
+          ci_build: "running",
+          ciRun: { pipelineId: 12, jobs: { build: { id: 99, name: "build", status: "running" } } },
+        },
+      })
+      .where(where);
+    f.replies.push(active(99, "queued"), active(99, "running"), pipeline(12, 99));
+    expect(await f.run()).toMatchObject({
+      inventoryStatus: "unknown",
+      coveredDemandRevision: null,
+    });
+    await check(99, "running", sha);
+    expect(await f.run()).toMatchObject({ inventoryStatus: "pending" });
+    await check(99, "running", null);
+    await arm();
+    expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
+    await check(99, "success", null);
+    expect(await a.ready()).toBe(true);
+
+    await arm();
+    await a.request();
+    f.replies.push(
+      active(99, "running"),
+      active(100, "queued"),
+      pipeline(12, 99),
+      active(100, "running"),
+    );
+    expect(await f.run()).toMatchObject({
+      inventoryStatus: "unknown",
+      coveredDemandRevision: null,
+    });
+    await check(99, "success", sha);
+    expect(await a.ready()).toBe(false);
+    expect(await f.run()).toMatchObject({ inventoryStatus: "pending" });
+    await check(100, "queued", null);
+    await arm();
+    expect(await f.run()).toMatchObject({
+      inventoryStatus: "unknown",
+      coveredDemandRevision: null,
+    });
+    await check(100, "queued", sha);
+    expect(await f.run()).toMatchObject({ inventoryStatus: "pending" });
+    await check(100, "running", null);
+    expect(await f.db.select().from(integrationInbox)).toHaveLength(1);
+  });
+
   it("pinned CI acknowledges only applied MR progress and scopes job retries by pipeline", async () => {
     const f = await pinnedFixture("gitlab");
     const where = eq(artifacts.id, f.artifactId);

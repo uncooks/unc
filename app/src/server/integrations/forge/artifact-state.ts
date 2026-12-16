@@ -20,6 +20,7 @@ import {
 } from "@/server/engine/mergeability-state";
 import {
   canonicalCiRunUpdate,
+  ciJobTransition,
   ciCheckKey,
   readCiRun,
   withCiRunUpdate,
@@ -661,6 +662,10 @@ export function acceptsCiProgress(
       continue;
     const stored = run?.jobs[job.key];
     if (!stored) continue;
+    if (exactMr) {
+      if (ciJobTransition(stored, job) === "stale") return false;
+      continue;
+    }
     if (job.id !== undefined && stored.id !== undefined && job.id < stored.id) return false;
     if (
       job.id === stored.id &&
