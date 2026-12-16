@@ -14,6 +14,7 @@ const candidateSchema = z.strictObject({
   action: z.enum(["create", "follow_up"]),
   priority: z.number().int(),
   enabled: z.boolean(),
+  routingKey: z.string().nullable().optional(),
 });
 
 const designationSchema = z.union([

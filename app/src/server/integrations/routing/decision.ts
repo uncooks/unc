@@ -1,4 +1,5 @@
 import {
+  checkFrozenForgeCandidateRoute,
   matchesFrozenForgeCandidate,
   readFrozenForgeOwner,
   remoteRoutingEvidence,
@@ -645,6 +646,10 @@ async function evaluateOwnerDecision(
   });
   if ("refused" in access)
     return { ...base, decision: routingRefusalDecision(access.refused), reason: access.refused };
+  if (profile.candidate) {
+    const route = await checkFrozenForgeCandidateRoute(tx, inbox, profile.candidate);
+    if ("refused" in route) return { ...base, decision: "refused", reason: route.refused };
+  }
   const reuse = await checkAuthorityTaskReuse(tx, inbox, profile.task);
   if ("refused" in reuse) return { ...base, decision: "refused", reason: reuse.refused };
   if (activeBot)
@@ -971,6 +976,10 @@ async function preflightCreate(
     actor: inbox.actor,
   });
   if ("refused" in access) return refuse(access.refused);
+  if (plan.candidate) {
+    const route = await checkFrozenForgeCandidateRoute(tx, inbox, plan.candidate);
+    if ("refused" in route) return refuse(route.refused);
+  }
   if (!revision.workflowId || !revision.workflowKind || !revision.runAsUserId)
     return refuse("workflow_kind_invalid");
   const [workflow] = await tx

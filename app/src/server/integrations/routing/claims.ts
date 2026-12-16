@@ -180,9 +180,10 @@ async function routeClaimProfiles(
   claims: (typeof taskSubscriptions.$inferSelect)[],
   holderFinal: boolean,
 ): Promise<boolean> {
-  const profile = await db.transaction((tx) =>
-    readRoutingClaimProfile(tx, context.inbox, claims, holderFinal),
-  );
+  const profile = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, context.inbox);
+    return readRoutingClaimProfile(tx, context.inbox, claims, holderFinal);
+  });
   if (!profile) {
     context.claimFilterMismatch = true;
     return false;

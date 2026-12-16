@@ -243,6 +243,7 @@ async function frozenSubscriptions(
         action: loop.action,
         priority: loop.priority,
         enabled: subscription.enabled && loop.enabled,
+        routingKey: subscription.routingKey,
       },
     ];
   });
