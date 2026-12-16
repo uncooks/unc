@@ -3289,7 +3289,8 @@ describePostgres("account Git PAT authority races", () => {
       });
       const fetch = vi.fn(async (_url: string, init: RequestInit) => {
         if (race === "current") {
-          expect(JSON.parse(String(init.body))).toMatchObject({ repository_ids: [41] });
+          if (typeof init.body !== "string") throw new Error("Missing token request body");
+          expect(JSON.parse(init.body)).toMatchObject({ repository_ids: [41] });
           return Response.json(
             {
               token: "installation-test",
