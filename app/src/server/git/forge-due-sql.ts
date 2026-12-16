@@ -4,6 +4,7 @@ import type { PgTable } from "drizzle-orm/pg-core";
 import * as schema from "@/server/db/schema";
 import { selectedCredentialRelation } from "./connection-candidates";
 import { repositoryScopeKeySql } from "./repository-scope-sql";
+import { pinnedArchiveReceiptSql } from "./pinned-archive-provenance";
 import {
   externalBlockedWorkSql,
   externalCauseBlockedSql,
@@ -139,7 +140,9 @@ export function ownerQuery(
       ? sql` AND ${column("remote_id")} IS NULL`
       : table === "webhook_deliveries"
         ? sql` AND ${column("scope")} <> 'remote' AND ${column("installation_fanout")} IS NULL`
-        : sql``;
+        : table === "provider_event_receipts"
+          ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
+          : sql``;
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
     ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${scalarOwner}`;
   if (keysOnly) {

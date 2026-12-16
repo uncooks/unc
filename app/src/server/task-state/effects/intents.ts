@@ -42,6 +42,7 @@ import {
  */
 import { z } from "zod";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
+import { pinnedArchiveProvenanceSchema } from "@/server/git/pinned-archive-provenance";
 import { NOTIFICATION_CATEGORIES } from "@/lib/notification-categories";
 import { effectiveFirstStartLaunchSpecSchema } from "@/server/task-state/effective-launch";
 import { goalStartWitnessSchema } from "@/server/task-state/goal-start-witness";
@@ -471,7 +472,8 @@ export const EFFECT_INTENT_SPECS = {
         .object({
           mode: z.literal("receipt"),
           receiptId: z.string().min(1),
-          /** Verified at pinned Archive ingress; this effect may settle only this publication. */
+          pinnedArchive: pinnedArchiveProvenanceSchema.optional(),
+          /** Retained receipt effects with an exact publication binding remain replayable. */
           exactArchivePublicationId: z.string().min(1).optional(),
         })
         .strict(),

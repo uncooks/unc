@@ -5,7 +5,8 @@ import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { reportPublicFailure } from "@/server/public-error";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, notExists, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, not, notExists, or, sql } from "drizzle-orm";
+import { pinnedArchiveReceiptSql } from "@/server/git/pinned-archive-provenance";
 import { alias } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
@@ -88,6 +89,12 @@ async function readRepairCandidate(db: AppDb, receiptId: string) {
           ),
         ),
         eq(providerEventReceipts.id, receiptId),
+        not(
+          pinnedArchiveReceiptSql(
+            sql`${providerEventReceipts.id}`,
+            sql`${providerEventReceipts.taskId}`,
+          ),
+        ),
         notExists(
           db
             .select({ id: repairReceipt.id })
