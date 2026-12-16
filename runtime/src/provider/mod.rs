@@ -361,12 +361,20 @@ async fn bind_operation(
             ..
         } => expected_repository_id,
         ReadCommitChecks {
+            separate_pipelines,
             verify_empty_commit,
             expected_pull_request_id,
             expected_repository_id,
             sha,
             pull_request_number,
         } => {
+            if separate_pipelines.is_some()
+                && (*separate_pipelines != Some(true) || *verify_empty_commit != Some(true))
+            {
+                return Err(transport::ProviderError::invalid(
+                    "invalid scoped pipeline proof",
+                ));
+            }
             if expected_pull_request_id.is_some()
                 != (verify_empty_commit == &Some(true) && pull_request_number.is_some())
             {

@@ -124,6 +124,7 @@ struct Inventory<'a> {
     failed_jobs: Vec<Value>,
     // Only bound MR reads emit evidence. JSON null proves an explicit absence.
     mr_pipeline_id: Option<Value>,
+    common_pipeline_ids: Option<Vec<String>>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -136,6 +137,7 @@ impl<'a> Inventory<'a> {
             settlements: vec![],
             failed_jobs: vec![],
             mr_pipeline_id: None,
+            common_pipeline_ids: None,
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -212,6 +214,9 @@ impl<'a> Inventory<'a> {
             return json!({"status":"unknown"});
         }
         let mut result = json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs});
+        if let Some(ids) = self.common_pipeline_ids {
+            result["commonPipelineIds"] = json!(ids);
+        }
         if let Some(id) = self.mr_pipeline_id {
             result["mrPipelineId"] = id;
         }
@@ -225,10 +230,14 @@ pub(super) async fn read(
     pr: Option<u64>,
     verify_empty: bool,
     expected_mr_id: Option<&str>,
+    separate: bool,
 ) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
+    if separate {
+        inventory.common_pipeline_ids = Some(vec![]);
+    }
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
         GitProviderKind::Gitlab => {
@@ -513,12 +522,18 @@ async fn read_gitlab(
         .await?;
     let mut latest = BTreeMap::new();
     let mut pipeline_sources = BTreeMap::new();
+    let scoped = i.common_pipeline_ids.is_some();
+    let mut bound = None;
     for pipeline in pipelines {
         if pipeline["sha"] != sha {
             return Err(incomplete());
         }
         pipeline_sources.insert(numeric_id(&pipeline)?, string(&pipeline, "source")?);
-        select_pipeline(&mut latest, pipeline)?;
+        // Detached MR pipelines can share a ref and SHA with other requests.
+        // Partition before applying latest-per-source selection.
+        if !scoped || pipeline["source"] != "merge_request_event" {
+            select_pipeline(&mut latest, pipeline)?;
+        }
     }
     if let Some(number) = pr {
         let mr = i.get(&format!("/merge_requests/{number}"), &[]).await?;
@@ -579,7 +594,22 @@ async fn read_gitlab(
                         pipeline = detail;
                     }
                 }
-                select_pipeline(&mut latest, pipeline)?;
+                if scoped {
+                    bound = Some(pipeline);
+                } else {
+                    select_pipeline(&mut latest, pipeline)?;
+                }
+            }
+        }
+    }
+    if let Some(ids) = i.common_pipeline_ids.as_mut() {
+        for p in latest.values() {
+            ids.push(numeric_id(p)?.to_string());
+        }
+        if let Some(p) = bound {
+            let id = numeric_id(&p)?.to_string();
+            if !ids.contains(&id) {
+                latest.insert((String::new(), id), p);
             }
         }
     }
@@ -595,6 +625,7 @@ async fn read_gitlab(
     }
     for pipeline in latest.values() {
         let pipeline_id = numeric_id(pipeline)?.to_string();
+        let start = i.items.len();
         let mut jobs = i
             .pages(
                 &format!("/pipelines/{pipeline_id}/jobs"),
@@ -663,6 +694,11 @@ async fn read_gitlab(
                         .and_then(|id| id.parse::<u64>().ok())
                         .is_some_and(|id| bridge_ids.contains(&id))
                 });
+            }
+        }
+        if scoped {
+            for entry in &mut i.items[start..] {
+                entry["pipelineId"] = json!(pipeline_id);
             }
         }
         if let Some(settlement) = settlement {

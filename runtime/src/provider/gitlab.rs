@@ -1512,6 +1512,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(items.iter().map(|i|json!({"number":i["iid"],"targetBranch":i["target_branch"],"mergeStatus":merge_status(i)})).collect::<Vec<_>>()))
         }
         ReadCommitChecks {
+            separate_pipelines,
             verify_empty_commit,
             expected_pull_request_id,
             sha,
@@ -1524,6 +1525,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 pull_request_number,
                 verify_empty_commit == Some(true),
                 expected_pull_request_id.as_deref(),
+                separate_pipelines == Some(true),
             )
             .await
         }

@@ -10662,3 +10662,56 @@ async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refu
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
+    let (t, task) = fake(GitProviderKind::Gitlab, |e| {
+        if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
+        let pipeline = |id: u64| json!({"id":id,"sha":"b".repeat(40),"ref":"feature",
+            "source": if id == 10 {"push"} else {"merge_request_event"},
+            "status": if id < 13 {"success"} else {"failed"}});
+        if e.uri.contains("/pipelines?") {
+            return response(200,json!([pipeline(14),pipeline(13),pipeline(12),pipeline(10)]));
+        }
+        for number in [2,3] {
+            if e.uri.ends_with(&format!("/merge_requests/{number}")) {
+                let mut mr=pull();
+                mr["iid"]=json!(number);
+                mr["id"]=json!(number-1);
+                mr["head_pipeline"]=pipeline(number+10);
+                return response(200,mr);
+            }
+        }
+        for id in [10,12,13] {
+            if e.uri.contains(&format!("/pipelines/{id}/")) {
+                let bridge=e.uri.contains("/bridges?");
+                return response(200,json!([{"id":id*10+i32::from(bridge),"name":if bridge {"bridge"} else {"job"},"status":if id==13 {"failed"} else {"success"}}]));
+            }
+        }
+        panic!("unexpected {}",e.uri);
+    }).await;
+    for number in [None, Some(2), Some(3)] {
+        let mut op = commit_checks_op(number);
+        op["verifyEmptyCommit"] = json!(true);
+        op["separatePipelines"] = json!(true);
+        if let Some(n) = number {
+            op["expectedPullRequestId"] = json!((n - 1).to_string());
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["commonPipelineIds"], json!(["10"]));
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), if number.is_some() { 6 } else { 3 });
+        for item in items {
+            assert!(
+                item["pipelineId"] == "10"
+                    || number.is_some_and(|n| item["pipelineId"] == (n + 10).to_string())
+            );
+        }
+        if number == Some(3) {
+            assert_eq!(result["failedJobs"][0]["jobId"], "130");
+        } else {
+            assert_eq!(result["failedJobs"], json!([]));
+        }
+    }
+    task.abort();
+}
