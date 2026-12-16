@@ -700,6 +700,40 @@ describe("durable commands", () => {
     expect(await db.table("taskSlices").count()).toBe(0);
   });
 
+  it("clears every viewer's session flags and keeps other session storage", async () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("window", {
+      sessionStorage: {
+        get length() {
+          return items.size;
+        },
+        key: (index: number) => [...items.keys()][index] ?? null,
+        getItem: (key: string) => items.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          items.set(key, value);
+        },
+        removeItem: (key: string) => {
+          items.delete(key);
+        },
+      },
+    });
+    try {
+      const flags = await import("@/lib/session-flags");
+      flags.writeSessionFlag("admin", "gitPatCreate:acct", true);
+      flags.writeSessionFlag("other", "gitPatCreate:acct", true);
+      items.set("unrelated", "kept");
+      expect(flags.readSessionFlag("admin", "gitPatCreate:acct")).toBe(true);
+      // Only presence is stored.
+      expect([...items.values()]).toEqual(["1", "1", "kept"]);
+      await dbApi.clearAllClientCache({ keepCommandsForUserId: "admin" });
+      expect(flags.readSessionFlag("admin", "gitPatCreate:acct")).toBe(false);
+      expect(flags.readSessionFlag("other", "gitPatCreate:acct")).toBe(false);
+      expect([...items.keys()]).toEqual(["unrelated"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("fences stale command updates and deletes without removing the new user's command", async () => {
     const oldGeneration = generationApi.clientCacheGeneration();
     const row = entry({ authGeneration: oldGeneration });

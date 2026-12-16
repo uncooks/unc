@@ -618,12 +618,17 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
-  sessionGate?: () => Promise<void>,
-  deletionOwned = false,
+  options: {
+    sessionGate?: () => Promise<void>;
+    deletionOwned?: boolean;
+    nonWaiting?: true;
+  } = {},
 ) {
-  const account = await lockAccountDeletionAuthority(tx, accountId, "update");
-  if (!deletionOwned) assertAccountNotDeleting(account);
-  await sessionGate?.();
+  const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
+    noWait: options.nonWaiting,
+  });
+  if (!options.deletionOwned) assertAccountNotDeleting(account);
+  await options.sessionGate?.();
   await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
   await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id

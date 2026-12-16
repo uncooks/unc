@@ -538,9 +538,9 @@ export function connectRemoteForgeAutomation(
   const ref = { accountId, projectId, remoteId };
   return withRoutingMetadataRetry(() =>
     db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, accountId, () =>
-        requireForgeSettingsMember(tx, ref, actorUserId, true),
-      );
+      await lockRemoteCoverage(tx, accountId, {
+        sessionGate: () => requireForgeSettingsMember(tx, ref, actorUserId, true),
+      });
       const frozen = await prepareForgeRemoteAuthority(tx, ref);
       if (!frozen) remoteForgeChanged();
       if (
@@ -649,9 +649,9 @@ export function disconnectRemoteForgeAutomation(
   const input = disconnectRemoteForgeAutomationInput.parse(raw);
   return withRoutingMetadataRetry(() =>
     db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, input.accountId, () =>
-        requireForgeSettingsMember(tx, input, actorUserId, true),
-      );
+      await lockRemoteCoverage(tx, input.accountId, {
+        sessionGate: () => requireForgeSettingsMember(tx, input, actorUserId, true),
+      });
       await lockForgeRemoteTargets(tx, [input], { write: true });
       const row = await readForgeRemote(tx, input);
       if (!row || row.activationEpoch !== input.expectedEpoch) remoteForgeChanged();

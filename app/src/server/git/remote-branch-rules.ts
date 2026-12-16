@@ -43,11 +43,11 @@ async function refresh(
   ref: RemoteRef,
   { forgeRepoId, anchor }: RemoteBranchTarget,
   branch: string,
-): Promise<boolean | null> {
+) {
   const [reservation] = await db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, ref.accountId);
     await finishRemoteFence(tx, anchor);
-    return tx
+    await tx
       .insert(remoteBranchRules)
       .values({
         projectId: ref.projectId,
@@ -66,8 +66,15 @@ async function refresh(
             THEN ${remoteBranchRules.readError} ELSE NULL END`,
           checkedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), ${remoteBranchRules.checkedAt} + interval '1 millisecond')`,
         },
+      });
+    return tx
+      .select({
+        checkedAt: sql<string>`to_char(${remoteBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
       })
-      .returning();
+      .from(remoteBranchRules)
+      .where(
+        and(eq(remoteBranchRules.remoteId, ref.remoteId), eq(remoteBranchRules.branch, branch)),
+      );
   });
   if (!reservation) throw new CoverageChangedError();
 
@@ -107,13 +114,24 @@ async function refresh(
           eq(remoteBranchRules.remoteId, ref.remoteId),
           eq(remoteBranchRules.forgeRepoId, forgeRepoId),
           eq(remoteBranchRules.branch, branch),
-          eq(remoteBranchRules.checkedAt, reservation.checkedAt),
+          sql`${remoteBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
         ),
       )
-      .returning({ required: remoteBranchRules.requiresSignedCommits });
+      .returning({
+        required: remoteBranchRules.requiresSignedCommits,
+        checkedAt: sql<string>`to_char(${remoteBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      });
     // Only the owner of the current reservation can commit its response.
     if (!applied) throw new CoverageChangedError();
-    return applied.required;
+    return {
+      accountId: ref.accountId,
+      projectId: ref.projectId,
+      remoteId: ref.remoteId,
+      forgeRepoId,
+      branch,
+      checkedAt: applied.checkedAt,
+      requiresSignedCommits: applied.required,
+    };
   });
 }
 
@@ -125,7 +143,8 @@ export async function refreshRemoteBranchRules(
 ): Promise<boolean | null> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const scope = await branchTarget(db, ref);
-  return refresh(db, ref, scope, branchName(branch ?? scope.defaultBranch));
+  return (await refresh(db, ref, scope, branchName(branch ?? scope.defaultBranch)))
+    .requiresSignedCommits;
 }
 
 async function checkSshBranchRules(db: AppDb, ref: RemoteRef, branch: string) {
@@ -149,7 +168,9 @@ async function checkSshBranchRules(db: AppDb, ref: RemoteRef, branch: string) {
     return { required: existing?.required ?? null };
   });
   // Only an initially credential-less SSH check can use the advisory cache path.
-  return outcome.scope ? refresh(db, ref, outcome.scope, branch) : outcome.required;
+  return outcome.scope
+    ? (await refresh(db, ref, outcome.scope, branch)).requiresSignedCommits
+    : outcome.required;
 }
 
 /** Unknown is advisory. Stale identity or authority is not a successful check. */
@@ -164,7 +185,7 @@ export async function assertRemoteBranchRules(
   const required =
     options.transport === "ssh"
       ? await checkSshBranchRules(db, ref, normalized)
-      : await refresh(db, ref, await branchTarget(db, ref), normalized);
+      : (await refresh(db, ref, await branchTarget(db, ref), normalized)).requiresSignedCommits;
   if (required) throw new GitProviderError(signedCommitsBaseMessage(normalized));
 }
 
@@ -184,4 +205,19 @@ export async function refreshRemoteSettingsBranchRules(db: AppDb, ref: RemoteRef
     );
   const branches = new Set([scope.defaultBranch, ...known.map(({ branch }) => branch)]);
   for (const branch of branches) await refresh(db, ref, scope, branchName(branch));
+}
+
+/** Server-only activation receipt: returned only after the exact reservation settles. */
+export async function refreshTransferredBranchRule(
+  db: AppDb,
+  ref: RemoteRef,
+  expected: { forgeRepoId: string; branch: string },
+) {
+  assertRuntimeIoOutsideTransaction("ProviderOp");
+  const scope = await branchTarget(db, ref);
+  const branch = branchName(expected.branch);
+  if (scope.forgeRepoId !== expected.forgeRepoId || branch !== expected.branch) {
+    throw new CoverageChangedError();
+  }
+  return refresh(db, ref, scope, branch);
 }
