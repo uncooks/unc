@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, type GitProvider } from "@/server/db/schema";
@@ -16,6 +16,26 @@ export interface RepositoryObservation extends Route {
 }
 type Remote = typeof remotes.$inferSelect;
 type PinnedRepository = Remote & { forgeRepoId: string; state: "attached" };
+
+/** The recovery version identifies the attached repository and its conflict revision. */
+export function recoveryVersion(remote: Remote) {
+  if (remote.state !== "attached" || !remote.forgeRepoId || !remote.repositoryConflictRevision)
+    return null;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        remote.accountId,
+        remote.projectId,
+        remote.id,
+        remote.gitProvider,
+        remote.origin,
+        remote.repoUrl,
+        remote.forgeRepoId,
+        remote.repositoryConflictRevision,
+      ]),
+    )
+    .digest("hex");
+}
 
 function coordinates(route: Route) {
   try {

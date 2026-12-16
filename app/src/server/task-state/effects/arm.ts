@@ -362,7 +362,15 @@ export async function armOriginKeyEffectSets(
 export interface ReservationOwnerRows {
   task: Pick<
     typeof tasks.$inferSelect,
-    "id" | "codeTarget" | "codeTargetRemoteHeadSha" | "codeTargetAdoptFromSha" | "codeTargetEpoch"
+    | "id"
+    | "projectId"
+    | "remoteId"
+    | "baseBranch"
+    | "deliveryCode"
+    | "codeTarget"
+    | "codeTargetRemoteHeadSha"
+    | "codeTargetAdoptFromSha"
+    | "codeTargetEpoch"
   >;
   agents: readonly Pick<
     typeof agents.$inferSelect,

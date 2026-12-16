@@ -4,6 +4,7 @@ import type { PgTable } from "drizzle-orm/pg-core";
 import * as schema from "@/server/db/schema";
 import { selectedCredentialRelation } from "./connection-candidates";
 import { repositoryScopeKeySql } from "./repository-scope-sql";
+import { pinnedArchiveReceiptSql } from "./pinned-archive-provenance";
 import {
   externalBlockedWorkSql,
   externalCauseBlockedSql,
@@ -139,7 +140,9 @@ export function ownerQuery(
       ? sql` AND ${column("remote_id")} IS NULL`
       : table === "webhook_deliveries"
         ? sql` AND ${column("scope")} <> 'remote' AND ${column("installation_fanout")} IS NULL`
-        : sql``;
+        : table === "provider_event_receipts"
+          ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
+          : sql``;
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
     ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${scalarOwner}`;
   if (keysOnly) {
@@ -367,7 +370,12 @@ export function forgeDueClaimStateSql(
   required?: readonly string[],
 ): SQL<DueExternalClaimState> {
   const { source, key } = forgeOwnerCauseSource(table, id, true, "standalone", required);
-  return sql<DueExternalClaimState>`CASE WHEN ${externalBlockedWorkSql(table, id)} THEN 2
+  // Local receipt revival does not inherit a retained scalar failure link.
+  const localArchive =
+    table === "provider_event_receipts"
+      ? sql`WHEN ${pinnedArchiveReceiptSql(id, sql`provider_event_receipts.task_id`)} THEN 0`
+      : sql``;
+  return sql<DueExternalClaimState>`CASE ${localArchive} WHEN ${externalBlockedWorkSql(table, id)} THEN 2
     ELSE coalesce((SELECT max(${externalCauseClaimStateSql(key, now)}) ${source}), 0) END`;
 }
 

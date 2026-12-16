@@ -1,3 +1,9 @@
+import { prepareValidatorInstanceForRole } from "@/server/engine/goal-validator-instances";
+import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
+import { resolveNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
+import { resolveFollowupBase } from "@/server/engine/followup-base";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
 /**
@@ -7,13 +13,14 @@ import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
  * override coverage in `tests/engine/wire-name-population.test.ts`, scoped to
  * the `effort` field specifically.
  */
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   members,
   projects,
   roles,
+  tasks,
   users,
   workflows,
   workflowRoles,
@@ -50,9 +57,10 @@ async function seedBase(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]
     id: projectId,
     slug: `proj-${accountId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://x/y",
+    repoUrl: "https://github.com/acme/effort-fixture",
     defaultBranch: "main",
     gitProvider: "github",
+    forgeRepoId: "612",
   });
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
   return { accountId, userId, projectId };
@@ -316,4 +324,106 @@ describe("preCreateWorkflowAgents — effort snapshot", () => {
       await destroyTestDatabase(pglite);
     }
   });
+});
+
+describe("worker and validator repository capture", () => {
+  it.each(["pinned", "scratch"] as const)(
+    "shares the %s task target across capture and follow-up",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const attach = (name: string, forgeRepoId: string) =>
+          db.transaction((tx) =>
+            insertProjectRemote(tx, {
+              accountId: fixture.accountId,
+              projectId: fixture.projectId,
+              state: "attached",
+              name,
+              repoUrl: `https://github.com/acme/${name}`,
+              origin: "https://github.com",
+              gitProvider: "github",
+              defaultBranch: "main",
+              forgeRepoId,
+            }),
+          );
+        const original = await attach("original", "610");
+        const selected = await attach("product", "611");
+        await db.transaction((tx) =>
+          setDefaultProjectRemote(tx, {
+            accountId: fixture.accountId,
+            projectId: fixture.projectId,
+            id: selected.id,
+          }),
+        );
+        if (mode === "pinned") {
+          await db
+            .update(tasks)
+            .set({ remoteId: selected.id, baseBranch: "task-base" })
+            .where(eq(tasks.id, fixture.taskId));
+        } else {
+          await updateTaskPolicy(db, fixture.taskId, {
+            deliveryCode: "not_required",
+            resultRequirement: "optional",
+          });
+        }
+        await db.transaction((tx) =>
+          setDefaultProjectRemote(tx, {
+            accountId: fixture.accountId,
+            projectId: fixture.projectId,
+            id: original.id,
+          }),
+        );
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
+        if (!task) throw new Error("Missing task");
+        await preCreateWorkflowAgents(db, task.id);
+        const worker = (await db.select().from(agents).where(eq(agents.taskId, task.id))).find(
+          (a) => a.roleId === fixture.workerRoleId,
+        );
+        const validator = await prepareValidatorInstanceForRole(db, {
+          ownerTaskId: task.id,
+          role: { id: fixture.workerRoleId, name: "Validator", slug: "validator" },
+        });
+        const executionTarget = await resolveNewAgentExecutionTarget(
+          db,
+          task.projectId,
+          fixture.coordinatorRoleId,
+          task.deliveryCode,
+          task,
+        );
+        expect(worker?.executionRepo).toEqual(executionTarget.snapshot);
+        expect(validator.executionRepo).toEqual(executionTarget.snapshot);
+        const prompt = await buildCoordinatorInitialPrompt(db, {
+          taskId: task.id,
+          projectId: task.projectId,
+          roleId: fixture.coordinatorRoleId,
+          adapterType: "claude",
+          executionTarget,
+        });
+        const followUpBase = await resolveFollowupBase(db, task, executionTarget.project);
+        if (mode === "pinned") {
+          expect(executionTarget.snapshot).toMatchObject({
+            kind: "git",
+            repoUrl: selected.repoUrl,
+            defaultBranch: "task-base",
+          });
+          expect(prompt).toContain("Project remote: product. In this checkout it is named origin.");
+          expect(prompt).toContain("Main branch (rebase target): origin/task-base");
+          expect(followUpBase).toMatchObject({
+            defaultBranch: "task-base",
+            projectRemoteName: "product",
+          });
+        } else {
+          expect(executionTarget.snapshot.kind).toBe("scratch");
+          expect(prompt).not.toContain("gitStatus:");
+          expect(prompt).not.toContain("Project remote:");
+          expect(followUpBase.defaultBranch).toBeNull();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 });

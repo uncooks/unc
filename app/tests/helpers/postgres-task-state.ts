@@ -557,9 +557,27 @@ export async function attachTestRemote(
 }
 
 export async function repositoryPreflight(session: PostgresSession) {
-  const [counts] = await session.query<Record<string, number>>(
-    readFileSync("scripts/task-repository-preflight.sql", "utf8"),
-  );
+  const [counts] = await session.query<{
+    routing: number;
+    pending_roots: number;
+    expiring_holders: number;
+    fork_attempts: number;
+    fork_batches: number;
+    missing_bases: number;
+    execution_continuations: number;
+    execution_blockers: {
+      reason: string;
+      task_id: string;
+      owner_id: string;
+      launch_effect_id: string | null;
+      original_launch_effect_id: string | null;
+      provision_effect_id: string | null;
+      provision_state: string | null;
+      credential_root_id: string | null;
+      witness_command_id: string | null;
+      assignment_input_id: string | null;
+    }[];
+  }>(readFileSync("scripts/task-repository-preflight.sql", "utf8"));
   if (!counts) throw new Error("Missing preflight counts");
   return counts;
 }

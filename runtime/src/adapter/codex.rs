@@ -961,6 +961,9 @@ impl HttpProtocol for CodexHttpProtocol {
             establishing.deadline = None;
             resume_target = Some(resolved.thread_id.clone());
 
+            ctx.live_facts
+                .set_session(&resolved.thread_id, resolved.rollout_path.as_deref());
+
             // A Codex session does not become resumable merely because the
             // app-server returned an id. Link SessionStarted to its exact
             // expected rollout path before publishing either fact.
@@ -1076,10 +1079,7 @@ impl HttpProtocol for CodexHttpProtocol {
                             .ok()
                             .flatten();
                     }
-                    if let Some(path) = resolved.rollout_path.as_ref() {
-                        // Authoritative for session export, which otherwise has
-                        // to guess the file by session-id suffix.
-                        ctx.live_facts.set_codex_rollout_path(path);
+                    if resolved.rollout_path.is_some() {
                         let cold_resume =
                             ctx.resume_session_id.is_some() || ctx.fork_from.is_some();
                         s.rollout_cold_resume = cold_resume;
@@ -1094,9 +1094,6 @@ impl HttpProtocol for CodexHttpProtocol {
                     s.thread_id = resolved.thread_id.clone();
                     if resolved.rollout_path.is_some() {
                         s.rollout_path = resolved.rollout_path.clone();
-                        if let Some(path) = resolved.rollout_path.as_ref() {
-                            ctx.live_facts.set_codex_rollout_path(path);
-                        }
                         s.rollout_cold_resume = true;
                     }
                     s.turn_starting = false;

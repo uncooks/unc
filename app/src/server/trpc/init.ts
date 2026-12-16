@@ -52,6 +52,7 @@ export interface SessionPayload {
 export interface TRPCContext {
   db: AppDb;
   session: SessionPayload | null;
+  requestCallCount?: number;
   projectAccessBatch?: ReturnType<typeof createProjectAccessBatch>;
   requestHeaders?: Headers;
   taskIngress?: TaskIngress | null;
