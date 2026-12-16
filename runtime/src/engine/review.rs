@@ -145,7 +145,10 @@ impl RuntimeEngine {
             let selected = GitStoreSelection {
                 operation: "review",
                 store: (*roots.repo_store).clone(),
-                layout: roots.repo_store.provisional(&live.binding)?,
+                layout: roots
+                    .repo_store
+                    .provisional(&live.binding)
+                    .map_err(|_| mismatch())?,
                 binding: live.binding,
             };
             if selected.worktree_path(&id)?.as_os_str() != live.path.as_os_str()
@@ -154,7 +157,8 @@ impl RuntimeEngine {
                 return Err(mismatch());
             }
             let workspace =
-                PushWorkspace::admit(selected, live.path, PushExecutionEvidence::Live(live.root))?;
+                PushWorkspace::admit(selected, live.path, PushExecutionEvidence::Live(live.root))
+                    .map_err(|_| mismatch())?;
             if workspace.expected_repo.marker() != &live.marker {
                 return Err(mismatch());
             }
@@ -183,7 +187,7 @@ impl RuntimeEngine {
             if prior.as_ref() != Some(&current) {
                 tokio::runtime::Handle::current().block_on(store.record_review(current))?;
             }
-            workspace.verify()?;
+            workspace.verify().map_err(|_| mismatch())?;
             Ok(())
         })
         .await?;
@@ -284,7 +288,7 @@ impl Resume {
             if !old.same_checkout(&current) {
                 return Err(mismatch());
             }
-        } else {
+        } else if prior.is_none() {
             tokio::runtime::Handle::current().block_on(self.store.record_review(current))?;
         }
         if !cancelled() && !worktree::review_head_matches(&descriptor, sha) {
@@ -342,7 +346,7 @@ impl Resume {
             layout: selected.layout.clone(),
             binding: selected.binding.clone(),
         };
-        PushWorkspace::admit(
+        let admitted = PushWorkspace::admit(
             selection,
             path.to_owned(),
             PushExecutionEvidence::Parked {
@@ -351,6 +355,18 @@ impl Resume {
                 bare,
             },
         )?;
+        // A failed fetch can publish an exit that supersedes the legacy
+        // witness. Carry its corroborated inode forward before any network I/O.
+        if self.legacy.is_some() {
+            let adopted = proof(
+                roots,
+                self.execution.clone(),
+                admitted.expected_repo.marker(),
+                &admitted.expected_workspace,
+                false,
+            )?;
+            tokio::runtime::Handle::current().block_on(self.store.record_review(adopted))?;
+        }
         Ok(())
     }
 }

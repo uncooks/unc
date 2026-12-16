@@ -25,6 +25,7 @@ enum Attempt {
     Conflict,
     ChangedIdentity,
     LaunchFailure,
+    FetchFailure,
     StopBeforeCreation,
     StopBeforeLaunch,
 }
@@ -166,6 +167,9 @@ impl Fixture {
                     .await
                     .unwrap();
             }
+            (Signal::SpawnFailed { error, .. }, FetchFailure) => {
+                assert!(error.to_lowercase().contains("fetch"), "{error}")
+            }
             (Signal::SpawnFailed { error, .. }, LaunchFailure) => {
                 assert!(error.contains("injected adapter launch failure"), "{error}")
             }
@@ -201,7 +205,11 @@ impl Fixture {
                             ExitedAgentTerminalKind::AgentExited
                         }
                     );
-                    if matches!(kind, Conflict | StopBeforeLaunch | LaunchFailure) && n > 1 {
+                    if matches!(
+                        kind,
+                        Conflict | StopBeforeLaunch | LaunchFailure | FetchFailure
+                    ) && n > 1
+                    {
                         assert!(
                             record
                                 .superseded
@@ -288,6 +296,8 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("first-stop", StopBeforeLaunch),
         ("before", StopBeforeCreation),
         ("discard", LaunchFailure),
+        ("discard-conflict", Conflict),
+        ("discard-missing", Conflict),
     ] {
         let r = Fixture {
             engine: engine.clone(),
@@ -299,6 +309,20 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             second: second.clone(),
         };
         tokio::time::timeout(Duration::from_secs(30), async {
+            if name == "discard-missing" {
+                r.attempt(1, &"ab".repeat(20), kind).await;
+                assert!(!r.proof().await.installed);
+                assert!(store
+                    .session_execution(name.into())
+                    .await
+                    .unwrap()
+                    .is_none());
+                engine.handle_command(r.stop(1, false)).await.unwrap();
+                assert!(!r.path.exists());
+                assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                r.attempt(2, &r.first, Review).await;
+                return;
+            }
             if name == "before" {
                 r.attempt(1, &r.first, kind).await;
                 assert!(!r.path.exists());
@@ -325,7 +349,9 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             if kind == Conflict {
                 assert_eq!(fs::read(r.path.join("seed")).unwrap(), b"dirty");
                 assert!(worktree::review_head_matches(&r.path, &r.first));
-                fs::write(r.path.join("seed"), "first").unwrap();
+                if name == "conflict" {
+                    fs::write(r.path.join("seed"), "first").unwrap();
+                }
             } else {
                 assert!(worktree::review_head_matches(&r.path, &r.second));
                 assert_eq!(
@@ -339,8 +365,13 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
                     2
                 );
             }
-            if name == "discard" {
+            if name.starts_with("discard") {
                 engine.handle_command(r.stop(2, false)).await.unwrap();
+                let locator = store.session_locator(name.into()).await.unwrap().unwrap();
+                assert_eq!(
+                    locator.execution.unwrap().key.generation,
+                    if kind == Conflict { 1 } else { 2 }
+                );
                 assert!(!r.path.exists());
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
                 r.attempt(3, &r.second, Review).await;
@@ -351,4 +382,135 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         .await
         .unwrap_or_else(|_| panic!("review transition timed out: {name}"));
     }
+}
+
+#[tokio::test]
+async fn review_legacy_fetch_refusal_retains_proof_through_socket_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let repos = root.path().join("repos");
+    let origin = root.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    fs::create_dir(&repos).unwrap();
+    git(&origin, &["init", "-b", "goal/source"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "legacy"]);
+    let first = git(&origin, &["rev-parse", "HEAD"]);
+    let url = origin.to_str().unwrap();
+    let id = AgentId::new("legacy");
+    let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
+    let path = repo::worktree_dir_for(&repos, url, &id.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().unwrap(),
+            &first,
+        ],
+    );
+    fs::write(path.join("notes"), "keep").unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.clone())));
+    let roots = engine.cleanup_roots.as_ref().unwrap();
+    let binding = repo::RepoBinding::local(&origin).unwrap();
+    roots
+        .repo_store
+        .record_legacy_offline(&repo::normalize_repo_name(url), &binding, url)
+        .unwrap();
+    let store = Arc::new(
+        DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
+            .await
+            .unwrap(),
+    );
+    let token = Uuid::from_u128(1);
+    let exit = Signal::AgentExited {
+        agent_id: id.clone(),
+        execution_generation: Some(1),
+        spawn_incarnation_id: Some(token),
+        exit_code: Some(0),
+        signal: None,
+        exit_reason: crate::types::ExitReason::Stopped,
+    };
+    let relative = path.strip_prefix(roots.worktrees.path()).unwrap();
+    let workspace = RuntimeEngine::durable_relative_path(
+        &roots.worktrees,
+        relative,
+        roots.worktrees.directory_identity(relative).unwrap(),
+    )
+    .unwrap();
+    let bare = RuntimeEngine::durable_relative_path(
+        &roots.repos,
+        bare.strip_prefix(&repos).unwrap(),
+        None,
+    )
+    .unwrap();
+    let record = RuntimeEngine::exited_agent_record(
+        &id,
+        Some(1),
+        Some(token),
+        &exit,
+        true,
+        Some(workspace),
+        Some(bare),
+        Some(
+            RuntimeEngine::durable_relative_path(
+                &roots.runtime_private,
+                std::path::Path::new(&id.0),
+                None,
+            )
+            .unwrap(),
+        ),
+        Some(
+            RuntimeEngine::durable_relative_path(&roots.agents, std::path::Path::new(&id.0), None)
+                .unwrap(),
+        ),
+        Default::default(),
+    )
+    .unwrap();
+    let prepared = store.prepare_exited_agent(record, exit).await.unwrap();
+    store.publish_exited_agent(&prepared).await.unwrap();
+    engine
+        .install_durable_signal_store(store.clone())
+        .await
+        .unwrap();
+    let _peer = crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
+    git(&origin, &["commit", "--allow-empty", "-m", "published"]);
+    let second = git(&origin, &["rev-parse", "HEAD"]);
+    let r = Fixture {
+        engine,
+        store,
+        id,
+        path,
+        url: url.into(),
+        first,
+        second,
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = r
+                .store
+                .exited_agent((r.id.0.clone(), Some(1), Some(token)))
+                .await
+                .unwrap()
+                .unwrap();
+            if record.phase.is_acknowledged()
+                && record.service_disposition == ExitedAgentDisposition::Cleaned
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let offline = root.path().join("offline");
+        fs::rename(&origin, &offline).unwrap();
+        r.attempt(2, &r.second, Attempt::FetchFailure).await;
+        assert_eq!(r.proof().await.workspace.target_inode, inode);
+        assert!(worktree::review_head_matches(&r.path, &r.first));
+        fs::rename(offline, &origin).unwrap();
+        r.attempt(3, &r.second, Attempt::Review).await;
+        assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
+        assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+    })
+    .await
+    .unwrap();
 }

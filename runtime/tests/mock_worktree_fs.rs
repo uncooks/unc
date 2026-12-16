@@ -2133,7 +2133,11 @@ async fn review_fences_live_and_parked_checkout_identity_even_at_the_same_commit
         },
         send_review_input(&id, &sha, 1, token),
     ] {
-        assert!(engine.handle_command(cmd).await.is_err());
+        let error = engine.handle_command(cmd).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("ReviewCheckoutFailed:"),
+            "{error}"
+        );
     }
     fs::remove_dir_all(&path).unwrap();
     fs::rename(&parked, &path).unwrap();

@@ -265,6 +265,60 @@ impl RuntimeEngine {
         .await
     }
 
+    /// Checkout ownership is independent of the last adapter cwd. A failed
+    /// start may own cleanup of a verified checkout but have no session at all.
+    /// Preserve the actual session if present; never synthesize one for a
+    /// reservation. Physical removal still requires the exact unlink proof.
+    async fn preserve_review_session(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        incarnation: Option<uuid::Uuid>,
+        cwd: &Path,
+    ) -> Result<Option<SessionRepo>> {
+        let Some(store) = self.signal_tx.durable_store() else {
+            return Ok(None);
+        };
+        let Some(proof) = store.review_proof(id.to_owned()).await? else {
+            return Ok(None);
+        };
+        let attempt = store
+            .session_attempt(id.to_owned())
+            .await?
+            .ok_or_else(ambiguous_cwd)?;
+        if Some(attempt.generation) != generation
+            || Some(attempt.incarnation) != incarnation
+            || proof.execution.cwd.as_deref() != cwd.to_str()
+        {
+            return Err(ambiguous_cwd());
+        }
+        if let Some(session) = store
+            .session_execution(id.to_owned())
+            .await?
+            .filter(|s| s.cwd.is_some())
+        {
+            if session.key.task_id != attempt.task_id
+                || session.repo != proof.execution.repo
+                || session.cwd != proof.execution.cwd
+            {
+                return Err(ambiguous_cwd());
+            }
+            if store
+                .session_locator(id.to_owned())
+                .await?
+                .is_some_and(|locator| locator.execution.as_ref() == Some(&session))
+            {
+                return Ok(proof.execution.repo);
+            }
+            let record = self
+                .latest_session_exit(&AgentId::new(id))
+                .await
+                .filter(|r| key_matches(r, &session.key));
+            store.persist_exact_session_locator(record, session).await?;
+        }
+        Ok(proof.execution.repo)
+    }
+
     pub(super) async fn persist_session_locator_before_removal(
         &self,
         record: &ExitedAgentRecord,
@@ -274,6 +328,23 @@ impl RuntimeEngine {
             // Embedded engines without persistent ownership cannot be restarted.
             return Ok(());
         };
+        if let (Some(workspace), Some(_), Some(roots)) =
+            (&record.worktree, &record.bare_repo, &self.cleanup_roots)
+        {
+            let path = roots.worktrees.path().join(&workspace.relative);
+            if self
+                .preserve_review_session(
+                    &record.agent_id,
+                    record.execution_generation,
+                    record.spawn_incarnation_id,
+                    &path,
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
         if let Some(locator) = store.session_locator(record.agent_id.clone()).await? {
             if locator
                 .execution
@@ -315,6 +386,18 @@ impl RuntimeEngine {
         expected_incarnation: Option<uuid::Uuid>,
         workspace: &Path,
     ) -> Result<()> {
+        if self
+            .preserve_review_session(
+                &agent.0,
+                expected_generation,
+                expected_incarnation,
+                workspace,
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         self.persist_cleanup_session(
             agent,
             expected_generation.zip(expected_incarnation),
@@ -421,6 +504,16 @@ impl RuntimeEngine {
                 return Err(ambiguous_cwd());
             }
             repo = Some(candidate);
+        }
+        if repo.is_none() {
+            repo = self
+                .preserve_review_session(
+                    &key.agent_id.0,
+                    key.execution_generation,
+                    key.spawn_incarnation_id,
+                    cwd,
+                )
+                .await?;
         }
         repo.ok_or_else(ambiguous_cwd)
     }

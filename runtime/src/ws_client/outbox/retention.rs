@@ -114,6 +114,23 @@ impl DurableSignalOutbox {
         if r.phase != ExitedAgentPhase::Deleted {
             return Ok(());
         }
+        // A cleanup can belong to a later reservation that never recorded
+        // a cwd. Its exit rank must not displace the actual session locator.
+        if let Some(execution) = self.exited.sidecars.session_journal.execution(&r.agent_id) {
+            if (
+                Some(execution.key.generation),
+                Some(execution.key.incarnation),
+            ) != (r.execution_generation, r.spawn_incarnation_id)
+                && self
+                    .exited
+                    .sidecars
+                    .sessions
+                    .get(&r.agent_id)
+                    .is_some_and(|l| l.execution.as_ref() == Some(execution))
+            {
+                return Ok(());
+            }
+        }
         // An older kept exit can be reconciled after this row is gone, even
         // if its ACK/service cleanup and the first locator write are still pending.
         let older_retained = self
