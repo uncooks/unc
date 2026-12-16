@@ -63,6 +63,60 @@ async function revealTaskDescription(page: Page): Promise<void> {
   await page.getByRole("button", { name: "Expand description" }).click();
 }
 
+async function expectLateTrayUploadDiscarded(
+  page: Page,
+  drawer: Locator,
+  reopen: () => Promise<void>,
+  beforeClose?: () => Promise<void>,
+): Promise<void> {
+  const field = drawer.getByRole("textbox", { name: "General comment", exact: true });
+  let release: () => void = () => undefined;
+  let start: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const upload = async (route: Route) => {
+    start();
+    await held;
+    await route.continue();
+  };
+  await page.route("**/api/upload", upload);
+  try {
+    await field.fill("Discard this document feedback.");
+    await field.evaluate((element) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["discard"], "discard-document.txt", { type: "text/plain" }));
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          clipboardData: transfer,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await started;
+    await beforeClose?.();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0, { timeout: UI_TIMEOUT });
+    await reopen();
+    await expect(field).toBeVisible({ timeout: UI_TIMEOUT });
+    const removed = page.waitForResponse(
+      (response) => response.ok() && response.url().includes("upload.delete"),
+      { timeout: UI_TIMEOUT },
+    );
+    release();
+    await removed;
+    await expect(field).not.toContainText("Discard this document feedback.");
+    await expect(field).not.toContainText("discard-document.txt");
+  } finally {
+    release();
+    await page.unroute("**/api/upload", upload);
+  }
+}
+
 test.describe("document attachments and review drawers", () => {
   test.describe.configure({ mode: "serial", timeout: 120_000 });
 
@@ -334,6 +388,9 @@ test.describe("document attachments and review drawers", () => {
     await attachments.getByRole("button", { name: /Consumed handbook/ }).click();
     await expect(documentDrawer.getByTestId("document-revision-view")).toBeVisible({
       timeout: UI_TIMEOUT,
+    });
+    await expectLateTrayUploadDiscarded(page, documentDrawer, async () => {
+      await attachments.getByRole("button", { name: /Consumed handbook/ }).click();
     });
     await documentDrawer
       .getByRole("textbox", { name: "General comment", exact: true })
@@ -1088,6 +1145,17 @@ test.describe("document attachments and review drawers", () => {
     // Clicking outside the drawer closes it.
     await page.mouse.click(100, 400);
     await expect(diffDrawer).toHaveCount(0, { timeout: UI_TIMEOUT });
+    await expect.poll(uploadCount, { timeout: UI_TIMEOUT }).toBe(sentUploads);
+    await openCollapsedDiff();
+    await expectLateTrayUploadDiscarded(page, diffDrawer, openCollapsedDiff, async () => {
+      const general = diffDrawer.getByRole("textbox", { name: "General comment", exact: true });
+      const send = diffDrawer.getByTestId("document-diff-comments-submit");
+      await diffDrawer.getByTestId("content-mode-old").click();
+      await expect(general).toHaveCount(0);
+      await diffDrawer.getByTestId("content-mode-new").click();
+      await expect(general).toContainText("Discard this document feedback.");
+      await expect(send).toBeDisabled();
+    });
     await expect.poll(uploadCount, { timeout: UI_TIMEOUT }).toBe(sentUploads);
   });
 
