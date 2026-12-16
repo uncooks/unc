@@ -135,6 +135,25 @@ function ReviewDrawerContent({
   );
 }
 
+/**
+ * The side a document review's header names. Old shows the side the change
+ * came from; every other view the side it went to, a revision or a proposal.
+ * Never the bare document ref: the review is of one exact change.
+ */
+export function documentDiffShownSide(
+  diff: {
+    from: { title: string } | null;
+    to: { title: string };
+    fromRef: string | null;
+    toRef: string;
+  },
+  { comparable, expanded, mode }: { comparable: boolean; expanded: boolean; mode: ContentMode },
+): { title: string; ref: string } {
+  return comparable && !expanded && mode === "old" && diff.from && diff.fromRef
+    ? { title: diff.from.title, ref: diff.fromRef }
+    : { title: diff.to.title, ref: diff.toRef };
+}
+
 export function DocumentDiffDrawerContent({
   projectId,
   taskId,
@@ -197,17 +216,14 @@ export function DocumentDiffDrawerContent({
 
   const diff = state === "ready" ? query.data : undefined;
   const comparable = diff ? documentDiffComparable(diff) : false;
-  // Old shows the side it came from; every other view shows the side it went
-  // to, a revision or a proposal. Never the bare document ref: the review is of
-  // one exact change.
-  const showsOld = comparable && !expanded && mode === "old" && diff?.from;
+  const shown = diff ? documentDiffShownSide(diff, { comparable, expanded, mode }) : undefined;
   const header = (
     <RefHeader
       surface="drawer"
       kind="document"
       kindLabel="Document"
-      title={diff ? (showsOld && diff.from ? diff.from.title : diff.to.title) : undefined}
-      refValue={diff ? (showsOld && diff.fromRef ? diff.fromRef : diff.toRef) : undefined}
+      title={shown?.title}
+      refValue={shown?.ref}
       description={
         diff
           ? diff.target.kind === "proposal_diff"
