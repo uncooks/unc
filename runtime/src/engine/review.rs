@@ -229,22 +229,7 @@ impl Resume {
         // Only a pre-journal park is eligible for legacy adoption. Modern
         // terminal records can also describe cancelled reservations.
         let legacy = if prior.is_none() && recorded.is_none() {
-            engine
-                .exited_agents
-                .read()
-                .await
-                .values()
-                .filter(|r| {
-                    r.agent_id == *id
-                        && r.keep_worktree
-                        && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
-                        && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
-                        && r.worktree_disposition
-                            == crate::ws_client::ExitedAgentDisposition::Retained
-                        && r.terminal_kind == crate::ws_client::ExitedAgentTerminalKind::AgentExited
-                })
-                .min_by_key(|r| (r.execution_generation, r.ordinal))
-                .cloned()
+            store.legacy_review(id.clone()).await?
         } else {
             None
         };

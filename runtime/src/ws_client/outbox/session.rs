@@ -246,6 +246,23 @@ impl DurableSignalOutbox {
     }
 }
 
+impl ExitedIndex {
+    fn legacy_reviews(&self, id: &str) -> impl Iterator<Item = &ExitedAgentRecord> {
+        self.by_agent
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.records.get(key))
+            .filter(|r| {
+                r.keep_worktree
+                    && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
+                    && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
+                    && r.worktree_disposition == ExitedAgentDisposition::Retained
+                    && r.terminal_kind == ExitedAgentTerminalKind::AgentExited
+            })
+    }
+}
+
 impl DurableSignalStore {
     pub(crate) async fn begin_session_execution(&self, key: SessionExecutionKey) -> io::Result<()> {
         self.writer
@@ -287,6 +304,23 @@ impl DurableSignalStore {
             })
             .await
             .map_err(|_| redacted_error("session attempt journal unavailable"))?
+    }
+
+    /// Consult the writer's index: cleanup can retire a legacy park before
+    /// the successor ACK reaches the engine's exit cache.
+    pub(crate) async fn legacy_review(
+        &self,
+        agent: String,
+    ) -> io::Result<Option<ExitedAgentRecord>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .legacy_reviews(&agent)
+                    .min_by_key(|r| (r.execution_generation, r.ordinal))
+                    .cloned()
+            })
+            .await
+            .map_err(|_| redacted_error("legacy review lookup failed"))
     }
 
     pub(crate) async fn review_proof(&self, agent: String) -> io::Result<Option<ReviewProof>> {
@@ -348,6 +382,27 @@ impl DurableSignalStore {
                     return Ok(());
                 };
                 if agent.review.as_ref() == Some(&proof) {
+                    // Discard can finish before the successor ACK. Settle the
+                    // adopted park first, while replay still has the proof.
+                    let legacy_bare = DurableRelativePath {
+                        target_device: 0,
+                        target_inode: 0,
+                        ..proof.bare
+                    };
+                    let parks: Vec<_> = o
+                        .exited
+                        .legacy_reviews(&agent.attempt.agent_id)
+                        .filter(|r| {
+                            r.worktree.as_ref() == Some(&proof.workspace)
+                                && r.bare_repo.as_ref() == Some(&legacy_bare)
+                        })
+                        .cloned()
+                        .collect();
+                    for mut park in parks {
+                        park.keep_worktree = false;
+                        park.worktree_disposition = ExitedAgentDisposition::Cleaned;
+                        o.update_exited_agent(park)?;
+                    }
                     agent.review = None;
                     o.write_session_entry(Entry::Agent(agent))?;
                 }

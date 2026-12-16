@@ -4335,7 +4335,7 @@ mod tests {
         root: &std::path::Path,
         engine: Arc<RuntimeEngine>,
         durable: Arc<DurableSignalStore>,
-    ) -> impl Sized {
+    ) -> (impl Sized, Arc<tokio::sync::Mutex<()>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let broker = test_kbs::FakeKbs::default();
         let (shutdown, client) =
@@ -4359,12 +4359,15 @@ mod tests {
             drop(worker);
         }));
         let mut socket = test_kbs::accept_from(&listener, &broker).await;
+        let ack_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let send_gate = ack_gate.clone();
         let peer = SessionWorkerTask(tokio::spawn(async move {
             while let Some(frame) = socket.next().await {
                 match frame.unwrap() {
                     tungstenite::Message::Text(text) => {
                         let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                         if let Some(id) = frame["signalId"].as_str() {
+                            let _send = send_gate.lock().await;
                             let ack = serde_json::json!({
                                 "v":wire::PROTOCOL_VERSION, "kind":"signalAck", "signalId":id
                             });
@@ -4381,7 +4384,7 @@ mod tests {
                 }
             }
         }));
-        (shutdown, session, peer)
+        ((shutdown, session, peer), ack_gate)
     }
 
     async fn exit_ack_cleanup_fixture(

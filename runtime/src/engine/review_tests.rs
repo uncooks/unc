@@ -27,6 +27,7 @@ enum Attempt {
     LaunchFailure,
     FetchFailure,
     StopBeforeCreation,
+    DiscardAfterVerification,
     KeepDuringToolchains,
     DiscardDuringToolchains,
     StopBeforeLaunch,
@@ -73,7 +74,7 @@ impl Fixture {
         *git = Some(config);
         let gate = Gate(Arc::default());
         match kind {
-            StopBeforeCreation => {
+            StopBeforeCreation | DiscardAfterVerification => {
                 *self.engine.spawn_git_gate.lock().unwrap() = Some(gate.0.clone())
             }
             StopBeforeLaunch => self.engine.hold_launch_for_test(gate.0.clone()),
@@ -99,17 +100,36 @@ impl Fixture {
         } else {
             self.engine.handle_command(command).await.unwrap();
         }
-        if matches!(kind, StopBeforeCreation | StopBeforeLaunch) {
+        if matches!(
+            kind,
+            StopBeforeCreation | StopBeforeLaunch | DiscardAfterVerification
+        ) {
             while gate.0.entered() == 0 {
                 tokio::task::yield_now().await;
             }
+            if kind == DiscardAfterVerification {
+                assert_eq!(
+                    self.proof().await.workspace.target_inode,
+                    fs::metadata(&self.path).unwrap().ino()
+                );
+                assert!(self
+                    .store
+                    .session_execution(self.id.0.clone())
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
             let cancel = self.engine.spawning.read().await[&self.id].cancel.clone();
-            let (stop, ()) = tokio::join!(self.engine.handle_command(self.stop(n, true)), async {
-                while !cancel.load(Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
+            let (stop, ()) = tokio::join!(
+                self.engine
+                    .handle_command(self.stop(n, kind != DiscardAfterVerification)),
+                async {
+                    while !cancel.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    gate.0.release();
                 }
-                gate.0.release();
-            });
+            );
             stop.unwrap();
         }
         let outcome = loop {
@@ -206,11 +226,12 @@ impl Fixture {
                 StopBeforeCreation
                 | StopBeforeLaunch
                 | KeepDuringToolchains
-                | DiscardDuringToolchains,
+                | DiscardDuringToolchains
+                | DiscardAfterVerification,
             ) => {}
             _ => panic!("{n} {kind:?}: {outcome:?}"),
         }
-        if kind == DiscardDuringToolchains {
+        if matches!(kind, DiscardDuringToolchains | DiscardAfterVerification) {
             self.engine.assert_spawn_settled_for_test(&self.id).await;
             return;
         }
@@ -418,6 +439,15 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
 
 #[tokio::test]
 async fn review_legacy_fetch_refusal_retains_proof_through_socket_ack() {
+    legacy_review_transition(Attempt::FetchFailure).await;
+}
+
+#[tokio::test]
+async fn review_legacy_discard_before_socket_ack_permits_fresh_start() {
+    legacy_review_transition(Attempt::DiscardAfterVerification).await;
+}
+
+async fn legacy_review_transition(transition: Attempt) {
     let root = tempfile::tempdir().unwrap();
     let repos = root.path().join("repos");
     let origin = root.path().join("origin");
@@ -506,7 +536,8 @@ async fn review_legacy_fetch_refusal_retains_proof_through_socket_ack() {
         .install_durable_signal_store(store.clone())
         .await
         .unwrap();
-    let _peer = crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
+    let (_peer, ack_gate) =
+        crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     git(&origin, &["commit", "--allow-empty", "-m", "published"]);
     let second = git(&origin, &["rev-parse", "HEAD"]);
     let r = Fixture {
@@ -546,6 +577,49 @@ async fn review_legacy_fetch_refusal_retains_proof_through_socket_ack() {
             .await
             .unwrap()
             .is_some());
+        if transition == Attempt::DiscardAfterVerification {
+            let hold = ack_gate.lock().await;
+            r.attempt(3, &r.second, transition).await;
+            assert!(!r.path.exists());
+            assert!(r
+                .store
+                .review_proof(r.id.0.clone())
+                .await
+                .unwrap()
+                .is_none());
+            assert!(r
+                .store
+                .exited_agent((r.id.0.clone(), Some(1), Some(token)))
+                .await
+                .unwrap()
+                .is_none());
+            let stopped = (r.id.0.clone(), Some(3), Some(Uuid::from_u128(3)));
+            let pending = r
+                .store
+                .exited_agent(stopped.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!pending.phase.is_acknowledged());
+            assert_eq!(
+                pending.worktree_disposition,
+                ExitedAgentDisposition::Cleaned
+            );
+            drop(hold);
+            while r
+                .store
+                .exited_agent(stopped.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+            r.attempt(4, &r.second, Attempt::Review).await;
+            assert!(r.proof().await.installed);
+            assert!(!r.path.join("notes").exists());
+            return;
+        }
         let offline = root.path().join("offline");
         fs::rename(&origin, &offline).unwrap();
         r.attempt(3, &r.second, Attempt::FetchFailure).await;
