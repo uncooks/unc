@@ -1187,7 +1187,7 @@ test.describe("Plan region comments — select to comment", () => {
         });
         await page.route("**/api/upload", async (route) => {
           await held;
-          await route.continue();
+          await route.continue().catch(() => undefined);
         });
         try {
           const input = await openPlanRegionComment(page, "Stream rows in batches", scope);
@@ -1202,11 +1202,13 @@ test.describe("Plan region comments — select to comment", () => {
           });
           await expect(input.getByTestId("prose-upload-pending")).toBeVisible();
           await expect(send).toBeDisabled();
-          await scope.getByTestId("content-mode-changes").click();
-          await expect(scope.getByTestId("content-mode-new")).toHaveAttribute(
-            "aria-selected",
-            "true",
-          );
+          for (const mode of ["old", "changes"]) {
+            await scope.getByTestId(`content-mode-${mode}`).click();
+            await expect(scope.getByTestId("content-mode-new")).toHaveAttribute(
+              "aria-selected",
+              "true",
+            );
+          }
           switch (dismiss) {
             case "Discuss":
               await page.getByRole("button", { name: "Discuss", exact: true }).click();
@@ -1229,6 +1231,8 @@ test.describe("Plan region comments — select to comment", () => {
           }
           if (scope === drawer) {
             await expect(drawer).toBeHidden();
+            // The close pops the drawer before Next settles its URL replacement.
+            await expect(page).toHaveURL((url) => !url.searchParams.has("planId"));
             await openDrawer();
           }
           await expect(send).toBeDisabled();
