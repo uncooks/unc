@@ -1462,6 +1462,8 @@ pub struct PruneBudget {
     forced: Arc<tokio::sync::watch::Sender<bool>>,
     #[cfg(test)]
     before_deletion: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    deletion_admitted: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PruneBudget {
@@ -1472,6 +1474,8 @@ impl PruneBudget {
             forced: Arc::new(tokio::sync::watch::channel(false).0),
             #[cfg(test)]
             before_deletion: None,
+            #[cfg(test)]
+            deletion_admitted: None,
         }
     }
 
@@ -1510,17 +1514,35 @@ impl PruneBudget {
         self.forced.send_replace(true);
     }
 
-    /// Run `hook` in the chunk worker right before each deletion phase, after
-    /// the budget check that precedes it.
+    /// Run `hook` in the chunk worker as each deletion phase begins: after the
+    /// budget check that precedes the phase and before it takes the clone's
+    /// fence, so the hook can register a spawn.
     #[cfg(test)]
     pub fn before_deletion(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.before_deletion = Some(Arc::new(hook));
         self
     }
 
+    /// Run `hook` in the chunk worker when a deletion is admitted: after the
+    /// last budget check passed, with the clone's fence held, right before
+    /// `update-ref` starts. A spawn registration from the hook would wait for
+    /// the fence forever.
+    #[cfg(test)]
+    pub fn on_deletion_admitted(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.deletion_admitted = Some(Arc::new(hook));
+        self
+    }
+
     fn entering_deletion(&self) {
         #[cfg(test)]
         if let Some(hook) = &self.before_deletion {
+            hook();
+        }
+    }
+
+    fn admitting_deletion(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.deletion_admitted {
             hook();
         }
     }
@@ -1545,7 +1567,7 @@ pub struct PruneChunk {
 pub enum PruneSkip {
     /// A safety rule holds for the whole clone.
     Rule(String),
-    /// The command's budget ran out before the deletion phase.
+    /// The command's budget ran out before a deletion started.
     Budget,
 }
 
@@ -1790,6 +1812,11 @@ fn default_tracking_oid(bare: &Path, refs: &[ListedRef]) -> Result<String, Prune
 /// running or recent spawn used it. Symbolic refs, tags and remote-tracking
 /// refs are never touched. Every deletion carries its old value, and the
 /// chunk's deletions are one transaction.
+///
+/// The reads run inside `budget`. The transaction starts only while budget
+/// remains, checked last with the fence held, and then runs under its own
+/// [`LOCAL_GIT_TIMEOUT`]; a chunk whose budget ran out before that deletes
+/// nothing and returns [`PruneSkip::Budget`].
 pub fn prune_branches_chunk(
     bare: &Path,
     keep: &HashSet<String>,
@@ -1893,6 +1920,12 @@ pub fn prune_branches_chunk(
         .iter()
         .map(|(name, oid)| format!("delete refs/heads/{name} {oid}\n"))
         .collect();
+    // Waiting for the fence and re-reading the holds can outlast the budget;
+    // a deletion starts only inside it. Returning drops the fence.
+    if budget.spent() {
+        return Err(PruneSkip::Budget);
+    }
+    budget.admitting_deletion();
     // The full local timeout, whatever is left of the budget: a deletion that
     // has started is not cut short.
     match prune_git(
@@ -2888,8 +2921,9 @@ mod tests {
             base: repo.base.clone(),
             tip: repo.tip.clone(),
         };
-        // Still merged, but no longer the value the chunk read.
-        let budget = full_budget().before_deletion(move || mover.branch("b", &mover.tip));
+        // Still merged, but no longer the value the chunk read: the branch
+        // moves after the chunk's last read, as its deletion is admitted.
+        let budget = full_budget().on_deletion_admitted(move || mover.branch("b", &mover.tip));
         let spawned = SpawnedBranches::default();
 
         let first = prune_branches_chunk(
@@ -2987,6 +3021,69 @@ mod tests {
 
         assert_eq!(result, Err(PruneSkip::Budget));
         assert!(repo.has_branch("done"));
+    }
+
+    #[test]
+    fn budget_spent_before_deletion_admission_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        let spawned = SpawnedBranches::default();
+        let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The budget runs out after the read-only work, before the deletion
+        // phase takes the fence and re-reads the holds.
+        let budget = full_budget();
+        let budget = budget
+            .clone()
+            .before_deletion(move || budget.force_expiry())
+            .on_deletion_admitted({
+                let admitted = admitted.clone();
+                move || {
+                    admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &spawned,
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        );
+
+        assert_eq!(result, Err(PruneSkip::Budget));
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(repo.has_branch("done"));
+        assert!(
+            spawned.fence("repo").try_write().is_ok(),
+            "the chunk released the fence"
+        );
+    }
+
+    #[test]
+    fn budget_spent_after_deletion_admission_lets_the_deletion_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = PruneRepo::init(&dir.path().join("repo.git"));
+        repo.branch("done", &repo.base);
+        let budget = full_budget();
+        let budget = budget
+            .clone()
+            .on_deletion_admitted(move || budget.force_expiry());
+
+        let result = prune_branches_chunk(
+            &repo.bare,
+            &HashSet::new(),
+            &SpawnedBranches::default(),
+            &HashSet::new(),
+            &budget,
+            PRUNE_BRANCHES_CHUNK,
+        )
+        .unwrap();
+
+        assert!(budget.spent());
+        assert_eq!(result, deleted(1));
+        assert!(!repo.has_branch("done"));
     }
 
     #[test]

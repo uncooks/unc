@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expiry_during_a_running_chunk_accounts_it_and_starts_no_other() {
+    async fn expiry_after_deletion_admission_accounts_the_chunk_and_starts_no_other() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let repos = tempfile::tempdir().unwrap();
         let engine = engine_in(repos.path());
@@ -475,7 +475,7 @@ mod tests {
         repo.branch("b", &repo.base);
         let gate = Arc::new(DelayGate::default());
         let _release = ReleaseGateOnDrop(gate.clone());
-        let budget = PruneBudget::new(repo::PRUNE_BRANCHES_BUDGET).before_deletion({
+        let budget = PruneBudget::new(repo::PRUNE_BRANCHES_BUDGET).on_deletion_admitted({
             let gate = gate.clone();
             move || gate.wait()
         });
@@ -494,6 +494,49 @@ mod tests {
         );
         assert_eq!(gate.entered(), 1, "no second chunk started");
         assert!(!repo.has_branch("a"));
+        assert!(repo.has_branch("b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_before_deletion_admission_deletes_nothing_and_skips_the_repo() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let repos = tempfile::tempdir().unwrap();
+        let engine = engine_in(repos.path());
+        let repo = clone_of(&engine, "https://example.com/org/a.git");
+        repo.branch("a", &repo.base);
+        repo.branch("b", &repo.base);
+        let gate = Arc::new(DelayGate::default());
+        let _release = ReleaseGateOnDrop(gate.clone());
+        let admitted = Arc::new(AtomicUsize::new(0));
+        // The chunk's reads are done and its deletion phase has not taken the
+        // fence when the budget runs out.
+        let budget = PruneBudget::new(repo::PRUNE_BRANCHES_BUDGET)
+            .before_deletion({
+                let gate = gate.clone();
+                move || gate.wait()
+            })
+            .on_deletion_admitted({
+                let admitted = admitted.clone();
+                move || {
+                    admitted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        let mut events = install(&engine, &budget, 1);
+
+        let run = start(&engine, prune_command(&[]));
+        gate.wait_for_entries(1).await;
+        budget.force_expiry();
+        reached(&mut events, "awaiting_running_job").await;
+        gate.release();
+        let value = run.await.unwrap().unwrap().unwrap();
+
+        assert_eq!(
+            value,
+            json!({ "deleted": 0, "failed": 0, "reposSkipped": 1 })
+        );
+        assert_eq!(gate.entered(), 1, "no second chunk started");
+        assert_eq!(admitted.load(Ordering::SeqCst), 0, "no deletion admitted");
+        assert!(repo.has_branch("a"));
         assert!(repo.has_branch("b"));
     }
 
