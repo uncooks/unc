@@ -2549,9 +2549,9 @@ describePostgres("remote webhook transport", () => {
           status: "settled",
           decision: "followup",
         });
-        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
-          { taskId: null, winningContent: { text: expect.stringContaining("amended checklist") } },
-        ]);
+        const stagedSlots = await first.db.select().from(integrationSubjects);
+        expect(stagedSlots).toMatchObject([{ taskId: null }]);
+        expect(stagedSlots[0]?.winningContent?.text).toContain("amended checklist");
 
         if (when === "before projection") await disconnect(b.ref);
         let applications = 0;
@@ -2576,8 +2576,8 @@ describePostgres("remote webhook transport", () => {
         expect(slot).toMatchObject({
           taskId: task.id,
           canonicalDeliveryId: original.id,
-          winningContent: { text: expect.stringContaining("original checklist") },
         });
+        expect(slot?.winningContent?.text).toContain("original checklist");
         expect(await aliases()).toMatchObject([
           { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
         ]);
