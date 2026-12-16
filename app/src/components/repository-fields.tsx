@@ -481,7 +481,7 @@ export function RepositoryCoverageStatus({
   const openIntegrations = onOpenIntegrations ? (
     <button
       type="button"
-      className="btn btn-ghost -ml-2 self-start"
+      className="btn btn-ghost self-start"
       data-testid={`${testId}-open-integrations`}
       onClick={onOpenIntegrations}
     >
@@ -494,7 +494,7 @@ export function RepositoryCoverageStatus({
         <p className="text-destructive">Couldn&apos;t check which integration covers it.</p>
         <button
           type="button"
-          className="btn btn-ghost -ml-2 self-start"
+          className="btn btn-ghost self-start"
           data-testid={`${testId}-retry`}
           onClick={coverage.retry}
         >

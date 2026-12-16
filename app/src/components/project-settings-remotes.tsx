@@ -144,6 +144,9 @@ function useOpenIntegrations(accountSlug: string) {
  * attached count: none offers Attach, one keeps the single-repository rows,
  * and several list each remote with its own actions.
  */
+/** Rows whose control is text and buttons stack on a narrow screen, as field rows do. */
+const STACK_NARROW = "max-sm:flex-col max-sm:items-stretch max-sm:gap-1.5";
+
 export function ProjectRemotesSection({ project }: { project: RemotesProject }) {
   const owner = { accountId: project.accountId, projectId: project.id };
   const remotes = useProjectRemotes(owner);
@@ -216,7 +219,11 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
     const remote = single;
     body = (
       <>
-        <SettingsRow label="Repository URL" data-testid="project-remote-single">
+        <SettingsRow
+          label="Repository URL"
+          className={STACK_NARROW}
+          data-testid="project-remote-single"
+        >
           <span className="flex min-w-0 items-center gap-2">
             <span className="min-w-0 break-all text-14 text-t2" data-testid="project-remote-url">
               {remote.repoUrl}
@@ -381,9 +388,11 @@ function RemoteListRow({
         </span>
       }
       description={<span className="break-all">{remoteSummary(remote)}</span>}
+      className={STACK_NARROW}
       data-testid={`project-remote-row-${remote.name}`}
     >
-      <span className="flex flex-wrap items-center gap-2">
+      {/* The summary wraps, never the actions. */}
+      <span className="flex shrink-0 flex-wrap items-center gap-2">
         {onManage && !remote.isDefault ? (
           <button
             type="button"
@@ -513,7 +522,7 @@ function ManageRemoteSubview({
   if (!remotes.view || !remote) return <SettingsLoading />;
   return (
     <div className="settings-col flex flex-col" data-testid="project-remote-manage">
-      <SettingsRow label="Repository URL">
+      <SettingsRow label="Repository URL" className={STACK_NARROW}>
         <span className="min-w-0 break-all text-14 text-t2">{remote.repoUrl}</span>
       </SettingsRow>
       <RemoteBranchRow

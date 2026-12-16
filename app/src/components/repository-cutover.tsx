@@ -63,7 +63,7 @@ export function RemoteFormFailureNotice({
       {failure.kind === "access" && onOpenIntegrations ? (
         <button
           type="button"
-          className="btn btn-ghost -ml-2"
+          className="btn btn-ghost"
           data-testid={`${testId}-open-integrations`}
           onClick={onOpenIntegrations}
         >
