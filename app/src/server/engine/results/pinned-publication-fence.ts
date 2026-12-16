@@ -713,6 +713,8 @@ export async function validatePinnedCall(
         live.mode !== "publish" ||
         !live.automation ||
         !live.actor ||
+        !("pushRequestId" in o) ||
+        row?.prEvidence?.firstPushId !== o.pushRequestId ||
         !call.reviewLinkId ||
         !request ||
         op.number !== request.number

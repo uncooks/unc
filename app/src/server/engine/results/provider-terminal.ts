@@ -162,6 +162,7 @@ interface ProviderTerminalIngressOptions {
   /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
   assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
   archiveTaskPin?: {
+    afterClose?: (tx: Tx) => Promise<void>;
     memberCommandId?: string;
     request?: import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"];
     repository: PinnedExecutionRepository;
@@ -927,6 +928,7 @@ export async function ingestInTransaction(
           providerOccurredAt: new Date(payload.occurredAt),
         });
   if (!closed) throw new McpToolError("provider terminal lifecycle owner could not be claimed");
+  await archive?.afterClose?.(tx);
   const [terminalEvent] = await tx
     .select({ id: events.id })
     .from(events)

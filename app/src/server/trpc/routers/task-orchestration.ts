@@ -3,7 +3,10 @@ import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { pinnedKey, PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { linkedRequestNumber } from "@/server/engine/results/linked-request";
-import { settleJournalProof } from "@/server/engine/results/pr-operation-ledger";
+import {
+  releasePinnedAttempt,
+  settleJournalProof,
+} from "@/server/engine/results/pr-operation-ledger";
 import {
   preparePinnedFence,
   lockPinnedBranch,
@@ -2322,6 +2325,27 @@ export const taskOrchestrationRouter = router({
                 archiveTaskPin: {
                   repository: selected,
                   assertRequestEvidence,
+                  // Explicit Archive holds the revalidated task, branch and journal locks
+                  // through close. A later branch can have a reservation but no send.
+                  afterClose: async (tx) => {
+                    for (const row of journal) {
+                      const ev = row.prEvidence;
+                      if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent)
+                        continue;
+                      if (
+                        !ev ||
+                        ev.projectId !== selected.ref.projectId ||
+                        row.accountId !== selected.ref.accountId ||
+                        row.provider !== selected.verifiedOwner.provider ||
+                        row.repoId !== selected.verifiedOwner.repositoryId ||
+                        row.host !== new URL(selected.repoUrl).host ||
+                        ev.repoUrl !== selected.savedUrl ||
+                        row.target !== ev.headBranch ||
+                        !(await releasePinnedAttempt(tx, row.id, "reserved"))
+                      )
+                        throw archiveRepositoryChanged();
+                    }
+                  },
                   ...(verification.fence
                     ? {
                         request: {

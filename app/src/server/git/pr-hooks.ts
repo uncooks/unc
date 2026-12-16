@@ -1,5 +1,6 @@
 import {
   lockPinnedPublication,
+  operationForCall,
   type PinnedFence,
 } from "@/server/engine/results/pinned-publication-fence";
 import { pinnedAction } from "@/server/engine/results/pinned-request";
@@ -167,6 +168,26 @@ export async function onPinnedRequestReady(
     const link = await db.transaction(async (tx) => {
       const live = await lockPinnedPublication(tx, f);
       if (!live.automation || !live.actor || live.mode !== "publish") return null;
+      const op = await operationForCall(tx, f.anchor, f.owner, operationId);
+      if (
+        !("pushRequestId" in f.owner) ||
+        op.prEvidence?.firstPushId !== f.owner.pushRequestId ||
+        op.prEvidence.request?.number !== number
+      )
+        return null;
+      // The locked operation serializes claims across relinks and different actors.
+      const [claimed] = await tx
+        .select({ linkId: gitReviewRequests.linkId })
+        .from(gitReviewRequests)
+        .where(
+          and(
+            eq(gitReviewRequests.projectId, f.owner.projectId),
+            eq(gitReviewRequests.repoUrl, f.anchor.repoUrl),
+            eq(gitReviewRequests.prNumber, number),
+          ),
+        )
+        .limit(1);
+      if (claimed) return null;
       const actor = await findLinkedForgeActor(
         tx,
         {

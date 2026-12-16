@@ -5452,6 +5452,15 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "linked-other"],
     ["github", "member"],
     ["gitlab", "member"],
+    ["gitlab", "legacy-next"],
+    ["github", "rollover-possible"],
+    ["gitlab", "rollover-possible"],
+    ["github", "rollover-archive"],
+    ["gitlab", "rollover-archive"],
+    ["github", "review-unlinked"],
+    ["gitlab", "review-unlinked"],
+    ["github", "review-refresh"],
+    ["gitlab", "review-refresh"],
     ["github", "rollover-only"],
     ["gitlab", "rollover-only"],
     ["github", "rollover-scalar"],
@@ -5533,11 +5542,14 @@ describePostgres("account Git PAT authority races", () => {
       const inspections: string[] = [];
       const rollover = scenario.startsWith("rollover-"),
         scalar = scenario === "rollover-scalar";
+      const adopt = scenario === "legacy-next";
+      const reviews = scenario === "rollover-only" || scenario.startsWith("review-");
       const linkedBlock = scenario === "linked-create-block";
       const portRetry = scenario === "retry-443" || scenario === "retry-80";
       const port =
         scenario === "retry-80" ||
         scenario === "http-ack" ||
+        adopt ||
         (!gh && (scenario === "terminal" || scenario === "journal-adopt"));
       const repoUrl = gh
         ? REPO
@@ -5944,6 +5956,61 @@ describePostgres("account Git PAT authority races", () => {
           updatedAt: "2024-01-01T00:00:00Z",
           author: { login: "unc", bot: true },
         };
+        const reviewCalls: { number: number; login: string }[] = [];
+        const secondUser = "second-pusher";
+        if (reviews) {
+          const { anchor } = await preparePinnedFence(db, input);
+          const { encryptGitlabInstanceSecret } = await import("@/server/app-secrets");
+          const { credentialAccounts } = await import("@/server/db/schema");
+          await db
+            .insert(users)
+            .values({ id: secondUser, email: "second@fixtures.test", name: "Second" });
+          await db.insert(members).values({
+            id: randomUUID(),
+            organizationId: accountId,
+            userId: secondUser,
+            role: "member",
+            createdAt: new Date(),
+          });
+          if (!gh)
+            await db.insert(accountIntegrations).values({
+              id: "linked-host",
+              accountId,
+              provider: "gitlab_instance",
+              displayName: "Linked",
+              externalId: repository.host,
+              config: {
+                applicationId: "app",
+                clientSecretCiphertext: encryptGitlabInstanceSecret("linked-host", "fixture"),
+              },
+            });
+          await db.insert(credentialAccounts).values(
+            [actorUserId, secondUser]
+              .map((userId, i) => ({
+                id: randomUUID(),
+                userId,
+                providerId: gh ? "github" : "gitlab:linked-host",
+                accountId: String(123 + i),
+                forgeLogin: i ? "second" : "first",
+              }))
+              .filter((row) => scenario !== "review-unlinked" || row.userId === secondUser),
+          );
+          await db
+            .update(projectGitRemotes)
+            .set({
+              forgeAutomation: {
+                provider,
+                host: repository.host,
+                repositoryId: "41",
+                connectionKey: anchor.kind + ":" + anchor.integrationId,
+                runtimeId,
+                runAsUserId: actorUserId,
+                implementWorkflowId: "implement",
+                converseWorkflowId: "converse",
+              },
+            })
+            .where(eq(projectGitRemotes.id, b.id));
+        }
         let body = "",
           posts = 0,
           truncated = false,
@@ -6251,7 +6318,9 @@ describePostgres("account Git PAT authority races", () => {
                 };
               if (
                 scenario === "cleanup-late" ||
-                rollover ||
+                reviews ||
+                adopt ||
+                (rollover && !(scenario === "rollover-possible" && status.number === 4)) ||
                 scenario === "member" ||
                 scenario === "reached-release" ||
                 scenario === "reached-blocked" ||
@@ -6301,6 +6370,9 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 },
               };
+            case "request_reviewers":
+              reviewCalls.push({ number: op.number, login: op.login });
+              return { ...ack, result: { ok: true, value: null } };
             case "updatePullRequest":
               expect(op).toMatchObject({ number: 3, state: "closed", expectedRepositoryId: "41" });
               closes++;
@@ -6511,6 +6583,118 @@ describePostgres("account Git PAT authority races", () => {
           expect(frames).toBe(before);
           expect(await landings()).toEqual(pushes);
         }
+        if (scenario.startsWith("review-")) {
+          const expected = scenario === "review-unlinked" ? [] : [{ number: 3, login: "first" }];
+          expect(await publish()).toMatchObject({ kind: "ready" });
+          expect(await publish()).toMatchObject({ kind: "ready" });
+          expect(reviewCalls).toEqual(expected);
+          const [original] = await db
+            .select()
+            .from(gitPushRequests)
+            .where(eq(gitPushRequests.id, source.pushRequestId));
+          if (!original?.completedAt) throw new Error("Missing first landing");
+          const next = { ...source, pushRequestId: randomUUID(), headSha: "b".repeat(40) };
+          status.headSha = next.headSha;
+          await db.insert(gitPushRequests).values({
+            ...original,
+            id: next.pushRequestId,
+            origin: "manual",
+            actorUserId: secondUser,
+            ownerEffectId: null,
+            headSha: next.headSha,
+            completedAt: new Date(original.completedAt.getTime() + 1),
+          });
+          const refresh = () =>
+            continuePinnedPublication(db, { ...next, producer: { kind: "push", effect: null } });
+          expect(await refresh()).toMatchObject({ kind: "ready" });
+          expect(await refresh()).toMatchObject({ kind: "ready" });
+          expect(
+            await db
+              .select()
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr"))),
+          ).toMatchObject([{ prNumber: 3, refData: { headSha: next.headSha } }]);
+          expect(reviewCalls).toEqual(expected);
+          expect(posts).toBe(1);
+          return;
+        }
+        const settleEffects = () =>
+          writer.query(
+            "update task_effects set state='succeeded',lease_token=null,lease_expires_at=null where task_id=$1",
+            [taskId],
+          );
+        const drainMatchedReceipts = async () => {
+          await writer.query(
+            "update result_member_merge_commands set provider_dispatch_lease_until=null where task_id=$1 and state='committed'",
+            [taskId],
+          );
+          await writer.query(
+            "update provider_event_receipts set repair_due_at=null where task_id=$1 and resolution='matched'",
+            [taskId],
+          );
+        };
+        const clearResources = async () => {
+          await writer.query("update agents set worktree_path='',pid=null where task_id=$1", [
+            taskId,
+          ]);
+          await clearHookWork();
+        };
+        async function clearHookWork() {
+          await db
+            .delete(projectHookReconciles)
+            .where(eq(projectHookReconciles.projectId, projectId));
+          await writer.query("delete from project_webhook_reconciles where project_id=$1", [
+            projectId,
+          ]);
+        }
+        const removal = () =>
+          writer.db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, accountId);
+            const settings = await lockRemoteSettings(tx, { projectId, accountId });
+            const row = settings.rows.find((row) => row.id === b.id);
+            if (!row) throw new Error("Missing attachment");
+            return removalBlockers(tx, settings, row);
+          });
+        const mature = async () => {
+          const { runTaskDataRetention } =
+            await import("@/server/engine/retention/task-data-retention");
+          const token = randomUUID();
+          await db
+            .update(tasks)
+            .set({
+              taskDataRetentionClaimToken: token,
+              taskDataRetentionClaimUntil: new Date(Date.now() + 90000),
+            })
+            .where(eq(tasks.id, taskId));
+          return runTaskDataRetention(db, {
+            id: taskId,
+            projectId,
+            taskDataRetentionClaimToken: token,
+          });
+        };
+        const retire = async () => {
+          await settleEffects();
+          const remove = async () => {
+            expect(await removal()).toEqual([]);
+            const api = settingsCaller(db, actorUserId);
+            const version = (await api.get({ accountId, projectId })).version;
+            await api.remove({ accountId, projectId, remoteId: b.id, version });
+          };
+          // Successful tasks retain their attachment until retention deletes the task.
+          const success = scenario === "rollover-archive";
+          if (!success) await remove();
+          await writer.query(
+            "update agents set state='unknown',runtime_id=null,turn_incarnation_id=null,session_id=null where task_id=$1",
+            [taskId],
+          );
+          await writer.query(
+            "update task_effects set provider_dispatch_lease_until=null where task_id=$1",
+            [taskId],
+          );
+          expect(await mature()).toBeNull();
+          expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toHaveLength(0);
+          if (success) await remove();
+        };
         if (scenario.startsWith("cleanup-")) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const unsent = scenario === "cleanup-unsent";
@@ -6532,11 +6716,6 @@ describePostgres("account Git PAT authority races", () => {
               .select()
               .from(taskEffects)
               .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "pr_close")));
-          const settleEffects = () =>
-            writer.query(
-              "update task_effects set state='succeeded',lease_token=null,lease_expires_at=null where task_id=$1",
-              [taskId],
-            );
           await writer.query("update tasks set base_branch='stable/v2' where id=$1", [taskId]);
           await cycle(1);
           const [stale] = await cleanup();
@@ -6565,40 +6744,7 @@ describePostgres("account Git PAT authority races", () => {
           await writer.query("update task_results set state='cancelled' where task_id=$1", [
             taskId,
           ]);
-          await writer.query("update agents set worktree_path='',pid=null where task_id=$1", [
-            taskId,
-          ]);
-          await db
-            .delete(projectHookReconciles)
-            .where(eq(projectHookReconciles.projectId, projectId));
-          await writer.query("delete from project_webhook_reconciles where project_id=$1", [
-            projectId,
-          ]);
-          const removal = () =>
-            writer.db.transaction(async (tx) => {
-              await lockRemoteCoverage(tx, accountId);
-              const settings = await lockRemoteSettings(tx, { projectId, accountId });
-              const row = settings.rows.find((row) => row.id === b.id);
-              if (!row) throw new Error("Missing attachment");
-              return removalBlockers(tx, settings, row);
-            });
-          const { runTaskDataRetention } =
-            await import("@/server/engine/retention/task-data-retention");
-          const mature = async () => {
-            const token = randomUUID();
-            await db
-              .update(tasks)
-              .set({
-                taskDataRetentionClaimToken: token,
-                taskDataRetentionClaimUntil: new Date(Date.now() + 90000),
-              })
-              .where(eq(tasks.id, taskId));
-            return runTaskDataRetention(db, {
-              id: taskId,
-              projectId,
-              taskDataRetentionClaimToken: token,
-            });
-          };
+          await clearResources();
           const blocked = async () => {
             expect((await removal()).join(" ")).toContain("pending PR operation");
             expect(await mature()).toMatchObject({ retryable: "provider_receipt_work_pending" });
@@ -6642,21 +6788,7 @@ describePostgres("account Git PAT authority races", () => {
           }
           expect(posts).toBe(unsent ? 0 : 1);
           expect(closes).toBe(unsent ? 0 : 1);
-          await settleEffects();
-          expect(await removal()).toEqual([]);
-          const api = settingsCaller(db, actorUserId);
-          const version = (await api.get({ accountId, projectId })).version;
-          await api.remove({ accountId, projectId, remoteId: b.id, version });
-          await writer.query(
-            "update agents set state='unknown',runtime_id=null,turn_incarnation_id=null,session_id=null where task_id=$1",
-            [taskId],
-          );
-          await writer.query(
-            "update task_effects set provider_dispatch_lease_until=null where task_id=$1",
-            [taskId],
-          );
-          expect(await mature()).toBeNull();
-          expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toHaveLength(0);
+          await retire();
           return;
         }
         if (scenario.startsWith("archive-")) {
@@ -7611,6 +7743,7 @@ describePostgres("account Git PAT authority races", () => {
               const next = { resultId: randomUUID(), attemptId: randomUUID() },
                 head = "c".repeat(40);
               const second = { ...cmd, ...next, commandId: ulid() };
+              const mergedX = { ...status };
               Object.assign(status, {
                 headBranch: branch,
                 headSha: head,
@@ -7701,6 +7834,61 @@ describePostgres("account Git PAT authority races", () => {
                   effect: { id: published.id, leaseToken: published.leaseToken },
                 },
               });
+              if (scenario === "rollover-archive" || scenario === "rollover-possible") {
+                const possible = scenario === "rollover-possible";
+                if (possible) {
+                  await run(published);
+                  available = false;
+                } else {
+                  expect(
+                    await db.transaction((tx) => pinnedEvidence(tx, nextFence, "reserve")),
+                  ).toMatchObject({ kind: "create" });
+                }
+                const reservation = (await journal()).find((row) => row.target === branch);
+                if (!reservation) throw new Error("Missing rollover reservation");
+                expect(reservation.ownerKey).toBe(
+                  "pinned-pr-v1:" + (possible ? "possible" : "reserved") + ":" + reservation.id,
+                );
+                await clearHookWork();
+                await drainMatchedReceipts();
+                expect((await removal()).join(" ")).toContain("pending PR operation");
+                Object.assign(status, mergedX);
+                const cmd = {
+                  projectId,
+                  id: taskId,
+                  ...(await abandonActionCredentials(db, taskId)),
+                };
+                if (possible) {
+                  await expect(caller.updateStatus(cmd)).rejects.toMatchObject({
+                    code: "PRECONDITION_FAILED",
+                  });
+                  expect((await journal()).find((row) => row.id === reservation.id)).toEqual(
+                    reservation,
+                  );
+                  expect((await removal()).join(" ")).toContain("pending PR operation");
+                  expect(posts).toBe(2);
+                  return;
+                }
+                const closed = await caller.updateStatus(cmd);
+                expect(closed).toMatchObject({ outcome: "success" });
+                expect(await caller.updateStatus(cmd)).toEqual(closed);
+                expect(
+                  (await journal()).find((row) => row.id === reservation.id)?.prEvidence,
+                ).toMatchObject({ knownUnsent: true });
+                expect((await journal()).find((row) => row.id === firstRequest.id)).toEqual(
+                  firstRequest,
+                );
+                expect(posts).toBe(1);
+                expect(closes).toBe(0);
+                await writer.query(
+                  "update task_states set finished_at='2025-01-01',phase_changed_at='2025-01-01' where task_id=$1",
+                  [taskId],
+                );
+                await drainMatchedReceipts();
+                await clearResources();
+                await retire();
+                return;
+              }
               // A possible send on the old branch is not completed history.
               await expect(
                 db.transaction(async (tx) => {
@@ -7724,6 +7912,11 @@ describePostgres("account Git PAT authority races", () => {
               await submit(second);
               expect(posts).toBe(2);
               expect(merges).toBe(2);
+              if (reviews)
+                expect(reviewCalls).toEqual([
+                  { number: 3, login: "first" },
+                  { number: 4, login: "first" },
+                ]);
               expect(
                 await writer.query("select state from result_attempts where task_id=$1", [taskId]),
               ).toEqual([{ state: "accepted" }, { state: "accepted" }]);
@@ -7935,7 +8128,7 @@ describePostgres("account Git PAT authority races", () => {
             })
             .returning();
         }
-        if (scenario === "journal-adopt") {
+        if (scenario === "journal-adopt" || adopt) {
           await db
             .update(projects)
             .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
@@ -8014,6 +8207,78 @@ describePostgres("account Git PAT authority races", () => {
                 .from(events)
                 .where(and(eq(events.taskId, taskId), eq(events.eventType, "ArtifactCreated"))),
             ).toHaveLength(0);
+          }
+          if (adopt) {
+            // Resume on the replacement branch from a retained landing; a logical
+            // HTTP attachment is not authority for a new transport reservation.
+            const [landing] = await db
+              .select()
+              .from(gitPushRequests)
+              .where(eq(gitPushRequests.id, source.pushRequestId));
+            if (!landing?.completedAt || !staged) throw new Error("Missing adopted landing");
+            const next = {
+              ...source,
+              pushRequestId: randomUUID(),
+              headBranch: "work-next",
+              headSha: "c".repeat(40),
+              executionGeneration: agent.executionGeneration + 1,
+              producer: { kind: "push" as const, effect: null },
+            };
+            await db
+              .update(agents)
+              .set({
+                branchName: next.headBranch,
+                executionGeneration: next.executionGeneration,
+                turnIncarnationId: randomUUID(),
+              })
+              .where(eq(agents.id, coord));
+            await db.insert(gitPushRequests).values({
+              ...landing,
+              id: next.pushRequestId,
+              branch: next.headBranch,
+              headSha: next.headSha,
+              origin: "manual",
+              actorUserId,
+              ownerEffectId: null,
+              completedAt: new Date(),
+            });
+            Object.assign(status, {
+              headBranch: next.headBranch,
+              headSha: next.headSha,
+              id: "501",
+              number: 4,
+              webUrl: transport + "/-/merge_requests/4",
+            });
+            // The staged adoption cannot by itself authorize an omitted-port stamp.
+            const nextFence = await preparePinnedFence(db, next);
+            await expect(
+              db.transaction(async (tx) => {
+                await tx.delete(forgeSelfOperations).where(eq(forgeSelfOperations.id, legacy.id));
+                expect(await pinnedEvidence(tx, nextFence)).toMatchObject({ kind: "blocked" });
+                throw new Error("restore legacy witness");
+              }),
+            ).rejects.toThrow("restore legacy witness");
+            for (let i = 0; i < 2; i++)
+              expect(await continuePinnedPublication(db, next)).toMatchObject({
+                kind: "ready",
+                status: { id: "501" },
+              });
+            expect(posts).toBe(1);
+            expect(
+              await db
+                .select()
+                .from(artifacts)
+                .where(eq(artifacts.taskId, taskId))
+                .orderBy(artifacts.prNumber),
+            ).toMatchObject([
+              ...saved,
+              {
+                prNumber: 4,
+                refData: { headBranch: next.headBranch, repository: { host: "gitlab.example:80" } },
+              },
+            ]);
+            expect(await journal()).toContainEqual(staged);
+            return;
           }
           const unrelated = await seedLegacy("501", 4);
           const stamp = new Date();

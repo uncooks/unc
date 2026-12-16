@@ -361,7 +361,7 @@ export async function pinnedEvidence(
   }
   if ("terminal" in o || live.task.codeTarget) return blocked;
   const logicalHost = legacyGitlabHost(r.provider, r.repoUrl, r.host);
-  let legacyJournal = false;
+  const legacyBranches = new Set<string>();
   const rows = await tx
     .select()
     .from(forgeSelfOperations)
@@ -390,7 +390,7 @@ export async function pinnedEvidence(
     );
   let known: Extract<Evidence, { kind: "known" }> | undefined;
   let pending: PrOperation | undefined;
-  const history = new Map<string, RequestIdentity>();
+  const history = new Map<string, RequestIdentity & { baseBranch: string }>();
   for (const row of rows) {
     const ev = row.prEvidence;
     if (ev?.knownUnsent) continue;
@@ -408,11 +408,21 @@ export async function pinnedEvidence(
     )
       return blocked;
     const req = ev.request;
+    if (req && !staged && row.host === logicalHost) legacyBranches.add(row.target);
     // Rollover retains the previous request for cleanup. Only completed,
     // repository-proven history can be separated from this branch's ownership.
     if (row.target !== o.headBranch) {
       if (!req || !ev.completedAt || !taskRepositoryPullRequest(req, r.forgeRepoId)) return blocked;
-      history.set(row.target, req);
+      const prior = history.get(row.target);
+      if (
+        prior &&
+        (prior.baseBranch !== ev.baseBranch ||
+          prior.id !== req.id ||
+          prior.number !== req.number ||
+          prior.url !== req.url)
+      )
+        return blocked;
+      history.set(row.target, { ...req, baseBranch: ev.baseBranch });
       continue;
     }
     if (ev.baseBranch !== o.baseBranch) return blocked;
@@ -429,7 +439,6 @@ export async function pinnedEvidence(
       // Legacy evidence authorizes inspection, not staged ownership. Prefer
       // the staged UUID regardless of the order of the matching rows.
       known ??= { kind: "known", ...req };
-      if (!staged && row.host === logicalHost) legacyJournal = true;
       if (staged) {
         if (known.operationId && known.operationId !== row.id) return blocked;
         known.operationId = row.id;
@@ -454,26 +463,27 @@ export async function pinnedEvidence(
   for (const item of existing) {
     const id = item.refData.providerId;
     const branch = item.refData.headBranch;
-    const previous = typeof branch === "string" ? history.get(branch) : undefined;
-    if (
-      previous &&
-      item.taskId === o.taskId &&
-      item.projectId === o.projectId &&
-      previous.id === id &&
-      previous.number === item.prNumber &&
-      previous.url === item.prUrl &&
-      authorizesPrArtifactRepository(item, r)
-    )
-      continue;
     if (
       item.taskId !== o.taskId ||
       item.projectId !== o.projectId ||
+      typeof branch !== "string" ||
       (!authorizesPrArtifactRepository(item, r) &&
         !(
-          legacyJournal &&
           logicalHost &&
+          legacyBranches.has(branch) &&
           authorizesPrArtifactRepository(item, { ...r, host: logicalHost })
-        )) ||
+        ))
+    )
+      return blocked;
+    const previous = history.get(branch);
+    if (
+      previous &&
+      previous.id === id &&
+      previous.number === item.prNumber &&
+      previous.url === item.prUrl
+    )
+      continue;
+    if (
       item.refData.headBranch !== o.headBranch ||
       typeof id !== "string" ||
       !id ||
@@ -527,6 +537,7 @@ export async function pinnedEvidence(
       prEvidence: {
         projectId: o.projectId,
         repoUrl: r.repoUrl,
+        firstPushId: o.pushRequestId,
         cycle: o.cycle,
         headBranch: o.headBranch,
         baseBranch: o.baseBranch,
