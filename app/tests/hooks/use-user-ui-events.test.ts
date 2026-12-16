@@ -864,6 +864,93 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it.each([
+    { source: "signal", inactive: false, priorError: false },
+    { source: "signal", inactive: true, priorError: true },
+    { source: "local", inactive: false, priorError: true },
+    { source: "local", inactive: true, priorError: false },
+  ])(
+    "retires unobserved warm default branch reads: %o",
+    async ({ source, inactive, priorError }) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const branch = { projectId, branch: "release" };
+      const queryKey = getQueryKey(trpc.project.checkBranchExists, branch, "query");
+      const pinKey = getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
+        "query",
+      );
+      const a = Promise.withResolvers<boolean>();
+      const b = Promise.withResolvers<boolean>();
+      const c = Promise.withResolvers<boolean>();
+      const pin = Promise.withResolvers<boolean>();
+      const queryFn = vi
+        .fn(() => c.promise)
+        .mockReturnValueOnce(a.promise)
+        .mockReturnValueOnce(b.promise);
+      const options = { queryKey, queryFn, staleTime: 10_000, refetchOnMount: true };
+      f.queryClient.setQueryData(queryKey, true);
+      if (priorError)
+        await expect(
+          f.queryClient.query({
+            queryKey,
+            queryFn: () => Promise.reject(new Error("prior failure")),
+          }),
+        ).rejects.toThrow("prior failure");
+      const observer = new QueryObserver(f.queryClient, { ...options, enabled: false });
+      if (!inactive) cleanups.push(observer.subscribe(() => undefined));
+      const previous = f.queryClient.query({ ...options, staleTime: 0 });
+      const pinned = f.queryClient.query({ queryKey: pinKey, queryFn: () => pin.promise });
+      expect(queryFn).toHaveBeenCalledOnce();
+      const signal = () => {
+        f.send({ type: "projectChanged", projectId, slug: "current" });
+      };
+      if (source === "signal") signal();
+      else
+        await setDefaultRemote(trpc.useUtils(), {
+          accountId: "account",
+          projectId,
+          remoteId: "B",
+          version: "reviewed",
+        });
+      expect(f.queryClient.getQueryState(queryKey)).toMatchObject({
+        fetchStatus: "idle",
+        isInvalidated: true,
+      });
+      expect(f.queryClient.getQueryState(pinKey)?.fetchStatus).toBe("fetching");
+      a.resolve(true);
+      await previous;
+      await settle();
+      expect(f.queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+      if (inactive) cleanups.push(observer.subscribe(() => undefined));
+      observer.setOptions({ ...options, enabled: true });
+      expect(queryFn).toHaveBeenCalledTimes(2);
+      signal();
+      expect(queryFn).toHaveBeenCalledTimes(3);
+      b.resolve(true);
+      await settle();
+      expect(observer.getCurrentResult().fetchStatus).toBe("fetching");
+      c.reject(new Error("current failure"));
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "error", fetchStatus: "idle" });
+      queryFn.mockResolvedValueOnce(false);
+      signal();
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "success", data: false });
+      queryFn.mockResolvedValueOnce(true);
+      signal();
+      await settle();
+      expect(observer.getCurrentResult()).toMatchObject({ status: "success", data: true });
+      pin.resolve(false);
+      await expect(pinned).resolves.toBe(false);
+      expect(f.queryClient.getQueryState(pinKey)).toMatchObject({
+        data: false,
+        isInvalidated: false,
+      });
+    },
+  );
+
   it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;

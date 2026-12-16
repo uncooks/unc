@@ -153,7 +153,14 @@ export function refreshEligibility(utils: TrpcUtils, projectId: string) {
 export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
   const key = { projectId, scope: undefined };
   await Promise.all([
-    utils.project.checkBranchExists.invalidate(key, replaceColdRead),
+    utils.project.checkBranchExists.invalidate(key, {
+      predicate(query) {
+        // Other disables the Code check. Without an active observer even
+        // a warm request can outlive invalidation and clear the stale mark.
+        if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+        return true;
+      },
+    }),
     utils.projectRemotes.coverage.invalidate({ projectId }, replaceColdRead),
   ]);
 }
@@ -231,6 +238,7 @@ async function settle<T extends object>(
   }
   const owned = ownsRead?.(result) === true;
   await Promise.all([
+    refreshDefaultChecks(utils, owner.projectId),
     owned
       ? Promise.all([
           utils.projectRemotes.list.invalidate({ accountId: owner.accountId }, replaceColdRead),
@@ -239,7 +247,6 @@ async function settle<T extends object>(
       : refreshRemoteReads(utils, owner),
     utils.project.list.invalidate(undefined, replaceColdRead),
     utils.project.listForAccount.invalidate({ accountId: owner.accountId }, replaceColdRead),
-    refreshDefaultChecks(utils, owner.projectId),
     library ? refreshEligibility(utils, owner.projectId) : null,
   ]);
   // The caller left while the other reads settled, so its own read will not run.
