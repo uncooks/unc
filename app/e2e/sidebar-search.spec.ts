@@ -290,11 +290,13 @@ test.describe("Sidebar global search + N-done collapse", () => {
           ...(relatedTaskId ? { relatedTaskId } : {}),
         })
       ).id;
-    longChain.root.title = `long root ${uniqueSuffix()} is the oldest related ancestor and its title keeps going well past the sidebar row and the old label cap of the tooltip`;
+    // Near the 200-character title cap, so the three lines together stand
+    // taller than the short-viewport test's 240px even in the wide tooltip.
+    longChain.root.title = `long root ${uniqueSuffix()} is the oldest related ancestor and its title keeps going well past the sidebar row and the old label cap of the tooltip, then on past its width`;
     longChain.root.id = await createLong(longChain.root.title);
-    longChain.parent.title = `long parent ${uniqueSuffix()} ${"W".repeat(80)} then more words after it`;
+    longChain.parent.title = `long parent ${uniqueSuffix()} ${"W".repeat(145)} then more words after it`;
     longChain.parent.id = await createLong(longChain.parent.title, longChain.root.id);
-    longChain.child.title = `long child ${uniqueSuffix()} is the hovered task whose whole title the tooltip must show even though the sidebar row itself cuts it off early`;
+    longChain.child.title = `long child ${uniqueSuffix()} is the hovered task whose whole title the tooltip must show even though the sidebar row itself cuts it off early and well before its end`;
     longChain.child.id = await createLong(longChain.child.title, longChain.parent.id);
   });
 
@@ -578,8 +580,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     const openedRef = opened.resultRef.replace(/-\d+$/, "");
     await page.getByTestId(`sidebar-document-${openedRef}`).click();
     // A document the task created opens as its revision diff, rendering the
-    // created revision's markdown alone under a title-only header; the
-    // document ref is the corner copy button.
+    // created revision's markdown alone; the header names that revision.
     const drawer = page.getByRole("dialog", { name: opened.title });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(drawer.getByTestId("document-diff-new-body")).toBeVisible();
@@ -587,9 +588,10 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await expect(drawer.getByTestId("content-mode-new")).toHaveCount(0);
     await expect(drawer.getByRole("button", { name: "Expand drawer", exact: true })).toHaveCount(0);
     await expect(
-      drawer.getByRole("button", { name: "Copy document ref", exact: true }),
-    ).toHaveAttribute("data-copy-ref", openedRef);
-    await expect(drawer).not.toContainText(opened.resultRef);
+      drawer
+        .locator('[data-slot="ref-header"]')
+        .getByRole("button", { name: "Copy ref", exact: true }),
+    ).toHaveAttribute("data-copy-ref", opened.resultRef);
   });
 
   test("global search opens a document result on its canonical page", async ({ page }) => {

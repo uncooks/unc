@@ -1,20 +1,11 @@
 "use client";
 
-import {
-  useEffect,
-  useEffectEvent,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { ArrowUpRight, Undo2, X } from "lucide-react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { Undo2 } from "lucide-react";
 import { trpc } from "@/components/providers";
-import { CopyRefButton } from "@/components/copyable-ref";
-import { DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { DrawerContent, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
-import { Tooltip, TooltipContent, TooltipTrigger, useCoarsePointer } from "@/components/ui/tooltip";
+import { DialogContent } from "@/components/ui/dialog";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import { RefDrawerState, UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 import {
   UncoverRetractConfirm,
@@ -95,16 +86,6 @@ function hubLabel(topicRef: string) {
   return topicRef.slice(1, topicRef.lastIndexOf("/")) || topicRef;
 }
 
-export function CornerIcon({ label, children }: { label: string; children: ReactNode }) {
-  const coarse = useCoarsePointer();
-  return (
-    <Tooltip disabled={coarse}>
-      <TooltipTrigger render={children as React.ReactElement} />
-      <TooltipContent side="bottom">{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
 function DrawerRetract({
   item,
   itemRef,
@@ -172,6 +153,7 @@ export function UncoverBody({
   onClose: () => void;
 }) {
   const anchorPrefix = useId();
+  const popupRef = useRef<HTMLDivElement>(null);
   const utils = trpc.useUtils();
   const topicRef = item.topicRef ?? item.ref ?? "";
   const links = trpc.uncover.links.useQuery(undefined, { refetchOnMount: "always" });
@@ -386,49 +368,36 @@ export function UncoverBody({
   const board = topic?.topic.board ?? item.board;
   const openHref = item.url ?? topic?.url ?? null;
 
-  const Title = dialog ? DialogTitle : DrawerTitle;
-  const Description = dialog ? DialogDescription : DrawerDescription;
-  const controls = (
-    <>
-      {openHref && (
-        <CornerIcon label="Open on unc.sh">
-          <a
+  // The drawer and the Preferences dialog share one header: the focused item's
+  // ref (a proposal or reply, else the topic) is what Copy hands over.
+  const header = (
+    <RefHeader
+      surface={dialog ? "dialog" : "drawer"}
+      kind="uncover"
+      kindLabel="Uncover"
+      title={title}
+      refValue={focusRef || null}
+      facts={
+        <span>
+          {hubLabel(topicRef)}
+          {board ? ` · ${board}` : null}
+        </span>
+      }
+      actions={
+        openHref ? (
+          <RefHeaderAction
+            label="Open on unc.sh"
             href={openHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="Open on unc.sh"
-            className="iconbtn size-7 shrink-0"
+            external
             data-testid="uncover-drawer-open"
-          >
-            <ArrowUpRight className="size-3.5" aria-hidden="true" />
-          </a>
-        </CornerIcon>
-      )}
-      <CopyRefButton value={focusRef} label="Copy ref" />
-      <CornerIcon label="Close">
-        <button
-          type="button"
-          aria-label="Close"
-          className="iconbtn size-7 shrink-0"
-          onClick={onClose}
-          data-testid="uncover-drawer-close"
-        >
-          <X className="size-3.5" aria-hidden="true" />
-        </button>
-      </CornerIcon>
-    </>
+          />
+        ) : undefined
+      }
+    />
   );
   const body = (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="uncover-page">
-        <div className="u-title">
-          <p className="u-eyebrow">
-            {hubLabel(topicRef)}
-            {board ? ` · ${board}` : null}
-          </p>
-          <Title className="u-heading text-[26px]/[1.2] font-bold">{title}</Title>
-          <Description className="sr-only">Uncover topic {topicRef}</Description>
-        </div>
         {status === undefined ? (
           <RefDrawerState state="loading" label={topicRef} />
         ) : status !== "ok" || !topic ? (
@@ -537,21 +506,25 @@ export function UncoverBody({
   );
   return dialog ? (
     <DialogContent
+      ref={popupRef}
+      // The popup, not its first control: a header control's tooltip opens on
+      // keyboard focus and would take the first Escape.
+      initialFocus={popupRef}
       showCloseButton={false}
       className="flex max-h-[85svh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
       data-testid="uncover-activity-detail"
     >
-      <div className="flex shrink-0 justify-end gap-1 px-3 pt-3">{controls}</div>
+      {header}
       {body}
     </DialogContent>
   ) : (
-    <DrawerContent
+    <RefDrawerContent
       className={UNC_REF_DRAWER_CONTENT_CLASS}
       expandable={false}
-      expandControls={controls}
       data-testid="uncover-drawer"
+      header={header}
     >
       {body}
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

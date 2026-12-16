@@ -25,6 +25,7 @@ import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
+import { WIREFRAME_COMMENT_LIMITS } from "@/lib/wireframe/comment-limits";
 import { formatWireframeCommentsMessage } from "@/server/engine/messages";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import {
@@ -36,12 +37,6 @@ import {
 } from "@/server/engine/human-text-attachments";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
-
-export const WIREFRAME_COMMENT_LIMITS = Object.freeze({
-  comments: 32,
-  bodyBytes: 4096,
-  payloadBytes: 192 * 1024,
-});
 
 export interface WireframeCommentInput {
   elementId: string;
@@ -77,7 +72,7 @@ function invalid(message: string): never {
 function validateInput(input: SubmitWireframeCommentsInput): void {
   const count = input.comments.length + Number(input.feedback !== undefined);
   if (count < 1 || count > WIREFRAME_COMMENT_LIMITS.comments) {
-    invalid("Wireframe comments must contain 1 to 32 notes");
+    invalid("Wireframe batches must contain 1 to 32 comments");
   }
   if (
     input.feedback !== undefined &&

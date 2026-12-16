@@ -947,6 +947,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));
         add(utils.task.getValidationTarget.invalidate({ projectId }));
         add(utils.project.managerHome.invalidate({ projectId }));
+        // Memory edits and deletes in project settings publish this signal
+        // rather than memoryChanged; an open memory header asks this read
+        // whether its ref still resolves.
+        add(utils.memory.getBySeq.invalidate({ projectId }));
         add(invalidateProjectSlugRefViews(queryClient, projectId));
       }
     }

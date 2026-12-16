@@ -63,7 +63,6 @@ interface DrawerPropsCapture {
 interface DrawerContentPropsCapture {
   expanded?: boolean;
   expandable?: boolean;
-  expandLabel?: string;
   style?: { maxWidth: string };
   onExpandedChange?: (expanded: boolean) => void;
 }
@@ -75,7 +74,17 @@ const mocks = vi.hoisted(() => ({
   drawerProps: [] as DrawerPropsCapture[],
   drawerContentProps: [] as DrawerContentPropsCapture[],
   isNarrow: false,
+  routeProjectId: "p" as string | null,
+  memoryQuery: { isPending: true, isError: false } as {
+    isPending: boolean;
+    isError: boolean;
+    data?: object;
+    refetch?: () => void;
+  },
   reset: vi.fn(),
+  liveMemoryInputs: [] as { projectId: string; seq: number }[],
+  liveMemory: { seq: 7 } as object | null | undefined,
+  stagedMemory: null as object | null,
   reviewProps: [] as {
     mode: string;
     switchGuardRef: { current: (() => boolean) | null };
@@ -87,9 +96,30 @@ vi.mock("@/contexts/document-diff-drawer", () => ({
   useDocumentDiffDrawer: () => mocks.context,
 }));
 vi.mock("@/hooks/use-mobile", () => ({ useIsNarrow: () => mocks.isNarrow }));
+vi.mock("@/contexts/route-entities", () => ({
+  useRouteEntities: () => ({ projectId: mocks.routeProjectId }),
+}));
 vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({ document: { diff: { reset: mocks.reset } } }),
+    memory: {
+      taskChanges: { useQuery: () => mocks.memoryQuery },
+      getBySeq: {
+        useQuery: (input: { projectId: string; seq: number }, opts: { enabled: boolean }) => {
+          if (!opts.enabled) return { data: undefined };
+          mocks.liveMemoryInputs.push(input);
+          return { data: mocks.liveMemory, isPending: false, isError: false };
+        },
+      },
+      getStage: {
+        useQuery: (_input: { projectId: string; stageId: string }, opts: { enabled: boolean }) =>
+          opts.enabled
+            ? { data: mocks.stagedMemory, isPending: false, isError: false }
+            : { data: undefined, isPending: true, isError: false },
+      },
+      kinds: { useQuery: () => ({ data: [] }) },
+    },
+    project: { get: { useQuery: () => ({ data: undefined }) } },
     document: {
       diff: {
         useQuery: (input: QueryInput) => {
@@ -101,15 +131,29 @@ vi.mock("@/components/providers", () => ({
   },
 }));
 vi.mock("@/components/task-link", () => ({ TaskLink: () => null }));
+vi.mock("@/contexts/settings-modal", () => ({
+  useSettingsModal: () => ({ openProjectSettings: vi.fn() }),
+}));
+vi.mock("@/components/memory-changelog", () => ({ MemoryChangelog: () => null }));
+vi.mock("@/components/markdown-view", () => ({ MarkdownView: () => null }));
 vi.mock("@/components/memory-change-review", async (original) => {
   const { createElement: h } = await import("react");
   return {
     ...(await original<typeof import("@/components/memory-change-review")>()),
-    MemoryChangeReview: ({ entry, mode }: { entry: DrawerEntryFixture; mode: string }) =>
+    MemoryChangeReview: ({
+      entry,
+      mode,
+      onModeChange,
+    }: {
+      entry: DrawerEntryFixture;
+      mode: string;
+      onModeChange?: (mode: string) => void;
+    }) =>
       h("div", {
         "data-testid": "mock-memory-review",
         "data-memory-seq": entry.target.kind === "memory_diff" ? entry.target.seq : "",
         "data-mode": mode,
+        "data-mode-switchable": typeof onModeChange === "function",
       }),
   };
 });
@@ -167,7 +211,6 @@ vi.mock("@/components/ui/drawer", async () => {
     DrawerContent: ({
       children,
       expanded,
-      expandLabel,
       expandControls,
       expandable,
       style,
@@ -176,12 +219,11 @@ vi.mock("@/components/ui/drawer", async () => {
       children?: ReactNode;
       expanded?: boolean;
       expandable?: boolean;
-      expandLabel?: string;
       expandControls?: ReactNode;
       style?: { maxWidth: string };
       onExpandedChange?: (expanded: boolean) => void;
     }) => {
-      mocks.drawerContentProps.push({ expanded, expandable, expandLabel, style, onExpandedChange });
+      mocks.drawerContentProps.push({ expanded, expandable, style, onExpandedChange });
       return h(
         "article",
         { "data-testid": "mock-drawer-content", style },
@@ -189,6 +231,7 @@ vi.mock("@/components/ui/drawer", async () => {
         children,
       );
     },
+    DrawerClose: ({ children }: { children?: ReactNode }) => h("div", null, children),
     DrawerHeader: ({ children }: { children?: ReactNode }) => h("header", null, children),
     DrawerTitle: ({ children }: { children?: ReactNode }) => h("h2", null, children),
     DrawerDescription: ({ children }: { children?: ReactNode }) => h("div", null, children),
@@ -199,10 +242,16 @@ import {
   DOCUMENT_DIFF_UNAVAILABLE_COPY,
   DocumentDiffDrawerContent,
   DocumentDiffDrawerStack,
+  documentDiffShownSide,
 } from "@/components/document-diff-drawer-stack";
 import { UNC_REF_DRAWER_COPY } from "@/components/unc-ref-state";
 import { MemoryChangeFieldDiffs } from "@/components/memory-change-review";
-import type { DirectMemoryChange } from "@/lib/task-memory-changes";
+import { MemoryPreviewDrawer } from "@/components/memory-preview-drawer";
+import type { DirectMemoryChange, StageMemoryChange } from "@/lib/task-memory-changes";
+
+const { MemoryChangeReview } = await vi.importActual<
+  typeof import("@/components/memory-change-review")
+>("@/components/memory-change-review");
 
 const proposalEntry: DrawerEntryFixture = {
   projectId: "project-1",
@@ -324,11 +373,10 @@ describe("DocumentDiffDrawerStack", () => {
       },
     ];
     const html = render();
+    // The review renders the header, so the stack hands it the mode and its setter.
     expect(html).toContain('data-mode="changes"');
-    expect(
-      [...html.matchAll(/data-testid="content-mode-(.*?)"/g)].map((match) => match[1]),
-    ).toEqual(["old", "changes", "new"]);
-    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="content-mode-changes"/);
+    expect(html).toContain('data-mode-switchable="true"');
+    expect(html).not.toContain('data-slot="ref-header"');
     expect(html).not.toContain('data-testid="comment-bar"');
     expect(mocks.queryInputs).toEqual([]);
   });
@@ -419,26 +467,54 @@ describe("DocumentDiffDrawerStack", () => {
         target: revisionEntry.target,
       },
     ]);
-    // The header is the title alone; the document ref rides in the corner copy button.
-    expect(html).toContain("Title unc://docs/document/7-1");
+    // The header names the exact revision shown, never the bare document.
+    expect(html).toContain("<h2>Title unc://docs/document/7-1</h2>");
+    expect(html).toContain("Document revision changes");
     expect(html).not.toContain("empty");
     expect(html).not.toContain("unc://docs/task/1");
     expect(html).not.toContain(">native<");
     expect(html).not.toContain(">library<");
     expect(html).not.toContain("→");
-    expect(html).toMatch(
-      /<aside data-testid="mock-expand-controls"><button[^>]*aria-label="Copy document ref"[^>]*data-copy-ref="unc:\/\/docs\/document\/7"/,
-    );
+    expect(html).toContain('data-copy-ref="unc://docs/document/7-1"');
+    expect(html).not.toContain('data-copy-ref="unc://docs/document/7"');
+    expect(html).not.toContain("Copy document ref");
   });
 
   it("shows no Result attempt ref in the header of a Result proposal review", () => {
     if (!mocks.context) throw new Error("context fixture missing");
     mocks.context.stack = [proposalEntry];
-    mocks.queryResults.push(loaded("unc://docs/document/7/proposal/3", "unc://docs/result/4-2"));
+    const proposal = loaded("unc://docs/document/7/proposal/3", "unc://docs/result/4-2");
+    mocks.queryResults.push({
+      ...proposal,
+      data: { ...proposal.data, target: proposalEntry.target },
+    });
     const html = render();
     expect(html).not.toContain("unc://docs/result/4-2");
     expect(html).not.toContain(">proposal<");
-    expect(html).toContain('data-copy-ref="unc://docs/document/7"');
+    expect(html).toContain('data-copy-ref="unc://docs/document/7/proposal/3"');
+    expect(html).toContain("Proposed document changes");
+  });
+
+  it("names the requested proposal ref while the diff loads and after it fails", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    const proposalRef = 'data-copy-ref="unc://docs/document/7/proposal/3"';
+    for (const result of [
+      { isPending: true, isError: false },
+      { isPending: false, isError: true, error: notFound() },
+      { isPending: false, isError: true, error: new Error("secret database detail") },
+    ]) {
+      mocks.queryInputs.length = 0;
+      mocks.queryResults.length = 0;
+      mocks.queryResults.push(result);
+      expect(render()).toContain(proposalRef);
+    }
+    // A revision review names the exact revision it was opened for.
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.context.stack = [revisionEntry];
+    mocks.queryResults.push({ isPending: true, isError: false });
+    expect(render()).toContain('data-copy-ref="unc://docs/document/7-1"');
   });
 
   it("keeps stacked drawers independent and addresses close and expand by index", () => {
@@ -463,13 +539,14 @@ describe("DocumentDiffDrawerStack", () => {
     if (!mocks.context) throw new Error("context fixture missing");
     mocks.context.stack = [revisionEntry];
     mocks.queryResults.push(comparable("unc://docs/document/7-2"));
-    render();
+    const html = render();
     expect(mocks.drawerContentProps[0]).toMatchObject({
       expanded: true,
-      expandable: true,
-      expandLabel: "Collapse",
       style: { maxWidth: "min(96vw, 1500px)" },
     });
+    // A plain icon button, like every other drawer's expand.
+    expect(html).toMatch(/<button[^>]*aria-label="Collapse drawer"[^>]*data-slot="drawer-expand"/);
+    expect(html).not.toContain("ref-header-label");
 
     mocks.drawerContentProps.length = 0;
     mocks.queryInputs.length = 0;
@@ -509,12 +586,14 @@ describe("DocumentDiffDrawerStack", () => {
     mocks.queryResults.push(comparable("unc://docs/document/7-2"));
     const html = render();
     expect(html).toMatch(
-      /<aside data-testid="mock-expand-controls"><div[^>]*aria-label="Content view".*data-testid="content-mode-new".*aria-label="Copy document ref"/,
+      /data-slot="ref-header-view"><div[^>]*aria-label="Content view".*data-testid="content-mode-new"/,
     );
     expect(html).toMatch(
       /data-testid="content-mode-new"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-testid="content-mode-new"/,
     );
-    expect(mocks.drawerContentProps[0]).toMatchObject({ expandable: true, expanded: false });
+    expect(html).toMatch(/aria-label="Expand drawer"[^>]*data-slot="drawer-expand"/);
+    expect(html).not.toContain("ref-header-label");
+    expect(mocks.drawerContentProps[0]).toMatchObject({ expanded: false });
 
     // A new document has nothing to diff against: no switcher, no Expand, and
     // an expanded entry renders collapsed.
@@ -525,8 +604,9 @@ describe("DocumentDiffDrawerStack", () => {
     mocks.queryResults.push(loaded("unc://docs/document/7-1"));
     const created = render();
     expect(created).not.toContain("content-mode-");
-    expect(created).toContain('aria-label="Copy document ref"');
-    expect(mocks.drawerContentProps[0]).toMatchObject({ expandable: false, expanded: false });
+    expect(created).not.toContain('data-slot="drawer-expand"');
+    expect(created).toContain('data-copy-ref="unc://docs/document/7-1"');
+    expect(mocks.drawerContentProps[0]).toMatchObject({ expanded: false });
   });
 
   it("opens on New and refuses expand and collapse while the body holds an upload", () => {
@@ -573,5 +653,263 @@ describe("DocumentDiffDrawerStack", () => {
     );
     expect(html).toBe('<p data-testid="read-only-revision"></p>');
     expect(mocks.drawerContentProps).toEqual([]);
+  });
+
+  it("names the side Old shows by the revision it came from, every other view by its target", () => {
+    const diff = comparable("unc://docs/document/7-2").data;
+    expect(documentDiffShownSide(diff, { comparable: true, expanded: false, mode: "old" })).toEqual(
+      { title: "Old title", ref: "unc://docs/document/7-1" },
+    );
+    for (const view of [
+      { comparable: true, expanded: false, mode: "changes" },
+      { comparable: true, expanded: false, mode: "new" },
+      // Expanded is the line diff, whatever mode the collapsed body last showed.
+      { comparable: true, expanded: true, mode: "old" },
+      // Nothing to compare: there is no Old to show.
+      { comparable: false, expanded: false, mode: "old" },
+    ] as const) {
+      expect(documentDiffShownSide(diff, view)).toEqual({
+        title: "Title unc://docs/document/7-2",
+        ref: "unc://docs/document/7-2",
+      });
+    }
+  });
+
+  it("keeps one header above the review in loading, unavailable and failed states", () => {
+    if (!mocks.context) throw new Error("context fixture missing");
+    mocks.context.stack = [proposalEntry];
+    mocks.queryResults.push({ isPending: true, isError: false });
+    const headers = (html: string) => html.match(/data-slot="ref-header"/g)?.length ?? 0;
+    const loading = render();
+    expect(headers(loading)).toBe(1);
+    expect(loading).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Document<\/h2>/);
+    expect(loading).not.toContain('data-slot="drawer-expand"');
+
+    mocks.queryInputs.length = 0;
+    mocks.queryResults.length = 0;
+    mocks.queryResults.push({ isPending: false, isError: true, error: notFound() });
+    const missing = render();
+    expect(headers(missing)).toBe(1);
+    expect(missing).toMatch(
+      new RegExp(
+        `data-slot="ref-header"[\\s\\S]*${DOCUMENT_DIFF_UNAVAILABLE_COPY}[\\s\\S]*</header>`,
+      ),
+    );
+  });
+});
+
+describe("MemoryChangeReview header", () => {
+  const change: DirectMemoryChange = {
+    source: "changelog",
+    id: "change",
+    changelogId: "change",
+    seq: 7,
+    op: "update",
+    status: "applied",
+    title: "Release checklist",
+    updatedAt: new Date(),
+    before: { description: "Old", content: "Old body", kind: "entity", visibility: 1 },
+    after: { description: "New", content: "New body", kind: "flow", visibility: 1 },
+  };
+  const entry = (expanded = false) => ({
+    projectId: "p",
+    taskId: "t",
+    target: { kind: "memory_diff" as const, seq: 7 },
+    expanded,
+  });
+  const renderReview = (
+    data: object | undefined,
+    { expanded = false, onModeChange = vi.fn() as ((mode: string) => void) | undefined } = {},
+  ) => {
+    mocks.memoryQuery = {
+      isPending: data === undefined,
+      isError: false,
+      data,
+      refetch: vi.fn(),
+    };
+    return renderToStaticMarkup(
+      createElement(MemoryChangeReview, { entry: entry(expanded), mode: "changes", onModeChange }),
+    );
+  };
+
+  beforeEach(() => {
+    mocks.routeProjectId = "p";
+    mocks.liveMemory = { seq: 7 };
+    mocks.liveMemoryInputs.length = 0;
+  });
+
+  it("titles the memory, names an applied one by ref and lays out its facts", () => {
+    const html = renderReview({
+      changes: [change],
+      managerRepairRequired: false,
+      waitingForRuntime: true,
+      applying: true,
+    });
+    expect(html).toMatch(/data-slot="ref-header-kind"[^>]*>.*?Memory/);
+    expect(html).toContain("<h2>Release checklist</h2>");
+    expect(html).toContain('data-copy-ref="memory://7"');
+    expect(html).toContain('<span class="chip">applied</span>');
+    expect(html).toContain('<span role="status">Waiting for runtime…</span>');
+    expect(html).toContain('<span role="status">Applying…</span>');
+    expect(html).toContain("base → proposal");
+    expect(
+      [...html.matchAll(/data-testid="content-mode-(.*?)"/g)].map((match) => match[1]),
+    ).toEqual(["old", "changes", "new"]);
+    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="content-mode-changes"/);
+  });
+
+  it("names no ref for a memory not applied or not in the reader's project", () => {
+    const pending = renderReview({ changes: [{ ...change, status: "pending" }] });
+    expect(pending).not.toContain("data-copy-ref");
+    mocks.routeProjectId = "other";
+    expect(renderReview({ changes: [change] })).not.toContain("data-copy-ref");
+  });
+
+  it("names no ref once the shared memory is gone, nor while that is being checked", () => {
+    mocks.liveMemory = null;
+    const deleted = renderReview({ changes: [change] });
+    expect(mocks.liveMemoryInputs).toEqual([{ projectId: "p", seq: 7 }]);
+    expect(deleted).toContain("<h2>Release checklist</h2>");
+    expect(deleted).not.toContain("data-copy-ref");
+    expect(deleted).toContain('data-testid="memory-diff-field-content"');
+    mocks.liveMemory = undefined;
+    expect(renderReview({ changes: [change] })).not.toContain("data-copy-ref");
+  });
+
+  it("names no ref for a deleted memory or a create applied to goal staging", () => {
+    const deleted = renderReview({
+      changes: [
+        {
+          ...change,
+          id: "delete",
+          op: "delete",
+          after: { description: null, content: null, kind: null },
+        },
+        change,
+      ],
+    });
+    expect(deleted).toContain('<span class="chip">applied</span>');
+    expect(deleted).not.toContain("data-copy-ref");
+
+    const goalStaged: StageMemoryChange = {
+      source: "stage",
+      id: "stage:goal",
+      stageId: "goal",
+      ownerTaskId: "t",
+      seq: 7,
+      cycle: 1,
+      op: "create",
+      status: "applied",
+      revision: 2,
+      description: "Release checklist",
+      title: "Release checklist",
+      content: "Body",
+      kindId: "kind",
+      visibility: 1,
+      kindName: "entity",
+      baseDescription: null,
+      baseContent: null,
+      baseKindId: null,
+      baseVisibility: null,
+      baseKindName: null,
+      appliedBaseDescription: null,
+      appliedBaseContent: null,
+      appliedBaseKindId: null,
+      appliedBaseVisibility: null,
+      appliedBaseKindName: null,
+      appliedDescription: "Release checklist",
+      appliedContent: "Body",
+      appliedKindId: "kind",
+      appliedVisibility: 1,
+      appliedKindName: "entity",
+      appliedVersion: "sgoal.2",
+      conflict: null,
+      conflictCurrentKindName: null,
+      settleReason: "late_goal_contribution",
+      settledAt: new Date(),
+      origins: [],
+      updatedAt: new Date(),
+    };
+    const staged = renderReview({ changes: [goalStaged] });
+    expect(staged).toContain("Applied to goal staging.");
+    expect(staged).not.toContain("data-copy-ref");
+    // The same create applied to shared memory is named by its ref.
+    expect(renderReview({ changes: [{ ...goalStaged, appliedVersion: "1" }] })).toContain(
+      'data-copy-ref="memory://7"',
+    );
+  });
+
+  it("offers the mode switcher collapsed only, and leaves repair to the manager", () => {
+    const expanded = renderReview(
+      { changes: [change], managerRepairRequired: true, waitingForRuntime: true },
+      { expanded: true },
+    );
+    expect(expanded).not.toContain("content-mode-");
+    expect(expanded).toContain("Manager repair required.");
+    expect(expanded).not.toContain("Waiting for runtime…");
+  });
+
+  it("keeps the kind-only header while loading and Retry in the body when the read fails", () => {
+    const loading = renderReview(undefined);
+    expect(loading.match(/data-slot="ref-header"/g)).toHaveLength(1);
+    expect(loading).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Memory<\/h2>/);
+    mocks.memoryQuery = { isPending: false, isError: true, refetch: vi.fn() };
+    const failed = renderToStaticMarkup(
+      createElement(MemoryChangeReview, { entry: entry(), mode: "changes" }),
+    );
+    const header = /<header[\s\S]*?<\/header>/.exec(failed)?.[0] ?? "";
+    expect(header).toContain("This exact memory change cannot be read.");
+    expect(header).not.toContain(">Retry<");
+    expect(failed.slice(header.length)).toContain(">Retry<");
+  });
+});
+
+describe("MemoryPreviewDrawer ref", () => {
+  const stage = {
+    stageId: "stage-1",
+    seq: 9,
+    op: "create",
+    status: "applied",
+    description: "Validate tRPC inputs with Zod",
+    content: "Every procedure declares a Zod schema.",
+    kindId: "k",
+    visibility: 0,
+    updatedAt: new Date(0),
+  };
+  const preview = (stageId?: string) =>
+    renderToStaticMarkup(
+      createElement(MemoryPreviewDrawer, {
+        projectId: "p",
+        seq: 9,
+        stageId,
+        open: true,
+        onClose: vi.fn(),
+      }),
+    );
+
+  beforeEach(() => {
+    mocks.routeProjectId = "p";
+    mocks.liveMemoryInputs.length = 0;
+  });
+
+  it("names an applied stage by its ref only while the shared memory resolves", () => {
+    mocks.stagedMemory = stage;
+    // Applied only to a goal's staging, or deleted since: the shared read is empty.
+    mocks.liveMemory = null;
+    const goalOnly = preview("stage-1");
+    expect(mocks.liveMemoryInputs).toEqual([{ projectId: "p", seq: 9 }]);
+    expect(goalOnly).toContain("Validate tRPC inputs with Zod");
+    expect(goalOnly).not.toContain("data-copy-ref");
+
+    mocks.liveMemory = { ...stage, id: "m9" };
+    expect(preview("stage-1")).toContain('data-copy-ref="memory://9"');
+  });
+
+  it("does not read shared memory for a pending stage, which has no ref", () => {
+    mocks.stagedMemory = { ...stage, status: "pending" };
+    mocks.liveMemory = { ...stage, id: "m9" };
+    const html = preview("stage-1");
+    expect(mocks.liveMemoryInputs).toEqual([]);
+    expect(html).not.toContain("data-copy-ref");
   });
 });

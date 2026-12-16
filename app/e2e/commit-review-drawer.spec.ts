@@ -87,7 +87,7 @@ async function openCommitDrawer(page: Page): Promise<void> {
     })
     .toBe(1);
   await commit.click();
-  // The drawer's own expand control, labelled "Review" while collapsed.
+  // The drawer's own expand control.
   await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
     timeout: 20_000,
   });
@@ -439,6 +439,17 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(/7094b08/);
     await expect(page.getByTestId("commit-drawer-branch-link")).toContainText(
       "unc/commit-review-454/coordinator",
+    );
+    // The short sha is shown; the full one is what gets copied.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByTestId("commit-drawer-sha-link").hover();
+    await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
+    // The kind names the strip; the commit message is the title.
+    const header = page.locator('[data-slot="ref-header"]');
+    await expect(header.locator('[data-slot="ref-header-kind"]')).toHaveText("Commit");
+    await expect(header.locator('[data-slot="drawer-title"]')).toHaveText(
+      "feat: e2e commit under review",
     );
 
     const modified = page.getByTestId("commit-file-app/src/server/mcp/register-tools.ts");
@@ -1168,7 +1179,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     // The note is one row with its paperclip at the end, and grows to a cap.
     const field = page.getByTestId("comment-bar").locator(".comment-surface-note-field");
     const height = async () => (await field.boundingBox())?.height ?? 0;
-    expect(Math.abs((await height()) - 32)).toBeLessThanOrEqual(1);
+    expect(Math.abs((await height()) - 28)).toBeLessThanOrEqual(1);
     const fieldBox = await field.boundingBox();
     const clipBox = await field.getByRole("button", { name: "Attach files" }).boundingBox();
     if (!fieldBox || !clipBox) throw new Error("missing note field or paperclip");
@@ -1184,7 +1195,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       Array.from({ length: 12 }, (_, index) => `Note ${String(index + 1)}`).join("\n"),
     );
     await expect.poll(height).toBeGreaterThan(lines);
-    expect(Math.abs((await height()) - 186)).toBeLessThanOrEqual(1);
+    expect(Math.abs((await height()) - 182)).toBeLessThanOrEqual(1);
     const capped = await feedback.evaluate((element) => ({
       height: element.getBoundingClientRect().height,
       scrolls: element.scrollHeight > element.clientHeight,
@@ -1612,6 +1623,130 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await page.unroute("**/api/upload");
   });
 
+  test("closing a diff discards the tray and deletes an upload that finishes after reopening", async ({
+    page,
+  }) => {
+    const editor = await openLineComment(page);
+    await editor.press("Escape");
+    const feedback = page.getByRole("textbox", { name: "General comment" });
+    await feedback.fill("Discard this diff comment.");
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    await page.route("**/api/upload", async (route) => {
+      start();
+      await held;
+      await route.continue();
+    });
+    try {
+      await feedback.evaluate((element) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(["discard"], "discard-diff.txt", { type: "text/plain" }));
+        element.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: transfer,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await started;
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("diff-review-root")).toHaveCount(0);
+      await openCommitDrawer(page);
+      await enterReview(page);
+      await expect(feedback).toBeVisible();
+      const removed = page.waitForResponse(
+        (response) => response.ok() && response.url().includes("upload.delete"),
+      );
+      release();
+      await removed;
+      await expect(feedback).not.toContainText("Discard this diff comment.");
+      await expect(feedback).not.toContainText("discard-diff.txt");
+      await expect(page.getByTestId("diff-review-submit")).toBeDisabled();
+    } finally {
+      release();
+    }
+  });
+
+  test("a comment batch settling during Collapse leaves another scope's draft intact", async ({
+    page,
+  }) => {
+    const editor = await openLineComment(page);
+    await editor.fill("Sent only from the commit.");
+    await editor.press("ControlOrMeta+Enter");
+    // Make the task scope show a file as well; the shared task fixture is empty.
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (!url.pathname.includes("diff.getScopeDiff")) return route.fallback();
+      const inputs = JSON.parse(url.searchParams.get("input") ?? "{}") as Record<
+        string,
+        { json?: { scope?: string; sha?: string } }
+      >;
+      let changed = false;
+      for (const { json } of Object.values(inputs)) {
+        if (json?.scope !== "task") continue;
+        json.scope = "commit";
+        json.sha = SHA;
+        changed = true;
+      }
+      if (!changed) return route.fallback();
+      url.searchParams.set("input", JSON.stringify(inputs));
+      const response = await route.fetch({ url: url.href });
+      await route.fulfill({ response });
+    });
+    await page.getByTestId("diff-scope-task").click();
+    await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
+    const line = page.locator('.diff-review-pane [data-diff-side="new"][data-diff-line]').first();
+    await line.click();
+    await editor.fill("Keep the task scope draft.");
+    await editor.press("ControlOrMeta+Enter");
+    await page.getByTestId("diff-scope-commit").click();
+    const feedback = page.getByRole("textbox", { name: "General comment" });
+    await feedback.fill("Sent feedback that should clear.");
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    await page.route("**/api/trpc/**", async (route) => {
+      if (
+        route.request().method() === "POST" &&
+        route.request().url().includes("task.submitReviewComments")
+      ) {
+        start();
+        await held;
+      }
+      await route.continue();
+    });
+    try {
+      await page.getByTestId("diff-review-submit").click();
+      await started;
+      await page.getByRole("button", { name: "Collapse drawer" }).click();
+      await expect(page.getByTestId("diff-review-root")).toHaveCount(0);
+      release();
+      await expect(
+        page.getByText("Sent feedback that should clear.", { exact: false }).first(),
+      ).toBeVisible();
+      await enterReview(page);
+      await expect(feedback).not.toContainText("Sent feedback that should clear.");
+      await expect(page.getByTestId("diff-review-submit")).toBeDisabled();
+      await page.getByTestId("diff-scope-task").click();
+      await revealFromNavigator(page, "Keep the task scope draft.");
+      await expect(editor).toContainText("Keep the task scope draft.");
+    } finally {
+      release();
+    }
+  });
+
   test("narrow viewport: the tree is a panel and the diff renders unified", async ({ page }) => {
     const origin = projectBaseURL();
     await page.setViewportSize({ width: 390, height: 844 });
@@ -1721,15 +1856,19 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
 
   test("a summary-only commit explains itself instead of claiming no changes", async ({ page }) => {
     const origin = projectBaseURL();
-    await page.setViewportSize({ width: 390, height: 844 });
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit past the size cap", { exact: false }).first().click();
+    // From the sidebar's Git row: the comments earlier tests sent push this
+    // older commit out of the chat transcript's rendered window.
+    await page
+      .getByRole("button", { name: "Commit: feat: e2e commit past the size cap", exact: true })
+      .click();
     await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
       timeout: 20_000,
     });
+    await page.setViewportSize({ width: 390, height: 844 });
     await enterReview(page);
 
     // The file list survived the cap, so the tree is real.

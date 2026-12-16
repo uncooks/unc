@@ -28,7 +28,6 @@ const mocks = vi.hoisted(() => ({
   publicationSuccess: null as
     | ((response: { status: "queued" | "blocked"; reason: string | null }) => void)
     | null,
-  changesOpen: false,
   feedback: "",
   openProposal: vi.fn(),
   openRevision: vi.fn(),
@@ -52,6 +51,14 @@ vi.mock("react", async (importOriginal) => {
   return {
     ...actual,
     useEffect: vi.fn(),
+    useInsertionEffect: (effect: () => void) => {
+      effect();
+    },
+    useCallback: <T>(callback: T) => callback,
+    useSyncExternalStore: <T>(
+      _subscribe: (listener: () => void) => () => void,
+      getSnapshot: () => T,
+    ) => getSnapshot(),
     useMemo: <T>(factory: () => T) => factory(),
     useId: () => "publication-choice-group",
     useRef: <T>(initial: T) => {
@@ -134,12 +141,25 @@ vi.mock("@/hooks/use-task-command", () => ({
     discard: mocks.discard,
   }),
 }));
+vi.mock("@/components/comments/comment-layers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/comments/comment-layers")>()),
+  useCommentLayer: vi.fn(),
+}));
 vi.mock("@/components/command-draft-provider", () => ({
   useCommandDraftState: <T>(_owner: string, field: string, initial: T) => [
-    field === "changesOpen" ? mocks.changesOpen : field === "feedback" ? mocks.feedback : initial,
+    field === "feedback" ? mocks.feedback : initial,
     vi.fn(),
   ],
-  useCommandDraftStore: () => ({ set: vi.fn() }),
+  useCommandDraftStore: () => ({
+    set: vi.fn(),
+    subscribe: vi.fn(),
+    trayNotes: {
+      isEmpty: () => !mocks.feedback,
+      isUploading: () => false,
+      commit: () => mocks.feedback,
+      flush: () => mocks.feedback,
+    },
+  }),
 }));
 vi.mock("@/hooks/use-task-detail-readiness", () => ({
   useTaskDetailReadiness: () => ({
@@ -275,6 +295,9 @@ function result(itemValue: ResultTaskItemView): ResultTaskView {
 }
 
 const RENDERABLE = new Set([
+  "CommentBar",
+  "CommentNavigator",
+  "ActionButton",
   "ResultItems",
   "ResultItemList",
   "ResultItemRow",
@@ -285,9 +308,13 @@ const RENDERABLE = new Set([
 function findSplitButtonItems(node: ReactNode): SplitButtonItem[] | undefined {
   for (const child of Children.toArray(node)) {
     if (!isValidElement(child)) continue;
-    const props = child.props as { items?: SplitButtonItem[]; children?: ReactNode };
+    const props = child.props as {
+      items?: SplitButtonItem[];
+      decisions?: ReactNode;
+      children?: ReactNode;
+    };
     if (typeof child.type === "function" && child.type.name === "SplitButton") return props.items;
-    const nested = findSplitButtonItems(props.children);
+    const nested = findSplitButtonItems(props.children) ?? findSplitButtonItems(props.decisions);
     if (nested) return nested;
   }
   return undefined;
@@ -316,7 +343,11 @@ function findComponent(node: ReactNode, name: string): ReactElement | undefined 
   for (const child of Children.toArray(node)) {
     if (!isValidElement(child)) continue;
     if (typeof child.type === "function" && child.type.name === name) return child;
-    const nested = findComponent((child.props as { children?: ReactNode }).children, name);
+    const { children, decisions, surfaceNote } = child.props as Record<string, ReactNode>;
+    const nested =
+      findComponent(children, name) ??
+      findComponent(decisions, name) ??
+      findComponent(surfaceNote, name);
     if (nested) return nested;
   }
   return undefined;
@@ -405,7 +436,6 @@ describe("Result document proposal rows", () => {
         | undefined;
       if (!decisions) throw new Error("drawer decisions missing");
       expect(decisions.props.onClose).toBe(onClose);
-      mocks.changesOpen = decision === "changes";
       mocks.feedback = "Exact requested changes";
       const tree = ResultDecisions(decisions.props);
       const saved = deferred<EnqueueResult>();
@@ -425,12 +455,35 @@ describe("Result document proposal rows", () => {
       }
       expect(onClose).not.toHaveBeenCalled();
       expect(mocks.enqueue.mock.calls[0]?.[4]).toEqual({ reopen: attemptOf(view).ref });
+      expect(mocks.enqueue.mock.calls[0]?.[5]).toEqual({
+        draftFields: decision === "changes" ? ["feedback"] : [],
+      });
       saved.resolve({ ok: true, id: "command-1" });
       await saved.promise;
+      await flushComponentMicrotasks();
       expect(onClose).toHaveBeenCalledOnce();
       expect(mocks.enqueueAndWait).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps a required feedback field in the tray without autofocus and explains the length limit", () => {
+    const view = { ...result(item()), canMemberAccept: true };
+    mocks.feedback = "x".repeat(8193);
+    const tree = renderDecisions(view);
+    expect(findComponent(tree, "SurfaceNoteField")?.props).toMatchObject({
+      required: true,
+      ariaLabel: "Requested changes",
+    });
+    expect(findComponent(tree, "SurfaceNoteField")?.props).not.toMatchObject({ autoFocus: true });
+    expect(findComponent(tree, "CommentBar")?.props).toMatchObject({
+      disabledReason: "Feedback must be 8,192 characters or fewer.",
+    });
+    const action = findTestId(tree, "result-request-changes-submit") as
+      | ReactElement<{ disabled: boolean; "aria-describedby"?: string }>
+      | undefined;
+    expect(action?.props.disabled).toBe(true);
+    expect(action?.props["aria-describedby"]).toBeTruthy();
+  });
 
   it("offers Accept and publish to Canvas only when the view allows it", () => {
     const base = { ...result(item()), canMemberAccept: true };
@@ -477,6 +530,7 @@ describe("Result document proposal rows", () => {
       "Accepted and closed",
       undefined,
       undefined,
+      { draftFields: [] },
     );
   });
 
@@ -549,6 +603,7 @@ describe("Result document proposal rows", () => {
       "Merging…",
       undefined,
       undefined,
+      { draftFields: [] },
     );
     menu[0]?.onSelect();
     expect(mocks.enqueue).toHaveBeenLastCalledWith(
@@ -557,6 +612,7 @@ describe("Result document proposal rows", () => {
       "Accepted",
       undefined,
       undefined,
+      { draftFields: [] },
     );
   });
 
@@ -656,6 +712,7 @@ describe("Result document proposal rows", () => {
       "Merging…",
       undefined,
       undefined,
+      { draftFields: [] },
     );
 
     const publishable = findComponent(
@@ -674,7 +731,7 @@ describe("Result document proposal rows", () => {
     };
     const tree = renderDecisions(undesignated);
     expect(findComponent(tree, "SplitButton")).toBeUndefined();
-    expect(findTestId(tree, "result-request-changes-toggle")).toBeDefined();
+    expect(findTestId(tree, "result-request-changes-submit")).toBeDefined();
   });
 
   it("shows a refused merge above the decisions and offers Accept and merge again", () => {
@@ -798,7 +855,7 @@ describe("Result document proposal rows", () => {
       context: null,
     });
     expect(findTestId(tree, "result-decisions")).toBeDefined();
-    expect(findTestId(tree, "result-request-changes-toggle")?.props).toMatchObject({
+    expect(findTestId(tree, "result-request-changes-submit")?.props).toMatchObject({
       disabled: true,
     });
     // The merge's progress rides the chevron; Accept itself shows none.
@@ -829,7 +886,7 @@ describe("Result document proposal rows", () => {
       },
       context: null,
     });
-    expect(findTestId(tree, "result-request-changes-toggle")?.props).toMatchObject({
+    expect(findTestId(tree, "result-request-changes-submit")?.props).toMatchObject({
       disabled: true,
     });
     expect(findComponent(tree, "SplitButton")?.props).toMatchObject({
@@ -1126,7 +1183,6 @@ function resetReviewMocks() {
   mocks.canRetry = true;
   mocks.pending = false;
   mocks.persisting = false;
-  mocks.changesOpen = false;
   mocks.feedback = "";
   mocks.openProposal.mockReset();
   mocks.openRevision.mockReset();
@@ -1498,7 +1554,7 @@ describe("Result publication confirmation and frozen-selection retry", () => {
     const props = confirmationProps(tree);
     expect(props.disabled).toBe(true);
     expect(findComponent(tree, "SplitButton")).toBeUndefined();
-    expect(findTestId(tree, "result-request-changes-toggle")).toBeUndefined();
+    expect(findTestId(tree, "result-request-changes-submit")).toBeUndefined();
     const form = ResultPublicationConfirmation(props);
     expect(textOf(form)).toContain("This Result changed. Refresh to see it.");
     expect(textOf(findTestId(form, "result-publication-prepare-retry"))).toBe("Refresh");

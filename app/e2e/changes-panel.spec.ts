@@ -202,6 +202,10 @@ test.describe("Right sidebar — Changes panel M/A/D/R badges", () => {
     await expect(
       drawer.getByRole("button", { name: "Collapse drawer", exact: true }),
     ).toBeVisible();
+    // A mouse has Escape and the backdrop: no X.
+    await expect(drawer.getByRole("button", { name: "Close", exact: true })).toBeHidden();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
 
     const touch = await browser.newContext({
       baseURL: origin,
@@ -221,6 +225,9 @@ test.describe("Right sidebar — Changes panel M/A/D/R badges", () => {
         touchDrawer.getByRole("button", { name: "Collapse drawer", exact: true }),
       ).toBeVisible();
       await expect(tapped.locator('[data-slot="tooltip-content"]')).toHaveCount(0);
+      // Touch has no Escape: the X shows, and one tap closes.
+      await touchDrawer.getByRole("button", { name: "Close", exact: true }).tap();
+      await expect(touchDrawer).toHaveCount(0);
     } finally {
       await touch.close();
     }

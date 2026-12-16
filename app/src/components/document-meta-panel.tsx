@@ -677,8 +677,7 @@ export function DocumentMetaPanel({
       <section className="shrink-0 border-b border-line" data-testid="document-meta-panel">
         <button
           type="button"
-          // `pr-12` reserves the drawer's overlaid expand control's corner.
-          className="sect flex w-full cursor-pointer items-center gap-2 py-3 pr-12 pl-5 text-left hover:text-t1"
+          className="sect flex w-full cursor-pointer items-center gap-2 px-5 py-3 text-left hover:text-t1"
           aria-expanded={drawerOpen}
           onClick={() => {
             setDrawerOpen((current) => !current);
