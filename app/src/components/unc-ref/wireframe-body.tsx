@@ -26,10 +26,8 @@ import { AnchoredCommentPopover } from "@/components/comments/anchored-comment-p
 import { CommentBar } from "@/components/comments/comment-bar";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
 import { useTrayNote } from "@/components/comments/use-tray-note";
-import {
-  formatWireframeCommentsMessage,
-  WIREFRAME_COMMENT_LIMITS,
-} from "@/lib/wireframe/comments-message";
+import { WIREFRAME_COMMENT_LIMITS } from "@/lib/wireframe/comment-limits";
+import { formatWireframeCommentsMessage } from "@/server/engine/messages/delivery";
 import { CommentLayerProvider, useCommentLayerScope } from "@/components/comments/comment-layers";
 import { useReviewRoot } from "@/hooks/use-review-root";
 import {

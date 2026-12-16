@@ -25,10 +25,8 @@ import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
-import {
-  formatWireframeCommentsMessage,
-  WIREFRAME_COMMENT_LIMITS,
-} from "@/lib/wireframe/comments-message";
+import { WIREFRAME_COMMENT_LIMITS } from "@/lib/wireframe/comment-limits";
+import { formatWireframeCommentsMessage } from "@/server/engine/messages";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import {
   attachHumanTextReferencesInTransaction,
