@@ -17,16 +17,25 @@ import {
 } from "@/server/db/schema";
 import { canonicalRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
 import { readCodeOwnershipArtifacts, resolveCodeOwnership } from "../routing/code-ownership";
-import type { IntegrationProvider } from "../routing/registry";
+import type { InboxOccurrence, IntegrationProvider } from "../routing/registry";
 import {
   forgePayloadSchema,
   type ForgePayload,
   type ForgeFrozenAuthority,
   type ForgeRoutingAuthority,
+  type ForgePushOwnerProof,
 } from "./contracts";
 import type { ForgeRoutingClient, ForgeRoutingClientFactory } from "./client";
 import { inboxForgeRoutingAuthority } from "./sender";
-import { frozenForgeReadAuthority, remoteRoutingEvidence } from "./remote-routing";
+import {
+  frozenForgeReadAuthority,
+  lockRemoteRouting,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "./remote-routing";
+import type { ForgeRoutingEvidence } from "./remote-ingress-contracts";
+import { forgeHeadOwnerLookup } from "./remote-head-owner";
+import type { Tx } from "@/server/task-state/tx";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
 function remoteOwnership(frozen: ForgeRoutingAuthority) {
@@ -42,9 +51,10 @@ function remoteOwnership(frozen: ForgeRoutingAuthority) {
 
 /** Capture before provider I/O so a concurrent reconciliation cannot renew an older proof. */
 async function observePullRequestHeads(
-  db: AppDb,
+  db: AppDb | Tx,
   frozen: ForgeRoutingAuthority,
   target: { branch: string } | { prNumber: number },
+  taskId?: string,
 ) {
   if ("mode" in frozen) {
     const rows = await readCodeOwnershipArtifacts(db, remoteOwnership(frozen));
@@ -52,6 +62,7 @@ async function observePullRequestHeads(
       .filter(
         ({ artifact }) =>
           artifact.type === "pr" &&
+          (!taskId || artifact.taskId === taskId) &&
           ("prNumber" in target
             ? artifact.prNumber === target.prNumber
             : artifact.refData.headBranch === target.branch),
@@ -228,6 +239,114 @@ async function releaseSha(
   if (!("sha" in current)) return { refused: "tag_commit_unverified" };
   return current.sha === eventSha ? { sha: eventSha } : { refused: "stale_tag" };
 }
+async function enrichRemoteHead(
+  db: AppDb,
+  inbox: InboxOccurrence,
+  evidence: ForgeRoutingEvidence,
+  payload: Extract<ForgePayload, { kind: "pr" | "push" }>,
+  clientFactory: ForgeRoutingClientFactory,
+  signal: AbortSignal,
+): Promise<ForgePayload> {
+  const lookup = forgeHeadOwnerLookup(evidence.authority, payload, inbox.eventType);
+  if (!lookup) return payload;
+  const before = await db.transaction(async (tx) => {
+    await lockRemoteRouting(tx, inbox);
+    const holder = await readFrozenForgeOwner(tx, inbox);
+    if (holder && "refused" in holder) throw new RoutingRefusal(holder.refused);
+    const ownership = await resolveCodeOwnership(tx, {
+      ...lookup,
+      awaitLiveHead: true,
+      capturePushOwner: true,
+    });
+    let owner: ForgePushOwnerProof | null = null;
+    if (holder) {
+      if (ownership.kind !== "owner")
+        throw new RoutingRefusal(ownership.kind === "none" ? "owner_changed" : ownership.reason);
+      const frozen = evidence.routing.owner;
+      if (
+        !ownership.pushOwner ||
+        ownership.taskId !== holder.taskId ||
+        (frozen &&
+          (frozen.pushId !== ownership.pushOwner.pushId ||
+            frozen.codeTargetEpoch !== ownership.pushOwner.codeTargetEpoch))
+      )
+        throw new RoutingRefusal("owner_changed");
+      owner = ownership.pushOwner;
+    } else if (ownership.kind !== "none") {
+      // Only a canonical holder may appear after binding. Never bind a new branch owner.
+      throw new RoutingRefusal(ownership.kind === "owner" ? "owner_changed" : ownership.reason);
+    }
+    if (payload.kind === "push" && !owner) return null;
+    const authority = await frozenForgeReadAuthority(tx, evidence, owner);
+    const artifactHeads = await observePullRequestHeads(
+      tx,
+      authority,
+      payload.kind === "pr" ? { prNumber: payload.target.number } : { branch: lookup.branch },
+      owner?.taskId,
+    );
+    return { authority, owner, artifactHeads };
+  });
+  if (!before) return payload;
+  const { authority, owner, artifactHeads } = before;
+  ensureInboundFailureRegistry();
+  const client = inboundForgeClient(db, authority, clientFactory, { signal });
+  const repository = evidence.authority.repository;
+  const ownerProof = owner ? { owner } : {};
+  let live: typeof payload;
+  if (payload.kind === "pr") {
+    const pr = await client.getPullRequestTarget({ number: payload.target.number });
+    if (
+      pr.number !== payload.target.number ||
+      pr.headRepository?.id !== repository.id ||
+      pr.headSha !== payload.headSha ||
+      pr.headBranch !== payload.headBranch ||
+      pr.targetBranch !== payload.baseBranch
+    )
+      throw new RoutingRefusal("stale_head");
+    live = {
+      ...payload,
+      livePullRequestHead: {
+        prNumber: pr.number,
+        headSha: lookup.headSha,
+        artifactHeads,
+        ...ownerProof,
+      },
+      headRepository: { ...repository, fullPath: pr.headRepository.fullPath },
+    };
+  } else {
+    const result = await client.listOpenPullRequestsByHead({ headBranch: lookup.branch });
+    if (result.truncated || result.pullRequests.length > 1)
+      throw new RoutingRefusal("ambiguous_pr");
+    const [pr] = result.pullRequests;
+    if (!pr) throw new RoutingRefusal("no_pull_request");
+    if (pr.headSha !== lookup.headSha || pr.headRepository.id !== repository.id)
+      throw new RoutingRefusal("stale_head");
+    live = {
+      ...payload,
+      livePullRequestHead: {
+        prNumber: pr.number,
+        headSha: lookup.headSha,
+        artifactHeads,
+        ...ownerProof,
+      },
+      discoveredPullRequest: {
+        number: pr.number,
+        headSha: lookup.headSha,
+        headRepository: { ...repository, fullPath: pr.headRepository.fullPath },
+      },
+    };
+  }
+  await db.transaction(async (tx) => {
+    const prepared = { ...inbox, payload: live };
+    await lockRemoteRouting(tx, prepared);
+    const holder = await readFrozenForgeOwner(tx, prepared, { requirePreparedHead: true });
+    if (holder && "refused" in holder) throw new RoutingRefusal(holder.refused);
+    if (holder?.taskId !== owner?.taskId) throw new RoutingRefusal("owner_changed");
+    await frozenForgeReadAuthority(tx, evidence, owner);
+  });
+  return live;
+}
+
 export function createForgeOccurrenceEnricher(
   clientFactory: ForgeRoutingClientFactory,
 ): NonNullable<IntegrationProvider["enrichOccurrence"]> {
@@ -282,23 +401,22 @@ export function createForgeOccurrenceEnricher(
       )
         return projection;
       const evidence = remoteRoutingEvidence(inbox);
-      const readAuthority =
-        evidence && (payload.kind === "push" || payload.kind === "pr")
-          ? await db.transaction((tx) => frozenForgeReadAuthority(tx, evidence))
-          : frozen;
+      if ("mode" in frozen) {
+        if (payload.kind !== "push" && payload.kind !== "pr")
+          return {
+            ...projection,
+            payload: { ...payload, routingRefusal: "tag_commit_unverified" },
+          };
+        if (!evidence) throw new RoutingRefusal("destination_access_revoked");
+        return {
+          ...projection,
+          payload: await enrichRemoteHead(db, inbox, evidence, payload, clientFactory, signal),
+        };
+      }
+      const readAuthority = frozen;
       if (payload.kind === "push") {
         if (!payload.branch || !payload.headSha) return projection;
-        const hasCandidate =
-          "mode" in frozen
-            ? (
-                await resolveCodeOwnership(db, {
-                  ...remoteOwnership(frozen),
-                  branch: payload.branch,
-                  headSha: payload.headSha,
-                  requireConfirmedPush: true,
-                })
-              ).kind !== "none"
-            : await hasPushBranchCandidate(db, frozen, payload.branch);
+        const hasCandidate = await hasPushBranchCandidate(db, frozen, payload.branch);
         if (!hasCandidate) return projection;
         const artifactHeads = await observePullRequestHeads(db, readAuthority, {
           branch: payload.branch,
@@ -351,9 +469,7 @@ export function createForgeOccurrenceEnricher(
           !pr.headRepository ||
           pr.headRepository.id !== frozen.repository.id ||
           pr.headSha !== payload.headSha ||
-          pr.headBranch !== payload.headBranch ||
-          ("mode" in frozen &&
-            (pr.number !== payload.target.number || pr.targetBranch !== payload.baseBranch))
+          pr.headBranch !== payload.headBranch
         )
           return { ...projection, payload: { ...payload, routingRefusal: "stale_head" } };
         return {
@@ -369,8 +485,6 @@ export function createForgeOccurrenceEnricher(
           },
         };
       }
-      if ("mode" in frozen)
-        return { ...projection, payload: { ...payload, routingRefusal: "tag_commit_unverified" } };
       ensureInboundFailureRegistry();
       const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
       const resolved = await releaseSha(db, payload, frozen, client);

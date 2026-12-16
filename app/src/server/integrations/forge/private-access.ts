@@ -37,7 +37,10 @@ export function createForgePrivateAccess(
       const provider = "channel" in input ? input.channel.provider : input.inbox.provider;
       if (
         provider !== frozen.provider ||
-        parsed.data.connectionKey !== forgeConnectionKey(frozen.provider, frozen.config)
+        parsed.data.connectionKey !== forgeConnectionKey(frozen.provider, frozen.config) ||
+        parsed.data.host !== frozen.repository.host ||
+        parsed.data.repoId !== frozen.repository.id ||
+        parsed.data.repoPath !== frozen.repository.fullPath
       )
         return null;
       if ("origin" in input && input.inbox.accountId !== frozen.accountId) return null;
@@ -87,6 +90,7 @@ export function createForgePrivateAccess(
         parsed.data.connectionKey === "" ||
         parsed.data.host !== parsed.data.authority.repository.host ||
         parsed.data.repoId !== parsed.data.authority.repository.id ||
+        parsed.data.repoPath !== parsed.data.authority.repository.fullPath ||
         !isDeepStrictEqual(evidence.data.authority, parsed.data.authority)
       )
         return false;
@@ -132,6 +136,7 @@ export function createForgePrivateAccess(
         evidence.data.providerUserId,
         projectId,
         input.actorOrViewerUserId,
+        "channel" in input ? "enabled" : "epoch",
       );
     },
   };

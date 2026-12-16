@@ -13,12 +13,17 @@ import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
 import type { AuthorityCheck, InboxDelivery, InboxOccurrence } from "../routing/registry";
+import { resolveCodeOwnership } from "../routing/code-ownership";
+import { forgeHeadOwnerLookup } from "./remote-head-owner";
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
 import { readHistoricalForgeRoutingWinner } from "./remote-ingress";
 import { forgeSemanticContentHash } from "./semantic-content";
 import {
   forgeConnectionKey,
+  forgeConversationKey,
+  forgePayloadSchema,
+  type ForgePushOwnerProof,
   forgeRemoteSubscriptionConfigSchema,
   type ForgeRemoteAuthority,
 } from "./contracts";
@@ -63,6 +68,17 @@ export function frozenForgeDestination(evidence: ForgeRoutingEvidence, projectId
 
 const lockedAccounts = new WeakMap<Tx, Set<string>>();
 
+/** Push learns its conversation from the repository-bound PR read, not from caller input. */
+export function forgeRoutingConversation(inbox: InboxOccurrence, authority: ForgeRemoteAuthority) {
+  if (inbox.conversationKey) return inbox.conversationKey;
+  const payload = forgePayloadSchema.safeParse(inbox.payload).data;
+  const pr =
+    payload?.kind === "push" && payload.livePullRequestHead?.owner
+      ? payload.discoveredPullRequest
+      : null;
+  return pr ? forgeConversationKey(authority.repository, { kind: "pr", number: pr.number }) : null;
+}
+
 /** Root prefix for staged attempts. No I/O while normal work owner locks are held. */
 export async function lockRemoteRouting(tx: Tx, inbox: InboxOccurrence) {
   const evidence = remoteRoutingEvidence(inbox);
@@ -77,18 +93,24 @@ export async function lockRemoteRouting(tx: Tx, inbox: InboxOccurrence) {
     lockedAccounts.set(tx, accounts);
   }
   await lockForgeCanonicalRouting(tx, authority, {
-    conversationKey: inbox.conversationKey,
+    conversationKey: forgeRoutingConversation(inbox, authority),
     subjectKey: inbox.subjectKey,
     semanticId: routing.semanticId,
   });
 }
 
 /** The selected owner/create destination is distinct from the original sender authority. */
-export async function frozenForgeReadAuthority(tx: Tx, evidence: ForgeRoutingEvidence) {
+export async function frozenForgeReadAuthority(
+  tx: Tx,
+  evidence: ForgeRoutingEvidence,
+  headOwner?: ForgePushOwnerProof | null,
+) {
   if (evidence.routing.ownerRefusal) throw new RoutingRefusal(evidence.routing.ownerRefusal);
-  const projectId = evidence.routing.owner?.projectId ?? evidence.routing.createProjectId;
+  const projectId =
+    headOwner?.projectId ?? evidence.routing.owner?.projectId ?? evidence.routing.createProjectId;
   const destination = projectId && frozenForgeDestination(evidence, projectId);
-  if (!destination) throw new RoutingRefusal("destination_access_revoked");
+  if (!destination || (headOwner && headOwner.remoteId !== destination.anchor.remoteId))
+    throw new RoutingRefusal("destination_access_revoked");
   const checked = await checkFrozenForgeDestination(tx, evidence, {
     projectId: destination.anchor.projectId,
   });
@@ -156,18 +178,39 @@ export function matchesFrozenForgeCandidate(inbox: InboxOccurrence, candidate: C
   );
 }
 
-export async function readFrozenForgeOwner(tx: Tx, inbox: InboxOccurrence) {
+export async function readFrozenForgeOwner(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  { requirePreparedHead = false }: { requirePreparedHead?: boolean } = {},
+) {
   const evidence = remoteRoutingEvidence(inbox);
   if (!evidence) return null;
   const { authority, routing } = evidence;
-  const current = await readForgeCanonicalOwner(tx, authority, inbox);
+  const current = await readForgeCanonicalOwner(tx, authority, {
+    conversationKey: forgeRoutingConversation(inbox, authority),
+    subjectKey: inbox.subjectKey,
+  });
   if (current && "refused" in current) return current;
   if (routing.ownerRefusal) return { refused: routing.ownerRefusal };
-  const expected = routing.owner?.taskId;
-  if (expected && current?.taskId && expected !== current.taskId)
+  const payload = forgePayloadSchema.safeParse(inbox.payload).data;
+  const live =
+    payload?.kind === "pr" || payload?.kind === "push" ? payload.livePullRequestHead : undefined;
+  const expected = routing.owner?.taskId ?? live?.owner?.taskId;
+  if (
+    (expected && current?.taskId && expected !== current.taskId) ||
+    (live?.owner && live.owner.taskId !== (routing.owner?.taskId ?? current?.taskId))
+  )
     return { refused: "owner_changed" };
   const taskId = expected ?? current?.taskId;
-  if (!taskId) return null;
+  const lookup = payload && forgeHeadOwnerLookup(authority, payload, inbox.eventType);
+  if (!taskId) {
+    if (lookup && live) {
+      const owner = await resolveCodeOwnership(tx, { ...lookup, livePullRequestHead: live });
+      if (owner.kind !== "none")
+        return { refused: owner.kind === "owner" ? "owner_changed" : owner.reason };
+    }
+    return null;
+  }
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
   const destination = task && frozenForgeDestination(evidence, task.projectId);
   if (
@@ -179,6 +222,27 @@ export async function readFrozenForgeOwner(tx: Tx, inbox: InboxOccurrence) {
     !forgeTaskPinMatches(task, destination)
   )
     return { refused: "owner_unauthorized" };
+  if (lookup && (requirePreparedHead || live)) {
+    const proof = live?.owner;
+    if (
+      !proof ||
+      proof.taskId !== task.id ||
+      proof.projectId !== task.projectId ||
+      proof.remoteId !== destination.anchor.remoteId ||
+      (routing.owner &&
+        (proof.pushId !== routing.owner.pushId ||
+          proof.codeTargetEpoch !== routing.owner.codeTargetEpoch))
+    )
+      return { refused: "stale_head" };
+    const ownership = await resolveCodeOwnership(tx, {
+      ...lookup,
+      livePullRequestHead: live,
+      expectedPushOwner: proof,
+    });
+    if (ownership.kind !== "owner")
+      return { refused: ownership.kind === "none" ? "owner_changed" : ownership.reason };
+    if (ownership.taskId !== task.id) return { refused: "owner_changed" };
+  }
   return { taskId, task };
 }
 

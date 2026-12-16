@@ -172,7 +172,9 @@ async function prepareRoutingOwner(
   if (profile.candidate && !matchesFrozenForgeCandidate(context.inbox, profile.candidate))
     throw new RoutingRefusal("destination_access_revoked");
   await prepareForgeRoutingWinner(tx, context.inbox, context.delivery);
-  const canonicalOwner = await readFrozenForgeOwner(tx, context.inbox);
+  const canonicalOwner = await readFrozenForgeOwner(tx, context.inbox, {
+    requirePreparedHead: true,
+  });
   if (canonicalOwner && "refused" in canonicalOwner)
     throw new RoutingRefusal(canonicalOwner.refused);
   if (canonicalOwner && canonicalOwner.taskId !== profile.task.id)
@@ -334,6 +336,9 @@ export async function commitRoutingOwnerInput(
   taskSnapshot?: JsonObject,
 ) {
   context.latestFailureOwner = profile.task.id;
+  const headOwner = await readFrozenForgeOwner(tx, context.inbox, { requirePreparedHead: true });
+  if (headOwner && ("refused" in headOwner || headOwner.taskId !== profile.task.id))
+    throw new RoutingRefusal("refused" in headOwner ? headOwner.refused : "owner_changed");
   const live = await lockRoutingDelivery(tx, context.delivery);
   const sourceAuthorization = await authorizeRoutingOwnerChannel(
     tx,
