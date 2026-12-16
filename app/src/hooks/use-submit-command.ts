@@ -23,6 +23,7 @@ export interface SubmitCommandRequest<Kind extends BrowserCommandKind> {
   label: string;
   input: Inputs[Kind];
   draft?: JsonObject;
+  draftFields?: readonly string[];
   preparation?: Inputs["spawnCoordinator"];
 }
 
@@ -49,6 +50,7 @@ export function useSubmitCommand() {
         }),
         commandId,
         request.draft?.values && isJsonObject(request.draft.values) ? request.draft.values : {},
+        request.draftFields,
       );
       return outbox
         .enqueue({

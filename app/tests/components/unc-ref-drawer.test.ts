@@ -1,5 +1,11 @@
 import { readFileSync } from "node:fs";
-import { createElement, type ReactNode } from "react";
+import {
+  cloneElement,
+  createElement,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { containDrawerEscape } from "@/components/ui/drawer";
@@ -26,11 +32,73 @@ import { taskStateCompactLabel } from "@/lib/task-state/presentation";
 import { taskEntityFixture } from "../helpers/task-entity";
 import { withoutEntry, type UncLinkEntry } from "@/contexts/unc-link";
 import { linkedEntryDue, linkedEntryValue } from "@/components/unc-link-stack";
+import {
+  RefContextsReset,
+  RefDrawerContext,
+  RequestedRefContext,
+  resolveHeaderRef,
+  useHeaderRef,
+  type RefDrawerContextValue,
+} from "@/components/ref-header/ref-contexts";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import {
+  RefHeader,
+  RefHeaderAction,
+  RefHeaderMenu,
+  type RefHeaderProps,
+} from "@/components/ref-header/ref-header";
+import { jsxNodes } from "../helpers/shallow-component";
 
 const { readTaskEntity, readTaskMeta } = vi.hoisted(() => ({
   readTaskEntity: vi.fn(),
   readTaskMeta: vi.fn(),
 }));
+
+// Finish the helper import before queuing mocks so it cannot race their registration.
+const shallow = await vi.hoisted(async () => {
+  const { shallowHooks } = await import("../helpers/shallow-hooks");
+  return { harness: shallowHooks(), active: false };
+});
+// Hooks run for real under `renderToStaticMarkup`; only a shallow render
+// (`shallow.active`) keeps state across calls so a setter can be exercised.
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  const { hooks } = shallow.harness;
+  return {
+    ...react,
+    useState: (...args: Parameters<typeof hooks.useState>) =>
+      shallow.active ? hooks.useState(...args) : react.useState(...args),
+    useCallback: (...args: Parameters<typeof react.useCallback>) =>
+      shallow.active ? hooks.useCallback(...args) : react.useCallback(...args),
+    useMemo: (...args: Parameters<typeof react.useMemo>) =>
+      shallow.active ? hooks.useMemo(...args) : react.useMemo(...args),
+  };
+});
+
+interface SlotProps {
+  className?: string;
+  "data-slot"?: string;
+  children?: ReactNode;
+}
+
+/** Radix and Base UI parts that need their Root, as plain elements carrying their slot. */
+function slotted(tag: string, slot: string) {
+  return ({
+    asChild,
+    render,
+    children,
+    ...props
+  }: {
+    asChild?: boolean;
+    render?: ReactElement<SlotProps>;
+    children?: ReactNode;
+  }) => {
+    const child = asChild && isValidElement<SlotProps>(children) ? children : render;
+    return child
+      ? cloneElement(child, { ...props, "data-slot": slot }, ...(render ? [children] : []))
+      : createElement(tag, { ...props, "data-slot": slot }, children);
+  };
+}
 
 // Render the real TaskBody header and text selection without Vaul's portal
 // or a data provider. The browser spec covers the real drawer positioning.
@@ -38,6 +106,14 @@ vi.mock("@/components/ui/drawer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/ui/drawer")>()),
   DrawerContent: ({ children }: { children: ReactNode }) => createElement("div", null, children),
   DrawerTitle: ({ children }: { children: ReactNode }) => createElement("h2", null, children),
+  DrawerDescription: slotted("p", "drawer-description"),
+  DrawerClose: slotted("button", "drawer-close"),
+}));
+vi.mock("@/components/ui/dialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/ui/dialog")>()),
+  DialogTitle: slotted("h2", "dialog-title"),
+  DialogDescription: slotted("p", "dialog-description"),
+  DialogClose: slotted("button", "dialog-close"),
 }));
 vi.mock("@/hooks/use-task-entity-cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks/use-task-entity-cache")>()),
@@ -717,5 +793,253 @@ describe("shared drawer Escape boundary", () => {
     document.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
     expect(nextHandler).toHaveBeenCalledOnce();
+  });
+});
+
+describe("ref header", () => {
+  const drawerContext = (
+    overrides: Partial<RefDrawerContextValue> = {},
+  ): RefDrawerContextValue => ({
+    expanded: false,
+    setExpanded: vi.fn(),
+    expandable: true,
+    ...overrides,
+  });
+  const header = (props: Partial<RefHeaderProps>) =>
+    createElement(RefHeader, { surface: "drawer", kind: "todo", kindLabel: "Todo", ...props });
+  const inDrawer = (node: ReactNode, requested: string | null = "unc://proj/todo/7-1") =>
+    createElement(
+      RefDrawerContext.Provider,
+      { value: drawerContext() },
+      createElement(RequestedRefContext.Provider, { value: requested }, node),
+    );
+  const count = (html: string, pattern: RegExp) => html.match(pattern)?.length ?? 0;
+  const titles = (html: string) => count(html, /<h2\b/g);
+  const descriptions = (html: string) => count(html, /data-slot="(?:drawer|dialog)-description"/g);
+
+  it("titles a kind-only surface with its strip label", () => {
+    const html = renderToStaticMarkup(inDrawer(header({})));
+    expect(html).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Todo<\/h2>/);
+    expect(titles(html)).toBe(1);
+  });
+
+  it("renders exactly one Title and one Description in every shape", () => {
+    const shapes: Partial<RefHeaderProps>[] = [
+      {},
+      { refValue: null },
+      { refValue: "unc://proj/todo/7-1", facts: "Open" },
+      { title: "Target task" },
+      { title: "Target task", refValue: "unc://proj/task/42", description: "The brief" },
+      { title: "Target task", refValue: null, description: "The brief" },
+      { title: createElement("input"), accessibleTitle: "Edit plan" },
+      { accessibleTitle: "Edit plan", refValue: null },
+    ];
+    for (const surface of ["drawer", "dialog"] as const) {
+      for (const shape of shapes) {
+        const html = renderToStaticMarkup(inDrawer(header({ surface, ...shape })));
+        expect([titles(html), descriptions(html)], JSON.stringify({ surface, ...shape })).toEqual([
+          1, 1,
+        ]);
+      }
+    }
+    // The description owns the primitive; the ref line beside it is plain.
+    const html = renderToStaticMarkup(
+      inDrawer(header({ title: "T", refValue: "unc://proj/task/42", description: "The brief" })),
+    );
+    expect(html).toMatch(/<div[^>]*data-slot="drawer-description"[^>]*>The brief<\/div>/);
+    // A visible title that is not text names the surface through an sr-only Title.
+    const edit = renderToStaticMarkup(
+      inDrawer(header({ title: createElement("input"), accessibleTitle: "Edit plan" })),
+    );
+    expect(edit).toContain("<h2>Edit plan</h2>");
+    expect(edit).toContain("<span");
+  });
+
+  it("resolves the ref line from the identity's three states", () => {
+    expect(resolveHeaderRef(undefined, "unc://p/task/1")).toBe("unc://p/task/1");
+    expect(resolveHeaderRef("unc://p/task/2", "unc://p/task/1")).toBe("unc://p/task/2");
+    expect(resolveHeaderRef(null, "unc://p/task/1")).toBeNull();
+    const Probe = ({ identity }: { identity: string | null | undefined }) =>
+      createElement("output", null, String(useHeaderRef(identity)));
+    const seen = [undefined, "unc://p/task/2", null].map((identity) =>
+      renderToStaticMarkup(
+        createElement(
+          RequestedRefContext.Provider,
+          { value: "unc://p/task/1" },
+          createElement(Probe, { identity }),
+        ),
+      ),
+    );
+    expect(seen).toEqual([
+      "<output>unc://p/task/1</output>",
+      "<output>unc://p/task/2</output>",
+      "<output>null</output>",
+    ]);
+
+    const shown = (refValue: string | null | undefined) =>
+      renderToStaticMarkup(inDrawer(header({ refValue }), "unc://proj/todo/7-1"));
+    expect(shown(undefined)).toContain("unc://proj/todo/7-1");
+    expect(shown("unc://proj/todo/7-2")).toContain("unc://proj/todo/7-2");
+    expect(shown("unc://proj/todo/7-2")).not.toContain("unc://proj/todo/7-1");
+    expect(shown(null)).not.toContain("unc://proj/todo/7-1");
+  });
+
+  it("keeps a dialog clear of the drawer it is rendered inside", () => {
+    const dialog = renderToStaticMarkup(inDrawer(header({ surface: "dialog", title: "Plan" })));
+    expect(dialog).not.toContain("unc://proj/todo/7-1");
+    expect(dialog).not.toContain('data-slot="drawer-expand"');
+    expect(dialog).toContain('data-slot="dialog-close"');
+    expect(dialog).not.toContain('data-slot="drawer-close"');
+    // Handed its own requested ref, a dialog shows that one.
+    expect(
+      renderToStaticMarkup(
+        inDrawer(header({ surface: "dialog", requestedRef: "unc://proj/plan/3-1" })),
+      ),
+    ).toContain("unc://proj/plan/3-1");
+    // A drawer header under a reset (every dialog's content) sees no drawer at all.
+    const reset = renderToStaticMarkup(
+      inDrawer(createElement(RefContextsReset, null, header({ title: "Plan" }))),
+    );
+    expect(reset).not.toContain("unc://proj/todo/7-1");
+    expect(reset).not.toContain('data-slot="drawer-expand"');
+    expect(reset).not.toContain("ref-header-close");
+    const dialogSource = readFileSync("src/components/ui/dialog.tsx", "utf8");
+    expect(dialogSource.match(/<RefContextsReset>\{children\}<\/RefContextsReset>/g)).toHaveLength(
+      2,
+    );
+  });
+
+  it("takes expand and the touch-only close from the drawer, explicit props first", () => {
+    const html = renderToStaticMarkup(inDrawer(header({ title: "T" })));
+    expect(html).toMatch(/<button[^>]*aria-label="Expand drawer"[^>]*data-slot="drawer-expand"/);
+    expect(html).toMatch(
+      /<button[^>]*aria-label="Close"[^>]*class="[^"]*ref-header-close-touch[^"]*"[^>]*data-slot="drawer-close"/,
+    );
+    const labelled = renderToStaticMarkup(
+      inDrawer(
+        header({
+          expand: { expanded: true, onToggle: vi.fn(), label: "Collapse", mode: "drawer" },
+        }),
+      ),
+    );
+    expect(labelled).toMatch(
+      /aria-label="Collapse drawer"[^>]*>.*?<span class="ref-header-label">Collapse<\/span>/,
+    );
+    const maximize = renderToStaticMarkup(
+      header({
+        surface: "dialog",
+        expand: { expanded: false, onToggle: vi.fn(), mode: "maximize" },
+      }),
+    );
+    expect(maximize).toContain('aria-label="Maximize"');
+    expect(renderToStaticMarkup(inDrawer(header({ expand: false })))).not.toContain(
+      "drawer-expand",
+    );
+    // Outside a `RefDrawerContent` there is no drawer to close or expand.
+    const bare = renderToStaticMarkup(header({ title: "T" }));
+    expect(bare).not.toContain("drawer-expand");
+    expect(bare).not.toContain("ref-header-close");
+
+    const css = readFileSync("src/app/components.css", "utf8");
+    expect(css).toMatch(/\.ref-header \.ref-header-close-touch \{\s*display: none;/);
+    expect(css).toMatch(
+      /@media \(hover: none\) \{\s*\.ref-header \.ref-header-close-touch \{\s*display: grid;/,
+    );
+  });
+
+  it("passes test ids, downloads and external targets through to the action", () => {
+    const download = renderToStaticMarkup(
+      createElement(RefHeaderAction, {
+        label: "Download patch",
+        href: "/api/patch",
+        download: "change.patch",
+        "data-testid": "diff-drawer-download-patch",
+      }),
+    );
+    expect(download).toMatch(
+      /<a\b(?=[^>]*href="\/api\/patch")(?=[^>]*download="change\.patch")(?=[^>]*data-testid="diff-drawer-download-patch")(?=[^>]*aria-label="Download patch")/,
+    );
+    const external = renderToStaticMarkup(
+      createElement(RefHeaderAction, {
+        label: "Open on GitHub",
+        href: "https://github.com/o/r/commit/abc",
+        external: true,
+        "data-testid": "commit-drawer-sha-link",
+      }),
+    );
+    expect(external).toMatch(
+      /<a\b(?=[^>]*target="_blank")(?=[^>]*rel="noopener noreferrer")(?=[^>]*data-testid="commit-drawer-sha-link")/,
+    );
+    expect(external).toContain("lucide-arrow-up-right");
+    const toggle = renderToStaticMarkup(
+      createElement(RefHeaderAction, {
+        label: "History",
+        onClick: vi.fn(),
+        pressed: true,
+        labelled: true,
+        "data-testid": "history-toggle",
+      }),
+    );
+    expect(toggle).toMatch(
+      /<button\b(?=[^>]*type="button")(?=[^>]*aria-pressed="true")(?=[^>]*class="[^"]*\bon\b)(?=[^>]*data-testid="history-toggle")/,
+    );
+    expect(toggle).toContain('<span class="ref-header-label">History</span>');
+  });
+
+  it("puts secondary actions behind one labelled ⋯ trigger", () => {
+    const html = renderToStaticMarkup(
+      createElement(RefHeaderMenu, { "data-testid": "plan-drawer-more" }),
+    );
+    expect(html).toMatch(
+      /<button\b(?=[^>]*aria-label="More actions")(?=[^>]*data-testid="plan-drawer-more")(?=[^>]*class="[^"]*iconbtn size-7)/,
+    );
+    expect(html).toContain("lucide-ellipsis");
+  });
+
+  describe("RefDrawerContent expand state", () => {
+    const shell = (props: Partial<Parameters<typeof RefDrawerContent>[0]>) => {
+      const render = shallow.harness.mount();
+      return (next: Partial<Parameters<typeof RefDrawerContent>[0]> = props) => {
+        shallow.active = true;
+        try {
+          const root = render(() => RefDrawerContent({ children: null, ...next })) as ReactElement<{
+            expanded: boolean;
+            expandable: boolean;
+            children: ReactNode;
+          }>;
+          const provider = jsxNodes<{ value?: RefDrawerContextValue; children?: ReactNode }>(
+            root,
+          ).find((node) => node.type === RefDrawerContext.Provider);
+          return { root, context: provider?.props.value };
+        } finally {
+          shallow.active = false;
+        }
+      };
+    };
+
+    it("toggles on its own without the controlled pair", () => {
+      const view = shell({});
+      const first = view();
+      expect(first.root.props.expanded).toBe(false);
+      // The drawer's own corner expand stays off: the header holds it.
+      expect(first.root.props.expandable).toBe(false);
+      expect(first.context?.expandable).toBe(true);
+      first.context?.setExpanded(true);
+      const second = view();
+      expect(second.root.props.expanded).toBe(true);
+      expect(second.context?.expanded).toBe(true);
+    });
+
+    it("follows its props when controlled", () => {
+      const onExpandedChange = vi.fn();
+      const view = shell({ expanded: false, onExpandedChange });
+      const first = view();
+      first.context?.setExpanded(true);
+      expect(onExpandedChange).toHaveBeenCalledWith(true);
+      expect(view().root.props.expanded).toBe(false);
+      const opened = view({ expanded: true, onExpandedChange });
+      expect(opened.root.props.expanded).toBe(true);
+      expect(opened.context?.expanded).toBe(true);
+    });
   });
 });
