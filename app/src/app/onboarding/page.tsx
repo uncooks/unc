@@ -10,6 +10,8 @@ import {
   subscribeOnline,
 } from "@/lib/server-reachability";
 import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
+import { settleObservedReads } from "@/lib/authoritative-read";
 import { errorText } from "@/lib/error-text";
 import { Check, FolderGit2, GitBranch, Plug, Server, UserPlus } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -256,7 +258,9 @@ function OnboardingContent() {
   /**
    * Publishes a status read straight from the server unless newer progress is
    * already known: a progress row older than the one rendered or written, or
-   * any progress once setup completed, is dropped. Resolves to whether it was published.
+   * any progress once setup completed, is dropped. A status read of the page
+   * still out is newer (the request link queues it behind this one), so it is
+   * waited for rather than cancelled. Resolves to whether it was published.
    */
   const publishStatus = useCallback(
     async (status: BootStatus) => {
@@ -268,12 +272,16 @@ function OnboardingContent() {
         return status.progress.revision >= known;
       };
       if (!newer()) return false;
-      await utils.bootstrap.status.cancel();
+      await settleObservedReads({
+        queryClient,
+        queryKey: getQueryKey(trpc.bootstrap.status, undefined, "query"),
+        join: () => utils.bootstrap.status.fetch(undefined, { staleTime: 0 }),
+      });
       if (!newer()) return false;
       utils.bootstrap.status.setData(undefined, status);
       return true;
     },
-    [utils],
+    [utils, queryClient],
   );
   /** Settles an unconfirmed Project create from a fresh status read; rejects when the read fails. */
   const reconcile = useCallback(async () => {

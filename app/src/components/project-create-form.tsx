@@ -16,6 +16,8 @@ import {
   REPOSITORY_RUNTIME_REQUIRED,
 } from "@/components/repository-runtime-required";
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { InlineEdit } from "@/components/ui/inline-edit";
@@ -70,6 +72,7 @@ import {
   useRemoteVerification,
 } from "@/hooks/use-remote-verification";
 import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
+import { readAuthoritative } from "@/lib/authoritative-read";
 
 export interface OnboardingProjectRepository {
   repoUrl: string;
@@ -202,6 +205,7 @@ export function ProjectCreateForm({
   };
   const kbsKeyPending = useKbsKeyPending(accountId);
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const probeRepo = trpc.project.probeRepository.useMutation();
   async function projectCreated(p: { id: string; slug: string } | null | undefined) {
     if (!p) return;
@@ -443,9 +447,18 @@ export function ProjectCreateForm({
       } else {
         // The create may have committed: show what the list says, never resend.
         setUnconfirmed(true);
-        const projects = await utils.client.project.listForAccount.query({ accountId });
-        await utils.project.listForAccount.cancel({ accountId });
-        utils.project.listForAccount.setData({ accountId }, projects);
+        const input = { accountId };
+        await readAuthoritative({
+          queryClient,
+          queryKey: getQueryKey(trpc.project.listForAccount, input, "query"),
+          read: () => utils.client.project.listForAccount.query(input),
+          join: () => utils.project.listForAccount.fetch(input, { staleTime: 0 }),
+          publish: (projects) => {
+            utils.project.listForAccount.setData(input, projects);
+          },
+          // Rows carry dates, which only their serialized form compares.
+          same: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+        });
         void utils.project.list.invalidate();
         void utils.projectRemotes.list.invalidate({ accountId });
       }

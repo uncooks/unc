@@ -169,7 +169,7 @@ function useRemotesRead(owner: RemoteOwner): () => Promise<ProjectRemotesView> {
   return () => {
     const key = { accountId: owner.accountId, projectId: owner.projectId };
     const queryKey = getQueryKey(trpc.projectRemotes.get, key, "query");
-    return readRemotes(utils, key, () => queryClient.isFetching({ queryKey, exact: true }) > 0);
+    return readRemotes(utils, key, { queryClient, queryKey });
   };
 }
 

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCClientError } from "@trpc/client";
+import { CancelledError } from "@tanstack/react-query";
 
 type HookValue = object | string | number | boolean | null;
 interface MutationOptions {
@@ -119,6 +120,12 @@ const mocks = vi.hoisted(() => {
     /** Whether an observer's read of the remotes view is out. */
     remotesFetching: false,
     remotesFetch: vi.fn(() => Promise.resolve()),
+    /** The cached account project list and whether an observer's read of it is out. */
+    projectsCached: undefined as object[] | undefined,
+    projectsInvalidated: false,
+    projectsFetching: false,
+    projectsFetch: vi.fn(() => Promise.resolve()),
+    projectsSetData: vi.fn(),
     subviewClose: vi.fn(),
     states: [] as HookValue[],
     connected: true,
@@ -175,12 +182,37 @@ vi.mock("react", async (original) => ({
 }));
 vi.mock("@tanstack/react-query", async (original) => ({
   ...(await original<typeof import("@tanstack/react-query")>()),
-  useQueryClient: () => ({ isFetching: () => (mocks.remotesFetching ? 1 : 0) }),
+  useQueryClient: () => ({
+    isFetching: ({ queryKey }: { queryKey: [object] }) =>
+      ("projectId" in queryKey[0] ? mocks.remotesFetching : mocks.projectsFetching) ? 1 : 0,
+    getQueryState: (queryKey: [object]) =>
+      "projectId" in queryKey[0]
+        ? queryState(mocks.remotesView ?? undefined, false)
+        : queryState(mocks.projectsCached, mocks.projectsInvalidated),
+  }),
 }));
-// The tRPC proxy is mocked, so its query keys are too.
+interface QueryStateFixture {
+  data: object | undefined;
+  isInvalidated: boolean;
+}
+/** The cache's state of a query: the same object until the query is read, set or invalidated. */
+const queryStates = new WeakMap<object, Record<"valid" | "invalidated", QueryStateFixture>>();
+const EMPTY_QUERY = {
+  valid: { data: undefined, isInvalidated: false },
+  invalidated: { data: undefined, isInvalidated: true },
+};
+function queryState(data: object | undefined, invalidated: boolean): QueryStateFixture {
+  let states = data ? queryStates.get(data) : EMPTY_QUERY;
+  if (!states && data) {
+    states = { valid: { data, isInvalidated: false }, invalidated: { data, isInvalidated: true } };
+    queryStates.set(data, states);
+  }
+  return (states ?? EMPTY_QUERY)[invalidated ? "invalidated" : "valid"];
+}
+// The tRPC proxy is mocked, so its query keys are too: the input tells the queries apart.
 vi.mock("@trpc/react-query", async (original) => ({
   ...(await original<typeof import("@trpc/react-query")>()),
-  getQueryKey: () => [["projectRemotes", "get"]],
+  getQueryKey: (_procedure: object, input: object) => [input],
 }));
 vi.mock("@/hooks/use-project-setting", () => ({
   useProjectSettingSource: () => ({
@@ -279,7 +311,12 @@ vi.mock("@/components/providers", () => {
         },
         project: {
           list: invalidate,
-          listForAccount: { ...invalidate, cancel: () => Promise.resolve(), setData: vi.fn() },
+          listForAccount: {
+            ...invalidate,
+            getData: () => mocks.projectsCached,
+            fetch: mocks.projectsFetch,
+            setData: mocks.projectsSetData,
+          },
           get: invalidate,
           getWebhookStatus: invalidate,
           forgeAutomation: invalidate,
@@ -447,6 +484,9 @@ beforeEach(() => {
   mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
   mocks.surfacesQuery = null;
   mocks.remotesFetching = false;
+  mocks.projectsCached = undefined;
+  mocks.projectsInvalidated = false;
+  mocks.projectsFetching = false;
   mocks.surfacesFetch.mockImplementation(() => Promise.resolve(mocks.surfaces));
   mocks.surfacesCancel.mockImplementation(() => Promise.resolve());
   mocks.surfacesCached = undefined;
@@ -2632,11 +2672,12 @@ describe("project remotes contract", () => {
       });
 
       it.each([
-        ["answered", false],
-        ["still out", true],
+        ["answered", 0],
+        ["still out", 1],
+        ["cancelled and replaced while out", 2],
       ])(
         "publishes no delayed read over a newer view another read %s, and keeps the draft",
-        async (_, inFlight) => {
+        async (_, observerReads) => {
           mocks.remotes.probe.mockResolvedValue(API_PREVIEW);
           mocks.remotes.add.mockRejectedValue(trpcFailure("INTERNAL_SERVER_ERROR", "boom"));
           const withAdd = viewOf("v2", [
@@ -2651,8 +2692,11 @@ describe("project remotes contract", () => {
           ]);
           const held = Promise.withResolvers<RemotesViewFixture>();
           mocks.remotesRead.mockReturnValueOnce(held.promise).mockResolvedValueOnce(removed);
-          const observer = Promise.withResolvers<undefined>();
-          if (inFlight)
+          // Each observer read but the last is cancelled by the one replacing it.
+          const observers = Array.from({ length: observerReads }, () =>
+            Promise.withResolvers<undefined>(),
+          );
+          for (const observer of observers)
             mocks.remotesFetch.mockImplementationOnce(() =>
               observer.promise.then(() => {
                 mocks.remotesView = removed;
@@ -2665,17 +2709,18 @@ describe("project remotes contract", () => {
             expect(mocks.remotesRead).toHaveBeenCalledOnce();
           });
           // The settings signal refetched this tab's view while the read was out.
-          if (inFlight) mocks.remotesFetching = true;
+          if (observerReads > 0) mocks.remotesFetching = true;
           else mocks.remotesView = removed;
           held.resolve(withAdd);
-          if (inFlight) {
+          for (const [index, observer] of observers.entries()) {
             await vi.waitFor(() => {
-              expect(mocks.remotesFetch).toHaveBeenCalledOnce();
+              expect(mocks.remotesFetch).toHaveBeenCalledTimes(index + 1);
             });
             // The delayed read waits for the observer's answer and publishes nothing.
             expect(mocks.remotesRead).toHaveBeenCalledOnce();
             expect(mocks.remotesSetData).not.toHaveBeenCalled();
-            observer.resolve(undefined);
+            if (index < observers.length - 1) observer.reject(new CancelledError());
+            else observer.resolve(undefined);
           }
           // It disagrees with what was observed: one read sent after it decides.
           await vi.waitFor(() => {
@@ -2700,7 +2745,7 @@ describe("project remotes contract", () => {
           expect(mocks.subviewClose).not.toHaveBeenCalled();
           expect(mocks.remotes.probe).toHaveBeenCalledOnce();
           expect(mocks.remotes.add).toHaveBeenCalledOnce();
-          expect(mocks.remotesFetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+          expect(mocks.remotesFetch).toHaveBeenCalledTimes(observerReads);
         },
       );
 
@@ -2993,6 +3038,65 @@ describe("actions bound to the form that started them", () => {
       expect(mocks.accountProjects).toHaveBeenCalledTimes(2);
       expect(creates()).toBe(1);
     });
+
+    it.each([
+      ["answered", "answered"],
+      ["still out", "out"],
+      ["only marked stale, with no table mounted", "invalidated"],
+    ] as const)(
+      "keeps a newer project list another read %s over the delayed read after an unknown create",
+      async (_label, other) => {
+        const inFlight = other === "out";
+        mocks.scalarReply = (input) =>
+          "slug" in input
+            ? Promise.reject(uncertain())
+            : Promise.resolve({ defaultBranch: "main", gitProvider: "github" });
+        const shown = [{ id: "other", slug: "old-name" }];
+        // Another tab renamed a project; the Projects table read it again.
+        const renamed = [{ id: "other", slug: "new-name" }];
+        mocks.projectsCached = shown;
+        const held = Promise.withResolvers<object[]>();
+        mocks.accountProjects.mockReturnValueOnce(held.promise).mockResolvedValueOnce(renamed);
+        const table = Promise.withResolvers<undefined>();
+        if (inFlight)
+          mocks.projectsFetch.mockImplementationOnce(() =>
+            table.promise.then(() => {
+              mocks.projectsCached = renamed;
+              mocks.projectsFetching = false;
+            }),
+          );
+        const view = mountScalar(false);
+        submit(view());
+        await vi.waitFor(() => {
+          expect(mocks.accountProjects).toHaveBeenCalledOnce();
+        });
+        if (other === "out") mocks.projectsFetching = true;
+        else if (other === "answered") mocks.projectsCached = renamed;
+        else mocks.projectsInvalidated = true;
+        held.resolve(shown);
+        if (inFlight) {
+          // The table's read queued behind this one: it is waited for, not cancelled.
+          await vi.waitFor(() => {
+            expect(mocks.projectsFetch).toHaveBeenCalledOnce();
+          });
+          expect(mocks.accountProjects).toHaveBeenCalledOnce();
+          expect(mocks.projectsSetData).not.toHaveBeenCalled();
+          table.resolve(undefined);
+        }
+        await vi.waitFor(() => {
+          expect(saveButton(view()).disabled).toBe(false);
+        });
+        // The lists disagree, so one read sent after both decides.
+        expect(mocks.accountProjects).toHaveBeenCalledTimes(2);
+        expect(mocks.projectsSetData.mock.calls).toEqual([
+          [{ accountId: "synthetic-account" }, renamed],
+        ]);
+        expect(hasTestId(view(), "new-project-unconfirmed")).toBe(true);
+        expect(field(view(), "new-project-slug").value).toBe("synthetic-project");
+        expect(mocks.projectsFetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+        expect(creates()).toBe(1);
+      },
+    );
 
     it("stops a token create when the contract moves while the token is sealed", async () => {
       const key = Promise.withResolvers<{ kid: string; publicKey: string }>();

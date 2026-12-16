@@ -126,6 +126,9 @@ const mocks = vi.hoisted(() => ({
   /** A direct setup status read, and the cache writes it publishes. */
   statusRead: vi.fn(),
   statusSetData: vi.fn(),
+  /** Whether the page's own status read is out, and joining it. */
+  statusFetching: false,
+  statusFetch: vi.fn(() => Promise.resolve()),
   appConfigured: false,
   createdPublic: false,
   omitCreatedPublic: false,
@@ -410,6 +413,7 @@ vi.mock("@tanstack/react-query", async (original) => ({
   useQueryClient: () => ({
     clear: mocks.clear,
     getMutationCache: () => mutationClient.getMutationCache(),
+    isFetching: () => (mocks.statusFetching ? 1 : 0),
   }),
 }));
 vi.mock("@/lib/sealed-secret", async (original) => {
@@ -442,7 +446,7 @@ vi.mock("@/components/providers", () => ({
                 },
           }),
           setData: mocks.statusSetData,
-          cancel: () => Promise.resolve(),
+          fetch: mocks.statusFetch,
           invalidate: mocks.invalidateBootstrap,
         },
       },
@@ -487,6 +491,7 @@ vi.mock("@/components/providers", () => ({
     }),
     bootstrap: {
       status: {
+        _def: () => ({ path: ["bootstrap", "status"] }),
         useQuery: () => ({
           data: {
             isFirstRun: false,
@@ -706,6 +711,8 @@ beforeEach(() => {
   mocks.onboardingSources = null;
   mocks.onboardingRevision = 1;
   mocks.cachedRevision = 1;
+  mocks.statusFetching = false;
+  mocks.statusFetch.mockClear();
   mocks.saveProgress.mockReset();
   mocks.surfaces = { remotes: false, removal: false, branchEditing: false };
   mocks.remotesProbe.mockReset();
@@ -4143,6 +4150,40 @@ describe("onboarding repository choice", () => {
       });
       await expect(settled).resolves.toBe("superseded");
       expect(mocks.statusSetData).not.toHaveBeenCalled();
+    });
+
+    it("waits for the page's status read queued behind its own and publishes nothing older", async () => {
+      const tree = capturePage("project");
+      const { reconcile } = projectStep(tree());
+      const read = Promise.withResolvers<object>();
+      mocks.statusRead.mockReturnValueOnce(read.promise);
+      const page = Promise.withResolvers<undefined>();
+      mocks.statusFetch.mockImplementationOnce(() =>
+        page.promise.then(() => {
+          mocks.cachedRevision = 4;
+          mocks.statusFetching = false;
+        }),
+      );
+      const settled = reconcile();
+      await vi.waitFor(() => {
+        expect(mocks.statusRead).toHaveBeenCalledOnce();
+      });
+      // The page read the status again after this read went out.
+      mocks.statusFetching = true;
+      mocks.statusSetData.mockClear();
+      read.resolve({
+        isFirstRun: false,
+        progress: { ...progressAt(3, "project"), accountId: "a" },
+      });
+      await vi.waitFor(() => {
+        expect(mocks.statusFetch).toHaveBeenCalledOnce();
+      });
+      expect(mocks.statusSetData).not.toHaveBeenCalled();
+      page.resolve(undefined);
+      // That read answered newer progress, so this one is dropped.
+      await expect(settled).resolves.toBe("superseded");
+      expect(mocks.statusSetData).not.toHaveBeenCalled();
+      expect(mocks.statusRead).toHaveBeenCalledOnce();
     });
 
     it("never replaces a completed status with an older progress read", async () => {

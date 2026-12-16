@@ -1,5 +1,6 @@
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { TrpcUtils } from "@/components/providers";
+import { type ObservedReads, readAuthoritative } from "@/lib/authoritative-read";
 import { trpcErrorCode, writeOutcome } from "@/lib/write-outcome";
 import type { AppRouter } from "@/server/trpc/router";
 
@@ -37,43 +38,25 @@ export async function refreshRemoteReads(utils: TrpcUtils, owner: RemoteOwner): 
   ]);
 }
 
-/** Another read of the remotes kept disagreeing with a direct read, so neither was published. */
-export class RemotesReadConflictError extends Error {
-  constructor() {
-    super("The remotes changed while they were being read. Check again.");
-  }
-}
-
 /**
- * Reads the remotes view straight from the server and publishes it. Rejects
- * when the read fails, so a caller never mistakes the cached view for an answer.
- *
- * `observing` tells whether an observer's read of the same view is out. Such a
- * read, or one that answered while this one was out, may be newer: its answer
- * is awaited, an equal view settles the read, and a different one is checked
- * once more with a read sent after it. A second disagreement publishes nothing
- * and rejects with `RemotesReadConflictError`.
+ * Reads the remotes view straight from the server and publishes it, settled
+ * against this page's own reads of the view (see `readAuthoritative`).
  */
-export async function readRemotes(
+export function readRemotes(
   utils: TrpcUtils,
   owner: RemoteOwner,
-  observing: () => boolean,
+  observed: Pick<ObservedReads<ProjectRemotesView>, "queryClient" | "queryKey">,
 ): Promise<ProjectRemotesView> {
   const key = { accountId: owner.accountId, projectId: owner.projectId };
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const before = utils.projectRemotes.get.getData(key);
-    const view = await utils.client.projectRemotes.get.query(key);
-    // Joins the observer's read still out; a failed one leaves the cache as it was.
-    if (observing())
-      await utils.projectRemotes.get.fetch(key, { staleTime: 0 }).catch(() => undefined);
-    const observed = utils.projectRemotes.get.getData(key);
-    if (observed === before) {
+  return readAuthoritative({
+    ...observed,
+    read: () => utils.client.projectRemotes.get.query(key),
+    join: () => utils.projectRemotes.get.fetch(key, { staleTime: 0 }),
+    publish: (view) => {
       utils.projectRemotes.get.setData(key, view);
-      return view;
-    }
-    if (observed?.version === view.version) return view;
-  }
-  throw new RemotesReadConflictError();
+    },
+    same: (a, b) => a.version === b.version,
+  });
 }
 
 /**

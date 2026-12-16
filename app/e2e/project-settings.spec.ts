@@ -3461,6 +3461,74 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     expect(f.remotesOf(project.id).find((remote) => remote.name === "docs")?.state).toBe("retired");
   });
 
+  test("a delayed read after an unconfirmed add waits through a cancelled newer read for the one replacing it", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "late-cancelled");
+    const second = repoUrl(`${project.slug}-docs`);
+    f.grant(second, APP);
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl(`${project.slug}-api`) });
+    await openSettings(page, project.id, "desktop");
+    await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+    const section = await remotesSection(page);
+    await section.getByTestId("project-remote-edit").click();
+    const form = page.getByTestId("settings-subview-content").getByTestId("project-remote-form");
+    await form.getByTestId("project-remote-name").fill("docs");
+    await form.getByTestId("project-remote-url-input").fill(second);
+    await expectCovered(form, "project-remote-coverage");
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    // The add lands but its reply is lost; the read that settles it sees the add, then waits.
+    f.failAfterCommit("add", "abort");
+    const late = f.hold("get");
+    const queued = f.hold("get");
+    const before = f.mark();
+    await form.getByTestId("project-remote-submit").click();
+    await late.arrived;
+    // This tab reads the remotes again on return; that read queues behind the held one.
+    const refreshed = f.mark();
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    await expect
+      .poll(() => f.callsTo("remoteCutover.surfaces", refreshed).length, { timeout: UI_TIMEOUT })
+      .toBeGreaterThan(0);
+    expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
+    late.release();
+    await queued.arrived;
+    // Another tab removes the added remote; its signal cancels the read now out, and the
+    // read replacing it queues behind that request.
+    f.retire(project.id, "docs");
+    const signalled = f.mark();
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect
+      .poll(() => callsFor(f, "project.get", project.id, signalled).length, {
+        timeout: UI_TIMEOUT,
+      })
+      .toBeGreaterThan(0);
+    expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(2);
+    await expect(form.getByTestId("project-remote-submit")).toBeDisabled();
+    // The cancelled read's answer reaches nobody; the replacing read and one read sent after
+    // it decide, and the add is not in the settings.
+    queued.release();
+    await expect
+      .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
+        timeout: UI_TIMEOUT,
+      })
+      .toBe(4);
+    await expect(form.getByTestId("project-remote-submit")).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect(form.getByTestId("project-remote-name")).toHaveValue("docs");
+    await expect(form.getByTestId("project-remote-url-input")).toHaveValue(second);
+    await expect(form.getByTestId("project-remote-unconfirmed")).toHaveText(
+      UNCONFIRMED_REMOTE_CHANGE,
+    );
+    await expect(form.getByTestId("project-remote-reconcile-failed")).toHaveCount(0);
+    await expect(page.getByTestId("project-remote-summary-docs")).toHaveCount(0);
+    await expect.poll(() => f.pendingCalls).toBe(0);
+    expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(4);
+    expect(f.callsTo("projectRemotes.add")).toHaveLength(1);
+  });
+
   test("a failed removal check: Check again reads the remotes, checks the new version, and Remove sends it once", async ({
     page,
   }) => {
