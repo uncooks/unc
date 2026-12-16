@@ -27,6 +27,7 @@ import {
   memoryStages,
   projects,
   providerEventReceipts,
+  codeOwnershipRecords,
   forgeSelfOperations,
   resultAttemptPublications,
   resultAttempts,
@@ -140,7 +141,11 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { actionCredentials, abandonActionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
-import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  seedPinnedGithubCredential,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -608,8 +613,17 @@ describe("updateStatus composite abandon action", () => {
  * A submitted Result attempt under review, published as pull request 91 from
  * `headSha`, with the matching PR artifact the sidebar reads.
  */
-async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+async function seedPublishedReview(
+  db: TestDb,
+  s: Awaited<ReturnType<typeof scaffoldTask>>,
+  pinned?: { repoUrl: string; forgeRepoId: string },
+) {
+  const { repoUrl, forgeRepoId } = pinned ?? {
+    repoUrl: "https://github.com/o/r",
+    forgeRepoId: "7",
+  };
+  if (!pinned) await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, s.projectId));
+  const prUrl = `${repoUrl}/pull/91`;
   const branch = "archive-merged-91";
   const headSha = "c".repeat(40);
   await updateTaskPolicy(db, s.taskId, {
@@ -663,7 +677,7 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
     provider: "github",
     providerPullRequestId: "91",
     providerPullRequestNumber: 91,
-    providerPullRequestUrl: "https://github.com/o/r/pull/91",
+    providerPullRequestUrl: prUrl,
     baseBranch: "main",
     headBranch: branch,
     submittedHeadSha: headSha,
@@ -679,18 +693,18 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
       providerId: "91",
       headBranch: branch,
       headSha,
-      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+      repository: { provider: "github", host: "github.com", forgeRepoId },
     },
     prNumber: 91,
-    prUrl: "https://github.com/o/r/pull/91",
+    prUrl,
   });
   const status = {
     id: "91",
     number: 91,
     state: "open" as const,
-    webUrl: "https://github.com/o/r/pull/91",
-    sourceRepositoryId: "7",
-    targetRepositoryId: "7",
+    webUrl: prUrl,
+    sourceRepositoryId: forgeRepoId,
+    targetRepositoryId: forgeRepoId,
     mergeable: true,
     headBranch: branch,
     headSha,
@@ -700,6 +714,183 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
   };
   return { attempt, status };
 }
+
+describe("ordinary Archive on a non-default pinned repository", () => {
+  it.each([
+    ["completes and replays with the scalar default", true, "valid"],
+    ["completes and replays without scalar Git configuration", false, "valid"],
+    ["refuses the same PR number from the default repository", true, "wrong repository"],
+    ["refuses stale merge evidence after the task is repinned", false, "repinned"],
+  ] as const)("%s", async (_label, scalarDefault, evidence) => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { db, pglite } = await createTestDatabase();
+    const getStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const repoA = { repoUrl: FIXTURE_GIT_ROUTE.repoUrl, forgeRepoId: "7" };
+      const repoB = { repoUrl: "https://github.com/o/secondary", forgeRepoId: "42" };
+      const common = {
+        accountId: s.accountId,
+        projectId: s.projectId,
+        state: "attached",
+        defaultBranch: "main",
+        origin: "https://github.com",
+        gitProvider: "github",
+      } as const;
+      const [a, b] = await db.transaction(
+        async (tx) =>
+          [
+            await insertProjectRemote(tx, { ...common, ...repoA }),
+            await insertProjectRemote(tx, { ...common, ...repoB, name: "secondary" }),
+          ] as const,
+      );
+      expect(a).toMatchObject({ state: "attached", isDefault: true });
+      expect(b).toMatchObject({ state: "attached", isDefault: false });
+      await seedPinnedGithubCredential(db, s.accountId, [a, b]);
+      await seedVerifiedGitCoordinator(db, s, {
+        repoUrl: repoB.repoUrl,
+        verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: repoB.forgeRepoId },
+      });
+      await db
+        .update(tasks)
+        .set({ remoteId: b.id, baseBranch: "main" })
+        .where(eq(tasks.id, s.taskId));
+      // Publication evidence is historical and keeps B's identity across scalar changes.
+      const { attempt, status } = await seedPublishedReview(db, s, repoB);
+      await db
+        .update(projects)
+        .set(
+          scalarDefault
+            ? { ...repoA, gitProvider: "github", defaultBranch: "main" }
+            : { repoUrl: null, forgeRepoId: null, gitProvider: null, defaultBranch: null },
+        )
+        .where(eq(projects.id, s.projectId));
+      const merged: PullRequestStatus = {
+        ...status,
+        state: "merged",
+        mergeCommitSha: "d".repeat(40),
+        mergedAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      const reads: RuntimeGitProvider["repository"][] = [];
+      getStatus.mockImplementation(async function (this: RuntimeGitProvider) {
+        reads.push(this.repository);
+        if (evidence === "repinned")
+          await db.update(tasks).set({ remoteId: a.id }).where(eq(tasks.id, s.taskId));
+        if (evidence === "wrong repository")
+          return {
+            ...merged,
+            webUrl: `${repoA.repoUrl}/pull/${String(merged.number)}`,
+            sourceRepositoryId: repoA.forgeRepoId,
+            targetRepositoryId: repoA.forgeRepoId,
+          };
+        return merged;
+      });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const request = {
+        projectId: s.projectId,
+        id: s.taskId,
+        ...(await abandonActionCredentials(db, s.taskId, "archive-pinned-merge")),
+      };
+      const terminalEvents = () =>
+        db
+          .select({ id: events.id, eventType: events.eventType })
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, s.taskId),
+              inArray(events.eventType, ["TaskCompleted", "TaskCancelled"]),
+            ),
+          );
+      const mergeEffects = () =>
+        db
+          .select({ target: taskEffects.target })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, s.taskId),
+              eq(taskEffects.effectKind, "provider_merge_reconcile"),
+            ),
+          );
+      const ownership = () =>
+        db
+          .select({
+            forgeRepoId: codeOwnershipRecords.forgeRepoId,
+            commitSha: codeOwnershipRecords.commitSha,
+            evidenceRef: codeOwnershipRecords.evidenceRef,
+          })
+          .from(codeOwnershipRecords)
+          .where(
+            and(eq(codeOwnershipRecords.taskId, s.taskId), eq(codeOwnershipRecords.kind, "merge")),
+          );
+      const acceptance = async () =>
+        (
+          await db
+            .select({ state: resultAttempts.state })
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, attempt.attemptId))
+        )[0]?.state;
+      const assertRead = () => {
+        expect(getStatus).toHaveBeenCalledExactlyOnceWith({ number: 91 });
+        expect(reads).toEqual([{ accountId: s.accountId, provider: "github", ...repoB }]);
+      };
+      if (evidence !== "valid") {
+        await expect(caller.updateStatus(request)).rejects.toMatchObject({
+          code: evidence === "repinned" ? "CONFLICT" : "PRECONDITION_FAILED",
+        });
+        assertRead();
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess", cycle: 1 });
+        expect(await acceptance()).toBe("submitted");
+        expect(await projectReceipts(db, s.projectId)).toEqual([]);
+        expect(await terminalEvents()).toEqual([]);
+        expect(await mergeEffects()).toEqual([]);
+        expect(await ownership()).toEqual([]);
+        return;
+      }
+
+      const archive = caller.updateStatus(request);
+      await expect(archive).resolves.toMatchObject({ id: s.taskId, outcome: "success" });
+      assertRead();
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "closed",
+        outcome: "success",
+        cycle: 1,
+        closure: { cause: "pr_merged" },
+      });
+      expect(await acceptance()).toBe("accepted");
+      const receipts = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.projectId, s.projectId));
+      expect(receipts).toHaveLength(1);
+      const [receipt] = receipts;
+      if (!receipt?.ingressLifecycleEventId) throw new Error("Missing archive merge receipt");
+      expect(receipt).toMatchObject({
+        deliveryId: `provider-status:archive:${s.taskId}:archive-pinned-merge`,
+        resolution: "matched",
+        taskId: s.taskId,
+      });
+
+      expect(await caller.updateStatus(request)).toEqual(await archive);
+      assertRead();
+      expect(await projectReceipts(db, s.projectId)).toHaveLength(1);
+      expect(await terminalEvents()).toEqual([
+        { id: receipt.ingressLifecycleEventId, eventType: "TaskCompleted" },
+      ]);
+      expect(await mergeEffects()).toEqual([{ target: receipt.id }]);
+      expect(await ownership()).toEqual([
+        {
+          forgeRepoId: repoB.forgeRepoId,
+          commitSha: merged.mergeCommitSha,
+          evidenceRef: receipt.id,
+        },
+      ]);
+    } finally {
+      getStatus.mockRestore();
+      vi.unstubAllEnvs();
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
 
 describe("updateStatus on a merged pull request", () => {
   async function retainOnlyPublication(
