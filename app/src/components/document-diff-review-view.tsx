@@ -13,7 +13,6 @@ import { useTrayNote } from "@/components/comments/use-tray-note";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
 import { ChangeRail } from "@/components/diff-review/change-rail";
 import { DocumentScalarChanges } from "@/components/document-scalar-changes";
-import { DocumentSectionStrip } from "@/components/document-section-strip";
 import { CommentCard } from "@/components/comments/comment-card";
 import {
   getChangeKey,
@@ -121,6 +120,7 @@ export function DocumentDiffReviewView({
   taskId,
   holdText,
   onCleared,
+  onSectionsRoot,
 }: {
   diff: DocumentDiff;
   /** Collapsed renders the body as marked-up markdown; line comments need the expanded diff. */
@@ -145,6 +145,11 @@ export function DocumentDiffReviewView({
   holdText?: (read: () => string) => () => void;
   /** Clear emptied the batch; runs after the editors that held its text close. */
   onCleared?: () => void;
+  /**
+   * Receives the rendered body (null for the line diff, which has no
+   * headings), so the host's header can stand the section strip on its rule.
+   */
+  onSectionsRoot?: (root: HTMLElement | null) => void;
 }) {
   const scope = useId();
   // The focusable root: the keyboard lands here when a comment closes, and a
@@ -196,6 +201,10 @@ export function DocumentDiffReviewView({
         ? "diff"
         : mode;
   const bodyRendered = view !== "lines";
+  const sectionsRoot = bodyRendered ? bodyRoot : null;
+  useEffect(() => {
+    onSectionsRoot?.(sectionsRoot);
+  }, [onSectionsRoot, sectionsRoot]);
   // Comments are taken in New and in the expanded review; the diff and the old
   // snapshot are for reading.
   const commentUi = view === "new" || view === "lines";
@@ -485,17 +494,9 @@ export function DocumentDiffReviewView({
       ref={rootRef}
       tabIndex={-1}
       data-testid="document-diff-review-root"
-      className="relative flex min-h-0 flex-1 flex-col border-t border-line outline-none"
+      className="relative flex min-h-0 flex-1 flex-col outline-none"
       onKeyDown={note.onRootKeyDown}
     >
-      {/* The body's sections, standing on the divider under the drawer header.
-          The line diff renders no headings, so it has none. The translate
-          makes the strip a stacking context, so it carries the z-index its
-          hover card needs to paint over the scroller below. */}
-      <DocumentSectionStrip
-        content={bodyRendered ? bodyRoot : null}
-        className="absolute -top-px left-3 z-30 -translate-y-full"
-      />
       <ScrollArea className="min-h-0 flex-1">
         <div ref={setFieldsRoot} className="space-y-5 p-4">
           {view === "diff" || view === "lines" ? (
