@@ -443,7 +443,7 @@ export function createHardDeletionCompletionJob(
 
 /** Pending request states for list reads, keyed by project or account id. */
 export async function loadHardDeletionStates(
-  db: AppDb,
+  db: AppDb | Tx,
   ids: readonly string[],
 ): Promise<Map<string, HardDeletionState>> {
   if (!ids.length) return new Map();
