@@ -263,6 +263,7 @@ function sameAdmissionKey(left: ExternalAdmission, right?: ExternalAdmission): b
   return !!right && externalCauseKeyIdentity(left.key) === externalCauseKeyIdentity(right.key);
 }
 export interface ForgeDueAttemptOptions {
+  pinnedInventory?: true;
   cache?: ExternalAttemptCache;
   leaseToken?: string;
   generation?: string | number;
@@ -380,6 +381,7 @@ export async function forgeDueCall<T>(
   operation?: string,
   failure?: (value: T) => Error | null,
   credential?: { key: string; fingerprint: string },
+  binderSend = false,
 ): Promise<T> {
   const context = scope.getStore();
   const op = operation ?? (context ? descriptor(context.table).operation : undefined);
@@ -430,6 +432,14 @@ export async function forgeDueCall<T>(
     }
     return value;
   } catch (error) {
+    // The pinned union classifies disappearing children after a bound diagnostic read.
+    if (
+      binderSend &&
+      context?.attempt.pinnedInventory &&
+      error instanceof GitProviderError &&
+      (error.statusCode === 404 || error.errorClass === "not_found")
+    )
+      throw error;
     if (error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof ExternalAdmissionSupersededError) throw error;
     if (context && admission && error instanceof Error) {
@@ -528,6 +538,7 @@ export async function runForgeDueUnit(
               operation,
               undefined,
               resolvedCredentialIdentity(credential) ?? undefined,
+              true,
             );
           },
         };
@@ -934,6 +945,7 @@ export async function gateForgeDueDemand(
   credentialKeyOverride?: string,
   observed?: boolean,
   now?: Date,
+  required?: readonly string[],
 ): Promise<void> {
   if (observed === false) return;
   const d = descriptor(table);
@@ -946,7 +958,7 @@ export async function gateForgeDueDemand(
   const row = await owner(tx, d, id, now);
   if (!row || row.live || !(await lockPrefix(tx, d, row))) return;
   let admitted = false;
-  for (const operation of d.operations ?? [d.operation]) {
+  for (const operation of required ?? d.operations ?? [d.operation]) {
     if (table === "project_hook_cleanups" && !row.registration_id && operation !== d.operation)
       continue;
     const admission = await forgeDueAdmission(tx, table, id, now, operation, credentialKeyOverride);
