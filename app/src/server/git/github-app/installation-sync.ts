@@ -511,13 +511,25 @@ export async function syncInstallation(
             : "github",
           { cause: error },
         );
-        // A refetch only for diagnostics never costs the sync the fetch it already has.
-        if (held) {
-          const outcome = await commitHeld(db, input, held, failure);
+        if (!held) throw failure;
+        // Only a stale held snapshot makes the refetch failure authoritative.
+        // In particular, issuer revocation is a local conflict, not a provider failure.
+        try {
+          const outcome = await commitFetched(
+            db,
+            input,
+            held.snapshot,
+            held.fetched,
+            held.credentialGeneration,
+            false,
+          );
           optionalRetry?.drop();
           return outcome;
+        } catch (commitError) {
+          if (commitError instanceof StaleSnapshot) throw failure;
+          optionalRetry?.drop();
+          throw commitError;
         }
-        throw failure;
       }
     }
     await input.hooks?.afterFetch?.();
@@ -639,28 +651,6 @@ async function commitFetched(
   if (result) return result;
   await input.hooks?.afterSettlement?.();
   return commitFetched(db, input, snapshot, fetched, credentialGeneration, retryContention);
-}
-
-/** The held fetch commits unless something besides capabilities changed since its snapshot. */
-async function commitHeld(
-  db: AppDb,
-  input: SyncInstallationInput,
-  held: { snapshot: Snapshot; fetched: Fetched | null; credentialGeneration: string | null },
-  failure: InstallationSyncError,
-): Promise<SyncOutcome> {
-  try {
-    return await commitFetched(
-      db,
-      input,
-      held.snapshot,
-      held.fetched,
-      held.credentialGeneration,
-      false,
-    );
-  } catch (error) {
-    if (error instanceof StaleSnapshot) throw failure;
-    throw error;
-  }
 }
 
 async function applyFetched(

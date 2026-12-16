@@ -179,6 +179,8 @@ async function reconcilePendingInstallationInner(
       reason: error.reason,
     });
     await recordInstallationSyncFailure(db, { installationId: id });
+    // Supplying an error would attribute this local conflict to the last provider admission.
+    if (error.reason === "conflict") return { retryable: "sync_conflict" };
     return {
       retryable: `sync_${error.reason}`,
       error: error.cause instanceof Error ? error.cause : error,

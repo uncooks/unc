@@ -9,7 +9,7 @@ import {
 } from "@/server/external-failure";
 import { runForgeDueUnit, projectForgeFailureKey } from "@/server/git/forge-retry";
 import { externalFailureBlockedWork } from "@/server/db/schema";
-import { GithubAppApiError } from "@/server/git/github-app/client";
+import { GithubAppApiError, GithubAppNotConfiguredError } from "@/server/git/github-app/client";
 import { forgeCiHeadStates } from "@/server/db/schema";
 import { FORGE_SEED_CATALOG_VERSION } from "@/server/integrations/forge/loop-seeds";
 import { LOOP_SEED_SCHEMA_VERSION } from "@/server/integrations/routing/seed-state";
@@ -396,6 +396,51 @@ describe("GitHub App webhook receipt", () => {
 });
 
 describe("GitHub App lifecycle reconcile", () => {
+  it.each(["inline", "scheduled"])(
+    "keeps revoked held coverage out of the provider ledger (%s)",
+    async (mode) => {
+      github.install(42, { repos: [A] });
+      const revoke = vi.fn(() => {
+        vi.unstubAllEnvs();
+        return Promise.reject(new GithubAppNotConfiguredError());
+      });
+      github.setIntercept(async (request) => {
+        if (request.path === "/installation/repositories") {
+          // Force diagnostic contention, then revoke after the retry reads its generation.
+          await db
+            .update(accountIntegrations)
+            .set({ config: sql`${accountIntegrations.config} - 'capabilities'` });
+          vi.spyOn(github.minter, "getInstallation").mockImplementationOnce(revoke);
+        }
+        return undefined;
+      });
+      const response = await deliver(sign(lifecyclePayload("removed")), {
+        event: mode === "inline" ? "installation_repositories" : "ping",
+      });
+      if (mode === "inline") {
+        expect(response.status).toBe(500);
+        expect((await receipts())[0]).toMatchObject({
+          status: "failed",
+          lastError: "sync_conflict",
+        });
+      } else {
+        expect(response.status).toBe(200);
+        expect(await runReconcileJob()).toEqual(["42"]);
+        expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+      }
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(await coverageIds()).toEqual([A.id, B.id]);
+      expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+      expect(await isPending()).toBe(true);
+      expect(
+        await db
+          .select()
+          .from(externalFailureCauses)
+          .where(eq(externalFailureCauses.workKind, "github_app_installation:getInstallation")),
+      ).toEqual([]);
+    },
+  );
+
   it("settles installation access failures and admits new lifecycle deliveries without provider I/O", async () => {
     let reads = 0;
     github.setIntercept((request) => {
