@@ -652,7 +652,7 @@ describe("steer delivery proof after turn completion", () => {
 describe("supervisor fetch hint", () => {
   it("finishes the signal while the fetch it started is still pending", async () => {
     const { workerId, runtimeId, spawnIncarnationId, ctx } = await setup();
-    let release = () => {};
+    let release = (): void => undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
