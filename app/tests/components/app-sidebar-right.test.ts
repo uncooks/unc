@@ -641,7 +641,7 @@ describe("partitionArtifacts", () => {
 
   it("keeps a diff out of the git, memory and child-task sections", () => {
     const partitioned = partitionArtifacts([artifact({ id: "a-diff", type: "diff" })]);
-    expect(partitioned.git).toEqual({ pr: null, branch: null, latestBranch: null, commits: [] });
+    expect(partitioned.git).toEqual({ pr: null, branch: null, commits: [] });
     expect(partitioned).not.toHaveProperty("memories");
     expect(partitioned.childTasks).toEqual([]);
   });
@@ -964,10 +964,9 @@ describe("historical branch row", () => {
     const older = { ...branch, id: "b-0", createdAt: new Date("2026-09-16T10:00:00Z") };
     const pr: SidebarArtifact = { ...branch, id: "p-1", type: "pr", title: "Fix", prNumber: 7 };
     const withBranch = partitionArtifacts([branch, older]).git;
-    // The full section folds the branch into the PR; the PR is not drawn
-    // without Git controls, so it must not hide the branch there.
+    // The PR is not drawn without Git controls, so it must not hide the branch.
     const withPr = partitionArtifacts([pr, branch, older]).git;
-    expect(withPr.branch).toBeNull();
+    expect(withPr).toMatchObject({ pr, branch });
     const none = partitionArtifacts([pr]).git;
     expect(taskSidebarGitSection({ hasCodeRepo: true, git: withBranch })).toEqual({
       kind: "full",

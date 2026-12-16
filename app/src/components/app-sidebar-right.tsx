@@ -1057,10 +1057,8 @@ export interface PartitionedArtifacts {
   childTasks: SidebarArtifact[];
   git: {
     pr: SidebarArtifact | null;
-    /** The newest pushed branch, or null when a PR stands in for it. */
+    /** The newest pushed branch. The full Git section shows the PR in its place. */
     branch: SidebarArtifact | null;
-    /** The newest pushed branch, whether or not a PR exists. */
-    latestBranch: SidebarArtifact | null;
     commits: SidebarArtifact[];
   };
   screenshots: SidebarArtifact[];
@@ -1162,13 +1160,7 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
 
   return {
     childTasks,
-    git: {
-      pr,
-      // Fold branch into PR when both exist
-      branch: pr ? null : branch,
-      latestBranch: branch,
-      commits: sortCommitsChronologically(commits),
-    },
+    git: { pr, branch, commits: sortCommitsChronologically(commits) },
     screenshots,
     files,
   };
@@ -1189,7 +1181,7 @@ export function taskSidebarGitSection(input: {
   git: PartitionedArtifacts["git"];
 }): { kind: "full" } | { kind: "retained-branch"; branch: SidebarArtifact } | null {
   if (input.hasCodeRepo) return { kind: "full" };
-  const branch = input.git.latestBranch;
+  const branch = input.git.branch;
   return branch ? { kind: "retained-branch", branch } : null;
 }
 
@@ -3704,7 +3696,8 @@ function TaskRightSidebar() {
                 ciHandoff={prCiHandoff(data.task.ciOutcomeHandoff, partitioned.git.pr.refData)}
               />
             )}
-            {partitioned.git.branch && (
+            {/* The PR stands in for its branch here. */}
+            {!partitioned.git.pr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
                 onSelect={setSelectedArtifact}
