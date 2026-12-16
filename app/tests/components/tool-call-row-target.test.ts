@@ -156,6 +156,7 @@ vi.mock("@/components/ui/drawer", () => {
     createElement("div", null, children);
   return {
     Drawer: passthrough,
+    DrawerClose: passthrough,
     DrawerContent: passthrough,
     DrawerDescription: passthrough,
     DrawerHeader: passthrough,

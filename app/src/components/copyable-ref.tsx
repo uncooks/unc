@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { useState, type ComponentProps } from "react";
+import { Check, Copy, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger, useCoarsePointer } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
@@ -28,9 +28,28 @@ function useCopyRef(value: string) {
 /**
  * A canonical entity ref in a drawer subheader. The copy button appears while the ref
  * is hovered or focused, and stays visible on devices without hover.
+ *
+ * `display` shows a shorter form while the full `value` is what gets copied (a
+ * commit's short sha). `href` turns the shown text into an external link, for a
+ * ref that also has a page elsewhere (a commit or branch on the git provider).
  */
-export function CopyableRef({ value, className }: { value: string; className?: string }) {
+export function CopyableRef({
+  value,
+  display,
+  href,
+  linkProps,
+  copyLabel = "Copy ref",
+  className,
+}: {
+  value: string;
+  display?: string;
+  href?: string;
+  linkProps?: Omit<ComponentProps<"a">, "href" | "children">;
+  copyLabel?: string;
+  className?: string;
+}) {
   const { copied, copy } = useCopyRef(value);
+  const shown = display ?? value;
   return (
     <span
       className={cn(
@@ -38,10 +57,28 @@ export function CopyableRef({ value, className }: { value: string; className?: s
         className,
       )}
     >
-      <span className="min-w-0 truncate">{value}</span>
+      {href ? (
+        <a
+          target="_blank"
+          rel="noopener noreferrer"
+          {...linkProps}
+          href={href}
+          className={cn(
+            "inline-flex min-w-0 items-center gap-1 transition-colors hover:text-t1",
+            linkProps?.className,
+          )}
+        >
+          <span className="min-w-0 truncate">{shown}</span>
+          <ExternalLink className="size-[1em] shrink-0" aria-hidden="true" />
+        </a>
+      ) : (
+        <span className="min-w-0 truncate" title={display === undefined ? undefined : value}>
+          {shown}
+        </span>
+      )}
       <button
         type="button"
-        aria-label="Copy ref"
+        aria-label={copyLabel}
         className="inline-flex shrink-0 cursor-pointer items-center rounded-sm text-t3 opacity-0 group-hover/ref:opacity-100 hover:text-t1 focus-visible:opacity-100 focus-visible:[outline:var(--focus-ring)] [@media(hover:none)]:opacity-100"
         onClick={copy}
       >
