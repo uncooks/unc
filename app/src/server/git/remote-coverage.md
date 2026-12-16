@@ -427,44 +427,84 @@ base_compose up -d --no-deps --force-recreate app
 
 ### Historical branch links — required before reopening ingress
 
-Keep ingress closed until the matching browser is deployed and the checks below
-pass together. Use disposable fixtures for replacement and retirement.
+The browser gate is in place. Ingress stays closed until the joint deploy-time
+check at the end of this section passes against a live forge.
 
-- In `components/app-sidebar-right.tsx`, replace `ArtifactRow`'s reconstructed
-  `artifactHref` for `branch-pushed` only. Call
-  `task.resolveHistoricalBranchLink.mutate({taskId, artifactId: artifact.id})`
-  with the owning task. Do not require or fall back to project Git settings.
-- For both replay and live rows in `lib/chat-transcript-events.ts` and
-  `components/chat/transcript-event-row.tsx`, ignore any branch event URL
-  **including cached v35 rows**. Branch before the generic URL fallback.
-  Use the owning task and original event ID:
-  `task.resolveHistoricalBranchLink.mutate({taskId, eventId: ev.id})`.
-  Missing IDs or uncorroborated legacy data mean text only. New wire payloads
-  omit branch URLs; stored events are unchanged. Keep PR, commit and other
-  actions separate.
-- Add the exact procedure path to the `httpLink` side of the split in
-  `lib/trpc-links.ts`. Use the imperative client on explicit click, no prefetch,
-  background refresh, automatic retry or persistent href. At most one open
-  in flight per item. Multi-operation HTTP requests get null for these opens.
-  One open permits one proof: PAT/bot metadata plus verification, or App
-  metadata with at most one authorization retry. Each App attempt can issue
-  two installation-token POSTs including one clock-skew retry (four total).
-  SSH admission is independent of historical link proof.
-- Reserve a blank tab during the click and detach its opener. Navigate it
-  with a `no-referrer` policy only for a still-current successful response.
-  A successful open returns a URL for immediate navigation. Later forge
-  changes can invalidate it.
-  Discard on item/task/account/access or remote changes, newer request or
-  unmount. On null, rejection, cancellation or invalidation close the inert
-  tab and retain the text. A new click starts from scratch.
-- Verify a delayed matching A proof actually navigates from the sidebar,
-  persisted v35 transcript and new SSH transcript even with a sibling default.
-  For each delayed success, verify the destination has a null `window.opener`
-  and the forge receives no `Referer` header.
-  Record A's SSH push, replace A with B at the same path, then check a tab with
-  cached v35 data and reload all three readers. Require retained labels, no
-  navigation to B and no stale href. Repeat with missing coverage and retired
-  or reused names. Confirm no probes on ordinary history loads or SSH push.
+What the browser does:
+
+- No historical branch URL is built, stored or rendered. The sidebar
+  (`components/app-sidebar-right.tsx`) no longer derives a `branch-pushed`
+  link from project Git settings, and the transcript mapper
+  (`lib/chat-transcript-events.ts`) drops the `url` of every `branch-pushed`
+  event, including cached v35 rows. The transcript row
+  (`components/chat/transcript-event-row.tsx`) branches on `branch-pushed`
+  before any URL fallback, and those rows never fold into Activity. The commit
+  drawer (`components/diff-drawer-stack.tsx`) shows its branch and base refs
+  as text; the task-scope drawer keeps its links. PR, commit and other links
+  are unchanged.
+- A row opens only on an explicit click or key press, and only with an exact
+  identity and its owning task. The sidebar sends
+  `{taskId, artifactId}`, the transcript `{taskId, eventId}`. Anything else is
+  text. Nothing is asked on render, refetch, reconnect, replay or SSH push.
+- `lib/historical-branch-open.ts` owns every open. The click reserves
+  `about:blank` and sets its `opener` to null, then sends one call through the
+  provider's imperative client. `lib/trpc-links.ts` sends the procedure on its
+  own `httpLink` request, never in a batch, so a mutation from the same tick
+  cannot turn the answer into null. There is no retry, cache or stored href.
+- A still-current `http(s)` answer navigates the reserved tab from inside its
+  blank document: a `no-referrer` meta policy plus a `rel="noreferrer"`
+  anchor, so the forge sees no `Referer` and no opener. The URL is used once.
+- Null, a non-web URL or an error closes the tab, keeps the text and shows
+  "Couldn't verify this branch". A blocked tab sends nothing and shows
+  "Couldn't open a new tab for this branch".
+- A reply that is no longer current closes the tab silently. That covers a
+  newer open, the row's task, item or viewer changing or unmounting (checked
+  in the layout commit, `hooks/use-historical-branch-open.ts`), page unload,
+  sign-out and RPC auth loss (both also refuse new opens until the next signed-in
+  mount), a 1008 socket close, `projectListChanged` and that project's
+  `projectChanged`. Changes the browser never observes are covered only by
+  the server re-reading the pin and membership when it answers.
+
+What is proven, and how:
+
+- Unit tests cover the transport split, the open lifecycle, the hook's
+  commit-time ownership, the auth seams, the mapper, grouping and both row
+  renderers.
+- `e2e.historicalBranchFixture` (e2e builds only) writes the evidence the
+  engine writes: a pinned remote A, a succeeded push request and its
+  `branch-pushed` artifact on the same DB clock, and the event in its v35, SSH
+  or legacy shape. It also drives sibling default, same-path replacement,
+  scalar repository and access-signal transitions. A PGlite test runs the real
+  resolver on that evidence. The sidebar, v35 and SSH evidence reaches the
+  repository check with A's coordinates and the legacy event does not. A
+  sibling default stops at coverage, and a same-path replacement is refused by
+  the pin check before any probe.
+- `e2e/historical-branch-links.spec.ts`, desktop and mobile, against the real
+  router: no resolver request on load, reload or replay; an open beside a
+  same-tick Fetch goes out as its own unbatched POST with the exact input;
+  after a same-path replacement the sidebar, v35, live SSH and cached v35 rows
+  (stale URL written into the IndexedDB journal, replay held) stay readable,
+  carry no href and every open is denied, including modified clicks, Enter
+  and retry.
+- The same spec with a simulated resolver reply stands in for forge proof:
+  a delayed verified answer for `fix/retry+metrics` navigates exactly once to
+  `…/tree/fix/retry%2Bmetrics` with a null `window.opener` and no `Referer`.
+  Held replies are dropped after in-app navigation, reload, a real remote
+  transition (`projectChanged`), a `projectListChanged` publish, a simulated
+  1008 close, RPC auth loss and sign-out. A withdrawn-access error denies.
+- Not proven here: a real forge proof. This lane has no forge, so every real
+  answer is a denial and every success is simulated.
+
+Still required at deploy time, jointly against a live forge with disposable
+repositories: a delayed proof for A opens from the sidebar, a persisted v35
+row and a new SSH row while a sibling is the default; after A is replaced by
+B at the same path (and with missing coverage, retired or reused names) a tab
+holding cached v35 data and a reload of all three readers keep their labels,
+never navigate to B and hold no stale href; ordinary history loads and SSH
+pushes issue no probes. One open permits one proof: PAT/bot metadata plus
+verification, or App metadata with at most one authorization retry. Each App
+attempt can issue two installation-token POSTs including one clock-skew retry
+(four total). SSH admission is independent of historical link proof.
 
 Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
 
