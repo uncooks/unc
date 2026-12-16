@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
@@ -399,23 +400,31 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
   const ref = refOf(remote);
   const installed = installedTarget(remote);
   if (installed) {
-    await recordRemoteHookCleanupTarget(tx, installed, deletion?.requestId);
-    if (deletion) {
-      // Only the current request consumes an exact late acknowledgement.
-      const [proof] = await tx
-        .select()
-        .from(cleanups)
-        .where(
-          and(
-            cleanupOwner(ref),
-            eq(cleanups.hookId, installed.hookId),
-            eq(cleanups.outcome, "deleted"),
-            isNotNull(cleanups.deletionRequestId),
-            isNotNull(cleanups.completedAt),
-          ),
-        );
-      if (proof) await clearInstalled(tx, ref, proof);
-    }
+    // Consume a receipt before recording custody can rearm an ordinary cleanup.
+    const [proof] = deletion
+      ? await tx
+          .select()
+          .from(cleanups)
+          .where(
+            and(
+              cleanupOwner(ref),
+              eq(cleanups.hookId, installed.hookId),
+              eq(cleanups.outcome, "deleted"),
+              isNotNull(cleanups.completedAt),
+              isNull(cleanups.registrationId),
+              eq(cleanups.provider, installed.target.provider),
+              eq(cleanups.repoUrl, installed.target.repoUrl),
+              eq(cleanups.forgeRepoId, installed.target.forgeRepoId),
+              eq(cleanups.callbackUrl, installed.callback.url),
+              sql`${cleanups.installedGeneration} = ${installed.installedGeneration}::uuid`,
+              sql`${cleanups.credentialWitness}->>'integrationId' = ${installed.credentialWitness.integrationId}`,
+              sql`${cleanups.credentialWitness}->>'kind' = ${installed.credentialWitness.kind}`,
+            ),
+          )
+          .for("update")
+      : [];
+    if (proof) await clearInstalled(tx, ref, proof);
+    else await recordRemoteHookCleanupTarget(tx, installed, deletion?.requestId);
   }
   const rows = await tx
     .select()
@@ -469,7 +478,7 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
     await retireAttempt(tx, ref, row);
   }
   if (deletion) {
-    // Do not steal a live ordinary claim. Its reply cannot settle once deletion has started.
+    // Do not steal a live ordinary claim.
     await tx
       .update(cleanups)
       .set({
@@ -607,6 +616,12 @@ export async function retryRemoteHookCleanup(
         isNull(cleanups.deletionRequestId),
         expired(cleanups.claimUntil),
         expired(cleanups.providerDispatchLeaseUntil),
+        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
+        or(
+          isNotNull(cleanups.registrationId),
+          isNull(cleanups.claimToken),
+          isNull(cleanups.providerDispatchStartedAt),
+        ),
         sql`(${cleanups.manualBlock}->>'code') IS DISTINCT FROM 'callback_changed'`,
       ),
     )
@@ -656,7 +671,10 @@ export async function cancelRestoredRemoteHookCleanup(
         expired(cleanups.claimUntil),
         expired(cleanups.providerDispatchLeaseUntil),
         or(
-          isNull(cleanups.providerDispatchStartedAt),
+          and(
+            isNull(cleanups.providerDispatchStartedAt),
+            isNull(cleanups.providerDispatchLeaseUntil),
+          ),
           eq(cleanups.retryLastError, "hook_admin_denied"),
         ),
       ),
@@ -696,7 +714,21 @@ function frozenTarget(remote: Remote, row: RemoteHookCleanupRow): RemoteHookClea
 }
 
 // A resolved marker must be persisted as a separate exact known-ID target before deleting.
-type CleanupOutcome = DueWorkOutcome & { recoveredHookId?: string; deleteUnsent?: boolean };
+type CleanupOutcome = DueWorkOutcome & {
+  recoveredHookId?: string;
+  deleteUnsent?: boolean;
+  reservedWitness?: RemoteHookCleanupRow["credentialWitness"];
+};
+
+function refusedDelete(error: Error | undefined, row: RemoteHookCleanupRow) {
+  if (!(error instanceof GitProviderError) || error.wireProvider !== row.provider) return false;
+  const { httpStatus, providerClass } = error.wireDetail ?? {};
+  return (
+    (httpStatus === 401 && providerClass === "unauthorized") ||
+    (httpStatus === 403 && providerClass === "forbidden") ||
+    ((httpStatus === 403 || httpStatus === 429) && providerClass === "rate_limited")
+  );
+}
 
 function accessError(error: Error) {
   return (
@@ -787,6 +819,7 @@ export function createRemoteHookCleanup(deps: {
     };
     // Let dispatch reverify the original registrar before gating its actual generation.
     // A gate for the frozen generation would let stale failure state obstruct renewal.
+    let reservedWitness: CleanupOutcome["reservedWitness"];
     try {
       if (exhausted) {
         // A local lease deadline alone is not evidence that the registrar was refused.
@@ -812,9 +845,17 @@ export function createRemoteHookCleanup(deps: {
           ? { next: null, recoveredHookId: result.id }
           : { retryable: MARKER_UNCONFIRMED };
       }
-      const result = await deps.dispatch.send(db, { fence, operation });
+      const result = await deps.dispatch.send(db, {
+        fence,
+        operation,
+        onReserved: (witness) => {
+          reservedWitness = witness;
+        },
+      });
       // A 404 or callback mismatch is not proof of deletion, even for hard deletion.
-      return result?.notFound ? { retryable: "hook_cleanup_unconfirmed" } : { next: null };
+      return result?.notFound
+        ? { retryable: "hook_cleanup_unconfirmed", reservedWitness }
+        : { next: null, reservedWitness };
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
@@ -827,6 +868,7 @@ export function createRemoteHookCleanup(deps: {
         next: new Date(now.getTime() + WAIT_RUNTIME_MS),
         preserveRetry: true,
         deleteUnsent,
+        reservedWitness,
       };
       if (
         (deletionClaim &&
@@ -846,7 +888,8 @@ export function createRemoteHookCleanup(deps: {
             )} AS waitable`,
           );
           // Without a compatible runtime to wake, bound the wait by a local retry episode.
-          if (!result.rows[0]?.waitable) return { retryable: RUNTIME_UNAVAILABLE, deleteUnsent };
+          if (!result.rows[0]?.waitable)
+            return { retryable: RUNTIME_UNAVAILABLE, deleteUnsent, reservedWitness };
         }
         return wait;
       }
@@ -854,6 +897,7 @@ export function createRemoteHookCleanup(deps: {
         retryable: failureOf(error, row).reason,
         error,
         deleteUnsent,
+        reservedWitness,
         ...(external ? { external } : {}),
       };
     }
@@ -879,7 +923,7 @@ export function createRemoteHookCleanup(deps: {
       // Each child token owns one operation. After expiry or takeover the
       // sender can still report evidence for that child, never settle the parent.
       const deleting = owner.projectDeleting || account.deletionStartedAt !== null;
-      const unsent = deleting && !row.registrationId && outcome.deleteUnsent === true;
+      const unsent = !row.registrationId && outcome.deleteUnsent === true;
       const confirmed = !row.registrationId && !("retryable" in outcome) && !outcome.next;
       let evidenceOnly = false;
       if (deletion) {
@@ -888,8 +932,8 @@ export function createRemoteHookCleanup(deps: {
           accountDeleting: account.deletionStartedAt !== null,
         }));
         if (evidenceOnly && (!deletionClaim || (!unsent && !confirmed))) return;
-      } else if (deleting && !confirmed) {
-        if (!unsent) return;
+      } else if (deleting) {
+        if (!unsent && !confirmed) return;
         evidenceOnly = true;
       }
       const [locked] = await tx
@@ -901,23 +945,23 @@ export function createRemoteHookCleanup(deps: {
             eq(cleanups.id, row.id),
             eq(cleanups.claimToken, token),
             isNull(cleanups.completedAt),
-            // Adoption can retag an expired reservation before its refusal arrives.
-            // Only a certified non-send follows the unchanged token to a successor.
+            // Only exact child evidence may cross an ownership change.
             or(
               sql`${cleanups.deletionRequestId} IS NOT DISTINCT FROM ${row.deletionRequestId}::text`,
-              unsent && evidenceOnly && owner.projectDeleting && !deletion
+              evidenceOnly && owner.projectDeleting && !deletion
                 ? eq(cleanups.deletionRequestId, ref.projectId)
                 : undefined,
-              unsent && evidenceOnly && account.deletionStartedAt
+              evidenceOnly && account.deletionStartedAt
                 ? eq(cleanups.deletionRequestId, ref.accountId)
                 : undefined,
             ),
           ),
         )
         .for("update");
-      if (!locked || (!locked.live && !unsent && !evidenceOnly)) return;
+      if (!locked) return;
       const current = locked.row;
       const live = and(eq(cleanups.id, row.id), eq(cleanups.claimToken, token));
+      if (!locked.live && !unsent && !confirmed) return;
       if (evidenceOnly || !locked.live) {
         if (
           (!unsent && !current.providerDispatchStartedAt) ||
@@ -929,14 +973,19 @@ export function createRemoteHookCleanup(deps: {
           current.repoUrl !== row.repoUrl ||
           current.forgeRepoId !== row.forgeRepoId ||
           current.installedGeneration !== row.installedGeneration ||
-          current.credentialWitness?.integrationId !== row.credentialWitness?.integrationId ||
-          current.credentialWitness?.kind !== row.credentialWitness?.kind
+          !isDeepStrictEqual(
+            current.credentialWitness,
+            outcome.reservedWitness ?? row.credentialWitness,
+          )
         )
           return;
+        if (confirmed && !deleting) await clearInstalled(tx, ref, current);
         const retryAt = new Date(now.getTime() + WAIT_RUNTIME_MS);
         await tx
           .update(cleanups)
           .set({
+            manualBlock: null,
+            retryLastError: null,
             ...(unsent
               ? { dueAt: retryAt, retryNotBefore: retryAt }
               : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
@@ -954,6 +1003,26 @@ export function createRemoteHookCleanup(deps: {
         input.credentialWitness,
         current.registrationId ? "findWebhookRegistration" : "deleteWebhook",
       );
+      if (
+        !current.registrationId &&
+        current.providerDispatchStartedAt &&
+        !confirmed &&
+        !unsent &&
+        !refusedDelete("retryable" in outcome ? outcome.error : undefined, current)
+      ) {
+        await tx
+          .update(cleanups)
+          .set({
+            claimToken: null,
+            claimUntil: null,
+            dueAt: null,
+            retryLastError: "deletion_dispatch_unknown",
+            manualBlock: deletion ? null : block("cleanup_unconfirmed"),
+            updatedAt: clock,
+          })
+          .where(live);
+        return;
+      }
       if (!("retryable" in outcome)) {
         if (outcome.next) {
           await tx
@@ -1012,28 +1081,6 @@ export function createRemoteHookCleanup(deps: {
             retryNotBefore: null,
             retryLastError: null,
             manualBlock: null,
-            updatedAt: clock,
-          })
-          .where(live);
-        return;
-      }
-      if (
-        deletionClaim &&
-        !current.registrationId &&
-        current.providerDispatchStartedAt &&
-        current.providerDispatchStartedAt.getTime() !== row.providerDispatchStartedAt?.getTime() &&
-        !(outcome.error && "mutationUnsent" in outcome.error && outcome.error.mutationUnsent) &&
-        (outcome.retryable === "hook_cleanup_unconfirmed" ||
-          (outcome.error &&
-            !(outcome.error instanceof GitProviderError && outcome.error.statusCode)))
-      ) {
-        await tx
-          .update(cleanups)
-          .set({
-            claimToken: null,
-            claimUntil: null,
-            dueAt: null,
-            retryLastError: "deletion_dispatch_unknown",
             updatedAt: clock,
           })
           .where(live);
@@ -1154,11 +1201,9 @@ export function createRemoteHookCleanup(deps: {
             cleanupOwner(ref),
             eq(cleanups.deletionRequestId, input.requestId),
             // Interrupted DELETEs need original-authority readback before another send.
-            input.deletionClaim
-              ? sql`(${cleanups.registrationId} is not null or
+            sql`(${cleanups.registrationId} is not null or
               (${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown' and
-              (${cleanups.claimToken} is null or ${cleanups.providerDispatchStartedAt} is null)))`
-              : undefined,
+              (${cleanups.claimToken} is null or ${cleanups.providerDispatchStartedAt} is null)))`,
             isNull(cleanups.completedAt),
             expired(cleanups.claimUntil),
             expired(cleanups.providerDispatchLeaseUntil),
@@ -1176,6 +1221,7 @@ export function createRemoteHookCleanup(deps: {
       const [claimed] = await tx
         .update(cleanups)
         .set({
+          providerDispatchStartedAt: null,
           claimToken: randomUUID(),
           claimUntil: new Date(now.getTime() + CLEANUP_LEASE_MS),
           updatedAt: clock,

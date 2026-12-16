@@ -97,6 +97,7 @@ import {
   publishProjectListChangedToFormerMembers,
 } from "@/server/engine/user-signals";
 import { publicErrorMessage } from "@/server/public-error";
+import { describeDbError } from "@/server/db/error";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import {
   HookTeardownPending,
@@ -160,7 +161,9 @@ type Disposition =
  * In-flight provider work and transient refusals keep the deletion accepted;
  * force-required refusals wait for the owner; anything else is a failure.
  */
-export function classifyHardDeletionError(error: Error): Disposition {
+export function classifyHardDeletionError(error: Error, fenced = false): Disposition {
+  if (fenced && describeDbError(error)?.code === "55P03")
+    return { kind: "deferred", message: "Deletion is waiting for a database lock" };
   const message = publicErrorMessage(error);
   if (error instanceof HookTeardownPending)
     return { kind: "deferred", message, notBefore: error.notBefore };
@@ -439,7 +442,7 @@ export async function deleteOrAcceptHardDeletion(
   try {
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
-    const disposition = classifyHardDeletionError(asError(error));
+    const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
     await markRequest(
       db,
       requestId(input.target),
@@ -495,7 +498,7 @@ export async function completeHardDeletionRequest(
     await runPipeline(db, input, true, remoteHooks);
   } catch (caught) {
     const error = asError(caught);
-    const disposition = classifyHardDeletionError(error);
+    const disposition = classifyHardDeletionError(error, !!remoteHooks?.deletionClaim);
     if (remoteHooks?.deletionClaim) {
       await markRequest(db, row.id, disposition, {
         token: remoteHooks.deletionClaim,

@@ -616,7 +616,7 @@ describe("remote hook dispatch", () => {
             .update(projectWebhookRegistrations)
             .set({ state: "retired" })
             .where(eq(projectWebhookRegistrations.id, fence.attemptId));
-          const beforeRetirement = [...received];
+
           const long = sql`clock_timestamp()+interval '3 minutes'`,
             short = sql`clock_timestamp()+interval '2 seconds'`;
           const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
@@ -625,6 +625,22 @@ describe("remote hook dispatch", () => {
           const job = createRemoteHookCleanupJob(db, service.worker, {
             resolveCleanupWitness: resolveRemoteHookCleanupWitness,
           });
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              callback: cleanup.callback,
+              credentialWitness: cleanup.credentialWitness,
+              hookId: "19",
+              installedGeneration: null,
+            });
+          });
+          const [late] = await job.claim(db, { limit: 1 });
+          if (!late) throw new Error("Missing delayed cleanup");
+          reply = { ok: true, value: null };
+          const success = await job.run(late);
+          expect(received.at(-1)).toMatchObject({ type: "deleteWebhook", webhookId: "19" });
+          const beforeRetirement = [...received];
           const credentialWitness = renewed.witness;
           await db.transaction(async (tx) => {
             await lockAccountDeletionAuthority(tx, accountId);
@@ -670,12 +686,42 @@ describe("remote hook dispatch", () => {
           });
           expect(released?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
           expect(released?.retryNotBefore).toBeInstanceOf(Date);
+          const delayed = eq(projectHookCleanups.id, late.row.id);
+          await db
+            .update(projectHookCleanups)
+            .set({ claimUntil: expired, providerDispatchLeaseUntil: expired })
+            .where(delayed);
+          await pass();
+          expect((await db.select().from(projectHookCleanups).where(delayed))[0]).toMatchObject({
+            credentialWitness: renewed.witness,
+            deletionRequestId: projectId,
+            claimToken: late.row.claimToken,
+          });
+          await job.complete(late, success);
+          expect((await db.select().from(projectHookCleanups).where(delayed))[0]?.outcome).toBe(
+            "deleted",
+          );
           await db
             .update(projectHookCleanups)
             .set({ providerDispatchLeaseUntil: expired, retryNotBefore: null })
             .where(retiring);
           reply = { ok: true, value: null };
-          await pass();
+          {
+            // Restart after claim commit, before the next socket reservation.
+            using attempt = vi.spyOn(remoteHookDispatch, "send");
+            let snapshot;
+            attempt.mockImplementationOnce(async () => {
+              [snapshot] = await db.select().from(projectHookCleanups).where(retiring);
+              await db.update(projectHookCleanups).set({ claimUntil: expired }).where(retiring);
+              await pass();
+              throw new Error("Interrupted before reservation");
+            });
+            await pass();
+            expect(snapshot).toMatchObject({
+              providerDispatchStartedAt: null,
+              providerDispatchLeaseUntil: expect.any(Date) as Date,
+            });
+          }
           expect(received).toHaveLength(beforeRetirement.length + 1);
           expect(received.at(-1)).toMatchObject({ type: "deleteWebhook", webhookId: "18" });
           expect((await db.select().from(projectHookCleanups).where(retiring))[0]).toMatchObject({

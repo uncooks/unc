@@ -1379,15 +1379,9 @@ export function createRemoteHookRegistration(
   return { status, register, upgrade, acknowledgeManualResolution, acknowledgeInTransaction };
 }
 
-async function rearmRestoreDemand(tx: Tx, row: Remote, ref: RemoteRef) {
-  if (row.state !== "attached" || !row.webhookCutoverIntegrationId || (await appDelivery(tx, ref)))
-    return;
-  const [existing] = await tx
-    .select({ remoteId: demands.remoteId })
-    .from(demands)
-    .where(and(eq(demands.remoteId, ref.remoteId), eq(demands.projectId, ref.projectId)))
-    .for("update");
-  if (existing) await armRemoteHookReconcile(tx, ref);
+async function rearmAfterResolution(tx: Tx, row: Remote, ref: RemoteRef) {
+  if (row.state !== "attached" || (await appDelivery(tx, ref))) return;
+  await armRemoteHookReconcile(tx, ref);
 }
 
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
@@ -1428,7 +1422,7 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
         updatedAt: sql`clock_timestamp()`,
       })
       .where(remoteAttempt(input, input.attemptId));
-    if (!account.deletionStartedAt) await rearmRestoreDemand(tx, row, input);
+    if (!account.deletionStartedAt) await rearmAfterResolution(tx, row, input);
     return true;
   }
 
@@ -1485,6 +1479,6 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
       })
       .where(owner(input));
   if (!account.deletionStartedAt && !current.cleanup.deletionRequestId)
-    await rearmRestoreDemand(tx, row, input);
+    await rearmAfterResolution(tx, row, input);
   return true;
 }

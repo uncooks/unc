@@ -1,7 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { hardDeletionRequests as requests, projects } from "@/server/db/schema";
+import {
+  hardDeletionRequests as requests,
+  projects,
+  projectHookCleanups as cleanups,
+} from "@/server/db/schema";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import {
   cleanup,
@@ -99,6 +104,56 @@ async function prefix(tx: Tx, claim: Claim, final = false) {
   await current(tx, claim);
 }
 
+/** @public Only from owner.settle after positive original-authority readback.
+ * Absence, an expired lease or an unconfirmed reply is not proof of deletion. */
+export async function settleVerifiedHookDeletion(
+  tx: Tx,
+  claim: Claim,
+  snapshot: typeof cleanups.$inferSelect,
+) {
+  if (
+    snapshot.deletionRequestId !== claim.requestId ||
+    snapshot.accountId !== claim.target.accountId ||
+    !snapshot.remoteId ||
+    !snapshot.remoteProjectId ||
+    snapshot.remoteProjectId !== snapshot.projectId ||
+    (claim.target.kind === "project" && snapshot.projectId !== claim.target.projectId) ||
+    snapshot.registrationId ||
+    !snapshot.providerDispatchStartedAt ||
+    !snapshot.credentialWitness ||
+    snapshot.completedAt ||
+    (!snapshot.claimToken && snapshot.retryLastError !== "deletion_dispatch_unknown")
+  )
+    return false;
+  await current(tx, claim);
+  const [locked] = await tx
+    .select()
+    .from(cleanups)
+    .where(
+      and(
+        eq(cleanups.id, snapshot.id),
+        sql`(greatest(${cleanups.claimUntil}, ${cleanups.providerDispatchLeaseUntil}) > clock_timestamp()) IS NOT TRUE`,
+      ),
+    )
+    .for("update");
+  if (!locked || !isDeepStrictEqual(snapshot, locked)) return false;
+  await tx
+    .update(cleanups)
+    .set({
+      outcome: "deleted",
+      completedAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+      claimToken: null,
+      claimUntil: null,
+      manualBlock: null,
+      retryLastError: null,
+      dueAt: null,
+    })
+    .where(eq(cleanups.id, locked.id));
+  await current(tx, claim);
+  return true;
+}
+
 /** @public Isolated admission and completion. No scalar fallback. */
 export function createRemoteDeletion<Work, Proof>(
   db: AppDb,
@@ -124,7 +179,9 @@ export function createRemoteDeletion<Work, Proof>(
         const proof = await owner.reconcile(claim, work);
         const result = await db.transaction(async (tx) => {
           await prefix(tx, claim);
-          return owner.settle(tx, claim, work, proof);
+          const result = await owner.settle(tx, claim, work, proof);
+          await current(tx, claim);
+          return result;
         });
         if (result.kind === "blocked")
           throw new Error("Remote deletion requires downstream reconciliation");

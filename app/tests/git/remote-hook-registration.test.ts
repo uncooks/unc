@@ -641,6 +641,103 @@ describe("remote hook registration", () => {
     expect(leased?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
   });
 
+  it.each(["interrupted", "lost"])(
+    "exposes exact manual recovery for %s retirement DELETE",
+    async (mode) => {
+      const ref = repo("one", "github");
+      await attach(ref);
+      const job = cleanupJob();
+      await db.transaction((tx) =>
+        cleanup.recordTarget(tx, {
+          target: ref,
+          callback: { route: "remote", url: BASE_URL + "/api/webhooks/project/one" },
+          credentialWitness: witness("git_pat"),
+          hookId: "17",
+          installedGeneration: null,
+        }),
+      );
+      await db.update(projectGitRemotes).set({ state: "retiring" });
+      const item = must((await job.claim(db, { limit: 1 }))[0]);
+      await db.update(projectHookCleanups).set({
+        providerDispatchStartedAt: new Date(1),
+        providerDispatchLeaseUntil: new Date(2),
+        ...(mode === "interrupted" ? { claimUntil: new Date(3) } : {}),
+      });
+      if (mode === "lost") {
+        send.mockRejectedValueOnce(new GitProviderError("Lost ack", 408, "deadline"));
+        await job.complete(item, await job.run(item));
+      }
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      const block = must((await registration.status(db, ref)).manualBlock);
+      expect(block.code).toBe("cleanup_unconfirmed");
+      const ack = {
+        ...ref,
+        ...block.owner,
+        actorUserId: "owner",
+        evidence: "Verified deletion on original repository",
+      };
+      expect(
+        await registration.acknowledgeManualResolution(db, { ...ack, generation: randomUUID() }),
+      ).toBe(false);
+      expect(
+        await registration.acknowledgeManualResolution(db, {
+          ...ack,
+          generation: block.generation,
+        }),
+      ).toBe(true);
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      expect(send).toHaveBeenCalledTimes(mode === "lost" ? 1 : 0);
+    },
+  );
+
+  it.each(["github", "gitlab", "retiring", "native"] as const)(
+    "rearms idle direct registration only for attached ownership (%s)",
+    async (mode) => {
+      const ref = repo("one", mode === "gitlab" ? "gitlab" : "github");
+      await attach(ref);
+      await db
+        .insert(remoteHookReconciles)
+        .values({ remoteId: ref.remoteId, projectId: PROJECT, demandGeneration: 3 });
+      send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "ambiguous"));
+      if (mode === "gitlab") {
+        await expect(registration.register(db, ref)).rejects.toThrow("Lost ack");
+        await db.update(projectWebhookRegistrations).set({ createdAt: new Date(1) });
+        send.mockResolvedValueOnce({ id: null });
+      }
+      await expect(registration.register(db, ref)).resolves.toBe("manual");
+      const block = must((await registration.status(db, ref)).manualBlock);
+      expect(block.code).toBe("registration_unconfirmed");
+      if (mode === "retiring") await db.update(projectGitRemotes).set({ state: "retiring" });
+      if (mode === "native")
+        vi.mocked(remoteConnections).mockResolvedValue([
+          {
+            kind: "github_app",
+            integrationId: "app",
+            label: "App",
+            ready: true,
+            problems: [],
+            warnings: [],
+            branchRules: "unchecked",
+            sshReady: true,
+          },
+        ]);
+      expect((await db.select().from(remoteHookReconciles))[0]?.dueAt).toBeNull();
+      expect(
+        await registration.acknowledgeManualResolution(db, {
+          ...ref,
+          ...block.owner,
+          actorUserId: "owner",
+          generation: block.generation,
+          evidence: "Verified deletion on original repository",
+        }),
+      ).toBe(true);
+      const [demand] = await db.select().from(remoteHookReconciles);
+      if (mode === "retiring" || mode === "native")
+        expect(demand).toMatchObject({ demandGeneration: 3, dueAt: null });
+      else expect(demand).toMatchObject({ demandGeneration: 4, dueAt: expect.any(Date) as Date });
+    },
+  );
+
   it("only retries proven-unsent GitHub POST; lost replies need an exact authorized acknowledgement", async () => {
     const first = repo("one", "github"),
       second = repo("two", "github");

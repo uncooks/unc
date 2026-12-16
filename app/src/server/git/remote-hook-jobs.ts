@@ -402,6 +402,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
     const rows = await tx
       .select({
         id: cleanups.id,
+        interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
         expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
       })
       .from(cleanups)
@@ -429,10 +430,26 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
       .limit(limit)
       .for("update", { of: cleanups, skipLocked: true });
     if (!rows.length) return [];
+    // Keep the reservation token so a delayed reply can still prove its outcome.
+    for (const row of rows) {
+      if (!row.interrupted) continue;
+      await tx
+        .update(cleanups)
+        .set({
+          dueAt: null,
+          retryLastError: "deletion_dispatch_unknown",
+          manualBlock: { code: "cleanup_unconfirmed", generation: crypto.randomUUID() },
+          updatedAt: at,
+        })
+        .where(eq(cleanups.id, row.id));
+    }
+    const ready = rows.filter((row) => !row.interrupted);
+    if (!ready.length) return [];
     const claimed = await tx
       .update(cleanups)
       .set({
         dueAt: null,
+        providerDispatchStartedAt: null,
         claimToken: sql`gen_random_uuid()::text`,
         claimUntil: new Date(at.getTime() + LEASE_MS),
         updatedAt: at,
@@ -440,7 +457,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
       .where(
         inArray(
           cleanups.id,
-          rows.map(({ id }) => id),
+          ready.map(({ id }) => id),
         ),
       )
       .returning();
@@ -589,6 +606,7 @@ export async function retainPatHook(
         sql`${cleanups.credentialWitness}->>'kind' = ${credential.kind}`,
         isNull(cleanups.registrationId),
         isNull(cleanups.providerDispatchStartedAt),
+        isNull(cleanups.providerDispatchLeaseUntil),
         isNull(cleanups.completedAt),
         isNull(cleanups.deletionRequestId),
         claim
@@ -945,6 +963,7 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
     row.credentialWitness?.kind !== "git_pat" ||
     !row.installedGeneration ||
     row.providerDispatchStartedAt ||
+    row.providerDispatchLeaseUntil ||
     row.registrationId ||
     row.deletionRequestId
   )
@@ -1041,7 +1060,7 @@ export async function remoteHookRuntimeDemand(
                 AND request.account_id = ${ref.accountId}
                 AND request.blocked_reason IS NULL
                 AND ((request.kind = 'project' AND request.project_id = ${ref.projectId}
-                      AND ${projects.canvasDeletionStartedAt} IS NOT NULL)
+                      AND ${projects.canvasDeletionStartedAt} IS NOT NULL AND ${accounts.deletionStartedAt} IS NULL)
                   OR (request.kind = 'account' AND request.project_id IS NULL
                       AND ${accounts.deletionStartedAt} IS NOT NULL)))`,
         repositoryRuntimeWaitableSql(sql`${ref.accountId}`, now, REPOSITORY_BOUND_HOOKS_CAPABILITY),

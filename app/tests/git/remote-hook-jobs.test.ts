@@ -978,10 +978,18 @@ describe("remote hook jobs", () => {
     expect(jobs.changes.name).toBe("remote-hook-change-consumer");
     const { accountId, projectId } = owner;
     const now = new Date();
-    await db.update(projects).set({ canvasDeletionStartedAt: now });
-    await db
-      .insert(hardDeletionRequests)
-      .values({ id: projectId, kind: "project", projectId, accountId });
+    await db.update(projects).set({
+      gitUpgrade: {
+        run: crypto.randomUUID(),
+        source: null,
+        tasks: [],
+        work: [],
+        hook: true,
+        signing: [],
+        observers: [],
+        status: "pending",
+      },
+    });
     await db.insert(projectHookCleanups).values({
       id: "cleanup",
       accountId,
@@ -994,7 +1002,7 @@ describe("remote hook jobs", () => {
       callbackUrl: "https://unc.example/api/webhooks/project/a",
       credentialWitness,
       hookId: "17",
-      deletionRequestId: projectId,
+
       dueAt: past,
     });
     for (const id of ["old", "ready"])
@@ -1007,9 +1015,21 @@ describe("remote hook jobs", () => {
         status: "idle",
         capabilities: id === "old" ? [] : [REPOSITORY_BOUND_HOOKS_CAPABILITY],
       });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    await db.update(projects).set({ canvasDeletionStartedAt: now });
+    await db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await db.update(projectHookCleanups).set({ deletionRequestId: projectId });
     expect(await idle.hasRuntimeDueWork(db, "old", now)).toBe(false);
     expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
     expect(await idle.isRuntimeQuiet(db, "ready", now)).toBe(false);
+    await db.update(accounts).set({ deletionStartedAt: now });
+    await db.update(hardDeletionRequests).set({ dueAt: null });
+    await db.insert(hardDeletionRequests).values({ id: accountId, kind: "account", accountId });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    await db.update(projectHookCleanups).set({ deletionRequestId: accountId });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
     const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
     await connectTestRuntime(db, "ready", {
       session: registerStubRuntimeSocket("ready", capabilities),

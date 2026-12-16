@@ -128,6 +128,7 @@ export interface PreparedRemoteHookAdmin {
 }
 
 export interface RemoteHookDispatchInput {
+  onReserved?: (witness: RemoteHookCredentialWitness) => void;
   fence: RemoteHookDispatchFence;
   operation: RemoteHookOperation;
 }

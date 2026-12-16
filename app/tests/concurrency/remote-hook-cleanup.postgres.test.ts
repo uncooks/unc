@@ -16,7 +16,7 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
-import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { createRemoteDeletion, settleVerifiedHookDeletion } from "@/server/engine/remote-deletion";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import {
@@ -241,70 +241,103 @@ describePostgres("remote hook cleanup and retirement", () => {
   }, 180_000);
   afterEach(async () => env.destroy());
 
-  it.each(["unsent", "unknown", "reclaimed"])(
-    "checks delayed ordinary evidence after deletion adoption: %s",
-    async (mode) => {
-      const db = owner.db;
-      await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
-      await db.transaction((tx) => service.beginRetirement(tx, a.target));
-      const [claimed] = await db
-        .update(projectHookCleanups)
-        .set({ claimToken: randomUUID(), claimUntil: sql`clock_timestamp()+interval '3 minutes'` })
-        .where(cleanupForA())
-        .returning();
-      if (!claimed) throw new Error("Missing ordinary claim");
-      const now = await dueWorkTime(db);
-      deleteError =
-        mode === "unknown"
+  it.each([
+    "unsent",
+    "unknown",
+    "reclaimed",
+    "confirmed",
+    "replaced-positive",
+    "before-adoption",
+    "before-clock",
+    "before-clock-replaced",
+  ])("checks delayed ordinary evidence after deletion adoption: %s", async (mode) => {
+    const db = owner.db;
+    await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
+    await db.transaction((tx) => service.beginRetirement(tx, a.target));
+    const [claimed] = await db
+      .update(projectHookCleanups)
+      .set({ claimToken: randomUUID(), claimUntil: sql`clock_timestamp()+interval '3 minutes'` })
+      .where(cleanupForA())
+      .returning();
+    if (!claimed) throw new Error("Missing ordinary claim");
+    const now = await dueWorkTime(db);
+    deleteError =
+      mode !== "unsent" && mode !== "unknown" && mode !== "reclaimed"
+        ? null
+        : mode === "unknown"
           ? new Error("Lost reply")
           : new GitProviderError("Deletion in progress", null, "conflict", {
               mutationUnsent: true,
             });
-      const result = await service.worker.run(db, claimed, now);
-      deleteError = null;
-      const input = { ...(await seedHardDeletion()), deletionClaim: randomUUID() };
-      await db
-        .update(hardDeletionRequests)
-        .set({
-          claimToken: input.deletionClaim,
-          claimUntil: sql`clock_timestamp()+interval '3 minutes'`,
-        })
-        .where(eq(hardDeletionRequests.id, projectId));
-      await db
-        .update(projectHookCleanups)
-        .set({
-          claimUntil: new Date(3),
-          providerDispatchStartedAt: new Date(1),
-          providerDispatchLeaseUntil: new Date(2),
-        })
-        .where(cleanupForA());
-      const pass = () => service.teardownForDeletion(db, input);
-      expect((await pass()).settled).toBe(false);
-      expect(await readCleanupForA()).toMatchObject({
-        deletionRequestId: projectId,
-        claimToken: claimed.claimToken,
-      });
-      if (mode === "reclaimed")
-        await db.update(projectHookCleanups).set({ claimToken: randomUUID() }).where(cleanupForA());
-      const adopted = await readCleanupForA();
+    const result = await service.worker.run(db, claimed, now);
+    deleteError = null;
+    await db
+      .update(projectHookCleanups)
+      .set({
+        claimUntil: new Date(3),
+        providerDispatchStartedAt: new Date(1),
+        providerDispatchLeaseUntil: new Date(2),
+      })
+      .where(cleanupForA());
+    const early = mode.startsWith("before-clock");
+    if (mode === "before-clock-replaced")
+      await db.update(projectHookCleanups).set({ claimToken: randomUUID() }).where(cleanupForA());
+    if (early) await service.worker.complete(db, claimed, result, now);
+    const input = { ...(await seedHardDeletion()), deletionClaim: randomUUID() };
+    await db
+      .update(hardDeletionRequests)
+      .set({
+        claimToken: input.deletionClaim,
+        claimUntil: sql`clock_timestamp()+interval '3 minutes'`,
+      })
+      .where(eq(hardDeletionRequests.id, projectId));
+    if (mode === "before-adoption") {
       await service.worker.complete(db, claimed, result, now);
-      if (mode !== "unsent") {
-        expect(await readCleanupForA()).toEqual(adopted);
-        return;
-      }
-      expect(await readCleanupForA()).toMatchObject({
-        deletionRequestId: projectId,
-        claimToken: null,
-        completedAt: null,
-        outcome: null,
-      });
-      await db.update(projectHookCleanups).set({ retryNotBefore: null }).where(cleanupForA());
+      expect((await db.select().from(projectGitRemotes))[0]?.webhookId).toBe(a.hookId);
+    }
+    const pass = () => service.teardownForDeletion(db, input);
+    if (mode === "before-adoption" || mode === "before-clock") {
       expect((await pass()).settled).toBe(true);
-      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted" });
-    },
-  );
+      expect(attempts).toHaveLength(1);
+      return;
+    }
+    expect((await pass()).settled).toBe(false);
+    if (mode === "before-clock-replaced") {
+      expect((await readCleanupForA())?.outcome).toBeNull();
+      expect(attempts).toHaveLength(1);
+      return;
+    }
+    expect(await readCleanupForA()).toMatchObject({
+      deletionRequestId: projectId,
+      claimToken: claimed.claimToken,
+    });
+    if (mode === "reclaimed" || mode === "replaced-positive")
+      await db.update(projectHookCleanups).set({ claimToken: randomUUID() }).where(cleanupForA());
+    const adopted = await readCleanupForA();
+    await service.worker.complete(db, claimed, result, now);
+    if (mode === "confirmed") {
+      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", claimToken: null });
+      expect((await db.select().from(projectGitRemotes))[0]?.webhookId).toBe(a.hookId);
+      expect((await pass()).settled).toBe(true);
+      expect(attempts).toHaveLength(1);
+      return;
+    }
+    if (mode !== "unsent") {
+      expect(await readCleanupForA()).toEqual(adopted);
+      return;
+    }
+    expect(await readCleanupForA()).toMatchObject({
+      deletionRequestId: projectId,
+      claimToken: null,
+      completedAt: null,
+      outcome: null,
+    });
+    await db.update(projectHookCleanups).set({ retryNotBefore: null }).where(cleanupForA());
+    expect((await pass()).settled).toBe(true);
+    expect(await readCleanupForA()).toMatchObject({ outcome: "deleted" });
+  });
 
-  it.each(["takeover", "expiry", "unknown"])(
+  it.each(["takeover", "expiry", "unknown", "adopted", "adopted-unknown"])(
     "retains in-flight deletion proof across %s",
     async (mode) => {
       const db = owner.db;
@@ -337,31 +370,52 @@ describePostgres("remote hook cleanup and retirement", () => {
         await actor.db
           .update(projectHookCleanups)
           .set({
+            ...(mode.startsWith("adopted") ? { claimUntil: new Date(3) } : {}),
             providerDispatchStartedAt: new Date(Date.now() - 2000),
             providerDispatchLeaseUntil: new Date(Date.now() - 1000),
           })
           .where(cleanupForA());
+        if (mode.startsWith("adopted"))
+          await actor.db
+            .update(hardDeletionRequests)
+            .set({ claimUntil: new Date(3) })
+            .where(eq(hardDeletionRequests.id, projectId));
         if (mode !== "expiry")
           expect(await services(actor.db).remove({ ...input, target: next })).toEqual({
             status: "deleting",
           });
+        if (mode.startsWith("adopted")) {
+          // Scheduled takeover can replace the project's active Result card fence.
+          const { job } = services(actor.db);
+          await actor.db
+            .update(hardDeletionRequests)
+            .set({ dueAt: new Date(1), retryNotBefore: null })
+            .where(eq(hardDeletionRequests.id, accountId));
+          const [attempt] = await job.claim(actor.db, { limit: 1 });
+          if (!attempt) throw new Error("Missing account takeover");
+          await job.complete(attempt, await job.run(attempt));
+        }
         await actor.db
           .update(hardDeletionRequests)
           .set({ claimUntil: new Date(Date.now() - 1) })
           .where(eq(hardDeletionRequests.id, projectId));
-        if (mode === "unknown") throw new Error("transport interrupted");
+        if (mode.endsWith("unknown")) throw new Error("transport interrupted");
         return null;
       });
       try {
         expect(await direct.remove({ ...input, target })).toEqual({ status: "deleting" });
-        expect((await readCleanupForA())?.outcome).toBe(mode === "unknown" ? null : "deleted");
+        if (mode.startsWith("adopted"))
+          expect((await readCleanupForA())?.deletionRequestId).toBe(accountId);
+        expect((await readCleanupForA())?.outcome).toBe(
+          mode.endsWith("unknown") ? null : "deleted",
+        );
         await db.update(hardDeletionRequests).set({ retryNotBefore: null });
         await db
           .update(projectHookCleanups)
           .set({ claimUntil: new Date(Date.now() - 1) })
           .where(sql`claim_token is not null`);
         expect(await direct.remove({ ...input, target: next })).toEqual({
-          status: mode === "unknown" ? "deleting" : "deleted",
+          status: mode.endsWith("unknown") ? "deleting" : "deleted",
         });
         expect(send).toHaveBeenCalledTimes(1);
       } finally {
@@ -369,6 +423,109 @@ describePostgres("remote hook cleanup and retirement", () => {
       }
     },
   );
+
+  it.each([
+    "interrupted",
+    "transient",
+    "unsent",
+    "positive-before-adoption",
+    "positive-after-adoption",
+  ])("resumes adopted ordinary %s only on exact evidence", async (mode) => {
+    const db = owner.db;
+    await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
+    await db.transaction((tx) => service.beginRetirement(tx, a.target));
+    const [claimed] = await db
+      .update(projectHookCleanups)
+      .set({ claimToken: randomUUID(), claimUntil: dbNowPlus(sql`interval '3 minutes'`) })
+      .returning();
+    if (!claimed) throw new Error("Missing claim");
+    const now = await dueWorkTime(db);
+    const positive = mode.startsWith("positive");
+    deleteError = positive
+      ? null
+      : new GitProviderError("Transient", 503, "transient", {
+          mutationUnsent: mode === "unsent",
+          wireProvider: "gitlab",
+          wireDetail: { httpStatus: 503, providerClass: "transient" },
+        });
+    const result = await service.worker.run(db, claimed, now);
+    await db
+      .update(projectHookCleanups)
+      .set({ providerDispatchStartedAt: new Date(1), providerDispatchLeaseUntil: new Date(2) });
+    if (!positive && mode !== "interrupted")
+      await service.worker.complete(db, claimed, result, now);
+    await db.update(projectHookCleanups).set({
+      claimUntil: positive || mode === "interrupted" ? new Date(3) : null,
+      retryNotBefore: null,
+    });
+    await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.org" });
+    await db.insert(members).values({
+      id: "m",
+      userId: "owner",
+      organizationId: accountId,
+      role: "owner",
+      createdAt: new Date(),
+    });
+    let verified = false;
+    const direct = createRemoteDeletion(db, {
+      pending: () => Promise.resolve(false),
+      claim: async (tx) =>
+        (
+          await tx
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.deletionRequestId, projectId))
+        )[0],
+      async reconcile() {
+        if (mode === "positive-before-adoption")
+          await service.worker.complete(db, claimed, result, now);
+        return verified;
+      },
+      async settle(tx, claim, row, proof) {
+        if (row && proof) {
+          expect(await settleVerifiedHookDeletion(tx, claim, { ...row, hookId: "different" })).toBe(
+            false,
+          );
+          expect(await settleVerifiedHookDeletion(tx, claim, row)).toBe(true);
+        }
+        return { kind: "settled" as const };
+      },
+      settled: () => Promise.resolve(true),
+    });
+    using send = vi.spyOn(remoteHookDispatch, "send").mockResolvedValue(null);
+    const input = {
+      actorUserId: "owner",
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+      target: { kind: "project" as const, projectId, accountId },
+    };
+    expect(await direct.remove(input)).toEqual({
+      status: mode === "unsent" || mode === "positive-before-adoption" ? "deleted" : "deleting",
+    });
+    if (mode === "unsent") {
+      expect(send).toHaveBeenCalledTimes(1);
+      return;
+    }
+    if (mode === "positive-after-adoption") {
+      expect((await readCleanupForA())?.deletionRequestId).toBe(projectId);
+      await service.worker.complete(db, claimed, result, now);
+    }
+    if (!positive)
+      for (verified of [false, true]) {
+        await db.update(hardDeletionRequests).set({ dueAt: new Date(1), retryNotBefore: null });
+        const [job] = await direct.job.claim(db, { limit: 1 });
+        if (!job) throw new Error("Expected resumed deletion");
+        await direct.job.complete(job, await direct.job.run(job));
+        expect(Boolean(await readDeletionRequest())).toBe(!verified);
+      }
+    if (mode === "positive-after-adoption") {
+      await db.update(hardDeletionRequests).set({ retryNotBefore: null });
+      expect(await direct.remove(input)).toMatchObject({ status: "deleted" });
+    }
+    expect(await readDeletionRequest()).toBeUndefined();
+    expect(attempts).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("keeps a denied bot hook installed while a sibling with the same hook ID remains runnable", async () => {
     await owner.db.transaction((tx) => service.beginRetirement(tx, a.target));

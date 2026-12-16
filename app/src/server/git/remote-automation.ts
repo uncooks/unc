@@ -49,7 +49,7 @@ async function hookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) 
     )
     select r.account_id "accountId",r.project_id "projectId",r.id "remoteId",d.request,d.busy
     from demand d join project_git_remotes r on r.id=d.remote_id join projects p on p.id=r.project_id
-    where (p.git_upgrade is null and ${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
+    where ((p.git_upgrade is null or d.request is not null) and ${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
       or (${quiet} and d.busy and exists (select from runtimes sender
           where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`r.account_id`)}
           and ${capability}=any(sender.capabilities)))

@@ -409,6 +409,7 @@ async function lockHookAdmission(
       remote.webhookCredentialWitness?.kind === "git_pat" &&
       remote.webhookCredentialWitness.integrationId === fence.credentialWitness.integrationId &&
       !cleanup.providerDispatchStartedAt &&
+      !cleanup.providerDispatchLeaseUntil &&
       (phase === "prepare" || phase === "reserve") &&
       !(await remoteHasAppDelivery(tx, target))
     ) {
@@ -634,6 +635,7 @@ async function sendHook<Operation extends RemoteHookOperation>(
         );
       }),
     ).catch(preflightError);
+    input.onReserved?.(admitted.credentialWitness);
     transportInvoked = true;
     const ack = await sendRuntimeCommand(
       runtime.id,

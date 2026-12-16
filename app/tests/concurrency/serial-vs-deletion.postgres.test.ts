@@ -12,6 +12,7 @@ import {
 } from "@/server/artifacts/project-serial";
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import {
+  accountIntegrations,
   documents,
   taskDocumentAttachments,
   integrationActionReceipts,
@@ -45,6 +46,7 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { unverifiedPat } from "../helpers/secrets";
 import { seedSlackIntegration } from "../helpers/slack";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 
@@ -123,6 +125,63 @@ describePostgres("entity serial writers against project deletion", () => {
     }
     expect(covered).toBe(true);
   });
+
+  it.each(["account", "project"] as const)(
+    "resumes %s deletion after credential contention",
+    async (kind) => {
+      const db = seeder.db;
+      const { accountId, projectId, userId, taskId } = await scaffoldTask(db, {
+        withWorker: false,
+      });
+      await db.execute(
+        sql`update agents set worktree_path='', runtime_id=null, session_id=null, pid=null, turn_incarnation_id=null where task_id=${taskId}`,
+      );
+      await db.update(members).set({ role: "owner" }).where(eq(members.userId, userId));
+      const pat = unverifiedPat(accountId);
+      await db.insert(accountIntegrations).values(pat);
+      const target = kind === "account" ? { kind, accountId } : { kind, projectId, accountId };
+      const request = eq(hardDeletionRequests.id, kind === "account" ? accountId : projectId);
+      const read = async () => (await db.select().from(hardDeletionRequests).where(request))[0];
+      const reconcile = vi.fn(() => Promise.resolve(null));
+      const service = createRemoteDeletion(db, {
+        pending: () => Promise.resolve(false),
+        claim: () => Promise.resolve(null),
+        reconcile,
+        settle: () => Promise.resolve({ kind: "settled" as const }),
+        settled: () => Promise.resolve(true),
+      });
+      const resume = async () => {
+        await db
+          .update(hardDeletionRequests)
+          .set({ dueAt: new Date(1) })
+          .where(request);
+        const [job] = await service.job.claim(db, { limit: 1 });
+        if (!job) throw new Error("Missing scheduled retry");
+        await service.job.complete(job, await service.job.run(job));
+        return job.row.claimToken;
+      };
+      const holder = await env.session("PAT refresh");
+      const held = await holder.db.transaction(async (tx) => {
+        await tx.execute(sql`select id from account_integrations where id=${pat.id} for update`);
+        expect(
+          await service.remove({
+            target,
+            actorUserId: userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          }),
+        ).toEqual({ status: "deleting" });
+        expect(await read()).toMatchObject({ blockedReason: null, claimToken: null });
+        const token = await resume();
+        expect(await read()).toMatchObject({ blockedReason: null, claimToken: null });
+        expect(reconcile).not.toHaveBeenCalled();
+        return token;
+      });
+      expect(await resume()).not.toBe(held);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(await read()).toBeUndefined();
+    },
+  );
 
   it.each(["account", "project"] as const)(
     "reconciles an unknown receipt before %s readiness and rechecks at cascade",
