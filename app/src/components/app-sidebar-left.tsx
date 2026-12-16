@@ -1,5 +1,7 @@
 "use client";
-import { readCurrentProject } from "@/lib/project-remote-writes";
+
+import { useQueryClient } from "@tanstack/react-query";
+import { readCurrentProject, readWorkflowList } from "@/lib/project-remote-writes";
 
 import { isManagerKind } from "@/lib/manager-task";
 import { TaskLink, useTaskNavigate } from "@/components/task-link";
@@ -1197,6 +1199,7 @@ export function ProjectNavBlock({
 
   // Up next membership writes and label folds are per user.
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const groupFolds = useSidebarGroupFolds(projectId);
   // Seen rows are per project, and a linked collab child drawn in this pane
   // lives in another one: its row is in its own project's list, the key
@@ -1456,11 +1459,13 @@ export function ProjectNavBlock({
     }
     let loaded;
     try {
-      loaded = await Promise.all([
+      const [source, workflows] = await Promise.all([
         utils.task.get.fetch({ projectId, id: taskId }, { staleTime: 0 }),
-        utils.workflow.list.fetch({ projectId: destinationProjectId }),
-        readCurrentProject(utils, destinationProjectId),
+        readWorkflowList(utils, destinationProjectId),
       ]);
+      // Decide the product last: a default may change during the other reads.
+      const destinationProject = await readCurrentProject(utils, queryClient, destinationProjectId);
+      loaded = [source, workflows, destinationProject] as const;
     } catch (error) {
       failed((error as Error).message);
       return;

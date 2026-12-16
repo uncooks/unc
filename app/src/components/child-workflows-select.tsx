@@ -566,8 +566,8 @@ export function CollabChildWorkflowGroup({
     { projectId: groupProjectId, includeGoal: true },
     { retry: false },
   );
-  if (membership.isError || eligible.isError)
-    return row(
+  const retry = () =>
+    row(
       <button
         type="button"
         className="btn btn-ghost"
@@ -579,6 +579,7 @@ export function CollabChildWorkflowGroup({
         Retry loading workflows
       </button>,
     );
+  if (membership.isError || eligible.isError) return retry();
   if (!membership.data || !eligible.data)
     return row(<span className="text-13 text-t3">Loading workflows…</span>);
   const workflows = eligible.data;
@@ -594,9 +595,9 @@ export function CollabChildWorkflowGroup({
       .map((wf) => wf.id),
   );
   if (workflows.some((wf) => !ids.has(wf.id)))
-    return row(
-      <span className="text-13 text-t3">Workflow choices changed. Reload to review.</span>,
-    );
+    return membership.isFetching || eligible.isFetching
+      ? row(<span className="text-13 text-t3">Loading workflows…</span>)
+      : retry();
   const inGroup = (key: string) => {
     const workflowId = parseChildConfigKey(key)?.workflowId;
     return workflowId !== undefined && ids.has(workflowId);

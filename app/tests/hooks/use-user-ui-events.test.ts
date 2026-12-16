@@ -9,7 +9,7 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
-import { addRemote, setDefaultRemote } from "@/lib/project-remote-writes";
+import { addRemote, readCurrentProject, setDefaultRemote } from "@/lib/project-remote-writes";
 import { UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -296,7 +296,7 @@ describe("user socket visibility catch-up", () => {
 
 describe("connection edge during visibility catch-up", () => {
   const scope = { projectId: "p-1", taskId: "t" };
-  function providerHarness() {
+  function providerHarness(projectRead?: () => Promise<string>) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, refetchOnMount: false } },
     });
@@ -309,6 +309,18 @@ describe("connection edge during visibility catch-up", () => {
         () =>
           ({ op }) =>
             observable((observer) => {
+              if (op.path === "project.get" && projectRead) {
+                void projectRead().then(
+                  (data) => {
+                    observer.next({ result: { data } });
+                    observer.complete();
+                  },
+                  (error: Error) => {
+                    observer.error(TRPCClientError.from(error));
+                  },
+                );
+                return;
+              }
               if (op.path === "projectRemotes.setDefault" || op.path === "projectRemotes.add") {
                 observer.next({ result: { data: { blockers: [], retirement: null } } });
                 observer.complete();
@@ -502,6 +514,105 @@ describe("connection edge during visibility catch-up", () => {
       await settle();
       if (write) await expect(write).resolves.toEqual({ kind: "done" });
       expect(seen).toEqual([false]);
+    },
+  );
+
+  it.each([
+    { warm: true, observed: false, fail: false },
+    { warm: true, observed: true, fail: false },
+    { warm: false, observed: false, fail: false },
+    { warm: true, observed: false, fail: true },
+    { warm: true, observed: true, fail: true },
+  ])(
+    "holds the destination across a signal and a local write: %o",
+    async ({ warm, observed, fail }) => {
+      const first = Promise.withResolvers<string>();
+      const middle = Promise.withResolvers<string>();
+      const last = Promise.withResolvers<string>();
+      const read = vi
+        .fn(() => last.promise)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(middle.promise);
+      const f = providerHarness(read);
+      const id = scope.projectId;
+      const key = getQueryKey(trpc.project.get, { id }, "query");
+      if (warm) f.queryClient.setQueryData(key, "cached");
+      if (observed) {
+        const observer = new QueryObserver(f.queryClient, { queryKey: key, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+      }
+      const utils = trpc.useUtils();
+      const create = vi.fn();
+      const failed = vi.fn();
+      const decision = readCurrentProject(utils, f.queryClient, id).then(create, failed);
+      await settle();
+      expect(read).toHaveBeenCalledOnce();
+      f.send({ type: "projectChanged", projectId: id, slug: "changed" });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(read).toHaveBeenCalledTimes(2);
+      first.resolve("superseded");
+      await settle();
+      expect(create).not.toHaveBeenCalled();
+      const write = setDefaultRemote(utils, {
+        projectId: id,
+        accountId: "account",
+        remoteId: "B",
+        version: "v",
+      });
+      await settle();
+      middle.reject(new Error("superseded failure"));
+      await settle();
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(create).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
+      if (fail) last.reject(new Error("current failure"));
+      else last.resolve("current");
+      await Promise.all([decision, write]);
+      if (fail) {
+        expect(create).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ message: "current failure" }),
+        );
+      } else {
+        expect(create).toHaveBeenCalledExactlyOnceWith("current");
+        expect(failed).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["workflow.list", "workflow.childConfigs"])(
+    "replaces cold %s across an archive even when the warm peer lands first",
+    async (cold) => {
+      const f = providerHarness();
+      const projectId = scope.projectId;
+      const before = Promise.withResolvers<string[]>();
+      const after = Promise.withResolvers<string[]>();
+      const pair = [
+        ["workflow.list", getQueryKey(trpc.workflow.list, { projectId }, "query")],
+        [
+          "workflow.childConfigs",
+          getQueryKey(trpc.workflow.childConfigs, { projectId, includeGoal: true }, "query"),
+        ],
+      ] as const;
+      const observers = pair.map(([name, queryKey]) => {
+        const read = vi.fn(() => Promise.resolve(["retained"]));
+        if (name === cold)
+          read.mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise);
+        else f.queryClient.setQueryData(queryKey, ["retained", "archived"]);
+        const observer = new QueryObserver(f.queryClient, { queryKey, queryFn: read });
+        cleanups.push(observer.subscribe(() => undefined));
+        return { name, observer };
+      });
+      f.send({ type: "workflowChanged", projectId });
+      await vi.advanceTimersByTimeAsync(200);
+      before.resolve(["retained", "archived"]);
+      await settle();
+      for (const { name, observer } of observers)
+        expect(observer.getCurrentResult().data).toEqual(name === cold ? undefined : ["retained"]);
+      after.resolve(["retained"]);
+      await settle();
+      for (const { observer } of observers)
+        expect(observer.getCurrentResult().data).toEqual(["retained"]);
     },
   );
 

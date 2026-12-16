@@ -1,6 +1,7 @@
-import { CancelledError, type Query } from "@tanstack/react-query";
+import { CancelledError, type Query, type QueryClient } from "@tanstack/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
-import type { TrpcUtils } from "@/components/providers";
+import { getQueryKey } from "@trpc/react-query";
+import { trpc, type TrpcUtils } from "@/components/providers";
 import { type ObservedReads, readAuthoritative } from "@/lib/authoritative-read";
 import { trpcErrorCode, writeOutcome } from "@/lib/write-outcome";
 import type { AppRouter } from "@/server/trpc/router";
@@ -37,13 +38,34 @@ export function refreshProjectDefault(utils: TrpcUtils, projectId: string) {
   return Promise.all([utils.project.get.cancel(key), utils.project.get.invalidate(key)]);
 }
 
-/** Only the read can be repeated. A default change can cancel a destination
- * lookup before there's data to revert to. Join the replacement or start it
- * if this imperative caller is the only reader. */
-export async function readCurrentProject(utils: TrpcUtils, id: string) {
+/** Destination reads can be cancelled by a signal or a local write. A cold
+ * cancellation rejects, but a warm one can resolve with the reverted row.
+ * Only consume the settled cache after invalidation has cleared, never that
+ * return value. Without an observer the caller starts the replacement. */
+export async function readCurrentProject(utils: TrpcUtils, client: QueryClient, id: string) {
+  const key = getQueryKey(trpc.project.get, { id }, "query");
+  for (;;) {
+    const before = client.getQueryState(key)?.dataUpdateCount ?? 0;
+    try {
+      await utils.project.get.fetch({ id }, { staleTime: 0 });
+    } catch (error) {
+      if (!(error instanceof CancelledError) || !error.revert) throw error;
+    }
+    const state = client.getQueryState<inferRouterOutputs<AppRouter>["project"]["get"]>(key);
+    if (!state) throw new Error("Project is no longer available");
+    if (state.fetchStatus !== "idle") continue;
+    if (state.status === "error") throw state.error ?? new Error("Project read failed");
+    if (state.isInvalidated || state.dataUpdateCount === before) continue;
+    if (!state.data) throw new Error("Project is no longer available");
+    return state.data;
+  }
+}
+
+/** An initial workflow list can be cancelled when membership changes. */
+export async function readWorkflowList(utils: TrpcUtils, projectId: string) {
   for (;;) {
     try {
-      return await utils.project.get.fetch({ id });
+      return await utils.workflow.list.fetch({ projectId });
     } catch (error) {
       if (!(error instanceof CancelledError) || !error.revert) throw error;
     }

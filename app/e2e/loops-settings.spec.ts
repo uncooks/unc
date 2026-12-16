@@ -443,8 +443,9 @@ test.describe("Loops settings", () => {
     const f = await setup(page, request, { repo: true });
     runtime = f.runtime;
     let replacement = false;
-    const arrived = Promise.withResolvers<undefined>();
-    const release = Promise.withResolvers<undefined>();
+    let restored = false;
+    let arrived = Promise.withResolvers<undefined>();
+    let release = Promise.withResolvers<undefined>();
     await page.route("**/api/trpc/**", async (route) => {
       const url = new URL(route.request().url());
       const names = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
@@ -452,7 +453,7 @@ test.describe("Loops settings", () => {
       if (index === -1) return route.continue();
       expect(names.filter((name) => name === "project.checkBranchExists")).toHaveLength(1);
       const exists = !replacement;
-      if (!exists) {
+      if (replacement || restored) {
         arrived.resolve(undefined);
         await release.promise;
       }
@@ -487,8 +488,29 @@ test.describe("Loops settings", () => {
     } finally {
       release.resolve(undefined);
     }
-    await expect(page.getByText("Base branch does not exist")).toBeVisible();
+    const missing = page.getByText("Base branch does not exist");
+    await expect(missing).toBeVisible();
     await expect(save).toBeDisabled();
+    replacement = false;
+    restored = true;
+    arrived = Promise.withResolvers<undefined>();
+    release = Promise.withResolvers<undefined>();
+    try {
+      await f.client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: f.project.id,
+        repoUrl: "https://github.com/third/demo",
+        forgeRepoId: "783",
+      });
+      await arrived.promise;
+      await expect(save).toBeDisabled();
+      await expect(page.getByText("Checking base branch…")).toBeVisible();
+      await expect(missing).toHaveCount(0);
+    } finally {
+      release.resolve(undefined);
+    }
+    await expect(save).toBeEnabled();
+    await expect(missing).toHaveCount(0);
   });
 
   test("Require plan approval is offered for Code loops and for conversation Other loops", async ({

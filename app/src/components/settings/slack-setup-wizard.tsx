@@ -1,5 +1,6 @@
 "use client";
 
+import { readWorkflowList } from "@/lib/project-remote-writes";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { errorDetail, errorText } from "@/lib/error-text";
 import { useState } from "react";
@@ -425,7 +426,7 @@ export function SlackSetupWizard({
             loadProjectOptions={async (projectId) => {
               const [runtimes, workflows] = await Promise.all([
                 utils.runtime.listForProject.fetch({ projectId }),
-                utils.workflow.list.fetch({ projectId }),
+                readWorkflowList(utils, projectId),
               ]);
               return {
                 runtimes: runtimes.map(({ id, name, kind, assignee }) => ({

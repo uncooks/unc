@@ -1117,8 +1117,8 @@ test.describe("Goals B5 — goal UI", () => {
     };
     const [collabWorkflow] = await workflowsIn(hub.id, ["Setup-Collab"], true);
     const [keepWorkflow, dropWorkflow] = await workflowsIn(hub.id, ["Hub-Keep", "Hub-Drop"]);
-    const [standard] = await workflowsIn(linked.id, ["Linked-Only", "Linked-Second"]);
-    if (!standard) throw new Error("Missing standard workflow");
+    const [standard, unused] = await workflowsIn(linked.id, ["Linked-Only", "Linked-Second"]);
+    if (!standard || !unused) throw new Error("Missing standard workflow");
     const linkedGoal = await client.workflow.create.mutate({
       projectId: linked.id,
       name: "Linked-Goal",
@@ -1260,6 +1260,12 @@ test.describe("Goals B5 — goal UI", () => {
     }
     await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
     await expect(linkedTrigger).toContainText("1 of 3");
+    await page.keyboard.press("Escape");
+    await client.workflow.delete.mutate({ projectId: linked.id, id: unused.id });
+    await expect(linkedTrigger).toContainText("1 of 2");
+    await linkedTrigger.click();
+    await expect(page.getByTestId("child-workflow-check-Linked-Goal")).toBeChecked();
+    await expect(page.getByTestId("child-workflow-check-Linked-Second")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(page.getByText(`Subtasks · ${linked.slug}`)).toBeVisible();
     await own.click();

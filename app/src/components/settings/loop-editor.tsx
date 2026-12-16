@@ -358,15 +358,13 @@ function LoopEditorForm({
     { projectId, branch: debouncedBranch },
     { enabled: needsBranchCheck && !!debouncedBranch },
   );
+  const checkingBranch = branch !== debouncedBranch || branchCheck.fetchStatus !== "idle";
   const branchBlocked =
     state.action === "create" &&
     state.product === "code" &&
     (!normalizedBranch.ok ||
       (needsBranchCheck &&
-        (branch !== debouncedBranch ||
-          branchCheck.fetchStatus !== "idle" ||
-          branchCheck.isError ||
-          branchCheck.data?.exists !== true)));
+        (checkingBranch || branchCheck.isError || branchCheck.data?.exists !== true)));
   const busy =
     preparing || create.isPending || publish.isPending || remove.isPending || rotate.isPending;
   const disabled = !canWrite || remove.isPending || rotate.isPending;
@@ -1664,12 +1662,14 @@ function LoopEditorForm({
                         <p role="status" className="text-xs text-destructive">
                           {!normalizedBranch.ok
                             ? "Invalid base branch"
-                            : ((branchCheck.error
-                                ? loopReasonLabel(branchCheck.error.message)
-                                : null) ??
-                              (branchCheck.data?.exists === false
-                                ? "Base branch does not exist"
-                                : "Checking base branch…"))}
+                            : checkingBranch
+                              ? "Checking base branch…"
+                              : ((branchCheck.error
+                                  ? loopReasonLabel(branchCheck.error.message)
+                                  : null) ??
+                                (branchCheck.data?.exists === false
+                                  ? "Base branch does not exist"
+                                  : "Checking base branch…"))}
                         </p>
                       )}
                       {fieldError(/base.?branch/i) && (

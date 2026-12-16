@@ -926,10 +926,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
-        add(utils.workflow.list.invalidate({ projectId }));
+        add(utils.workflow.list.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
+        add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
         add(utils.task.projectSetupSlice.invalidate({ projectId }));
         add(utils.task.validationSlice.invalidate({ projectId }));
         add(utils.task.taskMetaSlice.invalidate({ projectId }));
