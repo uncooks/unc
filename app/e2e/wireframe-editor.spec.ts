@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type TestInfo } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
@@ -6,11 +6,17 @@ import { gotoResolved } from "./helpers/nav";
 import { createWireframeDocument } from "@/lib/wireframe/model";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 
-test("task composer opens a local wireframe editor and retains its draft", async ({
-  page,
-  request,
-}, testInfo) => {
-  test.setTimeout(90_000);
+async function seedComposer(
+  page: Page,
+  request: APIRequestContext,
+  testInfo: TestInfo,
+): Promise<{
+  client: ReturnType<typeof createTrpcClient>;
+  origin: string;
+  projectId: string;
+  taskId: string;
+  recoverable: { ref: string; document: ReturnType<typeof wireframeDocumentSchema.parse> };
+}> {
   const suffix = crypto.randomUUID().slice(0, 8);
   const seed = await seedAuthUserAndOrg(request, {
     email: `wireframe-${suffix}@example.com`,
@@ -46,13 +52,29 @@ test("task composer opens a local wireframe editor and retains its draft", async
   const recoverableRoot = recoverable.elements.find((element) => element.id === recoverable.rootId);
   if (!recoverableRoot) throw new Error("Missing recoverable layout root");
   recoverableRoot.name = recoverable.title;
-  await client.wireframe.create.mutate({
+  const document = wireframeDocumentSchema.parse(recoverable);
+  const created = await client.wireframe.create.mutate({
     projectId: project.id,
-    document: wireframeDocumentSchema.parse(recoverable),
+    document,
     commandId: crypto.randomUUID(),
     rationale: "Recoverable layout",
   });
-  await gotoResolved(page, `${origin}/api/go/task/${task.id}`);
+  return {
+    client,
+    origin,
+    projectId: project.id,
+    taskId: task.id,
+    recoverable: { ref: created.ref, document },
+  };
+}
+
+test("task composer opens a local wireframe editor and retains its draft", async ({
+  page,
+  request,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const { origin, taskId } = await seedComposer(page, request, testInfo);
+  await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
   let uploads = 0;
   page.on("request", (req) => {
     if (new URL(req.url()).pathname === "/api/upload") uploads++;
@@ -82,10 +104,22 @@ test("task composer opens a local wireframe editor and retains its draft", async
   await page.getByRole("menuitem", { name: "New wireframe", exact: true }).click();
   const dialog = page.getByTestId("wireframe-editor");
   await expect(dialog).toBeVisible();
+  const help = page.locator('[data-slot="tooltip-content"]', {
+    hasText: "Drag components onto the canvas.",
+  });
+  await dialog.getByRole("button", { name: "Editor help", exact: true }).hover();
+  await expect(help).toBeVisible();
+  await page.mouse.move(0, 0);
+  await expect(help).toHaveCount(0);
+  await expect(dialog.getByTestId("wireframe-unsaved")).toHaveCount(0);
   await dialog.getByLabel("Height", { exact: true }).fill("530");
   await page.locator(":focus").blur();
   await dialog.getByLabel("Name", { exact: true }).fill("Account settings");
   await dialog.getByLabel("Width", { exact: true }).click();
+  // The header is titled by the root frame and has no ref before a first save.
+  await expect(dialog.locator('[data-slot="dialog-title"]')).toHaveText("Account settings");
+  await expect(dialog.getByTestId("wireframe-unsaved")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Copy ref", exact: true })).toHaveCount(0);
   const paletteButton = dialog.getByRole("button", { name: "Button", exact: true });
   await paletteButton.click();
   await expect(dialog.locator("[data-wireframe-id]")).toHaveCount(1);
@@ -193,4 +227,62 @@ test("task composer opens a local wireframe editor and retains its draft", async
   await expect(page.locator('[contenteditable="true"]')).toContainText(
     /unc:\/\/.*\/wireframe\/\d+-1/,
   );
+});
+
+test("a stale save reports in the header, and Load latest revision recovers", async ({
+  page,
+  request,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const { client, origin, projectId, taskId, recoverable } = await seedComposer(
+    page,
+    request,
+    testInfo,
+  );
+  await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
+  await page.getByRole("button", { name: "Add attachment", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Unattached wireframes", exact: true }).hover();
+  await page.getByRole("menuitem", { name: /^Reopen/ }).click();
+  const dialog = page.getByTestId("wireframe-editor");
+  const title = dialog.locator('[data-slot="dialog-title"]');
+  await expect(title).toHaveText("Unattached layout");
+  await expect(dialog.getByText(recoverable.ref, { exact: true })).toBeVisible();
+
+  // Someone else revises it while this editor still holds revision 1. A
+  // document's title is its root frame's name.
+  const revised = structuredClone(recoverable.document);
+  revised.title = "Revised elsewhere";
+  for (const element of revised.elements)
+    if (element.id === revised.rootId) element.name = revised.title;
+  const elsewhere = await client.wireframe.revise.mutate({
+    projectId,
+    baseRef: recoverable.ref,
+    document: wireframeDocumentSchema.parse(revised),
+    commandId: crypto.randomUUID(),
+    rationale: "Revised elsewhere",
+  });
+
+  await dialog.getByLabel("Name", { exact: true }).fill("Edited here");
+  await dialog.getByLabel("Width", { exact: true }).click();
+  await expect(title).toHaveText("Edited here");
+  await expect(dialog.getByTestId("wireframe-unsaved")).toBeVisible();
+  await dialog.getByRole("button", { name: "Save and attach", exact: true }).click();
+
+  // The failed save takes the ref's place, and the draft stays.
+  const alert = dialog.getByRole("alert");
+  await expect(alert).toContainText("no longer current");
+  await expect(dialog.getByText(recoverable.ref, { exact: true })).toHaveCount(0);
+  await expect(dialog.getByTestId("wireframe-unsaved")).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Load latest revision", exact: true }).click();
+  await expect(alert).toHaveCount(0);
+  await expect(title).toHaveText("Revised elsewhere");
+  await expect(dialog.getByText(elsewhere.ref, { exact: true })).toBeVisible();
+  await expect(dialog.getByTestId("wireframe-unsaved")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Load latest revision" })).toHaveCount(0);
+
+  // Clean, the X closes without asking.
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
 });

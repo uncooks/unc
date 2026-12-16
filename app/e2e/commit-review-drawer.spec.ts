@@ -440,6 +440,17 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByTestId("commit-drawer-branch-link")).toContainText(
       "unc/commit-review-454/coordinator",
     );
+    // The short sha is shown; the full one is what gets copied.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByTestId("commit-drawer-sha-link").hover();
+    await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
+    // The kind names the strip; the commit message is the title.
+    const header = page.locator('[data-slot="ref-header"]');
+    await expect(header.locator('[data-slot="ref-header-kind"]')).toHaveText("Commit");
+    await expect(header.locator('[data-slot="drawer-title"]')).toHaveText(
+      "feat: e2e commit under review",
+    );
 
     const modified = page.getByTestId("commit-file-app/src/server/mcp/register-tools.ts");
     const added = page.getByTestId(
@@ -1845,15 +1856,19 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
 
   test("a summary-only commit explains itself instead of claiming no changes", async ({ page }) => {
     const origin = projectBaseURL();
-    await page.setViewportSize({ width: 390, height: 844 });
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit past the size cap", { exact: false }).first().click();
+    // From the sidebar's Git row: the comments earlier tests sent push this
+    // older commit out of the chat transcript's rendered window.
+    await page
+      .getByRole("button", { name: "Commit: feat: e2e commit past the size cap", exact: true })
+      .click();
     await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
       timeout: 20_000,
     });
+    await page.setViewportSize({ width: 390, height: 844 });
     await enterReview(page);
 
     // The file list survived the cap, so the tree is real.

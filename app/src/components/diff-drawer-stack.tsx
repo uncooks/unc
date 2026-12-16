@@ -504,7 +504,7 @@ function ScopeDrawerEntryRenderer({
 
 /**
  * What the drawer is showing, said the way a person would say it. A commit
- * drawer puts its sha first; this is what follows it.
+ * drawer puts its sha first; this follows it.
  *
  * One shape per scope, because the three are not variations on a comparison —
  * they are three different things to look at:
@@ -562,7 +562,10 @@ function ScopeFacts({
   );
 }
 
-/** The short sha on screen; the full one is what gets copied. */
+/**
+ * The short sha on screen; the full one is what gets copied. No `·` before
+ * what follows: on a phone the line wraps there, and the dot would dangle.
+ */
 function ShaRef({
   sha,
   links,
@@ -573,19 +576,16 @@ function ShaRef({
   withdrawn?: boolean;
 }) {
   return (
-    <>
-      <CopyableRef
-        value={sha}
-        display={sha.slice(0, 7)}
-        // A rewritten branch dropped this commit. The provider would answer
-        // 404, so the sha is plain text rather than a link that goes nowhere.
-        href={links && !withdrawn ? commitUrlFor(links.gitProvider, links.repoUrl, sha) : undefined}
-        linkProps={{ "data-testid": "commit-drawer-sha-link" }}
-        copyLabel="Copy commit sha"
-        className={withdrawn ? "shrink-0 line-through" : "shrink-0"}
-      />
-      <span aria-hidden>·</span>
-    </>
+    <CopyableRef
+      value={sha}
+      display={sha.slice(0, 7)}
+      // A rewritten branch dropped this commit. The provider would answer
+      // 404, so the sha is plain text rather than a link that goes nowhere.
+      href={links && !withdrawn ? commitUrlFor(links.gitProvider, links.repoUrl, sha) : undefined}
+      linkProps={{ "data-testid": "commit-drawer-sha-link" }}
+      copyLabel="Copy commit sha"
+      className={withdrawn ? "shrink-0 line-through" : "shrink-0"}
+    />
   );
 }
 

@@ -56,6 +56,7 @@ export function DiagramDialog({
 }) {
   const host = useDiagramCommentHost();
   const [maximized, setMaximized] = useState(false);
+  const popupRef = useRef<HTMLDivElement>(null);
   useRetainTranscriptRow(open);
   const changeOpen = (next: boolean) => {
     // An upload in a comment card has not saved its draft yet.
@@ -66,6 +67,10 @@ export function DiagramDialog({
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
+        ref={popupRef}
+        // The popup, not its first control: a header control's tooltip opens on
+        // keyboard focus and would take the first Escape.
+        initialFocus={popupRef}
         data-comment-host
         data-testid="diagram-dialog"
         showCloseButton={false}
@@ -84,7 +89,7 @@ export function DiagramDialog({
               setMaximized((m) => !m);
             },
             // A phone's dialog already fills the screen.
-            className: "hidden sm:inline-flex",
+            className: "max-sm:hidden",
           }}
         />
         <div className={VIEWER_DIALOG_BODY_CLASS}>

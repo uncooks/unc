@@ -94,6 +94,7 @@ export function ArtifactDialog({
   guardRef?: RefObject<((next: ResolvedArtifact) => boolean) | null>;
 }) {
   const [maximized, setMaximized] = useState(false);
+  const popupRef = useRef<HTMLDivElement>(null);
   const commentGate = useRef<ArtifactCommentGate | null>(null);
   // A step through the owner task's artifacts overrides the host's artifact
   // until the host names another one or the dialog opens again.
@@ -266,6 +267,10 @@ export function ArtifactDialog({
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
+        ref={popupRef}
+        // The popup, not its first control: a header control's tooltip opens on
+        // keyboard focus and would take the first Escape.
+        initialFocus={popupRef}
         data-comment-host
         onKeyDown={step}
         showCloseButton={false}
@@ -311,7 +316,7 @@ export function ArtifactDialog({
                     setMaximized((m) => !m);
                   },
                   // A phone's dialog already fills the screen.
-                  className: "hidden sm:inline-flex",
+                  className: "max-sm:hidden",
                 }
               : false
           }
