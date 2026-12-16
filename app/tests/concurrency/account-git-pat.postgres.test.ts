@@ -3249,7 +3249,16 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
-  it.each(["current", "demotion", "revision", "issuer removal", "clock skew"] as const)(
+  it.each([
+    "current",
+    "demotion",
+    "revision",
+    "issuer removal",
+    "clock skew",
+    "direct removal",
+    "relay removal",
+    "relay current",
+  ] as const)(
     "rechecks recovery after loading App credentials and before each token POST (%s)",
     async (race) => {
       await app("90");
@@ -3287,8 +3296,35 @@ describePostgres("account Git PAT authority races", () => {
         if (race === "demotion") await writer.db.update(members).set({ role: "member" });
         return credentials;
       });
+      const atSocket =
+        race === "direct removal" || race === "relay removal" || race === "relay current";
+      const success = race === "current" || race === "relay current";
+      const writes = vi.fn();
+      if (atSocket) {
+        const send = vi.mocked(sendRuntimeCommand);
+        const original = send.getMockImplementation();
+        if (!original) throw new Error("Missing runtime mock");
+        send.mockImplementationOnce(async (...args) => {
+          const authority = args[3];
+          const fence = args[6];
+          if (!authority || !fence?.policy) throw new Error("Missing App probe dispatch fence");
+          const descriptor = structuredClone(fence.policy);
+          validateDispatchPolicy(descriptor);
+          if (!success)
+            await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+          args[6] = async (dispatch) => {
+            const write = () => {
+              writes();
+              dispatch();
+            };
+            if (race === "direct removal") await fence(write);
+            else await executeDispatchPolicy({ db: reader.db, authority }, descriptor, write);
+          };
+          return original(...args);
+        });
+      }
       const fetch = vi.fn(async (_url: string, init: RequestInit) => {
-        if (race === "current") {
+        if (success || atSocket) {
           if (typeof init.body !== "string") throw new Error("Missing token request body");
           expect(JSON.parse(init.body)).toMatchObject({ repository_ids: [41] });
           return Response.json(
@@ -3314,22 +3350,26 @@ describePostgres("account Git PAT authority races", () => {
         .mockImplementation(real.mintInstallationToken.bind(real));
       try {
         const operation = remoteApi().reverify(input);
-        if (race === "current") {
+        if (success) {
           await expect(operation).resolves.toEqual(verified);
           expect(await conflictRevision(ref.remoteId)).toBeNull();
         } else {
           await expect(operation).rejects.toMatchObject(
             race === "demotion"
               ? deniedRecovery
-              : race === "issuer removal"
+              : race === "issuer removal" || atSocket
                 ? unresolved
                 : staleRecovery,
           );
-          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          if (!atSocket) expect(sendRuntimeCommand).not.toHaveBeenCalled();
           expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
         }
+        if (atSocket) {
+          expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+          expect(writes).toHaveBeenCalledTimes(success ? 1 : 0);
+        }
         expect(loadCredentials).toHaveBeenCalledOnce();
-        expect(fetch).toHaveBeenCalledTimes(race === "clock skew" || race === "current" ? 1 : 0);
+        expect(fetch).toHaveBeenCalledTimes(race === "clock skew" || success || atSocket ? 1 : 0);
       } finally {
         vi.unstubAllEnvs();
         mint.mockRestore();

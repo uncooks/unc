@@ -4,13 +4,20 @@ import { z } from "zod";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { members } from "@/server/db/schema";
 import { lockOnboarding } from "@/server/onboarding/progress";
+import { CoverageChangedError } from "./coverage-changed-error";
+import { lockGithubAppCredentialGeneration } from "./github-app/config";
+import type { RemoteAnchor } from "./remote-connection";
 import type { Tx } from "@/server/task-state/tx";
 
 // Relay only the principal and admission versions. Never serialize the caller's staged token.
 export const setupActorSchema = z.strictObject({
   userId: z.string().min(1),
   recovery: z
-    .strictObject({ memberId: z.string().min(1), version: z.string().regex(/^[a-f0-9]{64}$/) })
+    .strictObject({
+      memberId: z.string().min(1),
+      appGeneration: z.string().optional(),
+      version: z.string().regex(/^[a-f0-9]{64}$/),
+    })
     .optional(),
   onboarding: z
     .strictObject({ revision: z.number().int().nonnegative(), step: z.enum(["git", "project"]) })
@@ -55,4 +62,17 @@ export async function lockSetupDispatch(tx: Tx, accountId: string, actor: SetupA
       accountId,
       actor.onboarding.step,
     );
+}
+
+/** Use the issuer captured before minting, even on a different socket owner. */
+export async function lockRemoteSetupDispatch(tx: Tx, anchor: RemoteAnchor, actor: SetupActor) {
+  await lockSetupDispatch(tx, anchor.accountId, actor);
+  if (actor.recovery && anchor.kind === "github_app") {
+    const { appGeneration } = actor.recovery;
+    if (
+      !appGeneration ||
+      (await lockGithubAppCredentialGeneration(tx, { noWait: true })) !== appGeneration
+    )
+      throw new CoverageChangedError();
+  }
 }

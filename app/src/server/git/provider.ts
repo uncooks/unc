@@ -1,4 +1,9 @@
-import { setupActorSchema, lockSetupDispatch, type SetupActor } from "./setup-actor";
+import {
+  setupActorSchema,
+  lockSetupDispatch,
+  lockRemoteSetupDispatch,
+  type SetupActor,
+} from "./setup-actor";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -1816,7 +1821,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, {
               sessionGate: async () => {
-                if (setupActor) await lockSetupDispatch(tx, anchor.accountId, setupActor);
+                if (setupActor) await lockRemoteSetupDispatch(tx, anchor, setupActor);
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
