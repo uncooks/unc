@@ -5613,6 +5613,50 @@ impl RuntimeEngine {
     }
 
     #[cfg(test)]
+    pub(crate) async fn install_verified_agent_for_test(
+        &self,
+        id: AgentId,
+        binding: &repo::RepoBinding,
+        adapter: &str,
+    ) {
+        let stores = self.repo_store().unwrap();
+        let resolved = stores.lookup(binding).unwrap().unwrap();
+        let layout = resolved.layout();
+        let path = layout.worktree_path(&id.0).unwrap();
+        let workspace = stores.verify_workspace(&resolved, &path).unwrap();
+        self.install_fork_source_for_test(id.clone(), path, adapter)
+            .await;
+        let mut agents = self.agents.write().await;
+        let handle = agents.get_mut(&id).unwrap();
+        handle.repo_binding = Some(binding.clone());
+        handle.repo_root = Some(layout.bare_path());
+        handle.workspace_root = Some(workspace);
+        handle.worktree_relative = Some(layout.worktree_relative(&id.0).unwrap());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_launch_for_test(&self, gate: Arc<crate::blocking::DelayGate>) {
+        *self.spawn_phase_gate.lock().unwrap() = Some((SpawnPhase::Launch, gate));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn guard_spawn_for_test(
+        &self,
+        id: &AgentId,
+        generation: u64,
+        incarnation: uuid::Uuid,
+    ) -> (impl Drop, watch::Receiver<bool>) {
+        let spawning = self.spawning.read().await;
+        let reservation = spawning.get(id).unwrap();
+        assert_eq!(reservation.record.execution_generation, Some(generation));
+        assert_eq!(reservation.record.spawn_incarnation_id, Some(incarnation));
+        (
+            SpawnJobCancellation(reservation.cancel.clone()),
+            reservation.completion.subscribe(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) async fn install_worktree_agent_for_test(
         &self,
         agent_id: AgentId,
