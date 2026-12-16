@@ -41,6 +41,7 @@ import { retireOutboxOperation } from "@/server/integrations/outbound/retired-op
 import { listLoopOperations } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import * as lifecycleArming from "@/server/integrations/outbound/lifecycle";
@@ -932,6 +933,7 @@ describe("transactional integration outbox", () => {
   it.each(["manual", "loop-created", "terminal-manual", "terminal-stop"] as const)(
     "routes early and confirmed replies through a follow-up attached root on a %s task",
     async (origin) => {
+      await seedVerifiedGitCoordinator(db, s);
       await db.delete(taskChannels).where(eq(taskChannels.id, channelId));
       const { loopRouter } = await import("@/server/trpc/routers/loop");
       const { signMcpJwt, getMcpJwtSecret } = await import("@/server/mcp/auth");
@@ -1183,6 +1185,7 @@ describe("transactional integration outbox", () => {
   ] as const)(
     "routes existing-thread attachment replies with the frozen follow-up profile on a %s task",
     async (origin) => {
+      await seedVerifiedGitCoordinator(db, s);
       const { loopRouter } = await import("@/server/trpc/routers/loop");
       if (origin === "loop-created" || origin === "closed-loop-created")
         await profile({ mode: "stop", ttlDays: 0 }, false);
@@ -8044,6 +8047,7 @@ describe("address-only outbound: task transitions do not mirror prose", () => {
           .set({ integrationOriginChannelKey: origin })
           .where(eq(tasks.id, fixture.taskId));
         if (transition === "start") {
+          await seedVerifiedGitCoordinator(db, fixture);
           const { runtimeId } = await createTestRuntime(db, {
             accountId: fixture.accountId,
           });
