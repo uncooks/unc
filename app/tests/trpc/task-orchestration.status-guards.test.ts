@@ -140,6 +140,7 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { actionCredentials, abandonActionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -1448,12 +1449,20 @@ async function projectReceipts(db: TestDb, projectId: string) {
 }
 
 describe("updateStatus on a reopened task", () => {
+  async function seedReopenArchive(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
+    await pinConnectedRuntime(db, s);
+    await seedVerifiedGitCoordinator(db, s, {
+      ...FIXTURE_GIT_ROUTE,
+      verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+    });
+    return seedPublishedReview(db, s);
+  }
+
   it("abandons when the merge that closed cycle 1 is still the newest pull request", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      await pinConnectedRuntime(db, s);
-      const { status } = await seedPublishedReview(db, s);
+      const { status } = await seedReopenArchive(db, s);
       const merged = {
         ...status,
         state: "merged" as const,
@@ -1497,8 +1506,7 @@ describe("updateStatus on a reopened task", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      await pinConnectedRuntime(db, s);
-      const { status } = await seedPublishedReview(db, s);
+      const { status } = await seedReopenArchive(db, s);
       const closeEventId = await completeByUser(db, s.taskId);
       await db.insert(providerEventReceipts).values({
         id: ulid(),
@@ -1556,8 +1564,7 @@ describe("updateStatus on a reopened task", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      await pinConnectedRuntime(db, s);
-      const { status } = await seedPublishedReview(db, s);
+      const { status } = await seedReopenArchive(db, s);
       await completeByUser(db, s.taskId);
       const reopenedAt = await reopenClosedTask(db, s);
       vi.mocked(createGitProviderForProject).mockReturnValue({
@@ -1588,8 +1595,7 @@ describe("updateStatus on a reopened task", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
-      await pinConnectedRuntime(db, s);
-      await seedPublishedReview(db, s);
+      await seedReopenArchive(db, s);
       await completeByUser(db, s.taskId);
       const reopenedAt = await reopenClosedTask(db, s);
       const branch = "archive-merged-92";
