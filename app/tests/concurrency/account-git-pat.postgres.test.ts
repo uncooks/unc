@@ -3179,16 +3179,26 @@ describePostgres("account Git PAT authority races", () => {
       deadlineAt: new Date(),
       completedAt: sql`now()`,
     };
-    await writer.db.insert(gitPushRequests).values(push);
-    await writer.db.insert(artifacts).values({
+    const v35ArtifactId = "manual-branch-artifact";
+    const v35Sha = "b".repeat(40);
+    await writer.db
+      .insert(gitPushRequests)
+      .values([{ ...push, id: "manual-push", origin: "manual", headSha: v35Sha }, push]);
+    const artifact = {
       id: artifactId,
       taskId,
       projectId: PROJECT,
       agentId,
-      type: "branch-pushed",
+      type: "branch-pushed" as const,
       title: branch,
       refData: { branch, sha, repository },
-    });
+    };
+    await writer.db
+      .insert(artifacts)
+      .values([
+        { ...artifact, id: v35ArtifactId, refData: { branch, sha: v35Sha, repository } },
+        artifact,
+      ]);
     const event = { taskId, agentId, eventType: "ArtifactCreated", source: "system" as const };
     const payload = {
       type: "ArtifactCreated" as const,
@@ -3198,7 +3208,7 @@ describePostgres("account Git PAT authority races", () => {
     };
     const stale = "https://stale.example/team/app/tree/not-the-branch";
     await writer.db.insert(events).values([
-      { ...event, id: v35Id, payload: { ...payload, url: stale } },
+      { ...event, id: v35Id, payload: { ...payload, artifactId: v35ArtifactId, url: stale } },
       { ...event, id: sshId, payload },
       {
         ...event,
@@ -3234,7 +3244,7 @@ describePostgres("account Git PAT authority races", () => {
   }
 
   it("resolves historical sidebar and both event forms lazily, never from defaults or journal URLs", async () => {
-    const { api, ref, taskId, branch, href, checkAll, open } = await historicalBranch();
+    const { api, ref, taskId, branch, href, checkAll } = await historicalBranch();
     await checkAll(null);
     await create();
     const sibling = await writer.db.transaction((tx) =>
@@ -3276,6 +3286,7 @@ describePostgres("account Git PAT authority races", () => {
       }
       expect(await api.listArtifacts({ taskId, projectId: PROJECT })).toMatchObject([
         { title: branch },
+        { title: branch },
       ]);
     };
     await history();
@@ -3284,7 +3295,7 @@ describePostgres("account Git PAT authority races", () => {
     await checkAll(href);
     expect(sends).toHaveBeenCalledTimes(6);
     exactSetupMismatch();
-    expect(await open()).toBeNull();
+    expect(await api.resolveHistoricalBranchLink({ taskId, eventId: v35Id })).toBeNull();
     expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
     sends.mockClear();
     await checkAll(null);
@@ -3355,7 +3366,7 @@ describePostgres("account Git PAT authority races", () => {
     await writer.db.insert(gitPushRequests).values({
       ...push,
       id: "other",
-      completedAt: sql`(SELECT created_at FROM artifacts LIMIT 1)`,
+      completedAt: sql`(SELECT created_at FROM artifacts WHERE id = ${sidebar.artifactId})`,
     });
     await checkAll(null);
     await writer.query("UPDATE git_push_requests SET forge_repo_id='41'");

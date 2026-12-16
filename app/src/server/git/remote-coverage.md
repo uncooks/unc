@@ -428,8 +428,7 @@ base_compose up -d --no-deps --force-recreate app
 ### Historical branch links — required before reopening ingress
 
 Keep ingress closed until the matching browser is deployed and the checks below
-pass together. A backend or signed-policy pass alone is not sufficient. Exercise
-replacement and retirement on disposable fixtures, not a production repository.
+pass together. Use disposable fixtures for replacement and retirement.
 
 - In `components/app-sidebar-right.tsx`, replace `ArtifactRow`'s reconstructed
   `artifactHref` for `branch-pushed` only. Call
@@ -450,10 +449,10 @@ replacement and retirement on disposable fixtures, not a production repository.
   One open permits one proof: PAT/bot metadata plus verification, or App
   metadata with at most one authorization retry. Each App attempt can issue
   two installation-token POSTs including one clock-skew retry (four total).
-  This is display policy, not an automation requirement for SSH.
+  SSH admission is independent of historical link proof.
 - Reserve a blank tab during the click, detach its opener, then navigate it
-  only for a still-current successful response. The result is a URL string
-  or null, not a single-use token or protection against later forge changes.
+  only for a still-current successful response. A successful open returns a
+  URL for immediate navigation. Later forge changes can invalidate it.
   Discard on item/task/account/access or remote changes, newer request or
   unmount. On null, rejection, cancellation or invalidation close the inert
   tab and retain the text. A new click starts from scratch.
