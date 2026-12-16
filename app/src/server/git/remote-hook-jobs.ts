@@ -35,7 +35,7 @@ import {
   recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
-  freeOfScalarPointer,
+  freeOfInstalledPointer,
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -586,8 +586,6 @@ export async function retainPatHook(
       id: cleanups.id,
       claimUntil: cleanups.claimUntil,
       claimLive: sql<boolean>`(${cleanups.claimUntil} > clock_timestamp()) IS TRUE`,
-      dispatchLeaseUntil: cleanups.providerDispatchLeaseUntil,
-      dispatchLive: sql<boolean>`(${cleanups.providerDispatchLeaseUntil} > clock_timestamp()) IS TRUE`,
     })
     .from(cleanups)
     .where(
@@ -622,16 +620,7 @@ export async function retainPatHook(
   if (!unsent) return { kind: "not_applicable" };
   // Distinguish an untouched cleanup with a live lease from a possible send.
   // Registration must wait without arming replacement when it cannot cancel.
-  if ((!claim && unsent.claimLive) || unsent.dispatchLive)
-    return {
-      kind: "pending",
-      notBefore: new Date(
-        Math.max(
-          claim ? 0 : (unsent.claimUntil?.getTime() ?? 0),
-          unsent.dispatchLeaseUntil?.getTime() ?? 0,
-        ),
-      ),
-    };
+  if (!claim && unsent.claimLive) return { kind: "pending", notBefore: unsent.claimUntil };
   if (claim)
     await tx
       .update(cleanups)
@@ -1316,7 +1305,7 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   // have no retry authority once both claim and dispatch leases are gone.
   ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
     AND ${cleanups.manualBlock} IS NULL AND ${cleanups.manualResolution} IS NULL
-    AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfScalarPointer}`,
+    AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfInstalledPointer}`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],
   async handler(tx, candidate, guards) {

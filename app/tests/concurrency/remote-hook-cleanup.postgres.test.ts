@@ -10,6 +10,7 @@ import {
   hardDeletionRequests,
   projectGitRemotes,
   projectHookCleanups,
+  remoteHookReconciles,
   projectWebhookRegistrations,
   projects,
   runtimes,
@@ -17,9 +18,15 @@ import {
 } from "@/server/db/schema";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { createRemoteDeletion, settleVerifiedHookDeletion } from "@/server/engine/remote-deletion";
+import * as canvas from "@/server/integrations/slack/canvas-mirror";
+import {
+  createRemoteHookCleanupExpiryJob,
+  createRemoteHookCleanupJob,
+} from "@/server/git/remote-hook-jobs";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import {
+  expireRemoteHookCleanup,
   cancelRestoredRemoteHookCleanup,
   createRemoteHookCleanup,
   remoteHooksSettledForDeletion,
@@ -241,6 +248,54 @@ describePostgres("remote hook cleanup and retirement", () => {
   }, 180_000);
   afterEach(async () => env.destroy());
 
+  it.each(["live", "expired", "retiring", "project", "account"])(
+    "settles compensation and rearms only live attachments: %s",
+    async (mode) => {
+      const db = owner.db;
+      await db
+        .update(projectGitRemotes)
+        .set({
+          webhookId: null,
+          webhookSecret: null,
+          webhookCallbackUrl: null,
+          webhookIntegrationId: null,
+          webhookRegistrarKind: null,
+          webhookCredentialWitness: null,
+          webhookInstalledGeneration: null,
+          state: mode === "retiring" ? "retiring" : "attached",
+        })
+        .where(eq(projectGitRemotes.id, "a"));
+      await db.transaction(async (tx) => {
+        await lockAccountDeletionAuthority(tx, accountId);
+        await service.recordTarget(tx, { ...a, installedGeneration: null });
+      });
+      const job = createRemoteHookCleanupJob(db, service.worker, {
+        resolveCleanupWitness: () => Promise.resolve(null),
+      });
+      const [item] = await job.claim(db, { limit: 1 });
+      if (!item) throw new Error("Missing compensation");
+      const result = await job.run(item);
+      await db.update(projectHookCleanups).set({
+        providerDispatchStartedAt: new Date(1),
+        providerDispatchLeaseUntil: new Date(2),
+        ...(mode === "live" ? {} : { claimUntil: new Date(3) }),
+      });
+      if (mode !== "live") {
+        expect(await job.claim(db, { limit: 1 })).toEqual([]);
+        expect((await readCleanupForA())?.manualBlock?.code).toBe("cleanup_unconfirmed");
+      }
+      if (mode === "project") await seedHardDeletion();
+      if (mode === "account") await db.update(accounts).set({ deletionStartedAt: dbNow() });
+      await job.complete(item, result);
+      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", manualBlock: null });
+      const demands = await db.select().from(remoteHookReconciles);
+      if (mode === "expired" || mode === "live")
+        expect(demands).toMatchObject([{ remoteId: "a", dueAt: expect.any(Date) as Date }]);
+      else expect(demands).toEqual([]);
+      expect(attempts).toHaveLength(1);
+    },
+  );
+
   it.each([
     "unsent",
     "unknown",
@@ -429,6 +484,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     "transient",
     "unsent",
     "positive-before-adoption",
+    "positive-delayed-consent",
     "positive-after-adoption",
   ])("resumes adopted ordinary %s only on exact evidence", async (mode) => {
     const db = owner.db;
@@ -499,6 +555,36 @@ describePostgres("remote hook cleanup and retirement", () => {
       forceAbandonSlackTokens: false,
       target: { kind: "project" as const, projectId, accountId },
     };
+    if (mode === "positive-delayed-consent") {
+      using refusal = vi
+        .spyOn(canvas, "cleanupProjectCanvasMirrors")
+        .mockRejectedValueOnce(new canvas.CanvasCleanupError("permanent", "Consent required"));
+      expect(await direct.remove(input)).toMatchObject({
+        status: "blocked",
+        reason: "canvas_cleanup_permanent",
+      });
+      expect(refusal).toHaveBeenCalledOnce();
+      await service.worker.complete(db, claimed, result, now);
+      expect(await readCleanupForA()).toMatchObject({
+        outcome: "deleted",
+        deletionRequestId: null,
+      });
+      await db
+        .update(projectHookCleanups)
+        .set({ createdAt: new Date(1), completedAt: new Date(4) });
+      const expiry = createRemoteHookCleanupExpiryJob();
+      expect(await expiry.claim(db, { limit: 1 })).toMatchObject({ worked: false });
+      expect(await db.transaction((tx) => expireRemoteHookCleanup(tx, claimed.id, now))).toBe(
+        false,
+      );
+      expect(await direct.remove({ ...input, forceAbandonSlackCanvases: true })).toEqual({
+        status: "deleted",
+      });
+      expect(await db.select().from(projects)).toEqual([]);
+      expect(attempts).toHaveLength(1);
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
     expect(await direct.remove(input)).toEqual({
       status: mode === "unsent" || mode === "positive-before-adoption" ? "deleted" : "deleting",
     });

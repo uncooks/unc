@@ -979,22 +979,25 @@ export function createRemoteHookCleanup(deps: {
           )
         )
           return;
-        if (confirmed && !deleting) await clearInstalled(tx, ref, current);
-        const retryAt = new Date(now.getTime() + WAIT_RUNTIME_MS);
-        await tx
-          .update(cleanups)
-          .set({
-            manualBlock: null,
-            retryLastError: null,
-            ...(unsent
-              ? { dueAt: retryAt, retryNotBefore: retryAt }
-              : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
-            claimToken: null,
-            claimUntil: null,
-            updatedAt: clock,
-          })
-          .where(live);
-        return;
+        // An expired ordinary confirmation still runs normal child success,
+        // including reconciliation after candidate compensation.
+        if (deletion || deleting || unsent) {
+          const retryAt = new Date(now.getTime() + WAIT_RUNTIME_MS);
+          await tx
+            .update(cleanups)
+            .set({
+              manualBlock: null,
+              retryLastError: null,
+              ...(unsent
+                ? { dueAt: retryAt, retryNotBefore: retryAt }
+                : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
+              claimToken: null,
+              claimUntil: null,
+              updatedAt: clock,
+            })
+            .where(live);
+          return;
+        }
       }
       const at = await dueWorkTime(tx, now);
       const input = frozenTarget(owner.remote, current);
@@ -1368,12 +1371,17 @@ export async function remoteHooksSettledForDeletion(
   return cleanup === undefined;
 }
 
-// A migrated scalar pointer survives ordinary retirement. Its deletion receipt
-// is the remaining custody proof until project cascade.
-export const freeOfScalarPointer = sql`not exists (select from projects p
+// A positive receipt may precede adoption. Retain it until teardown consumes
+// the installed generation or the migrated scalar pointer disappears.
+export const freeOfInstalledPointer = sql`not exists (select from projects p
   where p.id=${cleanups.remoteProjectId} and p.account_id=${cleanups.accountId}
     and p.webhook_id=${cleanups.hookId} and ${cleanups.installedGeneration} is not null
-    and ${cleanups.outcome}='deleted')`;
+    and ${cleanups.outcome}='deleted')
+  and not exists (select from project_git_remotes r
+    where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
+      and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
+      and r.webhook_installed_generation=${cleanups.installedGeneration}
+      and ${cleanups.outcome}='deleted')`;
 
 /** Only settled history expires. Unresolved/manual evidence remains an owner. */
 export async function expireRemoteHookCleanup(
@@ -1387,7 +1395,7 @@ export async function expireRemoteHookCleanup(
       and(
         eq(cleanups.id, id),
         isNotNull(cleanups.remoteId),
-        freeOfScalarPointer,
+        freeOfInstalledPointer,
         lte(cleanups.completedAt, before),
         inArray(cleanups.outcome, ["deleted", "cancelled"]),
         isNull(cleanups.manualResolution),
