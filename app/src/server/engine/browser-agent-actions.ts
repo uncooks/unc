@@ -520,17 +520,32 @@ export async function requestBrowserAgentRespawn(
         "Execution cleanup lacks exact incarnation authority. " + INVALIDATION_CLEANUP_GUIDANCE,
       );
     }
+    let wakeCleanup: typeof agents.$inferSelect | undefined;
     if (state.phase === "assess" && state.assessMode === "dormant" && task.workflowId !== null) {
-      // Starting a worker wakes the coordinator too.
       const [coordinator] = await tx
-        .select({ errorType: agents.errorType })
+        .select()
         .from(agents)
         .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")))
         .for("update");
-      if (coordinator?.errorType === EXECUTION_REPO_INVALIDATED)
-        throw new BrowserAgentActionStateError(
-          "Cannot wake a dormant task with an invalidated coordinator checkout",
-        );
+      if (coordinator?.errorType === EXECUTION_REPO_INVALIDATED) {
+        if (task.codeTarget)
+          throw new BrowserAgentActionStateError("The code target checkout is unavailable");
+        if (task.runtimeId !== null && task.runtimeId !== coordinator.runtimeId)
+          throw new BrowserAgentActionStateError(
+            "The dormant task runtime no longer owns the invalidated coordinator",
+          );
+        if (
+          !coordinator.runtimeId ||
+          !coordinator.turnIncarnationId ||
+          coordinator.pid !== null ||
+          coordinator.state !== "errored" ||
+          agent.pid !== null
+        )
+          throw new BrowserAgentActionStateError(
+            "Execution cleanup requires the exact stopped owner. " + INVALIDATION_CLEANUP_GUIDANCE,
+          );
+        wakeCleanup = coordinator;
+      }
     }
     const invalidated = agent.errorType === EXECUTION_REPO_INVALIDATED;
     if (invalidated && task.codeTarget && agent.wireName === "coordinator")
@@ -538,6 +553,11 @@ export async function requestBrowserAgentRespawn(
     if (invalidated && (!agent.runtimeId || agent.pid !== null))
       throw new BrowserAgentActionStateError("Execution cleanup requires the exact stopped owner");
     const replacement = invalidated ? await invalidatedStartTarget(tx, task, agent) : null;
+    const wakeTarget = wakeCleanup
+      ? wakeCleanup.id === agent.id
+        ? replacement
+        : await invalidatedStartTarget(tx, task, wakeCleanup)
+      : null;
     const exactFirstStart =
       agent.runtimeId !== null && agent.turnIncarnationId !== null
         ? and(
@@ -623,7 +643,10 @@ export async function requestBrowserAgentRespawn(
       const wake = await wakeConversationalTaskInTransaction(tx, input.taskId, new Date(), {
         commandId: `manual-start:${input.commandId}`,
         recipient: task,
+        manualInvalidationBinding: wakeTarget?.binding,
       });
+      if (wakeCleanup && (wake.wakeOwnerAgentId !== wakeCleanup.id || !wake.attemptId))
+        throw new BrowserAgentActionConflictError("Dormant coordinator owner changed");
       dormantWake = wake.resumed;
       wakeOwnerAgentId = wake.wakeOwnerAgentId;
       wakeAttemptId = wake.attemptId ?? null;
@@ -678,6 +701,7 @@ export async function requestBrowserAgentRespawn(
         executionGeneration: agent.executionGeneration,
         restartBudget: "manual_reset",
         ...(replacement ? { invalidationBinding: replacement.binding } : {}),
+        ...(wakeCleanup && wakeAttemptId ? { coordinatorWakeId: wakeAttemptId } : {}),
         ...(continueTurn ? { continueTurn: true as const } : {}),
       });
       if (!armed) throw new BrowserAgentActionConflictError("Agent process owner changed");
@@ -789,6 +813,7 @@ export async function requestBrowserAgentRespawn(
     return {
       replayed: false as const,
       armed,
+      wakeCleanup,
       invalidatedOwner: invalidated ? agent : null,
       replacementStopId,
       restartLossId,
@@ -819,6 +844,7 @@ export async function requestBrowserAgentRespawn(
       if (admitted.dormantWake) {
         await ensurePendingInputsDrainableForTask(db, input.taskId);
       } else if (admitted.wakeAttemptId !== null && admitted.wakeOwnerAgentId !== null) {
+        if (admitted.wakeCleanup) await driveInvalidatedStartCleanup(db, admitted.wakeCleanup);
         await dispatchDormantWakeRepair(db, {
           taskId: input.taskId,
           agentId: admitted.wakeOwnerAgentId,

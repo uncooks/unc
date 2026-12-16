@@ -1,3 +1,4 @@
+import { fixtureGitProbe, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { readStateFactSubjects } from "../helpers/forge-state";
 import {
   agents,
@@ -33,7 +34,7 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import { ingestAndDrainForgeFacts } from "../helpers/forge-routing";
@@ -85,7 +86,10 @@ async function scaffoldReleasedReview(
   db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
   incarnation: string,
 ) {
-  const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
+  const s = await scaffoldVerifiedGitTask(db, {
+    taskStatus: "running",
+    coordinatorState: "unknown",
+  });
   const result = await seedSubmittedResultV2(db, s.taskId);
   const rt = await createTestRuntime(db, { accountId: s.accountId });
   await connectTestRuntime(db, rt.runtimeId);
@@ -124,6 +128,12 @@ async function scaffoldReleasedReview(
 
 describe("resumeTaskFromReview", () => {
   it("wakes a released review in place: the durable wake owns the spawn and the chat stays queued", async () => {
+    const probe = vi
+      .spyOn(gitProviders.RuntimeGitProvider.prototype, "probe")
+      .mockImplementation(fixtureGitProbe);
+    onTestFinished(() => {
+      probe.mockRestore();
+    });
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, rt, episode, result } = await scaffoldReleasedReview(

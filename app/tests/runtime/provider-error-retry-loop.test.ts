@@ -87,6 +87,12 @@ import {
   type ScaffoldResult,
 } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  seedVerifiedGitTaskAgents,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
@@ -182,6 +188,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  return () => {
+    probe.mockRestore();
+  };
 });
 
 afterEach(async () => {
@@ -246,6 +256,7 @@ async function fixture(
     });
     s.projectId = goal.projectId;
   }
+  await seedVerifiedGitTaskAgents(db, s);
   const { runtimeId } = await createTestRuntime(db, {
     accountId: s.accountId,
     availableAdapters: [
@@ -1229,6 +1240,7 @@ describe("a review dream interrupted by a provider overload on a goal-owned chil
       })
       .where(eq(tasks.id, child.taskId));
     child.projectId = goal.projectId;
+    await seedVerifiedGitCoordinator(db, child);
     // Runtime owner fences join the agent's role to the task's project.
     await db
       .update(agents)
@@ -2554,18 +2566,7 @@ describe("a later error replaces the policy the earlier one set", () => {
 
     await f.db
       .update(agents)
-      .set({
-        executionProjectId: f.s.projectId,
-        executionRepo: {
-          kind: "git",
-          projectId: f.s.projectId,
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          readOnly: false,
-        },
-        worktreePath: "/old/execution-worktree",
-      })
+      .set({ worktreePath: "/old/execution-worktree" })
       .where(eq(agents.id, f.agentId));
     await invalidateAgentExecutionTargets(f.db, { executionProjectId: f.s.projectId });
 

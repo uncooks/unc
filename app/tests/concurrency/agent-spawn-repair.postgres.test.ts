@@ -1,3 +1,5 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import {
   observeShortLockTimeout,
@@ -34,9 +36,9 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
  * (`task_effects_live_agent_spawn_request_uidx`) is exercised here.
  */
 /* eslint-disable @typescript-eslint/no-restricted-types -- transaction proxies narrow their opaque callback results */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
@@ -185,6 +187,12 @@ describePostgres("agent spawn claim uniqueness", () => {
   }, 180_000);
 
   beforeEach(async () => {
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "probe")
+      .mockImplementation(fixtureGitProbe);
+    onTestFinished(() => {
+      probe.mockRestore();
+    });
     await flushBackgroundWork();
   });
 
@@ -201,6 +209,7 @@ describePostgres("agent spawn claim uniqueness", () => {
       taskNumber,
       taskSlug: `agent-spawn-repair-${String(taskNumber)}`,
     });
+    await seedVerifiedGitTaskAgents(first.db, task);
     await first.db.insert(runtimes).values({
       id: `spawn-repair-runtime-${String(taskNumber)}`,
       accountId: task.accountId,
@@ -358,6 +367,14 @@ describePostgres("agent spawn claim uniqueness", () => {
     for (const mode of ["generic", "durable"] as const) {
       it(`${scope} deletion admitted before ${mode} send refuses prompt publication and completes`, async () => {
         const task = await fixture();
+        // Both scaffold worktrees require an exact cleanup owner even when launch loses the fence.
+        await first.db
+          .update(agents)
+          .set({
+            runtimeId: `spawn-repair-runtime-${taskNumber}`,
+            turnIncarnationId: sql`gen_random_uuid()::text`,
+          })
+          .where(eq(agents.taskId, task.taskId));
         const deletion = {
           target:
             scope === "account"

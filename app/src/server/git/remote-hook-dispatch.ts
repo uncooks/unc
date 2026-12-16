@@ -53,6 +53,7 @@ import {
 } from "@/server/runtime/session-authority";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { Tx } from "@/server/task-state/tx";
+import { checkHookActor } from "./remote-settings-lock";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { GitProviderError, WebhookRegistrationChangedError } from "./errors";
 import { assertProviderRuntime, providerError } from "./provider";
@@ -144,15 +145,21 @@ async function lockHookAdmission(
       : undefined,
     deletionOwned,
   });
+  if (fence.kind === "registration" && fence.settings)
+    await checkHookActor(tx, target, fence.settings, true).catch(() => {
+      throw new CoverageChangedError();
+    });
   const [project] = await tx
     .select({
       accountId: projects.accountId,
       deletionStartedAt: projects.canvasDeletionStartedAt,
+      hold: projects.gitUpgrade,
     })
     .from(projects)
     .where(eq(projects.id, target.projectId))
     .for("share", { noWait: true });
-  if (project && project.accountId !== target.accountId) stale();
+  if (project && (project.accountId !== target.accountId || (!deletionOwned && project.hold)))
+    stale();
   if (!deletionOwned && project?.deletionStartedAt) stale();
 
   const [remote] = await tx
@@ -314,6 +321,7 @@ async function lockHookAdmission(
     return { fence, projectId: target.projectId, ...current };
   }
 
+  let parentUntil: Date | null = null;
   if (fence.deletionRequestId !== null) {
     const [request] = await tx
       .select()
@@ -323,11 +331,15 @@ async function lockHookAdmission(
     if (
       !request ||
       request.accountId !== target.accountId ||
+      request.blockedReason !== null ||
+      (request.claimToken ?? undefined) !== fence.deletionClaim ||
+      (request.kind === "project" && account.deletionStartedAt !== null) ||
       (request.kind === "account"
         ? request.projectId !== null || !account.deletionStartedAt
         : request.projectId !== target.projectId || !project?.deletionStartedAt)
     )
       stale();
+    parentUntil = request.claimUntil;
   }
   const [cleanup] = await tx
     .select()
@@ -365,6 +377,7 @@ async function lockHookAdmission(
   )
     throw new ProviderDispatchLeaseExpired();
   assertLeaseCurrentUntil(cleanup.claimUntil, nowMs, CALL_BUDGET_MS);
+  if (fence.deletionClaim) assertLeaseCurrentUntil(parentUntil, nowMs, CALL_BUDGET_MS);
   if (cleanup.retryNotBefore && cleanup.retryNotBefore.getTime() > nowMs) stale();
   if (op.type === "findWebhookRegistration") {
     // The journal reserves a namespaced synthetic hook ID; the runtime needs the bare marker.
@@ -396,6 +409,7 @@ async function lockHookAdmission(
       remote.webhookCredentialWitness?.kind === "git_pat" &&
       remote.webhookCredentialWitness.integrationId === fence.credentialWitness.integrationId &&
       !cleanup.providerDispatchStartedAt &&
+      !cleanup.providerDispatchLeaseUntil &&
       (phase === "prepare" || phase === "reserve") &&
       !(await remoteHasAppDelivery(tx, target))
     ) {
@@ -451,6 +465,7 @@ async function lockHookAdmission(
   return {
     fence: { ...fence, credentialWitness: current.credentialWitness },
     projectId: cleanup.projectId,
+    claims: { child: cleanup.claimUntil, parent: parentUntil },
     ...current,
   };
 }
@@ -510,14 +525,21 @@ const remoteHookPolicy = defineDispatchPolicy(
           const expiry = admitted.credential.expiresAt;
           if (expiry && expiry.getTime() <= (await databaseTime(tx)))
             throw new CoverageChangedError();
+          return "claims" in admitted ? admitted.claims : null;
         }
         const consumed = await db.transaction(async (tx) => {
           await admit(tx, "consume");
           return consumeRemoteHookDispatchLease(tx, owner, lease, CALL_BUDGET_MS);
         });
         await db.transaction(async (tx) => {
-          await admit(tx, "send");
+          const claims = await admit(tx, "send");
           await assertConsumedRemoteHookDispatchLease(tx, owner, consumed, CALL_BUDGET_MS);
+          if (claims) {
+            const now = await databaseTime(tx);
+            assertLeaseCurrentUntil(claims.child, now, CALL_BUDGET_MS);
+            if (fence.kind === "cleanup" && fence.deletionClaim)
+              assertLeaseCurrentUntil(claims.parent, now, CALL_BUDGET_MS);
+          }
           send?.();
         });
       },
@@ -613,6 +635,7 @@ async function sendHook<Operation extends RemoteHookOperation>(
         );
       }),
     ).catch(preflightError);
+    input.onReserved?.(admitted.credentialWitness);
     transportInvoked = true;
     const ack = await sendRuntimeCommand(
       runtime.id,

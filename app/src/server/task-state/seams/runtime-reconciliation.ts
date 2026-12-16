@@ -85,7 +85,10 @@ import {
 } from "@/server/engine/idle-agent-park";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
 import { endActivePollGuardrailEpisode } from "@/server/engine/poll-guardrails";
-import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  joinInvalidationWitness,
+} from "@/server/engine/agent-execution-repo";
 import { armCoordinatorNoRecoveryFailure } from "@/server/engine/coordinator-exhaustion";
 import {
   armErrorOccurrenceFollowups,
@@ -929,6 +932,10 @@ export async function reconcileActiveAgents(
       const groups = new Map<string, TaskGroup>();
       let promptSuperseded = false;
       const postCommit: PostCommit[] = [];
+      const liveInvalidations = new Map<
+        number,
+        { executionGeneration: number; worktreePath: string }
+      >();
       /**
        * Errored entries whose reported error the owner mutation writes; the
        * followups it owes (no_recovery, attention, retries exhaustion,
@@ -1111,6 +1118,10 @@ export async function reconcileActiveAgents(
           });
           let mutation: TaskOwnerMutation | undefined;
           if (liveWitness && snap.worktreePath) {
+            liveInvalidations.set(cur.id, {
+              executionGeneration: snapshotGeneration,
+              worktreePath: snap.worktreePath,
+            });
             mutation = {
               ownerKind: "agent",
               ownerId: cur.id,
@@ -2201,6 +2212,9 @@ export async function reconcileActiveAgents(
               }
               throw error;
             });
+            const live = liveInvalidations.get(current.id);
+            if (live && mutation)
+              await joinInvalidationWitness(tx, current, { ...live, eventId: lifecycle.event.id });
             taskViewsChanged ||= lifecycle.publicationIntent !== null;
             transitions.push(lifecycle);
             if (current.processUnconfirmedAt !== null && current.lastErrorAt !== null) {

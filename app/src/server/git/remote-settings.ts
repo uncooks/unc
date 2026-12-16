@@ -142,8 +142,7 @@ export function pendingScope(row: Remote) {
     (${repository}->>'id' is null or ${repository}->>'id'=${forgeRepoId})
     and (${repository}->>'host' is null or ${repository}->>'host'=${host})
   `;
-  // Refresh can change repository coverage. Only provider, host and grant scope
-  // rule out an installation; historical events can outlive the grant itself.
+  // Legacy receipts can outlive coverage. Independent maintenance owns no attachment.
   const githubApp = gitProvider === "github" && host === "github.com";
   return sql`with
     installations as (
@@ -155,15 +154,10 @@ export function pendingScope(row: Remote) {
         and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
     ),
     github_app_installation_reconciles as (
-      select * from github_app_installation_reconciles where installation_id in (
-        select external_id from installations i where i.access_mode='all_projects'
-          or exists(select from account_integration_projects p
-            where p.account_integration_id=i.id and p.project_id=${projectId})
-      )
+      select * from github_app_installation_reconciles where false
     ),
     integration_change_events as (
-      select * from integration_change_events where account_id=${accountId}
-        and (provider<>'github_app' or ${githubApp})
+      select * from integration_change_events where false
     ),
     project_hook_reconciles as (
       select * from project_hook_reconciles where project_id=${projectId}
@@ -423,6 +417,12 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
     blockers.push("Finish pending repository observations before removal.");
   const task = await taskBlocker(tx, row);
   if (task) blockers.push(task);
+  blockers.push(...(await remoteWorkBlockers(tx, row)));
+  return blockers;
+}
+
+export async function remoteWorkBlockers(tx: Tx, row: Remote) {
+  const blockers: string[] = [];
   if (await hasForgeStartDemand(tx, row))
     blockers.push("Finish or cancel the pending Forge assignment before removal.");
   if (await hasQueuedForgeMail(tx, row))
