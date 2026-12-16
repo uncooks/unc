@@ -1,4 +1,10 @@
 import { freezeCodeTargetLaunch } from "@/server/engine/code-target-launch";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  FIXTURE_GIT_ROUTE,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { RECYCLE_STOP_REFUSED_REASON } from "@/server/db/lifecycle";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
@@ -46,7 +52,7 @@ import { ulid } from "ulid";
  * - `McpToolError` from `respawnAgent` surfaces as `PRECONDITION_FAILED`.
  */
 /* eslint-disable @typescript-eslint/restrict-loop-expressions */
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { describe, expect, it, beforeEach, onTestFinished, vi } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import type { TestDb } from "../helpers/db";
@@ -229,6 +235,20 @@ async function setupProject(
   return { project, role, workflow, task };
 }
 
+async function setupVerifiedProject(...args: Parameters<typeof setupProject>) {
+  const [db] = args;
+  const fixture = await setupProject(...args);
+  await db
+    .update(projects)
+    .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
+    .where(eq(projects.id, fixture.project.id));
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
+  return fixture;
+}
+
 async function respawnAgentFromBrowser(
   db: TestDb,
   caller: ReturnType<typeof appRouter.createCaller>,
@@ -280,7 +300,7 @@ async function respawnAgentFromBrowser(
 
 async function setupLiveReplacement(db: TestDb) {
   const { caller, accountId } = await adminCaller(db);
-  const { project, role, task } = await setupProject(db, caller, accountId);
+  const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
   const runtimeId = crypto.randomUUID();
   const connectionId = crypto.randomUUID();
   await db.insert(runtimes).values({
@@ -298,6 +318,7 @@ async function setupLiveReplacement(db: TestDb) {
   const [agent] = await db
     .insert(agents)
     .values({
+      ...verifiedGitExecution(project.id),
       taskId: task.id,
       runtimeId,
       roleId: role.id,
@@ -330,7 +351,7 @@ async function setupPendingInvalidation(
   accountId: string,
   incarnation: string | null = crypto.randomUUID(),
 ) {
-  const { project, role, task } = await setupProject(db, caller, accountId);
+  const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
   const runtimeId = crypto.randomUUID();
   const connectionId = crypto.randomUUID();
   await db.insert(runtimes).values({
@@ -356,6 +377,7 @@ async function setupPendingInvalidation(
   const [agent] = await db
     .insert(agents)
     .values({
+      ...verifiedGitExecution(project.id),
       taskId: task.id,
       runtimeId,
       roleId: role.id,
@@ -367,15 +389,6 @@ async function setupPendingInvalidation(
       branchName: "old",
       wireName: "coordinator",
       instanceIndex: 1,
-      executionRepo: {
-        kind: "git",
-        projectId: project.id,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        readOnly: false,
-      },
-      executionProjectId: project.id,
       sessionId: "old-session",
     })
     .returning();
@@ -430,20 +443,7 @@ async function setupCatalogFirstStart(db: TestDb, codeTarget = false) {
       sessionId: null,
       wireName: "coordinator",
       agentConfig: config,
-      ...(target
-        ? {
-            branchName: target.target.branch,
-            executionProjectId: project.id,
-            executionRepo: {
-              kind: "git",
-              projectId: project.id,
-              repoUrl: target.target.repository.repoUrl,
-              gitProvider: target.target.repository.provider,
-              defaultBranch: target.target.baseBranch,
-              readOnly: false,
-            },
-          }
-        : {}),
+      ...(target ? { branchName: target.target.branch } : {}),
     })
     .where(eq(agents.id, agent.id));
   await seedAgentLifecycleProjection(db, agent.id);
@@ -1050,7 +1050,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
       await installTaskStateFixturePreset(db, { taskId: task.id, preset: "plan_authoring" });
       const { runtimeId } = await createTestRuntime(db, { accountId });
       await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, task.id));
@@ -1059,6 +1059,7 @@ describe("task.respawnAgent", () => {
           await db
             .insert(agents)
             .values({
+              ...verifiedGitExecution(project.id),
               taskId: task.id,
               runtimeId,
               roleId: role.id,
@@ -1294,7 +1295,7 @@ describe("task.respawnAgent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, accountId } = await adminCaller(db);
-      const { project, role, task } = await setupProject(db, caller, accountId);
+      const { project, role, task } = await setupVerifiedProject(db, caller, accountId);
 
       const runtimeId = crypto.randomUUID();
       const connectionId = crypto.randomUUID();
@@ -1325,6 +1326,7 @@ describe("task.respawnAgent", () => {
       const [agent] = await db
         .insert(agents)
         .values({
+          ...verifiedGitExecution(project.id),
           taskId: task.id,
           runtimeId,
           roleId: role.id,
