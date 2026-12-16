@@ -2332,12 +2332,17 @@ describePostgres("project remote storage", () => {
           .from(integrationSubjects)
           .where(eq(integrationSubjects.subjectKey, fixture.legacySlot.subjectKey));
       expect(await commentSlots()).toEqual([fixture.legacySlot]);
-      const mailboxId = must(fixture.legacySlot.mailboxEntryId, "retained comment input");
-      const commentMailbox = () =>
-        db.select().from(taskInputMailbox).where(eq(taskInputMailbox.id, mailboxId));
-      expect(await commentMailbox()).toMatchObject([
-        { taskId: fixture.prior.taskId, deliveryId: fixture.legacySlot.canonicalDeliveryId },
+      const pendingId = must(fixture.legacySlot.pendingInputId, "retained pending comment");
+      const originalInput = () =>
+        db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, pendingId));
+      expect(await originalInput()).toMatchObject([
+        {
+          taskId: fixture.prior.taskId,
+          integrationDeliveryId: fixture.legacySlot.canonicalDeliveryId,
+          dispatchClaimedAt: null,
+        },
       ]);
+      let replacementId: string | undefined;
       const editRevision = new Date(Date.parse(verifiedAt) + 60_000).toISOString();
       const deleteRevision = new Date(Date.parse(verifiedAt) + 120_000).toISOString();
       for (const [action, revision, reason] of [
@@ -2375,9 +2380,10 @@ describePostgres("project remote storage", () => {
           canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
           destinationProjectId: owner.projectId,
         });
-        expect(await commentSlots()).toMatchObject([
+        const slots = await commentSlots();
+        expect(slots).toMatchObject([
           {
-            mailboxEntryId: action === "deleted" ? null : mailboxId,
+            pendingInputId: null,
             connectionKey: fixture.legacySlot.connectionKey,
             taskId: fixture.prior.taskId,
             canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
@@ -2385,10 +2391,18 @@ describePostgres("project remote storage", () => {
             tombstone: action === "deleted",
           },
         ]);
-        if (action === "deleted") expect(await commentMailbox()).toEqual([]);
+        expect(await originalInput()).toEqual([]);
+        if (action === "edited")
+          replacementId = must(slots[0]?.mailboxEntryId, "unmounted replacement input");
+        else expect(slots[0]?.mailboxEntryId).toBeNull();
+        const replacements = await db
+          .select()
+          .from(taskInputMailbox)
+          .where(eq(taskInputMailbox.id, must(replacementId, "replacement input")));
+        if (action === "deleted") expect(replacements).toEqual([]);
         else
-          expect(await commentMailbox()).toMatchObject([
-            { taskId: fixture.prior.taskId, deliveryId: mutationId },
+          expect(replacements).toMatchObject([
+            { taskId: fixture.prior.taskId, deliveryId: mutationId, dueAt: null },
           ]);
       }
       expect(
