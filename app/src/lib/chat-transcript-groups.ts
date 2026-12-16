@@ -200,6 +200,8 @@ function isPassiveActivityItem(item: AtomicDisplayItem): boolean {
           return ev.status === "ok";
         case "artifact":
           if (ev.artifactType === "task") return true;
+          // A pushed branch is a deliverable, whether or not it can be opened.
+          if (ev.artifactType === "branch-pushed") return false;
           return ev.url == null && ev.artifactId == null && ev.memorySeq == null;
         // A document write is the deliverable of an `answer` task, so it stays
         // directly visible rather than folding into an activity cluster.

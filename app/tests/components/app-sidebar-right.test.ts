@@ -29,11 +29,23 @@ vi.mock("next/navigation", async (original) => ({
   ...(await original<typeof import("next/navigation")>()),
   useParams: () => ({}),
 }));
+const branchOpen = vi.hoisted(() => ({
+  calls: [] as { item: object | null; projectId: string }[],
+  pending: false,
+  open: () => undefined,
+}));
+vi.mock("@/hooks/use-historical-branch-open", () => ({
+  useHistoricalBranchOpen: (item: object | null, projectId: string) => {
+    branchOpen.calls.push({ item, projectId });
+    return { open: item ? branchOpen.open : null, pending: branchOpen.pending };
+  },
+}));
 import {
   goalPlanRowPolicy,
   agentSlotWaitText,
   agentTooltipHasBody,
   ArtifactRow,
+  taskSidebarGitSection,
   ChildTaskRow,
   childTaskArtifactTargetId,
   childTaskLink,
@@ -896,6 +908,88 @@ describe("ArtifactRow labels", () => {
       }),
     );
     expect(pr.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, "")).toContain("PR #7: Fix");
+  });
+});
+
+describe("historical branch row", () => {
+  const branch: SidebarArtifact = {
+    id: "b-1",
+    type: "branch-pushed",
+    title: "fix/retry+metrics",
+    prNumber: null,
+    prUrl: null,
+    refData: { branch: "fix/retry+metrics", sha: "a".repeat(40) },
+    seq: 1,
+    agentId: 1,
+    createdAt: new Date("2026-09-17T10:00:00Z"),
+  };
+  const render = (owner: { projectId: string; taskId: string } | null) =>
+    renderToStaticMarkup(
+      createElement(ArtifactRow, {
+        artifact: branch,
+        onSelect: vi.fn(),
+        gitProvider: "github",
+        repoUrl: "https://github.com/acme/api",
+        historicalBranchOwner: owner,
+      }),
+    );
+
+  it("never builds a branch link from the current project's repository", () => {
+    const html = render(null);
+    expect(html).not.toContain("<a");
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("github.com");
+    expect(html.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, "")).toBe(
+      "Branch: fix/retry+metrics",
+    );
+  });
+
+  it("opens through the verified resolver, keyed by its task and artifact", () => {
+    branchOpen.calls.length = 0;
+    branchOpen.pending = false;
+    const html = render({ projectId: "p", taskId: "t" });
+    expect(branchOpen.calls).toEqual([
+      { item: { taskId: "t", artifactId: "b-1" }, projectId: "p" },
+    ]);
+    expect(html).toContain('<button type="button"');
+    expect(html).toContain('aria-label="Branch: fix/retry+metrics"');
+    expect(html).toContain('data-testid="sidebar-historical-branch"');
+    expect(html).toContain("sb-row text-t1 cursor-pointer text-left");
+    expect(html).not.toContain("<a");
+    expect(html).not.toContain("aria-busy");
+    expect(html).not.toContain("animate-spin");
+  });
+
+  it("keeps a retained branch readable after the project loses its repository", () => {
+    const older = { ...branch, id: "b-0", createdAt: new Date("2026-09-16T10:00:00Z") };
+    const pr: SidebarArtifact = { ...branch, id: "p-1", type: "pr", title: "Fix", prNumber: 7 };
+    const withBranch = partitionArtifacts([branch, older]).git;
+    // The PR is not drawn without Git controls, so it must not hide the branch.
+    const withPr = partitionArtifacts([pr, branch, older]).git;
+    expect(withPr).toMatchObject({ pr, branch });
+    const none = partitionArtifacts([pr]).git;
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: withBranch })).toEqual({
+      kind: "full",
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: none })).toEqual({ kind: "full" });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: withBranch })).toEqual({
+      kind: "retained-branch",
+      branch,
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: withPr })).toEqual({
+      kind: "retained-branch",
+      branch,
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: none })).toBeNull();
+  });
+
+  it("shows the open as busy, with a spinner in the icon slot, while it verifies", () => {
+    branchOpen.pending = true;
+    const html = render({ projectId: "p", taskId: "t" });
+    branchOpen.pending = false;
+    expect(html).toContain('aria-busy="true"');
+    expect(html).toContain("animate-spin");
+    expect(html).toContain("fix/retry+metrics");
   });
 });
 
