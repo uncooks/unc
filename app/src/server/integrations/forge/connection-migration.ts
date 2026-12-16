@@ -391,6 +391,9 @@ export async function rebindForgeTaskChannels(
           .where(
             and(
               eq(taskSubscriptions.channelId, channel.id),
+              eq(taskSubscriptions.accountId, target.accountId),
+              eq(taskSubscriptions.projectId, target.projectId),
+              eq(taskSubscriptions.taskId, channel.taskId),
               eq(taskSubscriptions.purpose, "continuation"),
               eq(taskSubscriptions.keyScope, previousKey.scope),
               eq(taskSubscriptions.key, previousKey.key),
@@ -442,6 +445,10 @@ export async function rebindForgeTaskChannels(
           and(
             eq(taskSubscriptions.channelId, channel.id),
             eq(taskSubscriptions.purpose, "continuation"),
+            remote ? eq(taskSubscriptions.accountId, target.accountId) : undefined,
+            remote ? eq(taskSubscriptions.projectId, target.projectId) : undefined,
+            remote ? eq(taskSubscriptions.taskId, channel.taskId) : undefined,
+            remote ? eq(taskSubscriptions.triggerConnectionKey, previous.connectionKey) : undefined,
             eq(taskSubscriptions.keyScope, previousKey.scope),
             eq(taskSubscriptions.key, previousKey.key),
             inArray(taskSubscriptions.status, [...liveStatuses]),
