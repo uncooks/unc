@@ -1,0 +1,124 @@
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import { projects, projectGitRemotes as remotes } from "@/server/db/schema";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { remoteConnections } from "./remote-connection";
+
+type MetadataMode = "pre-cutover" | "remote-only";
+// Switch to remote-only in the stopped cutover build, alongside retirement of scalar writers.
+export const mountedMetadataMode: MetadataMode = "pre-cutover";
+
+/** Read-only projection for already authorized projects. Absence from the map is not no-Git. */
+export async function projectRepositoryMetadata(
+  db: AppDbOrTx,
+  ids: readonly string[],
+  mode: MetadataMode,
+  scope: { accountId?: string; includeDeleting?: boolean } = {},
+) {
+  const match = sql`r.account_id = ${projects.accountId} and r.project_id = ${projects.id}`;
+  const rows = ids.length
+    ? await db
+        .select({
+          id: projects.id,
+          accountId: projects.accountId,
+          attached: sql<boolean>`exists (select 1 from project_git_remotes r where ${match}
+      and r.state = 'attached' and r.forge_repo_id is not null)`,
+          legacy:
+            mode === "pre-cutover"
+              ? sql<boolean>`not exists (select 1 from project_git_remotes r where ${match})`
+              : sql<boolean>`false`,
+          scalarUrl: projects.repoUrl,
+          scalarBranch: projects.defaultBranch,
+          scalarProvider: projects.gitProvider,
+          remoteId: remotes.id,
+          repoUrl: remotes.repoUrl,
+          defaultBranch: remotes.defaultBranch,
+          gitProvider: remotes.gitProvider,
+          conflicted: sql<boolean>`${remotes.repositoryConflictRevision} is not null`,
+        })
+        .from(projects)
+        .leftJoin(
+          remotes,
+          and(
+            eq(remotes.projectId, projects.id),
+            eq(remotes.accountId, projects.accountId),
+            eq(remotes.isDefault, true),
+            eq(remotes.state, "attached"),
+            isNotNull(remotes.forgeRepoId),
+          ),
+        )
+        .where(
+          and(
+            inArray(projects.id, ids),
+            scope.accountId === undefined ? undefined : eq(projects.accountId, scope.accountId),
+            scope.includeDeleting ? undefined : projectAccessSql(projects.id),
+          ),
+        )
+    : [];
+  return new Map(
+    rows.map(
+      ({
+        id,
+        accountId,
+        attached,
+        legacy,
+        scalarUrl,
+        scalarBranch,
+        scalarProvider,
+        remoteId,
+        repoUrl,
+        defaultBranch,
+        gitProvider,
+        conflicted,
+      }) => {
+        const scalar = legacy && scalarUrl && scalarBranch && scalarProvider;
+        return [
+          id,
+          {
+            accountId,
+            legacy,
+            remoteId,
+            conflicted,
+            hasRepository: attached || Boolean(scalar),
+            summary: scalar
+              ? { repoUrl: scalarUrl, defaultBranch: scalarBranch, gitProvider: scalarProvider }
+              : { repoUrl, defaultBranch, gitProvider },
+          },
+        ];
+      },
+    ),
+  );
+}
+
+/** Resolve inside the metadata snapshot. An identity conflict overrides even healthy coverage. */
+export async function defaultRepositoryConnections(
+  db: AppDbOrTx,
+  metadata: Awaited<ReturnType<typeof projectRepositoryMetadata>>,
+) {
+  const refs = Array.from(metadata).flatMap(([projectId, { accountId, remoteId }]) =>
+    remoteId ? [{ projectId, accountId, remoteId }] : [],
+  );
+  const views = await remoteConnections(db, refs);
+  return new Map(
+    refs.map(({ projectId }, i) => {
+      const view = views[i];
+      if (!view || !metadata.get(projectId)?.conflicted) return [projectId, view];
+      return [
+        projectId,
+        {
+          ...view,
+          ready: false,
+          sshReady: false,
+          problems: [
+            {
+              code: "repository_identity_conflict",
+              message:
+                "Repository identity conflict. Ask an admin to restore the original repository at this URL and reverify it in Repository & Git.",
+            },
+            ...view.problems,
+          ],
+        },
+      ];
+    }),
+  );
+}
