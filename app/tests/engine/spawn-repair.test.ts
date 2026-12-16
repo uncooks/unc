@@ -64,7 +64,7 @@ import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { eligibleRuntimeStartDemandSql } from "@/server/task-state/runtime-start-demand";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -517,7 +517,7 @@ async function dispatchOnlySpawnChild(db: AppDb, taskId: string) {
 }
 
 describe("legacy validator resume", () => {
-  it.each(["valid", "missing", "conflict", "stale-path", "stale-park"] as const)(
+  it.each(["valid", "default-port", "missing", "conflict", "stale-path", "stale-park"] as const)(
     "checks the parked execution through dispatch: %s",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
@@ -538,7 +538,9 @@ describe("legacy validator resume", () => {
           .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
         if (!rt) throw new Error("Missing runtime");
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-        const repoUrl = "https://github.com/o/pinned";
+        const effectiveRepoUrl = "https://github.com/o/pinned";
+        const repoUrl =
+          mode === "default-port" ? "https://github.com:443/o/pinned" : effectiveRepoUrl;
         const remote = await db.transaction((tx) =>
           insertProjectRemote(tx, {
             accountId: f.accountId,
@@ -579,6 +581,7 @@ describe("legacy validator resume", () => {
         const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
         const published = "b".repeat(40);
         for (const kind of ["verified", "cached", "wrong-owner"]) {
+          if (mode === "default-port") continue;
           if (mode === "missing" && kind === "verified") continue;
           if (mode !== "conflict" && kind === "wrong-owner") continue;
           const owner = {
@@ -661,7 +664,8 @@ describe("legacy validator resume", () => {
               }),
         });
         await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
-        const worktreePath = "/repos/worktrees/github.com-o-pinned/" + String(id);
+        const worktreePath =
+          "/repos/worktrees/" + repoUrl.slice(8).replaceAll("/", "-") + "/" + String(id);
         const incarnation = crypto.randomUUID();
         const snapshot = {
           kind: "git",
@@ -699,11 +703,12 @@ describe("legacy validator resume", () => {
         const [child] = children;
         if (!child) throw new Error("Missing runtime spawn child");
         const park = {
+          frozenRepoUrl: repoUrl,
           executionGeneration: 0,
           spawnIncarnationId: incarnation,
           worktreePath,
           runtimeId: rt.id,
-          publishedHeads: [published],
+          publishedHeads: mode === "default-port" ? [] : [published],
         };
         const sent = vi.fn();
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
@@ -730,10 +735,11 @@ describe("legacy validator resume", () => {
           .from(spawnCredentialWitnesses)
           .where(eq(spawnCredentialWitnesses.effectId, child.id));
         expect(witness?.repoExpiries[0]?.legacyPark).toEqual(park);
-        if (mode === "valid")
+        if (mode === "valid" || mode === "default-port")
           expect(sent.mock.calls[0]?.[0]).toMatchObject({
             type: "SpawnAgent",
             gitConfig: {
+              repoUrl: effectiveRepoUrl,
               legacyPark: park,
               verifiedOwner: {
                 provider: "github",
@@ -743,6 +749,49 @@ describe("legacy validator resume", () => {
             },
           });
         else expect(sent).not.toHaveBeenCalled();
+        if (mode === "default-port") {
+          if (!witness) throw new Error("Missing parked credential witness");
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const expiresAt = new Date(0).toISOString();
+          const expiry = witness.repoExpiries[0];
+          if (!expiry?.remote) throw new Error("Missing main credential");
+          expiry.expiresAt = expiresAt;
+          expiry.remote.witness.expiresAt = expiresAt;
+          await db
+            .update(spawnCredentialWitnesses)
+            .set({ repoExpiries: witness.repoExpiries })
+            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
+          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
+          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "SpawnFailed",
+              agentId: String(id),
+              executionGeneration: witness.generation,
+              spawnIncarnationId: witness.incarnation,
+              error: "history clone rejected",
+              errorClass: "auth_rejected",
+              failedRepoUrl: effectiveRepoUrl,
+            }),
+            testSignalContext({
+              runtimeId: rt.id,
+              connectionId: authority.connectionId,
+              signalId: crypto.randomUUID(),
+              sessionAuthority: authority,
+            }),
+          );
+          const [retry] = await spawnChildren(db, f.taskId);
+          expect(retry).toMatchObject({ state: "pending", attemptState: null });
+          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
+          await runEffectSweep(db, { effectIds: [child.id] });
+          expect(sent.mock.calls[1]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            spawnIncarnationId: retry?.spawnIncarnationId,
+            gitConfig: { repoUrl: effectiveRepoUrl, legacyPark: park },
+          });
+        }
       } finally {
         mint.mockRestore();
         vi.unstubAllEnvs();

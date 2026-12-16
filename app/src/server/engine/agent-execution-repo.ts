@@ -1,3 +1,4 @@
+import { canonicalRepoUrl, effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { runtimeCommandBodySchema } from "@/server/runtime/protocol";
 import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { purgeRepository, type PurgeRepository } from "@/server/engine/session-purge-owner";
@@ -498,12 +499,18 @@ export async function legacyValidatorResume(
   )
     return null;
   const pin = await readTaskExecutionRepository(tx, task);
-  if (
-    pin.kind !== "pinned" ||
-    pin.savedUrl !== old.repoUrl ||
-    pin.verifiedOwner.provider !== old.gitProvider
-  )
+  if (pin.kind !== "pinned" || pin.verifiedOwner.provider !== old.gitProvider) return null;
+  // Remote insertion canonicalizes an explicit HTTPS default port. Keep the
+  // literal execution URL for the volume while requiring the exact TLS route.
+  try {
+    if (
+      (pin.savedUrl !== old.repoUrl && pin.savedUrl !== canonicalRepoUrl(old.repoUrl)) ||
+      pin.repoUrl !== effectiveGitRepoUrl(old.repoUrl)
+    )
+      return null;
+  } catch {
     return null;
+  }
   const parent = agent.worktreePath.slice(0, agent.worktreePath.lastIndexOf("/") + 1);
   if (
     !parent.startsWith("/") ||
@@ -565,6 +572,7 @@ export async function legacyValidatorResume(
   }
   if (!proven) return null;
   const park = legacyParkSchema.safeParse({
+    frozenRepoUrl: old.repoUrl,
     runtimeId,
     executionGeneration: agent.executionGeneration,
     spawnIncarnationId: agent.turnIncarnationId,

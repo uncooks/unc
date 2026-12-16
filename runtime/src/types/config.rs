@@ -320,6 +320,7 @@ fn contains_json_null(value: &Value) -> bool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LegacyPark {
+    pub frozen_repo_url: String,
     pub runtime_id: String,
     pub execution_generation: u64,
     #[serde(deserialize_with = "crate::wire::canonical_uuid")]

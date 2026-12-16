@@ -126,6 +126,7 @@ export function sameCleanupRepository(
 }
 
 export const legacyParkSchema = z.strictObject({
+  frozenRepoUrl: savedGitRepoUrlSchema,
   runtimeId: z.string().min(1).max(256),
   executionGeneration: z.number().int().nonnegative(),
   spawnIncarnationId: z.uuid(),

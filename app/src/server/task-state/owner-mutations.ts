@@ -223,8 +223,9 @@ const executionRepoSchema = z.discriminatedUnion("kind", [
       verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
     })
     .strict()
-    .refine(({ effectiveRepoUrl, verifiedOwner, gitProvider, legacyPark, readOnly }) => {
-      if (legacyPark && (readOnly || !verifiedOwner)) return false;
+    .refine(({ repoUrl, effectiveRepoUrl, verifiedOwner, gitProvider, legacyPark, readOnly }) => {
+      if (legacyPark && (readOnly || !verifiedOwner || legacyPark.frozenRepoUrl !== repoUrl))
+        return false;
       // Historical intents can have neither field. A partial or contradictory
       // binding never qualifies as historical evidence.
       if (effectiveRepoUrl === undefined || verifiedOwner === undefined)

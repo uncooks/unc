@@ -1639,6 +1639,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
     let runtime_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     for case in [
         "clean",
+        "plan",
         "review",
         "deleted",
         "unproved",
@@ -1701,7 +1702,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
                 &base,
             ],
         );
-        if case == "review" {
+        if matches!(case, "review" | "plan") {
             git_output(&cwd, &["checkout", "--detach"]);
         }
         let original = PinnedRoot::admit(&cwd, false).unwrap();
@@ -1738,6 +1739,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
         if case != "unknown" {
             spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                frozen_repo_url: url.into(),
                 runtime_id: runtime_id.into(),
                 execution_generation: 1,
                 spawn_incarnation_id: token,
@@ -1751,7 +1753,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         }
         let outcome = spawn_outcome(&engine, &mut signals, command).await;
         let stores = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
-        if matches!(case, "clean" | "review" | "deleted") {
+        if matches!(case, "clean" | "plan" | "review" | "deleted") {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
             assert_eq!(
                 original.identity().unwrap(),
@@ -1765,7 +1767,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
                     .marker()
                     .legacy
             );
-            if case == "review" {
+            if matches!(case, "review" | "plan") {
                 assert!(unc_runtime::worktree::review_head_matches(&cwd, &base));
             }
             engine.stop_all_agents().await;
@@ -1987,6 +1989,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             {
                 if matched && id == &source {
                     spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                        frozen_repo_url: url_a.into(),
                         runtime_id: runtime_id.into(),
                         execution_generation: 1,
                         spawn_incarnation_id: legacy_incarnation,

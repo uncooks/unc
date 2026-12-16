@@ -1121,40 +1121,41 @@ impl RepoStore {
         transport: &super::RepoTransport,
         preparation: &super::Preparation,
         verify: impl Fn(&ResolvedRepo) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> crate::types::Result<()> {
         let bucket = layout.bucket();
+        let frozen = &park.frozen_repo_url;
+        if effective_git_endpoint(frozen)? != binding.endpoint() {
+            return Err(invalid("legacy repository endpoint changed").into());
+        }
         if self.owner_marker(bucket)?.is_some() {
             return Ok(());
         }
-        if super::normalize_repo_name(binding.endpoint()) != bucket {
-            return Err(invalid("unexpected legacy checkout bucket"));
+        if super::normalize_repo_name(frozen) != bucket {
+            return Err(invalid("unexpected legacy checkout bucket").into());
         }
         let candidate = {
             let _lock = self.lock("volume.lock")?;
-            self.legacy_candidate(bucket, binding, binding.endpoint())?
-                .0
+            self.legacy_candidate(bucket, binding, frozen)?.0
         };
         verify(&candidate)?;
         let fresh = tempfile::tempdir()?;
         let destination = PinnedRoot::admit(fresh.path(), false)?;
-        transport
-            .clone_into(
-                &destination,
-                crate::git_transport::SPAWN_NETWORK_RETRY,
-                Some(preparation),
-            )
-            .map_err(|_| invalid("cannot verify published Git history"))?;
+        transport.clone_into(
+            &destination,
+            crate::git_transport::SPAWN_NETWORK_RETRY,
+            Some(preparation),
+        )?;
         let _lock = self.lock("volume.lock")?;
-        let (checked, paths) = self.legacy_candidate(bucket, binding, binding.endpoint())?;
+        let (checked, paths) = self.legacy_candidate(bucket, binding, frozen)?;
         if candidate.marker != checked.marker {
-            return Err(invalid("legacy Git store changed during verification"));
+            return Err(invalid("legacy Git store changed during verification").into());
         }
         verify(&checked)?;
         verify_published_history(&checked.bare, &destination, &paths, park, preparation)
             .map_err(|_| invalid("unverified legacy Git history"))?;
         verify(&checked)?;
         if !preparation.control.active() {
-            return Err(invalid("legacy verification cancelled"));
+            return Err(invalid("legacy verification cancelled").into());
         }
         write_json(&self.private, &owner_path(bucket), checked.marker())?;
         self.refresh()?;
@@ -2766,6 +2767,71 @@ mod tests {
             git(&cwd, &["rev-parse", "HEAD"]),
             git(&source, &["rev-parse", "HEAD"])
         );
+    }
+
+    #[test]
+    fn legacy_first_use_keeps_the_frozen_default_port_and_checks_the_effective_owner() {
+        let volume = tempfile::tempdir().unwrap();
+        let frozen = "https://forge.example.test:443/group/repo";
+        let binding = gitlab("https://forge.example.test/group/repo", "11");
+        let bucket = "forge.example.test:443-group-repo";
+        // Use an independent local fixture for the published history.
+        let upstream = tempfile::tempdir().unwrap();
+        let source = bare_legacy(&upstream, "source", frozen);
+        let transport = crate::repo::RepoTransport::from_binding(
+            &RepoBinding::local(&source).unwrap(),
+            "",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let bare = volume.path().join(format!("{bucket}.git"));
+        git(
+            volume.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        git(&bare, &["remote", "set-url", "origin", frozen]);
+        let cwd = add_checkout(&volume, &bare, bucket, "17", "validator");
+        let store = open(&volume);
+        let layout = store.provisional(&binding).unwrap();
+        assert_eq!(layout.bucket(), bucket);
+        let park = crate::types::LegacyPark {
+            frozen_repo_url: frozen.into(),
+            runtime_id: "runtime".into(),
+            execution_generation: 1,
+            spawn_incarnation_id: uuid::Uuid::new_v4(),
+            worktree_path: cwd.clone(),
+            published_heads: vec![],
+        };
+        let preparation = crate::repo::Preparation {
+            control: crate::git_transport::OperationControl {
+                deadline: std::time::Instant::now() + LOCAL_GIT_TIMEOUT,
+                cancelled: vec![],
+                progress: None,
+            },
+            progress: tokio::sync::watch::channel(Default::default()).0,
+        };
+        store
+            .adopt_parked(
+                &layout,
+                &binding,
+                &park,
+                &transport,
+                &preparation,
+                |candidate| store.verify_workspace(candidate, &cwd).map(|_| ()),
+            )
+            .unwrap();
+        let reopened = open(&volume);
+        let resolved = reopened.lookup(&binding).unwrap().unwrap();
+        assert_eq!(resolved.marker().origin_url, frozen);
+        assert_eq!(resolved.layout().worktree_path("17").unwrap(), cwd);
+        assert!(reopened.lookup(&gitlab(frozen, "12")).is_err());
     }
 
     #[test]

@@ -6917,6 +6917,7 @@ mod tests {
                 "gitConfig": {
                     "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
                     "legacyPark": {
+                        "frozenRepoUrl":"https://github.com/owner/repo",
                         "runtimeId":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
                         "executionGeneration":7,
                         "spawnIncarnationId":"00000000-0000-4000-8000-000000000006",

@@ -74,6 +74,8 @@ export function assertParkedSpawn(
       (witnesses.length !== 1 ||
         !witness?.remote ||
         witness.remote.linkedBranch !== undefined ||
+        agent.executionRepo?.kind !== "git" ||
+        agent.executionRepo.repoUrl !== park.frozenRepoUrl ||
         agent.runtimeId !== park.runtimeId ||
         agent.executionGeneration !== park.executionGeneration ||
         agent.worktreePath !== park.worktreePath))

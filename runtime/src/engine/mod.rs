@@ -2612,8 +2612,7 @@ impl RuntimeEngine {
                     } else {
                         &roots.agents
                     };
-                    // An installed checkout is the descriptor admitted at launch,
-                    // not whatever now occupies the same pathname.
+                    // Retirement uses the installed checkout’s descriptor identity.
                     let identity = match &installed {
                         Some((workspace, _)) => Some(workspace.identity()?),
                         None => root.directory_identity(relative)?,
@@ -13997,7 +13996,9 @@ async fn perform_spawn_inner(
             return Err(review::mismatch());
         }
         let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
-        let review = if review_target.is_some() || spawn.legacy_park.is_some() {
+        // A parked validator can retain detached HEAD between Result and Plan passes.
+        let parked_validator = spawn.legacy_park.is_some();
+        let review = if review_target.is_some() || parked_validator {
             let key = crate::ws_client::SessionExecutionKey {
                 agent_id: agent_id.0.clone(),
                 task_id: task_id.clone(),
@@ -14021,7 +14022,7 @@ async fn perform_spawn_inner(
             } => {
                 !adopt_remote_head
                     && expected_remote_head_sha.is_none()
-                    && if review_head_sha.is_some() {
+                    && if review_head_sha.is_some() || parked_validator {
                         worktree::worktree_is_healthy_for_review(path, branch)
                     } else {
                         (is_resume || *preserve_existing_branch)
@@ -14054,6 +14055,7 @@ async fn perform_spawn_inner(
             progress: operation_progress,
         };
         let checkout_progress = progress_tx.clone();
+        let spawn_repo_url = gc.repo_url.clone();
         let preparation_future = async {
             let repo_guard = Arc::new(repo_locks.acquire_normalized(&bucket).await);
             let git_phase = phase.clone();
@@ -14198,7 +14200,6 @@ async fn perform_spawn_inner(
             };
             #[cfg(test)]
             let git_gate = engine.spawn_git_gate.lock().unwrap().clone();
-            let spawn_repo_url = gc.repo_url.clone();
             let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
             let fork_requested = fork_from.is_some();
             let cleanup_roots = engine
@@ -14207,7 +14208,7 @@ async fn perform_spawn_inner(
                 .expect("Git spawn has admitted roots");
             let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
             let clone_failed = clone_failed.clone();
-            let result = git_blocking_phase(move || {
+            git_blocking_phase(move || {
                 let mut warnings = Vec::new();
                 let _repo_guard = repo_guard;
                 let _filesystem_op = filesystem_op;
@@ -14569,8 +14570,6 @@ async fn perform_spawn_inner(
                 )))
             })
             .await
-            .map_err(|error| error.with_failed_repo(&spawn_repo_url));
-            result
         };
         let result = match repo_preparation::observe_repo(
             preparation_future,
@@ -14598,7 +14597,7 @@ async fn perform_spawn_inner(
                         tracing::warn!(agent = %agent_id, %persist_error, "initial clone failure could not be recorded as no-session");
                     }
                 }
-                return Err(error);
+                return Err(error.with_failed_repo(&spawn_repo_url));
             }
         };
         tracing::info!(agent = %agent_id, elapsed_ms = preparation_started.elapsed().as_millis() as u64,

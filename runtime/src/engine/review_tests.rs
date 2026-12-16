@@ -139,6 +139,7 @@ impl Fixture {
                 unreachable!()
             };
             spawn.legacy_park = Some(crate::types::LegacyPark {
+                frozen_repo_url: self.url.clone(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 execution_generation: 1,
                 spawn_incarnation_id: Uuid::from_u128(42),
@@ -1099,6 +1100,219 @@ async fn review_legacy_exact_cleanup_and_replay() {
     }
 }
 
+async fn publish_legacy_park(
+    engine: &RuntimeEngine,
+    store: &Arc<DurableSignalStore>,
+    id: &AgentId,
+    token: Uuid,
+    path: &std::path::Path,
+    bare: &std::path::Path,
+) {
+    let roots = engine.cleanup_roots.as_ref().unwrap();
+    let exit = Signal::AgentExited {
+        agent_id: id.clone(),
+        execution_generation: Some(1),
+        spawn_incarnation_id: Some(token),
+        exit_code: Some(0),
+        signal: None,
+        exit_reason: crate::types::ExitReason::Stopped,
+    };
+    let relative = path.strip_prefix(roots.worktrees.path()).unwrap();
+    let workspace = RuntimeEngine::durable_relative_path(
+        &roots.worktrees,
+        relative,
+        roots.worktrees.directory_identity(relative).unwrap(),
+    )
+    .unwrap();
+    let bare = RuntimeEngine::durable_relative_path(
+        &roots.repos,
+        bare.strip_prefix(roots.repos.path()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let record = RuntimeEngine::exited_agent_record(
+        id,
+        Some(1),
+        Some(token),
+        &exit,
+        true,
+        Some(workspace),
+        Some(bare),
+        Some(
+            RuntimeEngine::durable_relative_path(
+                &roots.runtime_private,
+                std::path::Path::new(&id.0),
+                None,
+            )
+            .unwrap(),
+        ),
+        Some(
+            RuntimeEngine::durable_relative_path(&roots.agents, std::path::Path::new(&id.0), None)
+                .unwrap(),
+        ),
+        crate::ws_client::DurableLiveSessionFacts {
+            session_id: Some("sess-1".into()),
+            codex_rollout: Some(
+                RuntimeEngine::durable_relative_path(
+                    &roots.codex_home,
+                    rollout(engine)
+                        .strip_prefix(roots.codex_home.path())
+                        .unwrap(),
+                    None,
+                )
+                .unwrap(),
+            ),
+        },
+    )
+    .unwrap();
+    store.register_agent_task(&id.0, "1").await.unwrap();
+    let prepared = store.prepare_exited_agent(record, exit).await.unwrap();
+    store.publish_exited_agent(&prepared).await.unwrap();
+    engine
+        .install_durable_signal_store(store.clone())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
+    use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
+    const EXPIRED: &str = "ghs_expired_installation";
+    const RUNTIME: &str = "01TEST00000000000000000000";
+    let root = tempfile::tempdir().unwrap();
+    let repos = root.path().join("repos");
+    let (forge, head) = crate::blocking::run_blocking(|| {
+        let forge = TestForge::start(ForgeOptions::default());
+        let head = seed_repo(&forge, "group/repo");
+        forge.set_repository_identity(1, "group/repo");
+        (forge, head)
+    })
+    .await
+    .unwrap();
+    let url = forge.url("group/repo");
+    let frozen = url.replace("localhost", "LOCALHOST");
+    let owner = tests::spawn_test_owner(
+        &url::Url::parse(&url)
+            .unwrap()
+            .origin()
+            .ascii_serialization(),
+    );
+    let id = AgentId::new("4718");
+    let bare = repo::bare_clone_dir_for(&repos, &frozen);
+    let path = repo::worktree_dir_for(&repos, &frozen, &id.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git(
+        &repos,
+        &[
+            "clone",
+            "--bare",
+            forge.repo_path("group/repo").to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["remote", "set-url", "origin", &frozen]);
+    git(
+        &bare,
+        &["worktree", "add", "--detach", path.to_str().unwrap(), &head],
+    );
+    let inode = fs::metadata(&path).unwrap().ino();
+    fs::write(path.join("notes"), "keep").unwrap();
+    let engine = Arc::new(test_engine(root.path()).with_runtime_id(Some(RUNTIME.into())));
+    let store = Arc::new(
+        DurableSignalStore::open(root.path(), RUNTIME)
+            .await
+            .unwrap(),
+    );
+    let park = Uuid::from_u128(42);
+    publish_legacy_park(&engine, &store, &id, park, &path, &bare).await;
+    let (_peer, _) =
+        crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
+    let mut signals = engine.subscribe_signals();
+    let stores = engine.repo_store().unwrap();
+    let binding = repo_binding_for_command(&url, &owner).unwrap();
+    let case = Box::pin(async {
+        let mut predecessor = park;
+        for token in [EXPIRED, TOKEN] {
+            loop {
+                let record = store
+                    .exited_agent((id.0.clone(), Some(1), Some(predecessor)))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if record.phase.is_acknowledged()
+                    && record.service_disposition == ExitedAgentDisposition::Cleaned
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(engine.claim_agent_operation(&id).await);
+            // Identity probe succeeds; Git rejects the expired credential.
+            forge.set_read_token(token);
+            predecessor = Uuid::new_v4();
+            let mut command = tests::mock_spawn_command(&id, 1, predecessor);
+            let Command::SpawnAgent { spawn, git, .. } = &mut command else {
+                unreachable!()
+            };
+            spawn.legacy_park = Some(crate::types::LegacyPark {
+                frozen_repo_url: frozen.clone(),
+                runtime_id: RUNTIME.into(),
+                execution_generation: 1,
+                spawn_incarnation_id: park,
+                worktree_path: path.clone(),
+                published_heads: vec![],
+            });
+            *git = Some(GitConfig {
+                repo_url: url.clone(),
+                verified_owner: owner.clone(),
+                git_token: token.into(),
+                auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
+                ..tests::git_for_expected_parent(false, None)
+            });
+            engine.review_command(command).await.unwrap();
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::SpawnFailed {
+                        error_class,
+                        failed_repo_url,
+                        error,
+                        ..
+                    } => {
+                        assert_eq!(token, EXPIRED, "{error}");
+                        assert_eq!(error_class, Some(ErrorClass::AuthRejected), "{error}");
+                        assert_eq!(failed_repo_url.as_deref(), Some(url.as_str()));
+                        assert!(!error.contains(EXPIRED));
+                        assert!(stores.lookup(&binding).is_err());
+                        break;
+                    }
+                    Signal::AgentSpawned { worktree_path, .. } => {
+                        assert_eq!(token, TOKEN);
+                        assert_eq!(worktree_path.as_ref(), Some(&path));
+                        assert_eq!(
+                            stores
+                                .lookup(&binding)
+                                .unwrap()
+                                .unwrap()
+                                .marker()
+                                .origin_url,
+                            frozen
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+            assert!(worktree::review_head_matches(&path, &head));
+            assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), case)
+        .await
+        .unwrap();
+    engine.stop_all_agents().await;
+}
+
 async fn legacy_review_transition(transition: Attempt) {
     let root = tempfile::tempdir().unwrap();
     let repos = root.path().join("repos");
@@ -1149,69 +1363,7 @@ async fn legacy_review_transition(transition: Attempt) {
     } else {
         1
     });
-    let exit = Signal::AgentExited {
-        agent_id: id.clone(),
-        execution_generation: Some(1),
-        spawn_incarnation_id: Some(token),
-        exit_code: Some(0),
-        signal: None,
-        exit_reason: crate::types::ExitReason::Stopped,
-    };
-    let relative = path.strip_prefix(roots.worktrees.path()).unwrap();
-    let workspace = RuntimeEngine::durable_relative_path(
-        &roots.worktrees,
-        relative,
-        roots.worktrees.directory_identity(relative).unwrap(),
-    )
-    .unwrap();
-    let bare = RuntimeEngine::durable_relative_path(
-        &roots.repos,
-        bare.strip_prefix(&repos).unwrap(),
-        None,
-    )
-    .unwrap();
-    let record = RuntimeEngine::exited_agent_record(
-        &id,
-        Some(1),
-        Some(token),
-        &exit,
-        true,
-        Some(workspace),
-        Some(bare),
-        Some(
-            RuntimeEngine::durable_relative_path(
-                &roots.runtime_private,
-                std::path::Path::new(&id.0),
-                None,
-            )
-            .unwrap(),
-        ),
-        Some(
-            RuntimeEngine::durable_relative_path(&roots.agents, std::path::Path::new(&id.0), None)
-                .unwrap(),
-        ),
-        crate::ws_client::DurableLiveSessionFacts {
-            session_id: Some("sess-1".into()),
-            codex_rollout: Some(
-                RuntimeEngine::durable_relative_path(
-                    &roots.codex_home,
-                    rollout(&engine)
-                        .strip_prefix(roots.codex_home.path())
-                        .unwrap(),
-                    None,
-                )
-                .unwrap(),
-            ),
-        },
-    )
-    .unwrap();
-    store.register_agent_task(&id.0, "1").await.unwrap();
-    let prepared = store.prepare_exited_agent(record, exit).await.unwrap();
-    store.publish_exited_agent(&prepared).await.unwrap();
-    engine
-        .install_durable_signal_store(store.clone())
-        .await
-        .unwrap();
+    publish_legacy_park(&engine, &store, &id, token, &path, &bare).await;
     let (_peer, ack_gate) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     git(&origin, &["commit", "--allow-empty", "-m", "published"]);
