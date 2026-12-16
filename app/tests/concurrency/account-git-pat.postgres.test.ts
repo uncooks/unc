@@ -138,6 +138,8 @@ import {
   type RuntimeSignal,
 } from "@/server/runtime/protocol";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
+import { useFakeContentionClock } from "../helpers/contention-clock";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
@@ -2599,6 +2601,9 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "failure-result"],
     ["github", "failure-settled"],
     ["github", "failure-control"],
+    ["github", "failure-busy-control"],
+    ["github", "failure-busy-push"],
+    ["gitlab", "failure-busy-result"],
     ["github", "ssh-stale"],
     ["github", "adopt"],
     ["github", "journal-adopt"],
@@ -3551,14 +3556,37 @@ describePostgres("account Git PAT authority races", () => {
           const before = await failures();
           const push = scenario.endsWith("-push");
           const settled = scenario.endsWith("-settled");
-          const control = scenario === "failure-control";
+          const control = scenario.endsWith("-control");
+          const busy = scenario.startsWith("failure-busy-");
           const start = frames;
           holdRead = true;
           const attempt = push ? publish() : result();
           let goal: string | undefined;
           try {
             await awaitGateBeforeSettle(readGate, attempt, "publication read");
-            if (!control) goal = await installReachedOwner();
+            if (busy) {
+              // Hold the account gate until the failed settlement rolls back.
+              // Pause the retry so a competing owner can commit in the gap.
+              const clock = useFakeContentionClock();
+              const retry = makeGate();
+              clock.sleep.mockImplementationOnce(() => {
+                retry.arrive();
+                return retry.released;
+              });
+              try {
+                await holder.db.transaction(async (tx) => {
+                  await lockExternalCauseMutation(tx, accountId);
+                  holdRead = false;
+                  readGate.release();
+                  await awaitGateBeforeSettle(retry, attempt, "cause settlement retry");
+                });
+                expect(await failures()).toEqual(before);
+                if (!control) goal = await installReachedOwner();
+              } finally {
+                clock.restore();
+                retry.release();
+              }
+            } else if (!control) goal = await installReachedOwner();
             if (goal && settled)
               await holder.query("update task_effects set state='succeeded' where id=$1", [goal]);
           } finally {
@@ -3567,6 +3595,8 @@ describePostgres("account Git PAT authority races", () => {
           }
           if (control) {
             await expect(attempt).rejects.toThrow("History denied");
+            expect(frames).toBe(start + 1);
+            expect(await journal()).toEqual(prior);
             expect(await failures()).toMatchObject([{ httpStatus: 403, failureCount: 1 }]);
             return;
           }

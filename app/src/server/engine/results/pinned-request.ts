@@ -9,6 +9,7 @@ import {
 import { pinnedProvider } from "@/server/git/remote-credentials";
 import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
+import { withDbRetry } from "@/server/db/retry";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
   preparePinnedFence,
@@ -88,10 +89,14 @@ export async function pinnedAction<T>(
     const report = error instanceof Error ? externalFailureFromError(error) : undefined;
     const owner = f.owner;
     if ("headSha" in owner && (name === "findPullRequests" || name === "getPullRequest")) {
-      await db.transaction(async (tx) => {
-        await arbitrateRead(tx, owner);
-        if (report) await recordExternalFailure(tx, report);
-      });
+      // Cause contention rolls back the owner locks. Reacquire them on
+      // every settlement attempt without repeating the provider read.
+      await withDbRetry(() =>
+        db.transaction(async (tx) => {
+          await arbitrateRead(tx, owner);
+          if (report) await recordExternalFailure(tx, report);
+        }),
+      );
     } else if (report) await recordExternalFailure(db, report);
     throw error;
   }
