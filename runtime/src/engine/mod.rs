@@ -1,5 +1,6 @@
 pub mod agent_supervisor;
 mod artifact_upload;
+mod branch_prune;
 pub mod exit_status;
 mod fork_capture;
 mod git_push_renewal;
@@ -1839,6 +1840,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
+    prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
+    #[cfg(test)]
     spawn_setup_gate: AgentDelayGate,
     #[cfg(test)]
     predecessor_stop_gate: AgentDelayGate,
@@ -3174,6 +3177,8 @@ impl RuntimeEngine {
             worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            prune_seams: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_setup_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -7763,6 +7768,7 @@ impl RuntimeEngine {
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
+            Command::PruneBranches { repos } => self.prune_branches(repos).await,
             Command::ReconcileRetainedMetadata { entry, scope } => {
                 let engine = self.clone();
                 tokio::spawn(async move { engine.reconcile_retained(entry, scope).await })
@@ -12607,7 +12613,16 @@ async fn perform_spawn_inner(
             progress: operation_progress,
         };
         let checkout_progress = progress_tx.clone();
+        let spawn_clone = repo::normalize_repo_name(&gc.repo_url);
+        let spawn_branch = replacement_branch.map(str::to_owned);
         let preparation_future = async {
+            // Registered before the repo lock is awaited: a prune chunk holding
+            // the lock either sees the branch before it deletes anything or has
+            // finished deleting before the registration lands.
+            let spawn_registration = match spawn_branch.as_deref() {
+                Some(branch) => Some(repo_locks.spawned().register(&spawn_clone, branch).await),
+                None => None,
+            };
             let repo_guard = repo_locks.acquire(&gc.repo_url).await;
             let git_phase = phase.clone();
             let clone_repos_dir = repos_dir.clone();
@@ -12626,6 +12641,8 @@ async fn perform_spawn_inner(
             let result = git_blocking_phase(move || {
             let mut warnings = Vec::new();
             let _repo_guard = repo_guard;
+            // Released when the git job exits, even after its caller is gone.
+            let _spawn_registration = spawn_registration;
             let _filesystem_op = filesystem_op;
             #[cfg(test)]
             if let Some(gate) = git_gate { gate.wait(); }
