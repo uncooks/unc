@@ -2628,7 +2628,7 @@ test.describe("linked development task terminal join-back", () => {
     await expect(notFoundTaskDrawer).toBeVisible();
     await expect(
       notFoundTaskDrawer
-        .locator('[data-slot="drawer-header"]')
+        .locator('[data-slot="ref-header"]')
         .getByTestId("task-drawer-open-full-page"),
     ).toHaveAttribute("href", `/api/go/task/${devTaskId}`);
     await fallbackErrors.expectNone();

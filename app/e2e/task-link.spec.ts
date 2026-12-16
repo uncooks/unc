@@ -689,13 +689,17 @@ test.describe("unc:// task refs resolve to the real task", () => {
     // they name. A drawer that forwarded the (absent) caller id or inherited the
     // route's task id would open nothing, or the wrong task's todo.
     await drawer.getByRole("link", { name: "the seeded todo" }).click();
-    const todoDrawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Todo #1" });
+    const todoDrawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator(
+        `[data-slot="ref-header"] [data-copy-ref="unc://${projectASlug}/task/${String(targetNumber)}/1"]`,
+      ),
+    });
     await expect(todoDrawer).toBeVisible({ timeout: 10_000 });
     await expect(todoDrawer).toContainText("Seeded on the target task.");
     await page.keyboard.press("Escape");
 
     // The fallback resolves because it is built from the RESOLVED row's ULID.
-    const header = drawer.locator('[data-slot="drawer-header"]');
+    const header = drawer.locator('[data-slot="ref-header"]');
     const fullPage = header.getByTestId("task-drawer-open-full-page");
     await expect(fullPage).toHaveAccessibleName("Open full task page");
     await expect(fullPage).toHaveAttribute("href", `/api/go/task/${targetTaskId}`);
@@ -1651,7 +1655,11 @@ test.describe("unc:// task refs resolve to the real task", () => {
     // carried its task number. It resolves the task by number in the ref's
     // project, then opens that task's todo — no ambient scope involved.
     await dialog.getByRole("link", { name: "a todo", exact: true }).click();
-    const todoDrawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Todo #1" });
+    const todoDrawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator(
+        `[data-slot="ref-header"] [data-copy-ref="unc://${projectASlug}/task/${String(targetNumber)}/1"]`,
+      ),
+    });
     await expect(todoDrawer).toBeVisible({ timeout: 10_000 });
     await expect(todoDrawer).toContainText("Seeded on the target task.");
   });
@@ -1715,8 +1723,10 @@ test.describe("unc:// task refs resolve to the real task", () => {
     const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: targetTitle });
     await expect(drawer).toBeVisible({ timeout: 10_000 });
 
-    const header = drawer.locator('[data-slot="drawer-header"]');
-    const status = header.getByRole("img", { name: /^execute · Question for you(?: · .+)?$/ });
+    const header = drawer.locator('[data-slot="ref-header"]');
+    const status = header
+      .locator(".ref-header-lead")
+      .getByRole("img", { name: /^execute · Question for you(?: · .+)?$/ });
     await expect(status).toBeVisible();
 
     // Read all three rectangles in the same animation frame.
@@ -1725,7 +1735,9 @@ test.describe("unc:// task refs resolve to the real task", () => {
         async () =>
           drawer.evaluate((el) => {
             const fullPage = el.querySelector('[data-testid="task-drawer-open-full-page"]');
-            const statusDot = el.querySelector('[data-slot="drawer-header"] [role="img"]');
+            const statusDot = el.querySelector(
+              '[data-slot="ref-header"] .ref-header-lead [role="img"]',
+            );
             const expand = el.querySelector(
               'button[aria-label="Expand drawer"], button[aria-label="Collapse drawer"]',
             );
@@ -1773,11 +1785,15 @@ test.describe("unc:// task refs resolve to the real task", () => {
       drawer.getByTestId("memory-diff-field-content").locator("[data-diff]").first(),
     ).toBeVisible();
     const escaped = await observeEscapes(page);
+    // The review's expand is labelled: the line diff is a different view, not a wider one.
+    const expand = drawer.locator('[data-slot="drawer-expand"]');
+    await expect(expand).toHaveText("Expand");
     await drawer.getByRole("button", { name: "Expand drawer", exact: true }).click();
     await expect(drawer.locator("table.diff-split").first()).toBeVisible();
     await expect(
       drawer.getByRole("button", { name: "Collapse drawer", exact: true }),
     ).toBeVisible();
+    await expect(expand).toHaveText("Collapse");
     await page.keyboard.press("Escape");
     await expect(drawer).not.toBeVisible();
     expect(await escaped.evaluate((state) => state.count)).toBe(0);
