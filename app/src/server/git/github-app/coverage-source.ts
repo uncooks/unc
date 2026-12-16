@@ -39,16 +39,29 @@ export async function mintCoverageInstallationToken(
     requirePush?: boolean;
   },
 ): Promise<InstallationToken> {
-  const { installationId, operation } = input;
+  const { installationId, operation, mintFence } = input;
+  // publicFetch sanitizes transport failures. Preserve only our local authority refusal.
+  let refusal: CoverageChangedError | undefined;
+  const guard: InstallationTokenOptions["mintFence"] = mintFence
+    ? async (send) => {
+        try {
+          await mintFence(send);
+        } catch (error) {
+          if (error instanceof CoverageChangedError) refusal = error;
+          throw error;
+        }
+      }
+    : undefined;
   let token: InstallationToken;
   try {
     token = await getForgeTokenMinter().mintInstallationToken(Number(installationId), {
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,
-      ...(input.mintFence && { mintFence: input.mintFence }),
+      ...(guard && { mintFence: guard }),
     });
   } catch (error) {
+    if (refusal) throw refusal;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
       await db.transaction((tx) =>

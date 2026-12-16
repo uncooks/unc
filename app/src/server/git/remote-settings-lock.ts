@@ -2,6 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { and, eq, isNull } from "drizzle-orm";
 import { projects, projectGitRemotes as remotes } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
+import { CoverageChangedError } from "./coverage-changed-error";
 import { digest } from "./legacy-authority";
 import type { RemoteAnchor } from "./remote-connection";
 
@@ -70,10 +71,12 @@ export async function lockBranchTarget(
   version: string,
   dispatch = false,
 ) {
-  if (!projectId || !remoteId) stale();
-  const settings = await lockRemoteSettings(tx, { accountId, projectId }, version, dispatch);
+  if (!projectId || !remoteId) throw new CoverageChangedError();
+  // This refusal crosses token issuance and the runtime relay before tRPC maps it.
+  const settings = await lockRemoteSettings(tx, { accountId, projectId }, undefined, dispatch);
+  if (settings.version !== version) throw new CoverageChangedError();
   const row = settings.rows.find((r) => r.id === remoteId);
   if (row?.state !== "attached" || !row.forgeRepoId || row.repositoryConflictRevision !== null)
-    stale();
+    throw new CoverageChangedError();
   return row;
 }

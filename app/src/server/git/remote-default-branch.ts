@@ -72,16 +72,16 @@ export async function saveRemoteDefaultBranch(
         await confirm(anchor.defaultBranch);
         if (!exists)
           throw new TRPCError({ code: "BAD_REQUEST", message: "Branch not found on this remote." });
-        if (row.defaultBranch === branch) return false;
-
-        await tx
-          .update(projectGitRemotes)
-          .set({ defaultBranch: branch, updatedAt: dbNow() })
-          .where(eq(projectGitRemotes.id, remoteId));
+        const changed = row.defaultBranch !== branch;
+        if (changed)
+          await tx
+            .update(projectGitRemotes)
+            .set({ defaultBranch: branch, updatedAt: dbNow() })
+            .where(eq(projectGitRemotes.id, remoteId));
         const [connection] = await remoteConnections(tx, [ref]);
         if (!connection?.ready) stale();
         await confirm(branch);
-        return true;
+        return changed;
       },
       { isolationLevel: "read committed" },
     );

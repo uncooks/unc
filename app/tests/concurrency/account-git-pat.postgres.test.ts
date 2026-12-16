@@ -1,3 +1,4 @@
+import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
@@ -1201,6 +1202,7 @@ describePostgres("account Git PAT authority races", () => {
   let reader: PostgresSession;
   let writer: PostgresSession;
   let holder: PostgresSession;
+  let expectedBranch: { repoUrl: string; branch: string };
   let probesSent: number;
   let probeReply: ReturnType<typeof makeGate> | undefined;
   let nextProof:
@@ -1268,8 +1270,11 @@ describePostgres("account Git PAT authority races", () => {
         };
       }
       if (command.type === "ProviderOp" && command.op.type === "checkBranch") {
-        expect(command.repoUrl).toBe(REPO);
-        expect(command.op).toMatchObject({ expectedRepositoryId: "41", branch: "stable/v2" });
+        expect(command.repoUrl).toBe(expectedBranch.repoUrl);
+        expect(command.op).toMatchObject({
+          expectedRepositoryId: "41",
+          branch: expectedBranch.branch,
+        });
         const ack = await acceptRuntimeCommand(...args);
         if (probeReply) {
           probeReply.arrive();
@@ -3858,7 +3863,12 @@ describePostgres("account Git PAT authority races", () => {
         if (channel === "direct") await fence(dispatch);
         else {
           validateDispatchPolicy(descriptor);
-          await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+          try {
+            await executeDispatchPolicy({ db: reader.db, authority }, descriptor, dispatch);
+          } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            throw restoreRuntimeRelayError(error);
+          }
         }
       };
       return original(...args);
@@ -3987,12 +3997,25 @@ describePostgres("account Git PAT authority races", () => {
     }
   }
 
-  async function branchEdit(source: "pat" | "app") {
+  const reload = {
+    code: "CONFLICT",
+    message: "Repository setup changed. Reload and verify again.",
+  };
+  async function branchEdit(source: "pat" | "app" | "gitlab", branch = "stable/v2") {
     await attachRemote(GITLAB_SIBLING, "42");
-    const ref = await attachRemote();
-    if (source === "pat") await create();
+    const repoUrl = source === "gitlab" ? GITLAB_REPO : REPO;
+    expectedBranch = { repoUrl, branch };
+    const ref = await attachRemote(repoUrl);
+    if (source !== "app") await create(source === "gitlab" ? "gitlab" : "github");
     else {
       await app("90");
+      await writer.db
+        .update(accountIntegrations)
+        .set({ accessMode: "selected_projects" })
+        .where(eq(accountIntegrations.id, "90"));
+      await writer.db
+        .insert(accountIntegrationProjects)
+        .values({ accountId, accountIntegrationId: "90", projectId: PROJECT });
       await storeIssuer();
     }
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
@@ -4005,7 +4028,7 @@ describePostgres("account Git PAT authority races", () => {
     const target = { accountId, projectId: PROJECT, id: ref.remoteId };
     const api = remoteApi();
     const { version } = await api.get({ accountId, projectId: PROJECT });
-    const save = () => api.updateBranch({ ...ref, version, defaultBranch: "stable/v2" });
+    const save = () => api.updateBranch({ ...ref, version, defaultBranch: branch });
     const switchDefault = () => writer.db.transaction((tx) => setDefaultProjectRemote(tx, target));
     const read = () => readProjectRemote(writer.db, target);
     vi.mocked(sendRuntimeCommand).mockClear();
@@ -4036,7 +4059,8 @@ describePostgres("account Git PAT authority races", () => {
             } finally {
               gate.release();
             }
-            await expect(operation).rejects.toThrow();
+            if (race === "default" || retry) await expect(operation).rejects.toMatchObject(reload);
+            else await expect(operation).rejects.toThrow();
             expect(posts()).toBe(retry ? 1 : 0);
             expect(sendRuntimeCommand).not.toHaveBeenCalled();
             expect(await f.read()).toMatchObject({ defaultBranch: "main" });
@@ -4066,7 +4090,7 @@ describePostgres("account Git PAT authority races", () => {
           async (posts) => {
             const before = vi.fn(f.switchDefault);
             const sent = interceptRemoteSend(channel, before);
-            await expect(f.save()).rejects.toThrow();
+            await expect(f.save()).rejects.toMatchObject(reload);
             expect(posts()).toBe(1);
             expect(before).toHaveBeenCalledOnce();
             expect(sent).not.toHaveBeenCalled();
@@ -4086,6 +4110,85 @@ describePostgres("account Git PAT authority races", () => {
       }
     },
   );
+
+  it.each([
+    ["app", "grant", "send"],
+    ["app", "issuer", "send"],
+    ["gitlab", "grant", "send"],
+    ["app", "grant", "reply"],
+    ["app", "issuer", "reply"],
+    ["gitlab", "grant", "reply"],
+  ] as const)("fences %s settings proof on %s loss at %s", async (source, loss, boundary) => {
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    try {
+      const f = await branchEdit(source);
+      const revoke = vi.fn(async () => {
+        if (loss === "issuer")
+          await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        else {
+          const removed = await writer.db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.projectId, PROJECT))
+            .returning();
+          expect(removed).toHaveLength(1);
+        }
+      });
+      const run = async () => {
+        const gate = makeGate();
+        if (boundary === "reply") probeReply = gate;
+        const sent = interceptRemoteSend("relay", boundary === "send" ? revoke : undefined);
+        const operation = f.save();
+        if (boundary === "reply") {
+          try {
+            await awaitGateBeforeSettle(gate, operation, "positive branch reply");
+            await revoke();
+          } finally {
+            gate.release();
+          }
+        }
+        await expect(operation).rejects.toMatchObject(reload);
+        expect(revoke).toHaveBeenCalledOnce();
+        expect(sent).toHaveBeenCalledTimes(boundary === "send" ? 0 : 1);
+        expect(await f.read()).toMatchObject({ defaultBranch: "main" });
+        expect(signal).not.toHaveBeenCalled();
+      };
+      if (source === "app")
+        await withMintServer(
+          () => 200,
+          async (posts) => {
+            await run();
+            expect(posts()).toBe(1);
+          },
+        );
+      else await run();
+    } finally {
+      signal.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("checks readiness without writing or publishing an unchanged settings branch", async () => {
+    const f = await branchEdit("gitlab", "main");
+    const before = await f.read();
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    try {
+      await expect(f.save()).resolves.toEqual({ blockers: [] });
+      expect(await f.read()).toEqual(before);
+      await writer.db.insert(remoteBranchRules).values({
+        projectId: PROJECT,
+        remoteId: f.ref.remoteId,
+        forgeRepoId: "41",
+        branch: "main",
+        requiresSignedCommits: true,
+        checkedAt: new Date(),
+      });
+      await expect(f.save()).rejects.toMatchObject(reload);
+      expect(await f.read()).toEqual(before);
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+    }
+  });
 
   it.each([
     "default",
