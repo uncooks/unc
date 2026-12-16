@@ -3406,8 +3406,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(deriveCiState((await f.pr()) ?? {}).hasFailure).toBe(true);
     await machine().drain();
     expect(
-      (await f.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId)[0]
-        ?.payload,
+      (await f.db.select().from(pendingAgentInputs)).find((r) => r.integrationDeliveryId)?.payload,
     ).toContain("branch-deploy");
     expect(await f.db.select().from(resultAttempts)).toMatchObject([
       { state: "changes_requested" },

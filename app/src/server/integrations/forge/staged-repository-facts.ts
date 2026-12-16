@@ -1,6 +1,11 @@
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
-import { ciReaderAuthority, lockedCiOwners, lockedCiTask } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  lockedCiOwners,
+  lockedCiTask,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { requestSchema, requestsFor } from "./request-fence";
 import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
@@ -572,7 +577,7 @@ export async function recoverMachineFacts(db: AppDb) {
       if (m?.state !== "admitted") return;
       // Resolve the entire frozen set before any enqueue. Reader loss does
       // not revoke ownership; keep the admitted fact for a later scan.
-      const ready = [];
+      const ready: { r: (typeof m.recipients)[number]; owner: PinnedOwner }[] = [];
       for (const r of m.recipients) {
         const {
           owners: [owner],
