@@ -3774,7 +3774,7 @@ describePostgres("account Git PAT authority races", () => {
       const ref = await attachRemote();
       const api = remoteApi();
       const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
-      expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+      expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
       const operation = await holder.db.transaction(async (tx) => {
         if (fence === "member") await tx.delete(members).where(eq(members.userId, actorUserId));
         if (fence === "project")
@@ -3802,7 +3802,7 @@ describePostgres("account Git PAT authority races", () => {
     const ref = await attachRemote();
     const api = remoteApi();
     const edit = { ...ref, version: (await api.get({ accountId, projectId: PROJECT })).version };
-    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
     await holder.query("BEGIN");
     await holder.query("select id from projects where id=$1 for share", [PROJECT]);
     const operation = api.remove(edit);
@@ -3842,7 +3842,7 @@ describePostgres("account Git PAT authority races", () => {
        where task_id in (select id from tasks where remote_id=$1)`,
       [remoteId],
     );
-    expect(await api.removalPreflight(edit)).toEqual({ blockers: [] });
+    expect(await api.removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
     await writer.query(
       `with channel as (
         insert into task_channels(task_id, provider, kind, logical_key, coordinates)
@@ -5277,9 +5277,13 @@ describePostgres("account Git PAT authority races", () => {
         expect(await env.waitUntilBlocked(reader)).toContain(holder.pid);
         await holder.query("commit");
         await awaitGateBeforeSettle(held, reservation, "reservation");
-        const retirement = writer.db.transaction(async (tx) =>
-          removalBlockers(tx, await lockRemoteSettings(tx, { projectId, accountId }), b),
-        );
+        const checkRemoval = (row: typeof b) =>
+          writer.db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, accountId);
+            const settings = await lockRemoteSettings(tx, { projectId: row.projectId, accountId });
+            return removalBlockers(tx, settings, row);
+          });
+        const retirement = checkRemoval(b);
         try {
           expect(await env.waitUntilBlocked(writer)).toContain(reader.pid);
         } finally {
@@ -5290,13 +5294,7 @@ describePostgres("account Git PAT authority races", () => {
         const sibling = await db.transaction((tx) =>
           insertProjectRemote(tx, { ...target, projectId: OTHER_PROJECT }),
         );
-        const siblingBlockers = await writer.db.transaction(async (tx) =>
-          removalBlockers(
-            tx,
-            await lockRemoteSettings(tx, { projectId: OTHER_PROJECT, accountId }),
-            sibling,
-          ),
-        );
+        const siblingBlockers = await checkRemoval(sibling);
         expect(siblingBlockers.join(" ")).not.toContain("pending PR operation");
         expect(await human()).toBe(false);
         await expect(publish()).rejects.toThrow("outcome is unconfirmed");
