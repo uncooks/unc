@@ -38,6 +38,7 @@ import {
   processStagedForgeDelivery,
 } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
+import { RoutingDeferred } from "@/server/integrations/routing/settlement-errors";
 import type { Tx } from "@/server/task-state/tx";
 import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-state/create";
 import { startRoutedTaskBatch } from "@/server/engine/routed-task-start";
@@ -1707,6 +1708,93 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it.each(["during the pause", "after the refusal"] as const)(
+      "lets an eligible signed copy win %s",
+      async (when) => {
+        const { a, b } = await splitCredentials();
+        const payload = comment(75, 601, "@unc implement through either eligible transport");
+        expect((await signedNative("app-refused-copy", payload)).status).toBe(200);
+        const refusing = must((await deliveries())[0], "App attempt");
+        expect((await signedDirect(b, "pat-eligible-copy", payload)).status).toBe(200);
+        const competing = must(
+          (await deliveries()).find(({ id }) => id !== refusing.id),
+          "PAT attempt",
+        );
+        expect([refusing.createProjectId, competing.createProjectId]).toEqual(["a", "b"]);
+
+        const entered = barrier();
+        const resume = barrier();
+        const processing = processStagedForgeDelivery(second.db, refusing.id, {
+          beforeCreateApplication: async () => {
+            entered.release();
+            await resume.wait;
+          },
+        });
+        const observed = Promise.allSettled([processing]);
+        try {
+          await Promise.race([
+            entered.wait,
+            processing.then(() => {
+              throw new Error("App attempt did not reach the live create barrier");
+            }),
+          ]);
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await disconnect(a.ref);
+          if (when === "during the pause") {
+            await processStagedForgeDelivery(first.db, competing.id);
+            expect((await deliveries()).find(({ id }) => id === refusing.id)?.status).toBe(
+              "pending",
+            );
+            expect((await deliveries()).find(({ id }) => id === competing.id)).toMatchObject({
+              status: "settled",
+              decision: "created",
+            });
+          }
+        } finally {
+          resume.release();
+          expect(await observed).toEqual([{ status: "fulfilled", value: undefined }]);
+        }
+        const refused = must(
+          (await deliveries()).find(({ id }) => id === refusing.id),
+          "App settlement",
+        );
+        expect(refused).toMatchObject({ status: "settled", taskId: null });
+        if (when === "after the refusal") {
+          expect(refused).toMatchObject({ reason: "forge_automation_not_configured" });
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await processStagedForgeDelivery(first.db, competing.id);
+        } else {
+          expect([
+            "owner_unauthorized",
+            "forge_semantic_duplicate",
+            "forge_automation_not_configured",
+            "destination_access_revoked",
+          ]).toContain(refused.reason);
+        }
+
+        const winner = await assertCreated(b);
+        expect((await deliveries()).find(({ id }) => id === competing.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          taskId: winner.id,
+          selectedRevisionId: b.revisionId,
+        });
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { id: winner.id, projectId: "b" },
+        ]);
+        expect(await aliases()).toMatchObject([
+          { taskId: winner.id, actionResult: { receiptId: competing.receiptId } },
+        ]);
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: winner.id, canonicalDeliveryId: competing.id },
+        ]);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
     it("leaves pending staged work to the staged processor and stages no first-start demand", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
@@ -1848,6 +1936,111 @@ describePostgres("remote webhook transport", () => {
           .where(eq(integrationInbox.id, pending.inboxId)),
       ).toEqual([]);
     });
+
+    it.each(["edited", "deleted"] as const)(
+      "preserves an aged %s subject until its open staged original settles",
+      async (action) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        const a = await activate(row);
+        const originalBody = "@unc implement obsolete text";
+        const editedBody = "@unc implement amended text";
+        const original = comment(76, 602, originalBody);
+        expect((await signedNative("expiry-original", original)).status).toBe(200);
+        const pending = must((await deliveries())[0], "original delivery");
+        await processStagedForgeDelivery(first.db, pending.id, {
+          beforeCreateApplication: () => Promise.reject(new RoutingDeferred("runtime_offline")),
+        });
+        expect((await deliveries())[0]).toMatchObject({
+          status: "pending",
+          claimToken: null,
+          retryLastError: "deferred:runtime_offline",
+        });
+        expect(await first.db.select().from(tasks)).toEqual([]);
+
+        const changed = {
+          ...original,
+          action,
+          comment: {
+            id: 602,
+            body: action === "edited" ? editedBody : originalBody,
+            updated_at: "2026-10-20T10:01:00.000Z",
+            user: actor,
+          },
+          ...(action === "edited" ? { changes: { body: { from: originalBody } } } : {}),
+        };
+        expect((await signedDirect(a, "expiry-mutation", changed)).status).toBe(200);
+        const mutation = must(
+          (await deliveries()).find(({ id }) => id !== pending.id),
+          "mutation delivery",
+        );
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)?.status).toBe("settled");
+
+        const old = new Date(Date.now() - 3 * 24 * 60 * 60_000);
+        const [inbox] = await first.db
+          .update(integrationInbox)
+          .set({ createdAt: old })
+          .where(eq(integrationInbox.id, pending.inboxId))
+          .returning();
+        const subjectKey = must(inbox?.subjectKey, "signed original subject");
+        const receiptId = must(pending.receiptId, "original attempt receipt");
+        await first.db
+          .update(integrationReceipts)
+          .set({ createdAt: old })
+          .where(eq(integrationReceipts.id, receiptId));
+        const aged = await first.db
+          .update(integrationSubjects)
+          .set({ createdAt: old })
+          .where(eq(integrationSubjects.subjectKey, subjectKey))
+          .returning();
+        expect(aged).toMatchObject([{ taskId: null, tombstone: action === "deleted" }]);
+        const slot = must(aged[0], "winning staged subject");
+        if (action === "edited") expect(slot.winningContent?.text).toContain("amended text");
+
+        // An equally old slot with no related open delivery is still eligible for expiry.
+        await first.db.insert(integrationSubjects).values({
+          accountId,
+          provider: slot.provider,
+          connectionKey: slot.connectionKey,
+          subjectKey: "unrelated-expired-subject",
+          createdAt: old,
+        });
+        const expire = () =>
+          runTasklessExpiry(first.db, {
+            tables: ["integration_subjects", "integration_inbox", "integration_receipts"],
+          });
+        const sweep = await expire();
+        expect(sweep.byTable.integration_subjects).toBe(1);
+        expect(await first.db.select().from(integrationSubjects)).toEqual([slot]);
+        expect((await deliveries()).find(({ id }) => id === pending.id)).toMatchObject({
+          status: "pending",
+          receiptId,
+          claimToken: null,
+        });
+
+        await first.db
+          .update(integrationInboxDeliveries)
+          .set({ dueAt: new Date(0), retryNotBefore: null })
+          .where(eq(integrationInboxDeliveries.id, pending.id));
+        await processStagedForgeDelivery(first.db, pending.id);
+        expect((await deliveries()).find(({ id }) => id === pending.id)?.status).toBe("settled");
+        if (action === "edited") {
+          const task = await assertCreated(a);
+          expect(task.content).toContain("amended text");
+          expect(task.content).not.toContain("obsolete text");
+          expect(await first.db.select().from(tasks)).toHaveLength(1);
+          expect(await aliases()).toMatchObject([{ taskId: task.id, actionResult: { receiptId } }]);
+        } else {
+          expect(await first.db.select().from(tasks)).toEqual([]);
+          expect(await aliases()).toEqual([]);
+          await expire();
+          expect(await first.db.select().from(integrationSubjects)).toEqual([]);
+        }
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+        expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
 
     it("does not reopen, wake, or replace a terminal staged conversation owner", async () => {
       const row = await remote("a", "ra", "shared");
