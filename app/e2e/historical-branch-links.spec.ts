@@ -629,8 +629,8 @@ test.describe("historical branch links — desktop lifecycle", () => {
     );
     await expect.poll(() => posts.length - before).toBe(2);
     expect([...posts.slice(before)].sort((x, y) => x.path.localeCompare(y.path))).toEqual([
-      { path: RESOLVER, batched: false },
       { path: "task.gitFetch", batched: true },
+      { path: RESOLVER, batched: false },
     ]);
     expect(calls.at(-1)?.body).toEqual(
       superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),
