@@ -4172,6 +4172,7 @@ describePostgres("account Git PAT authority races", () => {
     "mailbox-revised",
     "mailbox-reconnected",
     "mailbox-working",
+    "mailbox-deleted-pending",
     "gitlab-unscoped",
     "unproved",
   ] as const;
@@ -4190,7 +4191,10 @@ describePostgres("account Git PAT authority races", () => {
       const provider = gitlab ? "gitlab" : "github";
       const f = await pinnedFixture(provider, { legacy: true });
       const loop = await f.activate();
-      const attemptId = scenario === "mailbox-working" ? null : (await f.attempt()).attemptId;
+      const attemptId =
+        scenario === "mailbox-working" || scenario === "mailbox-deleted-pending"
+          ? null
+          : (await f.attempt()).attemptId;
       const { db, projectId, taskId } = f;
       const head = await f.read();
       const { ciReaderAuthority, lockedCiTask } =
@@ -4325,6 +4329,20 @@ describePostgres("account Git PAT authority races", () => {
         return;
       }
       await release();
+      const removeTask = async () => {
+        await db.delete(tasks).where(eq(tasks.id, taskId));
+        expect(
+          await db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, delivery.id)),
+        ).toHaveLength(0);
+      };
+      if (scenario === "mailbox-deleted-pending") {
+        await removeTask();
+        await expect(migrate()).rejects.toThrow("Missing original delivery");
+        return;
+      }
       if (scenario === "mailbox-revised") await f.revise(loop.id);
       if (scenario === "mailbox-reconnected") {
         const [attached] = await db
@@ -4404,6 +4422,16 @@ describePostgres("account Git PAT authority races", () => {
       if (box) {
         expect(inputs[0]?.payload).toContain("accepted original body");
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
+        if (scenario === "mailbox-working") {
+          await removeTask();
+          await migrate();
+          await release();
+          await writer.query(
+            "update instance_settings set value=value-'completed' where key='git_release'",
+          );
+          await expect(migrate()).rejects.toThrow("Missing original delivery");
+          return;
+        }
         expect((await db.select().from(taskInputMailbox))[0]?.drainedAt).not.toBeNull();
       }
     },

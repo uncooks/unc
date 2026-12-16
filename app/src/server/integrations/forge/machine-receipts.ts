@@ -546,16 +546,22 @@ async function serve(db: AppDb, id: string, taskId: string) {
         })
         .where(eq(integrationReceipts.id, current.delivery.receiptId));
     }
-    if (evidence.recipients.every((t) => t.disposition !== "pending"))
+    if (evidence.recipients.every((t) => t.disposition !== "pending")) {
+      const decision = evidence.recipients.some((t) => t.inputId) ? "followup" : "ignored";
+      if (evidence.transfer) {
+        const { sealTransferredDelivery } = await import("./machine-transfer");
+        await sealTransferredDelivery(tx, input, current.delivery, decision);
+      }
       await tx
         .update(work)
         .set({
           status: "settled",
-          decision: evidence.recipients.some((t) => t.inputId) ? "followup" : "ignored",
+          decision,
           settledAt: await dueWorkTime(tx),
           dueAt: null,
         })
         .where(eq(work.id, id));
+    }
     await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
     return { post, event, served: r.disposition === "served" };
   });

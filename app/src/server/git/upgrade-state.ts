@@ -76,8 +76,33 @@ export const releaseReceipt = z.strictObject({
   machine: hash,
   holds: z.array(z.strictObject({ id: z.string(), git_upgrade: upgradeState })),
   clearance: hash,
+  completed: z.array(hash).optional(),
 });
 export type ReleaseReceipt = z.infer<typeof releaseReceipt>;
+
+// Bind a terminal disposition to this exact clearance and original transfer,
+// without retaining payloads, mailbox IDs or recipient identities.
+export function transferCompletion(
+  archive: ReleaseReceipt,
+  transfer: MachineReceipt["transfers"][number],
+  decision: "followup" | "ignored",
+) {
+  return hashTaskStatePayload({ clearance: archive.clearance, transfer, decision });
+}
+
+export function completedTransfers(archive: ReleaseReceipt, machine: MachineReceipt) {
+  const proofs = new Set(archive.completed);
+  const completed = new Map<string, "followup" | "ignored">();
+  for (const entry of machine.transfers) {
+    for (const disposition of ["followup", "ignored"] as const) {
+      if (proofs.delete(transferCompletion(archive, entry, disposition)))
+        completed.set(entry.id, disposition);
+    }
+  }
+  if (proofs.size || completed.size !== (archive.completed?.length ?? 0))
+    throw Error("Inconsistent transfer completion");
+  return completed;
+}
 
 export function holdDigest({ run, work, tasks, signing, observers, hook }: UpgradeState) {
   return hashTaskStatePayload({ run, work, tasks, signing, observers, hook });
@@ -146,6 +171,7 @@ export async function checkUpgrade(db: AppDbOrTx) {
         })
     )
       throw Error("Inconsistent Git release");
+    completedTransfers(archive, machine);
     rows = archive.holds;
   }
   if (

@@ -22,6 +22,8 @@ import { legacyOriginId, legacyPatId } from "@/server/git/legacy-authority";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import {
   checkUpgrade,
+  completedTransfers,
+  transferCompletion,
   machineReceipt,
   releaseReceipt,
   type MachineReceipt,
@@ -378,6 +380,39 @@ async function inventory(tx: Tx) {
     .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
 }
 
+/** Called only in the transaction settling the final original recipient. */
+export async function sealTransferredDelivery(
+  tx: Tx,
+  input: Input,
+  delivery: Delivery,
+  decision: "followup" | "ignored",
+) {
+  const [released] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_release"))
+    .for("update");
+  const release = releaseReceipt.parse(released?.value);
+  const [saved] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_machine"));
+  const machine = machineReceipt.parse(saved?.value);
+  const entry = machine.transfers.find((t) => t.id === delivery.id);
+  if (
+    !entry ||
+    entry.evidence !== evidence(input, delivery) ||
+    hash(machine) !== release.machine ||
+    completedTransfers(release, machine).has(delivery.id)
+  )
+    throw Error("Inconsistent original delivery");
+  const completed = [...(release.completed ?? []), transferCompletion(release, entry, decision)];
+  await tx
+    .update(instanceSettings)
+    .set({ value: releaseReceipt.parse({ ...release, completed }) })
+    .where(eq(instanceSettings.key, "git_release"));
+}
+
 async function verify(tx: Tx, b: UpgradeReceipt) {
   const [saved] = await tx
     .select()
@@ -387,11 +422,30 @@ async function verify(tx: Tx, b: UpgradeReceipt) {
   const machine = machineReceipt.parse(saved?.value);
   if (machine.run !== b.run || machine.database !== b.database || machine.baseline !== hash(b))
     throw Error("Wrong machine baseline");
+  const [released] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_release"));
+  const done = released
+    ? completedTransfers(releaseReceipt.parse(released.value), machine)
+    : new Map<string, string>();
   const remaining = new Map(machine.transfers.map((r) => [r.id, r.evidence]));
   for (const { d, i, box } of await scalarRows(tx)) {
     const marker = machineReceiptSchema.safeParse(i.accessTarget.frozen).data;
     if (marker?.transfer) {
       if (remaining.get(d.id) !== evidence(i, d)) throw Error("Inconsistent original delivery");
+      const pending = marker.recipients.filter((r) => r.disposition === "pending");
+      const disposition = done.get(d.id);
+      if (disposition) {
+        if (pending.length || d.status !== "settled" || d.decision !== disposition || box)
+          throw Error("Inconsistent completed transfer");
+      } else if (
+        !pending.length ||
+        d.status !== "pending" ||
+        pending.some((r) => r.mailboxId && (box?.id !== r.mailboxId || box.taskId !== r.taskId))
+      ) {
+        throw Error("Missing pending transfer evidence");
+      }
       remaining.delete(d.id);
     } else if (
       !marker &&
@@ -400,6 +454,7 @@ async function verify(tx: Tx, b: UpgradeReceipt) {
     )
       throw Error("Unmatched stopped delivery");
   }
+  for (const id of done.keys()) remaining.delete(id);
   if (remaining.size) throw Error("Missing original delivery");
   return machine;
 }
