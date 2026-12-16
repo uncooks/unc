@@ -1210,6 +1210,33 @@ impl RepoStore {
     /// Prove this checkout belongs to the exact resolved store and return its
     /// held descriptor. An absent pointer is never accepted on this path.
     pub fn verify_workspace(&self, store: &ResolvedRepo, path: &Path) -> io::Result<PinnedRoot> {
+        self.verify_registration(store, path)
+            .map(|(workspace, _)| workspace)
+    }
+
+    fn require_unlocked(registration: &PinnedRoot) -> io::Result<()> {
+        match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
+            Ok(_) => Err(invalid("Git worktree registration is locked")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn verify_removable_workspace(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<PinnedRoot> {
+        let (workspace, registration) = self.verify_registration(store, path)?;
+        Self::require_unlocked(&registration)?;
+        Ok(workspace)
+    }
+
+    fn verify_registration(
+        &self,
+        store: &ResolvedRepo,
+        path: &Path,
+    ) -> io::Result<(PinnedRoot, PinnedRoot)> {
         self.check_marker(&store.layout, &store.bare, &store.marker)?;
         if self.quarantine_marker(store.bucket())?.is_some() {
             return Err(invalid("Git store bucket is quarantined"));
@@ -1234,7 +1261,7 @@ impl RepoStore {
             return Err(invalid("workspace registration is not reciprocal"));
         }
         self.verify_linked_claim(&relative, &store.marker)?;
-        Ok(workspace)
+        Ok((workspace, registration))
     }
 
     /// Remove only the reciprocal registration for this absent workspace.
@@ -1252,7 +1279,7 @@ impl RepoStore {
             ));
         }
         let Some(regs) = optional_dir(&store.bare, Path::new("worktrees"))? else {
-            return Ok(());
+            return store.bare.sync_directory();
         };
         for entry in fs::read_dir(regs.descriptor_path())? {
             let name = entry?.file_name();
@@ -1260,15 +1287,12 @@ impl RepoStore {
             if self.registration_workspace(&store.layout, &registration)? != rel {
                 continue;
             }
-            match fs::symlink_metadata(registration.descriptor_path().join("locked")) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            Self::require_unlocked(&registration)?;
             let (device, inode) = registration.identity()?;
-            return regs.remove_dir_all_if_identity(Path::new(&name), device, inode);
+            regs.remove_dir_all_if_identity(Path::new(&name), device, inode)?;
         }
-        Ok(())
+        // Replay can observe the deletion before its parent was synced.
+        regs.sync_directory()
     }
 
     /// Take exact pre-unlink evidence while the original checkout and Git
@@ -1287,7 +1311,7 @@ impl RepoStore {
         if path_owner(&relative) != Some(agent_id) {
             return Err(invalid("pre-unlink owner does not name this workspace"));
         }
-        let pinned = self.verify_workspace(store, workspace)?;
+        let pinned = self.verify_removable_workspace(store, workspace)?;
         let proof = PartialUnlinkProof {
             version: 1,
             agent_id: agent_id.into(),
@@ -1389,7 +1413,7 @@ impl RepoStore {
             return Err(invalid("partial unlink workspace inode changed"));
         }
         if self.read_checkout_pointer(&workspace)?.is_some() {
-            self.verify_workspace(store, &expected)?;
+            self.verify_removable_workspace(store, &expected)?;
         }
         Ok(Some(workspace))
     }

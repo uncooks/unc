@@ -2209,6 +2209,15 @@ async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
         expected_execution_generation: Some(3),
         expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(3)),
     };
+    fs::write(path.join("notes"), "locked").unwrap();
+    git_output(&path, &["worktree", "lock", path.to_str().unwrap()]);
+    let locked = engine.handle_command(remove.clone()).await.unwrap_err();
+    assert!(
+        locked.to_string().contains("registration is locked"),
+        "{locked}"
+    );
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"locked");
+    git_output(&path, &["worktree", "unlock", path.to_str().unwrap()]);
     engine.handle_command(remove.clone()).await.unwrap();
     assert!(!path.exists());
     assert_eq!(

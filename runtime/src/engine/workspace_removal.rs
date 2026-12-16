@@ -117,7 +117,11 @@ pub(super) fn prepare_qualified_removal(
                 "RemoveWorktree workspace identity changed".into(),
             ));
         }
-    } else if store.verify_workspace(&resolved, &path)?.identity()? != workspace {
+    } else if store
+        .verify_removable_workspace(&resolved, &path)?
+        .identity()?
+        != workspace
+    {
         return Err(RuntimeError::Other(
             "RemoveWorktree workspace identity changed".into(),
         ));
@@ -311,7 +315,7 @@ impl RuntimeEngine {
                 || (!legacy && repo.bare().identity()? != (bare.target_device, bare.target_inode))
                 || roots
                     .repo_store
-                    .verify_workspace(&repo, &path)?
+                    .verify_removable_workspace(&repo, &path)?
                     .identity()?
                     != target
             {
@@ -440,7 +444,7 @@ pub(super) fn check_removal_owner(
         return Ok(());
     }
     if evidence.is_some() {
-        let pinned = store.verify_workspace(&resolved, &path)?;
+        let pinned = store.verify_removable_workspace(&resolved, &path)?;
         if Some(pinned.identity()?) != current {
             return Err(review::mismatch());
         }
@@ -624,7 +628,7 @@ pub(super) fn unlink_with_checkpoint(
         }
         None if current_workspace.is_none() => None,
         None => {
-            let workspace = store.verify_workspace(&resolved, &abs)?;
+            let workspace = store.verify_removable_workspace(&resolved, &abs)?;
             if Some(workspace.identity()?) != current_workspace {
                 return Err(RuntimeError::Other(
                     "worktree cleanup target replaced".into(),
@@ -647,9 +651,14 @@ pub(super) fn unlink_with_checkpoint(
             Some(workspace)
         }
     };
+    let parent = roots.worktrees.child(Path::new(bucket), false)?;
     if let Some(workspace) = workspace {
-        remove_pinned(&roots.worktrees, relative, workspace.identity()?)?;
+        let leaf = relative.file_name().ok_or_else(review::mismatch)?;
+        remove_pinned(&parent, Path::new(leaf), workspace.identity()?)?;
     }
+    // A replay seeing absence must also make that deletion durable
+    // before retiring any evidence on the independent outbox volume.
+    parent.sync_directory()?;
     // Revalidate the store after unlink and use its pinned descriptor. Never
     // invoke Git on a same-name repository installed during the removal.
     if (binding.is_some() || expected_bare.is_some())
