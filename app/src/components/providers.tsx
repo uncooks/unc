@@ -6,6 +6,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type { AppRouter } from "@/server/trpc/router";
 import { PERSIST_MAX_AGE } from "@/lib/client-cache/policy";
 import { repositoryAccessLedger } from "@/lib/repository-access-ledger";
+import { repositoryReadWitness } from "@/lib/repository-read-witness";
 import { ThemeProvider } from "@/components/theme-provider";
 import type { UiDarkMode } from "@/lib/ui-theme";
 import { TaskEntityCacheProvider } from "@/contexts/task-entity-cache";
@@ -81,9 +82,12 @@ export function Providers({
         },
       },
     });
-    // Repository access is adjudicated from every scoped read this cache
-    // runs, from the first one on. A server render keeps no ledger.
-    if (typeof window !== "undefined") repositoryAccessLedger(client);
+    // Repository access and read freshness are adjudicated from every read
+    // this cache runs, from the first one on. A server render keeps neither.
+    if (typeof window !== "undefined") {
+      repositoryAccessLedger(client);
+      repositoryReadWitness(client);
+    }
     return client;
   });
   useEffect(() => refetchTransportFailuresOnRecovery(queryClient), [queryClient]);

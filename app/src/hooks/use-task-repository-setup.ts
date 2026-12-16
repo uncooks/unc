@@ -1,9 +1,28 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { CancelledError, keepPreviousData } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  CancelledError,
+  useQueryClient,
+  type QueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { trpc } from "@/components/providers";
 import { readRepositorySignal, useRepositorySignal } from "@/lib/repository-signal-generation";
+import {
+  repositoryReadHash,
+  repositoryReadQueryKey,
+  repositoryReadWitness,
+} from "@/lib/repository-read-witness";
+import type { RepositorySetup } from "@/lib/task-repository-pair";
 
 /** A cancelled read is re-asked; a repeatedly cancelled one is an error. */
 const CANCELLED_READ_ATTEMPTS = 3;
@@ -11,27 +30,51 @@ const CANCELLED_READ_ATTEMPTS = 3;
 /**
  * A read that must reach the server: any request in flight started before
  * this call is cancelled first, and a cached answer is never reused.
+ *
+ * It counts only once the cache recorded a real answer for `queryKey` after
+ * it started. A read canceled by another caller resolves with the cached data
+ * and records none: it is asked again, joining the read in flight instead of
+ * canceling it, and fails as canceled once the attempts are spent.
  */
 export async function freshRead<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
   cancel: () => Promise<void>,
   read: () => Promise<T>,
 ): Promise<T> {
+  const witness = repositoryReadWitness(client);
+  const hash = repositoryReadHash(queryKey);
   await cancel();
+  const before = witness.successSeq(hash);
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await read();
+      const value = await read();
+      if (witness.successSeq(hash) > before) return value;
     } catch (error) {
-      if (!(error instanceof CancelledError) || attempt >= CANCELLED_READ_ATTEMPTS) throw error;
+      if (!(error instanceof CancelledError)) throw error;
     }
+    if (attempt >= CANCELLED_READ_ATTEMPTS) throw new CancelledError();
   }
+}
+
+interface ScopeState {
+  scope: string;
+  /** The last answer, shown unconfirmed while the setup is read again. */
+  lastAnswer: RepositorySetup | undefined;
+  failed: boolean;
+  errorAt: number;
+  dataAt: number;
 }
 
 /**
  * The task's repository setup and whether it is confirmed: loaded without
- * error, not behind the task card the page shows, and read after the last
- * repository signal for the project. An unconfirmed setup still renders, but
- * nothing scoped to it (branch checks, file trees, file links) is trusted.
- * Mount it once per task (key the caller by task).
+ * error, not behind the task card the page shows, and answered by a read
+ * asked after the last repository signal for the project. An unconfirmed
+ * setup still renders, but nothing scoped to it (branch checks, file trees,
+ * file links) is trusted.
+ *
+ * Its local state is scoped to the task, so a caller that is not keyed by
+ * task (the sidebar) never carries one task's answer or failure to another.
  */
 export function useTaskRepositorySetup(input: {
   projectId: string;
@@ -41,42 +84,39 @@ export function useTaskRepositorySetup(input: {
 }) {
   const { projectId, taskId, cardVersion } = input;
   const utils = trpc.useUtils();
+  const client = useQueryClient();
+  const witness = repositoryReadWitness(client);
   const key = useMemo(() => ({ projectId, taskId }), [projectId, taskId]);
-  // A realtime reset must not unmount an open editor: the last answer stays on
-  // screen, unconfirmed, until the new one arrives. Callers mount this hook
-  // per task, so the previous answer is always this task's.
-  const query = trpc.task.repositorySetup.useQuery(key, { placeholderData: keepPreviousData });
-  // A reset (reconnect, repository change) clears the cached answer while it
-  // is read again, and that read may fail: either way the last answer stays
-  // on screen, unconfirmed, until a read succeeds.
-  const lastAnswer = useRef(query.data);
-  if (query.data !== undefined) lastAnswer.current = query.data;
-  const data = query.data ?? lastAnswer.current;
-  const signal = useRepositorySignal(projectId);
-  // The signal generation the cached answer was read under. A mounted cache
-  // entry is current: every signal resets it. The ref is the same value for
-  // write paths that cannot wait for a render.
-  const [confirmedSignal, setConfirmedSignal] = useState(signal);
-  const confirmedRef = useRef(signal);
-  const confirmSignal = useCallback((asked: number) => {
-    if (asked <= confirmedRef.current) return;
-    confirmedRef.current = asked;
-    setConfirmedSignal((current) => Math.max(current, asked));
-  }, []);
-  const pendingSignal = useRef<{ signal: number; mark: number } | null>(null);
-  const dataUpdatedAt = query.dataUpdatedAt;
-  const fetching = query.fetchStatus === "fetching";
+  const scope = `${projectId}:${taskId}`;
+  const queryKey = useMemo(() => repositoryReadQueryKey("task.repositorySetup", key), [key]);
+  const hash = useMemo(() => repositoryReadHash(queryKey), [queryKey]);
+  const query = trpc.task.repositorySetup.useQuery(key, {
+    placeholderData: (previous: RepositorySetup | undefined, previousQuery) =>
+      previousQuery?.queryHash === hash ? previous : undefined,
+  });
 
   // A failed read, mounted or imperative, leaves the setup unverified until a
   // later read succeeds. A reset or a read still pending keeps it so: until
-  // then the pair on screen is held, and nothing writes it.
-  const verification = useRef({
-    failed: query.isError,
-    errorAt: query.errorUpdatedAt,
-    dataAt: query.dataUpdatedAt,
-  });
+  // then the pair on screen is held, and nothing writes it. A reset clears
+  // the cached answer while it is read again, and that read may fail: either
+  // way the last answer stays on screen, unconfirmed, until a read succeeds.
+  // Only the task shown now keeps a scope: another task starts afresh.
+  const [scopes] = useState(() => new Map<string, ScopeState>());
+  let seen = scopes.get(scope);
+  if (!seen) {
+    scopes.clear();
+    seen = {
+      scope,
+      lastAnswer: undefined,
+      failed: query.isError,
+      errorAt: query.errorUpdatedAt,
+      dataAt: query.dataUpdatedAt,
+    };
+    scopes.set(scope, seen);
+  }
+  if (query.data !== undefined && !query.isPlaceholderData) seen.lastAnswer = query.data;
+  const data = query.data ?? seen.lastAnswer;
   const [, setVerified] = useState(0);
-  const seen = verification.current;
   if (seen.errorAt !== query.errorUpdatedAt || seen.dataAt !== query.dataUpdatedAt) {
     const failedNow = seen.errorAt !== query.errorUpdatedAt && query.isError;
     const answeredNow =
@@ -90,22 +130,16 @@ export function useTaskRepositorySetup(input: {
     else if (failedNow) seen.failed = true;
   }
   const failed = seen.failed;
+  const fetching = query.fetchStatus === "fetching";
 
-  useEffect(() => {
-    if (signal <= confirmedSignal) return;
-    // A refetch cancels the request in flight, so the next answer to arrive
-    // was asked after this signal.
-    pendingSignal.current = { signal, mark: dataUpdatedAt };
-    void utils.task.repositorySetup.invalidate(key);
-    // Only a new signal starts this; answers are handled below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signal]);
-  useEffect(() => {
-    const pending = pendingSignal.current;
-    if (!pending || fetching || dataUpdatedAt <= pending.mark) return;
-    pendingSignal.current = null;
-    confirmSignal(pending.signal);
-  }, [dataUpdatedAt, fetching, confirmSignal]);
+  const signal = useRepositorySignal(projectId);
+  // The generation a real answer was asked under, for every consumer of the
+  // cache: the realtime reset refetches after a signal, this hook never does.
+  const confirmedGen = useSyncExternalStore(
+    witness.subscribe,
+    () => witness.confirmedGen(hash),
+    () => -1,
+  );
 
   const cardBehind = data !== undefined && cardVersion != null && cardVersion > data.cardChangeSeq;
   const liveCard = useRef(cardVersion);
@@ -117,12 +151,12 @@ export function useTaskRepositorySetup(input: {
     (cardChangeSeq: number) => liveCard.current != null && liveCard.current > cardChangeSeq,
     [],
   );
-  const requestedCard = useRef<number | null>(null);
   useEffect(() => {
-    if (!cardBehind || requestedCard.current === cardVersion) return;
-    requestedCard.current = cardVersion;
+    // One refetch per query and card revision, by the first consumer to see it.
+    if (!cardBehind || witness.requestedCard(hash) === cardVersion) return;
+    witness.requestCard(hash, projectId, cardVersion);
     void utils.task.repositorySetup.invalidate(key);
-  }, [cardBehind, cardVersion, key, utils]);
+  }, [cardBehind, cardVersion, hash, key, projectId, utils, witness]);
 
   // Read after the last repository signal, without error: the project's mode
   // and remotes are current. Confirmed also needs the task's own revision.
@@ -132,31 +166,37 @@ export function useTaskRepositorySetup(input: {
     !query.isPlaceholderData &&
     !query.isError &&
     !failed &&
-    confirmedSignal >= signal;
+    confirmedGen >= signal;
   const confirmed = current && !cardBehind;
   // Held: the setup on screen is unverified, or was read before the latest
   // repository signal, from the signal itself on (the cache may still hold
   // the older answer for a moment).
-  const held = failed || (data !== undefined && confirmedSignal < signal);
+  const held = failed || (data !== undefined && confirmedGen < signal);
 
   /** Read the setup from the server now, for a write or for Go. */
   const fetchFresh = useCallback(async () => {
-    const asked = readRepositorySignal(projectId);
+    const latch = (failedNow: boolean) => {
+      // A read finishing after the caller moved to another task says nothing
+      // about the task shown now.
+      const asked = scopes.get(scope);
+      if (!asked) return;
+      asked.failed = failedNow;
+      setVerified((count) => count + 1);
+    };
     try {
       const setup = await freshRead(
+        client,
+        queryKey,
         () => utils.task.repositorySetup.cancel(key),
         () => utils.task.repositorySetup.fetch(key, { staleTime: 0 }),
       );
-      verification.current.failed = false;
-      confirmSignal(asked);
-      setVerified((count) => count + 1);
+      latch(false);
       return setup;
     } catch (error) {
-      verification.current.failed = true;
-      setVerified((count) => count + 1);
+      latch(true);
       throw error;
     }
-  }, [key, utils, projectId, confirmSignal]);
+  }, [client, key, queryKey, scope, scopes, utils, setVerified]);
   /** Read the setup again after a failure; true once a read succeeded. */
   const retry = useCallback(
     () =>
@@ -168,8 +208,10 @@ export function useTaskRepositorySetup(input: {
   );
   /** Whether the setup is held now, before a render shows it. */
   const isHeld = useCallback(
-    () => verification.current.failed || readRepositorySignal(projectId) > confirmedRef.current,
-    [projectId],
+    () =>
+      scopes.get(scope)?.failed === true ||
+      readRepositorySignal(projectId) > witness.confirmedGen(hash),
+    [hash, projectId, scope, scopes, witness],
   );
   const readSignal = useCallback(() => readRepositorySignal(projectId), [projectId]);
   /** The setup in the cache now, which a render may not show yet. */

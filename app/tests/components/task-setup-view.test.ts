@@ -144,8 +144,8 @@ vi.mock("@/components/providers", () => {
           snapshot: { invalidate, getData: () => queryClient.getQueryData(snapshotKey) },
           taskMetaSlice: { invalidate, getData: () => queryClient.getQueryData(metaKey) },
           repositorySetup: {
-            fetch: () => fakes.fetchSetup(),
-            cancel: () => Promise.resolve(),
+            fetch: () => readSetup(),
+            cancel: () => queryClient.cancelQueries({ queryKey: setupKey, exact: true }),
             invalidate: () => readSetupAgain(),
             getData: () => repo.cached,
           },
@@ -280,6 +280,7 @@ import {
   type RepositorySetup,
 } from "@/lib/task-repository-pair";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
+import { repositoryReadWitness } from "@/lib/repository-read-witness";
 import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
@@ -292,6 +293,28 @@ const queryClient = new QueryClient({
 });
 // As the app's providers do: every scoped read is seen from the first one.
 repositoryAccessLedger(queryClient);
+repositoryReadWitness(queryClient);
+const setupKey = [["task", "repositorySetup"], { input: scope, type: "query" }];
+/**
+ * A setup read through the query cache: it joins a read in flight, and a
+ * cancel resolves it with the cached answer. The mounted setup query shows
+ * `repo.cached`.
+ */
+function readSetup() {
+  return queryClient.query({ queryKey: setupKey, queryFn: () => fakes.fetchSetup(), staleTime: 0 });
+}
+/** The mounted setup query answered `repo.cached` just now. */
+function confirmSetupNow() {
+  queryClient.setQueryData(setupKey, repo.cached);
+  const cache = queryClient.getQueryCache();
+  const query = cache.build(queryClient, { queryKey: setupKey });
+  cache.notify({ type: "updated", query, action: { type: "fetch" } });
+  cache.notify({
+    type: "updated",
+    query,
+    action: { type: "success", data: repo.cached, manual: false },
+  });
+}
 /** The query key tRPC gives a scoped repository read. */
 function readKey(procedure: "checkBranchExists" | "listRepoFiles", input: object) {
   return [["project", procedure], { input, type: "query" }];
@@ -479,7 +502,7 @@ function serveSetup() {
   return Promise.resolve(repo.cached);
 }
 function readSetupAgain() {
-  return fakes.fetchSetup().then(
+  return readSetup().then(
     () => undefined,
     () => undefined,
   );
@@ -493,6 +516,12 @@ function failSetupRead() {
 function recoverSetupRead() {
   repo.failed = false;
   repo.updatedAt += 1;
+  confirmSetupNow();
+}
+/** A repository signal, and the realtime reset reading the mounted setup again. */
+function signalRepository() {
+  bumpRepositorySignal(scope.projectId);
+  return readSetupAgain();
 }
 function rpcError(code: string, message = code) {
   return Object.assign(new Error(message), { data: { code } });
@@ -533,6 +562,7 @@ beforeEach(() => {
     "r-another:release/next",
   ]);
   fakes.fetchSetup.mockImplementation(serveSetup);
+  confirmSetupNow();
   fakes.checkBranch.mockImplementation((input: BranchCheckInput) =>
     input.scope && input.scope.expectedCardChangeSeq !== repo.server.cardChangeSeq
       ? Promise.reject(rpcError("CONFLICT"))
@@ -1719,6 +1749,7 @@ describe("repository pair in a project with remotes", () => {
   function serveRepository(setup: RepositorySetup) {
     repo.server = setup;
     repo.cached = setup;
+    confirmSetupNow();
     const legacyUpdate = fakes.update.getMockImplementation();
     fakes.update.mockImplementation(
       (input: {
@@ -2611,6 +2642,56 @@ describe("repository pair in a project with remotes", () => {
   });
 
   it.each([
+    ["answers", true],
+    ["fails", false],
+  ] as const)(
+    "keeps the unverified line and hold through a setup Retry canceled by Go whose read %s",
+    async (_shape, answers) => {
+      serveRepository(convertedSetup);
+      const ui = pairUi();
+      await ui.settle();
+      failSetupRead();
+      await ui.settle();
+      expect(ui.retry("setup")).toMatchObject({ pending: false });
+      const retryRead = Promise.withResolvers<undefined>();
+      const goRead = Promise.withResolvers<undefined>();
+      fakes.fetchSetup
+        .mockImplementationOnce(async () => {
+          await retryRead.promise;
+          return serveSetup();
+        })
+        .mockImplementationOnce(async () => {
+          await goRead.promise;
+          if (!answers) throw rpcError("INTERNAL_SERVER_ERROR");
+          return serveSetup();
+        });
+      const retrying = ui.pressRetry("setup");
+      await ui.advance();
+      // Go's read cancels the Retry's, which resolves with the cached setup:
+      // no answer, so the Retry joins Go's read instead.
+      ui.go();
+      await ui.advance();
+      retryRead.resolve(undefined);
+      await ui.advance();
+      expect(ui.retry("setup")).toMatchObject({ pending: true });
+      expect(ui.pair()).toMatchObject({ held: true });
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      goRead.resolve(undefined);
+      await retrying;
+      await ui.settle();
+      if (answers) {
+        expect(ui.retry("setup")).toBeNull();
+        expect(ui.pair()).toMatchObject({ held: false });
+      } else {
+        expect(ui.retry("setup")).toMatchObject({ pending: false });
+        expect(ui.pair()).toMatchObject({ held: true });
+        expect(fakes.update).not.toHaveBeenCalled();
+        expect(fakes.enqueue).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
     ["a reset setup", true],
     ["a kept setup", false],
   ])(
@@ -2781,7 +2862,7 @@ describe("repository pair in a project with remotes", () => {
       };
       if (typedFirst) await type();
       // The cache keeps the setup read before the signal; nothing failed.
-      bumpRepositorySignal(scope.projectId);
+      void signalRepository();
       repo.fetching = !typedFirst;
       if (!typedFirst) await type();
       await ui.settle();
@@ -2887,7 +2968,7 @@ describe("repository pair in a project with remotes", () => {
     const refused = () => rpcError("FORBIDDEN", "No access");
     /** A repository signal, and the reset of repository reads that follows it. */
     const signal = () => {
-      bumpRepositorySignal(scope.projectId);
+      void signalRepository();
       return queryClient.resetQueries({ queryKey: [["project"]] });
     };
 
@@ -3069,6 +3150,47 @@ describe("repository pair in a project with remotes", () => {
             'Branch "main" does not exist on another.',
           );
         }
+      },
+    );
+
+    it.each([
+      [
+        "a missing branch",
+        { ...answer, exists: false },
+        'Branch "main" does not exist on another.',
+      ],
+      ["the signing rule", null, signedCommitsBaseMessage("main")],
+    ] as const)(
+      "starts nothing on Go's check canceled by a check Retry; Retry's %s decides",
+      async (_shape, retried, stop) => {
+        const ui = pairUi();
+        await ui.settle();
+        // A cached positive answer, then a recoverable failure: line and Retry.
+        await heldRead("checkBranchExists", checkInput).fail(
+          "TIMEOUT",
+          "The provider did not answer",
+        );
+        await ui.settle();
+        expect(ui.retry("check")).toMatchObject({ pending: false });
+        const goRead = Promise.withResolvers<object>();
+        const retryRead = Promise.withResolvers<object>();
+        fakes.checkBranch
+          .mockImplementationOnce(() => goRead.promise)
+          .mockImplementationOnce(() => retryRead.promise);
+        ui.go();
+        await ui.advance();
+        // The check Retry cancels Go's read, which resolves with the cached
+        // positive answer: no answer was read, so Go asks again.
+        const retrying = ui.pressRetry("check");
+        await ui.advance();
+        expect(fakes.enqueue).not.toHaveBeenCalled();
+        if (retried) retryRead.resolve(retried);
+        else retryRead.reject(rpcError("BAD_REQUEST", stop));
+        goRead.resolve(answer);
+        await retrying;
+        await ui.settle();
+        expect(fakes.enqueue).not.toHaveBeenCalled();
+        expect(fakes.errorToast).toHaveBeenCalledWith(stop);
       },
     );
 

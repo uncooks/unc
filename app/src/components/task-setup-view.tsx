@@ -123,6 +123,7 @@ import { useFileDrop } from "@/hooks/use-file-drop";
 import { useTaskCommand } from "@/hooks/use-task-command";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 import { freshRead, useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
+import { repositoryReadQueryKey } from "@/lib/repository-read-witness";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   repositoryAccessKey,
@@ -1643,6 +1644,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     if (autoRechecked.current === readPairKey) return;
     autoRechecked.current = readPairKey;
     void freshRead(
+      queryClient,
+      repositoryReadQueryKey("project.checkBranchExists", checkInput),
       () => checkUtils.cancel(checkInput),
       () => checkUtils.fetch(checkInput, { staleTime: 0 }),
     ).catch(() => undefined);
@@ -2282,6 +2285,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       // revision, which reads the setup again instead. A failure or a refusal
       // keeps it, whatever an older answer still grants.
       const settled = await freshRead(
+        queryClient,
+        repositoryReadQueryKey("project.checkBranchExists", input),
         () => checkUtils.cancel(input),
         () => checkUtils.fetch(input, { staleTime: 0 }),
       ).then(
@@ -2620,6 +2625,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     let outcome: Awaited<ReturnType<typeof utils.project.checkBranchExists.fetch>> | Error;
     try {
       outcome = await freshRead(
+        queryClient,
+        repositoryReadQueryKey("project.checkBranchExists", input),
         () => utils.project.checkBranchExists.cancel(input),
         () => utils.project.checkBranchExists.fetch(input, { staleTime: 0 }),
       );
