@@ -29,7 +29,10 @@ export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async 
       !(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" }))
     )
       throw new CoverageChangedError();
-    const remote = await createRemoteProvider(db, ref, frozen.anchor, options);
+    const remote = await createRemoteProvider(db, ref, frozen.anchor, {
+      ...options,
+      branchIndependent: true,
+    });
     const bound = async <T>(run: () => Promise<T>): Promise<T> => {
       try {
         if (!(await revalidateForgeRemoteAuthority(db, frozen, { activation: "epoch" })))

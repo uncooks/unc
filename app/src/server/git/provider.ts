@@ -1968,6 +1968,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               "read",
               {
                 branchIndependent:
+                  forgeCommand !== null ||
                   (op.type === "checkBranch" && !setupActor?.branchEdit) ||
                   (anchor.remoteId !== null && op.type === "branch_rules")
                     ? true
@@ -1976,7 +1977,9 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               },
             );
             if (forgeCommand && anchor.kind !== "github_app") {
-              const { envelope } = await currentRemoteSelection(tx, anchor);
+              const { envelope } = await currentRemoteSelection(tx, anchor, {
+                branchIndependent: true,
+              });
               if (!isDeepStrictEqual(forgeCommand.token, envelope))
                 throw new CoverageChangedError();
             }

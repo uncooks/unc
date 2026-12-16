@@ -190,6 +190,7 @@ function provider(
   options?:
     | {
         kind: "forge";
+        branchIndependent?: true;
         readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
       }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
@@ -247,7 +248,9 @@ function provider(
               db,
               anchor,
               { op, operation, fresh, actor: null, mintFence },
-              selected ? { branchIndependent: true } : undefined,
+              selected || (options?.kind === "forge" && options.branchIndependent)
+                ? branchIndependent
+                : undefined,
             ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
@@ -283,7 +286,7 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
-  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal">,
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { branchIndependent?: true },
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -308,8 +311,13 @@ export async function createRemoteProvider(
       expectedAnchor.purpose !== "automation"
     )
       throw new CoverageChangedError();
-    await currentRemoteSelection(db, expectedAnchor);
-    return provider(db, expectedAnchor, undefined, { kind: "forge", readOptions: options });
+    const { branchIndependent, ...readOptions } = options ?? {};
+    await currentRemoteSelection(db, expectedAnchor, { branchIndependent });
+    return provider(db, expectedAnchor, undefined, {
+      kind: "forge",
+      branchIndependent,
+      readOptions,
+    });
   }
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor, undefined, { kind: "forge", readOptions: options });

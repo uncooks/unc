@@ -842,39 +842,41 @@ describePostgres("remote webhook transport", () => {
         const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
         const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
         const value =
-          op.type === "verifyGitPatRepository"
-            ? {
-                gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                  ? "gitlab"
-                  : "github",
-                repoId,
-                repoUrl: command.repoUrl,
-                owner: { userId: String(actor.id), login: actor.login, email: null },
-                expiresAt: null,
-                membershipExpiresAt: null,
-              }
-            : op.type === "getMemberAccessLevel"
-              ? { accessLevel: 40 }
-              : op.type === "getCollaboratorPermission"
-                ? {
-                    permission: "write",
-                    userId: String(actor.id),
-                  }
-                : op.type === "getPullRequestTarget"
+          op.type === "checkBranch"
+            ? { exists: true }
+            : op.type === "verifyGitPatRepository"
+              ? {
+                  gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                    ? "gitlab"
+                    : "github",
+                  repoId,
+                  repoUrl: command.repoUrl,
+                  owner: { userId: String(actor.id), login: actor.login, email: null },
+                  expiresAt: null,
+                  membershipExpiresAt: null,
+                }
+              : op.type === "getMemberAccessLevel"
+                ? { accessLevel: 40 }
+                : op.type === "getCollaboratorPermission"
                   ? {
-                      id: "987",
-                      number: op.number,
-                      state: "open",
-                      webUrl: `${command.repoUrl}/pull/${op.number}`,
-                      mergeable: true,
-                      targetBranch: baseBranch,
-                      headBranch,
-                      headSha: readHeadSha,
-                      headRepository: { id: readRepoId, fullPath },
-                      mergeCommitSha: null,
-                      mergedAt: null,
+                      permission: "write",
+                      userId: String(actor.id),
                     }
-                  : null;
+                  : op.type === "getPullRequestTarget"
+                    ? {
+                        id: "987",
+                        number: op.number,
+                        state: "open",
+                        webUrl: `${command.repoUrl}/pull/${op.number}`,
+                        mergeable: true,
+                        targetBranch: baseBranch,
+                        headBranch,
+                        headSha: readHeadSha,
+                        headRepository: { id: readRepoId, fullPath },
+                        mergeCommitSha: null,
+                        mergedAt: null,
+                      }
+                    : null;
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
@@ -901,7 +903,11 @@ describePostgres("remote webhook transport", () => {
             availableAdapters: [
               { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
             ],
-            capabilities: ["repository-bound-reads-v1"],
+            capabilities: [
+              "repository-bound-reads-v1",
+              "repository-bound-branches-v1",
+              "settings-branch-proof-v1",
+            ],
           }),
         ),
       );
@@ -2174,6 +2180,155 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toMatchObject([{ taskId: task.id }]);
     });
 
+    function settingsCaller() {
+      const createdAt = now();
+      return projectRemotesRouter.createCaller({
+        db: first.db,
+        session: {
+          session: {
+            id: "settings",
+            userId,
+            expiresAt: new Date(createdAt.getTime() + 86400000),
+            token: "test",
+            createdAt,
+            updatedAt: createdAt,
+            activeOrganizationId: accountId,
+          },
+          user: {
+            id: userId,
+            name: userId,
+            email: "forge-writer@example.test",
+            emailVerified: true,
+            image: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        },
+      });
+    }
+
+    async function saveBranch({ projectId, remoteId }: Remote["target"], defaultBranch: string) {
+      const admin = settingsCaller();
+      const { version } = await admin.get({ accountId, projectId });
+      await admin.updateBranch({ accountId, projectId, remoteId, version, defaultBranch });
+      expect(
+        operations.some(
+          ({ op }) =>
+            op.type === "checkBranch" &&
+            op.branch === defaultBranch &&
+            op.expectedRepositoryId === repoId,
+        ),
+      ).toBe(true);
+      const { anchor } = await requireRemoteSelection(first.db, { accountId, projectId, remoteId });
+      expect(anchor.defaultBranch).toBe(defaultBranch);
+    }
+
+    it.each(["receipt", "inbox"] as const)(
+      "keeps a signed PR's frozen destination and base across verified branch saves after %s binding",
+      async (boundary) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const source = await activate(ra, "pr.updated");
+        const destination = await activate(rb, "pr.updated");
+        await first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          await setForgeRepositoryDefaultProject(
+            tx,
+            source.connection,
+            { origin, id: repoId },
+            "b",
+          );
+        });
+        const id = "pr-branch";
+        const payload = pullRequest();
+        const send = () => signedDirect(source, id, payload, "pull_request");
+        if (boundary === "receipt") {
+          await failAfterInboxInsert(async () => {
+            expect((await send()).status).toBe(500);
+          });
+          expect(await deliveries()).toEqual([]);
+        } else {
+          expect((await send()).status).toBe(200);
+          expect(await deliveries()).toMatchObject([{ status: "pending", createProjectId: "b" }]);
+        }
+        await saveBranch(source.target, "next-a");
+        await saveBranch(destination.target, "next-b");
+        if (boundary === "receipt") await recover(id);
+        const attempt = must((await deliveries())[0], "admitted PR");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, attempt.inboxId));
+        const frozen = forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen);
+        expect(frozen.authority.anchor.defaultBranch).toBe("trunk-a");
+        expect(
+          frozen.routing.destinations.find((d) => d.anchor.projectId === "b")?.anchor.defaultBranch,
+        ).toBe("trunk-b");
+        await processPending();
+        const task = await assertCreated(destination);
+        expect(task).toMatchObject({
+          baseBranch,
+          codeTarget: { branch: headBranch, baseBranch, initialHeadSha: headSha },
+        });
+        expect(await (await send()).json()).toEqual({ status: "duplicate" });
+        await processPending();
+        expect(await deliveries()).toMatchObject([{ decision: "created", taskId: task.id }]);
+        expect(await first.db.$count(tasks)).toBe(1);
+        expect(await first.db.$count(taskInputMailbox)).toBe(0);
+      },
+    );
+
+    it("keeps a pinned PAT comment on its task across verified branch saves and replay", async () => {
+      const { b, taskId, revisionId } = await preparePinnedPrOwner("comment.created", headSha);
+      const payload = prComment(700, "@unc implement this follow-up");
+      const send = () => signedDirect(b, "pinned-comment", payload);
+      expect((await send()).status).toBe(200);
+      await saveBranch(b.target, "next-b");
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      await processPending();
+      await assertPinnedPrFollowUp(taskId, revisionId, "this follow-up");
+    });
+
+    it("preserves the launch base and staged text for an accepted comment across verified branch saves", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      const body = "@unc b implement original";
+      const raw = comment(52, 501, body);
+      const original = await directAttempt(a, "second", raw);
+      const change = {
+        ...raw,
+        action: "edited",
+        changes: { body: { from: body } },
+        comment: {
+          id: 501,
+          body: "@unc b implement revised",
+          updated_at: "2026-10-20T10:01:00.000Z",
+          user: actor,
+        },
+      };
+      const edit = await directAttempt(a, "edit", change);
+      await saveBranch(a.target, "next-a");
+      await saveBranch(b.target, "next-b");
+      await settleDestinationCopy(edit.id, first.db, "followup", "staged_awaiting_original");
+      await settleDestinationCopy(original.id, first.db, "created", null);
+      expect(await assertCreated(b)).toMatchObject({
+        baseBranch: "trunk-b",
+        content: change.comment.body,
+      });
+      expect((await signedDirect(a, "edit", change)).status).toBe(200);
+      expect((await signedDirect(a, "second", raw)).status).toBe(200);
+      await processPending();
+      expect(await deliveries()).toHaveLength(2);
+      expect(await first.db.$count(tasks)).toBe(1);
+      expect(await first.db.$count(taskInputMailbox)).toBe(0);
+    });
+
     it("retries a rolled-back signed PR against the frozen revision and head after switching Git default", async () => {
       const row = await remote("a", "ra", "shared");
       const rb = await remote("b", "rb", "shared");
@@ -2862,30 +3017,7 @@ describePostgres("remote webhook transport", () => {
           webhookEventsVersion: 0,
         })
         .where(eq(projectGitRemotes.id, remoteId));
-      const createdAt = now();
-      const admin = projectRemotesRouter.createCaller({
-        db: first.db,
-        session: {
-          session: {
-            id: "settings",
-            userId,
-            expiresAt: new Date(createdAt.getTime() + 86400000),
-            token: "test",
-            createdAt,
-            updatedAt: createdAt,
-            activeOrganizationId: accountId,
-          },
-          user: {
-            id: userId,
-            name: userId,
-            email: "forge-writer@example.test",
-            emailVerified: true,
-            image: null,
-            createdAt,
-            updatedAt: createdAt,
-          },
-        },
-      });
+      const admin = settingsCaller();
       const { version } = await admin.get({ accountId, projectId });
       expect(
         (await admin.remove({ accountId, projectId, remoteId, version })).retirement,

@@ -151,6 +151,7 @@ export async function prepareForgeRemoteAuthority(
   db: AppDbOrTx,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
+  options?: { branchIndependent: true },
 ): Promise<ForgeRemoteAuthority | null> {
   if (
     expectedAnchor &&
@@ -162,9 +163,9 @@ export async function prepareForgeRemoteAuthority(
     return null;
   try {
     const { anchor } = expectedAnchor
-      ? await currentRemoteSelection(db, expectedAnchor)
+      ? await currentRemoteSelection(db, expectedAnchor, options)
       : await requireRemoteSelection(db, ref, "automation");
-    return await snapshotForgeRemote(db, ref, anchor);
+    return await snapshotForgeRemote(db, ref, anchor, options);
   } catch (error) {
     if (error instanceof CoverageChangedError) return null;
     throw error;
@@ -181,6 +182,7 @@ async function snapshotForgeRemote(
   db: AppDbOrTx,
   ref: RemoteRef,
   anchor: RemoteAnchor,
+  options?: { branchIndependent: true },
 ): Promise<ForgeRemoteAuthority | null> {
   const row = await readForgeRemote(db, ref);
   if (!row) return null;
@@ -189,7 +191,7 @@ async function snapshotForgeRemote(
     !repository ||
     anchor.provider !== row.provider ||
     anchor.repoUrl !== row.repoUrl ||
-    anchor.defaultBranch !== row.defaultBranch ||
+    (!options?.branchIndependent && anchor.defaultBranch !== row.defaultBranch) ||
     anchor.forgeRepoId !== repository.id
   )
     return null;
@@ -243,7 +245,10 @@ export async function revalidateForgeRemoteAuthority(
   options: AuthorityOptions = {},
 ): Promise<boolean> {
   const ref = forgeRemoteRef(frozen);
-  const fresh = await prepareForgeRemoteAuthority(db, ref, frozen.anchor);
+  // The admitted default is launch metadata, not part of the credential identity.
+  const fresh = await prepareForgeRemoteAuthority(db, ref, frozen.anchor, {
+    branchIndependent: true,
+  });
   if (
     !fresh ||
     fresh.accountId !== frozen.accountId ||
