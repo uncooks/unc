@@ -2,6 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
+import { readBoundedRequestBody } from "@/server/api/bounded-body";
 import { forgeOAuthFetchOptions } from "@/server/auth/forge-oauth-endpoints";
 import { fencedSend, type SendFence, type PublicFetchOptions } from "@/server/network/public-fetch";
 import type { GithubAppCredentials } from "./config";
@@ -34,13 +35,27 @@ export class GithubAppNotConfiguredError extends Error {
   }
 }
 
+// Match the runtime's secondary-limit signal without retaining provider text.
+async function secondaryLimit(response: Response): Promise<boolean> {
+  try {
+    const body = await readBoundedRequestBody(response, {
+      maxBytes: 16 * 1024,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    const result = z.object({ message: z.string() }).safeParse(JSON.parse(body));
+    return result.success && /secondary rate limit/i.test(result.data.message);
+  } catch {
+    return false;
+  }
+}
+
 // Only retain the wait duration, never the response headers or body.
-function throttleDelay(response: Response, now: number): number | null {
+async function throttleDelay(response: Response, now: number): Promise<number | null> {
   const { status, headers } = response;
   if (status !== 403 && status !== 429) return null;
   const exhausted = headers.get("x-ratelimit-remaining") === "0";
   const retry = headers.get("retry-after");
-  if (status === 403 && !exhausted && !retry) return null;
+  if (status === 403 && !exhausted && !retry && !(await secondaryLimit(response))) return null;
   const date = Date.parse(headers.get("date") ?? "");
   const base = Number.isFinite(date) ? date : now;
   const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1000 - base : 0;
@@ -273,8 +288,9 @@ export class GithubAppClient {
       }
     }
     if (!response.ok) {
-      await response.body?.cancel();
-      throw new GithubAppApiError(operation, response.status, throttleDelay(response, this.now()));
+      const retryAfterMs = await throttleDelay(response, this.now());
+      if (!response.bodyUsed) await response.body?.cancel();
+      throw new GithubAppApiError(operation, response.status, retryAfterMs);
     }
     const text = await response.text();
     if (Buffer.byteLength(text) > GITHUB_APP_MAX_BODY_BYTES) {

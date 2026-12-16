@@ -390,6 +390,8 @@ async function verifyOne(
   const { input, scope, at } = claim;
   const result = await withMaintenanceRead(scope, () => observe(db, input, scope, start, at)).catch(
     (error: Error): Outcome => {
+      if (error instanceof GitProviderError && error.errorClass === "rate_limited")
+        return { status: "retry", retryAfterMs: 60_000 };
       if (error instanceof GithubAppApiError && error.retryAfterMs !== null)
         return { status: "retry", retryAfterMs: error.retryAfterMs };
       return {

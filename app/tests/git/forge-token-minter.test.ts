@@ -352,6 +352,33 @@ describe("InAppForgeTokenMinter", () => {
     });
   });
 
+  it("recognizes a message-only secondary limit without exposing provider text", async () => {
+    const message = "You have exceeded a secondary rate limit. private details";
+    const forbidden = (payload: object) => () =>
+      Response.json(payload, {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "15" },
+      });
+    const { minter } = minterWith([
+      forbidden({ message: "Resource not accessible", other: message }),
+      forbidden({ message: message.repeat(1000) }),
+      forbidden({ message }),
+      tokenResponse,
+    ]);
+    for (const retryAfterMs of [null, null, 60_000]) {
+      const error = await minter.mintInstallationToken(7).catch((e: Error) => e);
+      expect(error).toMatchObject({
+        status: 403,
+        retryAfterMs,
+        message: "GitHub installation token failed with HTTP 403",
+      });
+      expect(JSON.stringify(error)).not.toContain("private details");
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
   it("does not retry a 401 without skew and never leaks the token in errors", async () => {
     const { minter, calls } = minterWith([
       () => new Response("{}", { status: 401, headers: { date: new Date(NOW_MS).toUTCString() } }),

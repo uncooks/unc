@@ -3,6 +3,7 @@ import { gitTokenBinding, gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GitProviderRateLimitedError } from "@/server/git/errors";
 import { GithubAppApiError } from "@/server/git/github-app/client";
 import { observerClock } from "@/server/git/observer-inventory";
 import { checkUpgrade } from "@/server/git/upgrade-state";
@@ -681,12 +682,15 @@ describePostgres("migration runner", () => {
           repositorySelection: "selected",
         };
       });
-      const appRead = vi.spyOn(RuntimeGitProvider.prototype, "verifySavedApp").mockResolvedValue({
-        gitProvider: "github",
-        repoUrl: "https://github.com/team/app",
-        repoId: "42",
-        defaultBranch: "main",
-      });
+      const appRead = vi
+        .spyOn(RuntimeGitProvider.prototype, "verifySavedApp")
+        .mockRejectedValueOnce(new GitProviderRateLimitedError("throttled", 403))
+        .mockResolvedValue({
+          gitProvider: "github",
+          repoUrl: "https://github.com/team/app",
+          repoId: "42",
+          defaultBranch: "main",
+        });
       const botRead = vi
         .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
         .mockResolvedValue({
@@ -705,12 +709,25 @@ describePostgres("migration runner", () => {
       await verifyUpgradeConnections(db);
       expect(appMints).toEqual([source]);
       expect(appRead).not.toHaveBeenCalled();
-      await client.query(
-        "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id='app'",
-      );
+      const expireWait = () =>
+        client.query(
+          "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id='app'",
+        );
+      await expireWait();
+      const beforeRead = await db.transaction(observerClock);
+      await verifyUpgradeConnections(db);
+      const limitedRead = await readApp();
+      expect(limitedRead).toMatchObject({ status: "retry", source });
+      expect(limitedRead?.until).toBeGreaterThanOrEqual(beforeRead + 60_000);
+      expect(limitedRead?.mint).toBeUndefined();
+      expect(limitedRead?.attempt).toBeUndefined();
+      await verifyUpgradeConnections(db);
+      expect(appMints).toEqual([source, source]);
+      expect(appRead.mock.calls).toEqual([["42"]]);
+      await expireWait();
       await verifyUpgradeConnections(db);
       const states = await db.select().from(projects).orderBy(projects.id);
-      expect(appMints).toEqual([source, source]);
+      expect(appMints).toEqual([source, source, source]);
       expect(states[0]?.gitUpgrade?.source?.id).toBe(source?.id);
       expect(states.map((r) => [r.id, r.gitUpgrade?.status])).toEqual([
         ["app", "verified"],
@@ -725,7 +742,7 @@ describePostgres("migration runner", () => {
       expect(states[1]?.webhookBotDenied).toMatchObject({
         integrationId: "bot-901-gitlab.example",
       });
-      expect(appRead).toHaveBeenCalledTimes(1);
+      expect(appRead.mock.calls).toEqual([["42"], ["42"]]);
       expect(botRead).toHaveBeenCalledTimes(1);
       expect(await shared()).toEqual(before);
       expect((await client.query("select * from github_app_installation_reconciles")).rows).toEqual(
