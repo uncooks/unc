@@ -1128,13 +1128,21 @@ export async function joinInvalidationWitness(
       stop.executionGeneration === witness.executionGeneration)
   )
     return;
+  await storeInvalidationWitness(tx, stop.id, witness);
+}
+
+async function storeInvalidationWitness(
+  tx: AppDbOrTx,
+  effectId: string,
+  witness: { eventId: string; executionGeneration: number; worktreePath: string },
+) {
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- result evidence inside the ActiveAgents lifecycle transaction.
   await tx
     .update(taskEffects)
     .set({ result: { invalidation: { witness } } })
     .where(
       and(
-        eq(taskEffects.id, stop.id),
+        eq(taskEffects.id, effectId),
         inArray(taskEffects.state, ["pending", "leased"]),
         sql`${taskEffects.result}->'invalidation'->'witness' IS NULL`,
       ),
@@ -1234,7 +1242,6 @@ export async function readInvalidatedSessionOwner(
   const head = chain[0];
   if (
     !head ||
-    (agent.worktreePath !== "" && agent.worktreePath !== head.owner.worktreePath) ||
     chain
       .slice(1)
       .some(
@@ -1247,8 +1254,23 @@ export async function readInvalidatedSessionOwner(
       )
   )
     return null;
+  // Physical claims survive failed attempts. A successful removal of a shared
+  // path covers its older claim, but cannot settle any other checkout.
+  const unresolved = new Map<string, typeof head.owner>();
+  for (const { effect, baseline, owner } of chain.toReversed()) {
+    for (const address of [baseline, owner]) {
+      if (!address.worktreePath) continue;
+      if (effect.state === "succeeded") unresolved.delete(address.worktreePath);
+      else unresolved.set(address.worktreePath, address);
+    }
+  }
+  // Retention must freeze the exact address even when drift prevents dispatch.
+  const projectionMatches =
+    agent.worktreePath === "" || agent.worktreePath === head.owner.worktreePath;
   return {
-    settled: head.effect.state === "succeeded",
+    projectionMatches,
+    unresolved,
+    settled: projectionMatches && unresolved.size === 0 && head.effect.state === "succeeded",
     owner: head.owner,
     effect: head.effect,
     addresses: chain.flatMap(({ baseline, owner }) => [baseline, owner]),
@@ -1383,10 +1405,32 @@ async function armExecutionInvalidationReconciliationStop(
       };
     }
 
+    const chain = await readInvalidatedSessionOwner(tx, current);
+    const repo = purgeRepository(current.executionRepo);
+    if (
+      !chain ||
+      chain.owner.repoUrl !== repo.repoUrl ||
+      (repo.repoUrl !== null && !gitOwnersMatch(chain.owner.verifiedOwner, repo.verifiedOwner))
+    )
+      return null;
+    const outstanding = [...chain.unresolved.values()].filter(
+      (address) => address.worktreePath !== witness.worktreePath,
+    );
+    // One stop can cover the witnessed checkout and one independent baseline.
+    // More addresses or conflicting paths for one execution require intervention.
+    const [baseline] = outstanding;
+    if (
+      outstanding.length > 1 ||
+      (baseline &&
+        (baseline.executionGeneration !== current.executionGeneration - 1 ||
+          witness.executionGeneration !== current.executionGeneration))
+    )
+      return null;
+
     const cleanup: ExecutionInvalidationCleanup = {
       supersedingExecutionGeneration: current.executionGeneration,
-      worktreePath: witness.worktreePath,
-      ...purgeRepository(current.executionRepo),
+      worktreePath: baseline?.worktreePath ?? witness.worktreePath,
+      ...repo,
       purgeSession: true,
       reconciliationWitnessId: witness.reconciliationId,
     };
@@ -1430,7 +1474,7 @@ async function armExecutionInvalidationReconciliationStop(
           runtimeOwner: {
             runtimeId: witness.runtimeId,
             agentId: String(current.id),
-            executionGeneration: witness.executionGeneration,
+            executionGeneration: baseline?.executionGeneration ?? witness.executionGeneration,
             spawnIncarnationId: witness.spawnIncarnationId,
           },
         },
@@ -1460,6 +1504,13 @@ async function armExecutionInvalidationReconciliationStop(
         ),
       )
       .limit(1);
+    if (effect && baseline && !transition.replayed) {
+      await storeInvalidationWitness(tx, effect.id, {
+        eventId: witnessEvent.id,
+        executionGeneration: witness.executionGeneration,
+        worktreePath: witness.worktreePath,
+      });
+    }
     return effect ? { kind: "effect" as const, effectId: effect.id, transition } : null;
   });
   if (!armed) return null;
@@ -1681,7 +1732,8 @@ export type ExecutionInvalidationTeardownStatus = "succeeded" | "retryable" | "m
 /** Browser Start may drive only the cleanup of its admitted execution. */
 export async function invalidatedStartCleanup(db: AppDbOrTx, agent: typeof agents.$inferSelect) {
   const resolved = await readInvalidatedSessionOwner(db, agent);
-  if (!resolved) return null;
+  if (!resolved?.projectionMatches || (resolved.effect.state === "succeeded" && !resolved.settled))
+    return null;
   const { effect: stop, owner } = resolved;
   const repo = purgeRepository(agent.executionRepo);
   if (

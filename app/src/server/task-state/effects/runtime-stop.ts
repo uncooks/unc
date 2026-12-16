@@ -428,6 +428,20 @@ async function runStopBoundary(
       .where(eq(taskStates.taskId, effect.taskId))
       .for("update")
       .limit(1);
+    // The policy can load its effect before a snapshot joins the lease.
+    // Under the task lock distinguish that retry from a foreign path.
+    if (invalidationCleanup) {
+      const [current] = await tx
+        .select({ result: taskEffects.result })
+        .from(taskEffects)
+        .where(eq(taskEffects.id, effect.id));
+      if (
+        !current ||
+        invalidationProgress(current)?.witness?.eventId !==
+          invalidationProgress(effect)?.witness?.eventId
+      )
+        throw new CommandNotDispatchedError("Invalidation witness changed");
+    }
     const [owner] = await tx
       .select()
       .from(agents)
@@ -519,18 +533,6 @@ async function runStopBoundary(
       "applied"
     )
       throw new RuntimeStopLeaseLostError();
-    if (invalidationCleanup) {
-      const [current] = await tx
-        .select({ result: taskEffects.result })
-        .from(taskEffects)
-        .where(eq(taskEffects.id, effect.id));
-      if (
-        !current ||
-        invalidationProgress(current)?.witness?.eventId !==
-          invalidationProgress(effect)?.witness?.eventId
-      )
-        throw new CommandNotDispatchedError("Invalidation witness changed");
-    }
     if (recordDispatch) {
       const result = await markDispatched(
         tx,
