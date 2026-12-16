@@ -690,13 +690,69 @@ describe("remote hook dispatch", () => {
                 expect(request?.claimUntil?.getTime()).toBeLessThan(Date.now());
               expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
             }
-          await freshBudget();
-          reply = { ok: true, value: null };
-          await pass();
-          expect(received).toHaveLength(before.length + 1);
-          expect((await db.select().from(projectHookCleanups).where(criteria))[0]?.outcome).toBe(
-            "deleted",
-          );
+          const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
+          await db.update(members).set({ role: "owner" }).where(eq(members.id, userId));
+          for (const kind of ["project", "account"] as const) {
+            await freshBudget();
+            const nextToken = crypto.randomUUID();
+            const target =
+              kind === "project" ? { kind, accountId, projectId } : { kind, accountId };
+            const requestId = kind === "project" ? projectId : accountId;
+            transport.mockImplementationOnce(async (...args) => {
+              if (kind === "project")
+                await db
+                  .update(hardDeletionRequests)
+                  .set({ blockedReason: "failed", claimUntil: expired })
+                  .where(eq(hardDeletionRequests.id, projectId));
+              await requestHardDeletion(
+                db,
+                {
+                  target,
+                  actorUserId: userId,
+                  forceAbandonSlackCanvases: false,
+                  forceAbandonSlackTokens: false,
+                },
+                nextToken,
+              );
+              return originalTransport(...args);
+            });
+            await expect(pass()).resolves.toMatchObject({ settled: false });
+            await socketCheckpoint(ws);
+            expect(received).toEqual(before);
+            const [next] = await db
+              .select()
+              .from(hardDeletionRequests)
+              .where(eq(hardDeletionRequests.id, requestId));
+            expect(next?.claimToken).toBe(nextToken);
+            const [unsent] = await db.select().from(projectHookCleanups).where(criteria);
+            expect(unsent).toMatchObject({
+              deletionRequestId: projectId,
+              claimToken: null,
+              completedAt: null,
+              outcome: null,
+            });
+            if (kind === "account") {
+              await db
+                .update(hardDeletionRequests)
+                .set({ claimUntil: expired })
+                .where(eq(hardDeletionRequests.id, projectId));
+              await db
+                .update(projectHookCleanups)
+                .set({ providerDispatchLeaseUntil: expired, retryNotBefore: null })
+                .where(criteria);
+              reply = { ok: true, value: null };
+              await service.teardownForDeletion(db, {
+                accountId,
+                projectId,
+                requestId,
+                deletionClaim: nextToken,
+              });
+              expect(received).toHaveLength(before.length + 1);
+              expect(
+                (await db.select().from(projectHookCleanups).where(criteria))[0],
+              ).toMatchObject({ deletionRequestId: accountId, outcome: "deleted" });
+            }
+          }
         }
 
         if (provider === "github") {

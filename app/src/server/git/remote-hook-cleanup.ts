@@ -818,19 +818,24 @@ export function createRemoteHookCleanup(deps: {
     } catch (caught) {
       const error = asError(caught);
       const external = externalFailureFromError(error);
+      // Keep transport evidence independent of live-owner failure classification.
+      const deleteUnsent =
+        operation.type === "deleteWebhook" &&
+        "mutationUnsent" in error &&
+        error.mutationUnsent === true;
+      const wait = {
+        next: new Date(now.getTime() + WAIT_RUNTIME_MS),
+        preserveRetry: true,
+        deleteUnsent,
+      };
       if (
-        deletionClaim &&
-        error instanceof GitProviderError &&
-        error.mutationUnsent &&
-        error.errorClass === "deadline"
+        (deletionClaim &&
+          error instanceof GitProviderError &&
+          error.mutationUnsent &&
+          error.errorClass === "deadline") ||
+        error.name === "ExternalAdmissionSupersededError"
       )
-        return {
-          next: new Date(now.getTime() + WAIT_RUNTIME_MS),
-          preserveRetry: true,
-          deleteUnsent: operation.type === "deleteWebhook",
-        };
-      if (error.name === "ExternalAdmissionSupersededError")
-        return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
+        return wait;
       if (isRuntimeAbsentError(error) || external?.failure.disposition === "wait") {
         if (row.deletionRequestId) {
           const result = await db.execute<{ waitable: boolean }>(
@@ -841,11 +846,16 @@ export function createRemoteHookCleanup(deps: {
             )} AS waitable`,
           );
           // Without a compatible runtime to wake, bound the wait by a local retry episode.
-          if (!result.rows[0]?.waitable) return { retryable: RUNTIME_UNAVAILABLE };
+          if (!result.rows[0]?.waitable) return { retryable: RUNTIME_UNAVAILABLE, deleteUnsent };
         }
-        return { next: new Date(now.getTime() + WAIT_RUNTIME_MS), preserveRetry: true };
+        return wait;
       }
-      return { retryable: failureOf(error, row).reason, error, ...(external ? { external } : {}) };
+      return {
+        retryable: failureOf(error, row).reason,
+        error,
+        deleteUnsent,
+        ...(external ? { external } : {}),
+      };
     }
   }
 
@@ -866,59 +876,37 @@ export function createRemoteHookCleanup(deps: {
       const deletion = row.deletionRequestId
         ? { ...ref, requestId: row.deletionRequestId, deletionClaim }
         : null;
-      // Each child token owns one operation. Even after either lease expires a
-      // socket refusal can release that exact reservation, never the request.
-      const unsentRetry =
-        deletion &&
-        deletionClaim &&
-        !row.registrationId &&
-        outcome.deleteUnsent &&
-        !("retryable" in outcome)
-          ? outcome.next
-          : null;
+      // Each child token owns one operation. After expiry or takeover the
+      // sender can still report evidence for that child, never settle the parent.
+      const unsent = deletion && deletionClaim && !row.registrationId && outcome.deleteUnsent;
+      const confirmed = !row.registrationId && !("retryable" in outcome) && !outcome.next;
       let evidenceOnly = false;
       if (deletion) {
-        if (
-          !(await lockDeletionRequest(tx, deletion, {
-            projectDeleting: owner.projectDeleting,
-            accountDeleting: account.deletionStartedAt !== null,
-          }))
-        ) {
-          if (
-            !deletionClaim ||
-            "retryable" in outcome ||
-            (outcome.next && !unsentRetry) ||
-            row.registrationId
-          )
-            return;
-          evidenceOnly = true;
-        }
-      } else if (
-        (owner.projectDeleting || account.deletionStartedAt) &&
-        ("retryable" in outcome || outcome.next || row.registrationId)
-      )
-        return;
-      const [current] = await tx
-        .select()
+        evidenceOnly = !(await lockDeletionRequest(tx, deletion, {
+          projectDeleting: owner.projectDeleting,
+          accountDeleting: account.deletionStartedAt !== null,
+        }));
+        if (evidenceOnly && (!deletionClaim || (!unsent && !confirmed))) return;
+      } else if ((owner.projectDeleting || account.deletionStartedAt) && !confirmed) return;
+      const [locked] = await tx
+        .select({ row: cleanups, live: sql<boolean>`${cleanups.claimUntil} > clock_timestamp()` })
         .from(cleanups)
         .where(
           and(
             cleanupOwner(ref),
             eq(cleanups.id, row.id),
             eq(cleanups.claimToken, token),
-            evidenceOnly || unsentRetry
-              ? undefined
-              : sql`${cleanups.claimUntil} > clock_timestamp()`,
             isNull(cleanups.completedAt),
             sql`${cleanups.deletionRequestId} IS NOT DISTINCT FROM ${row.deletionRequestId}::text`,
           ),
         )
         .for("update");
-      if (!current) return;
+      if (!locked || (!locked.live && !unsent && !evidenceOnly)) return;
+      const current = locked.row;
       const live = and(eq(cleanups.id, row.id), eq(cleanups.claimToken, token));
-      if (evidenceOnly || unsentRetry) {
+      if (evidenceOnly || !locked.live) {
         if (
-          (!unsentRetry && !current.providerDispatchStartedAt) ||
+          (!unsent && !current.providerDispatchStartedAt) ||
           current.registrationId ||
           current.remoteProjectId !== row.remoteProjectId ||
           current.provider !== row.provider ||
@@ -931,11 +919,12 @@ export function createRemoteHookCleanup(deps: {
           current.credentialWitness?.kind !== row.credentialWitness?.kind
         )
           return;
+        const retryAt = new Date(now.getTime() + WAIT_RUNTIME_MS);
         await tx
           .update(cleanups)
           .set({
-            ...(unsentRetry
-              ? { dueAt: unsentRetry, retryNotBefore: unsentRetry }
+            ...(unsent
+              ? { dueAt: retryAt, retryNotBefore: retryAt }
               : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
             claimToken: null,
             claimUntil: null,
