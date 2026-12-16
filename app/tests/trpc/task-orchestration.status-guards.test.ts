@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { GitProviderError } from "@/server/git/errors";
+import { repositoryScopeKey } from "@/server/external-failure";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -28,11 +29,13 @@ import {
   projects,
   providerEventReceipts,
   codeOwnershipRecords,
+  externalFailureCauses,
   forgeSelfOperations,
   resultAttemptPublications,
   resultAttempts,
   resultItems,
   runtimes,
+  secrets,
   taskEffects,
   taskStates,
   tasks,
@@ -617,6 +620,8 @@ async function seedPublishedReview(
   db: TestDb,
   s: Awaited<ReturnType<typeof scaffoldTask>>,
   pinned?: { repoUrl: string; forgeRepoId: string },
+  headSha = "c".repeat(40),
+  commandSuffix = "",
 ) {
   const { repoUrl, forgeRepoId } = pinned ?? {
     repoUrl: "https://github.com/o/r",
@@ -625,7 +630,6 @@ async function seedPublishedReview(
   if (!pinned) await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, s.projectId));
   const prUrl = `${repoUrl}/pull/91`;
   const branch = "archive-merged-91";
-  const headSha = "c".repeat(40);
   await updateTaskPolicy(db, s.taskId, {
     deliveryCode: "required",
     resultRequirement: "required",
@@ -648,7 +652,11 @@ async function seedPublishedReview(
     coordinatorAgentId: s.coordinator.id,
     executionGeneration: 0,
     expectedCycle: 1,
-    request: { commandId: "archive-merged-submit", summary: "Published Result", include: [] },
+    request: {
+      commandId: `archive-merged-submit${commandSuffix}`,
+      summary: "Published Result",
+      include: [],
+    },
     repository: {
       kind: "repository_snapshot",
       branch,
@@ -681,7 +689,7 @@ async function seedPublishedReview(
     baseBranch: "main",
     headBranch: branch,
     submittedHeadSha: headSha,
-    publicationCommandId: "archive-merged-publication",
+    publicationCommandId: `archive-merged-publication${commandSuffix}`,
   });
   await db.insert(artifacts).values({
     id: ulid(),
@@ -719,12 +727,16 @@ describe("ordinary Archive on a non-default pinned repository", () => {
   it.each([
     ["completes and replays with the scalar default", true, "valid"],
     ["completes and replays without scalar Git configuration", false, "valid"],
+    ["settles an advanced head without scalar Git configuration", false, "advanced head"],
+    ["settles an advanced head despite a blocked scalar default", true, "advanced head"],
+    ["does not guess between publications for an unproven advanced head", false, "ambiguous"],
     ["refuses the same PR number from the default repository", true, "wrong repository"],
     ["refuses stale merge evidence after the task is repinned", false, "repinned"],
   ] as const)("%s", async (_label, scalarDefault, evidence) => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { db, pglite } = await createTestDatabase();
     const getStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
+    vi.mocked(createGitProviderForProject).mockClear();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
       const repoA = { repoUrl: FIXTURE_GIT_ROUTE.repoUrl, forgeRepoId: "7" };
@@ -756,7 +768,32 @@ describe("ordinary Archive on a non-default pinned repository", () => {
         .set({ remoteId: b.id, baseBranch: "main" })
         .where(eq(tasks.id, s.taskId));
       // Publication evidence is historical and keeps B's identity across scalar changes.
-      const { attempt, status } = await seedPublishedReview(db, s, repoB);
+      let { attempt, status } = await seedPublishedReview(db, s, repoB);
+      if (evidence === "ambiguous") {
+        await requestResultChanges(db, {
+          taskId: s.taskId,
+          resultId: attempt.resultId,
+          attemptId: attempt.attemptId,
+          actorUserId: s.userId,
+          feedback: "Revise the published head.",
+          commandId: "archive-ambiguous-request-changes",
+        });
+        ({ attempt, status } = await seedPublishedReview(
+          db,
+          s,
+          repoB,
+          "b".repeat(40),
+          "-revision",
+        ));
+      }
+      const publications = await db
+        .select()
+        .from(resultAttemptPublications)
+        .where(eq(resultAttemptPublications.taskId, s.taskId));
+      expect(publications).toHaveLength(evidence === "ambiguous" ? 2 : 1);
+      const publication = publications.find((p) => p.attemptId === attempt.attemptId);
+      if (!publication) throw new Error("Missing archive publication");
+      const lastPublishedAt = Math.max(...publications.map((p) => p.createdAt.getTime()));
       await db
         .update(projects)
         .set(
@@ -765,12 +802,48 @@ describe("ordinary Archive on a non-default pinned repository", () => {
             : { repoUrl: null, forgeRepoId: null, gitProvider: null, defaultBranch: null },
         )
         .where(eq(projects.id, s.projectId));
+      if (evidence === "advanced head" && scalarDefault) {
+        const [projectToken] = await db
+          .select({ id: secrets.id })
+          .from(secrets)
+          .where(
+            and(
+              eq(secrets.scope, "project"),
+              eq(secrets.scopeId, s.projectId),
+              eq(secrets.name, "git_token"),
+            ),
+          );
+        if (!projectToken) throw new Error("Missing scalar repository token");
+        const blockedAt = new Date(lastPublishedAt);
+        await db.insert(externalFailureCauses).values({
+          id: ulid(),
+          accountId: s.accountId,
+          projectId: s.projectId,
+          system: "github",
+          scopeKey: repositoryScopeKey({
+            provider: "github",
+            repoUrl: repoA.repoUrl,
+            repoId: repoA.forgeRepoId,
+          }),
+          workKind: "provider_merge_reconcile:getPullRequest",
+          credentialKey: `pat:${projectToken.id}`,
+          disposition: "access",
+          blockedAt,
+          firstFailedAt: blockedAt,
+          lastFailedAt: blockedAt,
+          failureCount: 1,
+        });
+      }
+      const advanced = evidence === "advanced head" || evidence === "ambiguous";
       const merged: PullRequestStatus = {
         ...status,
         state: "merged",
+        headSha: advanced ? "e".repeat(40) : status.headSha,
         mergeCommitSha: "d".repeat(40),
-        mergedAt: new Date(Date.now() + 60_000).toISOString(),
+        mergedAt: new Date(lastPublishedAt + 1_000).toISOString(),
       };
+      if (advanced)
+        expect(publications.map((p) => p.submittedHeadSha)).not.toContain(merged.headSha);
       const reads: RuntimeGitProvider["repository"][] = [];
       getStatus.mockImplementation(async function (this: RuntimeGitProvider) {
         reads.push(this.repository);
@@ -832,8 +905,16 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       const assertRead = () => {
         expect(getStatus).toHaveBeenCalledExactlyOnceWith({ number: 91 });
         expect(reads).toEqual([{ accountId: s.accountId, provider: "github", ...repoB }]);
+        expect(createGitProviderForProject).not.toHaveBeenCalled();
+        expect(
+          vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.filter(
+              ([, body]) => body.type === "InspectGitMerge" || body.type === "ProviderOp",
+            ),
+        ).toEqual([]);
       };
-      if (evidence !== "valid") {
+      if (evidence === "wrong repository" || evidence === "repinned") {
         await expect(caller.updateStatus(request)).rejects.toMatchObject({
           code: evidence === "repinned" ? "CONFLICT" : "PRECONDITION_FAILED",
         });
@@ -856,7 +937,6 @@ describe("ordinary Archive on a non-default pinned repository", () => {
         cycle: 1,
         closure: { cause: "pr_merged" },
       });
-      expect(await acceptance()).toBe("accepted");
       const receipts = await db
         .select()
         .from(providerEventReceipts)
@@ -866,9 +946,19 @@ describe("ordinary Archive on a non-default pinned repository", () => {
       if (!receipt?.ingressLifecycleEventId) throw new Error("Missing archive merge receipt");
       expect(receipt).toMatchObject({
         deliveryId: `provider-status:archive:${s.taskId}:archive-pinned-merge`,
-        resolution: "matched",
         taskId: s.taskId,
+        eventPayload: { terminalHeadSha: merged.headSha },
       });
+      if (evidence === "ambiguous") {
+        expect(receipt).toMatchObject({ resolution: "pending", resultPublicationId: null });
+        expect(await acceptance()).toBe("submitted");
+      } else {
+        expect(receipt).toMatchObject({
+          resolution: "matched",
+          resultPublicationId: publication.id,
+        });
+        expect(await acceptance()).toBe("accepted");
+      }
 
       expect(await caller.updateStatus(request)).toEqual(await archive);
       assertRead();
