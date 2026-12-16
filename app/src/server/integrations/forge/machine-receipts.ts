@@ -9,7 +9,6 @@ import {
   projectLoops,
   projectLoopRevisions,
   projectSubscriptions,
-  projectMembers,
   resultAttempts,
   taskResults,
   taskStates,
@@ -28,10 +27,17 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
-import { matchesFilter } from "../routing/filter";
+import { isEligibleUncUser } from "../routing/eligibility";
+import {
+  evaluateCandidateTrigger,
+  evaluateTaskConditions,
+  hasTaskConditions,
+  usesTaskTemplate,
+} from "../routing/filter";
 import { appendMachineInput } from "../routing/mailbox";
-import { evaluateConditions } from "../routing/template-language/conditions";
-import { render } from "../routing/template-language/render";
+import { readRoutingTaskSnapshot } from "../routing/task-snapshot";
+import { forgeEventFields } from "./normalize";
+import { formatForAgent, render } from "../routing/template-language/render";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { lockedCiOwners, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
@@ -39,11 +45,11 @@ import {
   forgeCiPayloadSchema,
   forgeFrozenAuthoritySchema,
   forgeConnectionKey,
+  forgeRepoRoutingKey,
   forgeRemoteSubscriptionConfigSchema,
 } from "./contracts";
 import { CI_KEY, insertMachineWork, MACHINE_MODE } from "./machine-inbox";
 import {
-  lockForgeRemoteMember,
   resolveRetainedForgeRemoteAuthority,
   matchesForgeRemoteSubscription,
   prepareForgeRemoteAuthority,
@@ -75,26 +81,11 @@ export const machineReceiptSchema = z.object({
 });
 type Recipient = z.infer<typeof recipientSchema>;
 
-async function canRun(tx: Tx, accountId: string, projectId: string, user: string) {
-  if (!(await lockForgeRemoteMember(tx, accountId, user))) return false;
-  const [member] = await tx
-    .select()
-    .from(projectMembers)
-    .where(
-      and(
-        eq(projectMembers.accountId, accountId),
-        eq(projectMembers.projectId, projectId),
-        eq(projectMembers.userId, user),
-      ),
-    )
-    .for("share");
-  return !!member;
-}
-
 async function route(
   tx: Tx,
   owner: Pick<PinnedOwner, "pin" | "taskId">,
   payload: Receipt["payload"],
+  receivedAt: Date,
 ) {
   const { pin, taskId } = owner;
   const { accountId, projectId, remoteId, provider } = pin;
@@ -105,8 +96,23 @@ async function route(
   )
     return null;
   const type = provider + ".ci";
-  const event = { provider, type, text: "CI " + payload.outcome + " on " + payload.headSha };
-  const env = { payload, event, task: { id: taskId } };
+  const connectionKey = forgeConnectionKey(provider, authority.config);
+  const event = {
+    provider,
+    type,
+    actor: { providerUserId: "", isBot: true, machine: true },
+    ...forgeEventFields(payload, { machine: true, eventType: type }),
+    receivedAt: receivedAt.toISOString(),
+  };
+  const occurrence = {
+    provider,
+    connectionKey,
+    eventType: type,
+    eventSubtype: payload.action,
+    payload,
+    envelope: event,
+    routingKeys: [{ key: forgeRepoRoutingKey(payload.repository) }],
+  };
   const rows = await tx
     .select({ sub: projectSubscriptions, revision: projectLoopRevisions })
     .from(projectSubscriptions)
@@ -117,7 +123,7 @@ async function route(
         eq(projectSubscriptions.accountId, accountId),
         eq(projectSubscriptions.projectId, projectId),
         eq(projectSubscriptions.provider, provider),
-        eq(projectSubscriptions.connectionKey, forgeConnectionKey(provider, authority.config)),
+        eq(projectSubscriptions.connectionKey, connectionKey),
         arrayContains(projectSubscriptions.eventTypes, [type]),
         eq(projectSubscriptions.enabled, true),
         eq(projectLoops.enabled, true),
@@ -135,15 +141,27 @@ async function route(
       !matchesForgeRemoteSubscription(authority, config.data) ||
       c.action !== "follow_up" ||
       c.ownerResolver !== FORGE_OWNER_RESOLVER ||
-      sub.routingKey ||
-      sub.subtype ||
-      !matchesFilter(sub.filter, payload) ||
-      !evaluateConditions(sub.conditions, env).matched
+      !evaluateCandidateTrigger(revision, occurrence).matched
     )
       continue;
     const user = revision.runAsUserId;
     const template = c.messages[type];
-    if (!template || !user || !(await canRun(tx, accountId, projectId, user))) return null;
+    if (
+      !template ||
+      !user ||
+      !(await isEligibleUncUser(tx, { accountId, projectId, userId: user }))
+    )
+      return null;
+    let task;
+    if (hasTaskConditions(revision) || usesTaskTemplate(template)) {
+      const [row] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.id, taskId), eq(tasks.projectId, projectId)));
+      if (!row) return null;
+      task = await readRoutingTaskSnapshot(tx, row);
+      if (!evaluateTaskConditions(revision, occurrence, task).matched) continue;
+    }
     return {
       taskId,
       projectId,
@@ -152,20 +170,20 @@ async function route(
       revisionId: revision.id,
       runAs: user,
       activation: authority.activationEpoch,
-      body: render(template, env, { mode: "markdown" }).text,
+      message: render(template, { payload, event, task }, { mode: "markdown" }),
     };
   }
   return null;
 }
 
-export async function ciRecipients(tx: Tx, receipt: Receipt) {
+async function ciRecipients(tx: Tx, receipt: Receipt, receivedAt: Date) {
   const recipients: Recipient[] = [];
   const { payload, owners, logOwnerTaskId } = receipt;
   for (const owner of owners) {
     if (logOwnerTaskId && owner.taskId !== logOwnerTaskId) continue;
     const attempt = payload.settlement?.attempts.find((a) => a.taskId === owner.taskId);
     if (payload.settlement?.episodeStart && !attempt) continue;
-    const candidate = await route(tx, owner, payload);
+    const candidate = await route(tx, owner, payload, receivedAt);
     if (!candidate) continue;
     recipients.push(
       recipientSchema.parse({
@@ -181,7 +199,8 @@ export async function ciRecipients(tx: Tx, receipt: Receipt) {
 export const writeMachineCi: PinnedCiReceiptWriter = async (tx, receipt) => {
   const { accountId, provider, occurrenceId, payload, logOwnerTaskId, mr } = receipt;
   if (!payload.settlement) return false;
-  const recipients = await ciRecipients(tx, receipt);
+  const receivedAt = await dueWorkTime(tx);
+  const recipients = await ciRecipients(tx, receipt, receivedAt);
   const evidence = {
     head: payload.settlement.headStateId,
     recipients,
@@ -192,6 +211,7 @@ export const writeMachineCi: PinnedCiReceiptWriter = async (tx, receipt) => {
     accountId,
     provider,
     connectionKey: CI_KEY,
+    receivedAt,
     occurrenceId,
     payload,
     evidence,
@@ -362,7 +382,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
           evidence.transfer,
         ));
       if (evidence.transfer && !retained) return null;
-      let body: string | undefined;
+      let message: ReturnType<typeof render> | undefined;
       if (r.mailboxId) {
         // Admission freezes the loop revision and rendered input. Recheck
         // access, not which revision would win a new routing contest.
@@ -370,7 +390,11 @@ async function serve(db: AppDb, id: string, taskId: string) {
           !retained ||
           retained.activationEpoch !== r.activation ||
           !(await revalidateForgeRemoteAuthority(tx, retained, { activation: "enabled" })) ||
-          !(await canRun(tx, input.accountId, r.projectId, r.runAs))
+          !(await isEligibleUncUser(tx, {
+            accountId: input.accountId,
+            projectId: r.projectId,
+            userId: r.runAs,
+          }))
         )
           return null;
         const [revision] = await tx
@@ -390,7 +414,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
         )
           return null;
       } else {
-        const live = await route(tx, { taskId, pin }, payload);
+        const live = await route(tx, { taskId, pin }, payload, input.receivedAt);
         if (
           !live ||
           live.activation !== r.activation ||
@@ -399,7 +423,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
           live.runAs !== r.runAs
         )
           return null;
-        body = live.body;
+        message = live.message;
       }
       const [earlier] = await tx
         .select({ id: inbox.id })
@@ -419,15 +443,15 @@ async function serve(db: AppDb, id: string, taskId: string) {
       ].join(":");
       const inputId = await appendMachineInput(
         tx,
-        body === undefined
+        message === undefined
           ? { taskId, deliveryId: id, mailboxId: r.mailboxId }
           : {
               taskId,
               deliveryId: id,
-              payload: body,
+              payload: formatForAgent(message.segments),
               sender: { userId: r.runAs },
               presentation: {
-                body,
+                body: message.text,
                 integration: {
                   provider: head.provider,
                   eventType: head.provider + ".ci",

@@ -87,7 +87,21 @@ async function receipt(
         mimeType: log.mimeType,
       });
   }
-  const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
+  // No webhook is required for a branch-filtered follow-up. Conflicting
+  // witnesses must not select an arbitrary branch on a shared commit.
+  const branches = new Set(row.observedBranches);
+  for (const o of owners) {
+    for (const name of [
+      o.pushBranch,
+      o.attempt?.designation?.headBranch,
+      ...o.branches.map((a) => a.refData.branch),
+      ...o.prs
+        .filter((a) => !scope?.mr || a.prNumber === scope.mr)
+        .map((a) => a.refData.headBranch),
+    ])
+      if (typeof name === "string" && name) branches.add(name);
+  }
+  const branch = branches.size === 1 ? [...branches][0] : null;
   const attempts = owners.flatMap(({ taskId, attempt }) => {
     if (
       !attempt ||

@@ -3931,7 +3931,7 @@ describePostgres("account Git PAT authority races", () => {
       (r) => r.integrationDeliveryId,
     );
     expect(inputs).toMatchObject([{ taskId: b.taskId }]);
-    expect(inputs[0]?.payload).toContain("red-test");
+    expect(inputs[0]?.payload).toMatch(/<<<external-data[\s\S]*red-test[\s\S]*external-data>>>/);
     expect(inputs[0]?.payload).not.toContain("sibling");
   });
   it("pinned CI machine follows an owned PR advance without moving the submitted snapshot", async () => {
@@ -4326,6 +4326,26 @@ describePostgres("account Git PAT authority races", () => {
       expect(
         (await f.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
       ).toHaveLength(1);
+    },
+  );
+  it.each(["b1", "unrelated"])(
+    "pinned CI machine filters on subject.branch = %s for account-only Run-as",
+    async (branch) => {
+      const f = await pinnedFixture();
+      await f.activate(branch);
+      await f.attempt();
+      const c = await f.claim();
+      f.replies.push(inventory("failure"));
+      const { ci } = machine();
+      await ci.complete(c, await ci.run(c));
+      await machine().drain();
+      const matches = branch === "b1";
+      expect(
+        (await f.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
+      ).toHaveLength(matches ? 1 : 0);
+      expect(await f.db.select().from(resultAttempts)).toMatchObject([
+        { state: matches ? "changes_requested" : "submitted" },
+      ]);
     },
   );
   it("pinned CI machine shares one receipt and waits behind mailbox backlog", async () => {
@@ -4736,13 +4756,14 @@ describePostgres("account Git PAT authority races", () => {
       expect(await request()).toBe(true);
       return { ready, attemptId, publication, request };
     }
-    async function publishAutomation(revise?: string) {
+    async function publishAutomation(revise?: string, branch?: string) {
       const { CI_FOLLOWUP_TEMPLATE } = await import("@/server/integrations/forge/seed-definitions");
       ensureRoutingProviders();
       await db
-        .insert(projectMembers)
-        .values({ id: randomUUID(), accountId, projectId, userId: actorUserId })
-        .onConflictDoNothing();
+        .delete(projectMembers)
+        .where(
+          and(eq(projectMembers.projectId, projectId), eq(projectMembers.userId, actorUserId)),
+        );
       if (!revise)
         await db
           .update(projectGitRemotes)
@@ -4780,6 +4801,7 @@ describePostgres("account Git PAT authority races", () => {
                 ...frozen.config,
                 repository: { host: data.repository.host, id: "41" },
               },
+              ...(branch ? { filter: { subject: { branch } } } : {}),
               conditions: [{ path: "payload.outcome", op: "eq" as const, value: "failed" }],
             },
             config: {
@@ -4814,8 +4836,8 @@ describePostgres("account Git PAT authority races", () => {
       projectId,
       id,
       revise: (id: string) => publishAutomation(id),
-      async activate() {
-        const loop = await publishAutomation();
+      async activate(branch?: string) {
+        const loop = await publishAutomation(undefined, branch);
         if (!loop) throw Error("missing loop");
         return loop;
       },

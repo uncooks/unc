@@ -212,6 +212,7 @@ export interface PinnedOwner {
   taskId: string;
   prs: Artifact[];
   pushId: string | null;
+  pushBranch?: string;
   branches: Artifact[];
   attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
 }
@@ -420,6 +421,7 @@ export async function lockedCiOwners(
         prs,
         branches,
         pushId,
+        ...(pushId && branch ? { pushBranch: branch } : {}),
         attempt,
       });
     else if (attempt) deferred.push(attempt.link);

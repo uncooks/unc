@@ -18,6 +18,7 @@ export async function insertMachineWork(
     accountId: string;
     provider: "github" | "gitlab";
     taskId?: string;
+    receivedAt?: Date;
     connectionKey: string;
     occurrenceId: string;
     payload: JsonValue;
@@ -25,7 +26,7 @@ export async function insertMachineWork(
   },
 ) {
   const { accountId, provider, taskId, connectionKey, occurrenceId, payload } = input;
-  const receivedAt = await dueWorkTime(tx);
+  const receivedAt = input.receivedAt ?? (await dueWorkTime(tx));
   const actor = { providerUserId: "", isBot: true, machine: true };
   const payloadHash = hashTaskStatePayload(payload);
   const [created] = await tx
