@@ -34,6 +34,12 @@ import type {
 /** What a drawer entry addresses once ids are known. */
 export type UncLinkTarget =
   | { kind: "task"; taskId: string }
+  /**
+   * The task a handoff row hands work to. Opened by the owner task and the
+   * handoff's id, because the target is read from the owner's live artifacts:
+   * it can be lost, removed or changed while the drawer is open.
+   */
+  | { kind: "handoff"; taskId: string; handoffId: string }
   /** A canonical task ref, which the task body resolves for itself. */
   | { kind: "taskNumber"; number: number }
   | { kind: "todo"; taskId: string; seq: number }

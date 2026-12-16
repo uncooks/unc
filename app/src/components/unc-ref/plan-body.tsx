@@ -1,12 +1,8 @@
 "use client";
 
 import { trpc } from "@/components/providers";
-import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
 import { useRef, useState } from "react";
 import { ContentModeSwitcher, type ContentMode } from "@/components/content-mode-switcher";
 import {
@@ -20,7 +16,9 @@ import {
   UNC_REF_DRAWER_CONTENT_CLASS,
   useRefQueryState,
 } from "@/components/unc-ref-state";
+import { useProjectSlug } from "@/contexts/project-slugs";
 import { useUncLink } from "@/contexts/unc-link";
+import { formatPlanRevisionRef } from "@/lib/unc-ref";
 import { useNormalizedTaskSnapshot } from "@/hooks/use-task-entity-cache";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import {
@@ -95,27 +93,52 @@ export function PlanBody({
     );
   };
 
+  const slug = useProjectSlug(projectId);
+
   if (state !== "ready" || !plan) {
     return (
-      <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-        <DrawerHeader>
-          <DrawerTitle>Plan</DrawerTitle>
-        </DrawerHeader>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        header={<RefHeader surface="drawer" kind="plan" kindLabel="Plan" />}
+      >
         <RefDrawerState
           state={state === "ready" ? "missing" : state}
           label="This plan"
           missingText="Plan not found"
           onRetry={retry}
         />
-      </DrawerContent>
+      </RefDrawerContent>
     );
   }
 
   const switchable = planBodyModeAvailable(previous?.content ?? null, plan.content);
-  return (
-    <DrawerContent
-      className={UNC_REF_DRAWER_CONTENT_CLASS}
-      expandControls={
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="plan"
+      kindLabel="Plan"
+      refValue={slug ? formatPlanRevisionRef(slug, plan.number, plan.revision) : undefined}
+      facts={
+        <>
+          {dotState ? <span>{dotState.label}</span> : null}
+          {/* Every route to this plan's validation results, in both modes — the
+              approve footer's "View findings" only ever offers the newest
+              completed pass, and a read-only plan has no footer at all. Oldest
+              pass first, matching the numbers printed on the chips. */}
+          {[...planValidations].reverse().map((validation) => (
+            <StatusChipButton
+              key={validation.id}
+              state={validationDotState(validation)}
+              label={validationChipLabel(validation)}
+              testId={`plan-drawer-validation-chip-${String(validation.attempt)}`}
+              onClick={() => {
+                openValidation(validation.id);
+              }}
+            />
+          ))}
+        </>
+      }
+      viewControls={
         switchable ? (
           <ContentModeSwitcher
             mode={bodyMode}
@@ -125,36 +148,10 @@ export function PlanBody({
           />
         ) : undefined
       }
-    >
-      <DrawerHeader className={switchable ? "@2xl/drawer:pr-72" : undefined}>
-        <DrawerTitle>
-          Plan {String(plan.number)}-{String(plan.revision)}
-        </DrawerTitle>
-        <DrawerDescription className="flex flex-wrap items-center gap-2">
-          <span>{dotState?.label}</span>
-          {/* Every route to this plan's validation results, in both modes — the
-              approve footer's "View findings" only ever offers the newest
-              completed pass, and a read-only plan has no footer at all. */}
-          {planValidations.length > 0 && (
-            <span className="flex flex-wrap items-center gap-1">
-              {/* Oldest pass first: `planValidationsFor` hands them over
-                  newest-first, and a header that reads 2 then 1 fights the
-                  numbers printed on the chips. */}
-              {[...planValidations].reverse().map((validation) => (
-                <StatusChipButton
-                  key={validation.id}
-                  state={validationDotState(validation)}
-                  label={validationChipLabel(validation)}
-                  testId={`plan-drawer-validation-chip-${String(validation.attempt)}`}
-                  onClick={() => {
-                    openValidation(validation.id);
-                  }}
-                />
-              ))}
-            </span>
-          )}
-        </DrawerDescription>
-      </DrawerHeader>
+    />
+  );
+  return (
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
       <PlanApprovalView
         key={plan.id}
         projectId={projectId}
@@ -181,6 +178,6 @@ export function PlanBody({
         onCommentsSent={onClose}
         approveTestIdPrefix="plan-approve-drawer"
       />
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

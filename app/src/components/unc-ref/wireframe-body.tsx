@@ -11,9 +11,10 @@ import {
   type RefObject,
 } from "react";
 import { Check, History, Pencil, RotateCcw, Send } from "lucide-react";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import { SkeletonRows } from "@/components/ui/skeleton";
 import { toast } from "sonner";
-import { CopyableRef } from "@/components/copyable-ref";
 import { trpc } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,12 +37,6 @@ import {
 import { useWireframeCommentAnchors } from "@/components/wireframe/use-wireframe-comment-anchors";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useIsNarrow } from "@/hooks/use-mobile";
-import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
 import {
   RefDrawerState,
   UNC_REF_DRAWER_CONTENT_CLASS,
@@ -365,39 +360,49 @@ export function WireframeBody({
     }
   }
 
-  const controls = (
-    <>
-      <Button
-        type="button"
-        size="sm"
-        variant={historyOpen ? "secondary" : "ghost"}
-        aria-pressed={historyOpen}
-        onClick={() => {
-          setHistoryOpen((open) => !open);
-        }}
-      >
-        <History className="size-3.5" />
-        History
-      </Button>
-      <Button
-        type="button"
-        size="sm"
-        disabled={!revision.data || !uncLink || busy}
-        onClick={() => {
-          if (!revision.data || !uncLink) return;
-          uncLink.editWireframe({
-            projectId,
-            ref: revision.data.ref,
-            wire,
-            sourceTaskId: actingTaskId,
-          });
-          onClose();
-        }}
-      >
-        <Pencil className="size-3.5" />
-        Edit
-      </Button>
-    </>
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="wireframe"
+      kindLabel="Wireframe"
+      title={revision.data?.title ?? "Wireframe"}
+      refValue={revision.data?.ref ?? viewRef}
+      description={
+        revision.data?.rationale ? (
+          <span className="whitespace-pre-wrap">{revision.data.rationale}</span>
+        ) : undefined
+      }
+      viewControls={
+        <RefHeaderAction
+          label="History"
+          icon={<History className="size-3.5" aria-hidden="true" />}
+          labelled
+          pressed={historyOpen}
+          onClick={() => {
+            setHistoryOpen((open) => !open);
+          }}
+        />
+      }
+      actions={
+        <RefHeaderAction
+          label="Edit"
+          icon={<Pencil className="size-3.5" aria-hidden="true" />}
+          labelled
+          variant="primary"
+          disabled={!revision.data || !uncLink || busy}
+          onClick={() => {
+            if (!revision.data || !uncLink) return;
+            uncLink.editWireframe({
+              projectId,
+              ref: revision.data.ref,
+              wire,
+              sourceTaskId: actingTaskId,
+            });
+            onClose();
+          }}
+        />
+      }
+    />
   );
 
   // Cmd/Ctrl+Enter on the viewer sends the notes once no note card, list or
@@ -420,25 +425,12 @@ export function WireframeBody({
   return (
     <CommentProseProvider value={prose}>
       <CommentUploadsProvider value={uploadGate.report}>
-        <DrawerContent
+        <RefDrawerContent
           ref={setHost}
           className={cn(UNC_REF_DRAWER_CONTENT_CLASS, "lg:max-w-[70vw]")}
           data-testid="wireframe-drawer"
-          expandControls={controls}
+          header={header}
         >
-          <DrawerHeader className="border-b border-line pr-12 @2xl/drawer:pr-[22rem]">
-            <DrawerTitle className="truncate">{revision.data?.title ?? "Wireframe"}</DrawerTitle>
-            <DrawerDescription asChild>
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <CopyableRef value={revision.data?.ref ?? viewRef} className="text-11" />
-                {revision.data ? (
-                  <span className="text-12 break-words whitespace-pre-wrap text-t2">
-                    {revision.data.rationale}
-                  </span>
-                ) : null}
-              </div>
-            </DrawerDescription>
-          </DrawerHeader>
           <CommentLayerProvider value={layers}>
             <div
               ref={reviewRootRef}
@@ -735,7 +727,7 @@ export function WireframeBody({
               ) : null}
             </div>
           </CommentLayerProvider>
-        </DrawerContent>
+        </RefDrawerContent>
       </CommentUploadsProvider>
     </CommentProseProvider>
   );
