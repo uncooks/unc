@@ -1,11 +1,20 @@
 import { eq } from "drizzle-orm";
 import { deleteProjectRows } from "@/server/engine/hard-deletion";
-import { drainRetentionJobs } from "../helpers/drain-due-job";
+import { drainDueJob, drainRetentionJobs } from "../helpers/drain-due-job";
 import { once } from "node:events";
 import { ulid } from "ulid";
 import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
-import { accounts, members, taskStates } from "@/server/db/schema";
+import {
+  accounts,
+  agents,
+  members,
+  tasks,
+  taskStates,
+  userNotifications,
+} from "@/server/db/schema";
+import * as commands from "@/server/runtime/commands";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { getAuth } from "@/server/auth/auth";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
@@ -13,8 +22,20 @@ import { publishNotificationSnapshots } from "@/server/notifications/notificatio
 import { publishUserSignal } from "@/server/ui/user-hub";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
+import { must } from "../helpers/assert";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import {
+  scaffoldTask,
+  signUpAndCreateOrganization,
+  type ScaffoldResult,
+} from "../helpers/fixtures";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { raiseTestNotification } from "../helpers/notifications";
 import { startUserWsTestServer } from "../helpers/user-ws-server";
 
@@ -69,6 +90,105 @@ async function closeSocket(ws: WebSocket | undefined) {
   const closed = once(ws, "close");
   ws.close();
   await closed;
+}
+
+// Each barrier must follow the latest targeted publication on the same socket.
+async function flushSockets(db: TestDb, accountId: string, clients: ReturnType<typeof inbox>[]) {
+  const waits = clients.map((client) => {
+    const offset = client.frames.length;
+    return client.wait((frames) =>
+      frames.slice(offset).some((f) => f.type === "projectListChanged"),
+    );
+  });
+  await publishUserSignal(db, accountId, { type: "projectListChanged" });
+  await Promise.all(waits);
+}
+
+async function retainAfterCleanup(
+  db: TestDb,
+  f: ScaffoldResult,
+  notificationId: string,
+  clients: ReturnType<typeof inbox>[],
+) {
+  const agentId = String(f.coordinator.id);
+  const { runtimeId } = await createTestRuntime(db, { accountId: f.accountId });
+  const owner = {
+    runtimeId,
+    executionGeneration: 2,
+    turnIncarnationId: crypto.randomUUID(),
+    worktreePath: `/repos/agents/${agentId}/worktree`,
+    sessionId: `session-${agentId}`,
+  };
+  await seedVerifiedGitCoordinator(db, f);
+  await db.update(agents).set(owner).where(eq(agents.id, f.coordinator.id));
+  await db
+    .update(taskStates)
+    .set({ finishedAt: new Date(Date.now() - 40 * 86400_000) })
+    .where(eq(taskStates.taskId, f.taskId));
+
+  async function expectPending(now?: Date) {
+    const batch = await drainDueJob(db, "task-data-retention", now);
+    expect(batch.errors.map((error) => error.message)).toEqual(["Runtime cleanup is pending"]);
+    const [task] = await db
+      .select({ retry: tasks.taskDataRetentionRetryNotBefore })
+      .from(tasks)
+      .where(eq(tasks.id, f.taskId));
+    expect(await db.select().from(agents).where(eq(agents.id, f.coordinator.id))).toMatchObject([
+      { ...owner, executionRepo: FIXTURE_GIT_ROUTE },
+    ]);
+    expect(
+      await db.select().from(userNotifications).where(eq(userNotifications.id, notificationId)),
+    ).toMatchObject([{ state: "pending", taskId: f.taskId, userId: f.userId }]);
+    await flushSockets(db, f.accountId, clients);
+    expect(clients.map((client) => notificationFrames(client.frames).length)).toEqual([1, 1, 2]);
+    return must(task?.retry, "missing retention retry");
+  }
+
+  const address = {
+    expectedExecutionGeneration: owner.executionGeneration,
+    expectedSpawnIncarnationId: owner.turnIncarnationId,
+    worktreePath: owner.worktreePath,
+  };
+  const send = checkedSpyOn(commands, "sendRuntimeCommand");
+  function expectCleanup() {
+    expect(
+      send.mock.calls.map(([id, command, , , , , fence]) => [id, command, typeof fence]),
+    ).toEqual([
+      [runtimeId, { type: "RemoveWorktree", expectedAgentId: agentId, ...address }, "function"],
+      [
+        runtimeId,
+        { type: "PurgeAgentSession", taskId: f.taskId, agentId, ...address, ...FIXTURE_GIT_ROUTE },
+        "function",
+      ],
+    ]);
+  }
+  try {
+    const reconnectAt = await expectPending();
+    expect(send).not.toHaveBeenCalled();
+
+    await connectTestRuntime(db, runtimeId);
+    let purgeRejected = false;
+    send.mockImplementation(async (...args) => {
+      if (args[1].type !== "PurgeAgentSession") return acceptRuntimeCommand(...args);
+      await runSendBoundary(args);
+      purgeRejected = true;
+      throw new commands.CommandAckRejectedError(
+        must(args[4], "missing purge id"),
+        "purge rejected",
+      );
+    });
+    const retryAt = await expectPending(reconnectAt);
+    expectCleanup();
+    expect(purgeRejected).toBe(true);
+
+    send.mockClear().mockImplementation(acceptRuntimeCommand);
+    expect((await drainRetentionJobs(db, retryAt)).tasksDeleted).toBe(1);
+    expectCleanup();
+    expect(await db.select().from(tasks).where(eq(tasks.id, f.taskId))).toEqual([]);
+  } finally {
+    send.mockRestore();
+    resetRuntimeConnectionsForTests();
+  }
 }
 
 describe("notification snapshots over /ws/user", () => {
@@ -184,7 +304,9 @@ describe("notification snapshots over /ws/user", () => {
           userId: a.userId,
           accountId: a.organizationId,
           withWorker: false,
-          ...(removal === "task retention" ? { taskStatus: "completed" as const } : {}),
+          ...(removal === "task retention"
+            ? { taskStatus: "completed" as const, coordinatorState: "unknown" as const }
+            : {}),
         });
         const n = await raiseTestNotification(db, f);
         const first = socket(server.port, a.headers);
@@ -204,11 +326,14 @@ describe("notification snapshots over /ws/user", () => {
         else if (removal === "project deletion")
           await deleteProjectRows(db, { accountId: f.accountId, projectId: f.projectId });
         else {
-          await db
-            .update(taskStates)
-            .set({ finishedAt: new Date(Date.now() - 40 * 86400_000) })
-            .where(eq(taskStates.taskId, f.taskId));
-          expect((await drainRetentionJobs(db)).tasksDeleted).toBe(1);
+          for (const client of received.slice(0, 2)) {
+            expect(notificationFrames(client.frames)).toMatchObject([
+              { accountId: a.organizationId, cards: [{ id: n.id }] },
+            ]);
+          }
+          const other = must(received[2], "stranger inbox missing");
+          expect(notificationFrames(other.frames).flatMap((frame) => frame.cards)).toEqual([]);
+          await retainAfterCleanup(db, f, n.id, received);
         }
         for (const client of received.slice(0, 2)) {
           await client.wait((frames) => notificationFrames(frames).length === 2);
@@ -217,11 +342,8 @@ describe("notification snapshots over /ws/user", () => {
             cards: [],
           });
         }
-        // The broadcast marker follows the targeted publication on the same socket.
-        await publishUserSignal(db, a.organizationId, { type: "projectListChanged" });
-        const other = received[2];
-        if (!other) throw new Error("stranger inbox missing");
-        await other.wait((frames) => frames.some((frame) => frame.type === "projectListChanged"));
+        const other = must(received[2], "stranger inbox missing");
+        await flushSockets(db, a.organizationId, [other]);
         expect(notificationFrames(other.frames)).toHaveLength(2);
         await publishNotificationSnapshots(db, [{ userId: a.userId, accountId: a.organizationId }]);
         expect((await caller.notifications.list()).accounts[0]?.cards).toEqual([]);
