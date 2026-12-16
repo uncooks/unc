@@ -3534,7 +3534,7 @@ describe("onboarding repository choice", () => {
   });
 
   describe("page fences", () => {
-    const progressAt = (revision: number, step: "git" | "project") => ({
+    const progressAt = (revision: number, step: "git" | "project" | "connect") => ({
       revision,
       step,
       draft: EMPTY_ONBOARDING_DRAFT,
@@ -3608,6 +3608,19 @@ describe("onboarding repository choice", () => {
       onBack(1);
       await expect(saveDraft({ slug: "late" }, 1)).resolves.toBeNull();
       expect(mocks.saveProgress).toHaveBeenCalledExactlyOnceWith({ step: "git", revision: 1 });
+    });
+
+    it("sends Connect a runtime to the runtime's step from the Project form's flush", async () => {
+      const tree = capturePage("project");
+      mocks.saveProgress.mockResolvedValueOnce(progressAt(2, "connect"));
+      const { onConnectRuntime } = projectStep(tree());
+      onConnectRuntime(1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledExactlyOnceWith({
+          step: "connect",
+          revision: 1,
+        });
+      });
     });
 
     it("refuses Back bound to a revision another save advanced, and refreshes", async () => {

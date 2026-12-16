@@ -37,6 +37,7 @@ import { UNCOVERED_REPOSITORY_MESSAGE } from "@/lib/connection-label";
 import { inputErrors } from "@/lib/trpc-input-errors";
 import {
   CREDENTIAL_URL_MESSAGE,
+  HTTPS_REPOSITORY_URL_MESSAGE,
   GitTokenRow,
   RepoUrlRow,
   RepositoryCoverageStatus,
@@ -162,6 +163,8 @@ export function ProjectCreateForm({
     refresh: () => Promise<void>;
     /** Back to Git from the revision the form's own flush saved. */
     onBack: (revision: number) => void;
+    /** Back to the runtime step from the revision the form's own flush saved. */
+    onConnectRuntime: (revision: number) => void;
   };
   repository?: OnboardingProjectRepository | null;
   accountId: string;
@@ -270,15 +273,23 @@ export function ProjectCreateForm({
   });
   const coverageReady = !!strict?.url && coverage.ready && coverage.settledFor === strict.url;
   const connection = repository?.connection;
+  // A repository saved on the legacy path may not pass the remotes contract's
+  // stricter URL rules; it is never rewritten, only sent back to Git.
+  const savedUrlError =
+    onboarding && remotesPath && safeRepoUrl ? strictRepositoryUrl(safeRepoUrl).error : undefined;
   const repositoryAttention =
     onboarding && repository && !created
       ? !safeRepoUrl ||
         !connection ||
         (connection.kind !== "pat" && !connection.integrationId.trim())
         ? "Check the repository again on the Git step."
-        : connection.kind === "pat" && !repository.gitToken
-          ? "Enter the token again on the Git step. It isn't kept after a reload."
-          : null
+        : savedUrlError === HTTPS_REPOSITORY_URL_MESSAGE
+          ? "Go back to the Git step and enter an HTTPS repository URL."
+          : savedUrlError
+            ? "Check the repository again on the Git step."
+            : connection.kind === "pat" && !repository.gitToken
+              ? "Enter the token again on the Git step. It isn't kept after a reload."
+              : null
       : null;
 
   // The page remounts this form on any external progress change, so the
@@ -456,10 +467,8 @@ export function ProjectCreateForm({
       return;
     }
     const url = repository ? (strictRepositoryUrl(repository.repoUrl).url ?? null) : null;
-    if (repository && !url) {
-      setFieldErrors({ repoUrl: "Check the repository again on the Git step." });
-      return;
-    }
+    // The Project step's attention callout already sends this repository back to Git.
+    if (repository && !url) return;
     const gitToken = repository?.connection?.kind === "pat" ? repository.gitToken : undefined;
     onCreatingChange?.(true);
     // Only a create that was sent can be unconfirmed; before it, the repository was not verified.
@@ -657,6 +666,33 @@ export function ProjectCreateForm({
       });
   }
 
+  /** Leaves the Project step from the revision its own flush saves. */
+  function leaveStep(move: (revision: number) => void): void {
+    if (!onboarding || submitting.current || slugTooLong) return;
+    // The flush holds the form like Create does, so a refusal names the
+    // slug still in the field.
+    submitting.current = true;
+    setPending(true);
+    void persistDraft()
+      .then((flushed) => {
+        // A refused flush moves nothing; the refreshed progress shows why.
+        if (flushed === null || flushed === undefined) void onboarding.refresh();
+        else move(flushed);
+      })
+      .catch((error: Error) => {
+        fail(error);
+      })
+      .finally(() => {
+        submitting.current = false;
+        setPending(false);
+      });
+  }
+  const connectRuntime = onboarding
+    ? () => {
+        leaveStep(onboarding.onConnectRuntime);
+      }
+    : onConnectRuntime;
+
   const repositoryChoice = (
     <CreateField
       label="Connect a repository"
@@ -825,13 +861,13 @@ export function ProjectCreateForm({
       {memoryChoice}
       {playbookChoice}
       {runtimeRequired && verification.failure?.kind !== "runtime" ? (
-        <RepositoryRuntimeRequired onConnect={onConnectRuntime} />
+        <RepositoryRuntimeRequired onConnect={connectRuntime} />
       ) : null}
       {verification.failure ? (
         <RemoteFormFailureNotice
           failure={verification.failure}
           onOpenIntegrations={onOpenIntegrations}
-          onConnectRuntime={onConnectRuntime}
+          onConnectRuntime={connectRuntime}
           testId="new-project-verification-error"
         />
       ) : null}
@@ -880,24 +916,7 @@ export function ProjectCreateForm({
             type="button"
             className="btn btn-ghost"
             onClick={() => {
-              if (submitting.current || slugTooLong) return;
-              // The flush holds the form like Create does, so a refusal names the
-              // slug still in the field.
-              submitting.current = true;
-              setPending(true);
-              void persistDraft()
-                .then((flushed) => {
-                  // A refused flush moves nothing; the refreshed progress shows why.
-                  if (flushed === null || flushed === undefined) void onboarding.refresh();
-                  else onboarding.onBack(flushed);
-                })
-                .catch((error: Error) => {
-                  fail(error);
-                })
-                .finally(() => {
-                  submitting.current = false;
-                  setPending(false);
-                });
+              leaveStep(onboarding.onBack);
             }}
             disabled={pending}
             data-testid="new-project-back-git"

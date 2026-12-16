@@ -365,10 +365,10 @@ function OnboardingContent() {
       (await save({ draft }, { composedRevision, step: "project" }))?.revision ?? null,
     [save],
   );
-  /** Back to Git, only from the progress the Project form's own flush saved. */
-  const backToGit = useCallback(
-    (revision: number) => {
-      void save({ step: "git" }, undefined, revision)
+  /** Leaves the Project step, only from the progress the Project form's own flush saved. */
+  const backFromProject = useCallback(
+    (step: "git" | "connect" | "runtime", revision: number) => {
+      void save({ step }, undefined, revision)
         .then((saved) => {
           if (saved === undefined) void refresh();
         })
@@ -876,7 +876,13 @@ function OnboardingContent() {
                             Math.max(progressRef.current?.revision ?? 0, progress.revision),
                           saveDraft,
                           refresh,
-                          onBack: backToGit,
+                          onBack: (revision) => {
+                            backFromProject("git", revision);
+                          },
+                          // A runtime is connected on its own step, or set up again when it was skipped.
+                          onConnectRuntime: (revision) => {
+                            backFromProject(progress.runtimeId ? "connect" : "runtime", revision);
+                          },
                         }}
                         cancelLabel="Skip"
                         onCancel={() => {

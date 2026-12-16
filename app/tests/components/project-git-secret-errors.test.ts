@@ -441,6 +441,7 @@ describe("project creation fields", () => {
               revision: () => 1,
               refresh,
               onBack,
+              onConnectRuntime: vi.fn(),
             },
             onCancel,
             cancelLabel: "Skip",
@@ -1694,6 +1695,7 @@ describe("project remotes contract", () => {
         .mockResolvedValue(flushed);
       const refresh = vi.fn(() => Promise.resolve());
       const onBack = vi.fn();
+      const onConnectRuntime = vi.fn();
       const view = () =>
         render(() =>
           ProjectCreateForm({
@@ -1705,11 +1707,12 @@ describe("project remotes contract", () => {
               revision: () => 5,
               refresh,
               onBack,
+              onConnectRuntime,
             },
             cancelLabel: "Skip",
           }),
         );
-      return { view, saveDraft, refresh, onBack };
+      return { view, saveDraft, refresh, onBack, onConnectRuntime };
     }
     const token = { envelope: TEST_SEALED_ENVELOPE, last4: "test" };
 
@@ -1833,6 +1836,54 @@ describe("project remotes contract", () => {
           (node) => node.props.testId === "new-project-verification-error",
         ),
       ).toBe(false);
+    });
+
+    it("sends a runtime refusal of the probe back to the runtime step from a fresh flush", async () => {
+      mocks.remotes.probeOnboarding.mockRejectedValueOnce(
+        trpcFailure("PRECONDITION_FAILED", "repository_runtime_required"),
+      );
+      const form = mountOnboarding({
+        repoUrl: COVERED_URL,
+        connection: { kind: "github_app", integrationId: "int-app" },
+      });
+      submit(form.view());
+      const notice = await vi.waitFor(() => {
+        const found = jsxNodes<{
+          testId?: string;
+          failure?: { kind?: string };
+          onConnectRuntime?: () => void;
+          children?: ReactNode;
+        }>(form.view()).find((node) => node.props.testId === "new-project-verification-error");
+        if (!found) throw new Error("Runtime notice missing");
+        return found;
+      });
+      expect(notice.props.failure?.kind).toBe("runtime");
+      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
+      notice.props.onConnectRuntime?.();
+      await vi.waitFor(() => {
+        expect(form.onConnectRuntime).toHaveBeenCalledExactlyOnceWith(7);
+      });
+      // Create flushed once, and leaving flushed again before moving.
+      expect(form.saveDraft).toHaveBeenCalledTimes(2);
+      expect(form.onBack).not.toHaveBeenCalled();
+    });
+
+    it("sends a repository saved as HTTP back to Git without verifying or creating", async () => {
+      const form = mountOnboarding({
+        repoUrl: "http://github.com/acme/project",
+        connection: { kind: "github_app", integrationId: "int-app" },
+      });
+      const tree = form.view();
+      expect(
+        jsxNodes<ElementProps>(tree).find((node) => node.type === SettingsAttentionCallout)?.props
+          .children,
+      ).toBe("Go back to the Git step and enter an HTTPS repository URL.");
+      expect(find(tree, (props) => props.submitTestId === "new-project-save").disabled).toBe(true);
+      submit(tree);
+      await Promise.resolve();
+      expect(form.saveDraft).not.toHaveBeenCalled();
+      expect(mocks.remotes.probeOnboarding).not.toHaveBeenCalled();
+      expect(mocks.remotes.createOnboarding).not.toHaveBeenCalled();
     });
 
     it("stops on a refused flush without probing or creating", async () => {
