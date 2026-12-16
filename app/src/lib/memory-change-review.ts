@@ -119,3 +119,15 @@ export function memoryChangeFields(sides: {
     ];
   });
 }
+
+/**
+ * Whether a task's newest change to a memory leaves it in shared memory, so a
+ * ref to its seq resolves. The review reads only the task's own history, so
+ * this is the newest effective change: applied, not a delete, and not settled
+ * into goal staging (an `s`-prefixed applied version), whose content reaches
+ * shared memory only when the goal applies it.
+ */
+export function memoryChangeLeavesShared(newest: TaskMemoryChange): boolean {
+  if (newest.status !== "applied" || newest.op === "delete") return false;
+  return newest.source === "changelog" || !newest.appliedVersion?.startsWith("s");
+}

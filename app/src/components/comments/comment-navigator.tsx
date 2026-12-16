@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { PendingIcon } from "@/components/ui/pending-icon";
+import { Tooltip, TooltipContent, TooltipTrigger, useCoarsePointer } from "@/components/ui/tooltip";
 import { useCommentLayer } from "@/components/comments/comment-layers";
 import { useEscapeWithin } from "@/hooks/use-escape-within";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,8 @@ export type CommentAction = Omit<ComponentProps<typeof Button>, "children"> & {
   /** Shown as a decorative badge when positive; the accessible name stays `label`. */
   count?: number;
   icon?: ReactNode;
+  /** The label as a tooltip, for an action whose label can collapse to its icon. */
+  tooltip?: string;
   pending?: boolean;
   "data-testid"?: string;
   "data-uploading"?: string;
@@ -207,8 +210,9 @@ function ActionButton({
   size: "default" | "sm";
   variant: NonNullable<CommentAction["variant"]>;
 }) {
-  const { label, count = 0, icon, pending = false, className, ...props } = action;
-  return (
+  const { label, count = 0, icon, tooltip, pending = false, className, ...props } = action;
+  const coarse = useCoarsePointer();
+  const button = (
     <Button
       type="button"
       {...props}
@@ -229,5 +233,13 @@ function ActionButton({
         </span>
       ) : null}
     </Button>
+  );
+  if (tooltip === undefined) return button;
+  // A touch press goes straight to the action, never to a tooltip first.
+  return (
+    <Tooltip disabled={coarse}>
+      <TooltipTrigger render={button} />
+      <TooltipContent side="top">{tooltip}</TooltipContent>
+    </Tooltip>
   );
 }

@@ -2661,6 +2661,11 @@
       flex-direction: column;
       align-items: flex-start;
     }
+    /* The tray action keeps its icon; its label stays the tooltip and
+       accessible name. */
+    .comment-bar--tray .comment-bar-action-label {
+      display: none;
+    }
   }
   .comment-bar-hint,
   .comment-bar-reason {
@@ -2680,6 +2685,19 @@
     box-sizing: border-box;
     min-height: 28px;
     padding-block: 2px;
+  }
+  /* The prompt stays on the field's one line, cut short rather than wrapped.
+     The editor is the prompt's containing block, so it ends where typed text
+     would, before the paperclip. */
+  .comment-bar--tray .comment-surface-note-input .ProseMirror {
+    position: relative;
+  }
+  .comment-bar--tray textarea.comment-surface-note-input::placeholder,
+  .comment-bar--tray .comment-surface-note-input .ProseMirror[data-placeholder]::before {
+    overflow: hidden;
+    max-width: 100%;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .comment-navigator-anchor {
     font-family: var(--font-mono);

@@ -1266,6 +1266,13 @@ test.describe("Plan region comments — select to comment", () => {
       const decisions = drawer.locator(".comment-bar-decisions");
       const validate = decisions.getByRole("button", { name: /Validate plan/ });
       await expect(validate).toBeVisible();
+      // The drawer slides in from the right edge: measure it once it rests there.
+      await expect
+        .poll(async () => {
+          const box = await drawer.boundingBox();
+          return box ? Math.round(box.x + box.width) : null;
+        })
+        .toBe(390);
       const bounds = await drawer.boundingBox();
       if (!bounds) throw new Error("drawer geometry unavailable");
       expect(Math.round(bounds.width)).toBe(288);
@@ -1288,6 +1295,38 @@ test.describe("Plan region comments — select to comment", () => {
       const row = await decisions.boundingBox();
       if (!approve || !row) throw new Error("decision row geometry unavailable");
       expect(Math.abs(approve.x + approve.width - row.x - row.width)).toBeLessThan(2);
+
+      // Below a 360px tray the action shows its icon only, named by its label,
+      // and the general comment prompt keeps to the field's one line.
+      const tray = drawer.locator(".comment-bar--tray");
+      const send = tray.getByRole("button", { name: "Send", exact: true });
+      await expect(send).toBeVisible();
+      await expect(send.locator(".comment-bar-action-label")).toBeHidden();
+      const sendBox = await send.boundingBox();
+      if (!sendBox) throw new Error("tray action geometry unavailable");
+      expect(Math.round(sendBox.width)).toBe(28);
+      const prompt = tray.locator(".ProseMirror[data-placeholder][data-empty]");
+      await expect(prompt).toHaveAttribute("data-placeholder", "General comment…");
+      const measurePrompt = () =>
+        prompt.evaluate((element) => {
+          const style = getComputedStyle(element, "::before");
+          return {
+            height: parseFloat(style.height),
+            lineHeight: parseFloat(style.lineHeight),
+            width: parseFloat(style.width),
+            room: element.clientWidth,
+          };
+        });
+      const fitting = await measurePrompt();
+      expect(fitting.height).toBeLessThanOrEqual(fitting.lineHeight + 1);
+      expect(fitting.width).toBeLessThanOrEqual(fitting.room);
+      // A prompt longer than the field is cut short on that line, not wrapped.
+      await prompt.evaluate((element) => {
+        element.setAttribute("data-placeholder", "General comment on the whole plan ".repeat(4));
+      });
+      const cut = await measurePrompt();
+      expect(cut.height).toBeLessThanOrEqual(cut.lineHeight + 1);
+      expect(cut.width).toBeLessThanOrEqual(cut.room);
     });
   });
 

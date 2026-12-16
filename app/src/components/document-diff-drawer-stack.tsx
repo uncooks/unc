@@ -4,6 +4,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { Drawer } from "@/components/ui/drawer";
 import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
 import { RefHeader } from "@/components/ref-header/ref-header";
+import { RequestedRefContext } from "@/components/ref-header/ref-contexts";
 import { DocumentSectionStrip } from "@/components/document-section-strip";
 import { DiffSkeleton } from "@/components/diff-review/diff-skeleton";
 import { DocumentDiffReview } from "@/components/document-diff-review";
@@ -88,15 +89,19 @@ function DocumentDiffDrawer({
           <MemoryChangeReview entry={entry} mode={memoryMode} onModeChange={setMemoryMode} />
         </ReviewDrawerContent>
       ) : (
-        <DocumentDiffDrawerContent
-          projectId={entry.projectId}
-          taskId={entry.taskId}
-          target={entry.target}
-          resultAttemptRef={entry.resultAttemptRef}
-          expanded={entry.expanded}
-          onClose={onClose}
-          onExpandedChange={onExpandedChange}
-        />
+        // The review was opened for one exact proposal or revision, so its
+        // header names that ref until the diff loads, and when it cannot.
+        <RequestedRefContext.Provider value={documentDiffRequestedRef(entry.target)}>
+          <DocumentDiffDrawerContent
+            projectId={entry.projectId}
+            taskId={entry.taskId}
+            target={entry.target}
+            resultAttemptRef={entry.resultAttemptRef}
+            expanded={entry.expanded}
+            onClose={onClose}
+            onExpandedChange={onExpandedChange}
+          />
+        </RequestedRefContext.Provider>
       )}
     </Drawer>
   );
@@ -133,6 +138,11 @@ function ReviewDrawerContent({
       {children}
     </RefDrawerContent>
   );
+}
+
+/** The exact ref a document review was opened for: the proposal, or the revision it reviews. */
+export function documentDiffRequestedRef(target: DocumentDiffTarget): string {
+  return target.kind === "proposal_diff" ? target.proposalRef : target.toRef;
 }
 
 /**

@@ -20,7 +20,11 @@ import {
   type StageMemoryChange,
   type TaskMemoryChange,
 } from "@/lib/task-memory-changes";
-import { combinedMemoryChangeSides, memoryChangeFields } from "@/lib/memory-change-review";
+import {
+  combinedMemoryChangeSides,
+  memoryChangeFields,
+  memoryChangeLeavesShared,
+} from "@/lib/memory-change-review";
 
 /** The combined field diffs of a task's changes to one memory, newest first. */
 export function MemoryChangeFieldDiffs({
@@ -150,9 +154,10 @@ export function MemoryChangeReview({
   const oldest = group.changes[group.changes.length - 1];
   const fromDestination = oldest?.source === "stage" && oldest.status === "conflict";
   // A memory ref carries no project, so it only names a memory that exists in
-  // the project the reader is in.
+  // the shared memory of the project the reader is in.
+  const newest = group.changes[0];
   const memoryRef =
-    group.status === "applied" && entry.projectId === routeProjectId
+    newest && memoryChangeLeavesShared(newest) && entry.projectId === routeProjectId
       ? `memory://${String(group.seq)}`
       : null;
   return (
