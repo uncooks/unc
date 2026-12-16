@@ -32,7 +32,8 @@ import {
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
 import { GitProviderError } from "@/server/git/errors";
-import { createGitProviderForProject, type RuntimeGitProvider } from "@/server/git/provider";
+import { createGitProviderForProject } from "@/server/git/provider";
+import type { SelectedBranchProvider } from "@/server/git/remote-credentials";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
@@ -154,18 +155,13 @@ export async function ensureBaseBranchAvailable(
 }
 
 /** Check the exact writable branch before branch existence or creation. */
-async function checkSelectedBranch(
-  db: AppDb,
-  selected: PinnedExecutionRepository,
-  provider: Pick<RuntimeGitProvider, "branchRules" | "checkBranch">,
-  branch: string,
-) {
+async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, branch: string) {
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
     throw new GitProviderError("Invalid base branch.");
   const { assertSelectedRemoteBranchRules } = await import("@/server/git/remote-branch-rules");
-  await assertSelectedRemoteBranchRules(db, selected, branch, provider);
-  return provider.checkBranch(branch);
+  await assertSelectedRemoteBranchRules(db, target, branch);
+  return target.provider.checkBranch(branch);
 }
 
 export async function checkSelectedBaseBranch(
@@ -176,7 +172,6 @@ export async function checkSelectedBaseBranch(
   const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
   return checkSelectedBranch(
     db,
-    selected,
     await createSelectedBranchProvider(db, selected),
     opts?.branch ?? selected.baseBranch,
   );
@@ -191,9 +186,9 @@ export async function ensureSelectedBaseBranchAvailable(
   if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
     throw new GitProviderError("Base branch provisioning authority is missing.");
   const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
-  const provider = await createSelectedBranchProvider(db, selected, recipe);
-  if ((await checkSelectedBranch(db, selected, provider, recipe.branch)).exists) return;
-  await provider.pushBranch({
+  const target = await createSelectedBranchProvider(db, selected, recipe);
+  if ((await checkSelectedBranch(db, target, recipe.branch)).exists) return;
+  await target.provider.pushBranch({
     branchName: recipe.branch,
     baseShaOrRef: boundBaseProvisionSource(recipe),
   });
