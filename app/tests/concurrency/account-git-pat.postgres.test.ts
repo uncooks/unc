@@ -1213,6 +1213,8 @@ describePostgres("SSH final permission against repository replacement and signed
     "no socket",
     "no route",
     "lost ACK",
+    "foreign session",
+    "foreign lost ACK",
     "closing",
     "draining",
     "relay closing",
@@ -1258,16 +1260,41 @@ describePostgres("SSH final permission against repository replacement and signed
           expect(
             await driveGitPush(writer.db, commandId, { credential: { kind: "token" } }),
           ).toMatchObject({ state: "dispatching", sendAttempts: 1 });
-          if (mode === "lost ACK") {
+          if (mode === "foreign session") {
+            if (!authority) throw new Error("Missing session authority");
+            // Durable takeover while the old socket is still installed locally.
+            await writer.db
+              .update(runtimes)
+              .set({
+                activeConnectionId: randomUUID(),
+                activeConnectionSeq: authority.activeConnectionSeq + 1,
+              })
+              .where(eq(runtimes.id, runtimeId));
+            const held = authority.assertHeld.bind(authority);
+            vi.spyOn(authority, "assertHeld").mockImplementation(async (...input) => {
+              try {
+                await held(...input);
+              } catch (error) {
+                if (error instanceof Error) Object.setPrototypeOf(error, Error.prototype);
+                throw error;
+              }
+              throw new Error("Superseded authority admitted the old session");
+            });
+            await physicalBoundary(args, request.db, false);
+            return;
+          }
+          if (mode.endsWith("lost ACK")) {
             await physicalBoundary(args, request.db, false);
             await replaceSession(f);
-            throw new CommandAckLostError({
+            const lostAck = new CommandAckLostError({
               runtimeId,
               commandId,
               commandType: "GitPush",
               dispatchedAt: new Date(),
               message: "Socket replaced",
             });
+            if (mode === "foreign lost ACK") Object.setPrototypeOf(lostAck, Error.prototype);
+            throw lostAck;
           }
           const message = {
             v: RUNTIME_PROTOCOL_VERSION,
@@ -1330,7 +1357,7 @@ describePostgres("SSH final permission against repository replacement and signed
           .from(gitPushRequests)
           .where(eq(gitPushRequests.taskId, f.taskId));
         if (!row?.ownerEffectId) throw new Error("Missing owner");
-        const lost = mode === "lost ACK";
+        const lost = mode.endsWith("lost ACK");
         expect(row).toMatchObject({
           state: lost ? "awaiting_result" : "dispatching",
           sendAttempts: lost ? 1 : 0,
@@ -1340,8 +1367,9 @@ describePostgres("SSH final permission against repository replacement and signed
         expect(writes).not.toHaveBeenCalled();
         if (mode.endsWith("closing")) expect(socket.readyState).toBe(WebSocket.CLOSING);
         if (mode.endsWith("draining")) expect(isRuntimeSocketDraining(socket)).toBe(true);
-        if (withdraw || pair || mode === "no socket") await replaceSession(f);
-        const capture = withdraw ? await capturePushWithoutAck(f.runtimeId) : undefined;
+        const captureRetry = withdraw || mode === "foreign session";
+        if (captureRetry || pair || mode === "no socket") await replaceSession(f);
+        const capture = captureRetry ? await capturePushWithoutAck(f.runtimeId) : undefined;
         atStartBoundary = capture
           ? async (args) => {
               await capture.send(...args);
@@ -1355,7 +1383,7 @@ describePostgres("SSH final permission against repository replacement and signed
           now: await effectRetryClock(seed.db, { effectIds }),
         });
         expect(await loadGitPushRequest(seed.db, row.id)).toMatchObject({
-          state: lost || withdraw ? "awaiting_result" : "running",
+          state: lost || captureRetry ? "awaiting_result" : "running",
           sendAttempts: 1,
           command: row.command,
         });

@@ -34,6 +34,7 @@ import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-conte
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import {
+  isCommandAckLostError,
   isTaskExecutionPausedError,
   TaskExecutionPausedBeforeDispatchError,
 } from "@/server/runtime/command-errors";
@@ -122,7 +123,8 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
-import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
+import { isSessionSupersededError } from "@/server/runtime/session-superseded-error";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   agents,
   gitPushRequests,
@@ -159,7 +161,7 @@ import {
   gitPushCommand,
   gitPushSshCommand,
 } from "@/server/runtime/commands";
-import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/connection";
+import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import {
   gitPushResultSchema,
   runtimeCommandBodySchema,
@@ -1964,8 +1966,9 @@ async function driveGitPushInner(
       pin &&
       error instanceof RepoRuntimeTargetError &&
       error.outcome === "unavailable" &&
-      ((error.cause instanceof SessionSupersededError &&
-        !(error.cause instanceof CommandAckLostError)) ||
+      ((error.cause instanceof Error &&
+        !isCommandAckLostError(error.cause) &&
+        isSessionSupersededError(error.cause)) ||
         (error.cause instanceof CommandNotDispatchedError && error.cause.sessionUnavailable));
     if (
       error instanceof UnsentDispatchContentionError ||
@@ -1986,7 +1989,7 @@ async function driveGitPushInner(
           errorClass: "user_link_changed",
         },
       });
-    } else if (error instanceof CommandAckLostError) {
+    } else if (error instanceof Error && isCommandAckLostError(error)) {
       // Pinned starts and SSH keys are single-send even if the runtime drops its ACK cache.
       if (pin || row.origin === "ssh")
         await setRowState(db, row, ["dispatching"], "awaiting_result");

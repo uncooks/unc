@@ -1,3 +1,5 @@
+import { isCommandAckLostError } from "@/server/runtime/command-errors";
+import { isSessionSupersededError } from "@/server/runtime/session-superseded-error";
 import {
   executionFetchCredentialWitnessSchema,
   remoteAnchorSchema,
@@ -58,18 +60,13 @@ import { ProjectRepositoryMismatchError } from "@/server/git/errors";
 import { projectRepoSelection } from "./repo";
 import {
   authorityForRuntime,
-  CommandAckLostError,
   CommandNotDispatchedError,
   CommandPayloadTooLargeError,
   isRuntimeConnected,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
-import {
-  SessionSupersededError,
-  type AppDbOrTx,
-  type SessionAuthority,
-} from "@/server/runtime/session-authority";
+import { type AppDbOrTx, type SessionAuthority } from "@/server/runtime/session-authority";
 import { isRuntimeReachableByProject, lockRuntimeReachabilityForProject } from "./runtime-pinning";
 
 type RepoTaskOwner = Pick<typeof tasks.$inferSelect, "id" | "projectId" | "runtimeId">;
@@ -373,10 +370,16 @@ export async function sendRepoRuntimeCommand(
     );
   } catch (error) {
     // These subclasses carry uncertain dispatch or an invalid command payload.
-    if (error instanceof CommandAckLostError || error instanceof CommandPayloadTooLargeError) {
+    if (
+      (error instanceof Error && isCommandAckLostError(error)) ||
+      error instanceof CommandPayloadTooLargeError
+    ) {
       throw error;
     }
-    if (error instanceof CommandNotDispatchedError || error instanceof SessionSupersededError) {
+    if (
+      error instanceof CommandNotDispatchedError ||
+      (error instanceof Error && isSessionSupersededError(error))
+    ) {
       throw new RepoRuntimeTargetError("unavailable", "Repository runtime is unavailable", {
         cause: error,
       });
