@@ -15,6 +15,7 @@ import {
 } from "@/server/db/schema";
 import * as commands from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { getAuth } from "@/server/auth/auth";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
@@ -29,11 +30,7 @@ import {
   signUpAndCreateOrganization,
   type ScaffoldResult,
 } from "../helpers/fixtures";
-import {
-  acceptRuntimeCommand,
-  checkedSpyOn,
-  runSendBoundary,
-} from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { FIXTURE_GIT_ROUTE, seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { raiseTestNotification } from "../helpers/notifications";
@@ -150,40 +147,42 @@ async function retainAfterCleanup(
     worktreePath: owner.worktreePath,
   };
   const send = checkedSpyOn(commands, "sendRuntimeCommand");
-  function expectCleanup() {
-    expect(
-      send.mock.calls.map(([id, command, , , , , fence]) => [id, command, typeof fence]),
-    ).toEqual([
-      [runtimeId, { type: "RemoveWorktree", expectedAgentId: agentId, ...address }, "function"],
-      [
-        runtimeId,
-        { type: "PurgeAgentSession", taskId: f.taskId, agentId, ...address, ...FIXTURE_GIT_ROUTE },
-        "function",
-      ],
-    ]);
-  }
   try {
     const reconnectAt = await expectPending();
     expect(send).not.toHaveBeenCalled();
 
     await connectTestRuntime(db, runtimeId);
+    const dispatched: { runtimeId: string; command: RuntimeCommandBody; commandId: string }[] = [];
     let purgeRejected = false;
     send.mockImplementation(async (...args) => {
-      if (args[1].type !== "PurgeAgentSession") return acceptRuntimeCommand(...args);
-      await runSendBoundary(args);
-      purgeRejected = true;
-      throw new commands.CommandAckRejectedError(
-        must(args[4], "missing purge id"),
-        "purge rejected",
-      );
+      const [destination, command, , , id, , fence] = args;
+      const commandId = must(id, "missing cleanup command id");
+      if (!fence) throw new Error("unfenced cleanup command");
+      const before = dispatched.length;
+      await runSendBoundary(args, () => {
+        dispatched.push({ runtimeId: destination, command, commandId });
+      });
+      if (dispatched.length !== before + 1) throw new Error("expected one fenced cleanup send");
+      if (command.type === "PurgeAgentSession" && !purgeRejected) {
+        purgeRejected = true;
+        throw new commands.CommandAckRejectedError(commandId, "purge rejected");
+      }
+      return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true };
     });
     const retryAt = await expectPending(reconnectAt);
-    expectCleanup();
     expect(purgeRejected).toBe(true);
+    const refused = dispatched.splice(0);
+    expect(refused.map(({ runtimeId, command }) => [runtimeId, command])).toEqual([
+      [runtimeId, { type: "RemoveWorktree", expectedAgentId: agentId, ...address }],
+      [
+        runtimeId,
+        { type: "PurgeAgentSession", taskId: f.taskId, agentId, ...address, ...FIXTURE_GIT_ROUTE },
+      ],
+    ]);
+    expect(new Set(refused.map((entry) => entry.commandId)).size).toBe(2);
 
-    send.mockClear().mockImplementation(acceptRuntimeCommand);
     expect((await drainRetentionJobs(db, retryAt)).tasksDeleted).toBe(1);
-    expectCleanup();
+    expect(dispatched).toEqual(refused);
     expect(await db.select().from(tasks).where(eq(tasks.id, f.taskId))).toEqual([]);
   } finally {
     send.mockRestore();
