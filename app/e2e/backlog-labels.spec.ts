@@ -1255,6 +1255,90 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
       .toBe(true);
   });
 
+  test("warm inactive workflow reply cannot move a draft to an archived workflow", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 2200 });
+    const target = await createProjectWithCoordinator("move-workflow", false);
+    const id = target.projectId;
+    const fallback = await client.workflow.create.mutate({
+      projectId: id,
+      name: "Fallback",
+      coordinatorRoleId: target.coordinatorRoleId,
+    });
+    if (!fallback) throw new Error("Missing fallback workflow");
+    const brief = "Move after archive " + uniqueSuffix();
+    const draft = await client.task.createQuick.mutate({
+      projectId,
+      workflowId,
+      brief,
+      requirePlanApproval: false,
+      deliverable: "answer",
+    });
+    await openPane(page);
+    const workflows = (url: string) =>
+      url.includes("workflow.list") && decodeURIComponent(url).includes(id);
+    const warm = page.waitForResponse((r) => workflows(r.url()));
+    await openQuickCreate(page, id);
+    expect((await warm).ok()).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Create & open" })).toBeHidden();
+
+    const first = Promise.withResolvers<undefined>();
+    const second = Promise.withResolvers<undefined>();
+    const releaseFirst = Promise.withResolvers<undefined>();
+    const releaseSecond = Promise.withResolvers<undefined>();
+    const writes: string[] = [];
+    let reads = 0;
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = route.request().url();
+      if (url.includes("task.createQuick")) writes.push("create");
+      if (url.includes("task.updateStatus")) writes.push("abandon");
+      if (!workflows(url)) return route.continue();
+      const index = ++reads;
+      const response = await route.fetch();
+      const body = await response.text();
+      expect(body).toContain(fallback.id);
+      if (index === 1) {
+        expect(body).toContain(target.workflowId);
+        first.resolve(undefined);
+        await releaseFirst.promise;
+      } else {
+        expect(body).not.toContain(target.workflowId);
+        second.resolve(undefined);
+        await releaseSecond.promise;
+      }
+      await route.fulfill({ response });
+    });
+    try {
+      await dragRowToProject(page, draft.id, id);
+      await first.promise;
+      await client.workflow.delete.mutate({ projectId: id, id: target.workflowId });
+      // Flush the earlier workflow signal without changing the destination project.
+      const flush = page.waitForRequest((r) => r.url().includes("project.list"));
+      await publishUserSignal(page, { kind: "projectChanged", projectId });
+      await flush;
+      releaseFirst.resolve(undefined);
+      await second.promise;
+      expect(writes).toEqual([]);
+      expect((await client.task.get.query({ projectId, id: draft.id }))?.state.phase).toBe("setup");
+    } finally {
+      releaseFirst.resolve(undefined);
+      releaseSecond.resolve(undefined);
+    }
+    await expect
+      .poll(async () => (await client.task.get.query({ projectId, id: draft.id }))?.state)
+      .toMatchObject({ phase: "closed", outcome: "abandoned" });
+    expect(writes).toEqual(["create", "abandon"]);
+    const copies = (await client.task.list.query({ projectId: id })).filter(
+      (row) => row.briefExcerpt === brief,
+    );
+    expect(copies).toHaveLength(1);
+    expect(
+      (await client.task.get.query({ projectId: id, id: copies[0]?.id ?? "missing" }))?.workflowId,
+    ).toBe(fallback.id);
+  });
+
   for (const attach of [true, false]) {
     test(`warm Code move waits for ${attach ? "first attachment" : "last removal"} before any write`, async ({
       page,

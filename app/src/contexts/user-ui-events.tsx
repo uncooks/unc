@@ -926,7 +926,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
-        add(utils.workflow.list.invalidate({ projectId }, replaceColdRead));
+        // An imperative move can be the only reader. Invalidation alone
+        // leaves its warm, inactive request free to clear the stale mark.
+        add(utils.workflow.list.cancel({ projectId }));
+        add(utils.workflow.list.invalidate({ projectId }));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
         add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));

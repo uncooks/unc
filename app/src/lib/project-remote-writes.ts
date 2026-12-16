@@ -1,4 +1,4 @@
-import { CancelledError, type Query, type QueryClient } from "@tanstack/react-query";
+import { CancelledError, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { getQueryKey } from "@trpc/react-query";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -43,37 +43,34 @@ export function refreshProjectDefault(utils: TrpcUtils, projectId: string) {
  * cancellation rejects, but a warm one can resolve with the reverted row.
  * Only consume the settled cache after invalidation has cleared, never that
  * return value. Without an observer the caller starts the replacement. */
-export async function readCurrentProject(utils: TrpcUtils, client: QueryClient, id: string) {
-  const key = getQueryKey(trpc.project.get, { id }, "query");
+async function readFresh<T>(client: QueryClient, key: QueryKey, fetch: () => Promise<T>) {
   for (;;) {
     const before = client.getQueryState(key)?.dataUpdateCount ?? 0;
     try {
-      await utils.project.get.fetch({ id }, { staleTime: 0 });
+      await fetch();
     } catch (error) {
       if (!(error instanceof CancelledError) || !error.revert) throw error;
     }
-    const state = client.getQueryState<inferRouterOutputs<AppRouter>["project"]["get"]>(key);
-    if (!state) throw new Error("Project is no longer available");
+    const state = client.getQueryState<T>(key);
+    if (!state) throw new Error("Destination is no longer available");
     if (state.fetchStatus !== "idle") continue;
-    if (state.status === "error") throw state.error ?? new Error("Project read failed");
+    if (state.status === "error") throw state.error ?? new Error("Destination read failed");
     if (state.isInvalidated || state.dataUpdateCount === before) continue;
-    if (!state.data) throw new Error("Project is no longer available");
+    if (!state.data) throw new Error("Destination is no longer available");
     return state.data;
   }
 }
 
-/** An initial workflow list can be cancelled when membership changes. */
-export async function readWorkflowList(utils: TrpcUtils, projectId: string, staleTime?: number) {
-  for (;;) {
-    try {
-      return await utils.workflow.list.fetch(
-        { projectId },
-        staleTime === undefined ? undefined : { staleTime },
-      );
-    } catch (error) {
-      if (!(error instanceof CancelledError) || !error.revert) throw error;
-    }
-  }
+export function readCurrentProject(utils: TrpcUtils, client: QueryClient, id: string) {
+  return readFresh(client, getQueryKey(trpc.project.get, { id }, "query"), () =>
+    utils.project.get.fetch({ id }, { staleTime: 0 }),
+  );
+}
+
+export function readWorkflowList(utils: TrpcUtils, client: QueryClient, projectId: string) {
+  return readFresh(client, getQueryKey(trpc.workflow.list, { projectId }, "query"), () =>
+    utils.workflow.list.fetch({ projectId }, { staleTime: 0 }),
+  );
 }
 
 /** Read both halves of a move decision at one cache boundary. A workflow
@@ -87,7 +84,7 @@ export async function readMoveDestination(
   const workflowsKey = getQueryKey(trpc.workflow.list, { projectId }, "query");
   const projectKey = getQueryKey(trpc.project.get, { id: projectId }, "query");
   for (;;) {
-    await readWorkflowList(utils, projectId, 0);
+    await readWorkflowList(utils, client, projectId);
     await readCurrentProject(utils, client, projectId);
     const workflows =
       client.getQueryState<inferRouterOutputs<AppRouter>["workflow"]["list"]>(workflowsKey);

@@ -595,6 +595,56 @@ describe("connection edge during visibility catch-up", () => {
   );
 
   it.each(["success", "failure"])(
+    "replaces a warm unobserved workflow list mid-drag before deciding the move: %s",
+    async (outcome) => {
+      const projectId = scope.projectId;
+      const previous = Promise.withResolvers<string[]>();
+      const current = Promise.withResolvers<string[]>();
+      const project = Promise.withResolvers<string>();
+      const fetchWorkflows = vi.fn(() => current.promise).mockReturnValueOnce(previous.promise);
+      const fetchProject = vi.fn(() => project.promise);
+      const f = providerHarness(fetchProject, fetchWorkflows);
+      const key = getQueryKey(trpc.workflow.list, { projectId }, "query");
+      const warm = ["archived", "remaining"];
+      f.queryClient.setQueryData(key, warm);
+      const create = vi.fn();
+      const refused = vi.fn();
+      const decision = readMoveDestination(trpc.useUtils(), f.queryClient, projectId).then(
+        create,
+        refused,
+      );
+      await settle();
+      expect(f.queryClient.getQueryCache().find({ queryKey: key })?.getObserversCount()).toBe(0);
+      expect(fetchWorkflows).toHaveBeenCalledOnce();
+      f.send({ type: "workflowChanged", projectId });
+      await vi.advanceTimersByTimeAsync(200);
+      previous.resolve(warm);
+      await settle();
+      expect(fetchWorkflows).toHaveBeenCalledTimes(2);
+      expect(fetchProject).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      if (outcome === "failure") {
+        current.reject(new Error("Workflows unavailable"));
+        await decision;
+        expect(refused).toHaveBeenCalledOnce();
+        expect(create).not.toHaveBeenCalled();
+        return;
+      }
+      current.resolve(["remaining"]);
+      await settle();
+      expect(fetchProject).toHaveBeenCalledOnce();
+      expect(create).not.toHaveBeenCalled();
+      project.resolve("attached");
+      await decision;
+      expect(create).toHaveBeenCalledExactlyOnceWith({
+        workflows: ["remaining"],
+        destinationProject: "attached",
+      });
+      expect(refused).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["success", "failure"])(
     "rechecks both move inputs across alternating changes: %s",
     async (outcome) => {
       const projectId = scope.projectId;
