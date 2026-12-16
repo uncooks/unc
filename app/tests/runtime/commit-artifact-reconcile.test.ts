@@ -32,6 +32,7 @@ import {
   artifacts,
   events,
   externalFailureCauses,
+  pendingAgentInputs,
   projects,
   runtimes,
   taskEffects,
@@ -2354,7 +2355,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
           readOnly: false,
         },
       })
-      .where(eq(agents.id, ctx.coordinatorAgentId));
+      .where(inArray(agents.id, [ctx.coordinatorAgentId, ctx.workerAgentId]));
     const appId = ulid();
     const checkedAt = new Date().toISOString();
     await ctx.db.insert(accountIntegrations).values({
@@ -2411,7 +2412,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     reply = fullReply;
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
-    await amendCaller(ctx).amendGoalBase({
+    await gitCaller(ctx).amendGoalBase({
       projectId: ctx.projectId,
       taskId: ctx.taskId,
       baseBranch: "release",
@@ -2512,7 +2513,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     });
   }
 
-  function amendCaller(ctx: Awaited<ReturnType<typeof seed>>) {
+  function gitCaller(ctx: Awaited<ReturnType<typeof seed>>) {
     mockAmendExternalIo = true;
     return taskRouter.createCaller({
       db: ctx.db,
@@ -2566,7 +2567,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     reply = fullReply;
     expect(await runReconciles(ctx.db)).toEqual(["settled"]);
 
-    await amendCaller(ctx).amendGoalBase({
+    await gitCaller(ctx).amendGoalBase({
       projectId: ctx.projectId,
       taskId: ctx.taskId,
       baseBranch: "release",
@@ -2584,12 +2585,145 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     expect(await effectRows(ctx.db, ctx.taskId)).toHaveLength(2);
   });
 
+  it("repairs a worker's partial stable-head walk as part of a pinned goal amendment", async () => {
+    const ctx = await seedWithWorkerBranch();
+    await pinSecondRepository(ctx);
+    await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
+    await addCommit(ctx.db, {
+      ...ctx,
+      agentId: ctx.coordinatorAgentId,
+      sha: sha("1"),
+      message: "first",
+      alignKey: "patch-a",
+    });
+    const workerOld = await addCommit(ctx.db, {
+      ...ctx,
+      agentId: ctx.workerAgentId,
+      sha: sha("e"),
+      message: "first worker commit",
+      branch: WORKER_BRANCH,
+      alignKey: "worker-patch",
+    });
+    const workerHead = sha("f");
+    const workerWalk: ListBranchCommitsResult = {
+      resolvedHead: workerHead,
+      commits: [
+        { sha: sha("e"), message: "first worker commit", key: "worker-patch" },
+        { sha: workerHead, message: "second worker commit", key: "worker-second-patch" },
+      ],
+      known: [],
+      baseless: false,
+    };
+    const coordinatorTarget = `${BRANCH}@${sha("2")}`;
+    const workerTarget = `${WORKER_BRANCH}@${workerHead}`;
+    reply = baselessReply;
+    await observeHead(ctx);
+    const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+    await handleRuntimeSignal(
+      worktreeChanged(
+        ctx.workerAgentId,
+        ctx.workerIncarnation,
+        workerHead,
+        STREAM_EPOCH,
+        WORKER_BRANCH,
+      ),
+      fakeCtx(ctx.runtimeId),
+    );
+    repliesByBranch.set(WORKER_BRANCH, {
+      ...workerWalk,
+      commits: workerWalk.commits.slice(1),
+      baseless: true,
+    });
+    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
+    const initial = await effectRows(ctx.db, ctx.taskId);
+    expect(initial.find(({ target }) => target === coordinatorTarget)?.lastError).toContain(
+      "stayed unpaired",
+    );
+    expect(initial.find(({ target }) => target === workerTarget)?.lastError).toContain(
+      "stayed unpaired",
+    );
+
+    await gitCaller(ctx).amendGoalBase({
+      projectId: ctx.projectId,
+      taskId: ctx.taskId,
+      baseBranch: "release",
+    });
+    const armed = await effectRows(ctx.db, ctx.taskId);
+    expect(
+      armed
+        .filter(({ state }) => state === "pending")
+        .map(({ target }) => target)
+        .sort(),
+    ).toEqual([coordinatorTarget, workerTarget].sort());
+
+    reply = fullReply;
+    repliesByBranch.set(WORKER_BRANCH, workerWalk);
+    expect(await runReconciles(ctx.db)).toEqual(["settled", "settled"]);
+    const settled = await effectRows(ctx.db, ctx.taskId);
+    expect(settled).toHaveLength(4);
+    expect(settled).toContainEqual(
+      expect.objectContaining({ target: workerTarget, state: "succeeded", lastError: null }),
+    );
+    expect(await rows(ctx.db, ctx.taskId, WORKER_BRANCH)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: workerOld, sha: sha("e"), retired: false }),
+        expect.objectContaining({ sha: workerHead, retired: false }),
+      ]),
+    );
+    expect(sentBases()).toEqual(["main", "main", "release", "release"]);
+  });
+
+  it.each(["gitRebase", "gitMerge"] as const)(
+    "repairs a partial stable head in %s even if publication is interrupted after commit",
+    async (operation) => {
+      const ctx = await seedWithTwoCommits();
+      await settlePartial(ctx);
+      const caller = gitCaller(ctx);
+      const requestId = crypto.randomUUID();
+      const request = { projectId: ctx.projectId, taskId: ctx.taskId, requestId };
+      const eventModule = await import("@/server/engine/events");
+      const publish = vi
+        .spyOn(eventModule, "publishInsertedTaskEvent")
+        .mockRejectedValueOnce(new Error("publication interrupted"));
+      try {
+        await expect(caller[operation](request)).rejects.toThrow("publication interrupted");
+        const armed = await effectRows(ctx.db, ctx.taskId);
+        expect(armed).toHaveLength(2);
+        expect(armed[1]).toMatchObject({ state: "pending", target: `${BRANCH}@${sha("2")}` });
+
+        await expect(caller[operation](request)).resolves.toMatchObject({ baseBranch: "main" });
+        expect(publish).toHaveBeenCalledTimes(1);
+        expect(fetchAmend).toHaveBeenCalledTimes(1);
+        const key = `git-sync:${ctx.taskId}:${requestId}`;
+        expect(await ctx.db.select().from(events).where(eq(events.dedupeKey, key))).toHaveLength(1);
+        expect(
+          await ctx.db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.notificationId, key)),
+        ).toHaveLength(1);
+        expect(await effectRows(ctx.db, ctx.taskId)).toHaveLength(2);
+
+        reply = fullReply;
+        expect(await runReconciles(ctx.db)).toEqual(["settled"]);
+        const settled = await effectRows(ctx.db, ctx.taskId);
+        expect(settled[1]).toMatchObject({ state: "succeeded", lastError: null });
+        expect((await rows(ctx.db, ctx.taskId)).find(({ id }) => id === ctx.old)).toMatchObject({
+          sha: sha("1"),
+          retired: false,
+        });
+      } finally {
+        publish.mockRestore();
+      }
+    },
+  );
+
   it("arms nothing on an amend while a reconcile for the head is pending", async () => {
     const ctx = await seedWithTwoCommits();
     await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
     await observeHead(ctx);
 
-    await amendCaller(ctx).amendGoalBase({
+    await gitCaller(ctx).amendGoalBase({
       projectId: ctx.projectId,
       taskId: ctx.taskId,
       baseBranch: "release",

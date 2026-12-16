@@ -588,8 +588,52 @@ export async function armCommitArtifactReconcileForBaseChange(
  * the older one is not what the Result receipt reads, and a second fetch
  * finds it `pending` and arms nothing.
  *
- * Returns how many rows it armed.
+ * Call under the task owner lock. Returns how many rows it armed.
  */
+export async function rearmPartialCommitArtifactReconcilesInTransaction(
+  tx: Tx,
+  taskId: string,
+): Promise<number> {
+  const owners = await tx
+    .select({ id: agents.id, branch: agents.branchName })
+    .from(agents)
+    .where(eq(agents.taskId, taskId))
+    .orderBy(asc(agents.id));
+  let baseBranch: string | null | undefined;
+  let armed = 0;
+  for (const owner of owners) {
+    if (!owner.branch) continue;
+    const head = await latestJournaledBranchHead(tx, {
+      taskId,
+      agentId: owner.id,
+      branch: owner.branch,
+    });
+    if (head === null) continue;
+    const newest = await newestReconcileRow(tx, {
+      taskId,
+      target: commitArtifactReconcileTarget(owner.branch, head),
+    });
+    const rerun =
+      newest !== null &&
+      (newest.state === "leased" ||
+        newest.state === "ambiguous" ||
+        (newest.state === "succeeded" && newest.lastError !== null));
+    if (!rerun) continue;
+    baseBranch ??= await currentReconcileBaseBranch(tx, taskId);
+    const inserted = await insertCommitArtifactReconcile(tx, {
+      taskId,
+      agentId: owner.id,
+      branch: owner.branch,
+      baseBranch,
+      head,
+      ownerKey: `${String(owner.id)}:fetch:${ulid()}`,
+    });
+    if (inserted) armed += 1;
+  }
+  return armed;
+}
+
+/** Standalone fetch repair; callers already holding the task owner use the transaction helper. */
 export async function rearmPartialCommitArtifactReconciles(
   db: AppDb,
   taskId: string,
@@ -600,45 +644,10 @@ export async function rearmPartialCommitArtifactReconciles(
       tx,
       taskId,
       async (ownerTx): Promise<TaskEntitySingleMutation<number>> => {
-        const owners = await ownerTx
-          .select({ id: agents.id, branch: agents.branchName })
-          .from(agents)
-          .where(eq(agents.taskId, taskId))
-          .orderBy(asc(agents.id));
-        let baseBranch: string | null | undefined;
-        let armed = 0;
-        for (const owner of owners) {
-          if (!owner.branch) continue;
-          const head = await latestJournaledBranchHead(ownerTx, {
-            taskId,
-            agentId: owner.id,
-            branch: owner.branch,
-          });
-          if (head === null) continue;
-          const newest = await newestReconcileRow(ownerTx, {
-            taskId,
-            target: commitArtifactReconcileTarget(owner.branch, head),
-          });
-          const rerun =
-            newest !== null &&
-            (newest.state === "leased" ||
-              newest.state === "ambiguous" ||
-              (newest.state === "succeeded" && newest.lastError !== null));
-          if (!rerun) continue;
-          baseBranch ??= await currentReconcileBaseBranch(ownerTx, taskId);
-          const inserted = await insertCommitArtifactReconcile(ownerTx, {
-            taskId,
-            agentId: owner.id,
-            branch: owner.branch,
-            baseBranch,
-            head,
-            ownerKey: `${String(owner.id)}:fetch:${ulid()}`,
-          });
-          if (inserted) armed += 1;
-        }
+        const armed = await rearmPartialCommitArtifactReconcilesInTransaction(ownerTx, taskId);
         return {
           value: armed,
-          sources: armed > 0 ? (["task_effects"] as TaskEntityDependencySource[]) : [],
+          sources: armed > 0 ? ["task_effects"] : [],
         };
       },
     ),

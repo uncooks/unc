@@ -197,7 +197,7 @@ export async function sendTaskFetchRepo(
   return ack;
 }
 
-export async function rearmFetchedTaskReconciles(db: AppDb, taskId: string): Promise<void> {
+async function rearmFetchedTaskReconciles(db: AppDb, taskId: string): Promise<void> {
   try {
     await rearmPartialCommitArtifactReconciles(db, taskId);
   } catch (error) {

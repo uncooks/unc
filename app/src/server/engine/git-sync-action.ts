@@ -14,7 +14,10 @@ import { ADVISORY_WRITE_REFUSAL } from "./push";
 import { lockProjectRow } from "./project-row-lock";
 import { getCoordinatorAgentForTask } from "./coordinator";
 import { checkSelectedBaseBranch, lockRuntimeReachabilityForProject } from "./runtime-pinning";
-import { armCommitArtifactReconcileForBaseChange } from "@/server/task-state/effects/commit-artifact-reconcile";
+import {
+  armCommitArtifactReconcileForBaseChange,
+  rearmPartialCommitArtifactReconcilesInTransaction,
+} from "@/server/task-state/effects/commit-artifact-reconcile";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import {
@@ -41,11 +44,7 @@ import { CommandAckRejectedError } from "@/server/runtime/commands";
 import { fetchRepoResultSchema } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "./repo-runtime";
-import {
-  rearmFetchedTaskReconciles,
-  sendPinnedTaskFetchRepo,
-  sendTaskFetchRepo,
-} from "./repo-fetch";
+import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "./repo-fetch";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "./events";
 import { insertChatFailureEvent } from "./chat-failure-events";
 import {
@@ -548,6 +547,8 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
           baseBranch: normalizedBranch,
         });
       }
+      // Arm the coordinator's amendment first so fetch repair can reuse that pending walk.
+      if (!localGoal) await rearmPartialCommitArtifactReconcilesInTransaction(tx, task.id);
       if (warning)
         await insertChatFailureEvent(tx, {
           taskId: task.id,
@@ -569,7 +570,6 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
   );
   if (result.value.event) {
     await publishInsertedTaskEvent(db, result.value.event);
-    if (!amend && !localGoal) await rearmFetchedTaskReconciles(db, task.id);
     await dispatchQueuedInputAfterCommit(db, { agentId: target.witness.agentId, armed: null });
   }
   return { task: result.value.task, baseBranch: result.value.baseBranch };
