@@ -1155,8 +1155,8 @@ test.describe("document attachments and review drawers", () => {
       const general = diffDrawer.getByRole("textbox", { name: "General comment", exact: true });
       const send = diffDrawer.getByTestId("document-diff-comments-submit");
       await diffDrawer.getByTestId("content-mode-old").click();
-      await expect(general).toHaveCount(0);
-      await diffDrawer.getByTestId("content-mode-new").click();
+      await expect(oldDrawer.getByRole("textbox", { name: "General comment" })).toHaveCount(0);
+      await oldDrawer.getByTestId("content-mode-new").click();
       await expect(general).toContainText("Discard this document feedback.");
       await expect(send).toBeDisabled();
     });
