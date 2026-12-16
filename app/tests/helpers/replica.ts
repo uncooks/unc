@@ -145,11 +145,14 @@ export async function socketOwnerTestReplicas(db: AppDb, runtimeId: string) {
         request.requiredCapabilities,
         request.authority,
         request.beforeDispatch,
-        async (dispatch) => {
-          if (request.dispatchFence) await request.dispatchFence(dispatch);
-          else dispatch();
-          admitted.push(request);
-        },
+        Object.assign(
+          async (dispatch: () => void) => {
+            if (request.dispatchFence) await request.dispatchFence(dispatch);
+            else dispatch();
+            admitted.push(request);
+          },
+          { policy: request.dispatchFence?.policy },
+        ),
         deadline,
       ),
   });

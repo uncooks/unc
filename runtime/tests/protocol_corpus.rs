@@ -1453,6 +1453,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 "unauthorized",
                 "forbidden",
                 "repository_identity_mismatch",
+                "create_refused",
                 "merge_refused",
                 "merge_raced",
                 "merge_target_changed",

@@ -523,17 +523,44 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Err(ProviderError::invalid("provider pagination limit exceeded"))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha.as_deref() {
+                let branch = t
+                    .get(&format!("/branches/{}", segment(&head_branch)?), &[])
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["sha"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload = json!({"head":head_branch,"base":base_branch,"title":title});
             if let Some(body) = body {
                 payload["body"] = json!(body);
             }
-            let data = t.json(Method::POST, "/pulls", &[], Some(payload)).await?;
+            let reply = t
+                .request(
+                    Method::POST,
+                    "/pulls",
+                    &[],
+                    Some(payload),
+                    false,
+                    None,
+                    false,
+                )
+                .await?;
+            if expected_head_sha.is_some()
+                && reply.status.as_u16() == 422
+                && !reply.truncated
+                && super::error_body::github_no_commits(&reply.bytes, &base_branch, &head_branch)
+            {
+                return Err(reply.error("create_refused", "Pull request has no commits".into()));
+            }
+            let data = reply.json()?;
             Ok(
                 json!({"id":id(&data,"id")?,"number":data["number"],"webUrl":string(&data,"html_url")?,"headSha":string(&data["head"],"sha")?,"sourceRepositoryId":id(&data["head"]["repo"],"id").ok(),"targetRepositoryId":id(&data["base"]["repo"],"id").ok()}),
             )
