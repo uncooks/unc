@@ -100,6 +100,7 @@ const BASE_CAPABILITIES: &[&str] = &[
     "pinned-publication-v1",
     "repository-bound-hooks-v1",
     "repository-editor-reads-v1",
+    "repository-bound-branches-v1",
 ];
 
 #[tokio::test]

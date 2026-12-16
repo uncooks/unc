@@ -105,7 +105,7 @@ fn base_branch_moved(res: &Reply) -> bool {
 async fn get_status(t: &Transport, number: u64) -> Result<Value> {
     status(&t.get(&format!("/pulls/{number}"), &[]).await?, false)
 }
-async fn resolve(t: &Transport, value: &str) -> Result<String> {
+async fn resolve(t: &Transport, value: &str, exact_branch: bool) -> Result<String> {
     if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(value.to_ascii_lowercase());
     }
@@ -121,6 +121,14 @@ async fn resolve(t: &Transport, value: &str) -> Result<String> {
         return Err(ProviderError::invalid(
             "reference does not point to a commit",
         ));
+    }
+    if exact_branch {
+        if string(&data, "ref")? != value {
+            return Err(ProviderError::invalid(
+                "provider returned a different source branch",
+            ));
+        }
+        return super::branch_source_commit(&data["object"], "sha");
     }
     string(&data["object"], "sha")
 }
@@ -381,7 +389,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                     false,
                 )
                 .await?;
-            if response.status.as_u16() == 404 {
+            if super::branch_is_missing(&response, bound.is_some(), "Branch not found") {
                 return Ok(json!({"exists":false}));
             }
             response.check()?;
@@ -390,8 +398,10 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         PushBranch {
             branch_name,
             base_sha_or_ref,
+            ..
         } => {
-            let sha = resolve(t, &base_sha_or_ref).await?;
+            let exact_branch = bound.is_some() && base_sha_or_ref.starts_with("refs/heads/");
+            let sha = resolve(t, &base_sha_or_ref, exact_branch).await?;
             t.json(
                 Method::POST,
                 "/git/refs",
@@ -447,12 +457,11 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(Value::Null)
         }
         ListRepoFiles { r#ref, .. } => {
-            let r#ref = if bound.is_some() {
-                format!("refs/heads/{}", r#ref)
+            let sha = if bound.is_some() {
+                resolve(t, &format!("refs/heads/{}", r#ref), true).await?
             } else {
-                r#ref
+                resolve(t, &r#ref, false).await?
             };
-            let sha = resolve(t, &r#ref).await?;
             let data = t
                 .get(
                     &format!("/git/trees/{}", segment(&sha)?),

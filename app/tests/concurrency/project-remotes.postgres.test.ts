@@ -1,3 +1,10 @@
+import * as remoteConnection from "@/server/git/remote-connection";
+import {
+  projectRepositoryMetadata,
+  defaultRepositoryConnections,
+} from "@/server/git/project-repository-metadata";
+import { projectRouter } from "@/server/trpc/routers/project";
+import { playbookRouter } from "@/server/trpc/routers/playbook";
 import { createHash, createHmac } from "node:crypto";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
@@ -13,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
+import { ulid } from "ulid";
 import type { JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
@@ -26,7 +34,7 @@ import { ReplicaTransport } from "@/server/replica/transport";
 import { replicaTestNetwork } from "../helpers/replica";
 import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
 import { rotateAppSecrets } from "@/server/app-secrets/rotate";
-import { fullGitShaSchema } from "@/server/db/json-types";
+import { fullGitShaSchema, taskCodeTargetSchema } from "@/server/db/json-types";
 import {
   appendAndProjectTaskLifecycle,
   loadTaskLifecycleReplay,
@@ -36,6 +44,7 @@ import {
   insertTaskWithBaselineState,
   insertPendingEffect,
   loadBaselineLifecycleEvent,
+  repositoryPreflight,
   seedProjectFixture,
 } from "../helpers/postgres-task-state";
 import { resolveTargetConnection } from "@/server/git/connection";
@@ -88,6 +97,11 @@ import {
   projectBranchRules,
   projectWebhookRegistrations,
   agents,
+  events,
+  pendingAgentInputs,
+  spawnCredentialWitnesses,
+  taskAgentResumeOwners,
+  taskEffects,
   gitPushRequests,
   accountIntegrations,
   accountIntegrationProjects,
@@ -216,9 +230,392 @@ describePostgres("project remote storage", () => {
       .insert(projects)
       .values(["one", "two"].map((id) => ({ id, slug: id, accountId: owner.accountId })));
   }, 120000);
+
+  it("execution preflight reports paused launch lineage and unanchored reissue before and after pinning", async () => {
+    const { db } = first;
+    const fixture = await seedProjectFixture(first);
+    const taskId = await insertTaskWithBaselineState(first, fixture, { number: 1 });
+    const base = "main";
+    await db
+      .update(tasks)
+      .set({
+        deliveryCode: "not_required",
+        baseBranch: base,
+        codeTarget: taskCodeTargetSchema.parse({
+          kind: "trigger_pr_head",
+          repository: { repoUrl: repo.repoUrl, provider: "github", forgeRepoId: repo.forgeRepoId },
+          branch: "pr-head",
+          baseBranch: base,
+          initialHeadSha: "1".repeat(40),
+        }),
+      })
+      .where(eq(tasks.id, taskId));
+    const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+    const incarnation = crypto.randomUUID();
+    const parkedIncarnation = crypto.randomUUID();
+    const agentFields = {
+      taskId,
+      runtimeId,
+      roleId: fixture.roleId,
+      source: "runtime",
+      state: "unknown",
+      agentConfig: { type: "claude", model: "sonnet" },
+      worktreePath: "",
+      branchName: "work",
+      executionGeneration: 1,
+    } as const;
+    const [agent, parked] = await db
+      .insert(agents)
+      .values([
+        { ...agentFields, wireName: "coordinator", turnIncarnationId: incarnation },
+        {
+          ...agentFields,
+          wireName: "worker",
+          turnIncarnationId: parkedIncarnation,
+          lastSpawnAt: new Date(),
+        },
+      ])
+      .returning();
+    if (!agent || !parked) throw new Error("Missing execution owners");
+
+    const eventId = ulid();
+    const commandId = ulid();
+    await db.insert(events).values({
+      id: eventId,
+      taskId,
+      eventType: "TaskPlanningStarted",
+      source: "user",
+      lifecycleSubjectKind: "task",
+      lifecycleTaskId: taskId,
+      previousLifecycleEventId: await loadBaselineLifecycleEvent(first, taskId),
+      dedupeKey: `task-first-start:${commandId}`,
+      payload: { type: "TaskPlanningStarted", cycle: 1 },
+    });
+    const provision = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "base_branch_provision",
+      target: base,
+    });
+    const original = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "runtime_spawn",
+      target: String(agent.id),
+      agentId: String(agent.id),
+      runtimeId,
+      executionGeneration: 1,
+    });
+    const oldRequest = ulid();
+    const recipe = {
+      requestId: oldRequest,
+      firstStart: true,
+      firstStartProvisionEffectId: provision,
+    };
+    await db
+      .update(taskEffects)
+      .set({
+        state: "dead",
+        payload: recipe,
+        spawnIncarnationId: incarnation,
+      })
+      .where(eq(taskEffects.id, original));
+    await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, provision));
+    const assignment = ulid();
+    await db.insert(pendingAgentInputs).values({
+      id: assignment,
+      taskId,
+      targetAgentId: agent.id,
+      kind: "task_assignment",
+      notificationId: `first-start-assignment:${taskId}:${commandId}`,
+      payload: "Reserved assignment",
+    });
+    const pausedOwner = ulid();
+    const parkedOwner = ulid();
+    const resumeFields = {
+      taskId,
+      runtimeId,
+      state: "remembered",
+      predecessorExecutionGeneration: 1,
+      stopProvenAt: new Date(),
+      stopProofId: "test-stop-proof",
+    } as const;
+    await db.insert(taskAgentResumeOwners).values([
+      {
+        ...resumeFields,
+        id: pausedOwner,
+        agentId: agent.id,
+        mode: "rearm",
+        predecessorSpawnIncarnationId: incarnation,
+        acceptedLaunch: recipe,
+        demandOrderId: ulid(),
+        continueNotificationId: ulid(),
+      },
+      {
+        ...resumeFields,
+        id: parkedOwner,
+        agentId: parked.id,
+        mode: "continue",
+        predecessorSpawnIncarnationId: parkedIncarnation,
+        demandOrderId: ulid(),
+        continueNotificationId: ulid(),
+      },
+    ]);
+
+    const wake = await insertPendingEffect(first, {
+      taskId,
+      lifecycleEventId: eventId,
+      kind: "runtime_wake",
+      target: String(parked.id),
+      agentId: String(parked.id),
+      runtimeId,
+      executionGeneration: 1,
+    });
+    const root = ulid();
+    const wakeCommand = ulid();
+    await db
+      .update(taskEffects)
+      .set({
+        state: "succeeded",
+        spawnIncarnationId: parkedIncarnation,
+        payload: { requestId: wakeCommand, credentialReissueRoot: root },
+      })
+      .where(eq(taskEffects.id, wake));
+    await db.insert(spawnCredentialWitnesses).values({
+      commandId: wakeCommand,
+      rootCommandId: root,
+      effectId: wake,
+      taskId,
+      agentId: parked.id,
+      runtimeId,
+      generation: 1,
+      incarnation: parkedIncarnation,
+      repoExpiries: [],
+      reissued: true,
+      kind: "wake",
+    });
+
+    const blockedPause = {
+      reason: "resume_launch",
+      owner_id: pausedOwner,
+      original_launch_effect_id: original,
+      provision_effect_id: provision,
+      provision_state: "succeeded",
+      assignment_input_id: assignment,
+    };
+    const checkpoint = async () => {
+      const { execution_continuations, execution_blockers } = await repositoryPreflight(first);
+      expect(execution_continuations).toBe(1);
+      expect(execution_blockers).toEqual([expect.objectContaining(blockedPause)]);
+    };
+    await checkpoint();
+    const attached = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...repo,
+        accountId: fixture.accountId,
+        projectId: fixture.projectId,
+      }),
+    );
+    await db.update(tasks).set({ remoteId: attached.id }).where(eq(tasks.id, taskId));
+    await checkpoint();
+
+    // A rearmed attempt has no current command witness yet; historical evidence
+    // from a different incarnation cannot stand in for its missing original.
+    const nextRoot = ulid();
+    await db
+      .update(taskEffects)
+      .set({
+        state: "pending",
+        spawnIncarnationId: crypto.randomUUID(),
+        payload: { requestId: ulid(), credentialReissueRoot: nextRoot },
+      })
+      .where(eq(taskEffects.id, wake));
+    const preflight = await repositoryPreflight(first);
+    expect(preflight.execution_continuations).toBe(2);
+    expect(preflight.execution_blockers).toContainEqual(
+      expect.objectContaining({
+        reason: "credential_reissue",
+        owner_id: wake,
+        credential_root_id: nextRoot,
+        witness_command_id: null,
+      }),
+    );
+    expect(preflight.execution_blockers).toContainEqual(expect.objectContaining(blockedPause));
+    expect(
+      await db
+        .select({ id: pendingAgentInputs.id })
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, taskId)),
+    ).toEqual([{ id: assignment }]);
+  });
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.destroy();
+  });
+
+  async function metadataFixture(session: PostgresSession) {
+    await first.db
+      .insert(users)
+      .values({ id: "reader", name: "Reader", email: "reader@example.test" });
+    await first.db.insert(members).values({
+      id: "member",
+      userId: "reader",
+      organizationId: owner.accountId,
+      role: "member",
+      createdAt: new Date(),
+    });
+    const remote = await first.db.transaction((tx) => insertProjectRemote(tx, repo));
+    const ctx = { db: session.db, session: { user: { id: "reader" }, session: {} } } as never;
+    return {
+      remote,
+      browser: projectRouter.createCaller(ctx),
+      library: playbookRouter.createCaller(ctx),
+    };
+  }
+
+  it("rechecks playbook eligibility after waiting for last removal", async () => {
+    const installer = await env.session("installer");
+    const { remote, library } = await metadataFixture(installer);
+    await first.db
+      .update(projects)
+      .set({ repoUrl: repo.repoUrl, defaultBranch: "main", gitProvider: "github" })
+      .where(eq(projects.id, owner.projectId));
+    const { operation } = await first.db.transaction(async (tx) => {
+      await retireProjectRemote(tx, remote, "retiring");
+      await retireProjectRemote(tx, remote, "retired");
+      const operation = library.install({ projectId: owner.projectId, playbookId: "solo" });
+      expect(await env.waitUntilBlocked(installer, { operation })).toContain(first.pid);
+      return { operation };
+    });
+    await expect(operation).rejects.toThrow("needs a repository");
+    expect(await first.query("select id from workflows union all select id from roles")).toEqual(
+      [],
+    );
+  });
+
+  it("holds install membership through role writes", async () => {
+    const installer = await env.session("installer");
+    const revoker = await env.session("revoker");
+    const { library } = await metadataFixture(installer);
+    await first.query(
+      "insert into roles(id,project_id,name,description,system_prompt,agent) values ('role','one','role','','','{}')",
+    );
+    const { operation, revoke } = await first.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from roles for update`);
+      const operation = library.install({ projectId: owner.projectId, playbookId: "solo" });
+      expect(await env.waitUntilBlocked(installer, { operation })).toContain(first.pid);
+      const revoke = revoker.db.delete(members).where(eq(members.id, "member")).execute();
+      expect(await env.waitUntilBlocked(revoker, { operation: revoke })).toContain(installer.pid);
+      return { operation, revoke };
+    });
+    await expect(operation).resolves.toEqual({ installed: ["solo"] });
+    await revoke;
+    await expect(library.listForProject({ projectId: owner.projectId })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("keeps the default and readiness in one snapshot and blocks conflicting identity despite healthy coverage", async () => {
+    const reader = await env.session("reader");
+    const { browser, remote, library } = await metadataFixture(reader);
+    const { db } = first;
+    const pat = await seedGithubPat([
+      {
+        repoUrl: remote.repoUrl,
+        repoUrlKey: remote.repoUrlKey,
+        forgeRepoId: repo.forgeRepoId,
+        verifiedAt: new Date().toISOString(),
+      },
+    ]);
+    await db.insert(accountIntegrationProjects).values({ ...owner, accountIntegrationId: pat.id });
+    const get = () => browser.get({ id: owner.projectId });
+    async function check(conflict: boolean) {
+      const views = [
+        await get(),
+        ...(await browser.list()),
+        ...(await browser.listForAccount({ accountId: owner.accountId })),
+      ].filter((v) => v.id === owner.projectId);
+      expect(views).toHaveLength(3);
+      for (const row of views) {
+        expect(row).toMatchObject({
+          repoUrl: remote.repoUrl,
+          defaultBranch: remote.defaultBranch,
+          connection: { kind: "pat", ready: !conflict },
+        });
+        expect(row.connection?.problems.map((p) => p.code)).toEqual(
+          conflict ? ["repository_identity_conflict"] : [],
+        );
+        if (conflict)
+          expect(row.connection?.problems[0]?.message).toMatch(
+            /restore the original repository.*reverify/,
+          );
+        expect(JSON.stringify(row)).not.toMatch(
+          /github-token|ciphertext|verifiedSecret|coverageFence|sshReady|webhookSecret|repositoryConflictRevision|add a .*token/i,
+        );
+      }
+    }
+    await check(false);
+    const sibling = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...other, defaultBranch: "trunk" }),
+    );
+    await db.transaction((tx) => setDefaultProjectRemote(tx, sibling));
+    expect(await get()).toMatchObject({
+      repoUrl: sibling.repoUrl,
+      defaultBranch: "trunk",
+      connection: { ready: false },
+    });
+    expect((await browser.list()).find((row) => row.id === owner.projectId)).toMatchObject({
+      repoUrl: sibling.repoUrl,
+      connection: { ready: false },
+    });
+    await db.transaction((tx) => setDefaultProjectRemote(tx, remote));
+    await recordRepositoryObservations(db, owner.accountId, [
+      { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
+    ]);
+    await check(true);
+    const meta = await projectRepositoryMetadata(db, [owner.projectId], "remote-only");
+    expect((await defaultRepositoryConnections(db, meta)).get(owner.projectId)).toMatchObject({
+      ready: false,
+      sshReady: false,
+    });
+    expect(
+      (await library.listForProject({ projectId: owner.projectId })).some((p) => p.id === "solo"),
+    ).toBe(true);
+    await db
+      .update(projectGitRemotes)
+      .set({ repositoryConflictRevision: null })
+      .where(eq(projectGitRemotes.id, remote.id));
+    await check(false);
+
+    const resolve = remoteConnection.remoteConnections;
+    const spy = vi
+      .spyOn(remoteConnection, "remoteConnections")
+      .mockImplementationOnce(async (...args) => {
+        await db.transaction(async (tx) => {
+          await tx
+            .update(projectGitRemotes)
+            .set({ defaultBranch: "next" })
+            .where(eq(projectGitRemotes.id, remote.id));
+          await tx.insert(remoteBranchRules).values({
+            projectId: owner.projectId,
+            remoteId: remote.id,
+            forgeRepoId: repo.forgeRepoId,
+            branch: "next",
+            requiresSignedCommits: true,
+            checkedAt: new Date(),
+          });
+        });
+        return resolve(...args);
+      });
+    try {
+      expect(await get()).toMatchObject({
+        defaultBranch: remote.defaultBranch,
+        connection: { ready: true },
+      });
+      expect(await get()).toMatchObject({ defaultBranch: "next", connection: { ready: false } });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("latches exact authenticated observations without grants and preserves frozen identity", async () => {

@@ -9,7 +9,7 @@ import {
   spawnCoordinatorAndDeliverTask,
 } from "@/server/engine/scheduled-dispatch";
 import { must } from "../helpers/assert";
-import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { updateTaskPolicy } from "../helpers/fixtures";
 
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -65,6 +65,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestDb } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
@@ -103,7 +104,7 @@ vi.mock("@/server/runtime/commands", async () => {
     sendRuntimeCommand: checkedRuntimeCommandMock(
       async (
         _runtimeId,
-        _command,
+        command,
         _timeoutMs,
         _authority,
         commandId,
@@ -114,11 +115,29 @@ vi.mock("@/server/runtime/commands", async () => {
         await dispatchFence?.(() => {
           /* stands in for the synchronous socket send */
         });
+        if (command.type === "ProviderOp" && command.op.type === "probe") {
+          expect(command).toMatchObject({
+            repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+          });
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
           commandId: commandId ?? "test",
           accepted: true,
+          ...(command.type === "ProviderOp" && command.op.type === "probe"
+            ? {
+                result: {
+                  ok: true,
+                  value: {
+                    gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+                    defaultBranch: "main",
+                    repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+                  },
+                },
+              }
+            : {}),
         };
       },
     ),
@@ -205,6 +224,8 @@ async function startCreatedFixture(db: TestDb, taskId: string, runtimeId: string
 }
 
 /** A `created` task on a project that either has a repo or does not. */
+const testRepository = FIXTURE_GIT_ROUTE;
+
 async function seedCreatedTask(db: TestDb, opts: { repo: boolean }): Promise<Seeded> {
   const accountId = ulid();
   await seedAccount(db, {
@@ -233,6 +254,7 @@ async function seedCreatedTask(db: TestDb, opts: { repo: boolean }): Promise<See
           repoUrl: "https://github.com/o/r",
           defaultBranch: "main",
           gitProvider: "github" as const,
+          forgeRepoId: testRepository.verifiedOwner.repositoryId,
         }
       : { repoUrl: null, defaultBranch: null, gitProvider: null }),
   });
@@ -546,7 +568,7 @@ describe("dispatching a task on a repo-less project", () => {
       const call = lastSpawnCommand();
       expect(call?.gitConfig).toMatchObject({
         authScheme: (await envelopeForProject(db, projectId)) == null ? null : "github_token",
-        repoUrl: "https://github.com/o/r",
+        ...testRepository,
         gitToken: await envelopeForProject(db, projectId),
         worktree: { type: "Branch", parentBranch: "main" },
       });
@@ -977,10 +999,12 @@ describe("worktree teardown on a repo-less project", () => {
     }
   });
 
-  it("still passes the repoUrl through for a repo-backed project", async () => {
+  it("removes the original repository checkout using its frozen owner", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { accountId, taskId, coordRoleId } = await seedCreatedTask(db, { repo: true });
+      const { accountId, taskId, projectId, coordRoleId } = await seedCreatedTask(db, {
+        repo: true,
+      });
       const { runtimeId } = await createTestRuntime(db, {
         accountId,
       });
@@ -993,18 +1017,43 @@ describe("worktree teardown on a repo-less project", () => {
         })
         .where(eq(runtimes.id, runtimeId));
       await connectTestRuntime(db, runtimeId);
-      await db.insert(agents).values({
-        taskId,
-        runtimeId,
-        roleId: coordRoleId,
-        state: "unknown",
-        agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "/repos/worktrees/github.com-o-r/7",
-        branchName: "b",
-        wireName: "coordinator",
-        instanceIndex: 1,
-        turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-      });
+      const [agent] = await db
+        .insert(agents)
+        .values({
+          taskId,
+          runtimeId,
+          roleId: coordRoleId,
+          state: "unknown",
+          agentConfig: { type: "claude", model: "opus" },
+          branchName: "b",
+          worktreePath: "",
+          wireName: "coordinator",
+          instanceIndex: 1,
+          turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+          executionProjectId: projectId,
+          executionRepo: {
+            kind: "git",
+            projectId,
+            repoUrl: testRepository.repoUrl,
+            effectiveRepoUrl: testRepository.repoUrl,
+            verifiedOwner: testRepository.verifiedOwner,
+            gitProvider: "github",
+            defaultBranch: "main",
+            readOnly: false,
+          },
+        })
+        .returning();
+      if (!agent) throw new Error("Missing Git cleanup fixture");
+      const worktreePath = `/repos/worktrees/github.com-o-r/${String(agent.id)}`;
+      await db.update(agents).set({ worktreePath }).where(eq(agents.id, agent.id));
+      // The project's current default does not own this checkout.
+      await db
+        .update(projects)
+        .set({
+          repoUrl: "https://github.com/other/default",
+          forgeRepoId: "456",
+        })
+        .where(eq(projects.id, projectId));
 
       const { cleanupTaskWorktrees } = await import("@/server/engine/worktree-cleanup");
       await cleanupTaskWorktrees(db, taskId, "https://github.com/o/r");
@@ -1013,7 +1062,16 @@ describe("worktree teardown on a repo-less project", () => {
         .mocked(sendRuntimeCommand)
         .mock.calls.map((c) => c[1])
         .filter((c) => c.type === "RemoveWorktree");
-      expect(removes[0]).toMatchObject({ repoUrl: "https://github.com/o/r" });
+      expect(removes).toEqual([
+        {
+          type: "RemoveWorktree",
+          ...testRepository,
+          worktreePath,
+          expectedAgentId: String(agent.id),
+          expectedExecutionGeneration: 0,
+          expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+        },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1246,8 +1304,7 @@ describe("the two waves' invariants together — repo-less AND conversational", 
         await startCreatedFixture(db, taskId, runtimeId);
 
         const call = lastSpawnCommand();
-        if (deliveryCode === "required")
-          expect(call?.gitConfig).toMatchObject({ repoUrl: "https://github.com/o/r" });
+        if (deliveryCode === "required") expect(call?.gitConfig).toMatchObject(testRepository);
         else expect(call?.gitConfig == null).toBe(true);
         const taskRow = (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0];
         expect(await readTaskStatus(db, taskRow?.id)).toBe("running");
@@ -1658,7 +1715,7 @@ describe("delivery-aware execution target", () => {
   it("gives Other scratch on a repository host and preserves its stored target", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db);
+      const s = await scaffoldVerifiedGitTask(db);
       await updateTaskPolicy(db, s.taskId, { deliveryCode: "not_required" });
       const target = await resolveNewAgentExecutionTarget(
         db,

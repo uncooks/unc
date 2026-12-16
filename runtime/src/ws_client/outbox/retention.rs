@@ -13,6 +13,8 @@ pub(crate) struct SessionLocator {
     pub git: bool,
     pub cwd: Option<DurableRelativePath>,
     pub rollout: Option<DurableRelativePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub execution: Option<SessionExecution>,
 }
@@ -154,6 +156,7 @@ impl DurableSignalOutbox {
                 git: r.bare_repo.is_some(),
                 cwd: r.worktree.clone(),
                 rollout: r.live_session_facts.codex_rollout.clone(),
+                session_id: r.live_session_facts.session_id.clone(),
                 execution: self
                     .exited
                     .sidecars
@@ -439,6 +442,9 @@ impl DurableSignalStore {
                     ordinal: rank.1,
                     git: execution.repo.is_some(),
                     cwd: record.as_ref().and_then(|r| r.worktree.clone()),
+                    session_id: record
+                        .as_ref()
+                        .and_then(|r| r.live_session_facts.session_id.clone()),
                     rollout: record.and_then(|r| r.live_session_facts.codex_rollout),
                     execution: Some(execution),
                 }))

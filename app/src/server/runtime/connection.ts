@@ -62,7 +62,7 @@ import {
   isEphemeralRuntimeTelemetrySignal,
   describeInvalidRuntimeFrame,
   parseInboundFromRuntime,
-  repositoryHookCapability,
+  providerOperationCapability,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
   serializeHandshakeAck,
@@ -2310,28 +2310,33 @@ export async function sendCommandWithAckLocal(
       ),
     );
   }
-  const capabilities = capabilitiesBySocket.get(ws);
   const required = new Set(
     typeof requiredCapabilities === "string" ? [requiredCapabilities] : requiredCapabilities,
   );
-  // Derive the gate from the command at the socket owner, including relay sends.
-  const hookCapability =
-    message.command.type === "ProviderOp" && repositoryHookCapability(message.command.op);
-  if (hookCapability) required.add(hookCapability);
+  // The socket owner also derives provider requirements from the message; a
+  // relay request cannot omit the capability and downgrade the operation.
+  if (message.command.type === "ProviderOp") {
+    const capability = providerOperationCapability(message.command.op);
+    if (capability !== undefined) required.add(capability);
+  }
   const pinned = pinnedSocketPolicy(message.command, dispatchFence?.policy, !!beforeDispatch);
   if (pinned) {
     if (!authority) throw new CommandNotDispatchedError("Missing publication session");
     validateDispatchPolicy(pinned);
     required.add(PINNED_PUBLICATION_CAPABILITY);
   }
-  for (const requiredCapability of required) {
-    if (!capabilities?.has(requiredCapability)) {
-      throw new CommandNotDispatchedError(
-        `Runtime ${runtimeId} connection does not support required capability: ${requiredCapability}`,
-        { missingCapabilities: [requiredCapability] },
-      );
+  const requireSocketCapabilities = () => {
+    const capabilities = capabilitiesBySocket.get(ws);
+    for (const capability of required) {
+      if (!capabilities?.has(capability)) {
+        throw new CommandNotDispatchedError(
+          `Runtime ${runtimeId} connection does not support required capability: ${capability}`,
+          { missingCapabilities: [capability] },
+        );
+      }
     }
-  }
+  };
+  requireSocketCapabilities();
 
   const dispatchedMessage = message;
   const { commandId } = dispatchedMessage;
@@ -2409,6 +2414,7 @@ export async function sendCommandWithAckLocal(
         reject(error);
         throw error;
       }
+      requireSocketCapabilities();
       // The socket owner retains the physical operation across relay/client timeouts.
       // Joining still runs the caller's dispatch fence.
       const existingFetch =

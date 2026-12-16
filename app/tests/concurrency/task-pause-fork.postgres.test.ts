@@ -334,8 +334,8 @@ describePostgres("paused accepted fork ownership", () => {
     const before = await repositoryPreflight(seed);
     await fixture(2, true);
     const after = await repositoryPreflight(seed);
-    expect(after.fork_attempts).toBeGreaterThan(before.fork_attempts ?? 0);
-    expect(after.fork_batches).toBeGreaterThan(before.fork_batches ?? 0);
+    expect(after.fork_attempts).toBeGreaterThan(before.fork_attempts);
+    expect(after.fork_batches).toBeGreaterThan(before.fork_batches);
   });
 
   it.each(["before_marker", "after_marker"] as const)(
