@@ -1373,7 +1373,7 @@ describePostgres("project remote storage", () => {
         await first.query(
           "update webhook_deliveries set delivery_id='missing' where delivery_id='tag'",
         );
-        expect(await preflight()).toHaveLength(1);
+        expect(await preflight()).toEqual([{ id: storedTag.id, project_id: target.projectId }]);
         await first.query(
           "update webhook_deliveries set delivery_id='tag' where delivery_id='missing'",
         );

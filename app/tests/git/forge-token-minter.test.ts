@@ -331,6 +331,27 @@ describe("InAppForgeTokenMinter", () => {
     expect((second.iat ?? 0) - (first.iat ?? 0)).toBe(300);
   });
 
+  it("distinguishes App mint throttling from permission refusal and retains only the wait", async () => {
+    const limited = (headers: Record<string, string>) => () =>
+      new Response("private", { status: 403, headers });
+    const { minter } = minterWith([
+      limited({ "retry-after": "90" }),
+      limited({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(NOW_MS / 1000 + 120) }),
+      limited({ "x-ratelimit-remaining": "0" }),
+      limited({}),
+      tokenResponse,
+    ]);
+    for (const retryAfterMs of [90_000, 120_000, 60_000, null]) {
+      await expect(minter.mintInstallationToken(7)).rejects.toMatchObject({
+        status: 403,
+        retryAfterMs,
+      });
+    }
+    await expect(minter.mintInstallationToken(7)).resolves.toMatchObject({
+      repositoryIds: [11, 12],
+    });
+  });
+
   it("does not retry a 401 without skew and never leaks the token in errors", async () => {
     const { minter, calls } = minterWith([
       () => new Response("{}", { status: 401, headers: { date: new Date(NOW_MS).toUTCString() } }),

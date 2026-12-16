@@ -120,6 +120,7 @@ async function deploymentHasGit(tx: Tx) {
  union all select 1 from project_branch_rules
  union all select 1 from project_webhook_registrations
  union all select 1 from project_hook_cleanups
+ union all select 1 from integration_inbox where connection_key='forge_staged_fact:v1' and event_type='gitlab.tag.state'
  union all select 1 from webhook_deliveries
  union all select 1 from git_push_requests
  union all select 1 from tasks where code_target is not null or remote_id is not null or delivery_code='required'
@@ -196,8 +197,14 @@ async function scopedWork(tx: Tx, pendingRows: Awaited<ReturnType<typeof pending
   for (const b of report?.execution_blockers ?? [])
     add(b.project_id, { kind: b.reason, id: JSON.stringify([b.task_id, b.owner_id]) });
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release-owned read-only tag receipt preflight.
-  const tags = await tx.execute<{ id: string }>(await script("gitlab-tag-replay-preflight.sql"));
-  for (const r of tags.rows) unscoped.push({ kind: "missing tag receipt", id: r.id });
+  const tags = await tx.execute<{ id: string; project_id: string | null }>(
+    await script("gitlab-tag-replay-preflight.sql"),
+  );
+  for (const r of tags.rows) {
+    const work = { kind: "missing tag receipt", id: r.id };
+    if (r.project_id) add(r.project_id, work);
+    else unscoped.push(work);
+  }
   return { unscoped, owners };
 }
 

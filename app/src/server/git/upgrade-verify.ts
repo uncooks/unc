@@ -13,6 +13,7 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { digest, matchesClone } from "./legacy-authority";
 import { createGitProviderForSnapshot } from "./provider";
 import { getForgeTokenMinter } from "./forge-token-minter";
+import { GithubAppApiError } from "./github-app/client";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
 import { hasPushPermissions } from "./github-app/operation-permissions";
 import {
@@ -33,7 +34,8 @@ async function save(tx: Tx, id: string, state: UpgradeState) {
 
 type Outcome =
   | { status: "verified"; deadline: number; pat?: PatProof }
-  | { status: "conflict" | "denied" | "retry" };
+  | { status: "conflict" | "denied" }
+  | { status: "retry"; retryAfterMs?: number };
 function failure(denied: string): Outcome {
   if (denied === "repository_identity_mismatch") return { status: "conflict" };
   if (["unverified", "transient", "git_pat_runtime_required"].includes(denied))
@@ -235,6 +237,8 @@ async function finish(tx: Tx, scope: UpgradeScope, result: Outcome, start: numbe
   delete state.until;
   delete state.verifiedAt;
   state.status = result.status;
+  if (result.status === "retry" && result.retryAfterMs !== undefined)
+    state.until = (await observerClock(tx)) + result.retryAfterMs;
   if (result.status === "verified") {
     if (result.pat) {
       await settlePat(tx, input, project, result.pat, at);
@@ -329,7 +333,12 @@ async function verifyOne(
     )
       return;
     const at = await observerClock(tx);
-    if (state.status === "checking" && state.until && state.until > at) return;
+    if (
+      (state.status === "checking" || state.status === "retry") &&
+      state.until &&
+      state.until > at
+    )
+      return;
     const input = await upgradeInput(tx, project, state.moved);
     if (!input || !isDeepStrictEqual(input.source, state.source)) {
       if (state.status === "changed") return;
@@ -380,12 +389,16 @@ async function verifyOne(
   if (!claim) return;
   const { input, scope, at } = claim;
   const result = await withMaintenanceRead(scope, () => observe(db, input, scope, start, at)).catch(
-    (error: Error): Outcome => ({
-      status:
-        error instanceof GitProviderError && [401, 403, 404, 422].includes(error.statusCode ?? 0)
-          ? "denied"
-          : "retry",
-    }),
+    (error: Error): Outcome => {
+      if (error instanceof GithubAppApiError && error.retryAfterMs !== null)
+        return { status: "retry", retryAfterMs: error.retryAfterMs };
+      return {
+        status:
+          error instanceof GitProviderError && [401, 403, 404, 422].includes(error.statusCode ?? 0)
+            ? "denied"
+            : "retry",
+      };
+    },
   );
   const settled = await db.transaction((tx) => finish(tx, scope, result, start, at));
   report(id, settled);

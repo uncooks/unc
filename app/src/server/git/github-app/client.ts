@@ -34,11 +34,30 @@ export class GithubAppNotConfiguredError extends Error {
   }
 }
 
+// Only retain the wait duration, never the response headers or body.
+function throttleDelay(response: Response, now: number): number | null {
+  const { status, headers } = response;
+  if (status !== 403 && status !== 429) return null;
+  const exhausted = headers.get("x-ratelimit-remaining") === "0";
+  const retry = headers.get("retry-after");
+  if (status === 403 && !exhausted && !retry) return null;
+  const date = Date.parse(headers.get("date") ?? "");
+  const base = Number.isFinite(date) ? date : now;
+  const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1000 - base : 0;
+  const wait = retry && !/^\d+$/.test(retry) ? Date.parse(retry) - base : Number(retry) * 1000;
+  const delay = Math.max(
+    Number.isSafeInteger(reset) ? reset : 0,
+    Number.isSafeInteger(wait) ? wait : 0,
+  );
+  return delay > 0 ? delay : 60_000;
+}
+
 /** `operation` is a fixed label. Paths can carry single-use codes, so they stay out. */
 export class GithubAppApiError extends Error {
   constructor(
     readonly operation: string,
     readonly status: number,
+    readonly retryAfterMs: number | null = null,
   ) {
     super(`GitHub ${operation} failed with HTTP ${String(status)}`);
     this.name = "GithubAppApiError";
@@ -255,7 +274,7 @@ export class GithubAppClient {
     }
     if (!response.ok) {
       await response.body?.cancel();
-      throw new GithubAppApiError(operation, response.status);
+      throw new GithubAppApiError(operation, response.status, throttleDelay(response, this.now()));
     }
     const text = await response.text();
     if (Buffer.byteLength(text) > GITHUB_APP_MAX_BODY_BYTES) {

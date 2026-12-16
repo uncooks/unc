@@ -4,6 +4,7 @@ import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { GithubAppApiError } from "@/server/git/github-app/client";
+import { observerClock } from "@/server/git/observer-inventory";
 import { checkUpgrade } from "@/server/git/upgrade-state";
 import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
 import * as connection from "@/server/runtime/connection";
@@ -469,13 +470,40 @@ describePostgres("migration runner", () => {
     await client.query(
       "insert into project_webhook_reconciles(project_id,due_at) values ('missing',now()),('closing',now()) on conflict(project_id) do update set due_at=now()",
     );
+    const knownTag = randomUUID();
+    const unknownTag = randomUUID();
+    for (const id of [knownTag, unknownTag]) {
+      await client.query(
+        `insert into integration_inbox(id,account_id,provider,connection_key,occurrence_id,payload_hash,
+          event_class,event_type,actor,envelope,payload,access_target,received_at)
+          values ($1,$2,'gitlab','forge_staged_fact:v1',$3,repeat('a',64),'provider_state_fact','gitlab.tag.state',
+            '{}','{}','{}',$4,now())`,
+        [
+          id,
+          accountId,
+          id,
+          {
+            frozen: {
+              occurrence: JSON.stringify(["tag", "repo", "v1", "pushed"]),
+              target: id === knownTag ? { projectId: "missing", remoteId: "retained" } : {},
+            },
+          },
+        ],
+      );
+    }
     expect(await cli().done).toMatchObject({ code: 0 });
     const receipt = await checkUpgrade(db);
     expect(receipt.observers.some((o) => o.accountId === deleting)).toBe(false);
     expect(receipt.work.some((w) => w.kind === "webhook reconcile")).toBe(false);
+    expect(receipt.work.filter((w) => w.kind === "missing tag receipt")).toEqual([
+      { kind: "missing tag receipt", id: unknownTag },
+    ]);
     const rows = await db.select().from(projects).orderBy(projects.id);
     for (const p of rows) {
       const state = p.gitUpgrade;
+      expect(state?.work.filter((w) => w.kind === "missing tag receipt")).toEqual(
+        p.id === "missing" ? [{ kind: "missing tag receipt", id: knownTag }] : [],
+      );
       if (p.id === "healthy") {
         expect(state?.status).toBe("pending");
         expect(state?.work.some((w) => w.kind === "webhook reconcile")).toBe(false);
@@ -628,8 +656,22 @@ describePostgres("migration runner", () => {
           permissions: id === 43 ? {} : permissions,
         };
       });
+      const readApp = async () => {
+        const [row] = await db
+          .select()
+          .from(projects)
+          .where(sql`id='app'`);
+        return row?.gitUpgrade;
+      };
+      const source = (await readApp())?.source;
+      expect(source).toMatchObject({ kind: "github_app", id: "app" });
+      const appMints: (typeof source)[] = [];
       vi.spyOn(minter, "mintInstallationToken").mockImplementation(async (id, options) => {
         await options?.mintFence?.(() => undefined);
+        if (id === 42) {
+          appMints.push((await readApp())?.source);
+          if (appMints.length === 1) throw new GithubAppApiError("mint", 403, 120_000);
+        }
         if (id === 44) throw new GithubAppApiError("mint", 403);
         return {
           token: "synthetic",
@@ -655,8 +697,21 @@ describePostgres("migration runner", () => {
           expiresAt: null,
           membershipExpiresAt: null,
         });
+      const beforeProbe = await db.transaction(observerClock);
+      await verifyUpgradeConnections(db);
+      const throttled = await readApp();
+      expect(throttled).toMatchObject({ status: "retry", source });
+      expect(throttled?.until).toBeGreaterThanOrEqual(beforeProbe + 120_000);
+      await verifyUpgradeConnections(db);
+      expect(appMints).toEqual([source]);
+      expect(appRead).not.toHaveBeenCalled();
+      await client.query(
+        "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id='app'",
+      );
       await verifyUpgradeConnections(db);
       const states = await db.select().from(projects).orderBy(projects.id);
+      expect(appMints).toEqual([source, source]);
+      expect(states[0]?.gitUpgrade?.source?.id).toBe(source?.id);
       expect(states.map((r) => [r.id, r.gitUpgrade?.status])).toEqual([
         ["app", "verified"],
         ["bot", "verified"],
