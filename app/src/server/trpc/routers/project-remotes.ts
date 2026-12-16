@@ -401,8 +401,8 @@ async function change(
   const result = await db.transaction(async (tx) => {
     const removal = action.kind === "remove" || action.kind === "preflight";
     const lock = async () => {
-      if (!removal) return lockRemoteActor(tx, accountId, userId);
-      if (!(await lockForgeRemoteMember(tx, accountId, userId, true)))
+      if (!removal) await lockRemoteActor(tx, accountId, userId);
+      else if (!(await lockForgeRemoteMember(tx, accountId, userId, true)))
         throw new TRPCError({ code: "FORBIDDEN" });
     };
     if (action.kind === "branch" || removal)
