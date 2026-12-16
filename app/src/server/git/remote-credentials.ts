@@ -171,12 +171,21 @@ function provider(
   onUsed?: (credential: ResolvedGitCredential) => void,
   setupActor?: SetupActor,
   historicalRead?: true,
+  appGeneration?: string | null,
 ) {
   const beforeAppMint = setupActor?.recovery
     ? async () => {
         await db.transaction(async (tx) => {
           await lockRemoteCoverage(tx, anchor.accountId, {
-            sessionGate: () => lockSetupDispatch(tx, anchor.accountId, setupActor),
+            sessionGate: async () => {
+              await lockSetupDispatch(tx, anchor.accountId, setupActor);
+              // Removing the issuer does not invalidate installation inventory.
+              if (
+                !appGeneration ||
+                (await lockGithubAppCredentialGeneration(tx, { noWait: true })) !== appGeneration
+              )
+                throw new CoverageChangedError();
+            },
             nonWaiting: true,
           });
           await finishRemoteFence(tx, anchor, undefined, "read", setupActor.recovery?.version);
@@ -537,6 +546,7 @@ async function prepareRemoteProbe(
     },
     options.setupActor,
     historicalRead,
+    appGeneration,
   );
   const { admit } = options;
   if (admit) await db.transaction((tx) => admit(tx, anchor));

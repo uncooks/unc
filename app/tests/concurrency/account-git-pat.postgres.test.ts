@@ -1,3 +1,5 @@
+import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
+import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
 import { recordRepositoryObservations } from "@/server/git/repository-conflict";
 import * as userSignals from "@/server/engine/user-signals";
@@ -38,6 +40,7 @@ import {
   artifacts,
   events,
   gitPushRequests,
+  instanceSettings,
   members,
   pendingAgentInputs,
   projectHookReconciles,
@@ -3246,7 +3249,7 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
-  it.each(["demotion", "revision", "clock skew"] as const)(
+  it.each(["current", "demotion", "revision", "issuer removal", "clock skew"] as const)(
     "rechecks recovery after loading App credentials and before each token POST (%s)",
     async (race) => {
       await app("90");
@@ -3257,12 +3260,47 @@ describePostgres("account Git PAT authority races", () => {
       await connectTestRuntime(writer.db, runtimeId, {
         session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
       });
+      for (const key of GITHUB_APP_ENV_KEYS) vi.stubEnv(key, undefined);
+      const issuer = FAKE_GITHUB_APP_CREDENTIALS;
+      await storeGithubAppConversion(
+        writer.db,
+        {
+          id: issuer.appId,
+          slug: issuer.slug,
+          name: issuer.slug,
+          client_id: issuer.clientId,
+          client_secret: issuer.clientSecret,
+          webhook_secret: issuer.webhookSecret,
+          pem: issuer.privateKey,
+          html_url: "https://github.com/apps/unc-test",
+          owner: { login: "team", type: "Organization" },
+          permissions: {},
+          events: [],
+        },
+        actorUserId,
+      );
       const loadCredentials = vi.fn(async () => {
+        const credentials = await loadGithubAppCredentials(reader.db);
+        if (race === "issuer removal")
+          await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
         if (race === "revision") await setConflict(ref.remoteId);
         if (race === "demotion") await writer.db.update(members).set({ role: "member" });
-        return FAKE_GITHUB_APP_CREDENTIALS;
+        return credentials;
       });
-      const fetch = vi.fn(async () => {
+      const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+        if (race === "current") {
+          expect(JSON.parse(String(init.body))).toMatchObject({ repository_ids: [41] });
+          return Response.json(
+            {
+              token: "installation-test",
+              expires_at: new Date(Date.now() + 3600000).toISOString(),
+              permissions: { metadata: "read", contents: "write", workflows: "write" },
+              repositories: [{ id: 41 }],
+              repository_selection: "selected",
+            },
+            { status: 201 },
+          );
+        }
         await setConflict(ref.remoteId);
         return new Response(null, {
           status: 401,
@@ -3274,13 +3312,25 @@ describePostgres("account Git PAT authority races", () => {
         .spyOn(getForgeTokenMinter(), "mintInstallationToken")
         .mockImplementation(real.mintInstallationToken.bind(real));
       try {
-        await expect(remoteApi().reverify(input)).rejects.toMatchObject(
-          race === "demotion" ? deniedRecovery : staleRecovery,
-        );
+        const operation = remoteApi().reverify(input);
+        if (race === "current") {
+          await expect(operation).resolves.toEqual(verified);
+          expect(await conflictRevision(ref.remoteId)).toBeNull();
+        } else {
+          await expect(operation).rejects.toMatchObject(
+            race === "demotion"
+              ? deniedRecovery
+              : race === "issuer removal"
+                ? unresolved
+                : staleRecovery,
+          );
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          expect(await conflictRevision(ref.remoteId)).toEqual(expect.any(String));
+        }
         expect(loadCredentials).toHaveBeenCalledOnce();
-        expect(fetch).toHaveBeenCalledTimes(race === "clock skew" ? 1 : 0);
-        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        expect(fetch).toHaveBeenCalledTimes(race === "clock skew" || race === "current" ? 1 : 0);
       } finally {
+        vi.unstubAllEnvs();
         mint.mockRestore();
       }
     },
@@ -3368,29 +3418,6 @@ describePostgres("account Git PAT authority races", () => {
       expect(await conflictRevision(ref.remoteId)).toBe(revision);
     },
   );
-
-  it("recovers an App-only route on a fresh repository-scoped App attestation", async () => {
-    await app("90");
-    const ref = await attachRemote();
-    await setConflict(ref.remoteId);
-    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
-    await connectTestRuntime(writer.db, runtimeId, {
-      session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
-    });
-    const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
-      token: "installation-test",
-      expiresAt: new Date(Date.now() + 3600000),
-      permissions: { metadata: "read", contents: "write", workflows: "write" },
-      repositoryIds: [41],
-      repositorySelection: "selected",
-    });
-    try {
-      await expect(remoteApi().reverify(await reviewed(ref))).resolves.toEqual(verified);
-      expect(await conflictRevision(ref.remoteId)).toBeNull();
-    } finally {
-      mint.mockRestore();
-    }
-  });
 
   async function seedRecoveryGroupBot(host?: string) {
     const bot = await seedGitlabBot(writer.db, {
