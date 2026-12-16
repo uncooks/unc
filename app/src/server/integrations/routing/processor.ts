@@ -907,11 +907,15 @@ async function processClaimedIntegrationDeliveryInternal(
           code: "unexpected_failure",
           reason: "delivery_failed",
         });
-      if (error instanceof StagedSenderIneligible && attempt < 2) {
+      if (error instanceof StagedSenderIneligible && lane === "scalar" && attempt < 2) {
         await discardStagedSubject(db, context);
         continue;
       }
-      if (transient(error) && attempt < 2) {
+      if (
+        transient(error) &&
+        !(lane === "staged-forge" && error instanceof StagedSenderIneligible) &&
+        attempt < 2
+      ) {
         if (error instanceof CodeOwnershipObservationChanged) {
           await resetPreparedOccurrence(db, delivery);
           contentPrepared = false;
@@ -921,9 +925,11 @@ async function processClaimedIntegrationDeliveryInternal(
       const reason =
         error instanceof RoutingRefusal
           ? error.reason
-          : error instanceof CodeOwnershipObservationChanged
-            ? "stale_head"
-            : "dead_letter";
+          : lane === "staged-forge" && error instanceof StagedSenderIneligible
+            ? "staged_sender_ineligible"
+            : error instanceof CodeOwnershipObservationChanged
+              ? "stale_head"
+              : "dead_letter";
       await db.transaction(async (tx) => {
         await lockRemoteRouting(tx, context.inbox);
         if (!remoteRoutingEvidence(context.inbox))

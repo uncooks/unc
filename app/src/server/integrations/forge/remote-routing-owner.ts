@@ -33,8 +33,10 @@ function repositoryNamespace(authority: ForgeRemoteAuthority) {
   ];
 }
 
+export const FORGE_ROUTING_REPOSITORY_PREFIX = "forge-routing-repo-v1:";
+
 export function forgeRoutingRepositoryKey(authority: ForgeRemoteAuthority) {
-  return `forge-routing-repo-v1:${JSON.stringify(repositoryNamespace(authority))}`;
+  return `${FORGE_ROUTING_REPOSITORY_PREFIX}${JSON.stringify(repositoryNamespace(authority))}`;
 }
 
 /** Acquire after the complete remote-coverage prefix, before any routing owner probes. */

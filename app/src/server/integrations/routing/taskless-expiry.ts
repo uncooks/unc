@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import {
+  accounts,
   forgeCiHeadStates,
   forgeTagConfirmations,
   integrationInbox,
@@ -15,6 +16,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "../forge/staged-fact-namespace";
 import { lockRemoteRouting } from "../forge/remote-routing";
+import { FORGE_ROUTING_REPOSITORY_PREFIX } from "../forge/remote-routing-owner";
 import { isStagedForgeDelivery } from "./delivery-lane";
 import { expireOutboxOps } from "../outbound/expiry";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
@@ -309,6 +311,58 @@ async function expireReceipt(
   return guards.delete();
 }
 
+function subjectUnreferenced() {
+  // A scoped slot can belong to a pending original even before any attempt
+  // has committed a canonical delivery. Match the frozen repository, not a credential key.
+  return sql`NOT EXISTS (
+    SELECT 1 FROM integration_inbox_deliveries d
+    JOIN integration_inbox i ON i.id = d.inbox_id
+    WHERE d.id = integration_subjects.canonical_delivery_id
+      AND d.status <> 'settled' AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+    OFFSET 0
+  ) AND (CASE
+    WHEN integration_subjects.connection_key LIKE ${FORGE_ROUTING_REPOSITORY_PREFIX + "%"}
+    THEN NOT EXISTS (
+      SELECT 1 FROM integration_inbox i
+      JOIN integration_inbox_deliveries d ON d.inbox_id = i.id
+      WHERE i.account_id = integration_subjects.account_id
+        AND i.provider = integration_subjects.provider
+        AND i.subject_key = integration_subjects.subject_key
+        AND i.event_class IN ('fresh', 'state_fact')
+        AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+        AND d.status <> 'settled'
+        AND substring(integration_subjects.connection_key FROM ${FORGE_ROUTING_REPOSITORY_PREFIX.length + 1})::jsonb =
+          jsonb_build_array(
+            i.account_id, i.provider,
+            substring(i.access_target#>>'{frozen,authority,repository,url}', '^(https?://[^/]+)'),
+            i.access_target#>>'{frozen,authority,repository,id}'
+          )
+      OFFSET 0
+    )
+    ELSE true
+  END)`;
+}
+
+async function expireSubject(
+  tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  guards: TasklessExpiryGuards,
+): Promise<boolean> {
+  const [accountId, , connectionKey] = candidate.keys;
+  if (!accountId || !connectionKey) return false;
+  if (connectionKey.startsWith(FORGE_ROUTING_REPOSITORY_PREFIX)) {
+    // First bind and staged routing hold this account row FOR UPDATE. Do not
+    // delete a slot on a snapshot from before a matching attempt was admitted.
+    const [account] = await tx
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .for("share", { skipLocked: true });
+    if (!account) return false;
+  }
+  return (await guards.lock()) && guards.delete();
+}
+
 const planRootId = "00000000-0000-4000-8000-000000000001";
 
 export const routingTasklessExpiryEntries = [
@@ -368,6 +422,8 @@ export const routingTasklessExpiryEntries = [
     ],
     createdColumn: integrationSubjects.createdAt,
     ownerFree: sql`task_id IS NULL`,
+    discoveryPredicate: subjectUnreferenced,
+    handler: expireSubject,
   },
   {
     table: providerEventReceipts,

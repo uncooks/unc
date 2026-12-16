@@ -49,7 +49,7 @@ export async function readForgeMutationOrigin(
       .from(integrationInboxDeliveries)
       .where(eq(integrationInboxDeliveries.id, subject.canonicalDeliveryId));
     const selected = original?.destinationProjectId ?? original?.createProjectId;
-    if (selected) return selected;
+    if (selected && original?.status !== "settled") return selected;
   }
 
   const rows = await tx
@@ -58,6 +58,7 @@ export async function readForgeMutationOrigin(
       connectionKey: integrationInbox.connectionKey,
       selected: integrationInboxDeliveries.createProjectId,
       destination: integrationInboxDeliveries.destinationProjectId,
+      status: integrationInboxDeliveries.status,
     })
     .from(integrationInboxDeliveries)
     .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
@@ -77,7 +78,8 @@ export async function readForgeMutationOrigin(
     if (!projectId) continue;
     const prior = forgeRoutingEvidenceSchema.safeParse(row.accessTarget.frozen);
     if (prior.success) {
-      if (sameForgeRoutingRepository(prior.data.authority, authority)) selected.add(projectId);
+      if (row.status !== "settled" && sameForgeRoutingRepository(prior.data.authority, authority))
+        selected.add(projectId);
       continue;
     }
     const legacy = forgeFrozenAuthoritySchema.safeParse(row.accessTarget.frozen);

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   lockRemoteRouting,
   prepareForgeRoutingWinner,
@@ -299,7 +300,15 @@ async function subjectLock(tx: Tx, inbox: InboxOccurrence) {
   });
 }
 
-/** Local original/subject arbitration shared by preview and the locked reservation. */
+function provisionalForgeSubject(inbox: InboxOccurrence, subject: Subject) {
+  return (
+    !!remoteRoutingEvidence(inbox) &&
+    subject.connectionKey === routingSubjectNamespace(inbox) &&
+    subject.taskId === null
+  );
+}
+
+/** Local original/subject arbitration shared by preview and the locked writer. */
 export async function readOriginalSubjectProjection(
   tx: Tx,
   original: InboxOccurrence,
@@ -315,7 +324,18 @@ export async function readOriginalSubjectProjection(
       attachments: stored.attachments,
       parentRootMarker: stored.parentRootMarker,
     };
+  const provisional = provisionalForgeSubject(original, subject);
   let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
+  if (provisional) {
+    // A provisional original cannot lend its recipient-specific parse or revoke
+    // another attempt's reopen authority. Only an accepted edit is shared here.
+    slot.canonicalDeliveryId = null;
+    if (!slot.tombstone && slot.winningContent?.stagedSender === undefined) {
+      slot.winningRevision = original.subjectRevision;
+      slot.winningContent = content(original);
+      slot.reopenAuthority = original.reopenAuthority;
+    }
+  }
   const passive = subjectChannelContext(subject);
   if (
     passive &&
@@ -338,7 +358,10 @@ export async function readOriginalSubjectProjection(
     };
   }
 
-  if (slot.canonicalDeliveryId && slot.canonicalDeliveryId !== deliveryId)
+  if (
+    slot.canonicalDeliveryId !== deliveryId &&
+    (slot.canonicalDeliveryId || (remoteRoutingEvidence(original) && slot.taskId))
+  )
     return { slot, inbox: original, staged: null, discardedStaged: false, alreadyRouted: true };
   if (slot.winningContent === null && !slot.tombstone)
     slot = {
@@ -369,6 +392,8 @@ export async function readOriginalSubjectProjection(
   if (
     !staged &&
     !slot.taskId &&
+    // The identity hold accepts a matching native author retraction without an actor link.
+    !(provisional && slot.tombstone && slot.handoff === "awaiting_identity") &&
     getIntegrationProvider(original.provider).mutationStaging &&
     (slot.winningRevision !== original.subjectRevision || slot.tombstone)
   ) {
@@ -441,6 +466,7 @@ export async function prepareOriginalSubject(
     const original = await loadEffectiveInboxByDeliveryId(tx, context.delivery.id);
     if (!original) throw new RoutingRetry("subject_changed");
     await subjectLock(tx, original);
+    const remote = remoteRoutingEvidence(original);
     let slot = await readSubject(tx, original);
     if (!slot)
       [slot] = await tx
@@ -450,10 +476,14 @@ export async function prepareOriginalSubject(
           provider: original.provider,
           connectionKey: routingSubjectNamespace(original),
           subjectKey: original.subjectKey ?? "",
-          canonicalDeliveryId: live.id,
-          reopenAuthority: original.reopenAuthority,
-          winningRevision: original.subjectRevision,
-          winningContent: content(original),
+          ...(remote
+            ? { handoff: "awaiting_original" as const }
+            : {
+                canonicalDeliveryId: live.id,
+                reopenAuthority: original.reopenAuthority,
+                winningRevision: original.subjectRevision,
+                winningContent: content(original),
+              }),
         })
         .returning();
     if (!slot) throw new RoutingRetry("subject_changed");
@@ -475,17 +505,18 @@ export async function prepareOriginalSubject(
         .set({ routingTrace: context.delivery.routingTrace })
         .where(eq(integrationInboxDeliveries.id, live.id));
     }
-    await tx
-      .update(integrationSubjects)
-      .set({
-        canonicalDeliveryId: live.id,
-        reopenAuthority: slot.reopenAuthority,
-        winningRevision: slot.winningRevision,
-        winningContent: slot.winningContent,
-        tombstone: slot.tombstone,
-        updatedAt: dbNow(),
-      })
-      .where(subjectWhere(original, slot));
+    if (!remote)
+      await tx
+        .update(integrationSubjects)
+        .set({
+          canonicalDeliveryId: live.id,
+          reopenAuthority: slot.reopenAuthority,
+          winningRevision: slot.winningRevision,
+          winningContent: slot.winningContent,
+          tombstone: slot.tombstone,
+          updatedAt: dbNow(),
+        })
+        .where(subjectWhere(original, slot));
     return { handled: false, original, slot };
   });
   if (prepared.handled) return true;
@@ -504,12 +535,32 @@ export async function prepareOriginalSubject(
   return false;
 }
 
+const preparedOriginalSubjects = new WeakMap<Tx, Map<string, Subject>>();
+
 /** Caller holds routing keys, before acquiring any pending-input owner lock. */
 export async function lockOriginalSubject(tx: Tx, inbox: InboxOccurrence, delivery: InboxDelivery) {
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return true;
   await subjectLock(tx, inbox);
   const slot = await readSubject(tx, inbox);
+  if (slot && provisionalForgeSubject(inbox, slot)) {
+    const projection = await readOriginalSubjectProjection(tx, inbox, delivery.id, slot);
+    if (projection.slot.tombstone) return false;
+    const staged = stagedRoutingSource(inbox);
+    if (
+      projection.alreadyRouted ||
+      projection.inbox.subjectRevision !== inbox.subjectRevision ||
+      projection.inbox.reopenAuthority !== inbox.reopenAuthority ||
+      !isDeepStrictEqual(content(projection.inbox), content(inbox)) ||
+      !isDeepStrictEqual(projection.staged?.accessTarget, staged?.inbox.accessTarget) ||
+      !isDeepStrictEqual(projection.staged?.actor, staged?.inbox.actor)
+    )
+      throw new RoutingRetry("subject_changed");
+    const subjects = preparedOriginalSubjects.get(tx) ?? new Map<string, Subject>();
+    subjects.set(delivery.id, projection.slot);
+    preparedOriginalSubjects.set(tx, subjects);
+    return true;
+  }
   if (
     !slot ||
     slot.canonicalDeliveryId !== delivery.id ||
@@ -533,6 +584,8 @@ export async function handoffOriginalSubject(
 ) {
   if (!inbox.subjectKey || (inbox.eventClass !== "fresh" && inbox.eventClass !== "state_fact"))
     return;
+  const prepared = preparedOriginalSubjects.get(tx)?.get(input.delivery.id);
+  if (remoteRoutingEvidence(inbox) && !prepared) throw new RoutingRetry("subject_changed");
   const channel = await lockRoutingSourceChannel(tx, input.taskId, {
     channelId: input.sourceChannelId,
     inbox,
@@ -542,17 +595,32 @@ export async function handoffOriginalSubject(
     admittedAt: input.delivery.admittedAt.toISOString(),
     sourceChannelId: channel?.id ?? null,
   };
+  const handoffContent = {
+    routingBasis: basis,
+    ...(inbox.actor.isBot && !inbox.actor.machine ? { wakeBotInput: true } : {}),
+    ...(input.materialized ? { materializedOriginal: true } : {}),
+  };
   await tx
     .update(integrationSubjects)
     .set({
+      ...(prepared
+        ? {
+            canonicalDeliveryId: input.delivery.id,
+            winningRevision: prepared.winningRevision,
+            reopenAuthority: prepared.reopenAuthority,
+            tombstone: prepared.tombstone,
+          }
+        : {}),
       taskId: input.taskId,
       pendingInputId: input.pendingInputId ?? null,
       mailboxEntryId: input.mailboxId ?? null,
       handoff: input.materialized || input.mailboxId ? "awaiting_first_start" : "routed",
-      winningContent: sql`coalesce(${integrationSubjects.winningContent}, '{}'::jsonb) || ${JSON.stringify({ routingBasis: basis, ...(inbox.actor.isBot && !inbox.actor.machine ? { wakeBotInput: true } : {}), ...(input.materialized ? { materializedOriginal: true } : {}) })}::jsonb`,
+      winningContent: prepared
+        ? { ...prepared.winningContent, ...handoffContent }
+        : sql`coalesce(${integrationSubjects.winningContent}, '{}'::jsonb) || ${JSON.stringify(handoffContent)}::jsonb`,
       updatedAt: dbNow(),
     })
-    .where(subjectWhere(inbox));
+    .where(subjectWhere(inbox, prepared));
 }
 
 export async function authorizeUnroutedActor(

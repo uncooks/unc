@@ -487,7 +487,10 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         await settleRoutingDelivery(tx, live, "ignored", "tombstoned");
         return null;
       }
-      if (slot?.canonicalDeliveryId && slot.canonicalDeliveryId !== live.id) {
+      if (
+        (staged && slot?.taskId && slot.canonicalDeliveryId !== live.id) ||
+        (!staged && slot?.canonicalDeliveryId && slot.canonicalDeliveryId !== live.id)
+      ) {
         await settleRoutingDelivery(tx, live, "ignored", "subject_already_routed");
         return null;
       }
@@ -503,10 +506,11 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
           reopenAuthority: inbox.reopenAuthority,
         })
         .onConflictDoNothing();
-      await tx
-        .update(integrationSubjects)
-        .set({ canonicalDeliveryId: live.id, handoff: "awaiting_identity", updatedAt: dbNow() })
-        .where(subjectWhere(inbox));
+      if (!staged || !slot?.canonicalDeliveryId)
+        await tx
+          .update(integrationSubjects)
+          .set({ canonicalDeliveryId: live.id, handoff: "awaiting_identity", updatedAt: dbNow() })
+          .where(subjectWhere(inbox));
     }
     await tx
       .update(integrationInboxDeliveries)
