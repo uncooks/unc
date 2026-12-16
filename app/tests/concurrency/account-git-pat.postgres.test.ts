@@ -1046,10 +1046,9 @@ describePostgres("SSH final permission against repository replacement and signed
           state: "failed",
           repoUrl: f.remote.repoUrl,
           sendAttempts: 1,
-          credentialIdentity: {
-            key: mode === "link" ? expect.stringMatching(/^pat:/) : "user:link",
-          },
         });
+        if (mode === "link") expect(failed.credentialIdentity?.key).toMatch(/^pat:/);
+        else expect(failed.credentialIdentity?.key).toBe("user:link");
         expect(sent).toEqual([]);
         atStartBoundary = undefined;
         if (mode === "sibling" || mode === "checkout") {
@@ -1063,7 +1062,7 @@ describePostgres("SSH final permission against repository replacement and signed
         }
         const retry = await wake();
         expect(retry).toMatchObject({ state: "failed", sendAttempts: 0 });
-        expect(retry?.ownerEffectId).not.toBe(failed?.ownerEffectId);
+        expect(retry?.ownerEffectId).not.toBe(failed.ownerEffectId);
         expect(sent).toEqual([]);
         if (mode === "link") return;
         // A delayed observation and an append both leave the first commit unpublished.
@@ -1217,7 +1216,10 @@ describePostgres("SSH final permission against repository replacement and signed
           ? await socketOwnerTestReplicas(request.db, f.runtimeId)
           : undefined;
       try {
-        if (pair) await vi.waitFor(() => expect(pair.caller.remote(f.runtimeId)).toBeDefined());
+        if (pair)
+          await vi.waitFor(() => {
+            expect(pair.caller.remote(f.runtimeId)?.connectionId).toBe(f.authority.connectionId);
+          });
         atStartBoundary = async (args) => {
           const [runtimeId, command, , authority, commandId, , dispatchFence] = args;
           if (!commandId || command.type !== "GitPush") throw new Error("Missing start");
