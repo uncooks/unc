@@ -364,7 +364,8 @@ function LoopEditorForm({
     (!normalizedBranch.ok ||
       (needsBranchCheck &&
         (branch !== debouncedBranch ||
-          branchCheck.isFetching ||
+          branchCheck.fetchStatus !== "idle" ||
+          branchCheck.isError ||
           branchCheck.data?.exists !== true)));
   const busy =
     preparing || create.isPending || publish.isPending || remove.isPending || rotate.isPending;

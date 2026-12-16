@@ -436,6 +436,61 @@ test.describe("Loops settings", () => {
     await expect(selectPopup).toHaveCount(0);
   });
 
+  test("a held default branch check cannot authorize a Loop on the replacement repository", async ({
+    page,
+    request,
+  }) => {
+    const f = await setup(page, request, { repo: true });
+    runtime = f.runtime;
+    let replacement = false;
+    const arrived = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    await page.route("**/api/trpc/**", async (route) => {
+      const url = new URL(route.request().url());
+      const names = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+      const index = names.indexOf("project.checkBranchExists");
+      if (index === -1) return route.continue();
+      expect(names.filter((name) => name === "project.checkBranchExists")).toHaveLength(1);
+      const exists = !replacement;
+      if (!exists) {
+        arrived.resolve(undefined);
+        await release.promise;
+      }
+      const result = { result: { data: superjson.serialize({ exists }) } };
+      if (!url.searchParams.has("batch")) return route.fulfill({ json: result });
+      // Keep all co-batched metadata real; only the provider branch verdict is controlled.
+      const response = await route.fetch();
+      const batch = z.array(z.unknown()).parse(await response.json());
+      expect(batch).toHaveLength(names.length);
+      batch[index] = result;
+      await route.fulfill({ json: batch });
+    });
+    await page.getByTestId("loops-create").click();
+    await page.getByTestId("loop-product-code").click();
+    const save = page.getByTestId("loop-save");
+    const branch = page.getByTestId("loop-base-branch");
+    const first = page.waitForResponse((r) => r.url().includes("project.checkBranchExists"));
+    await branch.fill("release");
+    await first;
+    await expect(save).toBeEnabled();
+    replacement = true;
+    try {
+      await f.client.e2e.historicalBranchFixture.mutate({
+        kind: "sibling-default",
+        projectId: f.project.id,
+        repoUrl: "https://github.com/other/demo",
+        forgeRepoId: "782",
+      });
+      await arrived.promise;
+      await expect(save).toBeDisabled();
+      await expect(branch).toHaveValue("release");
+    } finally {
+      release.resolve(undefined);
+    }
+    await expect(page.getByText("Base branch does not exist")).toBeVisible();
+    await expect(save).toBeDisabled();
+  });
+
   test("Require plan approval is offered for Code loops and for conversation Other loops", async ({
     page,
     request,

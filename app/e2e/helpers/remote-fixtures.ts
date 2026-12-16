@@ -34,7 +34,13 @@ type RouterInputs = inferRouterInputs<AppRouter>;
 type RouterOutputs = inferRouterOutputs<AppRouter>;
 type Inputs = RouterInputs["projectRemotes"];
 type Outputs = RouterOutputs["projectRemotes"];
-export type RemoteProcedure = keyof Inputs;
+export type RemoteProcedure = Exclude<
+  keyof Inputs,
+  | "forgeAutomation"
+  | "connectForgeAutomation"
+  | "disconnectForgeAutomation"
+  | "setForgeRoutingDefault"
+>;
 type RemotesView = Outputs["get"];
 type RemoteRow = RemotesView["remotes"][number];
 type Connection = Outputs["coverage"];
@@ -147,6 +153,7 @@ interface FixtureRemote {
   isDefault: boolean;
   /** A fixed connection; otherwise the project's grants decide it on each read. */
   connection: Connection | null;
+  conflict?: string | null;
   blockers: string[];
 }
 
@@ -377,7 +384,7 @@ export class RemoteFixtures {
   readonly signals: UserSignal[] = [];
   /** Failures inside the fixture itself; a test that sees any is broken, not red. */
   readonly failures: string[] = [];
-  surfaces: Surfaces = { remotes: true, removal: true, branchEditing: true };
+  surfaces: Surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
   private seq = 0;
@@ -534,6 +541,11 @@ export class RemoteFixtures {
     owner.remotes.push(remote);
     owner.serial += 1;
     return remote.id;
+  }
+
+  conflict(projectId: string, name: string, version: string | null) {
+    this.remoteNamed(projectId, name).conflict = version;
+    this.requireProject(projectId).serial += 1;
   }
 
   /** Changes a remote's default branch outside the page, bumping the version. */
@@ -709,8 +721,8 @@ export class RemoteFixtures {
         defaultBranch: remote.defaultBranch,
         state: remote.state,
         isDefault: remote.isDefault,
-        conflicted: false,
-        recoveryVersion: null,
+        conflicted: remote.conflict !== undefined,
+        recoveryVersion: remote.conflict ?? null,
         connection: remote.connection ?? this.connectionFor(remote.repoUrl, project.id, true),
       })),
     };
@@ -954,7 +966,7 @@ export class RemoteFixtures {
       const target = this.attachedTarget(project, remoteId);
       for (const remote of project.remotes) remote.isDefault = remote === target;
       project.serial += 1;
-      return Promise.resolve({ blockers: [] });
+      return Promise.resolve({ blockers: [], retirement: null });
     },
     updateBranch: ({ accountId, projectId, version, remoteId, defaultBranch }) => {
       this.assertAccount(accountId);
@@ -964,18 +976,25 @@ export class RemoteFixtures {
       if (!branch) throw new Refusal("BAD_REQUEST", "Invalid default branch.");
       target.defaultBranch = branch;
       project.serial += 1;
-      return Promise.resolve({ blockers: [] });
+      return Promise.resolve({ blockers: [], retirement: null });
     },
     removalPreflight: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
       return Promise.resolve({
+        retirement: null,
         blockers: this.blockers(project, this.attachedTarget(project, remoteId)),
       });
     },
-    // No fixture remote is ever in an identity conflict, so there is nothing to reverify.
-    reverify: ({ accountId }) => {
+    reverify: ({ accountId, projectId, remoteId, recoveryVersion }) => {
       this.assertAccount(accountId);
+      const project = this.requireProject(projectId);
+      const remote = this.attachedTarget(project, remoteId);
+      if (remote.conflict === recoveryVersion) {
+        delete remote.conflict;
+        project.serial += 1;
+        return Promise.resolve({ status: "verified" as const });
+      }
       throw new Refusal(
         "CONFLICT",
         "This conflict changed. Reload the project before verifying again.",
@@ -990,7 +1009,7 @@ export class RemoteFixtures {
       target.state = "retired";
       target.isDefault = false;
       project.serial += 1;
-      return Promise.resolve({ blockers: [] });
+      return Promise.resolve({ blockers: [], retirement: { kind: "settled" as const } });
     },
     coverage: ({ accountId, projectId, repoUrl }) => {
       this.assertAccount(accountId);

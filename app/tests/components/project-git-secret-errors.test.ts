@@ -319,6 +319,7 @@ vi.mock("@/components/providers", () => {
             getData: () => mocks.remotesView ?? undefined,
           },
         },
+        workflow: { childConfigs: invalidate },
         playbook: { listForProject: { invalidate: mocks.libraryInvalidate } },
         directory: { listAccountIntegrations: { invalidate: mocks.integrationsInvalidate } },
         client: {
@@ -343,6 +344,7 @@ vi.mock("@/components/providers", () => {
           },
         },
         project: {
+          checkBranchExists: { ...invalidate, cancel: vi.fn() },
           list: invalidate,
           listForAccount: {
             ...invalidate,
@@ -3012,10 +3014,17 @@ describe("project remotes contract", () => {
             },
           },
           projectRemotes: {
+            coverage: { invalidate: vi.fn() },
             get: { invalidate: vi.fn(() => Promise.resolve()) },
             list: { invalidate: vi.fn(() => Promise.resolve()) },
           },
-          project: { get: { invalidate: vi.fn(() => Promise.resolve()) } },
+          workflow: { childConfigs: { invalidate: vi.fn() } },
+          project: {
+            checkBranchExists: { cancel: vi.fn(), invalidate: vi.fn() },
+            list: { invalidate: vi.fn() },
+            listForAccount: { invalidate: vi.fn() },
+            get: { invalidate: vi.fn(() => Promise.resolve()) },
+          },
           playbook: { listForProject: { invalidate: vi.fn(() => Promise.resolve()) } },
           remoteCutover: { surfaces: { invalidate: vi.fn(() => Promise.resolve()) } },
         };
@@ -3487,6 +3496,8 @@ describe("actions bound to the form that started them", () => {
         .mockResolvedValue(flushed);
       const refresh = vi.fn(() => Promise.resolve());
       const reconcile = vi.fn<() => Promise<"completed" | "unfinished" | "superseded">>();
+      const onCancel = vi.fn();
+      const revision = vi.fn(() => 9);
       const view = () =>
         render(() =>
           ProjectCreateForm({
@@ -3495,18 +3506,43 @@ describe("actions bound to the form that started them", () => {
             onboarding: {
               initialDraft: draft,
               saveDraft,
-              // The live revision moved on after the flush.
-              revision: () => 9,
+              revision,
               refresh,
               reconcile,
               onBack: vi.fn(),
               onConnectRuntime: vi.fn(),
             },
             cancelLabel: "Skip",
+            onCancel,
           }),
         );
-      return { view, saveDraft, refresh, reconcile };
+      return { view, saveDraft, refresh, reconcile, onCancel, revision };
     }
+
+    it("binds Skip to the revision shown on mount despite a newer live revision", () => {
+      const form = mountOnboarding(false, native);
+      form.view();
+      form.revision.mockReturnValue(10);
+      saveButton(form.view()).onCancel?.();
+      expect(form.onCancel).toHaveBeenCalledExactlyOnceWith(9);
+    });
+
+    it.each(["probeRepository", "createForAccount"])(
+      "refreshes progress and capability on retired legacy %s",
+      async (procedure) => {
+        const call =
+          procedure === "probeRepository" ? mocks.onboardingProbe : mocks.onboardingCreate;
+        call.mockRejectedValueOnce(trpcFailure("NOT_FOUND", "Procedure missing"));
+        const form = mountOnboarding(false, native);
+        submit(form.view());
+        await vi.waitFor(() => {
+          expect(call).toHaveBeenCalledOnce();
+          expect(mocks.surfacesInvalidate).toHaveBeenCalledOnce();
+          expect(form.refresh).toHaveBeenCalledOnce();
+        });
+        expect(form.reconcile).not.toHaveBeenCalled();
+      },
+    );
 
     it("binds a scalar create to its flushed revision, not the live one", async () => {
       const form = mountOnboarding(false, null, 3);

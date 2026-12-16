@@ -29,6 +29,23 @@ export type RemoteWriteResult =
 export const UNCONFIRMED_REMOTE_CHANGE =
   "Couldn't confirm the change. Current settings are shown — check before trying again.";
 
+/** Partial query keys match every branch but exclude task/remote-pinned checks.
+ * Cancel even a first pending lookup so the new default cannot join its answer. */
+export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
+  const key = { projectId, scope: undefined };
+  await Promise.all([
+    utils.project.checkBranchExists.invalidate(key, {
+      predicate: (query) => {
+        // TanStack replaces warm refetches automatically, but joins initial reads.
+        if (query.state.data === undefined && query.state.fetchStatus !== "idle")
+          void query.cancel({ revert: true });
+        return true;
+      },
+    }),
+    utils.projectRemotes.coverage.invalidate({ projectId }),
+  ]);
+}
+
 /** The reads a remote write can change, refetched where observed and marked stale elsewhere. */
 export async function refreshRemoteReads(utils: TrpcUtils, owner: RemoteOwner): Promise<void> {
   await Promise.all([
@@ -104,6 +121,10 @@ async function settle(
           utils.project.get.invalidate({ id: owner.projectId }),
         ])
       : refreshRemoteReads(utils, owner),
+    utils.project.list.invalidate(),
+    utils.project.listForAccount.invalidate({ accountId: owner.accountId }),
+    refreshDefaultChecks(utils, owner.projectId),
+    library ? utils.workflow.childConfigs.invalidate({ projectId: owner.projectId }) : null,
     library ? utils.playbook.listForProject.invalidate({ projectId: owner.projectId }) : null,
   ]);
   // The caller left while the other reads settled, so its own read will not run.
@@ -113,6 +134,10 @@ async function settle(
       projectId: owner.projectId,
     });
   return result;
+}
+
+export function reverifyRemote(utils: TrpcUtils, input: Inputs["reverify"]) {
+  return settle(utils, input, () => utils.client.projectRemotes.reverify.mutate(input), false);
 }
 
 export function addRemote(

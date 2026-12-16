@@ -19,6 +19,7 @@ export const REMOTE_SURFACE_GROUPS = {
   ],
   removal: ["removalPreflight", "remove"],
   branchEditing: ["updateBranch"],
+  recovery: ["reverify"],
 } as const;
 
 export type RemoteSurfaces = Record<keyof typeof REMOTE_SURFACE_GROUPS, boolean>;
@@ -30,6 +31,7 @@ export function remoteSurfaces(procedures: Readonly<Record<string, object>>): Re
   return {
     remotes: served(REMOTE_SURFACE_GROUPS.remotes),
     removal: served(REMOTE_SURFACE_GROUPS.removal),
+    recovery: served(REMOTE_SURFACE_GROUPS.recovery),
     branchEditing: served(REMOTE_SURFACE_GROUPS.branchEditing),
   };
 }

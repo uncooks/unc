@@ -15,6 +15,7 @@ export async function seedGithubAppInstallationFixture(
     targetType: "User" | "Organization";
     repositorySelection: "all" | "selected";
     repositories: string[];
+    pushReady?: boolean;
     state: "active" | "suspended" | "sync_failed" | "uninstalled";
   },
 ): Promise<{ integrationId: string }> {
@@ -35,6 +36,16 @@ export async function seedGithubAppInstallationFixture(
       suspendedAt: input.state === "suspended" ? now.toISOString() : null,
       boundByUserId: userId,
       coverageSyncedAt: now.toISOString(),
+      ...(input.pushReady
+        ? {
+            capabilities: {
+              checkedAt: now.toISOString(),
+              events: null,
+              appPermissions: null,
+              permissions: { contents: "write", workflows: "write", metadata: "read" },
+            },
+          }
+        : {}),
     },
     coverage:
       input.state === "uninstalled"

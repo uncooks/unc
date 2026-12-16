@@ -4103,6 +4103,21 @@ describe("onboarding repository choice", () => {
       return form.props;
     }
 
+    it("refuses Skip on the mounted form after another save adopts newer progress", async () => {
+      const tree = capturePage("project");
+      const mounted = projectForm(tree());
+      const revision = mounted.onboarding?.revision();
+      if (revision === undefined) throw new Error("Missing mounted revision");
+      mocks.cachedRevision = 5;
+      await expect(projectStep(tree()).saveDraft({ slug: "old" }, revision)).resolves.toBeNull();
+      mounted.onCancel?.(revision);
+      await vi.waitFor(() => {
+        expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
+      });
+      expect(mocks.saveProgress).not.toHaveBeenCalled();
+      expect(mocks.push).not.toHaveBeenCalled();
+    });
+
     it("refuses a queued Skip once another tab's newer Project status arrived, without leaving", async () => {
       const tree = capturePage("project");
       const release = holdFirstSave(progressAt(2, "project"));
@@ -4111,7 +4126,7 @@ describe("onboarding repository choice", () => {
       await vi.waitFor(() => {
         expect(mocks.saveProgress).toHaveBeenCalledOnce();
       });
-      projectForm(tree()).onCancel?.();
+      projectForm(tree()).onCancel?.(1);
       mocks.cachedRevision = 5;
       release();
       await vi.waitFor(() => {
@@ -4134,7 +4149,7 @@ describe("onboarding repository choice", () => {
       // Skip ends the pending Create, then asks to complete setup.
       abandoned.state.alive = false;
       mocks.saveProgress.mockRejectedValueOnce(new TypeError("Failed to fetch"));
-      projectForm(tree()).onCancel?.();
+      projectForm(tree()).onCancel?.(1);
       release();
       await expect(flush).resolves.toBeNull();
       await vi.waitFor(() => {

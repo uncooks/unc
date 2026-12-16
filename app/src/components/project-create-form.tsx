@@ -193,7 +193,7 @@ export function ProjectCreateForm({
   /** Leaves the form for the organization's integrations. */
   onOpenIntegrations?: () => void;
   onCreatingChange?: (creating: boolean) => void;
-  onCancel?: () => void;
+  onCancel?: (composedRevision: number) => void;
   cancelLabel?: string;
   onCreated?: (project: { id: string; slug: string }) => void;
 }) {
@@ -644,7 +644,10 @@ export function ProjectCreateForm({
         await reconcileCreate();
         return;
       }
-      if (onboarding) void onboarding.refresh();
+      if (onboarding) {
+        if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
+        void onboarding.refresh();
+      }
       fail(error, format);
     };
     if (!hasRepository) {
@@ -781,7 +784,7 @@ export function ProjectCreateForm({
   /** Cancel and Skip end the pending submit only: an unsent request stays unsent. */
   function cancel(): void {
     actions.abandon();
-    onCancel?.();
+    onCancel?.(composedRevision);
   }
 
   /** Leaves the Project step from the revision its own flush saves. */

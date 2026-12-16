@@ -8264,6 +8264,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         targetType: z.enum(["User", "Organization"]),
         repositorySelection: z.enum(["all", "selected"]),
         repositories: z.array(z.string().min(1)).max(500),
+        pushReady: z.boolean().optional(),
         state: z.enum(["active", "suspended", "sync_failed", "uninstalled"]),
       }),
     )

@@ -241,7 +241,8 @@ export function QuickCreateForm({
   const [managerSelected, setManagerSelected] = useState(false);
   const createManager = useCreateManagerTask(projectId);
   const { data: workflowList } = trpc.workflow.list.useQuery({ projectId }, { enabled: open });
-  const { data: project } = trpc.project.get.useQuery({ id: projectId }, { enabled: open });
+  const projectRead = trpc.project.get.useQuery({ id: projectId }, { enabled: open });
+  const project = projectRead.data;
   const managerAgent = useManagerAgentPrefs(projectId, open && managerOnly);
   const createQuick = trpc.task.createQuick.useMutation({ onError: (e) => toast.error(e.message) });
   const noteCreatedTaskSeen = useNoteTaskSeen();
@@ -249,10 +250,18 @@ export function QuickCreateForm({
     deliveryCode: "required",
     repoUrl: project?.repoUrl ?? null,
   });
-  const codeBlockedReason = project
+  const connectionProblem = project
     ? codeDeliverableBlockedReason({ repoUrl: project.repoUrl, connection: project.connection })
     : null;
-  const codeReady = codeDeliverableAvailable && codeBlockedReason === null;
+  const codeReady = codeDeliverableAvailable && connectionProblem === null;
+  // Keep the remembered Type selected during a refresh, but never submit
+  // against the previous default while its replacement is unknown.
+  const codeBlockedReason =
+    projectRead.isFetching || projectRead.isPaused
+      ? "Checking repository access…"
+      : projectRead.isError
+        ? "Couldn't check repository access."
+        : connectionProblem;
   // Types the project can satisfy, in toggle order: a matching general
   // workflow, and for Code a ready repository; then Manager, which runs on the
   // protected Manager workflow every project has and needs a ready connection.
@@ -265,7 +274,7 @@ export function QuickCreateForm({
     answer: firstOffered === "answer" || restOffered.includes("answer"),
     collab: firstOffered === "collab" || restOffered.includes("collab"),
   };
-  const managerOffered = loaded && !seed && codeBlockedReason === null;
+  const managerOffered = loaded && !seed && connectionProblem === null;
   const firstChoice: QuickCreateIntent | undefined =
     firstOffered ?? (managerOffered ? "manager" : undefined);
   // A remembered Type the project does not offer (Code on a repository whose
@@ -659,6 +668,17 @@ export function QuickCreateForm({
           data-testid="quick-create-code-blocked"
         >
           {codeBlockedReason}
+          {projectRead.isError && !projectRead.isFetching && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                void projectRead.refetch();
+              }}
+            >
+              Retry
+            </button>
+          )}
         </p>
       )}
       {/* The composer's Send is otherwise silently disabled: say why. A code

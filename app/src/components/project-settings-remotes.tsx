@@ -76,6 +76,7 @@ import {
   readRemotes,
   refreshRemoteReads,
   removeRemote,
+  reverifyRemote,
   setDefaultRemote,
   updateRemoteBranch,
   type ProjectRemote,
@@ -128,7 +129,9 @@ function RemoteSummary({ remote }: { remote: ProjectRemote }) {
         className="inline-block max-w-full wrap-break-word"
         data-testid="project-remote-summary-connection"
       >
-        {remote.connection?.label ?? NOT_CONNECTED_LABEL}
+        {remote.conflicted
+          ? "Repository identity conflict · Git blocked"
+          : (remote.connection?.label ?? NOT_CONNECTED_LABEL)}
       </span>
     </span>
   );
@@ -308,6 +311,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
           editable={surfaces?.branchEditing === true}
         />
         <BranchNameTemplateField project={project} />
+        <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
         <RemoteConnectionRow remote={remote} onOpenIntegration={openIntegrations} />
         {recovery}
       </>
@@ -363,6 +367,135 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
     >
       {body}
     </SettingsSection>
+  );
+}
+
+function RemoteIdentity({ owner, remote }: { owner: RemoteOwner; remote: ProjectRemote }) {
+  const { surfaces } = useRemoteSurfaces();
+  const [denied, setDenied] = useState(false);
+  if (!remote.conflicted) return null;
+  return (
+    <SettingsRow
+      label="Repository identity conflict"
+      className={STACK_NARROW}
+      description="Git is blocked. An organization admin must restore the original repository at this URL and reverify it."
+    >
+      {remote.state === "attached" && surfaces?.recovery && remote.recoveryVersion && !denied ? (
+        <IdentityReview
+          key={remote.recoveryVersion}
+          owner={owner}
+          remote={remote}
+          onDenied={() => {
+            setDenied(true);
+          }}
+        />
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+function IdentityReview({
+  owner,
+  remote,
+  onDenied,
+}: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  onDenied: () => void;
+}) {
+  const [review, setReview] = useState<ProjectRemote | null>(null);
+  const [pending, setPending] = useState(false);
+  const utils = trpc.useUtils();
+  const actions = useFormActions();
+  const fence = useCutoverFence("recovery", true);
+  function close() {
+    actions.abandon();
+    setReview(null);
+  }
+  async function confirm() {
+    if (!review?.recoveryVersion || pending) return;
+    const current = actions.begin();
+    const target = { ...owner, remoteId: review.id, recoveryVersion: review.recoveryVersion };
+    setPending(true);
+    try {
+      await fence.ensure(current);
+      const row = utils.projectRemotes.get.getData(owner)?.remotes.find((r) => r.id === review.id);
+      if (
+        !row?.conflicted ||
+        row.state !== "attached" ||
+        row.recoveryVersion !== target.recoveryVersion ||
+        row.name !== review.name ||
+        row.repoUrl !== review.repoUrl ||
+        row.forgeRepoId !== review.forgeRepoId
+      ) {
+        toast.error("Repository changed. Review it again.");
+        return;
+      }
+      const result = await reverifyRemote(utils, target);
+      if (result.kind === "refused") {
+        if (result.code === "FORBIDDEN") {
+          onDenied();
+          void utils.directory.listAccountIntegrations.invalidate();
+        }
+        toast.error(result.message);
+      } else if (result.kind === "uncertain") {
+        toast.error("Couldn't confirm verification. Reload to check the repository.");
+      } else toast.success("Original repository verified.");
+    } catch (error) {
+      if (!(error instanceof SupersededActionError))
+        toast.error(errorText(error, "Couldn't check repository setup."));
+    } finally {
+      if (current()) close();
+      setPending(false);
+    }
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="btn btn-ghost"
+        disabled={pending || fence.stale}
+        onClick={() => {
+          setReview(remote);
+        }}
+      >
+        Reverify original repository
+      </button>
+      <Dialog
+        open={review !== null}
+        onOpenChange={(open) => {
+          if (!open) close();
+        }}
+      >
+        <SettingsDialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Reverify original repository?</DialogTitle>
+          </DialogHeader>
+          {review && (
+            <p className="wrap-anywhere text-13 text-t2">
+              Confirm you restored {review.name} at {review.repoUrl} with original{" "}
+              {review.gitProvider} repository ID {review.forgeRepoId}. This checks its identity
+              without retrying work.
+            </p>
+          )}
+          <DialogFooter>
+            <button type="button" className="btn btn-ghost" onClick={close}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-success"
+              disabled={pending || fence.stale}
+              onClick={() => {
+                void confirm();
+              }}
+            >
+              Reverify
+            </button>
+          </DialogFooter>
+        </SettingsDialogContent>
+      </Dialog>
+    </>
   );
 }
 
@@ -599,6 +732,7 @@ function ManageRemoteSubview({
         editable={surfaces?.branchEditing === true}
         description="New tasks on this remote start from it."
       />
+      <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
       <RemoteConnectionRow remote={remote} onOpenIntegration={onOpenIntegrations} />
     </div>
   );
@@ -834,8 +968,9 @@ function RemoveRemoteDialog({
     // A refusal that says the settings or the blockers moved is recovered from here.
     const recovers = (result: RemoteWriteResult) =>
       live(id) &&
-      result.kind === "refused" &&
-      (result.code === "CONFLICT" || result.code === "PRECONDITION_FAILED");
+      (result.kind === "uncertain" ||
+        (result.kind === "refused" &&
+          (result.code === "CONFLICT" || result.code === "PRECONDITION_FAILED")));
     setPending(true);
     setNotice(null);
     setCheckFailed(false);
@@ -853,17 +988,8 @@ function RemoveRemoteDialog({
         if (recovers(result)) await recover(id);
         return;
       }
-      // Settlement refetched the view: the removal may have landed.
-      if (
-        !cachedView(utils, owner, view).remotes.some(
-          (row) => row.id === remote.id && row.state === "attached",
-        )
-      ) {
-        close();
-        return;
-      }
-      setNotice(UNCONFIRMED_REMOTE_CHANGE);
-      setCheck({ status: "failed", message: REMOVAL_CHECK_FAILED });
+      setNotice("Couldn't confirm removal. Check the current settings before trying again.");
+      await recover(id);
     } catch (error) {
       if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
       else if (

@@ -978,13 +978,7 @@ function OnboardingContent() {
                           },
                         }}
                         cancelLabel="Skip"
-                        onCancel={() => {
-                          // Skip completes only the setup it was pressed on: a
-                          // newer draft from another tab refuses it.
-                          const skippedAt = Math.max(
-                            progressRef.current?.revision ?? 0,
-                            progress.revision,
-                          );
+                        onCancel={(skippedAt) => {
                           void save(
                             { complete: true },
                             { composedRevision: skippedAt, step: "project" },

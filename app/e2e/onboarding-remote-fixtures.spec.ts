@@ -439,7 +439,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await repoUrl.evaluate((input) => {
       input.setAttribute("data-e2e-held-open", "");
     });
-    fixtures.surfaces = { remotes: false, removal: false, branchEditing: false };
+    fixtures.surfaces = { remotes: false, removal: false, recovery: false, branchEditing: false };
     const from = fixtures.mark();
     await gitContinue.click();
     // The page remounts the step on the path the server now serves.
@@ -465,7 +465,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   });
 
   await test.step("8. a failed native coverage read offers Retry, then Continue verifies once", async () => {
-    fixtures.surfaces = { remotes: true, removal: true, branchEditing: true };
+    fixtures.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
     const reload = fixtures.mark();
     await page.reload();
     await expect(gitHeading).toBeVisible();
@@ -558,9 +558,54 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     expect(probesAfter(fixtures, from)).toHaveLength(2);
   });
 
+  await test.step("Skip queued behind an autosave cannot complete another tab's Project draft", async () => {
+    const second = await page.context().newPage();
+    const arrived = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const hold = async (route: import("@playwright/test").Route) => {
+      if (!route.request().url().includes("bootstrap.save")) return route.fallback();
+      const response = await route.fetch();
+      arrived.resolve(undefined);
+      await release.promise;
+      await route.fulfill({ response });
+    };
+    await page.route("**/api/trpc/**", hold);
+    try {
+      await page.getByTestId("new-project-slug").fill("held-autosave");
+      await arrived.promise;
+      await second.goto("/onboarding");
+      const slug = second.getByTestId("new-project-slug");
+      await expect(slug).toHaveValue("held-autosave");
+      const saved = second.waitForResponse((r) => r.url().includes("bootstrap.save") && r.ok());
+      await slug.fill("external-project");
+      await saved;
+      await page.getByRole("button", { name: "Skip", exact: true }).click();
+      const refresh = () =>
+        page.waitForResponse((r) => r.url().includes("bootstrap.status") && r.ok());
+      const status = refresh();
+      await page.evaluate(() => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+      });
+      await status;
+      await expect(page.getByTestId("new-project-slug")).toHaveValue("external-project");
+      const refused = refresh();
+      release.resolve(undefined);
+      await refused;
+      expect(await progressOf(client)).toMatchObject({
+        step: "project",
+        draft: { slug: "external-project" },
+      });
+    } finally {
+      release.resolve(undefined);
+      await page.unroute("**/api/trpc/**", hold);
+      await second.close();
+    }
+  });
+
   await test.step("11. another tab's Project save during a held Create probe: the held Create sends nothing", async () => {
     const create = page.getByTestId("new-project-save");
     await expect(create).toBeEnabled();
+    await page.getByTestId("new-project-slug").fill("first-tab-project");
     const probe = fixtures.hold("probeOnboarding");
     const from = fixtures.mark();
     await create.click();

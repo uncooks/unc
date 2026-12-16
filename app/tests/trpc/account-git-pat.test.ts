@@ -2022,6 +2022,7 @@ describe("account Git PAT administration", () => {
     expect(await caller.remoteCutover.surfaces()).toEqual({
       remotes: false,
       removal: false,
+      recovery: false,
       branchEditing: false,
     });
     // A fully mounted contract reports every group; a partial mount reports only whole groups.
@@ -2031,11 +2032,30 @@ describe("account Git PAT administration", () => {
         {},
       ]),
     );
-    expect(remoteSurfaces(mounted)).toEqual({ remotes: true, removal: true, branchEditing: true });
+    expect(remoteSurfaces(mounted)).toEqual({
+      remotes: true,
+      removal: true,
+      recovery: true,
+      branchEditing: true,
+    });
+    const withoutRecovery = Object.fromEntries(
+      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.reverify"),
+    );
+    expect(remoteSurfaces(withoutRecovery)).toEqual({
+      remotes: true,
+      removal: true,
+      recovery: false,
+      branchEditing: true,
+    });
     const partial = Object.fromEntries(
       Object.entries(mounted).filter(([path]) => path !== "projectRemotes.remove"),
     );
-    expect(remoteSurfaces(partial)).toEqual({ remotes: true, removal: false, branchEditing: true });
+    expect(remoteSurfaces(partial)).toEqual({
+      remotes: true,
+      removal: false,
+      recovery: true,
+      branchEditing: true,
+    });
     const statuses: number[] = [];
     const client = createTRPCClient<AppRouter>({
       links: [

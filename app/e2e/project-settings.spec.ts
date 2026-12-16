@@ -1805,7 +1805,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     integrationId: "int_fixture_app",
     label: "GitHub App · acme-rf",
   } as const;
-  const SURFACES_OFF = { remotes: false, removal: false, branchEditing: false };
+  const SURFACES_OFF = { remotes: false, removal: false, recovery: false, branchEditing: false };
   const NO_REMOTE_TO_ADD_BESIDE =
     "This project has no remote to add beside. Close this form and attach a repository.";
   const UNCONFIRMED_REMOTE_CHANGE =
@@ -2032,7 +2032,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     const surfaces = await query("remoteCutover.surfaces");
     expect(surfaces.status()).toBe(200);
     expect(await surfaces.json()).toEqual({
-      result: { data: { json: { remotes: false, removal: false, branchEditing: false } } },
+      result: {
+        data: { json: { remotes: false, removal: false, recovery: false, branchEditing: false } },
+      },
     });
     for (const [path, input] of [
       ["projectRemotes.list", { accountId: seed.organizationId }],
@@ -2046,6 +2048,49 @@ test.describe("Project settings — project remotes on the fixture contract", ()
   });
 
   for (const viewport of VIEWPORTS) {
+    test(`identity conflict requires served recovery and the reviewed admin version (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "identity");
+      const url = repoUrl(project.slug);
+      f.grant(url, APP);
+      const remoteId = f.seedRemote(project, { name: "origin", repoUrl: url });
+      const review = page.getByRole("button", { name: "Reverify original repository" });
+      const confirm = page.getByRole("button", { name: "Reverify", exact: true });
+      const blocked = page.getByText("Repository identity conflict", { exact: true });
+      f.conflict(project.id, "origin", null);
+      await openSettings(page, project.id, viewport);
+      await expect(blocked).toBeVisible();
+      await expect(review).toHaveCount(0);
+      f.conflict(project.id, "origin", "a".repeat(64));
+      f.surfaces.recovery = false;
+      await openSettings(page, project.id, viewport);
+      await expect(blocked).toBeVisible();
+      await expect(review).toHaveCount(0);
+      f.surfaces.recovery = true;
+      await openSettings(page, project.id, viewport);
+      await review.click();
+      const dialog = page.getByRole("dialog").filter({ has: confirm }).last();
+      await expect(dialog).toContainText(url);
+      await expect(dialog).toContainText(f.remotesOf(project.id)[0]?.forgeRepoId ?? "missing");
+      const version = "b".repeat(64);
+      f.conflict(project.id, "origin", version);
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await expect(confirm).toBeHidden({ timeout: UI_TIMEOUT });
+      expect(f.callsTo("projectRemotes.reverify")).toHaveLength(0);
+      await review.click();
+      await confirm.click();
+      await expect(blocked).toBeHidden();
+      expect(f.callsTo("projectRemotes.reverify").map((call) => call.input)).toEqual([
+        {
+          accountId: seed.organizationId,
+          projectId: project.id,
+          remoteId,
+          recoveryVersion: version,
+        },
+      ]);
+    });
     test(`Repository & Git: no Git, one remote, the Edit subview, several remotes (${viewport})`, async ({
       page,
     }) => {
@@ -2653,8 +2698,15 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           timeout: UI_TIMEOUT,
         });
         f.failAfterCommit("remove", outcome);
+        if (outcome === "error")
+          f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Could not read settings.");
         const signals = f.signals.length;
         await dialog.getByTestId("project-remote-remove-submit").click();
+        if (outcome === "error") {
+          await expect(dialog.getByTestId("project-remote-remove-submit")).toBeDisabled();
+          await expect(dialog).not.toContainText("Current settings are shown");
+          await dialog.getByTestId("project-remote-remove-recheck").click();
+        }
         await expect(section.getByTestId("project-repo-less-note")).toBeVisible({
           timeout: UI_TIMEOUT,
         });
@@ -2832,7 +2884,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       const panel = page.getByTestId("project-repo-attach-panel");
       await panel.getByTestId("project-repo-attach-url").fill(url);
       await panel.getByTestId("project-repo-attach-token").fill("glpat-held-open-fixture");
-      f.surfaces = { remotes: true, removal: true, branchEditing: true };
+      f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
       await panel.getByTestId("project-repo-attach-next").click();
       await expect(page.getByTestId("stale-repository-form")).toContainText(STALE_FORM, {
         timeout: UI_TIMEOUT,
@@ -2843,7 +2895,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await create.getByTestId("new-project-slug").fill(uniqueSlug("held"));
       await create.getByTestId("new-project-repo").fill(url);
       await create.getByTestId("new-project-token").fill("glpat-held-open-fixture");
-      f.surfaces = { remotes: true, removal: true, branchEditing: true };
+      f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
       await create.getByTestId("new-project-save").click();
       await expect(create.getByTestId("new-project-path-changed")).toHaveText(PATH_CHANGED, {
         timeout: UI_TIMEOUT,
@@ -3442,6 +3494,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           timeout: UI_TIMEOUT,
         })
         .toBe(1);
+      // The failed refresh shares its batch with project metadata. Finish
+      // that response before the lost Add starts a new metadata refresh.
+      await expect
+        .poll(() => callsFor(f, "projectRemotes.get", project.id, before)[0]?.outcome?.kind)
+        .toBe("error");
       sent.release();
       await expect(form.getByTestId("project-remote-unconfirmed")).toHaveText(
         UNCONFIRMED_REMOTE_CHANGE,
@@ -3705,11 +3762,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     {
       label: "the scalar contract to remotes",
       opened: { ...SURFACES_OFF },
-      moved: { remotes: true, removal: true, branchEditing: true },
+      moved: { remotes: true, removal: true, recovery: true, branchEditing: true },
     },
     {
       label: "remotes back to the scalar contract",
-      opened: { remotes: true, removal: true, branchEditing: true },
+      opened: { remotes: true, removal: true, recovery: true, branchEditing: true },
       moved: { ...SURFACES_OFF },
     },
   ]) {
@@ -3771,7 +3828,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await expect
       .poll(() => inputsOf(f, "project.repositoryCoverage"), { timeout: UI_TIMEOUT })
       .toContainEqual(expect.objectContaining({ repoUrl: credentialUrl }));
-    f.surfaces = { remotes: true, removal: true, branchEditing: true };
+    f.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
     await page.evaluate(() => {
       document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
     });

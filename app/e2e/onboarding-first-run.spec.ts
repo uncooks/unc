@@ -1,3 +1,4 @@
+import { suppressToastPointerEvents } from "./helpers/toasts";
 import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
@@ -1401,6 +1402,38 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(page.getByTestId("new-project-playbook-feature")).not.toBeChecked();
     await capture("onboarding-project");
     await expect(page.getByTestId("onboarding-step-5")).toBeInViewport();
+
+    await suppressToastPointerEvents(page);
+    for (const retired of ["project.probeRepository", "project.createForAccount"]) {
+      const arrived = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const held = async (route: Route) => {
+        if (!procedures(route.request()).includes(retired)) return route.fallback();
+        arrived.resolve(undefined);
+        await release.promise;
+        // A missing endpoint, after the last served-contract check.
+        const response = await route.fetch({
+          url: route.request().url().replace(retired, "project.retired"),
+        });
+        await route.fulfill({ response });
+      };
+      await page.route("**/api/trpc/**", held);
+      try {
+        await createProject.click();
+        await arrived.promise;
+        const surfaces = count("remoteCutover.surfaces");
+        const progressReads = count("bootstrap.status");
+        release.resolve(undefined);
+        await expect.poll(() => count("remoteCutover.surfaces")).toBeGreaterThan(surfaces);
+        await expect.poll(() => count("bootstrap.status")).toBeGreaterThan(progressReads);
+        await expect(createProject).toBeEnabled();
+        await expect(page.getByTestId("new-project-slug")).toHaveValue("web-app");
+        expect(await client.project.listForAccount.query({ accountId })).toEqual([]);
+      } finally {
+        release.resolve(undefined);
+        await page.unroute("**/api/trpc/**", held);
+      }
+    }
 
     // A second tab saves the Project draft while this tab's Create is in flight:
     // the held create carries this tab's flushed revision and completes nothing.

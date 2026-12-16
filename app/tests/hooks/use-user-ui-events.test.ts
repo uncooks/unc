@@ -459,6 +459,36 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
+    const f = providerHarness();
+    const projectId = scope.projectId;
+    const branch = { projectId, branch: "release" };
+    const check = f.holdRead(getQueryKey(trpc.project.checkBranchExists, branch, "query"));
+    const pinned = f.holdRead(
+      getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...branch, scope: { taskId: "task", remoteId: "remote", expectedCardChangeSeq: 1 } },
+        "query",
+      ),
+    );
+    const coverage = f.holdRead(
+      getQueryKey(
+        trpc.projectRemotes.coverage,
+        { projectId, accountId: "account", repoUrl: "https://github.com/org/repo" },
+        "query",
+      ),
+    );
+    f.visible();
+    f.send({ type: "projectChanged", projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(check.read).toHaveBeenCalledOnce();
+    expect(pinned.read).not.toHaveBeenCalled();
+    expect(coverage.read).toHaveBeenCalledOnce();
+    check.release();
+    coverage.release();
+    await settle();
+  });
+
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();
     const library = f.holdRead(
