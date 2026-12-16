@@ -33,6 +33,8 @@ import { useAsyncControl, useAsyncWrite, type AsyncState } from "@/hooks/use-asy
 import { useTaskSettingSources } from "@/hooks/use-task-setting-source";
 import { useTaskWorkerOverrides, type WorkerRoleEdit } from "@/hooks/use-task-worker-overrides";
 import { PendingIcon } from "@/components/ui/pending-icon";
+import { Spinner } from "@/components/ui/spinner";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
 import {
   Fragment,
   useCallback,
@@ -1055,6 +1057,7 @@ export interface PartitionedArtifacts {
   childTasks: SidebarArtifact[];
   git: {
     pr: SidebarArtifact | null;
+    /** The newest pushed branch. The full Git section shows the PR in its place. */
     branch: SidebarArtifact | null;
     commits: SidebarArtifact[];
   };
@@ -1062,14 +1065,6 @@ export interface PartitionedArtifacts {
   files: SidebarArtifact[];
 }
 
-/**
- * Partition the deduped artifact list into the four right-sidebar sections.
- * Branch is folded into PR — if a PR exists for the same branch, the branch
- * row is dropped from output (the user only ever needs one git-ref entry).
- *
- * Exported for tests: which section a type lands in is exactly the kind of
- * thing that silently drifts when a new artifact type shows up.
- */
 /**
  * The rows the sidebar lists: withdrawn commits dropped, then one row per
  * identity (a commit's sha, a PR's number, a branch, a child task, a memory).
@@ -1111,6 +1106,16 @@ export function visibleSidebarArtifacts<T extends SidebarArtifact>(arts: readonl
   return out;
 }
 
+/**
+ * Partition the deduped artifact list into the right-sidebar sections. Git
+ * keeps the newest PR and the newest branch side by side, whatever branch the
+ * PR names. Only the full Git section lets the PR stand in for the branch; the
+ * retained section drawn without Git controls shows the branch even when a PR
+ * exists, so the partition must never drop it.
+ *
+ * Exported for tests: which section a type lands in is exactly the kind of
+ * thing that silently drifts when a new artifact type shows up.
+ */
 export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifacts {
   const childTasks: SidebarArtifact[] = [];
   const commits: SidebarArtifact[] = [];
@@ -1155,9 +1160,6 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
     }
   }
 
-  // Fold branch into PR when both exist
-  if (pr && branch) branch = null;
-
   return {
     childTasks,
     git: { pr, branch, commits: sortCommitsChronologically(commits) },
@@ -1170,6 +1172,21 @@ function repoWebBase(repoUrl: string): string {
   return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
 }
 
+/**
+ * Which Git section the task sidebar draws. Actions, counts, the PR and
+ * commits need the Git controls (a task that delivers code in a project with a
+ * current repository); a pushed branch is history and stays readable without
+ * them. The PR is not drawn there, so it cannot stand in for the branch.
+ */
+export function taskSidebarGitSection(input: {
+  hasCodeRepo: boolean;
+  git: PartitionedArtifacts["git"];
+}): { kind: "full" } | { kind: "retained-branch"; branch: SidebarArtifact } | null {
+  if (input.hasCodeRepo) return { kind: "full" };
+  const branch = input.git.branch;
+  return branch ? { kind: "retained-branch", branch } : null;
+}
+
 function artifactHref(
   gitProvider: GitProvider,
   repoUrl: string,
@@ -1179,13 +1196,11 @@ function artifactHref(
   const base = repoWebBase(repoUrl);
   const sep = gitProvider === "gitlab" ? "/-" : "";
   const sha = artifact.refData.sha;
-  const branch = artifact.refData.branch;
   if (artifact.type === "commit" && typeof sha === "string") {
     return `${base}${sep}/commit/${sha}`;
   }
-  if (artifact.type === "branch-pushed" && typeof branch === "string") {
-    return `${base}${sep}/tree/${encodeURIComponent(branch)}`;
-  }
+  // A pushed branch never links from the current project: its repository may
+  // have been replaced or re-defaulted since. `HistoricalBranchRow` verifies it.
   return null;
 }
 
@@ -2608,6 +2623,7 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
+  const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
   const listedChildIds = new Set(
@@ -3430,7 +3446,7 @@ function TaskRightSidebar() {
         })()}
 
       {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
-      {!!data && hasCodeRepo && (
+      {!!data && gitSection?.kind === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             {(() => {
@@ -3682,12 +3698,14 @@ function TaskRightSidebar() {
                 ciHandoff={prCiHandoff(data.task.ciOutcomeHandoff, partitioned.git.pr.refData)}
               />
             )}
-            {partitioned.git.branch && (
+            {/* The PR stands in for its branch here. */}
+            {!partitioned.git.pr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
                 onSelect={setSelectedArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
             {headCommits.map((a) => (
@@ -3730,6 +3748,25 @@ function TaskRightSidebar() {
                   repoUrl={projectGit?.repoUrl ?? null}
                 />
               ))}
+          </div>
+        </section>
+      )}
+
+      {/* History outlives the project's repository: a pushed branch stays
+          readable, and opens only if its original repository still verifies. */}
+      {!!data && gitSection?.kind === "retained-branch" && (
+        <section>
+          <div className="flex items-center justify-between mb-1.5">
+            <h3 className="sect">Git</h3>
+          </div>
+          <div className="flex flex-col gap-0.5">
+            <ArtifactRow
+              artifact={gitSection.branch}
+              onSelect={setSelectedArtifact}
+              gitProvider={null}
+              repoUrl={null}
+              historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
+            />
           </div>
         </section>
       )}
@@ -4845,6 +4882,7 @@ export function ArtifactRow({
   prStatus,
   ciProgress = null,
   ciHandoff = null,
+  historicalBranchOwner = null,
 }: {
   artifact: {
     id: string;
@@ -4888,6 +4926,12 @@ export function ArtifactRow({
   ciProgress?: CiProgress | null;
   /** PR-only: this head's failed CI outcome is on its way to the coordinator. */
   ciHandoff?: Pick<CiOutcomeHandoff, "stage"> | null;
+  /**
+   * Branch-only: the task that owns this pushed branch. With it the row opens
+   * the branch after the server verifies its original repository; without it
+   * the row is plain text.
+   */
+  historicalBranchOwner?: { projectId: string; taskId: string } | null;
 }) {
   const viewType = artifact.type;
   const typeLabel = ((): string => {
@@ -5024,9 +5068,9 @@ export function ArtifactRow({
         })()
       : null;
 
-  const inner = (
+  const renderInner = (leading: ReactNode) => (
     <>
-      {icon}
+      {leading}
       {/* A static row is a generic element with no name of its own, so the
           type it does not draw is read out here; an actionable row's
           aria-label overrides this text. */}
@@ -5048,12 +5092,28 @@ export function ArtifactRow({
       {cancelled ? <span className="sr-only"> (cancelled)</span> : null}
     </>
   );
+  const inner = renderInner(icon);
 
   const tooltipContent = (
     <TooltipContent side="left" align="center">
       {tooltipLabel}
     </TooltipContent>
   );
+
+  if (artifact.type === "branch-pushed" && historicalBranchOwner) {
+    return (
+      <HistoricalBranchArtifactRow
+        projectId={historicalBranchOwner.projectId}
+        taskId={historicalBranchOwner.taskId}
+        artifactId={artifact.id}
+        className={cn(rowClass, "cursor-pointer text-left")}
+        ariaLabel={tooltipLabel}
+        tooltip={tooltipContent}
+        idle={inner}
+        pending={renderInner(<Spinner aria-hidden="true" className={iconClass} />)}
+      />
+    );
+  }
 
   if (isViewerArtifact && onOpenViewer) {
     const openViewer = onOpenViewer;
@@ -5205,6 +5265,54 @@ export function ArtifactRow({
         {inner}
       </TooltipTrigger>
       {tooltipContent}
+    </Tooltip>
+  );
+}
+
+/**
+ * A pushed branch from this task's history. Nothing is fetched on render: a
+ * click asks the server whether the branch's original repository is still the
+ * one the task pushed to, and opens it in a new tab only on a fresh yes.
+ */
+function HistoricalBranchArtifactRow({
+  projectId,
+  taskId,
+  artifactId,
+  className,
+  ariaLabel,
+  tooltip,
+  idle,
+  pending,
+}: {
+  projectId: string;
+  taskId: string;
+  artifactId: string;
+  className: string;
+  ariaLabel: string;
+  tooltip: ReactNode;
+  idle: ReactNode;
+  pending: ReactNode;
+}) {
+  const item = useMemo(() => ({ taskId, artifactId }), [taskId, artifactId]);
+  const branch = useHistoricalBranchOpen(item, projectId);
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            onClick={branch.open ?? undefined}
+            className={className}
+            data-artifact-id={artifactId}
+            data-testid="sidebar-historical-branch"
+            aria-label={ariaLabel}
+            aria-busy={branch.pending || undefined}
+          />
+        }
+      >
+        {branch.pending ? pending : idle}
+      </TooltipTrigger>
+      {tooltip}
     </Tooltip>
   );
 }

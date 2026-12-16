@@ -350,6 +350,7 @@ pub enum Command {
     /// The ACK confirms the start. The hook and push run in the background and
     /// report through `PrePushHookStarted` and `GitPushFinished`.
     GitPush {
+        pinned: Option<crate::wire::PinnedPush>,
         agent_id: AgentId,
         repo_url: String,
         verified_owner: super::VerifiedRepoOwner,

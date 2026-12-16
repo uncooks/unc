@@ -18,6 +18,8 @@ import { RoutingRefusal } from "./settlement";
 import { RoutingRetry } from "./settlement-errors";
 import { privateChannelAccessSpec } from "./private-access";
 import type { PrivateChannelAccessTarget, ResolvedChannelDestination } from "./registry";
+import { frozenForgeDestination, remoteRoutingEvidence } from "../forge/remote-routing";
+import { verifyRetainedForgeRoutingOrigin } from "../forge/remote-routing-owner";
 
 /** The source channel's current privacy and owner remain fenced through the input write. */
 export async function lockRoutingSourceChannel(
@@ -258,17 +260,45 @@ export async function resolveRoutingSourceAuthorization(
       (candidate) => candidate.privacy === "public" && matchesTaskChannel(candidate, trigger),
     );
     if (existing) {
+      // A verified migrated origin retains its channel identity. Only its exact
+      // incoming remote can prove current public access, not the scalar default.
+      const remote = remoteRoutingEvidence(context.inbox);
+      const migrated =
+        remote &&
+        context.inbox.eventClass === "input_mutation" &&
+        !remoteRoutingEvidence(sourceInbox);
+      const retainedRemote = migrated && frozenForgeDestination(remote, task.projectId);
+      const destinationInbox = migrated ? context.inbox : sourceInbox;
+      const destinationTrigger = migrated
+        ? getIntegrationProvider(destinationInbox.provider).deriveTriggerChannel?.(destinationInbox)
+        : trigger;
+      if (
+        !destinationTrigger ||
+        (migrated &&
+          (!retainedRemote ||
+            !sourceInbox.subjectKey ||
+            sourceInbox.subjectKey !== destinationInbox.subjectKey ||
+            channelLogicalKey(destinationTrigger) !== channelLogicalKey(trigger) ||
+            !(await verifyRetainedForgeRoutingOrigin(tx, remote.authority, {
+              accessTarget: sourceInbox.accessTarget,
+              connectionKey: sourceInbox.connectionKey,
+              projectId: task.projectId,
+              remoteId: retainedRemote.anchor.remoteId,
+            }))))
+      )
+        throw new RoutingRefusal("source_channel_unavailable");
       const destination = await triggerKind.resolveDestination(tx, {
         accountId: sourceInbox.accountId,
         projectId: task.projectId,
-        channel: trigger,
-        actor: sourceInbox.actor,
-        inbox: sourceInbox,
+        channel: destinationTrigger,
+        actor: destinationInbox.actor,
+        inbox: destinationInbox,
         stage: "followup",
       });
       if ("refused" in destination) throw new RoutingRefusal(destination.refused);
       if (destination.privacy === "private") {
-        if (existing.status === "closed") throw new RoutingRefusal("source_channel_unavailable");
+        if (migrated || existing.status === "closed")
+          throw new RoutingRefusal("source_channel_unavailable");
         if (
           !destination.ownerUserId ||
           channelLogicalKey({

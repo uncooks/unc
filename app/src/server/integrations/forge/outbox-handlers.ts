@@ -50,7 +50,12 @@ import {
 import { forgePublicCoordinatesSchema } from "./destinations";
 import { forgeConversationLabel } from "@/lib/forge-labels";
 import { forgeSendFence, recheckForgeSendDestination } from "./channel-kinds";
-import { createForgeSendPreparer, forgeRuntimeAbsent, forgeSendCoordinates } from "./send-evidence";
+import {
+  createForgeSendPreparer,
+  forgeRuntimeAbsent,
+  forgeSendCoordinates,
+  remoteForgeSendRefusal,
+} from "./send-evidence";
 import {
   defaultForgeClientFactory,
   withForgeContactWitness,
@@ -78,6 +83,7 @@ export const FORGE_OUTBOX_ERROR_CODES = [
   "destination_access_revoked",
   "provider_rejected",
   "repository_id_repair",
+  "remote_forge_send_unsupported",
 ] as const;
 export interface ForgeOutboundDependencies {
   clientFactory?: ForgeClientFactory;
@@ -192,6 +198,8 @@ export function createForgeOutbound(
     let mutationStarted = false;
     let providerContacted = false;
     try {
+      const remoteRefusal = await remoteForgeSendRefusal(ctx.db, destination);
+      if (remoteRefusal) return { rejected: true, code: remoteRefusal, providerContacted: false };
       const payload = op.payload;
       if (!("op" in payload)) return { rejected: true, code: "channel_op_unsupported" };
       const coordinates = await forgeSendCoordinates(ctx.db, destination);
@@ -448,6 +456,9 @@ export function createForgeOutbound(
     async reconcile(op, destination, ctx) {
       let providerContacted = false;
       try {
+        // Keep unknown send evidence for an exact, staged reconciliation adapter.
+        // An unsupported remote attempt must never fall back to a scalar sender.
+        if (await remoteForgeSendRefusal(ctx.db, destination)) return { unknown: true };
         if (!["post", "create_root", "result_card", "status", "identity_prompt"].includes(op.op))
           return { unknown: true };
         const parsed = forgeCheckpointSchema.safeParse(ctx.providerCheckpoint);

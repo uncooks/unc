@@ -975,6 +975,12 @@ pub enum WireCommand {
         auth_scheme: crate::types::GitAuthScheme,
         #[serde(rename = "deadlineMs")]
         deadline_ms: u64,
+        #[serde(
+            default,
+            rename = "pinnedPublication",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pinned_publication: Option<bool>,
         op: crate::types::ProviderOperation,
         #[serde(rename = "resultFeatures", default)]
         result_features: Vec<crate::types::ProviderResultFeature>,
@@ -1086,6 +1092,7 @@ pub enum WireCommand {
         credential_expires_at: Option<String>,
     },
     GitPush {
+        pinned: Option<PinnedPush>,
         #[serde(rename = "agentId")]
         agent_id: String,
         #[serde(rename = "repoUrl")]
@@ -4288,6 +4295,17 @@ fn validate_paired_repo_owner(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedPush {
+    pub task_id: String,
+    pub expected_execution_generation: u64,
+    #[serde(deserialize_with = "canonical_uuid")]
+    pub expected_spawn_incarnation_id: uuid::Uuid,
+    pub worktree_path: String,
+    pub source_sha: Option<String>,
+}
+
 fn validate_exact_execution(
     task_id: &str,
     generation: u64,
@@ -4549,6 +4567,7 @@ impl WireCommand {
                 }
             }
             Self::ProviderOp {
+                pinned_publication,
                 provider,
                 repo_url,
                 token,
@@ -4556,6 +4575,19 @@ impl WireCommand {
                 op,
                 ..
             } => {
+                if matches!(
+                    op,
+                    crate::types::ProviderOperation::CreatePullRequest {
+                        expected_head_sha: Some(_),
+                        ..
+                    } | crate::types::ProviderOperation::ListForgeItems {
+                        recovery_branch: Some(_),
+                        ..
+                    }
+                ) && *pinned_publication != Some(true)
+                {
+                    return Err("pinned publication required".into());
+                }
                 if !auth_scheme.matches_provider(*provider) {
                     return Err("authScheme does not match provider".into());
                 }
@@ -4903,6 +4935,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             deadline_ms,
             op,
             result_features,
+            pinned_publication: _,
             admitted_at,
         } => Ok(Command::ProviderOp {
             provider,
@@ -5165,6 +5198,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             credential_expires_at,
         }),
         WireCommand::GitPush {
+            pinned,
             agent_id,
             repo_url,
             verified_owner,
@@ -5179,6 +5213,17 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             pre_push_hook_timeout_secs,
             merge_check_base,
         } => Ok(Command::GitPush {
+            pinned: {
+                if let Some(p) = &pinned {
+                    validate_exact_execution(
+                        &p.task_id,
+                        p.expected_execution_generation,
+                        Some(&p.worktree_path),
+                    )?;
+                    validate_optional_remote_sha(p.source_sha.as_deref(), "sourceSha")?;
+                }
+                pinned
+            },
             agent_id: AgentId::new(agent_id),
             repo_url,
             verified_owner,
@@ -9319,6 +9364,30 @@ mod tests {
             }
             _ => panic!("expected GitPush"),
         }
+    }
+
+    #[test]
+    fn git_push_pinned_source_is_checked_separately() {
+        let command = |source: &str| {
+            let wire:WireCommand=decode_command(serde_json::json!({
+          "type":"GitPush","agentId":"42","credentialExpiresAt":null,
+          "repoUrl":"https://github.com/owner/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
+          "authScheme":"github_token","gitToken":"token","branch":"feature",
+          "pushId":"result-push","prePushHookTimeoutSecs":600,
+          "pinned":{"taskId":"task","worktreePath":"/test","expectedExecutionGeneration":2,
+          "expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":source}
+        })).unwrap();
+            wire_command_to_command(wire)
+        };
+        assert!(matches!(
+            command(&"a".repeat(40)).unwrap(),
+            Command::GitPush {
+                pinned: Some(_),
+                expected_remote_head_sha: None,
+                ..
+            }
+        ));
+        assert!(command("abc").is_err());
     }
 
     #[test]

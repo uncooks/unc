@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import {
+  accounts,
   forgeCiHeadStates,
   forgeTagConfirmations,
   integrationInbox,
@@ -13,6 +14,10 @@ import {
 } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
+import { FORGE_STAGED_FACT_CONNECTION_KEY } from "../forge/staged-fact-namespace";
+import { lockRemoteRouting } from "../forge/remote-routing";
+import { FORGE_ROUTING_REPOSITORY_PREFIX } from "../forge/remote-routing-owner";
+import { isStagedForgeDelivery } from "./delivery-lane";
 import { expireOutboxOps } from "../outbound/expiry";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import type {
@@ -48,10 +53,17 @@ const receiptUnreferenced = sql`NOT EXISTS (
 )`;
 
 function inboxUnleased(now: SQL) {
-  return sql`NOT EXISTS (
+  return sql`(CASE WHEN integration_inbox.connection_key = ${FORGE_STAGED_FACT_CONNECTION_KEY} THEN
+    CASE WHEN jsonb_typeof(integration_inbox.access_target#>'{frozen,completion,retainThroughMs}') = 'number'
+      THEN integration_inbox.access_target#>>'{frozen,completion,kind}' IN ('handed_off', 'deletion_cancelled')
+        AND (integration_inbox.access_target#>>'{frozen,completion,retainThroughMs}')::numeric
+          <= extract(epoch from ${now}::timestamptz) * 1000
+      ELSE false END
+    ELSE true END) AND NOT EXISTS (
     SELECT 1 FROM integration_inbox_deliveries d
     WHERE d.inbox_id = integration_inbox.id
-      AND (d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
+      AND ((integration_inbox.access_target#>>'{frozen,mode}' = 'remote_ingress'
+        AND d.status <> 'settled') OR d.claim_until >= ${now} OR d.decision_claim_until >= ${now} OR EXISTS (
         SELECT 1 FROM integration_outbox o
         WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
           AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}
@@ -122,6 +134,9 @@ async function expireInbox(
   const [snapshot] = await tx.select().from(integrationInbox).where(eq(integrationInbox.id, id));
   if (!snapshot) return false;
   const [observed] = await deliveryByInbox(tx, id);
+  const staged = isStagedForgeDelivery(snapshot);
+  if (staged && observed?.status !== "settled") return false;
+  if (staged) await lockRemoteRouting(tx, snapshot);
   const rootId = observed ? cohortRootId(observed) : null;
   const decisionKey = observed?.decisionKey;
   const identityKey = observed?.identityKey;
@@ -152,6 +167,11 @@ async function expireInbox(
       inArray(integrationInbox.id, [...new Set([id, ...prelockMembers.map((row) => row.inboxId)])]),
     );
   const byId = new Map(prelockInboxes.map((row) => [row.id, row]));
+  const pendingStaged = (row: InboxDelivery) => {
+    const inbox = byId.get(row.inboxId);
+    return row.status !== "settled" && inbox && isStagedForgeDelivery(inbox);
+  };
+  if (prelockMembers.some(pendingStaged)) return false;
   const fences = prelockMembers
     .flatMap((row) => {
       const inbox = byId.get(row.inboxId);
@@ -215,7 +235,8 @@ async function expireInbox(
     .select({ id: integrationInboxDeliveries.id })
     .from(integrationInboxDeliveries)
     .where(cohortWhere);
-  if (currentMembers.some((row) => !lockedMemberIds.has(row.id))) return false;
+  if (currentMembers.some((row) => !lockedMemberIds.has(row.id)) || members.some(pendingStaged))
+    return false;
   if (
     members.some(
       (row) => !prepared.has(lockScope(row)) || (row.taskId && !lockedTaskIds.has(row.taskId)),
@@ -290,6 +311,62 @@ async function expireReceipt(
   return guards.delete();
 }
 
+function subjectUnreferenced() {
+  // A scoped slot can belong to a pending original even before any attempt
+  // has committed a canonical delivery. Match the frozen repository, not a credential key.
+  // Persisted clone URLs can retain an explicit HTTP :80; URL.origin folds it.
+  const origin = sql`regexp_replace(
+    substring(i.access_target#>>'{frozen,authority,repository,url}', '^(https?://[^/]+)'),
+    '^(http://.*):80$', '\\1'
+  )`;
+  return sql`NOT EXISTS (
+    SELECT 1 FROM integration_inbox_deliveries d
+    JOIN integration_inbox i ON i.id = d.inbox_id
+    WHERE d.id = integration_subjects.canonical_delivery_id
+      AND d.status <> 'settled' AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+    OFFSET 0
+  ) AND (CASE
+    WHEN integration_subjects.connection_key LIKE ${FORGE_ROUTING_REPOSITORY_PREFIX + "%"}
+    THEN NOT EXISTS (
+      SELECT 1 FROM integration_inbox i
+      JOIN integration_inbox_deliveries d ON d.inbox_id = i.id
+      WHERE i.account_id = integration_subjects.account_id
+        AND i.provider = integration_subjects.provider
+        AND i.subject_key = integration_subjects.subject_key
+        AND i.event_class IN ('fresh', 'state_fact')
+        AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+        AND d.status <> 'settled'
+        AND substring(integration_subjects.connection_key FROM ${FORGE_ROUTING_REPOSITORY_PREFIX.length + 1}::int)::jsonb =
+          jsonb_build_array(
+            i.account_id, i.provider, ${origin},
+            i.access_target#>>'{frozen,authority,repository,id}'
+          )
+      OFFSET 0
+    )
+    ELSE true
+  END)`;
+}
+
+async function expireSubject(
+  tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  guards: TasklessExpiryGuards,
+): Promise<boolean> {
+  const [accountId, , connectionKey] = candidate.keys;
+  if (!accountId || !connectionKey) return false;
+  if (connectionKey.startsWith(FORGE_ROUTING_REPOSITORY_PREFIX)) {
+    // First bind and staged routing hold this account row FOR UPDATE. Do not
+    // delete a slot on a snapshot from before a matching attempt was admitted.
+    const [account] = await tx
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .for("share", { skipLocked: true });
+    if (!account) return false;
+  }
+  return (await guards.lock()) && guards.delete();
+}
+
 const planRootId = "00000000-0000-4000-8000-000000000001";
 
 export const routingTasklessExpiryEntries = [
@@ -349,6 +426,8 @@ export const routingTasklessExpiryEntries = [
     ],
     createdColumn: integrationSubjects.createdAt,
     ownerFree: sql`task_id IS NULL`,
+    discoveryPredicate: subjectUnreferenced,
+    handler: expireSubject,
   },
   {
     table: providerEventReceipts,

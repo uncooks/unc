@@ -1,8 +1,17 @@
+import {
+  checkFrozenForgeDestination,
+  forgeTaskPinMatches,
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+} from "./remote-routing";
+import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
+import { tasks } from "@/server/db/schema";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { readNormalWorkProjectOwner } from "@/server/db/normal-work-authority";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { isDeepStrictEqual } from "node:util";
 import { verifyForgeSendEvidence } from "./send-evidence";
+import { checkForgeRemotePublication } from "./remote-publication";
 import type { JsonValue } from "@/lib/json-value";
 import { and, asc, eq, inArray, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -34,6 +43,7 @@ import {
 } from "../routing/registry";
 import {
   forgeSubscriptionConfigSchema,
+  forgeRemoteSubscriptionConfigSchema,
   forgeSubscriptionConnection,
   forgeHostSchema,
   forgeAuthorityKind,
@@ -47,6 +57,7 @@ import {
   type ForgeFrozenAuthority,
   type ForgeProvider,
   type ForgeRepository,
+  type ForgeRoutingAuthority,
 } from "./contracts";
 
 type Reader = AppDb | Tx;
@@ -660,7 +671,7 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
     readSubscriptionInvalidReasons(db, subscriptions) {
       return readForgeSubscriptionInvalidReasons(db, subscriptions, provider);
     },
-    configSchema: forgeSubscriptionConfigSchema,
+    configSchema: forgeRemoteSubscriptionConfigSchema,
     async listConnections(db, input) {
       const [project] = await db
         .select(connectionProjectSelection())
@@ -741,6 +752,12 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         : { refused: "connection_changed" };
     },
     async lockForDestination(tx, input) {
+      const remote = forgeRoutingEvidenceSchema.safeParse(input.frozen).data;
+      if (remote)
+        return remote.authority.provider === provider &&
+          remote.authority.accountId === input.accountId
+          ? checkFrozenForgeDestination(tx, remote, input, true)
+          : { refused: "destination_access_revoked" };
       const parsed = forgeFrozenAuthoritySchema.safeParse(input.frozen);
       if (
         !parsed.success ||
@@ -760,6 +777,11 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         : { refused: "forge_automation_not_configured" };
     },
     async checkDestinationAccess(tx, input) {
+      const remote = remoteRoutingEvidence(input);
+      if (remote)
+        return remote.authority.provider === provider && input.accessTarget.kind === kind
+          ? checkFrozenForgeDestination(tx, remote, input)
+          : { refused: "destination_access_revoked" };
       const parsed = forgeFrozenAuthoritySchema.safeParse(input.accessTarget.frozen);
       if (
         input.accessTarget.kind !== kind ||
@@ -778,7 +800,18 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
         ? { ok: true }
         : { refused: "forge_automation_not_configured" };
     },
+    async checkTaskReuse(tx, input) {
+      const remote = remoteRoutingEvidence(input);
+      if (!remote) return { ok: true };
+      const destination = frozenForgeDestination(remote, input.task.projectId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, input.task.id));
+      return task && destination && forgeTaskPinMatches(task, destination)
+        ? { ok: true }
+        : { refused: "destination_access_revoked" };
+    },
     async validateSubscriptionConfig(tx, input) {
+      const staged = checkForgeRemotePublication(tx, provider, input);
+      if (staged) return staged;
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);
       if (!config.success) return { refused: "invalid_authority_config" };
       const [repositoryProject] = await tx
@@ -851,7 +884,7 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return { ok: true, normalized: config.data, connectionKey: key };
     },
     redactConfig(config) {
-      return forgeSubscriptionConfigSchema.safeParse(config).data ?? {};
+      return forgeRemoteSubscriptionConfigSchema.safeParse(config).data ?? {};
     },
     async testMatchAuthority(tx, input) {
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);
@@ -878,6 +911,8 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return authorizeForgeSend(tx, provider, input, evidence);
     },
     fenceIdentity({ frozen }) {
+      const remote = forgeRoutingEvidenceSchema.safeParse(frozen).data;
+      if (remote) return forgeConnectionKey(provider, remote.authority.config);
       const value = forgeFrozenAuthoritySchema.parse(frozen);
       return forgeConnectionKey(provider, value.config);
     },
@@ -885,8 +920,9 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
 }
 
 /** Forge channels have no project_integrations binding; lifecycle is their binding fence. */
-export function forgeChannelRevisions(frozen: ForgeFrozenAuthority) {
-  return { accessRevision: frozen.accessRevision, bindingRevision: frozen.lifecycleRevision };
+export function forgeChannelRevisions(frozen: ForgeRoutingAuthority) {
+  const revisions = "mode" in frozen ? frozen.anchor : frozen;
+  return { accessRevision: revisions.accessRevision, bindingRevision: revisions.lifecycleRevision };
 }
 
 /** Resolve the public conversation from the durable authenticated hold, not caller coordinates. */

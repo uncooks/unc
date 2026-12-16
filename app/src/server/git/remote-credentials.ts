@@ -1,3 +1,4 @@
+import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { lockBranchTarget } from "./remote-settings-lock";
 import {
   executionFetchCredentialWitnessSchema,
@@ -45,6 +46,7 @@ import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
+import type { ForgeOperationOptions } from "./provider-types";
 import {
   currentRemoteSelection,
   finishRemoteFence,
@@ -144,6 +146,12 @@ export async function prepareRemoteHookAdmin(
   return { target, anchor, ...(await remoteHookCredential(db, selection)) };
 }
 
+const branchIndependent = { branchIndependent: true } as const;
+
+export async function pinnedPushProbeCredential(db: AppDb, anchor: RemoteAnchor) {
+  return issue(db, anchor, { op: "provider_read", actor: null }, branchIndependent);
+}
+
 async function issue(
   db: AppDb,
   anchor: RemoteAnchor,
@@ -181,15 +189,32 @@ async function issue(
   };
 }
 
+export async function pinnedCiProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
+) {
+  await currentRemoteSelection(db, anchor);
+  return provider(db, anchor, undefined, { kind: "ci", fence });
+}
+
 // The provider closes over the original authority; a retry cannot switch to a new winner.
 function provider(
   db: AppDb,
   anchor: RemoteAnchor,
   onUsed?: (credential: ResolvedGitCredential) => void,
   options?:
+    | { kind: "publication"; call: PinnedCall }
+    | {
+        kind: "forge";
+        branchIndependent?: true;
+        readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
+      }
+    | { kind: "ci"; fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {
+  const publication = options?.kind === "publication" ? options.call : undefined;
   const selected = options?.kind === "execution" ? options : undefined;
   const setup = options?.kind === "setup" ? options : undefined;
   const historicalRead = setup?.historicalRead;
@@ -219,8 +244,10 @@ function provider(
     db,
     {
       remote: anchor,
+      publication,
+      ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
-      taskId: selected?.taskId,
+      taskId: publication?.owner.taskId ?? selected?.taskId,
       ...(selected?.recipe && selected.taskId
         ? { baseProvision: { taskId: selected.taskId, recipe: selected.recipe } }
         : {}),
@@ -229,7 +256,7 @@ function provider(
       provider: anchor.provider,
       repoUrl: anchor.repoUrl,
       forgeRepoId: anchor.forgeRepoId,
-      resolve: (op, operation, fresh) =>
+      resolve: (op, operation, fresh, targetKind) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, {
               op: "push",
@@ -241,16 +268,37 @@ function provider(
           : issue(
               db,
               anchor,
-              { op, operation, fresh, actor: null, mintFence },
-              selected ? { branchIndependent: true } : undefined,
+              { op, operation, fresh, actor: null, targetKind, mintFence },
+              selected ||
+                operation === "checkUserPushAccess" ||
+                (options?.kind === "forge" && options.branchIndependent)
+                ? branchIndependent
+                : undefined,
             ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
     {
-      readOnly: !selected?.recipe,
+      ...(options?.kind === "forge" ? options.readOptions : {}),
+      readOnly: publication ? publication.owner.producer.kind === "cleanup" : !selected?.recipe,
       historicalRead,
     },
   );
+}
+
+export function pinnedProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  call: PinnedCall,
+): Pick<
+  RuntimeGitProvider,
+  | "findPullRequests"
+  | "getPullRequestStatus"
+  | "recoverBranch"
+  | "readForgeItem"
+  | "createPullRequest"
+  | "requestReviewers"
+> {
+  return provider(db, anchor, undefined, { kind: "publication", call });
 }
 
 export async function observeDefaultBranch(
@@ -277,6 +325,7 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { branchIndependent?: true },
 ): Promise<
   Pick<
     RuntimeGitProvider,
@@ -287,6 +336,10 @@ export async function createRemoteProvider(
     | "listFiles"
     | "branchRules"
     | "repository"
+    | "getPullRequestTarget"
+    | "listOpenPullRequestsByHead"
+    | "getCollaboratorPermission"
+    | "getMemberAccessLevel"
   >
 > {
   if (expectedAnchor) {
@@ -294,14 +347,19 @@ export async function createRemoteProvider(
       expectedAnchor.accountId !== ref.accountId ||
       expectedAnchor.projectId !== ref.projectId ||
       expectedAnchor.remoteId !== ref.remoteId ||
-      expectedAnchor.purpose !== "automation"
+      (expectedAnchor.purpose !== "automation" && expectedAnchor.purpose !== "held_signing")
     )
       throw new CoverageChangedError();
-    await currentRemoteSelection(db, expectedAnchor);
-    return provider(db, expectedAnchor);
+    const { branchIndependent, ...readOptions } = options ?? {};
+    await currentRemoteSelection(db, expectedAnchor, { branchIndependent });
+    return provider(db, expectedAnchor, undefined, {
+      kind: "forge",
+      branchIndependent,
+      readOptions,
+    });
   }
   const { anchor } = await requireRemoteSelection(db, ref);
-  return provider(db, anchor);
+  return provider(db, anchor, undefined, { kind: "forge", readOptions: options });
 }
 
 export interface SelectedBranchProvider {
@@ -385,7 +443,16 @@ export async function prepareRemoteCredential(
       return prepared;
     }
   }
-  return { anchor, operation, credential: await issue(db, anchor, { op: operation, actor }) };
+  return {
+    anchor,
+    operation,
+    credential: await issue(
+      db,
+      anchor,
+      { op: operation, actor },
+      operation === "push" ? branchIndependent : undefined,
+    ),
+  };
 }
 
 /** @public Only renewable installation credentials can retry a refusal. */
@@ -396,13 +463,17 @@ export async function renewRemoteCredential(
   const { anchor, operation, credential } = prepared;
   if (credential.principal !== "github_app" || anchor.kind !== "github_app")
     throw new CoverageChangedError();
-  const renewed = await issue(db, anchor, { op: operation, fresh: true, actor: null });
-  await currentRemoteSelection(db, anchor);
+  const options = operation === "push" ? branchIndependent : undefined;
+  const renewed = await issue(db, anchor, { op: operation, fresh: true, actor: null }, options);
+  await currentRemoteSelection(db, anchor, options);
   return { anchor, operation, credential: renewed };
 }
 
 /** @public First lock in a caller-owned transaction. Retain the grant behind a linked permission check. */
-export async function assertRemoteCredential(tx: Tx, { anchor, credential }: PreparedCredential) {
+export async function assertRemoteCredential(
+  tx: Tx,
+  { anchor, credential, operation }: PreparedCredential,
+) {
   await lockRemoteCoverage(tx, anchor.accountId);
   await assertUserCredentialFence(tx, credential.principal, credential.userFence);
   await validateGitCredentialEnvelope(tx, {
@@ -410,12 +481,16 @@ export async function assertRemoteCredential(tx: Tx, { anchor, credential }: Pre
     repoUrl: anchor.repoUrl,
     envelope: credential.envelope,
   });
-  const now = await finishRemoteFence(tx, anchor);
+  const now = await finishRemoteFence(
+    tx,
+    anchor,
+    undefined,
+    "read",
+    operation === "push" ? branchIndependent : undefined,
+  );
   if (credential.expiresAt && credential.expiresAt.getTime() <= now)
     throw new CoverageChangedError();
 }
-
-const branchIndependent = { branchIndependent: true } as const;
 
 export interface ExecutionFetchCredential {
   anchor: RemoteAnchor;

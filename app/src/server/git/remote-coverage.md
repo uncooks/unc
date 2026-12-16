@@ -166,11 +166,30 @@ For either path, run:
 TRANSFER="$CUTOVER_DIR/transfer.json"
 cutover_tsx scripts/git-signed-policy-cutover.ts preflight /dev/stdin --writers-stopped \
   < "$CUTOVER_DIR/entry.json" > "$TRANSFER"
+```
+
+For legacy conversion only, adopt Forge before applying the signed-policy
+transfer. Skip this step for an already-attached installation.
+
+```sh
+cutover_tsx scripts/git-backfill.ts adopt-forge /dev/stdin "$BASELINE" --fenced-and-cutover-ready \
+  < "$MANIFEST" > "$CUTOVER_DIR/manifest-adopt-forge.json"
+```
+
+Then apply and verify the signed-policy transfer for either entry path:
+
+```sh
 cutover_tsx scripts/git-signed-policy-cutover.ts apply /dev/stdin --writers-stopped < "$TRANSFER"
 cutover_tsx scripts/git-signed-policy-cutover.ts verify /dev/stdin --writers-stopped < "$TRANSFER"
 ```
 
-Keep `transfer.json` immutable. Reuse it to resume or verify the exact
+Keep `transfer.json` immutable. Run Forge adoption after the signed-policy
+preflight, which rechecks the original backfill inventory. Finish adoption
+before the signed-policy apply; its branch-rule writes change that inventory.
+Keep the original manifest and baseline for an exact adoption retry before
+policy apply. The already-attached entry path does not adopt legacy Forge data.
+
+Reuse `transfer.json` to resume or verify the exact
 affirmative transfer **before** activation. Do not rerun the legacy verifier
 after transfer; its baseline includes the old remote policy table contents.
 The worklist includes both scalar and already-attached affirmatives. An exact
@@ -206,32 +225,146 @@ AND NOT EXISTS (
 );
 ```
 
-Start only matching protocol-36 app and runtime peers behind the hold. Expose runtime WebSockets and an authenticated operator-only allowlist for the three refresh procedures below. Reject general traffic, direct access to the app listener and mixed tRPC batches; do not merely hide the SSH button. Keep ordinary integration and grant changes frozen. Save this worklist with `cutover_sql` after backfill so it includes migrated PATs, unhealthy integrations and ungranted integrations:
+### Observer compatibility and outage boundary
 
-```sql
-SELECT account_id, id, provider, lifecycle_revision, access_revision,
-       health_checked_at, health_error, config->>'refreshSeq' AS refresh_seq,
-       COALESCE(config #>> '{capabilities,permissionsCheckedAt}',
-                config #>> '{capabilities,checkedAt}') AS permissions_checked_at
-FROM account_integrations
-WHERE provider IN ('github_app', 'gitlab_bot', 'git_pat')
-  AND disabled_at IS NULL AND teardown_pending_at IS NULL
-ORDER BY account_id, provider, id;
+**Before scheduling the outage**, run ordinary authenticated App coverage refresh
+for each enabled installation. A current complete, unsuspended count from 0 to
+100 fits this upgrade. A suspended, failed or otherwise unverified response is
+**size not verified**, even if cached coverage is small. Stop on unknown size
+or overflow. Multi-page App inventories require future stable provider proof.
+For bots rehearse the largest cumulative group exclusion query through the same
+GitLab and proxy versions, including URI limits and pagination headers. These
+are compatibility checks, never release evidence. Stage valid sessions for
+current account admins, including for accounts without granted integrations.
+Finish ordinary non-worklist branch refreshes before stopping normal writers
+or defer them until after the switch; they cannot run in maintenance.
+
+Drain App reconciles, ordinary jobs and live agent work, stop all old replicas
+and runtimes. Keep integration, membership, issuer, key and forge access changes
+frozen. After transfer verification, with writers still stopped, capture once.
+Protect the signed journal outside the repo on local durable storage owned by
+the app user. Keep its checkpoints on the same filesystem: publishing a synced
+file under its sequence number requires hard links and directory sync.
+Preserve the same deployment auth secret and keyring; never print
+credentials, cookies, responses from the provider or sealed payloads. Independently
+retain the original pin and append-only checkpoints (protected backup on every
+change). Neither the app account nor an operator who can replace **both**
+history and current state is outside the trust boundary. Do not copy older
+files over live state. Allow only one activation writer.
+
+Native: as the service user set:
+
+```sh
+export UNC_OBSERVER_DIR="$(realpath "$(mktemp -d)")"
+observer_cli() { cutover_tsx scripts/git-signed-policy-cutover.ts "$@" /dev/stdin --writers-stopped; }
 ```
 
-For each worklist row, an account admin invokes the existing refresh action or makes an authenticated `POST /api/trpc/<procedure>` with content type `application/json` and body `{"json":{...}}`:
+Compose: instead use a private bind mount and pass the run pins into one-shot
+commands. Keep the environment and mounts for these commands through release:
 
-| Provider    | Procedure                          | Input                                                               |
-| ----------- | ---------------------------------- | ------------------------------------------------------------------- |
-| GitHub App  | `accountGithubApp.refreshCoverage` | `integrationId`                                                     |
-| GitLab bot  | `accountGitlabBot.refresh`         | `integrationId`                                                     |
-| Account PAT | `accountGitPat.refresh`            | `accountId`, `integrationId`, `lifecycleRevision`, `accessRevision` |
+```sh
+export OBSERVER_HOST_DIR="$(realpath "$(mktemp -d)")"
+base_compose run --rm --no-deps -T --user 0:0 -v "$OBSERVER_HOST_DIR:/run/observers" \
+  --entrypoint /bin/sh app -ec 'chmod 700 /run/observers; chown 1001:1001 /run/observers'
+observer_cli() {
+  base_compose run --rm --no-deps -T -v "$OBSERVER_HOST_DIR:/run/observers" \
+    -e UNC_OBSERVER_DIR=/run/observers -e UNC_OBSERVER_RUN -e UNC_OBSERVER_ORIGINAL \
+    --entrypoint /app/node_modules/.bin/tsx app scripts/git-signed-policy-cutover.ts "$@" /dev/stdin --writers-stopped
+}
+```
 
-Record successful full-scan responses and re-run the inventory with `cutover_sql`. Check the same integration IDs, accounts, provider and access revisions; credential refresh can change lifecycle revisions. For App, require a non-suspended response and a permissions timestamp advanced past the saved value and staged startup. For bot and PAT, require ordinary success, a greater refresh sequence, a post-start health timestamp and no health error. A generic timestamp alone does not prove a complete scan. A denial, suspension, partial result or failure keeps ingress closed until a full successful retry. If denial persists (even if it correctly recorded a replacement), keep ingress closed until the **reconcile-denied-observers** per-route completion and audited retirement workflow is available. Do not remove an inventoried observer or manipulate SQL to pass reconciliation.
+Both:
+
+```sh
+observer_cli observers < "$TRANSFER" > "$CUTOVER_DIR/original.json"
+export UNC_OBSERVER_ORIGINAL="$(jq -er .original "$CUTOVER_DIR/original.json")"
+export UNC_OBSERVER_RUN="$(jq -er .runId "$CUTOVER_DIR/original.json")"
+export UNC_GIT_MAINTENANCE=activation
+```
+
+Use the **matched** v36 builds with cutover proof support, not just any v36.
+Pass all four UNC variables (directory, both pins and maintenance mode) to the
+activation app. For replicas pass all four to the outbound signing CLI too.
+Use the same protected, writable journal directory (not a copy), service UID,
+deployment secret and database for the app, CLI and stopped checks. Serialize
+all scans, signing and stopped commands; never remove a live busy guard.
+Keep public traffic closed. Isolate direct listener access to trusted runtime
+and operator sources. Allow only /ws/runtime with existing admission and PoP,
+the single unbatched admin POST below, and required authenticated custody:
+local POST /api/kbs/v0/auth and /api/kbs/v0/attest and GET
+/api/kbs/v0/resource/{accountId}/account-key/current, or Trustee POST
+/api/kbs/v0/launch-statement and existing external Trustee endpoints. Preserve
+TLS, API key and cookie protections. No sign-in or ordinary API access. GET
+/api/health is private loopback only for Compose liveness. Rehearse cold
+admission and readmission before relying on this setup. Scheduler and ordinary
+socket processing remain paused; normal reconnect must replay retained work.
+
+**After activation startup and before triggering signing**, for every observer
+in original.json, including ungranted and unhealthy ones, use the staged account
+admin session to POST /api/trpc/reconcileObserver with application/json:
+
+```json
+{
+  "json": {
+    "action": "scan",
+    "original": "ORIGINAL_UUID",
+    "runId": "RUN_UUID",
+    "accountId": "ACCOUNT",
+    "integrationId": "INTEGRATION"
+  }
+}
+```
+
+- Require complete (or explicitly retired below). The App must supply fresh
+  installation permissions, explicit null suspension and one authenticated
+  inventory with matching unique IDs/routes, total and no continuation. Bot
+  proof requires explicit direct/non-direct classification, complete direct
+  evidence and authenticated first pages ordered by ID using id_after for
+  projects and skip_groups[] for groups. X-Page, X-Next-Page and filtered
+  X-Total must prove the remainder. Missing headers, ignored filters, changing
+  sets, limits or unsupported builds: keep held, check proxy and provider
+  support and retry after remediation. No offset fallback or grant workaround.
+  PAT requires every configured path. Absence from a complete enumeration
+  does not verify a route.
+- Incomplete: investigate access, expiry, provider support and runtime
+  availability; retry under the hold. A definitive HTTP refusal at headers
+  (even if its body disconnects), a certified no-execution refusal, or a
+  fully classified page without pagination proof requires a complete retry.
+  None adds or clears a lost-response veto. Keep valid contradictions even
+  on failure. A lost reply, truncated successful inventory or unclassified
+  row requires fresh positive evidence; omission on retry is insufficient.
+  `unresolved` counts interrupted routes
+  requiring fresh positive evidence. `unresolvedMarkers` lists attachments
+  still needing a fresh contradictory observation and committed marker.
+  Denied: repeat the scan. Only two
+  consecutive independently completed PAT vectors with identical exact
+  identities and definitive write denial or identity mismatch, and current
+  deadline evidence, permit confirm. GitLab denials without authenticated
+  deadlines are ineligible. Review both protected attempt digests, scope,
+  markers and the returned receiptId. With the writer idle, read the private
+  journal as the service user (the first 64 characters are its authentication
+  tag; the rest is JSON). Match the current run, account and integration duty,
+  distinct first/last attempts, equal path identity digests and outcomes, and
+  current deadline. Do not copy the journal into the request. Only then have a current admin repeat
+  the POST with action "retire" and that exact "receiptId" added. Preserve
+  the actor, time, run, generations and proofs in private history. This retires
+  only the run duty, not access, integration, or marker. No waiver for unknowns.
+- On interruption, drift or stale evidence, stop activation and investigate.
+  Preserve history. After proving no owner remains, archive an orphan busy
+  guard. Use `observer_cli restart < "$TRANSFER"` saving output to a fresh
+  protected file. Keep original pin and set UNC_OBSERVER_RUN to the new runId;
+  update activation environments, restart and rescan **all**. Never repeat
+  initial capture to drop duties. A lost response requires fresh positive
+  identity on every possibly affected route; a refused contradiction needs
+  a committed marker on that exact attachment. Omission cannot resolve either.
+  If immutable obligations changed, proof cannot be recovered or checkpoints
+  are corrupt, keep closed and escalate; do not edit evidence. Rollback requires
+  the compatible stopped DB, runtime volumes and key custody as a set; preserve
+  unresolved evidence and revalidate before reopening.
 
 ### Mandatory post-activation policy release check
 
-Keep ingress held during the hook switch. Refresh other branches first;
+Keep ingress held during the hook switch. Do not refresh unrelated branches here;
 reserve every tuple in `transfer.json` (including attached-only rules) for
 the final exact refresh below instead of refreshing it twice. Use existing
 credentials only. Choose one activation path:
@@ -291,8 +424,13 @@ credentials only. Choose one activation path:
   services:
     app:
       environment:
+        UNC_GIT_MAINTENANCE: activation
+        UNC_OBSERVER_DIR: /run/observers
+        UNC_OBSERVER_ORIGINAL: ${UNC_OBSERVER_ORIGINAL:?}
+        UNC_OBSERVER_RUN: ${UNC_OBSERVER_RUN:?}
         UNC_SIGNED_POLICY_ACTIVATION_DIR: /run/unc-signed-policy
       volumes:
+        - "${OBSERVER_HOST_DIR:?}:/run/observers"
         - type: bind
           source: ${SIGNED_POLICY_HOST_DIR:?stage the protected transfer directory}
           target: /run/unc-signed-policy
@@ -348,8 +486,8 @@ credentials only. Choose one activation path:
 
   Then repeat the signal and receipt copy.
   Do not use the activation override on normal startup. After the stopped
-  release check below passes, recreate `app` using the original Compose files
-  **without** the temporary override, so neither the mount nor the activation
+  release check below passes, recreate `app` using the fenced-normal override below
+  **without** the activation override, so neither the mount nor the activation
   variable survives. Keep ingress held until the rest of the release gates pass.
 
 - **Existing Redis replica deployment.** Run the operator CLI from `app/` on
@@ -367,37 +505,38 @@ credentials only. Choose one activation path:
 
 None of these paths exposes an HTTP route, a browser token or repository credentials.
 Restrict files, process signaling and the app environment to trusted deployment
-operators; the HTTP allowlist remains runtime WebSockets and the three admin
-observer operations above.
+operators; use only the maintenance allowlist above.
 
 A blocked log without a newly published receipt is not success. For a native
 retry, wait for the attempt to finish and move any existing receipt to a
 protected audit file before signaling again. No Redis or storage migration is
 needed for either single-app path.
 
-The output includes only completed exact false receipts, not credentials.
-A retained exact true does not require a receipt; if no captured rules were
-refreshed and all remain true, `[]` is sufficient for the stopped release check.
-Unknown or unselectable authority does not produce a receipt; a credential-less
-route may instead retain its transferred true without acquiring a grant. A
-reservation timestamp or successful inventory is not a completion receipt. If
-the command fails, keep the gate closed and retry under the hold (don't use
-a partial or empty output from a
-failed invocation). Do not run any further branch refresh after collecting
-receipts; another reservation or settlement can invalidate them.
+Run the **entire exact worklist** even when every transferred rule remains
+true. A successful invocation records completion and the ordered false-receipt
+digest in the authenticated journal for this run and transfer. Use only its
+published output, including `[]` when no false receipts resulted. For nonempty
+worklists, writing `[]` yourself without completion cannot pass. A new scan,
+restart or signing attempt invalidates previous completion. On failure, hold
+and rerun the whole list after remediation; never splice attempts.
+
+An exact existing true remains an SSH veto if selection finds only a missing
+credential or a fenced App read establishes missing Administration read.
+Neither grants access or earns false credit. Do not broaden grants. Unknown
+policy, stale authority, settlement loss and partial attempts block completion.
+Do not refresh any branch again before the switch.
 
 Drain and freeze writers again after the **last** activation refresh and
 before opening ingress. Build the final check input using the saved transfer.
-Run the release check with the same command group as capture; for Compose,
-`cutover_tsx` uses the original Compose files, not the activation override.
+Use the stopped observer command group for joint release.
 The serving app stays stopped:
 
 ```sh
 jq -n --slurpfile transfer "$TRANSFER" \
   --slurpfile receipts "$CUTOVER_DIR/activation-false-receipts.json" \
   '{transfer:$transfer[0],receipts:$receipts[0]}' > "$CUTOVER_DIR/release.json"
-cutover_tsx scripts/git-signed-policy-cutover.ts release /dev/stdin --writers-stopped \
-  < "$CUTOVER_DIR/release.json"
+observer_cli release \
+  < "$CUTOVER_DIR/release.json" > "$CUTOVER_DIR/checked-$UNC_OBSERVER_RUN.json"
 ```
 
 This checks unchanged routes, the original exact tuples, and either retained
@@ -417,54 +556,132 @@ WHERE state = 'attached' AND repository_conflict_revision IS NOT NULL
 ORDER BY account_id, project_id, id;
 ```
 
-After the release and SQL audits pass, remove any native activation opt-in and
-start the matched app under the hold. For Compose, recreate the app with its
-normal configuration, with no activation override:
+**Independent parent gate — currently blocked.** Neither stopped success nor
+staged tests authorize ingress. Require the [production pinned CI and replay
+rehearsal](remote-hook-cutover.md#production-pinned-ci-and-replay-gate) on
+the matched build; leave controls and ingress off without that evidence.
+
+After joint release and SQL audits pass, retain the run-bound checkedAt and
+exclusive validUntil deadline (null only when none). Stop activation, remove
+all activation pins, opt-ins and mounts from serving processes, and start the
+matched app with **only UNC_GIT_MAINTENANCE=fenced** added to its normal
+environment. For Compose:
 
 ```sh
-base_compose up -d --no-deps --force-recreate app
+printf '%s\n' 'services:' '  app:' '    environment:' '      UNC_GIT_MAINTENANCE: fenced' > "$CUTOVER_DIR/fenced.yml"
+base_compose -f "$CUTOVER_DIR/fenced.yml" up -d --no-deps --force-recreate app
 ```
+
+Require a fresh runtime connection to this fenced app. Verify private health,
+lease and store/key evidence, and that observer POST, provider dispatch and
+ordinary work are unavailable. Neither fenced phase should advance reseal
+demand, consume first-runtime role setup or acknowledge retained work.
+Keep all writers fenced until the ingress boundary. Require the protected
+check output for the pinned original and active run; reject missing, malformed
+or mismatched output. At the actual switch require trusted UTC at or after
+checkedAt, and trusted UTC plus clock uncertainty and maximum switch duration
+strictly before validUntil (unless explicitly null). If late or uncertain, do not switch; stop and restart
+reconciliation under the original obligations. Only at that boundary enable
+normal traffic and scheduled writers by rolling in matched apps without the
+fence (Compose: `base_compose up -d --no-deps --force-recreate app`). Require
+a fresh normal runtime connection, first-runtime adapter/model repair where
+due, retiring-key reseal demand and exactly-once retained work reconciliation.
+Do not promote a fenced socket in place. The CLI does not open ingress.
 
 ### Historical branch links — required before reopening ingress
 
-Keep ingress closed until the matching browser is deployed and the checks below
-pass together. Use disposable fixtures for replacement and retirement.
+The browser gate is in place. Ingress stays closed until the joint deploy-time
+check at the end of this section passes against a live forge.
 
-- In `components/app-sidebar-right.tsx`, replace `ArtifactRow`'s reconstructed
-  `artifactHref` for `branch-pushed` only. Call
-  `task.resolveHistoricalBranchLink.mutate({taskId, artifactId: artifact.id})`
-  with the owning task. Do not require or fall back to project Git settings.
-- For both replay and live rows in `lib/chat-transcript-events.ts` and
-  `components/chat/transcript-event-row.tsx`, ignore any branch event URL
-  **including cached v35 rows**. Branch before the generic URL fallback.
-  Use the owning task and original event ID:
-  `task.resolveHistoricalBranchLink.mutate({taskId, eventId: ev.id})`.
-  Missing IDs or uncorroborated legacy data mean text only. New wire payloads
-  omit branch URLs; stored events are unchanged. Keep PR, commit and other
-  actions separate.
-- Add the exact procedure path to the `httpLink` side of the split in
-  `lib/trpc-links.ts`. Use the imperative client on explicit click, no prefetch,
-  background refresh, automatic retry or persistent href. At most one open
-  in flight per item. Multi-operation HTTP requests get null for these opens.
-  One open permits one proof: PAT/bot metadata plus verification, or App
-  metadata with at most one authorization retry. Each App attempt can issue
-  two installation-token POSTs including one clock-skew retry (four total).
-  SSH admission is independent of historical link proof.
-- Reserve a blank tab during the click and detach its opener. Navigate it
-  with a `no-referrer` policy only for a still-current successful response.
-  A successful open returns a URL for immediate navigation. Later forge
-  changes can invalidate it.
-  Discard on item/task/account/access or remote changes, newer request or
-  unmount. On null, rejection, cancellation or invalidation close the inert
-  tab and retain the text. A new click starts from scratch.
-- Verify a delayed matching A proof actually navigates from the sidebar,
-  persisted v35 transcript and new SSH transcript even with a sibling default.
-  For each delayed success, verify the destination has a null `window.opener`
-  and the forge receives no `Referer` header.
-  Record A's SSH push, replace A with B at the same path, then check a tab with
-  cached v35 data and reload all three readers. Require retained labels, no
-  navigation to B and no stale href. Repeat with missing coverage and retired
-  or reused names. Confirm no probes on ordinary history loads or SSH push.
+What the browser does:
+
+- No historical branch URL is built, stored or rendered. The sidebar
+  (`components/app-sidebar-right.tsx`) no longer derives a `branch-pushed`
+  link from project Git settings, and the transcript mapper
+  (`lib/chat-transcript-events.ts`) drops the `url` of every `branch-pushed`
+  event, including cached v35 rows. The transcript row
+  (`components/chat/transcript-event-row.tsx`) branches on `branch-pushed`
+  before any URL fallback, and those rows never fold into Activity. The commit
+  drawer (`components/diff-drawer-stack.tsx`) shows its branch and base refs
+  as text; the task-scope drawer keeps its links. PR, commit and other links
+  are unchanged.
+- A row opens only on an explicit click or key press, and only with an exact
+  identity and its owning task. The sidebar sends
+  `{taskId, artifactId}`, the transcript `{taskId, eventId}`. Anything else is
+  text. Without the sidebar's Git controls (a task that delivers code in a
+  project with a current repository), the newest retained branch keeps a Git
+  section holding only that row, even when a PR, which that section does not
+  draw, would otherwise stand in for it. Nothing is asked on render, refetch,
+  reconnect, replay or SSH push.
+- `lib/historical-branch-open.ts` owns every open. The click reserves
+  `about:blank` and sets its `opener` to null, then sends one call through the
+  provider's imperative client. `lib/trpc-links.ts` sends the procedure on its
+  own `httpLink` request, never in a batch, so a mutation from the same tick
+  cannot turn the answer into null. There is no retry, cache or stored href.
+- A still-current `http(s)` answer navigates the reserved tab from inside its
+  blank document: a `no-referrer` meta policy plus a `rel="noreferrer"`
+  anchor, so the forge sees no `Referer` and no opener. The URL is used once.
+- Null, a non-web URL or an error closes the tab, keeps the text and shows
+  "Couldn't verify this branch". So does a reply still missing when the
+  click's browser deadline passes (`HISTORICAL_BRANCH_OPEN_DEADLINE_MS`, 30
+  seconds): the request is aborted, the row is free, a late reply is dropped
+  and the next click sends a fresh request. Repeat clicks while the reserved
+  tab is open add nothing; once the user closes that tab, the next click starts
+  a fresh check. A blocked tab sends nothing and shows
+  "Couldn't open a new tab for this branch".
+- A reply that is no longer current closes the tab silently. That covers a
+  newer open, the row's task, item or viewer changing or unmounting (checked
+  in the layout commit, `hooks/use-historical-branch-open.ts`), page unload,
+  sign-out and RPC auth loss (both also refuse new opens until the next signed-in
+  mount), a 1008 socket close, `projectListChanged` and that project's
+  `projectChanged`. Changes the browser never observes are covered only by
+  the server re-reading the pin and membership when it answers.
+
+What is proven, and how:
+
+- Unit tests cover the transport split, the open lifecycle, the hook's
+  commit-time ownership, the auth seams, the mapper, grouping and both row
+  renderers.
+- `e2e.historicalBranchFixture` (e2e builds only) writes the evidence the
+  engine writes: a pinned remote A, a succeeded push request and its
+  `branch-pushed` artifact on the same DB clock, and the event in its v35, SSH
+  or legacy shape. It also drives sibling default, same-path replacement,
+  retirement and access-signal transitions. A PGlite test runs the real
+  resolver on that evidence. The sidebar, v35 and SSH evidence reaches the
+  repository check with A's coordinates and the legacy event does not. A
+  sibling default stops at coverage, and a same-path replacement is refused by
+  the pin check before any probe.
+- `e2e/historical-branch-links.spec.ts`, desktop and mobile, against the real
+  router: no resolver request on load, reload or replay; an open beside a
+  same-tick Fetch goes out as its own unbatched POST with the exact input;
+  after a same-path replacement the sidebar, v35, live SSH and cached v35 rows
+  (stale URL written into the IndexedDB journal, replay held until a
+  replay-only marker is shown applied) stay readable, carry no href and every
+  open is denied, including modified clicks, Enter and retry. With A retired
+  and no repository left, a task holding a PR and its branch shows the branch
+  alone, and its opens are denied before and after reload.
+- The same spec with a simulated resolver reply stands in for forge proof:
+  a delayed verified answer for `fix/retry+metrics` navigates exactly once to
+  `…/tree/fix/retry%2Bmetrics` with a null `window.opener` and no `Referer`.
+  Held replies are dropped after in-app navigation, reload, a real remote
+  transition (`projectChanged`), a `projectListChanged` publish, a simulated
+  1008 close, RPC auth loss and sign-out. A withdrawn-access error denies.
+  On the page's controlled clock, a reply stalled past the deadline closes the
+  tab and denies for the sidebar, v35 and SSH rows; the retry asks again and
+  opens once while the stalled reply changes nothing.
+- Not proven here: a real forge proof. This lane has no forge, so every real
+  answer is a denial and every success is simulated.
+
+Still required at deploy time, jointly against a live forge with disposable
+repositories: a delayed proof for A opens from the sidebar, a persisted v35
+row and a new SSH row while a sibling is the default; after A is replaced by
+B at the same path (and with missing coverage, retired or reused names) a tab
+holding cached v35 data and a reload of all three readers keep their labels,
+never navigate to B and hold no stale href; ordinary history loads and SSH
+pushes issue no probes. One open permits one proof: PAT/bot metadata plus
+verification, or App metadata with at most one authorization retry. Each App
+attempt can issue two installation-token POSTs including one clock-skew retry
+(four total). SSH admission is independent of historical link proof.
 
 Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
 
@@ -475,6 +692,7 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 - Replace project.repositoryCoverage (including useRepositoryCoverage, Git-step queries and all invalidations, including integration/access changes) with coverage({accountId, repoUrl, projectId?}). Use ready, kind, integrationId, label and problems. Discovery is not proof. For ordinary ProjectCreateForm and repository settings remove PAT sealing, token controls and credential assertions. Use probe with the same arguments; include projectId only for attaching. Show Integrations for uncovered/tied URLs. Pass the entire returned preview unchanged (repoUrl, origin, gitProvider, forgeRepoId, defaultBranch). Discard on URL change or conflict. Save repeats verification; never reconstruct server handles.
 - createForAccount({accountId, slug, description?, memoryEnabled?, defaultKinds?, playbookIds?, preview?}) returns {id, slug, accountId}. Omit preview for no Git. On successful create refetch project metadata and settings. Do not retry a completed setup on a lost response: refresh onboarding status/project list.
 - First run only: keep the current screens. Use coverage to populate the existing App/bot selection (kind and integrationId must match); never auto-select a PAT instead. Flush sources, draft.source, integrationId and URL. Use the **revision returned by that flush**, not a captured render revision, in probeOnboarding({accountId, repoUrl, step:"git", revision, gitToken?}). Only the PAT source sends the staged sealed token. Skip → Back may still have connectRepository false at Git. After success save connectRepository true and advance to Project against the flushed revision. Probe again with step:"project" and current saved revision, then createOnboarding with the creation fields, that revision, exact Project preview and same sealed gitToken for PAT only. Skip sets connectRepository false and submits neither token nor preview. Refresh stale progress, never retry against a newer draft automatically. Only PRECONDITION_FAILED with repository_runtime_required signals reconnect, not PAT denial/expiry (BAD_REQUEST); keep the user on Git for correction. The token stays in memory only. Re-read bootstrap status after completion.
+- Forge Connect, Disconnect and `setForgeRoutingDefault` are separate staged writes for an exact attachment. Selecting a Git default is not an automation choice and does not activate Forge. Disconnect even when suspended. After offline verification and while legacy writers remain stopped, use the operator adoption command to copy only verified original seed/default evidence; ordinary catalog reconciliation does not adopt scalar choices.
 - Merge list({accountId}) / get({accountId, projectId}) by projectId with non-Git project metadata. Use defaultRemoteId (null = no Git), attached remotes and their own connection; show non-attached states for recovery only. Send accountId, projectId and returned version on configuration edits. add takes preview and name (required after first). setDefault, updateBranch (+defaultBranch), removalPreflight and remove take remoteId. Preflight blockers are advisory; switch default first if others remain. Refetch both views on successful write, projectChanged or conflict. Never retarget. Do not invalidate pinned work on a default change.
 - Show `conflicted` as a repository identity block, even with working credentials. Only offer “Reverify original repository” on an attached row with a non-null `recoveryVersion` (current account admin/owner). Confirm the displayed name, URL and original provider ID. After restoring that repository at its route, explicitly call `projectRemotes.reverify({accountId, projectId, remoteId: row.id, recoveryVersion: row.recoveryVersion})`. Send the reviewed row’s remote ID and recovery version unchanged. No SSH key or client proof. Existing eligible App, bot or account PAT coverage must prove the original ID. No credential fallback on denial. SSH itself needs no new grant.
 - `{status: "verified"}` clears only that marker and emits projectChanged; refetch list, get and metadata. Signed policy and other admission checks still apply to a **new** operation. Never retry work or reverify automatically. FORBIDDEN: remove the action and refresh access. CONFLICT: reload and review the current row. PRECONDITION_FAILED: verification unresolved; check the original route, Integrations and runtime. Refetch even on failure or lost response: fresh contradictory evidence can advance the marker. Ordinary probes and inventory refresh cannot clear it. Ship the authenticated observation producers and reconcile existing evidence before enabling recovery; upgrade all socket owners together.
@@ -482,7 +700,7 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 
 ### Release blockers
 
-Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Scoped journals must replace conservative project/account blockers. No intermediate retirement commits or background teardown from settings. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
+Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Use the staged hook teardown contract: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
 
 ## UI cutover
 

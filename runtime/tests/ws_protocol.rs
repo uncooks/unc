@@ -93,6 +93,18 @@ fn create_client_with_mcp(
 // Tests
 // --------------------------------------------------------------------------
 
+const BASE_CAPABILITIES: &[&str] = &[
+    "guarded_feedback_v1",
+    "spawn-continue-input-v1",
+    "repository-bound-reads-v1",
+    "pinned-publication-v1",
+    "repository-bound-hooks-v1",
+    "repository-editor-reads-v1",
+    "gitlab-ci-proof-v2",
+    "settings-branch-proof-v1",
+    "repository-bound-branches-v1",
+];
+
 #[tokio::test]
 async fn handshake_and_active_agents() {
     let mut mock = MockControlPlane::start().await;
@@ -122,10 +134,7 @@ async fn handshake_and_active_agents() {
             assert_eq!(runtime_id, "01TEST00000000000000000000");
             assert!(admission_token.split('.').count() == 3);
             assert_eq!(version, "0.1.0-test");
-            assert_eq!(
-                capabilities,
-                ["guarded_feedback_v1", "spawn-continue-input-v1"]
-            );
+            assert_eq!(capabilities, BASE_CAPABILITIES);
             assert_eq!(available_adapters.len(), 1);
             assert_eq!(available_adapters[0].id, "claude");
             assert_eq!(
@@ -1361,19 +1370,10 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
         capabilities
     }
 
-    let advertised = capabilities_of(true).await;
-    assert_eq!(
-        advertised,
-        vec![
-            "guarded_feedback_v1",
-            "spawn-continue-input-v1",
-            "opencode-auth-v1"
-        ]
-    );
-    assert_eq!(
-        capabilities_of(false).await,
-        ["guarded_feedback_v1", "spawn-continue-input-v1"]
-    );
+    let mut expected = BASE_CAPABILITIES.to_vec();
+    expected.push("opencode-auth-v1");
+    assert_eq!(capabilities_of(true).await, expected);
+    assert_eq!(capabilities_of(false).await, BASE_CAPABILITIES);
 }
 
 #[cfg(feature = "test-support")]

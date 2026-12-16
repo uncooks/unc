@@ -345,3 +345,10 @@ async function applyStateCore(
       return ingestPushInTransaction(tx, project, core.payload.branch);
   }
 }
+
+// Staged repository observations do not use the scalar state worker above.
+export {
+  handoffStagedForgeRepositoryFact,
+  hasPendingForgeRepositoryFacts,
+  stageForgeRepositoryFact,
+} from "./staged-repository-facts";

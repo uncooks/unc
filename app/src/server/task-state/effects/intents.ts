@@ -697,6 +697,10 @@ export const EFFECT_INTENT_SPECS = {
       .object({
         restartBudget: z.enum(["charge", "manual_reset", "none"]).optional(),
         purpose: z.enum(["pending_input", "runtime_reconnect"]).optional(),
+        invalidationBinding: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
         /** The converted spawn resumes the failed turn with a recorded continue. */
         continueTurn: z.literal(true).optional(),
       })

@@ -20,6 +20,7 @@ import {
 } from "@/server/engine/mergeability-state";
 import {
   canonicalCiRunUpdate,
+  ciJobTransition,
   ciCheckKey,
   readCiRun,
   withCiRunUpdate,
@@ -631,6 +632,7 @@ export async function updateWebhookArtifactInTransaction(
 export function acceptsCiProgress(
   current: ArtifactRefData,
   update: CiRunUpdate | undefined,
+  exactMr = false,
 ): boolean {
   if (!update) return true;
   const run = readCiRun(current);
@@ -655,8 +657,15 @@ export function acceptsCiProgress(
       (job.status === "queued" || job.status === "running")
     )
       return false;
+    // A retry on an older pipeline can have a higher job ID than the new head.
+    if (exactMr && update.pipelineId !== undefined && update.pipelineId !== run?.pipelineId)
+      continue;
     const stored = run?.jobs[job.key];
     if (!stored) continue;
+    if (exactMr) {
+      if (ciJobTransition(stored, job) === "stale") return false;
+      continue;
+    }
     if (job.id !== undefined && stored.id !== undefined && job.id < stored.id) return false;
     if (
       job.id === stored.id &&
@@ -668,7 +677,7 @@ export function acceptsCiProgress(
   return true;
 }
 
-function withWebhookCiRunUpdate(
+export function withWebhookCiRunUpdate(
   refData: ArtifactRefData,
   update: CiRunUpdate | undefined,
 ): ArtifactRefData {
@@ -692,18 +701,66 @@ function withWebhookCiRunUpdate(
   };
 }
 
-export async function handleCheckStartedInTransaction(
+export interface ExactCheckTarget {
+  exactArtifact: ArtifactRow;
+  source: ForgeSource & { repoUrl: string };
+}
+
+async function checkTarget(
   tx: Tx,
-  project: ProjectRow,
-  payload: CheckStartedPayload,
-): Promise<WebhookCoreResult> {
-  const result = emptyWebhookCoreResult();
+  project: ProjectRow | ExactCheckTarget,
+  payload: CheckStartedPayload | CheckClearedPayload | CheckCompletedPayload,
+) {
+  if ("exactArtifact" in project) {
+    const { exactArtifact: artifact, source } = project;
+    if (
+      !authorizesPrArtifactRepository(artifact, source) ||
+      artifact.prNumber !== payload.prNumber ||
+      !prArtifactRecordsHead(artifact.refData, payload.headSha)
+    )
+      return null;
+    return { artifact, source, isPr: true, prNumber: payload.prNumber };
+  }
   const source = await projectForgeSource(tx, project);
-  if (!source) return result;
+  if (!source) return null;
   const prNumber =
     payload.prNumber ??
     (payload.branchRef ? await prNumberForBranch(tx, project, payload.branchRef) : undefined);
   const target = await resolveCheckTarget(tx, project, prNumber, payload);
+  return target ? { ...target, prNumber, source } : null;
+}
+
+/** Retire only gates attributable to the outgoing MR run, before writing the new keys. */
+function nextCheckGates(
+  current: ArtifactRefData,
+  project: ProjectRow | ExactCheckTarget,
+  progress: CiRunUpdate | undefined,
+) {
+  const next = { ...current };
+  if (
+    "exactArtifact" in project &&
+    project.source.provider === "gitlab" &&
+    progress?.pipelineId !== undefined
+  ) {
+    const run = readCiRun(current);
+    if (run?.pipelineId !== undefined && progress.pipelineId > run.pipelineId) {
+      for (const job of Object.values(run.jobs)) {
+        const key = ciCheckKey(job.name);
+        Reflect.deleteProperty(next, key);
+        Reflect.deleteProperty(next, `${key}_err`);
+      }
+    }
+  }
+  return next;
+}
+
+export async function handleCheckStartedInTransaction(
+  tx: Tx,
+  project: ProjectRow | ExactCheckTarget,
+  payload: CheckStartedPayload,
+): Promise<WebhookCoreResult> {
+  const result = emptyWebhookCoreResult();
+  const target = await checkTarget(tx, project, payload);
   if (!target || !payload.running.length) return result;
   const applied = await updateWebhookArtifactInTransaction(
     tx,
@@ -712,10 +769,14 @@ export async function handleCheckStartedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(current, payload.progress)
+        !acceptsCiProgress(
+          current,
+          payload.progress,
+          "exactArtifact" in project && target.source.provider === "gitlab",
+        )
       )
         return null;
-      const next = { ...current };
+      const next = nextCheckGates(current, project, payload.progress);
       for (const name of payload.running) {
         next[ciCheckKey(name)] = "running";
         Reflect.deleteProperty(next, `${ciCheckKey(name)}_err`);
@@ -723,7 +784,7 @@ export async function handleCheckStartedInTransaction(
       return withWebhookCiRunUpdate(next, payload.progress);
     },
     undefined,
-    source,
+    target.source,
   );
   if (applied) result.publications.taskIds.push(target.artifact.taskId);
   return result;
@@ -731,16 +792,11 @@ export async function handleCheckStartedInTransaction(
 
 export async function handleCheckClearedInTransaction(
   tx: Tx,
-  project: ProjectRow,
+  project: ProjectRow | ExactCheckTarget,
   payload: CheckClearedPayload,
 ): Promise<WebhookCoreResult> {
   const result = emptyWebhookCoreResult();
-  const source = await projectForgeSource(tx, project);
-  if (!source) return result;
-  const prNumber =
-    payload.prNumber ??
-    (payload.branchRef ? await prNumberForBranch(tx, project, payload.branchRef) : undefined);
-  const target = await resolveCheckTarget(tx, project, prNumber, payload);
+  const target = await checkTarget(tx, project, payload);
   if (!target) return result;
   const applied = await updateWebhookArtifactInTransaction(
     tx,
@@ -749,10 +805,14 @@ export async function handleCheckClearedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(current, payload.progress)
+        !acceptsCiProgress(
+          current,
+          payload.progress,
+          "exactArtifact" in project && target.source.provider === "gitlab",
+        )
       )
         return null;
-      const next = { ...current };
+      const next = nextCheckGates(current, project, payload.progress);
       for (const name of payload.cleared) {
         Reflect.deleteProperty(next, ciCheckKey(name));
         Reflect.deleteProperty(next, `${ciCheckKey(name)}_err`);
@@ -760,7 +820,7 @@ export async function handleCheckClearedInTransaction(
       return withWebhookCiRunUpdate(next, payload.progress);
     },
     undefined,
-    source,
+    target.source,
   );
   if (applied) result.publications.taskIds.push(target.artifact.taskId);
   return result;
@@ -1078,31 +1138,16 @@ export async function applyMergeabilityStatusInTransaction(
 
 export async function handleCheckCompletedInTransaction(
   tx: Tx,
-  project: ProjectRow,
+  project: ProjectRow | ExactCheckTarget,
   payload: CheckCompletedPayload,
 ): Promise<WebhookCoreResult> {
-  const db = tx;
   const result = emptyWebhookCoreResult();
-  const source = await projectForgeSource(tx, project);
-  if (!source) return result;
-  // Repo-required by construction: this handler is only reachable from a git
-  // provider webhook, which only a repo-backed project can have registered.
-  // Narrowed once here so the branch/token/URL reads below need no per-line
-  // guards.
-
   if (
     payload.succeeded.length === 0 &&
     payload.failed.length === 0 &&
     (payload.cleared ?? []).length === 0
   ) {
     return result;
-  }
-
-  let prNumber = payload.prNumber;
-
-  // Push-triggered pipelines don't include merge_request — resolve from branch artifact
-  if (prNumber == null && payload.branchRef) {
-    prNumber = await prNumberForBranch(db, project, payload.branchRef);
   }
 
   // Build a single refData mutation: per-build status keys for every
@@ -1125,19 +1170,16 @@ export async function handleCheckCompletedInTransaction(
     clearedKeys.add(`${key}_err`);
   }
   const errorKeys = new Set(payload.succeeded.map((name) => `${ciCheckKey(name)}_err`));
-  const nextCi = (current: ArtifactRefData): ArtifactRefData =>
-    withWebhookCiRunUpdate(
-      {
-        ...Object.fromEntries(
-          Object.entries(current).filter(([key]) => !errorKeys.has(key) && !clearedKeys.has(key)),
-        ),
-        ...mergeObj,
-        ...(current.headSha === undefined && payload.headSha ? { headSha: payload.headSha } : {}),
-      },
-      payload.progress,
-    );
-  const target = await resolveCheckTarget(db, project, prNumber, payload);
+  const nextCi = (current: ArtifactRefData): ArtifactRefData => {
+    const next = nextCheckGates(current, project, payload.progress);
+    for (const key of clearedKeys) Reflect.deleteProperty(next, key);
+    for (const key of errorKeys) Reflect.deleteProperty(next, key);
+    if (current.headSha === undefined && payload.headSha) next.headSha = payload.headSha;
+    return withWebhookCiRunUpdate({ ...next, ...mergeObj }, payload.progress);
+  };
+  const target = await checkTarget(tx, project, payload);
   if (!target) return result;
+  const { prNumber, source } = target;
   const { artifact } = target;
   const commandIdentity = hashTaskStatePayload({
     artifactId: artifact.id,
@@ -1155,7 +1197,11 @@ export async function handleCheckCompletedInTransaction(
     `ci-complete:${commandIdentity}`,
     (current) =>
       prArtifactRecordsHead(current, payload.headSha) &&
-      acceptsCiProgress(current, payload.progress)
+      acceptsCiProgress(
+        current,
+        payload.progress,
+        "exactArtifact" in project && target.source.provider === "gitlab",
+      )
         ? nextCi(current)
         : null,
     undefined,
@@ -1166,7 +1212,11 @@ export async function handleCheckCompletedInTransaction(
     !fresh ||
     !authorizesPrArtifactRepository(fresh, source) ||
     !prArtifactRecordsHead(fresh.refData, payload.headSha) ||
-    !acceptsCiProgress(artifact.refData, payload.progress)
+    !acceptsCiProgress(
+      artifact.refData,
+      payload.progress,
+      "exactArtifact" in project && source.provider === "gitlab",
+    )
   )
     return result;
   // A completion recorded on the head's branch-pushed artifact waits for

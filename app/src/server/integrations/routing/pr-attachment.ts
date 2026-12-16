@@ -12,12 +12,16 @@ export async function attachTaskPullRequest(
   tx: Tx,
   input: {
     task: RoutingTask;
-    connection: Pick<CodeOwnershipInput, "accountId" | "provider" | "host" | "repoId" | "repoUrl">;
+    connection: Pick<
+      CodeOwnershipInput,
+      "accountId" | "provider" | "host" | "repoId" | "repoUrl" | "remoteMode"
+    >;
     prNumber: number;
     headSha: string;
     branch?: string;
     livePullRequestHead?: CodeOwnershipInput["livePullRequestHead"];
     requireConfirmedPush?: boolean;
+    expectedPushOwner?: CodeOwnershipInput["expectedPushOwner"];
     attachmentProof: TaskChannelAttachmentProof;
     taskAlreadyLocked?: boolean;
   },
@@ -40,6 +44,7 @@ export async function attachTaskPullRequest(
     branch: input.branch,
     livePullRequestHead: input.livePullRequestHead,
     requireConfirmedPush: input.requireConfirmedPush,
+    expectedPushOwner: input.expectedPushOwner,
   });
   if (owner.kind === "ambiguous" || owner.kind === "stale") throw new RoutingRefusal(owner.reason);
   if (owner.kind !== "owner" || owner.taskId !== task.id) throw new RoutingRetry("owner_changed");

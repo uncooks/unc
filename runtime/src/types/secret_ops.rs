@@ -138,6 +138,8 @@ pub enum ProviderOperation {
         app_slug: Option<String>,
     },
     ListForgeItems {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_branch: Option<String>,
         expected_repository_id: String,
         target_kind: ForgeCommentKind,
         state: ForgeItemListState,
@@ -251,6 +253,8 @@ pub enum ProviderOperation {
     },
     VerifyGitPatRepository {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_expiry: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         bot: Option<ExpectedBotGrant>,
         #[serde(
             default,
@@ -343,6 +347,8 @@ pub enum ProviderOperation {
         base_branch: String,
     },
     CreatePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
         expected_repository_id: String,
         head_branch: String,
         base_branch: String,
@@ -384,6 +390,10 @@ pub enum ProviderOperation {
         user_id: String,
     },
     ReadCommitChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_empty_commit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_pull_request_id: Option<String>,
         expected_repository_id: String,
         sha: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,6 +424,8 @@ pub enum ProviderOperation {
     GitlabBotIdentity,
     /// Host-scoped: the bot's direct group and project memberships.
     GitlabBotCoverage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_pagination: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_evidence: Option<bool>,
         user_id: String,

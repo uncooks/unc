@@ -176,6 +176,7 @@ import {
   externalIdentityClaims,
   findingDecisions,
   gitProviderEnum,
+  gitPushRequestOrigins,
   gitPushRequests,
   hardDeletionRequests,
   invitations,
@@ -186,6 +187,7 @@ import {
   planApprovalEnum,
   plans,
   projectHookCleanups,
+  projectGitRemotes,
   projectIntegrations,
   projects,
   resultAttemptPublications,
@@ -220,6 +222,16 @@ import {
 } from "@/server/e2e/health-origin-override";
 import { prepareArtifactBlob } from "@/server/engine/artifact-file";
 import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
+import { withPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import {
+  insertProjectRemote,
+  readProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { frozenForgeSource } from "@/server/git/source-authority";
+import { branchUrlFor } from "@/lib/git-urls";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { defaultDormancyDeps, runDormancySweepForTask } from "@/server/engine/dormancy";
 import {
@@ -5632,18 +5644,269 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
     }),
 
   /**
-   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
-   * that links to it, bypassing the runtime's `CommitDetected` signal.
+   * Historical branch evidence and the repository transitions that must deny it.
    *
-   * Both halves are required: the artifact is what `task.getArtifact` reads
-   * when the drawer opens, and the event row is the only thing in the
-   * transcript a person can click to open it.
-   *
-   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
-   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
-   * omitted them would pass while the schema silently stripped them, which is
-   * exactly the failure this shape exists to prevent.
+   * `pin` attaches repository A and pins the task to it. `push` records one
+   * branch push the way the engine does: the `branch-pushed` artifact and its
+   * succeeded push request share coordinates and the DB clock, and the event
+   * carries what each shape stores (`v35`: link and artifact id, `ssh`: artifact
+   * id only, `legacy`: link only). `sibling-default` attaches a sibling as the
+   * project's default, `replace` gives remote A another forge repository at the
+   * same path, and `retire` retires remote A; each publishes `projectChanged`.
+   * `access-signal` only publishes `projectListChanged`, with no access change.
    */
+  historicalBranchFixture: protectedProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.strictObject({
+          kind: z.literal("pin"),
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          repoUrl: z.url(),
+          gitProvider: z.enum(gitProviderEnum),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("push"),
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          branch: z.string().min(1),
+          sha: z.string().regex(/^[0-9a-f]{40}$/),
+          origin: z.enum(gitPushRequestOrigins),
+          event: z.enum(["none", "v35", "ssh", "legacy"]),
+          staleUrl: z.url().optional(),
+        }),
+        z.strictObject({
+          kind: z.literal("sibling-default"),
+          projectId: z.string().min(1),
+          repoUrl: z.url(),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("replace"),
+          projectId: z.string().min(1),
+          remoteId: z.string().min(1),
+          forgeRepoId: z.string().min(1),
+        }),
+        z.strictObject({
+          kind: z.literal("retire"),
+          projectId: z.string().min(1),
+          remoteId: z.string().min(1),
+        }),
+        z.strictObject({ kind: z.literal("access-signal"), projectId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled()) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      }
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const owner = { accountId: project.accountId, projectId: project.id };
+      const ownedTask = async (taskId: string) => {
+        const [task] = await ctx.db
+          .select({ remoteId: tasks.remoteId })
+          .from(tasks)
+          .where(and(eq(tasks.id, taskId), eq(tasks.projectId, project.id)))
+          .limit(1);
+        if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+        return task;
+      };
+      const pinnedRemote = async (remoteId: string | null) => {
+        const remote = remoteId
+          ? await readProjectRemote(ctx.db, { ...owner, id: remoteId })
+          : null;
+        if (remote?.state !== "attached" || !remote.forgeRepoId) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "No attached pinned remote",
+          });
+        }
+        return { ...remote, forgeRepoId: remote.forgeRepoId };
+      };
+
+      switch (input.kind) {
+        case "pin": {
+          await ownedTask(input.taskId);
+          const remoteId = await ctx.db.transaction(async (tx) => {
+            const coordinates = repositoryCoordinates(input.repoUrl);
+            const [existing] = await tx
+              .select({ id: projectGitRemotes.id })
+              .from(projectGitRemotes)
+              .where(
+                and(
+                  eq(projectGitRemotes.projectId, project.id),
+                  eq(projectGitRemotes.state, "attached"),
+                  eq(projectGitRemotes.origin, coordinates.origin),
+                  eq(projectGitRemotes.forgeRepoId, input.forgeRepoId),
+                ),
+              )
+              .limit(1);
+            const id =
+              existing?.id ??
+              (
+                await insertProjectRemote(tx, {
+                  ...owner,
+                  repoUrl: input.repoUrl,
+                  gitProvider: input.gitProvider,
+                  origin: coordinates.origin,
+                  forgeRepoId: input.forgeRepoId,
+                  defaultBranch: project.defaultBranch ?? "main",
+                  state: "attached",
+                })
+              ).id;
+            await tx.update(tasks).set({ remoteId: id }).where(eq(tasks.id, input.taskId));
+            return id;
+          });
+          return { remoteId };
+        }
+        case "push": {
+          const task = await ownedTask(input.taskId);
+          const remote = await pinnedRemote(task.remoteId);
+          const [coordinator] = await ctx.db
+            .select({ id: agents.id })
+            .from(agents)
+            .where(and(eq(agents.taskId, input.taskId), eq(agents.wireName, "coordinator")))
+            .limit(1);
+          if (!coordinator) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: "Task has no coordinator",
+            });
+          }
+          const source = frozenForgeSource({
+            provider: remote.gitProvider,
+            repoUrl: remote.repoUrl,
+            forgeRepoId: remote.forgeRepoId,
+          });
+          if (!source) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "No source" });
+          const postcommit: FrozenResultInvalidationPostcommitCollector = [];
+          const boundary = productionTaskEntityMutationBoundary(ctx.db);
+          const committed = await ctx.db.transaction(async (tx) => {
+            const reservation = await reserveArtifactInsert(tx, {
+              projectId: project.id,
+              taskId: input.taskId,
+            });
+            const row = await insertArtifact(
+              tx,
+              {
+                id: ulid(),
+                taskId: input.taskId,
+                agentId: coordinator.id,
+                type: "branch-pushed",
+                title: input.branch,
+                refData: withPrArtifactRepository(
+                  { sha: input.sha, branch: input.branch, message: `Pushed ${input.branch}` },
+                  source,
+                ),
+              },
+              { reservation, resultInvalidationPostcommit: postcommit },
+            );
+            // Completed at the artifact's own instant, read from the same DB clock.
+            await tx.insert(gitPushRequests).values({
+              id: ulid(),
+              taskId: input.taskId,
+              projectId: project.id,
+              runtimeId: "fixture-runtime",
+              coordinatorAgentId: coordinator.id,
+              repoUrl: remote.repoUrl,
+              forgeRepoId: remote.forgeRepoId,
+              gitProvider: remote.gitProvider,
+              defaultBranch: remote.defaultBranch,
+              branch: input.branch,
+              origin: input.origin,
+              timeoutSeconds: 60,
+              deadlineAt: row.createdAt,
+              state: "succeeded",
+              completedAt: row.createdAt,
+              headSha: input.sha,
+            });
+            const publication = postcommit.length
+              ? null
+              : await boundary.captureCommittedBatchInTransaction(tx, [
+                  { taskId: input.taskId, sources: ["artifacts"] },
+                ]);
+            return { row, publication };
+          });
+          if (committed.publication) {
+            await boundary.settle(Promise.resolve(committed.publication), [input.taskId]);
+          } else {
+            await flushFrozenResultInvalidationPostcommit(ctx.db, postcommit);
+          }
+          const url =
+            input.staleUrl ?? branchUrlFor(remote.gitProvider, remote.repoUrl, input.branch);
+          const event =
+            input.event === "none"
+              ? undefined
+              : await appendTaskEvent(ctx.db, {
+                  taskId: input.taskId,
+                  agentId: coordinator.id,
+                  eventType: "ArtifactCreated",
+                  source: "system",
+                  payload: {
+                    type: "ArtifactCreated",
+                    artifactType: "branch-pushed",
+                    title: input.branch,
+                    ...(input.event === "ssh" ? {} : { url }),
+                    ...(input.event === "legacy" ? {} : { artifactId: committed.row.id }),
+                  },
+                });
+          return { artifactId: committed.row.id, eventId: event?.id ?? null };
+        }
+        case "sibling-default": {
+          const coordinates = repositoryCoordinates(input.repoUrl);
+          await ctx.db.transaction(async (tx) => {
+            const sibling = await insertProjectRemote(tx, {
+              ...owner,
+              name: `sibling-${input.forgeRepoId}`,
+              repoUrl: input.repoUrl,
+              gitProvider: coordinates.gitProvider,
+              origin: coordinates.origin,
+              forgeRepoId: input.forgeRepoId,
+              defaultBranch: project.defaultBranch ?? "main",
+              state: "attached",
+            });
+            await setDefaultProjectRemote(tx, { ...owner, id: sibling.id });
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { ok: true };
+        }
+        case "replace": {
+          const remote = await pinnedRemote(input.remoteId);
+          const replacement = await ctx.db.transaction(async (tx) => {
+            const target = { ...owner, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+            return insertProjectRemote(tx, {
+              ...owner,
+              name: remote.name,
+              repoUrl: remote.repoUrl,
+              gitProvider: remote.gitProvider,
+              origin: remote.origin,
+              forgeRepoId: input.forgeRepoId,
+              defaultBranch: remote.defaultBranch,
+              state: "attached",
+            });
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { remoteId: replacement.id };
+        }
+        case "retire": {
+          const remote = await pinnedRemote(input.remoteId);
+          await ctx.db.transaction(async (tx) => {
+            const target = { ...owner, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+          });
+          await publishProjectChanged(ctx.db, project.id);
+          return { ok: true };
+        }
+        case "access-signal": {
+          await publishProjectListChanged(ctx.db, project.accountId);
+          return { ok: true };
+        }
+      }
+    }),
+
   /**
    * One artifact through the production insert, so it carries the project id
    * and the project-local `seq` the canonical ref addresses.
@@ -5775,6 +6038,19 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
     }),
 
+  /**
+   * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
+   * that links to it, bypassing the runtime's `CommitDetected` signal.
+   *
+   * Both halves are required: the artifact is what `task.getArtifact` reads
+   * when the drawer opens, and the event row is the only thing in the
+   * transcript a person can click to open it.
+   *
+   * `refData` carries the widened per-file shape (`kind`, `oldPath`,
+   * `additions`, `deletions`) — the fields the manifest renders. A fixture that
+   * omitted them would pass while the schema silently stripped them, which is
+   * exactly the failure this shape exists to prevent.
+   */
   injectCommitArtifact: protectedProcedure
     .input(
       z.object({

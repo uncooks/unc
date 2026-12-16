@@ -115,6 +115,7 @@ import { ensureRoutingProviders } from "@/server/integrations/routing/providers"
 import { installationAuthority } from "@/server/integrations/routing/authority/installation";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
@@ -221,7 +222,7 @@ beforeEach(async () => {
   outboundHttp.fetch
     .mockReset()
     .mockImplementation(() => Promise.resolve(new Response(null, { status: 200 })));
-  s = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+  s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "created" });
   const runtime = await createTestRuntime(db, {
     accountId: s.accountId,
     availableAdapters: [

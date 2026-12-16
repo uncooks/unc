@@ -6509,6 +6509,124 @@ async fn github_commit_status_failure_episodes_keep_numeric_revisions() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_checks_revalidate_the_bound_mr_after_target_read() {
+    for (field, changed, pinned, status) in [
+        ("sha", json!("c".repeat(40)), true, "unknown"),
+        ("id", json!(5), true, "unknown"),
+        ("iid", json!(3), true, "unknown"),
+        ("id", json!(1), true, "ok"),
+        ("sha", json!("c".repeat(40)), false, "ok"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" || e.uri == "/api/v4/projects/17" {
+                return response(200, json!({"id":17,"path_with_namespace":"g/p"}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/repository/commits/") {
+                return response(200, json!({"id":"b".repeat(40)}));
+            }
+            assert_eq!(e.uri, "/api/v4/projects/17/merge_requests/2");
+            let mut mr = pull();
+            mr["head_pipeline"] = Value::Null;
+            let mut count = seen.lock().unwrap();
+            *count += 1;
+            if *count == 2 {
+                mr[field] = changed.clone();
+            }
+            response(200, mr)
+        })
+        .await;
+        let target = gl(
+            &t,
+            json!({"type":"getPullRequestTarget","number":2,"expectedRepositoryId":"17"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target["headSha"], "b".repeat(40));
+        let mut op = commit_checks_op(Some(2));
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+            op["expectedPullRequestId"] = target["id"].clone();
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], status, "{field}");
+        if pinned && status == "ok" {
+            assert_eq!(result.get("mrPipelineId"), Some(&Value::Null));
+        } else {
+            assert!(result.get("mrPipelineId").is_none());
+        }
+        assert_eq!(*calls.lock().unwrap(), 2);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_require_positive_proof_only_for_pinned_empty() {
+    for (pinned, feature, status, id, expected) in [
+        (false, true, 404, "", "ok"),
+        (true, true, 200, "b", "ok"),
+        (true, true, 404, "", "missing_commit"),
+        (true, false, 404, "", "unknown"),
+        (true, true, 200, "c", "unknown"),
+    ] {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let (mut t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" {
+                return response(200, json!({"id":17}));
+            }
+            if e.uri.starts_with("/api/v4/projects/17/pipelines?") {
+                return response(200, json!([]));
+            }
+            assert_eq!(
+                e.uri,
+                format!("/api/v4/projects/17/repository/commits/{}", "b".repeat(40))
+            );
+            *seen.lock().unwrap() += 1;
+            response(
+                status,
+                if status == 404 {
+                    json!({"message":"404 Commit Not Found"})
+                } else {
+                    json!({"id":id.repeat(40)})
+                },
+            )
+        })
+        .await;
+        if feature {
+            t.result_features = vec![ProviderResultFeature::MissingCommit];
+        }
+        let mut op = commit_checks_op(None);
+        if pinned {
+            op["verifyEmptyCommit"] = json!(true);
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["status"], expected);
+        assert_eq!(*calls.lock().unwrap(), i32::from(pinned));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_vanished_pipeline_is_not_empty_or_missing_commit() {
+    let (mut t,task)=fake(GitProviderKind::Gitlab,|e|{
+   if e.uri=="/api/v4/projects/g%2Fp"{return response(200,json!({"id":17}));}
+   if e.uri.starts_with("/api/v4/projects/17/pipelines?"){return response(200,json!([{"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"failed"}]));}
+   assert!(e.uri.starts_with("/api/v4/projects/17/pipelines/11/jobs?"));
+   response(404,json!({"message":"404 Pipeline Not Found"}))
+ }).await;
+    t.result_features = vec![ProviderResultFeature::MissingCommit];
+    let mut op = commit_checks_op(None);
+    op["verifyEmptyCommit"] = json!(true);
+    assert_eq!(gl(&t, op).await.unwrap_err().class, "not_found");
+    task.abort();
+}
+
+#[tokio::test]
 async fn gitlab_commit_checks_choose_latest_pipeline_per_ref_and_source_and_current_job_ids() {
     for (job_id, job_status) in [(101, "running"), (102, "failed"), (103, "success")] {
         let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
@@ -6702,6 +6820,48 @@ async fn commit_checks_bound_unicode_names_and_status_keys_without_losing_revisi
     }
     assert_eq!(result["settlements"][1]["statusRevision"], 2);
     task.abort();
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_prove_only_the_bound_head_alongside_push_pipelines() {
+    for case in ["valid", "wrong-parent", "displaced", "missing"] {
+        let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+            if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
+            assert!(e.uri.starts_with("/api/v4/projects/17/"));
+            if e.uri.contains("/pipelines?") {
+                return response(200, json!([{"id":13,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"}]));
+            }
+            if e.uri.ends_with("/merge_requests/2") {
+                let mut mr = pull();
+                if case == "displaced" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"b".repeat(40),"ref":"feature","source":"push","status":"success"});
+                } else if case != "missing" {
+                    mr["head_pipeline"] = json!({"id":11,"sha":"a".repeat(40),"ref":"refs/merge-requests/2/merge","source":"merge_request_event","status":"success"});
+                }
+                return response(200,mr);
+            }
+            if e.uri.contains("/repository/commits/") {
+                let parent = if case == "wrong-parent" {"d"} else {"b"};
+                return response(200,json!({"id":"a".repeat(40),"parent_ids":["c".repeat(40),parent.repeat(40)]}));
+            }
+            assert!(e.uri.contains("/jobs?") || e.uri.contains("/bridges?"));
+            response(200,json!([]))
+        }).await;
+        let mut op = commit_checks_op(Some(2));
+        op["verifyEmptyCommit"] = json!(true);
+        op["expectedPullRequestId"] = json!("1");
+        let result = gl(&t, op).await.unwrap();
+        if case == "valid" {
+            assert_eq!(result["mrPipelineId"], "11");
+            assert_eq!(result["items"].as_array().unwrap().len(), 2);
+            let scalar = gl(&t, commit_checks_op(Some(2))).await.unwrap();
+            assert!(scalar.get("mrPipelineId").is_none());
+            assert_eq!(scalar["items"], result["items"]);
+        } else {
+            assert_eq!(result, json!({"status":"unknown"}), "{case}");
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -8628,7 +8788,7 @@ async fn git_pat_github_public_gate_is_off_by_default_and_id_bound_when_exercise
             ),
         );
         assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 0);
-        let exercised = pat::github(&t, Some("17"), true, &mut None).await;
+        let exercised = pat::github(&t, Some("17"), true, &mut None, None).await;
         if let Some(denied) = expected {
             assert_eq!(exercised.unwrap_err(), denied);
         } else {
@@ -8811,6 +8971,7 @@ async fn git_pat_http_refusal_sends_no_authenticated_request() {
     })
     .await;
     let op = ProviderOperation::VerifyGitPatRepository {
+        cutover_expiry: None,
         bot: None,
         expected_repository_id: None,
     };
@@ -10067,6 +10228,69 @@ async fn bound_gitlab_branch_check_requires_branch_specific_absence() {
 }
 
 #[tokio::test]
+async fn pinned_publication_search_and_stale_create() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let (t, task) = fake(provider, move |event| {
+            let (path, q) = split_provider_uri(&event.uri);
+            assert_eq!(event.method, "GET");
+            match path {
+                "/repos/o/r" | "/api/v4/projects/g%2Fp" => response(200, json!({"id":17})),
+                "/repositories/17/branches/work"
+                | "/api/v4/projects/17/repository/branches/work" => response(
+                    200,
+                    json!({"name":"work","commit":{"sha":"other","id":"other"}}),
+                ),
+                "/repositories/17/pulls" | "/api/v4/projects/17/merge_requests" => {
+                    assert_eq!(q["state"], "all");
+                    assert!(
+                        !q.contains_key("created_after")
+                            && !q.contains_key("base")
+                            && !q.contains_key("target_branch")
+                    );
+                    let head = if github {
+                        q["head"].strip_prefix("o:").unwrap()
+                    } else {
+                        &q["source_branch"]
+                    };
+                    let page: usize = q["page"].parse().unwrap();
+                    // Only one of 6,000 requests belongs to work; busy fills both bounded pages.
+                    let count = if head == "busy" { 25 } else { 1 };
+                    let items = (0..count)
+                        .map(|i| {
+                            let n = 6000 - i - 25 * (page - 1);
+                            let mut item = if github {
+                                github_item(n, "work", "closed")
+                            } else {
+                                gitlab_item(n, "merged", false)
+                            };
+                            item["head"] = json!({"ref":head});
+                            item["source_branch"] = json!(head);
+                            item
+                        })
+                        .collect::<Vec<_>>();
+                    response(200, json!(items))
+                }
+                _ => panic!("unexpected {path}"),
+            }
+        })
+        .await;
+        for (branch, complete) in [("work", true), ("busy", false)] {
+            let mut op = item_list("pr", "all", None, 1);
+            op["recoveryBranch"] = json!(branch);
+            let out = forge_items_op(&t, op).await.unwrap();
+            assert_eq!(out["recoveryComplete"], complete);
+            if complete {
+                assert_eq!(out["items"][0]["number"], 6000);
+            }
+        }
+        let stale=forge_items_op(&t,json!({"type":"createPullRequest","expectedRepositoryId":"17","headBranch":"work","baseBranch":"main","title":"work","expectedHeadSha":"a".repeat(40)})).await.unwrap_err();
+        assert!(stale.message.contains("head changed"));
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn bound_branch_check_requires_matching_branch_and_commit() {
     for (provider, metadata, base, key) in [
         (
@@ -10116,6 +10340,61 @@ async fn bound_branch_check_requires_matching_branch_and_commit() {
 }
 
 #[tokio::test]
+async fn pinned_publication_certifies_only_github_create_no_commits() {
+    let custom = json!({"resource":"PullRequest","code":"custom","message":"No commits between main and topic"});
+    let duplicate = json!({"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:topic."});
+    let validation = |errors: Value| json!({"message":"Validation Failed","errors":errors});
+    for (status, body, certified) in [
+        (422, validation(json!([custom])), true),
+        (
+            422,
+            validation(json!([{"resource":"PullRequest","code":"no_commits"}])),
+            true,
+        ),
+        (422, validation(json!([custom, duplicate])), false),
+        (422, validation(json!([duplicate])), false),
+        (
+            422,
+            validation(
+                json!([{"resource":"PullRequest","code":"custom","message":"No commits between "}]),
+            ),
+            false,
+        ),
+        (
+            422,
+            validation(json!([{"resource":"PullRequest","code":"no_commits","field":42}])),
+            false,
+        ),
+        (422, validation(json!(custom)), false),
+        (422, json!({"message":"Validation Failed"}), false),
+        (201, validation(json!([custom])), false),
+        (503, validation(json!([custom])), false),
+    ] {
+        let (t, task) = fake(
+            GitProviderKind::Github,
+            move |event| match split_provider_uri(&event.uri).0 {
+                "/repos/o/r" => response(200, json!({"id":17})),
+                "/repositories/17/branches/topic" => {
+                    response(200, json!({"name":"topic","commit":{"sha":"a".repeat(40)}}))
+                }
+                "/repositories/17/pulls" => {
+                    assert_eq!(event.method, "POST");
+                    response(status, body.clone())
+                }
+                path => panic!("unexpected {path}"),
+            },
+        )
+        .await;
+        let error = forge_items_op(&t,json!({"type":"createPullRequest","expectedRepositoryId":"17","headBranch":"topic","baseBranch":"main","title":"work","expectedHeadSha":"a".repeat(40)})).await.unwrap_err();
+        assert_eq!(error.class == "create_refused", certified, "{error:?}");
+        if certified {
+            assert_eq!(error_result(error)["error"]["httpStatus"], 422);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn bound_github_branch_check_requires_branch_list_access_on_404() {
     for hidden in [false, true] {
         let (t, server) = fake(GitProviderKind::Github, move |event| {
@@ -10142,6 +10421,183 @@ async fn bound_github_branch_check_requires_branch_list_access_on_404() {
         } else {
             assert_eq!(result.unwrap(), json!({"exists":false}));
         }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn cutover_pat_denial_carries_authenticated_minimum_expiry() {
+    let (t, task) = fake_with_token(
+        GitProviderKind::Github,
+        GitAuthScheme::GithubToken,
+        "ghp_example-pat",
+        |e| match e.uri.as_str() {
+            "/user" => with_header(
+                response(200, json!({"id":42,"login":"writer"})),
+                "github-authentication-token-expiration",
+                "2998-05-01T00:00:00Z",
+            ),
+            "/repos/o/r" => with_header(
+                response(200, github_pat_repo("private")),
+                "github-authentication-token-expiration",
+                "2999-05-01T00:00:00Z",
+            ),
+            _ => panic!(),
+        },
+    )
+    .await;
+    let value = gh(
+        &t,
+        json!({"type":"verifyGitPatRepository","expectedRepositoryId":"18","cutoverExpiry":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["denied"], "repository_identity_mismatch");
+    assert_eq!(value["repositoryObservation"]["repoId"], "17");
+    assert_eq!(value["cutoverExpiresAt"], "2998-05-01T00:00:00Z");
+    task.abort();
+}
+
+#[tokio::test]
+async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refusal() {
+    for case in [
+        "group failure",
+        "limited",
+        "truncated",
+        "shift",
+        "duplicate",
+        "route",
+        "missing",
+        "ignored",
+        "classification",
+        "continuation",
+        "stable",
+    ] {
+        let (mut t, server) = fake_host(move |e| {
+            assert_eq!(e.auth.as_deref(), Some("runtime-bot-secret"));
+            let page = |rows: Value, total: &'static str, next: &'static str| {
+                let reply = with_header(response(200, rows), "x-total", total);
+                let reply = with_header(reply, "x-page", "1");
+                with_header(reply, "x-next-page", next)
+            };
+            match e.uri.split('?').next().unwrap() {
+                "/api/v4/personal_access_tokens/self" => response(
+                    200,
+                    json!({
+                        "user_id":42,"active":true,"revoked":false,
+                        "scopes":["read_api"],"expires_at":null
+                    }),
+                ),
+                "/api/v4/groups" if case == "group failure" => raw(503, ""),
+                "/api/v4/groups" if case == "stable" => {
+                    let url = url::Url::parse(&format!("http://example.test{}", e.uri)).unwrap();
+                    let excluded: Vec<_> = url
+                        .query_pairs()
+                        .filter(|(k, _)| k == "skip_groups[]")
+                        .map(|(_, v)| v.parse::<u64>().unwrap())
+                        .collect();
+                    if excluded.is_empty() {
+                        let groups = (1..=100)
+                            .map(|id| json!({"id":id,"full_path":format!("g{id}")}))
+                            .collect::<Vec<_>>();
+                        page(json!(groups), "101", "2")
+                    } else {
+                        assert_eq!(excluded, (1..=100).collect::<Vec<_>>());
+                        page(json!([{"id":101,"full_path":"g101"}]), "1", "")
+                    }
+                }
+                "/api/v4/groups" => page(json!([]), "0", ""),
+                path if path.starts_with("/api/v4/groups/") => raw(404, ""),
+                "/api/v4/projects" => {
+                    assert_ne!(case, "group failure");
+                    if case == "limited" {
+                        // Headers arrive but the error body never finishes.
+                        return raw(
+                            429,
+                            Body::from_stream(futures_util::stream::pending::<
+                                std::io::Result<String>,
+                            >()),
+                        );
+                    }
+                    assert!(e.uri.contains("page=1") && !e.uri.contains("&page=2"));
+                    let after = e.uri.contains("id_after=100");
+                    // Access to 1 is replaced by access to 201. Ordinary page
+                    // two would begin at 102 despite continuous access to 101.
+                    let start = if after && case != "ignored" { 101 } else { 1 };
+                    let rows = (start..start + 100)
+                        .map(|id| {
+                            let path = format!(
+                                "team/r{}",
+                                if case == "route" && id == 102 {
+                                    100
+                                } else {
+                                    id
+                                }
+                            );
+                            let mut row = json!({
+                                "id":if case=="duplicate" && id==102 {101} else {id},
+                                "path_with_namespace":path,
+                                "web_url":format!("https://forge.example:444/{path}"),
+                                "permissions":{"project_access":null}
+                            });
+                            if id == 101 || id == 1 {
+                                row["permissions"]["project_access"] = json!({"access_level":30});
+                            }
+                            if case == "classification" && id == 102 {
+                                row.as_object_mut().unwrap().remove("permissions");
+                            }
+                            row
+                        })
+                        .collect::<Vec<_>>();
+                    if !after {
+                        return page(json!(rows), "200", "2");
+                    }
+                    if case == "truncated" {
+                        return raw(200, "[{");
+                    }
+                    let total = if case == "shift" { "101" } else { "100" };
+                    let next = if case == "continuation" { "3" } else { "" };
+                    let mut reply = page(json!(rows), total, next);
+                    if case == "missing" {
+                        reply.headers_mut().remove("x-total");
+                    }
+                    reply
+                }
+                "/api/v4/projects/1/members/42" | "/api/v4/projects/101/members/42" => raw(404, ""),
+                other => panic!("unexpected {other}"),
+            }
+        })
+        .await;
+        t.repository_url = url::Url::parse("https://forge.example:444/").unwrap();
+        let reply = gl(&t, json!({
+            "type":"gitlabBotCoverage", "userId":"42", "includeEvidence":true, "cutoverPagination":true
+        })).await.unwrap();
+        assert_eq!(
+            reply["observationsAccounted"] == true,
+            !matches!(case, "stable" | "classification" | "truncated"),
+            "{case}"
+        );
+        if matches!(case, "group failure" | "limited") {
+            assert_eq!(reply["observationsAccounted"], true);
+            assert_eq!(reply["repositoryObservations"], json!([]));
+            if case == "group failure" {
+                assert_eq!(reply["denied"], "transient");
+            }
+        } else if case == "truncated" {
+            assert!(reply.get("observationsAccounted").is_none());
+            assert_eq!(reply["repositoryObservations"][0]["repoId"], "1");
+        } else if case != "ignored" {
+            assert_eq!(
+                reply["repositoryObservations"][1]["repoId"], "101",
+                "{case}"
+            );
+        }
+        assert_eq!(
+            reply["paginationComplete"] == true,
+            case == "stable",
+            "{case}"
+        );
+        assert_eq!(reply.get("denied").is_some(), case != "stable");
         server.abort();
     }
 }

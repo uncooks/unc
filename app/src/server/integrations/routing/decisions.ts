@@ -4,6 +4,7 @@ import { renderDeliveryMessage } from "./message-render";
 import { lockRoutingAccountPrefix } from "./access-fence";
 import { lockDecisionGroup } from "./decision-lock";
 import { effectiveInbox } from "./occurrence-preparation";
+import { isStagedForgeDelivery } from "./delivery-lane";
 import {
   prepareTaskChannelDestinations,
   resolveTaskChannelDestinations,
@@ -210,6 +211,11 @@ async function deliverSelectedOwner(
 /** Called after claim routing, so a frozen conversation owner always wins over the chooser. */
 export const routeAwaitingDecision: RoutingStageHook = async (db, context) => {
   const { inbox, delivery } = context;
+  if (isStagedForgeDelivery(inbox)) {
+    if (delivery.status === "awaiting_decision" || delivery.decisionActivation)
+      throw new RoutingRefusal("remote_forge_decision_unsupported");
+    return false;
+  }
   if (delivery.status === "awaiting_decision" && !delivery.decisionActivatedAt) {
     await db.transaction(async (tx) => {
       if (delivery.decisionKey) await decisionKeyLock(tx, delivery.decisionKey);
@@ -337,6 +343,8 @@ export async function resolveAwaitingDecision(
       .then((rows) =>
         rows.map((row) => ({ ...row, inbox: effectiveInbox(row.inbox, row.delivery) })),
       );
+    if (snapshot.some(({ inbox }) => isStagedForgeDelivery(inbox)))
+      throw new RoutingRefusal("remote_forge_decision_unsupported");
     const selectorWitnesses = new Map(
       await Promise.all(
         snapshot.map(

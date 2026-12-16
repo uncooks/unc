@@ -58,6 +58,7 @@ export async function verifiedPatCoverage(
   accountId: string,
   id: string,
   legacyWitness?: { secretId: string; secretUpdatedAt: string },
+  slot?: { secretId: string; updatedAt: string; kid: string },
 ) {
   const [row] = await db
     .select({
@@ -65,6 +66,7 @@ export async function verifiedPatCoverage(
       coverage: integrations.coverage,
       secretId: secrets.id,
       updatedAt: patSecretTimestamp(),
+      kid: secrets.kid,
       target: secrets.bindTarget,
     })
     .from(integrations)
@@ -81,7 +83,13 @@ export async function verifiedPatCoverage(
     )
     .where(patOwner(accountId, id));
   if (!row) return [];
-  // A second read could pair a replaced generation with the original witness.
+  if (
+    slot &&
+    (slot.secretId !== row.secretId || slot.updatedAt !== row.updatedAt || slot.kid !== row.kid)
+  )
+    return [];
+  // putSealedSecret advances replacements beyond the previous millisecond.
+  // Compare the historical millisecond identity and the exact selected slot in one read.
   if (
     legacyWitness &&
     (legacyWitness.secretId !== row.secretId ||

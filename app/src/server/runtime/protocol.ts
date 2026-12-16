@@ -118,6 +118,7 @@ export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
 
+export const PINNED_PUBLICATION_CAPABILITY = "pinned-publication-v1";
 export const REPOSITORY_BOUND_HOOKS_CAPABILITY = "repository-bound-hooks-v1" as const;
 
 /** Feature availability varies by runtime host. */
@@ -849,6 +850,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .strict(),
   z.strictObject({
     type: z.literal("verifyGitPatRepository"),
+    cutoverExpiry: z.literal(true).optional(),
     bot: z
       .strictObject({
         userId: forgeWireIdSchema,
@@ -937,6 +939,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   createPullRequestInputSchema
     .extend({
       type: z.literal("createPullRequest"),
+      expectedHeadSha: z
+        .string()
+        .regex(/^[0-9a-f]{40,64}$/i)
+        .optional(),
       expectedRepositoryId: forgeWireIdSchema,
       body: createPullRequestInputSchema.shape.body.unwrap().nullish(),
     })
@@ -992,6 +998,8 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("readCommitChecks"),
+      verifyEmptyCommit: z.literal(true).optional(),
+      expectedPullRequestId: forgeWireIdSchema.optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),
@@ -1031,6 +1039,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("gitlabBotCoverage"),
+      cutoverPagination: z.literal(true).optional(),
       includeEvidence: z.literal(true).optional(),
       userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
     })
@@ -1051,6 +1060,12 @@ export type ProviderOperation = z.infer<typeof providerOperationSchema>;
 export const HOOK_CALLBACK_MISMATCH = "HOOK_CALLBACK_MISMATCH" as const;
 
 /** Shared by runtime preference and the last physical-socket check. */
+export function pinnedPushCapability(command: RuntimeCommandBody) {
+  return (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned
+    ? "pinned_push_v1"
+    : undefined;
+}
+
 export function repositoryHookCapability(op: ProviderOperation) {
   if (
     (op.type === "registerWebhook" ||
@@ -1064,8 +1079,10 @@ export function repositoryHookCapability(op: ProviderOperation) {
   return undefined;
 }
 
+export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
   const hook = repositoryHookCapability(op);
   if (hook) return hook;
   if (op.type === "checkBranch" || op.type === "pushBranch") {
@@ -1120,6 +1137,7 @@ export const providerOpErrorSchema = z
       "not_found",
       "unauthorized",
       "forbidden",
+      "create_refused",
       "merge_refused",
       "merge_raced",
       "merge_target_changed",
@@ -1195,6 +1213,12 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
+      /** Bound GitLab MR only: null proves that the MR has no head pipeline. */
+      mrPipelineId: z
+        .string()
+        .regex(/^[1-9]\d*$/)
+        .nullable()
+        .optional(),
       items: z.array(
         z
           .object({
@@ -1350,6 +1374,7 @@ const providerOperationValueSchemas = {
         "unverified",
         "transient",
       ]),
+      cutoverExpiresAt: z.iso.datetime().nullable().optional(),
       repositoryObservation: repositoryObservationSchema.optional(),
     }),
     z.strictObject({
@@ -1447,6 +1472,7 @@ const providerOperationValueSchemas = {
     .strict(),
   gitlabBotCoverage: z.union([
     z.strictObject({
+      paginationComplete: z.literal(true).optional(),
       writeEvidence: z
         .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
         .optional(),
@@ -1468,10 +1494,13 @@ const providerOperationValueSchemas = {
         .max(2000),
       repositoryObservations: botRepositoryObservationsSchema.optional(),
     }),
-    z.strictObject({
-      denied: z.enum(["unverified", "transient"]),
-      repositoryObservations: botRepositoryObservationsSchema.min(1),
-    }),
+    z
+      .strictObject({
+        denied: z.enum(["unverified", "transient"]),
+        observationsAccounted: z.literal(true).optional(),
+        repositoryObservations: botRepositoryObservationsSchema,
+      })
+      .refine((reply) => reply.observationsAccounted ?? reply.repositoryObservations.length > 0),
   ]),
   gitlabBotProjects: z
     .object({
@@ -1773,6 +1802,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("RenewGitPushCredential"),
+      pinned: z.literal(true).optional(),
       pushId: gitPushIdSchema,
       renewalId: z.uuid(),
       ...verifiedGitRepositoryFields,
@@ -1788,6 +1818,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ProviderOp"),
+      pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
       token: sealedEnvelopeSchema,
@@ -1918,6 +1949,13 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("GitPush"),
+      pinned: z
+        .strictObject({
+          ...exactTaskExecutionFields,
+          worktreePath: pathStringSchema,
+          sourceSha: remoteHeadShaSchema.optional(),
+        })
+        .optional(),
       credentialExpiresAt: z.iso.datetime({ offset: true }).nullable(),
       agentId: wireAgentIdSchema,
       ...verifiedGitRepositoryFields,

@@ -1,4 +1,4 @@
-import { REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtime/dispatch-policy";
+import { pinnedSocketPolicy, REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtime/dispatch-policy";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import "@/server/db/unsent-dispatch-contention";
 import { errorNames, errorPrototypes, registerRuntimePolicyError } from "./runtime-policy-errors";
@@ -39,6 +39,7 @@ const presenceSchema = z.object({
   activeConnectionSeq: z.number().int().nonnegative(),
   capabilities: z.array(z.string()),
   ready: z.boolean(),
+  maintenanceRun: z.uuid().optional(),
 });
 const requestSchema = z.object({
   session: presenceSchema,
@@ -140,7 +141,8 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
                 s.connectionId === session.connectionId &&
                 s.activeConnectionSeq === session.activeConnectionSeq,
             );
-          if (!localSession) throw new SessionSupersededError("Runtime relay session changed");
+          if (!localSession || session.maintenanceRun !== localSession.maintenanceRun)
+            throw new SessionSupersededError("Runtime relay session changed");
           const missingCapabilities = request.requiredCapabilities.filter(
             (capability) => !localSession.capabilities.includes(capability),
           );
@@ -165,6 +167,7 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
               "Repository-bound hooks require a remote hook owner",
             );
 
+          pinnedSocketPolicy(message.command, fence, !!request.before);
           const before = request.before;
           if (before) validateDispatchPolicy(before);
           if (fence) validateDispatchPolicy(fence);
@@ -182,9 +185,12 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
                   }
                 : undefined,
               dispatchFence: fence
-                ? async (dispatch) => {
-                    await executeDispatchPolicy(context, fence, dispatch);
-                  }
+                ? Object.assign(
+                    async (dispatch: () => void) => {
+                      await executeDispatchPolicy(context, fence, dispatch);
+                    },
+                    { policy: fence },
+                  )
                 : async (dispatch) => {
                     const sent = await authority.runFenced(this.db, () => {
                       dispatch();
@@ -303,7 +309,9 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
     const deadline = Date.now() + request.timeoutMs;
     const route = this.leases.get(request.runtimeId);
     if (!route || route.owner === this.transport.id || !this.transport.isReady)
-      throw new CommandNotDispatchedError("Runtime replica unavailable");
+      throw new CommandNotDispatchedError("Runtime replica unavailable", {
+        sessionUnavailable: true,
+      });
     const expected = request.authority;
     if (
       expected &&
@@ -346,7 +354,9 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
       return response.ack;
     } catch (error) {
       if (error instanceof ReplicaUnavailableError)
-        throw new CommandNotDispatchedError("Runtime replica transport unavailable");
+        throw new CommandNotDispatchedError("Runtime replica transport unavailable", {
+          sessionUnavailable: true,
+        });
       if (error instanceof ReplicaReplyLostError || error instanceof ReplicaRemoteError)
         throw new CommandAckLostError({
           runtimeId: request.runtimeId,

@@ -10,7 +10,9 @@ import { accountGitPatRouter } from "@/server/trpc/routers/account-git-pat";
 import { accountGitlabBotRouter } from "@/server/trpc/routers/account-gitlab-bot";
 import { accountGitlabInstanceRouter } from "@/server/trpc/routers/account-gitlab-instance";
 import { loopRouter } from "@/server/trpc/routers/loop";
-import { router } from "@/server/trpc/init";
+import { TRPCError } from "@trpc/server";
+import { observerAction, runObserverAction } from "@/server/git/observer-scan";
+import { protectedProcedure, router } from "@/server/trpc/init";
 import { accountRouter } from "@/server/trpc/routers/account";
 import { notificationsRouter } from "@/server/trpc/routers/notifications";
 import { pushSubscriptionsRouter } from "@/server/trpc/routers/push-subscriptions";
@@ -79,6 +81,17 @@ const served = {
   accountGithubApp: accountGithubAppRouter,
   accountGitlabBot: accountGitlabBotRouter,
   accountGitPat: accountGitPatRouter,
+  reconcileObserver: protectedProcedure.input(observerAction).mutation(async ({ ctx, input }) => {
+    try {
+      return await runObserverAction(ctx.db, ctx.session.user.id, input);
+    } catch {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message:
+          "Observer blocked: check activation, account admin, run, receipt and frozen inventory.",
+      });
+    }
+  }),
   accountGitlabInstance: accountGitlabInstanceRouter,
   projectTransfer: projectTransferRouter,
   role: roleRouter,

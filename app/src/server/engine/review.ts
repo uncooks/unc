@@ -613,7 +613,7 @@ export async function handleTaskQuiescence(
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    if (goalProject && hasRepo(goalProject)) {
+    if (goalProject && (task.remoteId !== null || hasRepo(goalProject))) {
       await pushCoordinatorIfDirty(db, taskId).catch(
         absorbQuiescenceError(options, `goal branch push task ${taskId}`),
       );

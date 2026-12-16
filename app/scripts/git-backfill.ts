@@ -18,7 +18,11 @@ async function main() {
       return await offlineBackfill(db, input, { mode, baseline });
     if (mode === "verify" && baseline && ack === undefined)
       return await offlineBackfill(db, input, { mode, baseline });
-    if (mode === "apply" && baseline && ack === "--fenced-and-cutover-ready")
+    if (
+      (mode === "apply" || mode === "adopt-forge") &&
+      baseline &&
+      ack === "--fenced-and-cutover-ready"
+    )
       return await offlineBackfill(db, input, { mode, baseline, cutoverReady: true });
     throw new Error();
   } finally {

@@ -1,6 +1,7 @@
-import { vi, type Mock } from "vitest";
+import { expect, vi, type Mock } from "vitest";
 import {
   RUNTIME_PROTOCOL_VERSION,
+  controlPlaneToRuntimeMessageSchema,
   serializeControlPlaneMessage,
   type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
@@ -311,4 +312,40 @@ export async function acceptCommandWithAck(
 ): Promise<CommandAckMessage> {
   await runSendBoundary(args);
   return ACCEPTED_ACK;
+}
+
+/** Compare the wire envelope to durable request evidence, excluding the server-only probe. */
+export function expectFrozenPush(
+  frame: ControlPlaneToRuntimeMessage | undefined,
+  row: Pick<import("@/server/engine/git-push-requests").GitPushRequestRow, "id" | "command">,
+) {
+  if (!row.command) throw new Error("Missing frozen command");
+  const command = { ...row.command };
+  delete command.probeAuthority;
+  expect(frame).toEqual({
+    v: RUNTIME_PROTOCOL_VERSION,
+    kind: "command",
+    commandId: row.id,
+    command,
+  });
+}
+
+/** Observe ws.send on the installed session and lose the ACK after the write. */
+export async function capturePushWithoutAck(runtimeId: string) {
+  const { stubRuntimeSocketForTests, rejectPendingCommandsForRuntime } =
+    await import("@/server/runtime/connection");
+  const socket = stubRuntimeSocketForTests(runtimeId);
+  if (!socket) throw new Error("Missing runtime socket");
+  const frames: ControlPlaneToRuntimeMessage[] = [];
+  vi.spyOn(socket, "send").mockImplementation((data) => {
+    if (typeof data !== "string") throw new Error("Expected text frame");
+    frames.push(controlPlaneToRuntimeMessageSchema.parse(JSON.parse(data)));
+    queueMicrotask(() => {
+      rejectPendingCommandsForRuntime(runtimeId);
+    });
+  });
+  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
+    "@/server/runtime/commands",
+  );
+  return { frames, send: actual.sendRuntimeCommand };
 }

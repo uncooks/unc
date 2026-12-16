@@ -783,6 +783,7 @@ describe("runtime command dispatch", () => {
       capable = await connect(port, runtimeId, apiKey, [
         MCP_STDIO_CAPABILITY,
         "repository-bound-reads-v1",
+        "gitlab-ci-proof-v2",
       ]);
       replacement = await connect(port, runtimeId, apiKey, []);
       const received: ControlPlaneToRuntimeMessage["command"][] = [];
@@ -827,10 +828,113 @@ describe("runtime command dispatch", () => {
         name: "CommandNotDispatchedError",
         missingCapabilities: ["repository-bound-reads-v1"],
       });
+      await expect(
+        sendRuntimeCommand(runtimeId, {
+          type: "ProviderOp",
+          provider: "gitlab",
+          repoUrl: "https://gitlab.example/o/r",
+          token: envelope,
+          authScheme: "gitlab_private_token",
+          deadlineMs: 10000,
+          op: {
+            type: "readCommitChecks",
+            expectedRepositoryId: "7",
+            sha: "b".repeat(40),
+            verifyEmptyCommit: true,
+          },
+          resultFeatures: ["missing_commit"],
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["gitlab-ci-proof-v2"],
+      });
       expect(received).toEqual([]);
     } finally {
       capable?.close();
       replacement?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("derives pinned push requirements from the command on the physical socket owner", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { runtimeId, apiKey } = await createTestRuntime(db, {
+        accountId: crypto.randomUUID(),
+      });
+      const received: ControlPlaneToRuntimeMessage["command"][] = [];
+      const attachAck = (ws: WebSocket) => {
+        ws.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (!parsed.success) return;
+          received.push(parsed.data.command);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: parsed.data.commandId,
+              accepted: true,
+              result: { ok: true, value: null },
+            }),
+          );
+        });
+      };
+
+      const common = {
+        repoUrl: "https://github.com/o/r",
+        verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+        gitToken: TEST_SEALED_ENVELOPE,
+        authScheme: "github_token",
+        pushId: "push:1",
+        credentialExpiresAt: null,
+      } as const;
+      const scalar = {
+        ...common,
+        type: "GitPush",
+        agentId: "42",
+        branch: "feature",
+        prePushHookTimeoutSecs: 60,
+      } as const;
+      const start = {
+        ...scalar,
+        pinned: {
+          taskId: "t",
+          worktreePath: "/worktrees/42",
+          expectedExecutionGeneration: 1,
+          expectedSpawnIncarnationId: crypto.randomUUID(),
+        },
+      } as const;
+      const renewal = {
+        ...common,
+        type: "RenewGitPushCredential",
+        renewalId: crypto.randomUUID(),
+        pinned: true,
+      } as const;
+      const viaRelayOwner = (command: typeof start | typeof renewal) =>
+        sendCommandWithAckLocal(
+          runtimeId,
+          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: newWireCommandId(), command },
+          5_000,
+          [],
+        );
+      attachAck(await connect(port, runtimeId, apiKey, ["pinned_push_v1"]));
+      await sendRuntimeCommand(runtimeId, start, 5000);
+      attachAck(await connect(port, runtimeId, apiKey, []));
+      for (const command of [start, renewal]) {
+        const missing = {
+          name: "CommandNotDispatchedError",
+          missingCapabilities: ["pinned_push_v1"],
+        };
+        await expect(sendRuntimeCommand(runtimeId, command, 5000)).rejects.toMatchObject(missing);
+        await expect(viaRelayOwner(command)).rejects.toMatchObject(missing);
+      }
+      await sendRuntimeCommand(runtimeId, scalar, 5000);
+      attachAck(await connect(port, runtimeId, apiKey, ["pinned_push_v1"]));
+      await viaRelayOwner(renewal);
+      expect(received).toEqual([start, scalar, renewal]);
+    } finally {
       await close();
       await destroyTestDatabase(pglite);
     }

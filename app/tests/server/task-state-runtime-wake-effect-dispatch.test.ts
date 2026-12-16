@@ -1,4 +1,4 @@
-import { accountIntegrations, projects } from "@/server/db/schema";
+import { accountIntegrations, projectGitRemotes, projects } from "@/server/db/schema";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
@@ -593,7 +593,13 @@ describe("runtime_wake SpawnAgent dispatch", () => {
               .set({ baseBranch: "release" })
               .where(eq(tasks.id, fixture.taskId));
           } else {
-            await db.transaction((tx) => setDefaultProjectRemote(tx, other));
+            await db.transaction(async (tx) => {
+              await setDefaultProjectRemote(tx, other);
+              await tx
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "stable/v2" })
+                .where(eq(projectGitRemotes.id, pinned.id));
+            });
           }
         });
         await runEffectSweep(db, { effectIds: [fixture.effect.id], afterRuntimeDispatchMarked });
@@ -615,7 +621,11 @@ describe("runtime_wake SpawnAgent dispatch", () => {
         const command = runtimeMocks.sendCommandWithAck.mock.calls[0]?.[1].command;
         expect(command).toMatchObject({
           type: "SpawnAgent",
-          gitConfig: { repoUrl: pinned.repoUrl, verifiedOwner: owner },
+          gitConfig: {
+            repoUrl: pinned.repoUrl,
+            verifiedOwner: owner,
+            worktree: { parentBranch: "main" },
+          },
         });
         if (command?.type !== "SpawnAgent") throw new Error("Expected SpawnAgent");
         expect(command.gitConfig).not.toHaveProperty("remoteCredential");

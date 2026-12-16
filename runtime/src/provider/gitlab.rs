@@ -429,6 +429,111 @@ async fn tree_page(
         .collect::<Result<Vec<_>>>()?;
     Ok((files, next, total))
 }
+/// Ask for the first page of the remaining IDs. Advancing offsets can skip
+/// continuously visible projects when earlier memberships disappear.
+async fn held_listing(
+    t: &Transport,
+    path: &str,
+    query: &[(&str, &str)],
+    cap: usize,
+    mut observations: Option<&mut BotObservations>,
+) -> Result<Vec<Value>> {
+    let bad = || ProviderError::invalid("incomplete GitLab cutover inventory");
+    let mut out = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut paths = std::collections::HashSet::new();
+    let mut total = None;
+    let projects = path == "/projects";
+    let mut high = 0u64;
+    for _ in 0..MAX_PAGES {
+        let mut params = query.to_vec();
+        params.push(("page", "1"));
+        if projects {
+            if let Some(after) = ids.last() {
+                params.push(("id_after", after.as_str()));
+            }
+        } else {
+            for id in &ids {
+                params.push(("skip_groups[]", id.as_str()));
+            }
+        }
+        // Only a project page can hide a repository observation. Failures
+        // during token and group prerequisites have no such outstanding read.
+        if let Some(scan) = observations.as_deref_mut() {
+            scan.pending_page = true;
+        }
+        let reply = t.inventory_page(path, &params).await?;
+        if reply.status.as_u16() != 200 {
+            if reply.status.is_client_error() || reply.status.is_server_error() {
+                if let Some(scan) = observations.as_deref_mut() {
+                    scan.pending_page = false;
+                }
+            }
+            reply.check()?;
+            return Err(bad());
+        }
+        let headers = reply.headers.clone();
+        let data = reply.json()?;
+        let rows = array(&data)?;
+        if let Some(scan) = observations.as_deref_mut() {
+            for row in rows {
+                scan.observe(t, row)?;
+                // Missing classification is not evidence of indirect access.
+                if !row["permissions"]
+                    .get("project_access")
+                    .is_some_and(|access| {
+                        access.is_null() || matches!(access["access_level"].as_u64(), Some(1..=100))
+                    })
+                {
+                    scan.incomplete = true;
+                }
+            }
+            scan.pending_page = false;
+            if scan.incomplete {
+                return Err(bad());
+            }
+        }
+        let header = |key: &str| {
+            let mut values = headers.get_all(key).iter();
+            let first = values.next().ok_or_else(bad)?.to_str().map_err(|_| bad())?;
+            if values.next().is_some() {
+                return Err(bad());
+            }
+            Ok(first)
+        };
+        let remaining = header("x-total")?.parse::<usize>().map_err(|_| bad())?;
+        if remaining > cap - out.len()
+            || *total.get_or_insert(remaining) != out.len() + remaining
+            || rows.len() != remaining.min(100)
+            || header("x-page")? != "1"
+            || header("x-next-page")? != if remaining > 100 { "2" } else { "" }
+        {
+            return Err(bad());
+        }
+        for row in rows {
+            let key = row["id"].as_u64().filter(|n| *n > high).ok_or_else(bad)?;
+            let route = string(
+                row,
+                if projects {
+                    "path_with_namespace"
+                } else {
+                    "full_path"
+                },
+            )?;
+            if route.is_empty() || !paths.insert(route.to_owned()) {
+                return Err(bad());
+            }
+            high = key;
+            ids.push(key.to_string());
+            out.push(row.clone());
+        }
+        if remaining <= 100 {
+            return Ok(out);
+        }
+    }
+    Err(bad())
+}
+
 /// Root-path listing with GitLab offset pagination, refusing more than `cap` rows.
 async fn root_listing(
     t: &Transport,
@@ -436,8 +541,12 @@ async fn root_listing(
     query: &[(&str, &str)],
     cap: usize,
     over_cap: &str,
-    mut observe: impl FnMut(&Value) -> Result<()>,
+    strict: bool,
+    mut observations: Option<&mut BotObservations>,
 ) -> Result<Vec<Value>> {
+    if strict {
+        return held_listing(t, path, query, cap, observations).await;
+    }
     let mut page = 1;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -461,7 +570,9 @@ async fn root_listing(
             if out.len() == cap {
                 return Err(ProviderError::invalid(over_cap));
             }
-            observe(entry)?;
+            if let Some(scan) = observations.as_deref_mut() {
+                scan.observe(t, entry)?;
+            }
             out.push(entry.clone());
         }
         let Some(next) = next? else { return Ok(out) };
@@ -510,6 +621,7 @@ struct BotObservations {
     entries: Vec<Value>,
     bytes: usize,
     incomplete: bool,
+    pending_page: bool,
 }
 
 impl BotObservations {
@@ -518,6 +630,7 @@ impl BotObservations {
             entries: Vec::new(),
             bytes: 2,
             incomplete: false,
+            pending_page: false,
         }
     }
 
@@ -545,10 +658,20 @@ impl BotObservations {
     }
 }
 
-async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
+async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool, strict: bool) -> Result<Value> {
     let mut observations = BotObservations::new();
-    let result = collect_bot_coverage(t, user_id, evidence, &mut observations).await;
-    if observations.entries.is_empty() {
+    if strict && !evidence {
+        return Err(ProviderError::invalid("missing coverage evidence"));
+    }
+    let mut result = collect_bot_coverage(t, user_id, evidence, strict, &mut observations).await;
+    if strict {
+        if let Ok(value) = &mut result {
+            value["paginationComplete"] = json!(true);
+        }
+    }
+    let accounted =
+        strict && result.is_err() && !observations.pending_page && !observations.incomplete;
+    if observations.entries.is_empty() && !accounted {
         return result;
     }
     let mut value = result.unwrap_or_else(|error| {
@@ -558,6 +681,9 @@ async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Va
         };
         denial.value()
     });
+    if accounted {
+        value["observationsAccounted"] = json!(true);
+    }
     value["repositoryObservations"] = json!(observations.entries);
     Ok(value)
 }
@@ -566,6 +692,7 @@ async fn collect_bot_coverage(
     t: &Transport,
     user_id: &str,
     evidence: bool,
+    strict: bool,
     observations: &mut BotObservations,
 ) -> Result<Value> {
     let user = numeric(user_id)?;
@@ -593,7 +720,8 @@ async fn collect_bot_coverage(
         ],
         2000,
         "the bot can see more than 2000 groups",
-        |_| Ok(()),
+        strict,
+        None,
     )
     .await?;
     let groups = groups
@@ -642,13 +770,8 @@ async fn collect_bot_coverage(
         ],
         BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
-        |project| {
-            if evidence {
-                observations.observe(t, project)
-            } else {
-                Ok(())
-            }
-        },
+        strict,
+        evidence.then_some(&mut *observations),
     )
     .await?;
     if observations.incomplete {
@@ -853,7 +976,16 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         GitlabBotCoverage {
             user_id,
             include_evidence,
-        } => bot_coverage(t, &user_id, include_evidence == Some(true)).await,
+            cutover_pagination,
+        } => {
+            bot_coverage(
+                t,
+                &user_id,
+                include_evidence == Some(true),
+                cutover_pagination == Some(true),
+            )
+            .await
+        }
         GitlabBotProjects {
             coverage,
             cursor,
@@ -955,6 +1087,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
+            ..
         } => {
             let mut observed = None;
             let result = super::pat::gitlab(
@@ -1250,12 +1383,24 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(out))
         }
         CreatePullRequest {
+            expected_head_sha,
             expected_repository_id: _,
             head_branch,
             base_branch,
             title,
             body,
         } => {
+            if let Some(expected) = expected_head_sha {
+                let branch = t
+                    .get(
+                        &format!("/repository/branches/{}", segment(&head_branch)?),
+                        &[],
+                    )
+                    .await?;
+                if branch["name"] != head_branch || branch["commit"]["id"] != expected {
+                    return Err(ProviderError::invalid("Pull request head changed"));
+                }
+            }
             let mut payload =
                 json!({"source_branch":head_branch,"target_branch":base_branch,"title":title});
             if let Some(body) = body {
@@ -1367,10 +1512,21 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             Ok(json!(items.iter().map(|i|json!({"number":i["iid"],"targetBranch":i["target_branch"],"mergeStatus":merge_status(i)})).collect::<Vec<_>>()))
         }
         ReadCommitChecks {
+            verify_empty_commit,
+            expected_pull_request_id,
             sha,
             pull_request_number,
             ..
-        } => super::commit_checks::read(t, &sha, pull_request_number).await,
+        } => {
+            super::commit_checks::read(
+                t,
+                &sha,
+                pull_request_number,
+                verify_empty_commit == Some(true),
+                expected_pull_request_id.as_deref(),
+            )
+            .await
+        }
         ListCiJobArtifacts { id, .. } => super::artifacts::list(t, &id).await,
         UploadCiArtifacts {
             id,

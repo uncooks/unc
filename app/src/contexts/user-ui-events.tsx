@@ -54,6 +54,10 @@ import { useTaskEntityCache } from "@/contexts/task-entity-cache";
 import { useApplyTaskEntityFrame } from "@/hooks/use-apply-task-entity-frame";
 import { existingTaskSliceFreshness, getTaskSliceFreshness } from "@/lib/task-slice-freshness";
 import { taskEntitySchema } from "@/lib/task-state/entity";
+import {
+  cancelAllHistoricalBranchOpens,
+  cancelHistoricalBranchOpensForProject,
+} from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
 
@@ -1000,6 +1004,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
         case "projectListChanged":
+          cancelAllHistoricalBranchOpens();
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();
@@ -1127,6 +1132,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
+          cancelHistoricalBranchOpensForProject(signal.projectId);
           void trackResourceRead(observeClientWork(invalidateListedProjectDoneReads(queryClient)));
           setLatestProjectChange({ projectId: signal.projectId, slug: signal.slug });
           pendingRef.current.projectProjects.add(signal.projectId);

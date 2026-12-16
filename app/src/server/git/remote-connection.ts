@@ -106,7 +106,7 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
-  recovery = false,
+  allowLogicalHttp = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -162,7 +162,7 @@ async function readRows(
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${recovery ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
@@ -333,6 +333,10 @@ function earliest(a: string | null, b: string | null) {
   return b === null || Date.parse(a) <= Date.parse(b) ? a : b;
 }
 
+function allowsLogicalHttp(purpose: RemoteAnchor["purpose"]) {
+  return purpose === "recovery" || purpose === "publication" || purpose === "held_signing";
+}
+
 function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   const first = rows[0];
   if (!first) return null;
@@ -359,7 +363,10 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
   // only for the actual HTTPS endpoint, preserving even an explicit :80.
   const legacy =
-    purpose === "recovery" && remoteId && provider === "gitlab" && savedUrl.startsWith("http://");
+    allowsLogicalHttp(purpose) &&
+    remoteId &&
+    provider === "gitlab" &&
+    savedUrl.startsWith("http://");
   const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
   if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
@@ -437,7 +444,7 @@ async function resolve(
     requests,
     withDefaultRules,
     undefined,
-    purpose === "recovery",
+    allowsLogicalHttp(purpose),
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -530,6 +537,22 @@ export async function requireRemoteSelection(
   return { ...result.selection, nowMs: result.nowMs };
 }
 
+/** Offline inventory derivation only; this read does not authorize live work. */
+export async function readBackfillAutomationAnchor(
+  tx: Tx,
+  ref: RemoteRef,
+  verifiedAt: string,
+): Promise<RemoteAnchor | null> {
+  const nowMs = Date.parse(verifiedAt);
+  const rows = await readRows(tx, [ref], false);
+  return (
+    decide(
+      rows.map((row) => ({ ...row, nowMs })),
+      "automation",
+    )?.selection?.anchor ?? null
+  );
+}
+
 /** Native delivery forbids creating or modifying a direct GitHub hook. */
 export async function remoteHasAppDelivery(db: AppDbOrTx, ref: RemoteRef) {
   const [result] = await resolve(db, [ref], "automation");
@@ -597,8 +620,12 @@ export async function frozenRemoteHookSelection(
 }
 
 /** An absent API credential is distinct from an absent target or ambiguous authority. */
-export async function remoteBranchRuleSelection(db: AppDbOrTx, ref: RemoteRef) {
-  const [result] = await resolve(db, [ref], "automation");
+export async function remoteBranchRuleSelection(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+  purpose: "automation" | "held_signing" = "automation",
+) {
+  const [result] = await resolve(db, [ref], purpose);
   if (!result?.target.forgeRepoId || !result.target.defaultBranch) throw new CoverageChangedError();
   return {
     forgeRepoId: result.target.forgeRepoId,
@@ -631,6 +658,17 @@ export async function currentRemoteSelection(
 
 // Account UPDATE excludes FK inserts. A refresh can own any integration and need
 // the account FK for its event; never wait on those rows while holding the account.
+const coverageLocks = new WeakMap<Tx, Set<string>>();
+
+export function hasRemoteCoverageHeld(tx: Tx, accountId: string): boolean {
+  return coverageLocks.get(tx)?.has(accountId) === true;
+}
+
+/** A composed caller can reuse the complete coverage prefix on this exact transaction. */
+export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
+  if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
+}
+
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
@@ -652,6 +690,9 @@ export async function lockRemoteCoverage(
   await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
  AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
   await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  const held = coverageLocks.get(tx) ?? new Set<string>();
+  held.add(accountId);
+  coverageLocks.set(tx, held);
   return account;
 }
 

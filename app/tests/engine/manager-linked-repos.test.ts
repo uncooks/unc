@@ -1,3 +1,5 @@
+import { fakeStoredGithubApp } from "../helpers/fake-github-app";
+import { saveStableBranch } from "../helpers/remote-branch-edit";
 import {
   insertProjectRemote,
   retireProjectRemote,
@@ -52,6 +54,7 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { ulid } from "ulid";
 import {
   accountIntegrations,
+  instanceSettings,
   agents,
   members,
   projectLinks,
@@ -887,7 +890,12 @@ describe("the manager spawn", () => {
   });
 });
 
-async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = false) {
+async function convertLinkedFixture(
+  db: TestDb,
+  fixture: Scaffold,
+  shared = false,
+  branch = "frozen-main",
+) {
   vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
   const be = fixture.linkedIds.be;
   if (!be) throw new Error("Linked project missing");
@@ -919,7 +927,7 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = fals
         forgeRepoId: route.verifiedOwner.repositoryId,
       }),
     );
-  const original = await attach(old, "origin", "frozen-main");
+  const original = await attach(old, "origin", branch);
   const alternate = await attach(next, "alternate", "another-main");
   if (shared) await attach(old, "origin", "frozen-release", fixture.linkedIds.fe ?? "");
   const install = async (label: string, externalId: string) => {
@@ -1207,6 +1215,7 @@ describe("manager start on an idle runtime", () => {
     "legacy_cutover_renamed_after_mark",
     "legacy_cutover_witness_drift",
     "switched_default",
+    "edited_branch",
     "revoked_after_mark",
     "retired_host",
     "host_attached_after_mark",
@@ -1222,7 +1231,11 @@ describe("manager start on an idle runtime", () => {
         const shared =
           variant === "legacy_cutover_shared_repo" || variant === "legacy_cutover_ambiguous_expiry";
         const opaqueSuccessor = variant === "legacy_reissue_cleanup_busy";
-        const reissuing = variant === "legacy_cutover_reissue_cleanup_busy" || opaqueSuccessor;
+        const editBranch = variant === "edited_branch" || variant === "revoked_after_mark";
+        const reissuing =
+          variant === "legacy_cutover_reissue_cleanup_busy" ||
+          opaqueSuccessor ||
+          variant === "edited_branch";
         const cleanupBusy =
           variant === "legacy_cutover_cleanup_busy" || variant === "legacy_cleanup_busy";
         if (migrating) {
@@ -1253,10 +1266,10 @@ describe("manager start on an idle runtime", () => {
         }
         let converted =
           variant === "switched_default" ||
-          variant === "revoked_after_mark" ||
+          editBranch ||
           variant === "retired_host" ||
           variant === "host_attached_after_mark"
-            ? await convertLinkedFixture(db, s)
+            ? await convertLinkedFixture(db, s, false, editBranch ? "main" : undefined)
             : null;
         if (variant === "retired_host") {
           const remote = await attachHostRepo(db, s);
@@ -1366,7 +1379,29 @@ describe("manager start on an idle runtime", () => {
           if (reissuing || variant === "legacy_cutover_ambiguous_expiry")
             converted.fake.credentialLifetimeMs = 30_000;
         }
-        const wakeWinner = await converted?.switch();
+        if (editBranch && converted) {
+          expect(firstOwner.payload).toMatchObject({ firstStartLinkedRepos: converted.expected });
+          await db
+            .insert(instanceSettings)
+            .values({ key: "github_app", value: fakeStoredGithubApp(s.userId) });
+          await saveStableBranch(db, s.userId, converted.original);
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toMatchObject([
+            {
+              ...fixtureRoute("be"),
+              dirName: "be",
+              defaultBranch: "stable/v2",
+              credentialProjectId: s.linkedIds.be,
+            },
+          ]);
+          converted.fake.credentialLifetimeMs = 30_000;
+        }
+        const wakeWinner =
+          variant === "edited_branch" ? converted?.oldWinner : await converted?.switch();
         const rename = () =>
           db
             .update(projects)
@@ -1603,6 +1638,12 @@ describe("manager start on an idle runtime", () => {
             converted.fake.issued.map((issue) => [issue.integrationId, issue.forgeRepoId]),
           ).toEqual([
             ...(migrating ? [] : [[converted.oldWinner, "101"]]),
+            ...(editBranch
+              ? [
+                  [converted.oldWinner, "101"],
+                  [converted.oldWinner, "101"],
+                ]
+              : []),
             [wakeWinner, "101"],
             ...(shared || reissuing ? [[wakeWinner, "101"]] : []),
           ]);
