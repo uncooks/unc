@@ -1,3 +1,4 @@
+import { lockPinnedCiProjection } from "./ci-handoff";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
@@ -105,6 +106,22 @@ async function preflight(
   if (!sample) return null;
   await lockRemoteCoverage(tx, sample.accountId);
   const { owners, liveWitness } = await lockedCiOwners(tx, sample);
+  const publish = await lockPinnedCiProjection(tx, [sample]);
+  const result = await schedule(tx, sample, owners, liveWitness, rearmOnly, now, refresh);
+  await publish();
+  return result;
+}
+
+async function schedule(
+  tx: Tx,
+  sample: ForgeCiHeadState,
+  owners: PinnedOwner[],
+  liveWitness: boolean,
+  rearmOnly: boolean,
+  now: Date | undefined,
+  refresh: boolean,
+) {
+  const { id } = sample;
   const [row] = await tx
     .select()
     .from(heads)
@@ -285,6 +302,8 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
 }
 
 async function complete(tx: Tx, { row }: Claim, outcome: DueWorkOutcome) {
+  await lockRemoteCoverage(tx, row.accountId);
+  const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
   if (!current || current.claimToken !== row.claimToken) return;
   const now = await dueWorkTime(tx);
@@ -304,10 +323,12 @@ async function complete(tx: Tx, { row }: Claim, outcome: DueWorkOutcome) {
       claimUntil: null,
       ...(!current.dueAt && !current.runtimeUnplaceableSince ? { dueAt: now } : {}),
     });
+    await publish();
     return;
   }
   await completeDueRow(tx, { ...forgeCiColumns, id: row.id, token: row.claimToken ?? "", outcome });
   if (current.runtimeUnplaceableSince) await update(tx, row.id, { dueAt: null });
+  await publish();
 }
 
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */

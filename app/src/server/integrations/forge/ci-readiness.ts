@@ -1,4 +1,10 @@
-import { coversPinnedMr, lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  currentMrCoverage,
+  coversPinnedMr,
+  lockedCiTask,
+  pinnedSource,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -59,13 +65,15 @@ async function coveredCi(
       ),
     )
     .for("share");
-  if (!head || head.coveredDemandRevision !== head.demandRevision) return false;
+  if (!head) return false;
   if (mr && !coversPinnedMr(head, mr)) return false;
-  const status = mr
+  const witness = mr
     ? head.prWitnesses.find(
         (w) => w.prNumber === mr.prNumber && w.coveredMrId === mr.refData.providerId,
-      )?.status
-    : head.inventoryStatus;
+      )
+    : undefined;
+  if (!currentMrCoverage(head, witness)) return false;
+  const status = mr ? witness?.status : head.inventoryStatus;
   return (
     status === "passed" ||
     (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)

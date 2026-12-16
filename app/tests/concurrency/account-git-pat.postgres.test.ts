@@ -3486,6 +3486,176 @@ describePostgres("account Git PAT authority races", () => {
       if (merge_conflict === "false") expect(await a.ready()).toBe(true);
     },
   );
+  type Fixture = Awaited<ReturnType<typeof pinnedFixture>>;
+  async function watchCi(f: Fixture) {
+    const { observeCiView } = await import("../helpers/forge-state");
+    return observeCiView(f.db, f.taskId, f.projectId, accountId, actorUserId);
+  }
+  async function exactRefresh(f: Pick<Fixture, "db" | "projectId" | "read">) {
+    const { mergeCiHeadDemand } = await import("@/server/integrations/forge/ci-demand");
+    const { lockPinnedCiProjection } = await import("@/server/integrations/forge/ci-handoff");
+    const row = await f.read();
+    await f.db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, accountId);
+      const publish = await lockPinnedCiProjection(tx, [row]);
+      await mergeCiHeadDemand(
+        tx,
+        {
+          authority: row.authority,
+          sha: row.headSha,
+          projectIds: [f.projectId],
+          prNumber: 7,
+          signedRequestId: "501",
+          observation: true,
+          settled: true,
+        },
+        "pinned",
+      );
+      await publish();
+    });
+  }
+  const red = { gitlabCiScope: { status: "failure", failures: ["build"] } };
+  it("pinned CI publishes park, refresh and settlement to an open task", async () => {
+    const f = await pinnedFixture("gitlab", { unsupported: true });
+    await f.db
+      .update(artifacts)
+      .set({ refData: { ...f.data, ...red } })
+      .where(eq(artifacts.id, f.artifactId));
+    const view = await watchCi(f);
+    expect(view.initial?.ciOutcomeHandoff?.stage).toBe("preparing");
+    expect((await f.run()).dueAt).toBeNull();
+    expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+    await f.connect();
+    await f.job.refresh(f.id);
+    expect(view.frames.at(-1)).toMatchObject({
+      toVersion: (await view.fresh())?.version,
+      entity: { ciOutcomeHandoff: { stage: "preparing" } },
+    });
+    await f.run();
+    expect(view.frames.at(-1)).toMatchObject({
+      toVersion: (await view.fresh())?.version,
+      entity: { ciOutcomeHandoff: null },
+    });
+  });
+
+  it("pinned CI publishes settlement to a task without its own reader", async () => {
+    const a = await pinnedFixture("gitlab");
+    const b = await pinnedFixture("gitlab", { otherToken: true });
+    b.replies.push(pipeline(11, 11, "failure"));
+    await b.run();
+    const view = await watchCi(a);
+    await exactRefresh(a);
+    expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
+    await writer.query(
+      "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+      [a.baseline.integrationId],
+    );
+    b.replies.push(pipeline(12));
+    await b.run();
+    expect(await a.pr()).toMatchObject({ gitlabCiScope: { status: "failure" } });
+    expect(await b.pr()).toMatchObject({ gitlabCiScope: { status: "success" } });
+    expect(view.frames.at(-1)).toMatchObject({
+      toVersion: (await view.fresh())?.version,
+      entity: { ciOutcomeHandoff: null },
+    });
+  });
+
+  it.each(["no-reader", "moved", "missing", "missing-commit", "held", "common"] as const)(
+    "pinned CI scopes a running refresh across %s",
+    async (mode) => {
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+      const attempt = await b.attempt();
+      b.replies.push(pipeline(11, 11, "failure"), { ...empty, mrPipelineId: null });
+      await b.run();
+      expect(await attempt.ready()).toBe(true);
+      const view = await watchCi(a);
+      const peer = await watchCi(b);
+      await exactRefresh(a);
+      expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
+      expect(await attempt.ready()).toBe(true);
+      if (mode === "common") {
+        await a.demand();
+        expect(await attempt.ready()).toBe(false);
+        return;
+      }
+      if (mode === "no-reader")
+        await writer.query(
+          "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+          [b.baseline.integrationId],
+        );
+      if (mode === "moved") b.hooks.movedMr = 8;
+      if (mode === "missing") {
+        b.hooks.missingMr = 8;
+        b.replies.push(empty); // commit verification for the target 404
+      }
+      const c = await b.claim();
+      if (mode !== "no-reader") {
+        const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+        await reconcilePinnedCiDemand(b.db, b.taskId);
+        expect(await b.read()).toMatchObject({
+          demandRevision: c.row.demandRevision,
+          pendingAttempts: [],
+        });
+      }
+      expect(peer.frames).toEqual([]);
+      b.replies.push(
+        mode === "missing-commit"
+          ? { status: "missing_commit" }
+          : pipeline(mode === "held" ? 10 : 12),
+        { ...empty, mrPipelineId: null },
+      );
+      await b.job.complete(c, await b.job.run(c));
+      if (mode === "no-reader") {
+        expect((await b.read()).prWitnesses.find((w) => w.prNumber === 8)?.status).toBe("empty");
+        expect(peer.frames).toEqual([]);
+      } else expect(await attempt.ready()).toBe(mode === "held");
+      if (mode === "held") {
+        expect((await view.fresh())?.ciOutcomeHandoff?.stage).toBe("preparing");
+        expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
+        b.replies.push(pipeline(12), { ...empty, mrPipelineId: null });
+        await b.run();
+      }
+      expect((await view.fresh())?.ciOutcomeHandoff).toBeNull();
+    },
+  );
+
+  it("pinned CI delivers a covered peer once while the other MR is preparing", async () => {
+    const a = await pinnedFixture("gitlab");
+    const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    await b.activate("b1");
+    await b.attempt();
+    b.replies.push(
+      {
+        ...empty,
+        mrPipelineId: "11",
+        commonPipelineIds: [],
+        excludedTagPipelineIds: [],
+        items: [failedItem("11", "target")],
+      },
+      pipeline(12, 12, "failure", "peer"),
+    );
+    const { ci } = machine();
+    const c = await b.claim();
+    await ci.complete(c, await ci.run(c));
+    const delivery = (await b.read()).outcomeDeliveryId;
+    if (!delivery) throw Error("missing peer delivery");
+    const view = await watchCi(a);
+    await exactRefresh(a);
+    const held = await b.claim();
+    expect(view.frames.at(-1)?.entity?.ciOutcomeHandoff?.stage).toBe("preparing");
+    const { deliverMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+    expect(await deliverMachineCi(b.db, delivery)).toBe(1);
+    expect(await deliverMachineCi(b.db, delivery)).toBe(0);
+    expect(
+      (await b.db.select().from(pendingAgentInputs)).filter(
+        (r) => r.integrationDeliveryId === delivery,
+      ),
+    ).toHaveLength(1);
+    expect((await view.fresh())?.ciOutcomeHandoff?.stage).toBe("preparing");
+    await ci.complete(held, await ci.run(held));
+  });
+
   const failedItem = (id: string, name: string, pipelineId = id, kind = "pipeline") => ({
     kind,
     id,
@@ -10346,6 +10516,15 @@ describePostgres("account Git PAT authority races", () => {
               ]);
               expect(await ready()).toBe(true);
               if (!gh) {
+                const { observeCiView } = await import("../helpers/forge-state");
+                const linked = await observeCiView(db, taskId, projectId, accountId, actorUserId);
+                const [head] = await db.select().from(forgeCiHeadStates);
+                if (!head) throw Error("missing head");
+                await exactRefresh({ db, projectId, read: () => Promise.resolve(head) });
+                expect(await ready()).toBe(true);
+                expect(await pending()).toBe(false);
+                expect(linked.frames).toEqual([]);
+                expect((await linked.fresh())?.version).toBe(linked.initial?.version);
                 tagOnly = true;
                 await db.update(forgeCiHeadStates).set({
                   terminalDemand: true,

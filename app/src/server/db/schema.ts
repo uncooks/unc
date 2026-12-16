@@ -11673,6 +11673,12 @@ export const forgeCiHeadStates = pgTable(
           prNumber: number;
           pipelineSha: string | null;
           coveredMrId?: string;
+          /** Exact pinned demand on a shared GitLab SHA. Only valid at this revision. */
+          scope?: {
+            revision: number;
+            requestId: string;
+            state: "covered" | "outstanding" | "displaced";
+          };
           retainedMrPipelineId?: string;
           terminalHints?: { id: string | null; mr?: number }[];
           pipelineId?: string | null;

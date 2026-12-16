@@ -429,7 +429,7 @@ export async function collectCiInventory(
       if (mr) displaced.add(mr.number);
       continue;
     }
-    if (read.status === "missing_commit") return { inventory: read, byMr };
+    if (read.status === "missing_commit") return { inventory: read, byMr, displaced };
     if (read.status !== "ok") {
       unknown = true;
       continue;
@@ -477,7 +477,7 @@ export async function collectCiInventory(
           (job) => !read.items.some((i) => i.kind === "job" && i.id === job.jobId),
         )
       ) {
-        return { inventory: { status: "unknown" }, byMr: new Map() };
+        return { inventory: { status: "unknown" }, byMr: new Map(), displaced };
       }
     }
     // A standalone branch read is already the complete inventory. Keep
@@ -491,7 +491,7 @@ export async function collectCiInventory(
     }
     reads.push(read);
   }
-  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr };
+  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr, displaced };
   const items = new Map<string, InventoryRead["items"][number]>(),
     settlements = new Map<string, InventoryRead["settlements"][number]>(),
     failedJobs = new Map<string, InventoryRead["failedJobs"][number]>();
@@ -510,7 +510,7 @@ export async function collectCiInventory(
         ) &&
         hashTaskStatePayload(item) !== hashTaskStatePayload(prior)
       )
-        return { inventory: { status: "unknown" }, byMr: new Map() };
+        return { inventory: { status: "unknown" }, byMr: new Map(), displaced };
       items.set(key, item);
     }
     for (const settlement of read.settlements)

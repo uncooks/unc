@@ -223,6 +223,22 @@ export interface StructuralCiOwner {
   attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
 }
 
+type CoverageHead = typeof forgeCiHeadStates.$inferSelect;
+export function currentMrCoverage(
+  head: CoverageHead,
+  witness: CoverageHead["prWitnesses"][number] | undefined,
+) {
+  return (
+    head.coveredDemandRevision === head.demandRevision ||
+    (head.provider === "gitlab" &&
+      !!witness?.prNumber &&
+      !!witness.coveredMrId &&
+      witness.scope?.revision === head.demandRevision &&
+      witness.scope.state === "covered" &&
+      witness.scope.requestId === witness.coveredMrId)
+  );
+}
+
 /** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
 export function coversPinnedMr(
   head: Pick<typeof forgeCiHeadStates.$inferSelect, "prWitnesses">,

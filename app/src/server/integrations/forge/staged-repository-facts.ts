@@ -1,3 +1,4 @@
+import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
 import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
@@ -654,12 +655,22 @@ export async function recoverMachineFacts(db: AppDb) {
         }
         if (owner?.pin.remoteId === ref.remoteId) ready.push({ r, owner });
       }
+      const publish = await lockPinnedCiProjection(
+        tx,
+        [...new Set(ready.map(({ r }) => r.sha))].map((headSha) => ({
+          accountId: ref.accountId,
+          provider: ref.provider,
+          host: new URL(ref.origin).host,
+          forgeRepoId: ref.forgeRepoId,
+          headSha,
+        })),
+      );
       await handoffStagedForgeRepositoryFact(tx, ref, row.id, async ({ payload }) => {
         const ci = payload.kind === "state" && ref.provider === "gitlab" ? payload.ci : undefined;
         for (const { r, owner } of ready) {
           let live = !!r.pushId && r.pushId === owner.pushId;
-          let exactMr = false;
-          let witnessedMr: number | undefined;
+          let exactMr: string | undefined;
+          let witnessedMr: typeof r.pipelineBinding;
           for (const poll of r.requests) await armRequest(tx, poll, true);
           // lockedCiOwners already proves repository and head. Recheck only
           // the frozen artifact or linked designation, not polling's target base.
@@ -681,7 +692,7 @@ export async function recoverMachineFacts(db: AppDb) {
                   d.providerPullRequestId === request.requestId;
             if (!current) continue;
             live = true;
-            if (ci?.mergeRequestIid === request.number) exactMr = true;
+            if (ci?.mergeRequestIid === request.number) exactMr = request.requestId;
             const binding = r.pipelineBinding;
             if (
               binding &&
@@ -692,7 +703,7 @@ export async function recoverMachineFacts(db: AppDb) {
               binding.mr === request.number &&
               binding.requestId === request.requestId
             )
-              witnessedMr = request.number;
+              witnessedMr = binding;
           }
           const terminal =
             ci?.terminal &&
@@ -705,10 +716,11 @@ export async function recoverMachineFacts(db: AppDb) {
                 authority: ciReaderAuthority(owner.pin),
                 projectIds: [ref.projectId],
                 sha: r.sha,
+                prNumber: witnessedMr?.mr ?? (exactMr ? ci?.mergeRequestIid : undefined),
+                signedRequestId: witnessedMr?.requestId ?? exactMr,
                 ...(terminal && {
                   terminal: true,
                   terminalPipelineId: m.terminalPipelineId,
-                  prNumber: witnessedMr ?? ci.mergeRequestIid,
                 }),
                 observation: true,
                 settled: true,
@@ -717,5 +729,6 @@ export async function recoverMachineFacts(db: AppDb) {
             );
         }
       });
+      await publish();
     });
 }

@@ -1,3 +1,4 @@
+import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -25,7 +26,6 @@ import {
 } from "@/server/engine/results/review-locks";
 import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
 import { isEligibleUncUser } from "../routing/eligibility";
@@ -40,7 +40,12 @@ import { readRoutingTaskSnapshot } from "../routing/task-snapshot";
 import { forgeEventFields } from "./normalize";
 import { formatForAgent, render } from "../routing/template-language/render";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
-import { lockedCiOwners, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  currentMrCoverage,
+  lockedCiOwners,
+  pinnedRequests,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   forgeCiPayloadSchema,
@@ -263,6 +268,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     const evidence = machineReceiptSchema.parse(input.accessTarget.frozen);
     const r = evidence.recipients.find((t) => t.taskId === taskId);
     if (!mark || !payload.headSha || r?.disposition !== "pending") return null;
+    if (input.provider !== "gitlab" && input.provider !== "github") return null;
     const { attemptId } = r;
     await lockRemoteCoverage(tx, input.accountId);
     const [result] = attemptId
@@ -301,6 +307,15 @@ async function serve(db: AppDb, id: string, taskId: string) {
       .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
       .where(eq(tasks.id, taskId))
       .for("share", { noWait: true });
+    const publish = await lockPinnedCiProjection(tx, [
+      {
+        accountId: input.accountId,
+        provider: input.provider,
+        host: payload.repository.host,
+        forgeRepoId: payload.repository.id,
+        headSha: payload.headSha,
+      },
+    ]);
     const [head] = await tx
       .select()
       .from(heads)
@@ -409,7 +424,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
             !start ||
             !status ||
             status !== payload.outcome ||
-            head.coveredDemandRevision !== head.demandRevision ||
+            !currentMrCoverage(head, !evidence.transfer && evidence.mr ? witness : undefined) ||
             (attemptId &&
               (owner.attempt?.link.attemptId !== attemptId ||
                 !mark.attempts.some((a) => a.taskId === taskId && a.attemptId === attemptId))) ||
@@ -562,7 +577,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
         })
         .where(eq(work.id, id));
     }
-    await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+    await publish("integration_inbox_deliveries");
     return { post, event, served: r.disposition === "served" };
   });
   if (result?.post) await publishProviderSignalReviewPostCommit(db, result.post);

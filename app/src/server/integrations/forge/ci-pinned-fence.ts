@@ -1,3 +1,4 @@
+import { lockPinnedCiProjection } from "./ci-handoff";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { eq } from "drizzle-orm";
@@ -61,6 +62,7 @@ export async function assertCiRead(
   fence: CiReadFence,
   mr?: number,
   mrId?: string,
+  settling = false,
 ) {
   const [sample] = await tx
     .select()
@@ -69,6 +71,7 @@ export async function assertCiRead(
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
     throw new CoverageChangedError();
   const { owners, deferred } = await lockedCiOwners(tx, sample);
+  const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()
     .from(forgeCiHeadStates)
@@ -93,5 +96,5 @@ export async function assertCiRead(
     !isCurrentCiRead(row, fence, await dueWorkTime(tx))
   )
     throw new CoverageChangedError();
-  return { row, owners, deferred };
+  return { row, owners, deferred, publish };
 }

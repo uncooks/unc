@@ -1,6 +1,12 @@
+import { lockPinnedCiProjection } from "./ci-handoff";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
-import { ciReaderAuthority, lockedCiTask } from "./ci-pinned-owners";
+import {
+  currentMrCoverage,
+  ciReaderAuthority,
+  pinnedSource,
+  lockedCiTask,
+} from "./ci-pinned-owners";
 import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
 import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
@@ -48,6 +54,8 @@ export interface ForgeCiDemand {
   sha: string;
   projectIds: string[];
   prNumber?: number;
+  requestId?: string;
+  signedRequestId?: string;
   pipelineSha?: string;
   pendingAttempt?: { attemptId: string; taskId: string; projectId: string };
   observation?: boolean;
@@ -137,7 +145,9 @@ export async function mergeCiHeadDemand(
     (!incoming ||
       // Verified empty has no outcome receipt. A restart must not replace
       // its covered dwell with a new trailing-edge demand on every sweep.
-      (current.coveredDemandRevision === current.demandRevision &&
+      ((current.provider === "gitlab" && input.requestId
+        ? witness?.coveredMrId === input.requestId && currentMrCoverage(current, witness)
+        : current.coveredDemandRevision === current.demandRevision) &&
         (current.provider === "gitlab" ? witness?.status : current.inventoryStatus) === "empty") ||
       pending.some(
         (a) =>
@@ -171,6 +181,30 @@ export async function mergeCiHeadDemand(
         ? witness
         : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
     );
+  if (
+    lane === "pinned" &&
+    authority.provider === "gitlab" &&
+    input.signedRequestId &&
+    input.prNumber
+  ) {
+    const revision = current.demandRevision + 1;
+    for (const w of witnesses) {
+      if (w.prNumber === input.prNumber) {
+        w.scope = { revision, requestId: input.signedRequestId, state: "outstanding" };
+      } else if (
+        w.prNumber &&
+        w.coveredMrId &&
+        currentMrCoverage(current, w) &&
+        w.status &&
+        w.status !== "unknown" &&
+        w.status !== "pending"
+      ) {
+        w.scope = { revision, requestId: w.coveredMrId, state: "covered" };
+      } else if (w.scope?.revision === current.demandRevision) {
+        w.scope = { ...w.scope, revision };
+      }
+    }
+  }
   if (authority.provider === "gitlab" && input.terminal) {
     const zero = witnesses.find((w) => w.prNumber === 0);
     const hints = current.terminalDemand ? (zero?.terminalHints ?? [{ id: null }]) : [];
@@ -486,6 +520,9 @@ export async function demandPinnedCi(
       attempt = null;
     }
   }
+  const publish = await lockPinnedCiProjection(tx, [
+    { ...pinnedSource(owner.pin), accountId: owner.pin.accountId, headSha: input.sha },
+  ]);
   await mergeCiHeadDemand(
     tx,
     {
@@ -493,12 +530,17 @@ export async function demandPinnedCi(
       sha: input.sha,
       projectIds: [owner.pin.projectId],
       prNumber: artifact?.prNumber ?? attempt?.designation?.providerPullRequestNumber ?? undefined,
+      requestId:
+        typeof artifact?.refData.providerId === "string"
+          ? artifact.refData.providerId
+          : (attempt?.designation?.providerPullRequestId ?? undefined),
       observation: !!artifact,
       pendingAttempt: attempt?.link,
     },
     "pinned",
     replay,
   );
+  await publish();
   return true;
 }
 

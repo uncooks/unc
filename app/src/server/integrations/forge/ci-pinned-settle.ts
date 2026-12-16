@@ -16,7 +16,6 @@ import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-conne
 import type { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
-import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { abandonBlob } from "@/server/storage/blobs";
@@ -367,13 +366,25 @@ function nextWitnesses(
   owners: Claim["owners"],
   byMr: ReadonlyMap<number, Inventory>,
   witnesses: Claim["row"]["prWitnesses"],
+  displaced: ReadonlySet<number> | undefined,
+  missing: boolean,
   remaining: NonNullable<Claim["row"]["prWitnesses"][number]["terminalHints"]>,
 ) {
   // Preserve episode identity through a hold, never the readiness of a stale sample.
   for (const w of row.prWitnesses) {
-    if (witnesses.some((v) => v.prNumber === w.prNumber) || (!w.episodeStart && !w.coveredMrId))
+    if (witnesses.some((v) => v.prNumber === w.prNumber)) continue;
+    const scope = w.scope?.revision === row.demandRevision && !missing ? w.scope : undefined;
+    if (!w.episodeStart && !w.coveredMrId && !scope) continue;
+    if (scope?.state === "covered" && !displaced?.has(w.prNumber)) {
+      witnesses.push(w);
       continue;
-    witnesses.push({ ...w, status: "unknown", terminalHints: undefined });
+    }
+    witnesses.push({
+      ...w,
+      status: "unknown",
+      terminalHints: undefined,
+      scope: scope && displaced?.has(w.prNumber) ? { ...scope, state: "displaced" } : scope,
+    });
   }
   for (const owner of owners)
     for (const a of owner.prs) {
@@ -543,7 +554,7 @@ export async function settlePinnedCi(
   try {
     const result = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
-      const current = await assertCiRead(tx, reader, fence);
+      const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
       const held = holds(current.owners);
       const scopes = candidates?.filter((s) => !held.has(s.mr));
       const lag = held.size > 0 && !scopes?.length;
@@ -683,6 +694,8 @@ export async function settlePinnedCi(
                   current.owners,
                   byMr,
                   scopes?.map((s) => s.witness) ?? [],
+                  displaced,
+                  missing,
                   remaining,
                 ),
               }
@@ -699,13 +712,12 @@ export async function settlePinnedCi(
         })
         .where(eq(heads.id, row.id));
       for (const owner of current.owners) {
-        await declareTaskEntitySources(tx, owner.taskId, ["forge_ci_head_states"]);
         if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
       }
       let next: DueWorkOutcome = { next: null };
       if (
         held.size ||
-        displaced?.size ||
+        (!missing && displaced?.size) ||
         (remaining.length && read.status === "ok") ||
         emptyHold ||
         status === "pending"
@@ -730,6 +742,7 @@ export async function settlePinnedCi(
       for (const pin of new Map(owners.map((o) => [o.pin.remoteId, o.pin])).values())
         await finishRemoteFence(tx, pin);
       if (!isCurrentCiRead(current.row, row, await dueWorkTime(tx))) throw new StaleCiRead();
+      await current.publish?.();
       return { publications, next };
     });
     await publishProjectWebhookResult(db, result.publications);

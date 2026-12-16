@@ -213,7 +213,7 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         LIMIT 1
       ) machine ON true
       LEFT JOIN LATERAL (
-        SELECT artifacts.ref_data
+        SELECT artifacts.ref_data, artifacts.pr_number
         FROM artifacts
         WHERE artifacts.task_id = tasks.id
           AND artifacts.type = 'pr'
@@ -225,7 +225,14 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         SELECT CASE WHEN machine.git_provider='gitlab' THEN (
           SELECT w->>'status' FROM jsonb_array_elements(h.pr_witnesses) w
             WHERE w->>'coveredMrId'=designation.request_id AND w->>'prNumber'=designation.pr_number::text LIMIT 1)
-          ELSE h.inventory_status END AS inventory_status,h.covered_demand_revision,h.demand_revision
+          ELSE h.inventory_status END AS inventory_status,
+          CASE WHEN h.provider='gitlab' AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
+            WHERE w->>'coveredMrId'=coalesce(designation.request_id,pr.ref_data->>'providerId')
+              AND w->>'prNumber'=coalesce(designation.pr_number,pr.pr_number)::text
+              AND w#>>'{scope,revision}'=h.demand_revision::text AND w#>>'{scope,state}'='covered'
+              AND w#>>'{scope,requestId}'=w->>'coveredMrId'
+          ) THEN h.demand_revision ELSE h.covered_demand_revision END AS covered_demand_revision,h.demand_revision
         FROM forge_ci_head_states h
         INNER JOIN projects p ON p.id = tasks.project_id AND p.account_id = h.account_id
         WHERE h.provider = coalesce(machine.git_provider::text,pr.ref_data->'repository'->>'provider')
@@ -327,6 +334,7 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
     SELECT h.head_sha, CASE
       WHEN h.provider='gitlab' AND (
         handoff_pr.ref_data#>>'{gitlabCiScope,status}' IN ('success','running')
+        OR exact_scope.state IN ('covered','displaced')
         OR (h.covered_demand_revision=h.demand_revision AND EXISTS (
           SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
           WHERE w->>'prNumber'=handoff_pr.pr_number::text
@@ -336,14 +344,22 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
       ) THEN NULL
       WHEN h.last_outcome = 'failed' AND EXISTS (
         SELECT 1 FROM integration_inbox_deliveries handoff_delivery
+        JOIN integration_inbox receipt ON receipt.id=handoff_delivery.inbox_id
         WHERE handoff_delivery.id = h.outcome_delivery_id
+          AND (h.provider <> 'gitlab' OR receipt.connection_key <> 'forge_machine:ci:v1'
+            OR coalesce(receipt.access_target#>>'{frozen,mr}','0')='0'
+            OR (receipt.access_target#>>'{frozen,mr}'=handoff_pr.pr_number::text AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements(h.pr_witnesses) w
+              WHERE w->>'prNumber'=handoff_pr.pr_number::text
+                AND w->>'coveredMrId'=handoff_pr.ref_data->>'providerId'
+            )))
           AND handoff_delivery.status <> 'settled'
           AND handoff_delivery.retry_gave_up_at IS NULL
       ) THEN 'sending'
       WHEN h.retry_gave_up_at IS NULL
         AND (h.due_at IS NOT NULL OR h.claim_token IS NOT NULL)
         AND (
-          h.terminal_demand
+          exact_scope.state='outstanding' OR h.terminal_demand
           OR h.covered_demand_revision IS DISTINCT FROM h.demand_revision
           OR h.inventory_status IS NULL
           OR h.inventory_status IN ('pending', 'unknown')
@@ -356,6 +372,13 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
         THEN 'preparing'
     END AS stage
     FROM forge_ci_head_states h
+    LEFT JOIN LATERAL (
+      SELECT w#>>'{scope,state}' state FROM jsonb_array_elements(h.pr_witnesses) w
+      WHERE h.provider='gitlab' AND w->>'prNumber'=handoff_pr.pr_number::text
+        AND w#>>'{scope,requestId}'=handoff_pr.ref_data->>'providerId'
+        AND w#>>'{scope,revision}'=h.demand_revision::text
+      LIMIT 1
+    ) exact_scope ON true
     WHERE h.account_id = handoff_project.account_id
       AND h.provider = handoff_pr.ref_data->'repository'->>'provider'
       AND h.host = handoff_pr.ref_data->'repository'->>'host'
