@@ -1,3 +1,5 @@
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import type { AppDb } from "@/server/db/client";
 import { ciReaderAuthority, lockedCiTask } from "./ci-pinned-owners";
 import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
@@ -9,6 +11,7 @@ import {
   gitPushRequests,
   integrationInbox,
   projects,
+  resultAttemptPublications,
   tasks,
   taskStates,
 } from "@/server/db/schema";
@@ -83,6 +86,7 @@ export async function mergeCiHeadDemand(
   tx: Tx,
   input: ForgeCiDemand,
   lane: "scalar" | "pinned" = "scalar",
+  replay = false,
 ): Promise<void> {
   if (!/^[a-f0-9]{40}$/i.test(input.sha) || !input.projectIds.length) return;
   const sha = input.sha.toLowerCase();
@@ -104,7 +108,7 @@ export async function mergeCiHeadDemand(
     eq(forgeCiHeadStates.headSha, sha),
   );
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
-  await tx
+  const inserted = await tx
     .insert(forgeCiHeadStates)
     .values({
       accountId: authority.accountId,
@@ -117,10 +121,28 @@ export async function mergeCiHeadDemand(
       projectIds: [...new Set(input.projectIds)].sort(),
       dueAt: sql`clock_timestamp() + interval '30 seconds'`,
     })
-    .onConflictDoNothing();
+    .onConflictDoNothing()
+    .returning();
   const [current] = await tx.select().from(forgeCiHeadStates).where(identity).for("update");
   if (!current) throw new Error("CI aggregate demand missing");
   const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
+  const witness = current.prWitnesses.find((w) => w.prNumber === input.prNumber);
+  if (
+    replay &&
+    !inserted.length &&
+    lane === "pinned" &&
+    input.projectIds.every((id) => current.projectIds.includes(id)) &&
+    (!input.prNumber || witness) &&
+    (!incoming ||
+      pending.some(
+        (a) =>
+          a.attemptId === incoming.attemptId &&
+          a.taskId === incoming.taskId &&
+          a.projectId === incoming.projectId,
+      ) ||
+      (await hasSettledAttempt(tx, current, incoming, lane)))
+  )
+    return;
   if (
     incoming &&
     !pending.some((attempt) => attempt.attemptId === incoming.attemptId) &&
@@ -139,7 +161,11 @@ export async function mergeCiHeadDemand(
     (lane === "pinned" || !(await isRepositoryRuntimeWaitable(tx, authority.accountId)));
   const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
   if (input.prNumber)
-    witnesses.push({ prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null });
+    witnesses.push(
+      replay && witness
+        ? witness
+        : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
+    );
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
   const [armed] = await tx
     .update(forgeCiHeadStates)
@@ -366,7 +392,7 @@ export async function demandPushedResultCi(
 /** Artifact-only authority permits externally advanced heads without a task-owned push. */
 export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<boolean> {
   const [row] = await tx
-    .select({ artifact: artifacts, project: projectRepoSelection() })
+    .select({ artifact: artifacts, project: projectRepoSelection(), remoteId: tasks.remoteId })
     .from(artifacts)
     .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
     .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
@@ -374,7 +400,8 @@ export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<bool
     .where(
       and(eq(artifacts.id, artifactId), eq(artifacts.type, "pr"), ne(taskStates.phase, "closed")),
     );
-  if (!row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string") return false;
+  if (row?.remoteId || !row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string")
+    return false;
   if (!/^[a-f0-9]{40}$/i.test(row.artifact.refData.headSha)) return false;
   const authority = await freezeForgeProjectConnection(tx, row.project);
   if (!authority) return false;
@@ -413,25 +440,58 @@ export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void
 export async function demandPinnedCi(
   tx: Tx,
   input: { taskId: string; sha: string; attemptId?: string; artifactId?: string },
+  replay = false,
 ) {
-  const owner = await lockedCiTask(tx, input.taskId, input.sha);
-  if (!owner) return false;
+  const owner = await lockedCiTask(tx, input.taskId, input.sha, replay ? true : undefined);
+  if (!owner || (owner.linked && !owner.attempt?.designation)) return false;
   const artifact = [...owner.prs, ...owner.branches].find((a) => a.id === input.artifactId);
   if (input.artifactId !== undefined && !artifact) return false;
   if (input.attemptId !== undefined && owner.attempt?.link.attemptId !== input.attemptId)
     return false;
   if (!input.artifactId && !input.attemptId && !owner.pushId) return false;
+  let attempt = owner.attempt;
+  if (replay && attempt) {
+    const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
+    if (!attempt.designation || !(await exactDesignationCurrent(tx, attempt.designation))) {
+      if (input.attemptId) return false;
+      attempt = null;
+    }
+  }
   await mergeCiHeadDemand(
     tx,
     {
       authority: ciReaderAuthority(owner.pin),
       sha: input.sha,
       projectIds: [owner.pin.projectId],
-      prNumber: artifact?.prNumber ?? undefined,
+      prNumber: artifact?.prNumber ?? attempt?.designation?.providerPullRequestNumber ?? undefined,
       observation: !!artifact,
-      pendingAttempt: owner.attempt?.link,
+      pendingAttempt: attempt?.link,
     },
     "pinned",
+    replay,
   );
   return true;
+}
+
+/** Isolated producer composition only. Restart from committed evidence, not publication leases.
+ * The caller must stop scalar writers, claims, wakes and deliveries for this database. */
+export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
+  if (!taskRepositoryExecutionEnabled()) return;
+  const witnessed = await db
+    .select({ artifactId: artifacts.id, sha: artifactHeadShaSql(sql`artifacts`) })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, taskId), inArray(artifacts.type, ["pr", "branch-pushed"])))
+    .orderBy(asc(artifacts.id));
+  const attempts = await db
+    .select({
+      attemptId: resultAttemptPublications.attemptId,
+      sha: resultAttemptPublications.submittedHeadSha,
+    })
+    .from(resultAttemptPublications)
+    .where(eq(resultAttemptPublications.taskId, taskId));
+  for (const witness of [...witnessed, ...attempts]) {
+    const sha = witness.sha;
+    if (typeof sha !== "string") continue;
+    await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
+  }
 }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
 
 export const conversationBranchRolloverPayloadSchema = z
   .object({
@@ -8,6 +9,14 @@ export const conversationBranchRolloverPayloadSchema = z
     acceptedHeadSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
     reviewId: z.string().min(1),
     acceptanceEventId: z.string().min(1),
+    pinned: z
+      .strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        verifiedOwner: verifiedRepositoryOwnerSchema,
+      })
+      .optional(),
     repoUrl: z.string().min(1),
     gitProvider: z.enum(["github", "gitlab"]),
     baseBranch: z.string().min(1),

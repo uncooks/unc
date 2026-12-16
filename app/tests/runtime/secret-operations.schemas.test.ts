@@ -750,6 +750,7 @@ describe("secret-consuming runtime operation schemas", () => {
   });
 
   it.each([
+    [samples.mergePullRequest[0], "pinned-merge-v1"],
     [samples.checkBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
     [samples.pushBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
     [samples.listRepoFiles[0], REPOSITORY_EDITOR_READS_CAPABILITY],
@@ -777,6 +778,29 @@ describe("secret-consuming runtime operation schemas", () => {
       }
     },
   );
+
+  it("allows only a bounded exact request-head fetch", () => {
+    const requestHead = { number: 3, sha: "a".repeat(40) };
+    const command = {
+      type: "FetchRepo",
+      agentId: "1",
+      repoUrl: "https://github.com/o/r",
+      verifiedOwner: gitHubOwner,
+      gitToken: null,
+      authScheme: null,
+      deadlineMs: 1000,
+      requestHead,
+    };
+    expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+    for (const override of [
+      { branch: "main" },
+      { deadlineMs: undefined },
+      { requestHead: { ...requestHead, number: 0 } },
+      { requestHead: { ...requestHead, sha: "a".repeat(39) } },
+      { requestHead: { ...requestHead, ref: "other" } },
+    ])
+      expect(runtimeCommandBodySchema.safeParse({ ...command, ...override }).success).toBe(false);
+  });
 
   it("admits a full-length literal branch ref only with an immutable repository ID", () => {
     const source = `refs/heads/${"a".repeat(256)}`;

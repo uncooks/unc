@@ -1,6 +1,9 @@
 import { baseBranchProvisionPayloadSchema } from "@/lib/task-state/first-start-provision";
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 import type { JsonValue } from "@/lib/json-value";
+import { pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
 import { withProviderSendBinder } from "@/server/git/provider-send-binder";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
@@ -63,6 +66,7 @@ import {
   recoveryLinkSql,
   externalEffectKinds as kinds,
   externalEffectKeysSql,
+  externalRecoveryKeysSql,
   externalEffectRecordedKeySql,
 } from "./external-selection";
 /** The captured effect lease, unlike a valid pending-unblock owner, is no longer current. */
@@ -111,7 +115,47 @@ export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () 
   );
 }
 
-async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<ExternalCauseKey[]> {
+/** Resolve coverage without issuing a credential. A still-enabled integration
+ * need not be the winner for this attachment. */
+export async function currentPinnedPublisher(
+  db: AppDbOrTx,
+  effect: Pick<TaskEffectRow, "taskId" | "effectKind">,
+) {
+  if (
+    !taskRepositoryExecutionEnabled() ||
+    !["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind)
+  )
+    return null;
+  const [owner] = await db
+    .select({
+      accountId: projects.accountId,
+      projectId: tasks.projectId,
+      remoteId: tasks.remoteId,
+    })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(eq(tasks.id, effect.taskId));
+  if (!owner?.remoteId) return null;
+  const anchor = await observeRemoteAutomationAnchor(
+    db,
+    { ...owner, remoteId: owner.remoteId },
+    "publication",
+  );
+  return (
+    anchor && {
+      ...pinnedPrCauseCoordinates(anchor),
+      integrationId: anchor.integrationId,
+      remoteId: owner.remoteId,
+    }
+  );
+}
+
+type Publisher = Awaited<ReturnType<typeof currentPinnedPublisher>>;
+async function ownerKeys(
+  db: AppDbOrTx,
+  effect: TaskEffectRow,
+  publisher: Publisher = null,
+): Promise<ExternalCauseKey[]> {
   if (!kinds[effect.effectKind]) return [];
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pure SELECT projection from the dependency-free credential SQL leaf.
   const result = await db.execute<{
@@ -120,7 +164,11 @@ async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<External
     scope_key: string;
     work_kind: string;
     credential_key: string;
-  }>(externalEffectKeysSql(sql`${effect.id}`));
+  }>(
+    publisher
+      ? externalRecoveryKeysSql(sql`${effect.id}`, publisher)
+      : externalEffectKeysSql(sql`${effect.id}`),
+  );
   return result.rows.map((row) => ({
     accountId: row.account_id,
     system: row.system,
@@ -130,8 +178,13 @@ async function ownerKeys(db: AppDbOrTx, effect: TaskEffectRow): Promise<External
   }));
 }
 
-async function gateEffect(db: AppDbOrTx, effect: TaskEffectRow, now: Date) {
-  const keys = await ownerKeys(db, effect);
+async function gateEffect(
+  db: AppDbOrTx,
+  effect: TaskEffectRow,
+  now: Date,
+  publisher: Publisher = null,
+) {
+  const keys = await ownerKeys(db, effect, publisher);
   if (!keys.length) return null;
   const failedOperation = externalEffectRetryOperation(effect.retryLastError);
   const [owner] = await db
@@ -142,6 +195,7 @@ async function gateEffect(db: AppDbOrTx, effect: TaskEffectRow, now: Date) {
   for (const key of keys) {
     const admission = await externalCauseGate(db, key, {
       now,
+      scopedOwnerLink: key.credentialKey.startsWith("pinned-pr:"),
       firstFailedAt:
         failedOperation === key.workKind && effect.retryFirstFailedAt
           ? sql<Date | null>`CASE WHEN NOT EXISTS (SELECT 1 FROM external_failure_causes WHERE ${externalCauseKeyPredicate(key)}) THEN ${effect.retryFirstFailedAt}::timestamptz END`
@@ -170,9 +224,11 @@ export async function prepareExpiredExternalEffectAdmission(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
   now: Date,
+  selected?: Publisher,
 ): Promise<ExternalAdmission | null> {
   if (!kinds[effect.effectKind]) return null;
   ensureExternalEffectsRegistered();
+  const publisher = selected === undefined ? await currentPinnedPublisher(tx, effect) : selected;
   const links = await tx
     .select({ cause: externalFailureCauses })
     .from(externalFailureBlockedWork)
@@ -184,15 +240,19 @@ export async function prepareExpiredExternalEffectAdmission(
       and(
         eq(externalFailureBlockedWork.workKind, "task_effects"),
         eq(externalFailureBlockedWork.workId, effect.id),
-        effect.effectKind === "result_publish"
-          ? recoveryLinkSql(sql`${effect.id}`, sql`${externalFailureBlockedWork.causeId}`)
+        ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind)
+          ? recoveryLinkSql(
+              sql`${effect.id}`,
+              sql`${externalFailureBlockedWork.causeId}`,
+              publisher,
+            )
           : undefined,
       ),
     )
     .orderBy(externalFailureCauses.id);
   const pinned =
     links.length > 0 &&
-    effect.effectKind === "result_publish" &&
+    ["result_publish", "result_member_merge", "pr_close"].includes(effect.effectKind) &&
     !!(
       await tx.select({ remoteId: tasks.remoteId }).from(tasks).where(eq(tasks.id, effect.taskId))
     )[0]?.remoteId;
@@ -215,6 +275,8 @@ export async function prepareExpiredExternalEffectAdmission(
     );
     if (admission.blocked) return admission;
   }
+  if (publisher && effect.effectKind === "result_publish")
+    return gateEffect(tx, effect, now, publisher);
   return prepareExternalEffectAdmission(tx, effect, now);
 }
 

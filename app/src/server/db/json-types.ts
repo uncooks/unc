@@ -416,6 +416,8 @@ export type PendingAnswerJson = SlackModalPendingAnswerJson;
 
 /** Task-bound provider-operation evidence. Times are ISO strings in JSON. */
 export interface PullRequestOperationEvidence {
+  /** Only the landing that opened this request may initiate reviewer automation. */
+  firstPushId?: string;
   projectId: string;
   cycle: number;
   repoUrl: string;
@@ -432,6 +434,12 @@ export interface PullRequestOperationEvidence {
     targetRepositoryId: string;
   };
   closure?: { kind: "abandoned" | "error_archived"; stamp: string };
+  cleanup?: {
+    cycle: number;
+    kind: "abandoned" | "error_archived";
+    stamp: string;
+    disposition: "terminal" | "shared";
+  };
   closeOccurredAt?: string;
   observedOpenAt?: string;
 }
@@ -1612,6 +1620,7 @@ export type InstanceSettingValue =
 
 /** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
+  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
   repoUrl: string;
   expiresAt: string | null;
   remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;

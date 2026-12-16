@@ -1,4 +1,7 @@
 import { projectUpgradeHeld } from "@/server/git/upgrade-state";
+import { applicableForgeAutomation } from "@/lib/forge-automation";
+import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
@@ -188,6 +191,7 @@ import { hasCurrentResultPublicationOwner } from "@/server/engine/results/public
 import { requestPendingInputDrain } from "@/server/engine/delivery";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
+  continuePinnedPublication,
   PullRequestStageError,
   ownsReachedGoalPush,
   pushStartFailureCause,
@@ -210,7 +214,7 @@ export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   return f && "checkout" in f ? f : null;
 }
 
-// A pinned push carries the checkout base through retries and writer comparisons.
+// Each pinned reservation freezes its task base.
 // The remote default selects a base for future work.
 function generationOf(anchor: RemoteAnchor, baseBranch: string) {
   const { remoteId, ...generation } = anchor;
@@ -274,6 +278,55 @@ async function lockWriterChoice(
 type ProjectRow = RepoProject;
 type TaskRow = typeof tasks.$inferSelect;
 type SshPushExecution = z.infer<typeof sshPushExecutionSchema>;
+
+// Publication can fail before it reserves a request. Capture the actor's link
+// at landing, independently of the transport credential (including SSH).
+async function landingReview(tx: AppDbOrTx, task: TaskRow, push: GitPushRequestRow) {
+  const actor = gitPushActor(push, task);
+  if (!task.remoteId || task.codeTarget || !actor || !push.forgeRepoId) return null;
+  const [remote] = await tx
+    .select()
+    .from(projectGitRemotes)
+    .where(eq(projectGitRemotes.id, task.remoteId));
+  const saved = remote?.forgeAutomation;
+  const repoUrl = effectiveGitRepoUrl(push.repoUrl);
+  if (
+    !remote ||
+    !saved ||
+    remote.state !== "attached" ||
+    remote.repositoryConflictRevision ||
+    remote.projectId !== push.projectId ||
+    remote.repoUrl !== push.repoUrl ||
+    remote.gitProvider !== push.gitProvider ||
+    remote.forgeRepoId !== push.forgeRepoId ||
+    !applicableForgeAutomation(saved, {
+      provider: push.gitProvider,
+      host: new URL(repoUrl).host,
+      repositoryId: push.forgeRepoId,
+      connectionKey: saved.connectionKey,
+    })
+  )
+    return null;
+  const link = await findLinkedForgeActor(
+    tx,
+    {
+      id: push.projectId,
+      accountId: remote.accountId,
+      repoUrl,
+      gitProvider: push.gitProvider,
+    },
+    actor,
+  );
+  return (
+    link && {
+      pushId: push.id,
+      linkId: link.id,
+      accountId: link.accountId,
+      providerId: link.providerId,
+      connectionKey: saved.connectionKey,
+    }
+  );
+}
 
 function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect) {
   const snapshot = coordinator.executionRepo;
@@ -991,6 +1044,12 @@ async function replacementOwnerMatches(
     if ((await loadCurrentPushId(tx, effect.id, effect.effectKind)) !== row.id) return false;
     if (effect.effectKind === "result_publish") {
       if (!(await hasCurrentResultPublicationOwner(tx, effect))) return false;
+      if (
+        pinnedFence(row) &&
+        !settlement &&
+        (await loadGoalPublicationOwner(tx, row.taskId, effect.originCycle))
+      )
+        return false;
     } else if (checkGoalCycle) {
       const [goal] = await tx
         .select({ kind: tasks.kind, progressPct: tasks.progressPct })
@@ -1737,10 +1796,13 @@ async function driveGitPushInner(
           .where(unpublishedAutoWriters(current, pin.actorId, pin.checkout))
           .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
           .limit(1);
+        // A goal amendment changes the next reservation's base independently of its writer grant.
+        const grant = prior && pinnedFence(prior)?.generation;
         if (
           prior &&
-          (!isDeepStrictEqual(prior.identity, pinnedIdentity) ||
-            !isDeepStrictEqual(pinnedFence(prior)?.generation, pin.generation))
+          (!grant ||
+            !isDeepStrictEqual(prior.identity, pinnedIdentity) ||
+            !isDeepStrictEqual({ ...grant, defaultBranch: current.defaultBranch }, pin.generation))
         )
           throw new CoverageChangedError();
       }
@@ -2386,6 +2448,20 @@ export async function settleGitPush(
           )
           .returning();
         const settledPush = settled[0];
+        if (
+          settledPush?.state === "succeeded" &&
+          report &&
+          currentTask?.remoteId &&
+          (pinnedFence(settledPush) || settledPush.origin === "ssh")
+        ) {
+          const review = await landingReview(ownerTx, currentTask, settledPush);
+          await ownerTx
+            .update(gitPushRequests)
+            .set({
+              credentialFence: { ...settledPush.credentialFence, review },
+            })
+            .where(eq(gitPushRequests.id, settledPush.id));
+        }
         if (settledPush?.headSha || settledPush?.attemptedHeadSha) {
           await ownerTx
             .update(forgeSelfOperations)
@@ -2402,7 +2478,11 @@ export async function settleGitPush(
           pinnedOwner &&
           (!pin.sourceSha || !terminal.headSha || terminal.headSha === pin.sourceSha);
         let targetChanged = false;
-        if (terminal && currentPinned && terminal.state === "failed" && !currentTask?.dirty) {
+        if (
+          terminal?.state === "failed" &&
+          !currentTask?.dirty &&
+          (currentPinned || (pin && (await ownsAmendedDirtyClaim(ownerTx, terminal, currentTask))))
+        ) {
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, terminal.taskId));
           targetChanged = true;
         }
@@ -2893,6 +2973,33 @@ function failedSshSettlement(row: GitPushRequestRow) {
     : undefined;
 }
 
+// A base amendment moves the destination, not the unpublished checkout.
+// This comparison is only for returning a failed automatic claim, never for I/O or landing.
+async function ownsAmendedDirtyClaim(tx: Tx, row: GitPushRequestRow, task?: TaskRow) {
+  const pin = pinnedFence(row);
+  if (
+    !task?.remoteId ||
+    task.kind !== "goal" ||
+    task.codeTarget ||
+    !task.baseBranch ||
+    task.baseBranch === row.defaultBranch ||
+    row.origin !== "auto" ||
+    row.state !== "failed" ||
+    !pin ||
+    pin.actorId !== task.createdBy ||
+    pin.publishedByPushId ||
+    pin.recoveredByPushId ||
+    row.expectedRemoteHeadSha !== null ||
+    row.codeTargetEpoch !== null
+  )
+    return false;
+  const retained = { ...row, defaultBranch: task.baseBranch };
+  return (
+    (await isCurrentOwner(tx, retained, { sshCheckoutOnly: true })) &&
+    replacementOwnerMatches(tx, retained, true, true)
+  );
+}
+
 /**
  * Put back the `dirty` flag a push claimed, when `row` is still the current
  * owner. Declares nothing: `dirty` is not an entity field.
@@ -2904,7 +3011,15 @@ async function restoreDirtyIfCurrent(db: AppDb, row: GitPushRequestRow): Promise
       // `isCurrentOwner` locks the project; it goes before the task lock.
       await lockProjectRow(tx, row.projectId, "share");
       return boundary.mutateInTransaction(tx, row.taskId, async (ownerTx) => {
-        if (await isCurrentOwner(ownerTx, row, failedSshSettlement(row))) {
+        const current = await loadGitPushRequest(ownerTx, row.id);
+        const [task] = await ownerTx.select().from(tasks).where(eq(tasks.id, row.taskId));
+        if (
+          current?.id === row.id &&
+          current.state === "failed" &&
+          !pinnedFence(current)?.publishedByPushId &&
+          ((await isCurrentOwner(ownerTx, current, failedSshSettlement(current))) ||
+            (await ownsAmendedDirtyClaim(ownerTx, current, task)))
+        ) {
           await ownerTx.update(tasks).set({ dirty: true }).where(eq(tasks.id, row.taskId));
         }
         return { value: undefined, sources: [] };
@@ -2969,6 +3084,7 @@ async function recordPushFailedEvent(
 export async function applyGitPushOutcome(
   db: AppDb,
   row: GitPushRequestRow,
+  effect?: TaskEffectRow,
 ): Promise<"succeeded" | "failed" | "obsolete"> {
   if (row.origin !== "ssh" && row.codeTargetEpoch !== null) {
     const [task] = await db
@@ -2984,6 +3100,8 @@ export async function applyGitPushOutcome(
       ? { historical: true as const }
       : undefined;
   if (!(await gitPushOwnerMatches(db, row, false, historical ?? failedSshSettlement(row)))) {
+    if (row.origin === "auto" && row.state === "failed" && pinnedFence(row))
+      await restoreDirtyIfCurrent(db, row);
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return "obsolete";
   }
@@ -3028,6 +3146,46 @@ export async function applyGitPushOutcome(
     if (recorded === "not-owned") {
       await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
       return "obsolete";
+    }
+    if (
+      task.remoteId &&
+      effect?.leaseToken &&
+      row.ownerEffectId === effect.id &&
+      task.deliveryCode === "required" &&
+      !task.codeTarget &&
+      row.defaultBranch &&
+      taskRepositoryExecutionEnabled()
+    ) {
+      const checkout = ssh ? await frozenSshExecution(db, row) : pinnedFence(row)?.checkout;
+      if (!checkout) return "obsolete";
+      if (task.kind === "goal") {
+        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+        if (state?.phase !== "assess") return "succeeded";
+      }
+      try {
+        const pr = await continuePinnedPublication(db, {
+          taskId: task.id,
+          projectId: task.projectId,
+          cycle: effect.originCycle,
+          coordinatorAgentId: row.coordinatorAgentId,
+          executionGeneration: checkout.expectedExecutionGeneration,
+          pushRequestId: row.id,
+          headSha: row.headSha.toLowerCase(),
+          headBranch: row.branch,
+          baseBranch: row.defaultBranch,
+          producer: { kind: "push", effect: { id: effect.id, leaseToken: effect.leaseToken } },
+        });
+        if (pr.kind === "blocked") throw new Error("Pull request publication blocked");
+        if (pr.kind === "unresolved") throw new Error("Pull request outcome is unconfirmed");
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          isLockContention(error) ||
+          error instanceof EffectLeaseLostError
+        )
+          throw error;
+        throw new PullRequestStageError(error);
+      }
     }
     return "succeeded";
   }
@@ -3113,7 +3271,7 @@ export async function handleGitPushEffect(
     return missing.outcome === "recovered"
       ? { outcome: "compensated", error: "Superseded by manual landing" }
       : missing;
-  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+  const applied = await applyGitPushOutcome(db, row, effect).catch((error: Error) => {
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
@@ -3725,7 +3883,7 @@ export async function runGoalPush(
     return missing.outcome === "recovered"
       ? { outcome: "compensated", error: "Superseded by manual landing" }
       : missing;
-  const applied = await applyGitPushOutcome(db, row).catch((error: Error) => {
+  const applied = await applyGitPushOutcome(db, row, effect).catch((error: Error) => {
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;

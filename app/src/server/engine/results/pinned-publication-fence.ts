@@ -1,3 +1,6 @@
+import { taskVisibleToUserSql } from "@/server/db/task-visibility";
+import { resultMemberMergeCommands, resultAttemptPublications } from "@/server/db/schema";
+import { linkedRequestNumber } from "./linked-request";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
@@ -56,6 +59,27 @@ const publication = source.extend({
 const pinnedOwnerSchema = z.union([
   publication,
   source.extend({
+    terminal: z.literal(true),
+    producer: z.discriminatedUnion("kind", [
+      z.strictObject({
+        kind: z.literal("archive"),
+        actor: z.string(),
+        effect: z.null(),
+        journalId: z.uuid().nullable(),
+        number: z.number().int().positive().nullable(),
+      }),
+      z.strictObject({
+        kind: z.literal("member"),
+        effect: lease,
+        commandId: z.string(),
+        claim: z.string().nullable(),
+        number: z.number().int().positive(),
+        sha: z.string(),
+        requestId: z.string(),
+      }),
+    ]),
+  }),
+  source.extend({
     producer: z.strictObject({ kind: z.literal("cleanup"), effect: lease }),
     operationId: z.uuid(),
   }),
@@ -111,7 +135,11 @@ export async function preparePinnedFence(db: AppDb, input: PinnedOwner) {
   };
 }
 
-async function lockPinnedBranch(tx: Tx, anchor: RemoteAnchor, branch: string) {
+export async function lockPinnedBranch(
+  tx: Tx,
+  anchor: Pick<RemoteAnchor, "provider" | "repoUrl" | "forgeRepoId">,
+  branch: string,
+) {
   const key = JSON.stringify([
     anchor.provider,
     new URL(anchor.repoUrl).host,
@@ -182,8 +210,8 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     !task ||
     task.remoteId !== remote.id ||
     task.projectId !== o.projectId ||
-    task.codeTarget ||
-    task.baseBranch !== o.baseBranch ||
+    (task.codeTarget && !("terminal" in o) && o.producer.kind !== "result") ||
+    (!("operationId" in o) && o.producer.kind !== "archive" && task.baseBranch !== o.baseBranch) ||
     task.deliveryCode !== "required" ||
     !state ||
     state.cycle !== o.cycle
@@ -195,6 +223,75 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   const effect = held?.outcome === "applied" ? held.effect : null;
   if (ref && (!effect || effect.taskId !== task.id || effect.originCycle !== o.cycle))
     return refuse();
+  if ("terminal" in o) {
+    const producer = o.producer;
+    if (
+      task.codeTarget &&
+      (task.codeTarget.branch !== o.headBranch ||
+        (await linkedRequestNumber(tx, task, anchor)) !== producer.number)
+    )
+      return refuse();
+    if (producer.kind === "archive") {
+      if (
+        state.phase === "closed" ||
+        (!producer.journalId && !task.codeTarget) ||
+        (producer.journalId && task.codeTarget)
+      )
+        return refuse();
+      const [visible] = await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.id, o.taskId), taskVisibleToUserSql(producer.actor)));
+      if (!visible) return refuse();
+      if (producer.journalId) {
+        const row = await operationForCall(tx, anchor, o, producer.journalId);
+        if (
+          (row.prEvidence?.request?.number ?? null) !== producer.number ||
+          (!row.prEvidence?.request && row.ownerKey !== pinnedKey("possible", row.id))
+        )
+          return refuse();
+      }
+    } else {
+      if (effect?.effectKind !== "result_member_merge" || effect.target !== producer.commandId)
+        return refuse();
+      const [owner] = await tx
+        .select({ command: resultMemberMergeCommands, pub: resultAttemptPublications })
+        .from(resultMemberMergeCommands)
+        .innerJoin(
+          resultAttemptPublications,
+          eq(resultAttemptPublications.id, resultMemberMergeCommands.resultPublicationId),
+        )
+        .where(eq(resultMemberMergeCommands.id, producer.commandId))
+        .for("share");
+      if (!owner) return refuse();
+      const { command: c, pub } = owner;
+      if (
+        c.taskId !== task.id ||
+        c.cycle !== o.cycle ||
+        c.projectId !== task.projectId ||
+        c.attemptId !== pub.attemptId ||
+        c.resultId !== pub.resultId ||
+        pub.taskId !== task.id ||
+        pub.provider !== anchor.provider ||
+        pub.providerPullRequestId !== producer.requestId ||
+        pub.providerPullRequestNumber !== producer.number ||
+        pub.submittedHeadSha !== producer.sha ||
+        pub.headBranch !== o.headBranch ||
+        pub.baseBranch !== o.baseBranch ||
+        c.provider !== anchor.provider ||
+        c.branch !== o.headBranch ||
+        c.submittedHeadSha !== producer.sha ||
+        c.prNumber !== producer.number ||
+        (producer.claim !== null
+          ? c.claimToken !== producer.claim || c.state !== "pending"
+          : c.state !== "reconciling" && c.providerMutationState === "not_started")
+      )
+        return refuse();
+      const { exactDesignationCurrent } = await import("./publication");
+      if (!(await exactDesignationCurrent(tx, c))) return refuse();
+    }
+    return { task, automation: false, mode: producer.kind, actor: null };
+  }
   const automation = applicableForgeAutomation(remote.forgeAutomation, {
     provider: anchor.provider,
     repositoryId: anchor.forgeRepoId,
@@ -265,12 +362,19 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     push.runtimeId !== agent.runtimeId ||
     push.projectId !== task.projectId ||
     push.headSha?.toLowerCase() !== o.headSha ||
+    push.defaultBranch !== o.baseBranch ||
     push.repoUrl !== remote.repoUrl ||
     push.gitProvider !== anchor.provider ||
     push.forgeRepoId !== anchor.forgeRepoId
   )
     return refuse();
   const { gitPushOwnerMatches, gitPushActor } = await import("../git-push-requests");
+  if (
+    push.credentialFence &&
+    "checkout" in push.credentialFence &&
+    !(await gitPushOwnerMatches(tx, push, true, { historical: true }))
+  )
+    return refuse();
   if (o.producer.kind === "push") {
     if (
       push.origin === "publication" ||
@@ -286,6 +390,15 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       return refuse();
   } else {
     if (effect?.effectKind !== "result_publish" || task.goalTaskId) return refuse();
+    if (push.credentialFence && "checkout" in push.credentialFence) {
+      const { hasCurrentResultPublicationOwner } = await import("./publication");
+      if (!(await hasCurrentResultPublicationOwner(tx, effect))) return refuse();
+      if (
+        mode === "inspect" &&
+        push.ownerEffectId !== (await loadGoalPublicationOwner(tx, task.id, o.cycle))?.id
+      )
+        return refuse();
+    }
     const p = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
     if (
       effect.target !== p.attemptId ||
@@ -298,7 +411,10 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       p.submittedHeadSha !== o.headSha ||
       p.coordinatorAgentId !== agent.id ||
       p.executionGeneration !== agent.executionGeneration ||
-      p.spawnIncarnationId !== agent.turnIncarnationId
+      // Same-generation resume may reserve a fresh command. Its exact checkout
+      // incarnation is fenced above by gitPushOwnerMatches, not by submission.
+      (!(push.credentialFence && "checkout" in push.credentialFence) &&
+        p.spawnIncarnationId !== agent.turnIncarnationId)
     )
       return refuse();
     const [exact] = await tx
@@ -332,6 +448,14 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
       .for("share");
     if (!exact) return refuse();
   }
+  const linkedNumber = task.codeTarget ? await linkedRequestNumber(tx, task, anchor) : null;
+  if (
+    task.codeTarget &&
+    (!linkedNumber ||
+      o.headBranch !== task.codeTarget.branch ||
+      task.codeTargetRemoteHeadSha?.toLowerCase() !== o.headSha)
+  )
+    return refuse();
   const signed = await tx
     .select()
     .from(remoteBranchRules)
@@ -344,9 +468,18 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     .for("share");
   if (signed.some((r) => r.forgeRepoId !== anchor.forgeRepoId || r.requiresSignedCommits))
     return refuse();
+  const review =
+    push.credentialFence && "review" in push.credentialFence ? push.credentialFence.review : null;
   return {
     task,
     mode,
+    linkedNumber,
+    review:
+      automation &&
+      review?.pushId === push.id &&
+      review.connectionKey === remote.forgeAutomation?.connectionKey
+        ? review
+        : null,
     automation,
     actor: gitPushActor(push, task)?.userId ?? null,
   };
@@ -355,7 +488,7 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
 export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
   await lockRemoteCoverage(tx, f.anchor.accountId);
   const live = await fencePinnedOwner(tx, f.anchor, f.owner);
-  await finishRemoteFence(tx, f.anchor);
+  await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
   return live;
 }
 
@@ -384,6 +517,47 @@ export async function operationForCall(tx: Tx, anchor: RemoteAnchor, o: PinnedOw
   return row;
 }
 
+/** Called under the same landing and operation locks at claim and socket dispatch. */
+export function pinnedReviewClaim(
+  live: Awaited<ReturnType<typeof fencePinnedOwner>>,
+  owner: PinnedOwner,
+  row: Awaited<ReturnType<typeof operationForCall>>,
+  number: number,
+) {
+  const ev = row.prEvidence;
+  const request = ev?.request;
+  if (
+    live.mode !== "publish" ||
+    !live.actor ||
+    !live.review ||
+    !("pushRequestId" in owner) ||
+    row.kind !== "pr_open" ||
+    row.ownerKey !== pinnedKey("possible", row.id) ||
+    row.sha !== owner.headSha ||
+    ev?.cycle !== owner.cycle ||
+    ev.firstPushId !== owner.pushRequestId ||
+    !ev.completedAt ||
+    !request?.id ||
+    request.number !== number ||
+    request.sourceRepositoryId !== row.repoId ||
+    request.targetRepositoryId !== row.repoId
+  )
+    return null;
+  return {
+    projectId: owner.projectId,
+    repoUrl: JSON.stringify([
+      "pinned-review",
+      row.provider,
+      row.host,
+      row.repoId,
+      request.id,
+      row.id,
+    ]),
+    prNumber: number,
+    linkId: live.review.linkId,
+  };
+}
+
 // The socket owner can observe a new reached owner after reservation.
 // Preserve its arbitration across the replica boundary, not as a forge failure.
 export class PinnedGoalOwnerRefusal extends Error {
@@ -408,6 +582,44 @@ export async function validatePinnedCall(
     throw new PinnedGoalOwnerRefusal("defer_goal_owner");
   if (!("expectedRepositoryId" in op) || op.expectedRepositoryId !== anchor.forgeRepoId)
     return refuse();
+  if ("terminal" in o) {
+    const p = o.producer;
+    if (p.kind === "member") {
+      if (
+        call.operationId ||
+        call.number !== p.number ||
+        !(
+          op.type === "getPullRequest" ||
+          (op.type === "mergePullRequest" &&
+            p.claim !== null &&
+            op.expectedHeadSha === p.sha &&
+            op.expectedBaseBranch === o.baseBranch)
+        ) ||
+        op.number !== p.number
+      )
+        return refuse();
+      return;
+    }
+    if (call.operationId !== (p.journalId ?? undefined)) return refuse();
+    if (!p.journalId) {
+      if (op.type !== "getPullRequest" || op.number !== p.number || call.number !== p.number)
+        return refuse();
+      return;
+    }
+    if (!["getPullRequest", "readForgeItem", "listForgeItems"].includes(op.type)) return refuse();
+  }
+  if (live.task.codeTarget) {
+    if (
+      !("linkedNumber" in live) ||
+      op.type !== "getPullRequest" ||
+      op.number !== live.linkedNumber ||
+      op.number !== call.number ||
+      call.operationId ||
+      call.reviewLinkId
+    )
+      return refuse();
+    return;
+  }
   if ("operationId" in o && call.operationId !== o.operationId) return refuse();
   const row = call.operationId ? await operationForCall(tx, anchor, o, call.operationId) : null;
   const possible = row?.ownerKey === pinnedKey("possible", row?.id ?? "");
@@ -475,18 +687,85 @@ export async function validatePinnedCall(
       if (
         op.number !== call.number ||
         (request && request.number !== op.number) ||
-        (live.mode === "cleanup" && !possible)
+        (live.mode === "cleanup" &&
+          !possible &&
+          (!request || row.ownerKey !== pinnedKey("adopt", row.id)))
       )
         return refuse();
       return;
-    case "request_reviewers": {
+    case "updatePullRequest": {
       if (
-        live.mode !== "publish" ||
-        !live.automation ||
-        !live.actor ||
-        !call.reviewLinkId ||
+        !("operationId" in o) ||
+        live.mode !== "cleanup" ||
         !request ||
-        op.number !== request.number
+        op.state !== "closed" ||
+        op.title !== undefined ||
+        op.body !== undefined ||
+        op.number !== request.number ||
+        op.number !== call.number ||
+        request.sourceRepositoryId !== anchor.forgeRepoId ||
+        request.targetRepositoryId !== anchor.forgeRepoId ||
+        !row.prEvidence?.completedAt
+      )
+        return refuse();
+      const effect = o.producer.effect;
+      const [close] = await tx
+        .select()
+        .from(forgeSelfOperations)
+        .where(
+          and(
+            eq(forgeSelfOperations.taskId, o.taskId),
+            eq(forgeSelfOperations.kind, "pr_close"),
+            eq(forgeSelfOperations.ownerKey, effect.id + ":" + effect.leaseToken),
+          ),
+        )
+        .for("share");
+      const ev = close?.prEvidence;
+      if (
+        !close ||
+        !ev ||
+        ev.completedAt ||
+        ev.knownUnsent ||
+        Date.parse(ev.deadlineAt) <= Date.now() ||
+        close.accountId !== row.accountId ||
+        close.provider !== row.provider ||
+        close.repoId !== row.repoId ||
+        close.host !== row.host ||
+        ev.cycle !== o.cycle ||
+        ev.projectId !== o.projectId ||
+        ev.headBranch !== o.headBranch ||
+        ev.request?.id !== request.id ||
+        ev.request.number !== request.number ||
+        ev.request.url !== request.url
+      )
+        return refuse();
+      const { sharedOwner } = await import("./pr-cleanup");
+      if (
+        await sharedOwner(
+          tx,
+          o.taskId,
+          { provider: row.provider, repoUrl: ev.repoUrl, host: row.host, forgeRepoId: row.repoId },
+          {
+            id: request.id,
+            number: request.number,
+            webUrl: request.url,
+            headBranch: ev.headBranch,
+            targetBranch: ev.baseBranch,
+          },
+        )
+      )
+        return refuse();
+      return;
+    }
+    case "request_reviewers": {
+      const key = row && pinnedReviewClaim(live, o, row, op.number);
+      if (
+        !key ||
+        !live.actor ||
+        !live.review ||
+        call.number !== op.number ||
+        call.reviewLinkId !== key.linkId ||
+        op.userId !== live.review.accountId
       )
         return refuse();
       const [claim] = await tx
@@ -496,9 +775,10 @@ export async function validatePinnedCall(
         .where(
           and(
             eq(gitReviewRequests.projectId, o.projectId),
-            eq(gitReviewRequests.repoUrl, anchor.repoUrl),
+            eq(gitReviewRequests.repoUrl, key.repoUrl),
             eq(gitReviewRequests.prNumber, op.number),
-            eq(gitReviewRequests.linkId, call.reviewLinkId),
+            eq(gitReviewRequests.linkId, key.linkId),
+            eq(credentialAccounts.providerId, live.review.providerId),
             eq(credentialAccounts.userId, live.actor),
             eq(credentialAccounts.accountId, op.userId),
             eq(credentialAccounts.forgeLogin, op.login),

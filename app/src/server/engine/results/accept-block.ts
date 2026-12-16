@@ -7,7 +7,7 @@ import {
   RESULT_ACCEPT_VALIDATION_RUNNING_MESSAGE,
 } from "@/lib/result-command-attempt";
 import type { ResultAcceptanceClass } from "./member-completion-scope";
-import { loadResultPublicationViews } from "./publication";
+import { exactDesignationCurrent, loadResultPublicationViews } from "./publication";
 import type { ResultPublicationView } from "./types";
 import { loadResultPublishIntent } from "./publication-intent";
 
@@ -68,7 +68,7 @@ export async function resultAcceptBlock(
       ).get(`${input.taskId}:${input.attemptId}`);
   switch (view?.state) {
     case "designated":
-      return null;
+      return (await exactDesignationCurrent(db, input)) ? null : "publication_unavailable";
     case "failed":
       return "publication_failed";
     case "pending":

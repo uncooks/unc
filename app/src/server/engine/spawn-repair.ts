@@ -115,6 +115,7 @@ import { mutateTaskPresentationInTransaction } from "@/server/task-state/present
 import {
   EXECUTION_REPO_INVALIDATED,
   ExecutionRepoUnavailableError,
+  legacyValidatorResume,
   invalidatedStartCleanup,
   resolveNewAgentExecutionTarget,
   insertSpawnFailureMarkerEvent,
@@ -2060,6 +2061,12 @@ async function convertLeasedSpawnRequest(
                 dedupeKey: `api-key-recovery:${effect.id}:continue`,
               })
             : null;
+        const resume =
+          !replacement && competitor === null && effect.effectKind === "agent_spawn_request"
+            ? await legacyValidatorResume(tx, task, currentAgent, runtimeId)
+            : undefined;
+        if (resume === null)
+          return settleWithoutChild("Parked validator repository could not be verified");
         const mutation = requestOwnerMutation(agent, {
           branchName,
           manualReset: restartBudget === "manual_reset",
@@ -2080,7 +2087,23 @@ async function convertLeasedSpawnRequest(
                 turnIncarnationId: spawnIncarnationId,
               },
             }
-          : mutation;
+          : resume
+            ? {
+                ...mutation,
+                expected: {
+                  ...mutation.expected,
+                  executionRepo: currentAgent.executionRepo,
+                  executionProjectId: currentAgent.executionProjectId,
+                  worktreePath: currentAgent.worktreePath,
+                },
+                changes: {
+                  ...mutation.changes,
+                  executionRepo: resume,
+                  executionProjectId: currentAgent.executionProjectId,
+                  worktreePath: currentAgent.worktreePath,
+                },
+              }
+            : mutation;
         const transition = await mutateTaskPresentationInTransaction(
           tx,
           {

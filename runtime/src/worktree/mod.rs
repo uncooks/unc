@@ -1691,6 +1691,14 @@ pub fn review_head_matches(worktree_path: &Path, sha: &str) -> bool {
 /// edits. The commit must already be in the shared bare clone; nothing is
 /// fetched. Ignored files (installed dependencies, build output) survive.
 pub fn checkout_review_commit(worktree_path: &Path, sha: &str) -> Result<(), WorktreeCliError> {
+    checkout_review(worktree_path, sha, false)
+}
+
+pub(crate) fn resume_review(worktree_path: &Path, sha: &str) -> Result<(), WorktreeCliError> {
+    checkout_review(worktree_path, sha, true)
+}
+
+fn checkout_review(worktree_path: &Path, sha: &str, retain: bool) -> Result<(), WorktreeCliError> {
     let fail = |detail: String| WorktreeCliError::ReviewCheckoutFailed(detail);
     let target = format!("{sha}^{{commit}}");
     let resolved = crate::sandbox::git_worktree_command(worktree_path)
@@ -1700,15 +1708,41 @@ pub fn checkout_review_commit(worktree_path: &Path, sha: &str) -> Result<(), Wor
         .pass_pinned_roots()
         .deadline_output(REVIEW_CHECKOUT_TIMEOUT)
         .map_err(|error| fail(format!("cannot resolve {sha}: {error}")))?;
-    if !resolved.status.success() {
+    if !resolved.status.success()
+        || !String::from_utf8_lossy(&resolved.stdout)
+            .trim()
+            .eq_ignore_ascii_case(sha)
+    {
         return Err(fail(format!(
             "commit {sha} is not present in the runtime bare clone"
         )));
     }
-    let checkout = crate::sandbox::git_worktree_command(worktree_path)
-        .arg("-C")
-        .arg(worktree_path)
-        .args(["checkout", "--quiet", "--force", "--detach", sha])
+    let mut command = crate::sandbox::git_worktree_command(worktree_path);
+    command.arg("-C").arg(worktree_path);
+    if retain {
+        let repo = git2::Repository::open(worktree_path).map_err(|e| fail(e.to_string()))?;
+        if repo.state() != git2::RepositoryState::Clean
+            || repo
+                .path()
+                .join("sequencer")
+                .try_exists()
+                .map_err(|e| fail(e.to_string()))?
+        {
+            return Err(fail("unfinished Git operation in retained review".into()));
+        }
+        command.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "checkout",
+            "--quiet",
+            "--no-overwrite-ignore",
+            "--detach",
+            sha,
+        ]);
+    } else {
+        command.args(["checkout", "--quiet", "--force", "--detach", sha]);
+    }
+    let checkout = command
         .pass_pinned_roots()
         .deadline_output(REVIEW_CHECKOUT_TIMEOUT)
         .map_err(|error| fail(format!("git checkout {sha}: {error}")))?;

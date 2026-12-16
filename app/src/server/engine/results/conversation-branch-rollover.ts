@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { TOOLCHAINS_PREPARING_MAX } from "@/server/runtime/toolchains-install-status";
@@ -36,6 +38,30 @@ import { allocateAgentBranchNames } from "@/server/engine/branch-names";
 
 // Matches the runtime's bounded SpawnAgent startup window.
 export const CONVERSATION_REPLACEMENT_TIMEOUT_MS = 5 * 60_000;
+
+/** Freeze the task's base and attachment, never the configured default of a pinned remote. */
+async function rolloverRepository(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  project: typeof projects.$inferSelect,
+) {
+  if (task.remoteId) {
+    const selected = await readTaskExecutionRepository(tx, task, project);
+    if (selected.kind !== "pinned") throw new Error("Missing rollover repository");
+    return {
+      pinned: { ...selected.ref, verifiedOwner: selected.verifiedOwner },
+      repoUrl: selected.savedUrl,
+      gitProvider: selected.verifiedOwner.provider,
+      baseBranch: selected.baseBranch,
+    };
+  }
+  if (!project.repoUrl || !project.defaultBranch || !project.gitProvider) return null;
+  return {
+    repoUrl: project.repoUrl,
+    gitProvider: project.gitProvider,
+    baseBranch: task.baseBranch ?? project.defaultBranch,
+  };
+}
 
 /** Acceptance owns the sole immutable participant set and all replacement names. */
 export async function armConversationBranchRollover(
@@ -84,7 +110,9 @@ export async function armConversationBranchRollover(
     .from(projects)
     .where(eq(projects.id, task.projectId))
     .limit(1);
-  if (!project?.repoUrl || !project.defaultBranch || !project.gitProvider) return;
+  if (!project) return;
+  const repository = await rolloverRepository(tx, task, project);
+  if (!repository) return;
   const writers = rows.filter(
     ({ agent }) =>
       // A legacy null snapshot denotes the writable host; this task requires its repository.
@@ -134,9 +162,7 @@ export async function armConversationBranchRollover(
         acceptanceEventId: input.acceptanceEventId,
         runtimeId: task.runtimeId,
         participants,
-        repoUrl: project.repoUrl,
-        gitProvider: project.gitProvider,
-        baseBranch: task.baseBranch ?? project.defaultBranch,
+        ...repository,
       },
     },
   ]);
@@ -288,7 +314,16 @@ export async function handleConversationBranchRollover(
           .from(projects)
           .where(eq(projects.id, task.projectId))
           .limit(1);
-        if (project?.repoUrl !== payload.repoUrl || project.gitProvider !== payload.gitProvider)
+        if (!project || (payload.pinned?.remoteId ?? null) !== task.remoteId) return finish();
+        const repository = await rolloverRepository(ownerTx, task, project);
+        if (
+          !repository ||
+          repository.repoUrl !== payload.repoUrl ||
+          repository.gitProvider !== payload.gitProvider ||
+          (payload.pinned &&
+            (repository.baseBranch !== payload.baseBranch ||
+              !isDeepStrictEqual(repository.pinned, payload.pinned)))
+        )
           return finish();
         const replay = await loadTaskLifecycleReplay(ownerTx, task.id);
         const accepted = replay.orderedEvents.find((row) => row.id === payload.acceptanceEventId);

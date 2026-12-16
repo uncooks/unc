@@ -1,4 +1,4 @@
-import { PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
+import { PINNED_PR_PREFIX, pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -406,6 +406,15 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   if (await hasQueuedForgeMail(tx, row))
     blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
+  if (
+    !pending &&
+    (
+      await tx.execute(
+        sql`${pendingScope(row)} select 1 from forge_self_operations op where ${pinnedWritePendingSql()} limit 1`,
+      )
+    ).rows.length
+  )
+    blockers.push("Finish or reconcile pending PR operation before removal.");
   if (pending) blockers.push("Finish or reconcile pending " + pending.kind + " before removal.");
   return blockers;
 }

@@ -4808,6 +4808,26 @@ async function handleRuntimeSignalCore(
               (signal.spawnIncarnationId === undefined ||
                 current.turnIncarnationId === signal.spawnIncarnationId)
             ) {
+              const parked =
+                current.executionRepo?.kind === "git" && current.executionRepo.legacyPark
+                  ? current.executionRepo
+                  : null;
+              const installed = parked ? { ...parked } : null;
+              if (installed?.legacyPark) {
+                const park = installed.legacyPark;
+                if (
+                  !signal.spawnIncarnationId ||
+                  park.runtimeId !== runtimeId ||
+                  park.executionGeneration !== generation ||
+                  park.worktreePath !== signal.worktreePath ||
+                  current.worktreePath !== park.worktreePath
+                ) {
+                  dropAtExecutionFence("execution_generation_mismatch", agentId);
+                  await journalObsoleteRuntimeAgentFact("execution_generation_mismatch");
+                  return;
+                }
+                delete installed.legacyPark;
+              }
               const processIdentity = runtimeLifecyclePayloadIdentity({
                 agentId,
                 runtimeId,
@@ -4876,8 +4896,10 @@ async function handleRuntimeSignalCore(
                             turnIncarnationId: current.turnIncarnationId,
                             turnEpoch: current.turnEpoch,
                             lastSpawnAt: current.lastSpawnAt,
+                            ...(parked ? { executionRepo: parked } : {}),
                           },
                           changes: {
+                            ...(installed ? { executionRepo: installed } : {}),
                             runtimeId: current.runtimeId,
                             executionGeneration: current.executionGeneration,
                             pid: signal.pid,

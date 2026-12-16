@@ -3848,6 +3848,7 @@ export type AgentExecutionRepo =
       kind: "git";
       projectId: string;
       repoUrl: string;
+      legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
       /** Absent on historical snapshots that still require independent ownership proof. */
       effectiveRepoUrl?: string;
       verifiedOwner?: VerifiedRepositoryOwner;
@@ -7939,6 +7940,7 @@ export const gitReviewRequests = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    /** Literal scalar URL or namespaced pinned repository/request/operation key. */
     repoUrl: text("repo_url").notNull(),
     prNumber: integer("pr_number").notNull(),
     linkId: text("link_id").notNull(),
@@ -8084,7 +8086,16 @@ export const forgeTagConfirmations = pgTable(
  * insert) is the base branch the runtime merges the head with before pushing.
  */
 type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+/** Landing-only evidence, never authority to send Git or to select credentials. */
+interface LandingReview {
+  pushId: string;
+  linkId: string;
+  accountId: string;
+  providerId: string;
+  connectionKey: string;
+}
 export interface PinnedPushFence {
+  review?: LandingReview | null;
   /** Current landing that releases this failed automatic writer. */
   publishedByPushId?: string;
   checkout: import("zod").infer<
@@ -8144,7 +8155,9 @@ export const gitPushRequests = pgTable(
      * Coverage revisions `command` was issued under, written with `command`.
      * Every send of the frozen command re-checks it; NULL (PAT or legacy) skips.
      */
-    credentialFence: jsonb("credential_fence").$type<CoverageFence | PinnedPushFence>(),
+    credentialFence: jsonb("credential_fence").$type<
+      CoverageFence | PinnedPushFence | { review: LandingReview | null }
+    >(),
     /** Exact cause key and generation of the credential sealed into `command`. */
     credentialIdentity: jsonb("credential_identity").$type<CredentialIdentity>(),
     credentialExpiresAt: timestamp("credential_expires_at", { mode: "date", withTimezone: true }),

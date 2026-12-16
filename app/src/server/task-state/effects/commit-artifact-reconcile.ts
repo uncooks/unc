@@ -214,6 +214,10 @@ async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
   }
 }
 
+function sameCommitAuthority(a: RemoteAnchor | null, b: RemoteAnchor | null) {
+  return isDeepStrictEqual(a, b && { ...b, defaultBranch: a?.defaultBranch });
+}
+
 function credentialKeyForAnchor(anchor: RemoteAnchor | null) {
   if (!anchor) return "none";
   if (anchor.kind === "pat") return anchor.slot ? `pat:${anchor.slot.secretId}` : "none";
@@ -1161,6 +1165,10 @@ async function handleCommitArtifactReconcileEffectInner(
           (applyTask?.runtimeId !== owner.task.runtimeId ||
             applySelection?.kind !== "pinned" ||
             applySelection.ref.remoteId !== pinned.ref.remoteId ||
+            !sameCommitAuthority(
+              await observeRemoteAutomationAnchor(ownerTx, applySelection.ref),
+              anchor,
+            ) ||
             !sameVerifiedGitRepository(pinned, applySelection) ||
             !isDeepStrictEqual(pinned.taskWitness, applySelection.taskWitness) ||
             !matchesPinnedReconcileAgent(applySelection, currentAgent, payload.branch) ||
@@ -1522,7 +1530,7 @@ const commitReconcileOwnerPolicy = defineDispatchOwnerPolicy(
         agent.runtimeId !== pinned.runtimeId ||
         selected.baseBranch !== pinned.baseBranch ||
         journalHead !== pinned.head ||
-        !isDeepStrictEqual(await observeRemoteAutomationAnchor(tx, selected.ref), pinned.anchor)
+        !sameCommitAuthority(await observeRemoteAutomationAnchor(tx, selected.ref), pinned.anchor)
       )
         throw new CommitReconcileChangedError("commit reconcile owner changed before dispatch");
     }
