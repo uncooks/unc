@@ -676,7 +676,7 @@ export function WireframeBody({
                     ) : null}
                     <CommentBar
                       verb="send"
-                      hint="Click an element to add a comment."
+                      hint="Click an element to comment."
                       disabledReason={note.disabledReason}
                       items={orderedNotes.map((note) => ({
                         id: note.id,

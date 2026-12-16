@@ -452,7 +452,7 @@ export function DocumentDiffReviewView({
   const batch = commentUi ? (
     <CommentBar
       verb="send"
-      hint="Select text or a line to add a comment."
+      hint="Select text or a line to comment."
       disabledReason={note.disabledReason}
       items={orderedComments.map((comment) => ({
         id: comment.id,

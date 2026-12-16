@@ -604,8 +604,8 @@ describe("plan body modes", () => {
     expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
   });
 
-  it("puts Validate and Discuss before the grouped Reject and Approve controls", () => {
-    const tree = body({ hasValidator: true, onDiscuss: vi.fn() });
+  it("puts Validate before the grouped Reject and Approve controls, with no Discuss", () => {
+    const tree = body({ hasValidator: true });
     const bar = must(named(tree, "CommentBar")[0], "comment bar");
     const order = elements(bar.props.decisions).flatMap((node) => {
       if (node.props["data-testid"] === "plan-validate") return ["Validate"];
@@ -614,7 +614,7 @@ describe("plan body modes", () => {
       if (node.props.children === "Discuss") return ["Discuss"];
       return [];
     });
-    expect(order).toEqual(["Validate", "Discuss", "Reject", "Approve"]);
+    expect(order).toEqual(["Validate", "Reject", "Approve"]);
     expect(bar.props.verb).toBe("send");
   });
 

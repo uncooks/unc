@@ -864,6 +864,26 @@ test.describe("Result review", () => {
     await expect(panel.getByRole("button", { name: "Accept", exact: true })).toBeVisible();
     await expect(panel.getByTestId("result-request-changes-submit")).toBeVisible();
     await captureBoth("result-review-direct-reject");
+    // At phone width the tray's longest verb keeps its label: it wraps under
+    // the Requested changes field rather than hiding or clipping.
+    const requestChanges = panel.getByTestId("result-request-changes-submit");
+    await expect(requestChanges).toHaveText(/^Request changes/);
+    for (const control of [requestChanges, panel.getByLabel("Requested changes")]) {
+      await expect
+        .poll(async () => {
+          const [box, frame] = await Promise.all([
+            control.boundingBox(),
+            resultDrawer.boundingBox(),
+          ]);
+          return (
+            box !== null &&
+            frame !== null &&
+            box.x >= frame.x &&
+            box.x + box.width <= frame.x + frame.width + 1
+          );
+        })
+        .toBe(true);
+    }
     await page.setViewportSize({ width: 1280, height: 900 });
     await panel.getByLabel("Requested changes").fill("Reject this exact attempt.");
     await panel.getByTestId("result-request-changes-submit").click();

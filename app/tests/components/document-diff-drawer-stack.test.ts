@@ -83,6 +83,8 @@ const mocks = vi.hoisted(() => ({
     refetch?: () => void;
   },
   reset: vi.fn(),
+  liveMemoryInputs: [] as { projectId: string; seq: number }[],
+  liveMemory: { seq: 7 } as object | null | undefined,
   reviewProps: [] as {
     mode: string;
     switchGuardRef: { current: (() => boolean) | null };
@@ -100,7 +102,16 @@ vi.mock("@/contexts/route-entities", () => ({
 vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({ document: { diff: { reset: mocks.reset } } }),
-    memory: { taskChanges: { useQuery: () => mocks.memoryQuery } },
+    memory: {
+      taskChanges: { useQuery: () => mocks.memoryQuery },
+      getBySeq: {
+        useQuery: (input: { projectId: string; seq: number }, opts: { enabled: boolean }) => {
+          if (!opts.enabled) return { data: undefined };
+          mocks.liveMemoryInputs.push(input);
+          return { data: mocks.liveMemory };
+        },
+      },
+    },
     document: {
       diff: {
         useQuery: (input: QueryInput) => {
@@ -712,6 +723,8 @@ describe("MemoryChangeReview header", () => {
 
   beforeEach(() => {
     mocks.routeProjectId = "p";
+    mocks.liveMemory = { seq: 7 };
+    mocks.liveMemoryInputs.length = 0;
   });
 
   it("titles the memory, names an applied one by ref and lays out its facts", () => {
@@ -738,6 +751,17 @@ describe("MemoryChangeReview header", () => {
     const pending = renderReview({ changes: [{ ...change, status: "pending" }] });
     expect(pending).not.toContain("data-copy-ref");
     mocks.routeProjectId = "other";
+    expect(renderReview({ changes: [change] })).not.toContain("data-copy-ref");
+  });
+
+  it("names no ref once the shared memory is gone, nor while that is being checked", () => {
+    mocks.liveMemory = null;
+    const deleted = renderReview({ changes: [change] });
+    expect(mocks.liveMemoryInputs).toEqual([{ projectId: "p", seq: 7 }]);
+    expect(deleted).toContain("<h2>Release checklist</h2>");
+    expect(deleted).not.toContain("data-copy-ref");
+    expect(deleted).toContain('data-testid="memory-diff-field-content"');
+    mocks.liveMemory = undefined;
     expect(renderReview({ changes: [change] })).not.toContain("data-copy-ref");
   });
 
