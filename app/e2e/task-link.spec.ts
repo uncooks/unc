@@ -2550,8 +2550,21 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       );
     });
     await expect(editor.getByTestId("prose-upload-pending")).toBeVisible();
+    await expect(view.getByTestId("artifact-comments-send")).toBeDisabled();
 
-    await page.mouse.click(box.x + 300, box.y + 150);
+    // Click an exposed pixel, not the comment card that overlays the image.
+    const point = await frame.locator("img").evaluate((image) => {
+      const { left, top, width, height } = image.getBoundingClientRect();
+      for (const fx of [0.95, 0.05])
+        for (const fy of [0.05, 0.95]) {
+          const x = left + fx * width;
+          const y = top + fy * height;
+          if (document.elementFromPoint(x, y) === image) return { x, y };
+        }
+      return null;
+    });
+    if (!point) throw new Error("No exposed photo corner");
+    await page.mouse.click(point.x, point.y);
     await expect(page.getByTestId("anchored-comment-popover")).toBeVisible();
     await expect(view.getByTestId("artifact-comment-pin")).toHaveCount(1);
     await expect(editor).toBeFocused();
