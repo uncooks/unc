@@ -725,6 +725,30 @@ async function checkTarget(
   return target ? { ...target, prNumber, source } : null;
 }
 
+/** Retire only gates attributable to the outgoing MR run, before writing the new keys. */
+function nextCheckGates(
+  current: ArtifactRefData,
+  project: ProjectRow | ExactCheckTarget,
+  progress: CiRunUpdate | undefined,
+) {
+  const next = { ...current };
+  if (
+    "exactArtifact" in project &&
+    project.source.provider === "gitlab" &&
+    progress?.pipelineId !== undefined
+  ) {
+    const run = readCiRun(current);
+    if (run?.pipelineId !== undefined && progress.pipelineId > run.pipelineId) {
+      for (const job of Object.values(run.jobs)) {
+        const key = ciCheckKey(job.name);
+        Reflect.deleteProperty(next, key);
+        Reflect.deleteProperty(next, `${key}_err`);
+      }
+    }
+  }
+  return next;
+}
+
 export async function handleCheckStartedInTransaction(
   tx: Tx,
   project: ProjectRow | ExactCheckTarget,
@@ -747,7 +771,7 @@ export async function handleCheckStartedInTransaction(
         )
       )
         return null;
-      const next = { ...current };
+      const next = nextCheckGates(current, project, payload.progress);
       for (const name of payload.running) {
         next[ciCheckKey(name)] = "running";
         Reflect.deleteProperty(next, `${ciCheckKey(name)}_err`);
@@ -783,7 +807,7 @@ export async function handleCheckClearedInTransaction(
         )
       )
         return null;
-      const next = { ...current };
+      const next = nextCheckGates(current, project, payload.progress);
       for (const name of payload.cleared) {
         Reflect.deleteProperty(next, ciCheckKey(name));
         Reflect.deleteProperty(next, `${ciCheckKey(name)}_err`);
@@ -1141,17 +1165,13 @@ export async function handleCheckCompletedInTransaction(
     clearedKeys.add(`${key}_err`);
   }
   const errorKeys = new Set(payload.succeeded.map((name) => `${ciCheckKey(name)}_err`));
-  const nextCi = (current: ArtifactRefData): ArtifactRefData =>
-    withWebhookCiRunUpdate(
-      {
-        ...Object.fromEntries(
-          Object.entries(current).filter(([key]) => !errorKeys.has(key) && !clearedKeys.has(key)),
-        ),
-        ...mergeObj,
-        ...(current.headSha === undefined && payload.headSha ? { headSha: payload.headSha } : {}),
-      },
-      payload.progress,
-    );
+  const nextCi = (current: ArtifactRefData): ArtifactRefData => {
+    const next = nextCheckGates(current, project, payload.progress);
+    for (const key of clearedKeys) Reflect.deleteProperty(next, key);
+    for (const key of errorKeys) Reflect.deleteProperty(next, key);
+    if (current.headSha === undefined && payload.headSha) next.headSha = payload.headSha;
+    return withWebhookCiRunUpdate({ ...next, ...mergeObj }, payload.progress);
+  };
   const target = await checkTarget(tx, project, payload);
   if (!target) return result;
   const { prNumber, source } = target;

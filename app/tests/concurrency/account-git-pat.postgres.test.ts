@@ -1238,14 +1238,14 @@ describePostgres("account Git PAT authority races", () => {
   const sha = "b".repeat(40);
   const later = "c".repeat(40);
   const clock = new Date("2031-01-01");
-  const inventory = (conclusion: "failure" | "success" | null = "success") => ({
+  const inventory = (conclusion: "failure" | "success" | null = "success", name = "build") => ({
     status: "ok",
     items: [
       {
         kind: "run",
         id: "9",
         attempt: null,
-        name: "build",
+        name,
         status: conclusion ? "completed" : "in_progress",
         conclusion,
       },
@@ -1254,21 +1254,22 @@ describePostgres("account Git PAT authority races", () => {
       conclusion
         ? {
             kind: "completed",
-            succeeded: conclusion === "success" ? ["build"] : [],
-            failed: conclusion === "failure" ? ["build"] : [],
+            succeeded: conclusion === "success" ? [name] : [],
+            failed: conclusion === "failure" ? [name] : [],
             cleared: [],
             failedJobs: [],
           }
-        : { kind: "running", running: ["build"] },
+        : { kind: "running", running: [name] },
     ],
-    failedJobs: conclusion === "failure" ? [{ jobId: "9", checkName: "build", name: "build" }] : [],
+    failedJobs: conclusion === "failure" ? [{ jobId: "9", checkName: name, name }] : [],
   });
   const pipeline = (
     pipelineId: number,
     jobId = pipelineId,
     conclusion: "success" | "failure" = "success",
+    name = "build",
   ) => {
-    const result = inventory(conclusion);
+    const result = inventory(conclusion, name);
     return {
       ...result,
       mrPipelineId: String(pipelineId),
@@ -1277,7 +1278,7 @@ describePostgres("account Git PAT authority races", () => {
         ...s,
         progress: {
           pipelineId,
-          jobs: [{ key: "build", name: "build", id: jobId, status: conclusion }],
+          jobs: [{ key: name, name, id: jobId, status: conclusion }],
         },
       })),
     };
@@ -1922,6 +1923,66 @@ describePostgres("account Git PAT authority races", () => {
     expect(await a.ready()).toBe(false);
     expect(await first.pr()).toMatchObject({ ciRun: { pipelineId: 12 }, ci_build: "success" });
     expect(await other.pr()).toMatchObject({ ciRun: { pipelineId: 13 }, ci_build: "success" });
+  });
+
+  it("pinned CI retires the superseded MR job set on the same SHA and replays the pass", async () => {
+    const first = await pinnedFixture("gitlab");
+    const a = await first.attempt();
+    const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const b = await other.attempt();
+    const peer = pipeline(14, 14, "success", "legacy-test");
+    const where = eq(artifacts.id, first.artifactId);
+    await first.db
+      .update(artifacts)
+      .set({ refData: { ...first.data, ci_external: "success" } })
+      .where(where);
+    other.replies.push(pipeline(12, 99, "failure", "legacy-test"), peer);
+    expect(await other.run()).toMatchObject({ generation: 1, inventoryStatus: "failed" });
+    expect(await first.pr()).toMatchObject({
+      ciRun: { pipelineId: 12 },
+      ci_legacy_test: "failure",
+      ci_legacy_test_err: "legacy-test",
+    });
+    expect(await a.ready()).toBe(false);
+    const sibling = await other.pr();
+    expect(sibling).toMatchObject({ ciRun: { pipelineId: 14 }, ci_legacy_test: "success" });
+    await first.db.update(artifacts).set({ ciReconcileHead: sha }).where(where);
+    for (const replay of [false, true]) {
+      await a.request();
+      other.replies.push(pipeline(13), peer);
+      expect(await other.run()).toMatchObject({
+        generation: 2,
+        inventoryStatus: "passed",
+        pendingAttempts: [],
+      });
+      const [artifact] = await first.db.select().from(artifacts).where(where);
+      expect(artifact?.ciReconcileHead).toBeNull();
+      expect(artifact?.refData).toMatchObject({
+        ciRun: { pipelineId: 13, jobs: { build: { status: "success" } } },
+        ci_build: "success",
+        ci_external: "success",
+      });
+      expect(artifact?.refData).not.toHaveProperty("ci_legacy_test");
+      expect(artifact?.refData).not.toHaveProperty("ci_legacy_test_err");
+      expect(await other.pr()).toEqual(sibling);
+      expect(await a.ready()).toBe(true);
+      expect(await b.ready()).toBe(true);
+      const receipts = await first.db.select().from(integrationInbox);
+      expect(receipts, replay ? "replay" : "transition").toHaveLength(2);
+      expect(receipts.map((r) => r.payload)).toContainEqual(
+        expect.objectContaining({
+          outcome: "passed",
+          settlement: {
+            generation: 2,
+            headStateId: first.id,
+            attempts: expect.arrayContaining([
+              { taskId: first.taskId, attemptId: a.attemptId },
+              { taskId: other.taskId, attemptId: b.attemptId },
+            ]),
+          },
+        }),
+      );
+    }
   });
 
   it("pinned CI holds missing MR proof and absent claimed pipeline without accepting push progress", async () => {
