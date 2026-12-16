@@ -324,15 +324,12 @@ export function useResultReview({
         reopenOnRefusal ? { reopen: attempt.ref } : undefined,
         { draftFields: ["feedback"] },
       );
+      if (saved.ok) onChangesRequested?.();
       return saved.ok;
     };
-    const persist = uploadOwnership
+    return uploadOwnership
       ? uploadOwnership.track(trimmed, send, () => drafts.trayNotes.readLive(owner, "feedback"))
       : send();
-    return persist.then((saved) => {
-      if (saved) onChangesRequested?.();
-      return saved;
-    });
   };
 
   return {
