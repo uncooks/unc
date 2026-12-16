@@ -129,6 +129,7 @@ import {
   taskAgentResumeOwners,
   taskAgentPauseScopes,
   runtimeSignalReceipts,
+  runtimeSignalRejections,
   runtimes,
   tasks,
 } from "@/server/db/schema";
@@ -2259,8 +2260,13 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
         .select()
         .from(runtimeSignalReceipts)
         .where(eq(runtimeSignalReceipts.runtimeId, runtimeId)),
+      rejections: await db
+        .select()
+        .from(runtimeSignalRejections)
+        .where(eq(runtimeSignalRejections.runtimeId, runtimeId)),
     });
     const before = await retained();
+    expect(before.rejections).toEqual([]);
     const run = crypto.randomUUID();
     vi.stubEnv("UNC_OBSERVER_RUN", run);
     const identity = {
@@ -2357,7 +2363,11 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
             expect(acks).toContain(queued.signalId);
             expect(rejects).toContain(invalid.signalId);
             expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
-            expect((await retained()).cursor[0]?.sequence).toBe(9);
+            const replayed = await retained();
+            expect(replayed.cursor[0]?.sequence).toBe(9);
+            expect(replayed.rejections).toMatchObject([
+              { runtimeId, signalId: invalid.signalId, rejectionCount: 1 },
+            ]);
             break;
           }
           const ready = (runId?: string) =>

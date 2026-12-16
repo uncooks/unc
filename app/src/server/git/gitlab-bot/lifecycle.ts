@@ -24,6 +24,7 @@ import {
   secrets,
 } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/connection";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { emitIntegrationChange } from "@/server/integrations/change-events";
 import { requireSecretBinding } from "@/server/kbs/bindings";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
@@ -299,7 +300,7 @@ async function fetchState(
   db: AppDb,
   integrationId: string,
   snapshot: RefreshSnapshot,
-  strict = false,
+  observer?: ObserverHooks,
 ): Promise<Fetched | "stale"> {
   const stored = await getEnvelopeWithIdentity(
     db,
@@ -326,15 +327,17 @@ async function fetchState(
     const identity = await ops.identity();
     if (identity.userId !== snapshot.config.botUserId || !identity.bot)
       throw new GitlabBotError("bot_identity_changed");
+    observer?.beginEnumeration();
     const probe = await probeGitlabBot(
       { ...ops, identity: () => Promise.resolve(identity) },
       (observed) => {
         observations = observed;
       },
-      strict,
+      !!observer,
     );
     return { ok: true, probe, slot, envelope, observations };
   } catch (error) {
+    if (error instanceof RuntimeRequiredError && error.mutationUnsent) await observer?.observe([]);
     if (error instanceof CoverageChangedError) return "stale";
     if (error instanceof Error && isGitlabTokenRejected(error))
       return { ok: false, slot, envelope, observations };
@@ -421,8 +424,11 @@ export async function refreshGitlabBot(
 ): Promise<RefreshOutcome> {
   for (let attempt = 0; attempt < GITLAB_BOT_REFRESH_ATTEMPTS; attempt += 1) {
     const snapshot = await readSnapshot(db, input.integrationId);
-    const fetched = await fetchState(db, input.integrationId, snapshot, !!input.observer);
-    if (fetched === "stale") continue;
+    const fetched = await fetchState(db, input.integrationId, snapshot, input.observer);
+    if (fetched === "stale") {
+      if (input.observer) break;
+      continue;
+    }
     await input.hooks?.afterFetch?.();
     await settleBotObservations(db, input.integrationId, snapshot, fetched, input.observer);
     if ("failure" in fetched) throw fetched.failure;

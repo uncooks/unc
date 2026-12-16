@@ -303,10 +303,7 @@ async function fetchState(
     undefined,
     "getInstallation",
   );
-  if (!installation) {
-    await observer?.observe([]);
-    return { gone: true };
-  }
+  if (!installation) return { gone: true };
   if (
     observer &&
     (installation.id !== installationId ||
@@ -314,8 +311,6 @@ async function fetchState(
       installation.suspendedAt !== null ||
       !installation.permissions)
   ) {
-    // The refusal precedes any repository enumeration.
-    await observer.observe([]);
     throw new InstallationSyncError("github");
   }
   // Diagnostic failures never disable otherwise healthy repository coverage.
@@ -363,7 +358,7 @@ async function fetchState(
     installation,
     capabilities,
     coverage: await forgeDueCall(
-      () => listInstallationRepositories(installationId, deps, repositoryObservations, !!observer),
+      () => listInstallationRepositories(installationId, deps, repositoryObservations, observer),
       () => true,
       undefined,
       "listRepositories",

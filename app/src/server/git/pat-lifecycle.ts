@@ -693,6 +693,7 @@ async function verifyStoredPat(
   }
   const start = performance.now();
   const held: HeldPath[] = [];
+  observer?.beginEnumeration();
   const outcome = await verifyPatRepositories(db, {
     held: observer ? held : undefined,
     accountId: target.accountId,

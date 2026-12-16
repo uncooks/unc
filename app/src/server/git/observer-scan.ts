@@ -18,6 +18,7 @@ import { syncInstallation } from "./github-app/installation-sync";
 import { withMaintenanceRead } from "@/server/runtime/maintenance";
 
 export interface ObserverHooks {
+  beginEnumeration(): void;
   observe(rows: readonly RepositoryObservation[], accounted?: boolean): Promise<void>;
   before(tx: Tx): Promise<void>;
   after(
@@ -135,6 +136,9 @@ export async function runObserverAction(
     state.pending = pending;
     await save();
 
+    // A crash leaves the full pending checkpoint. A returning producer can
+    // distinguish a failed prerequisite from a possibly lost repository read.
+    let enumerating = false;
     const seen = new Set<string>();
     const observations: string[] = [];
     const result: {
@@ -144,6 +148,9 @@ export async function runObserverAction(
       deadline?: number | null;
     } = {};
     const hooks: ObserverHooks = {
+      beginEnumeration() {
+        enumerating = true;
+      },
       async observe(rows, accounted = true) {
         for (const row of rows)
           observations.push(digest([row.gitProvider, row.repoUrl, row.repoId]));
@@ -212,8 +219,8 @@ export async function runObserverAction(
       const settled = await current(tx);
       requireEvidence(membership === settled.membership, "admin changed", integrationId);
       // A transport failure may hide a positive observation even if no
-      // integration write committed. Only observe can narrow this attempt.
-      duty.unknown = [...new Set([...duty.unknown, ...pending.routes])];
+      // integration write committed. Never discard unknowns from prior attempts.
+      if (enumerating) duty.unknown = [...new Set([...duty.unknown, ...pending.routes])];
       delete state.pending;
       duty.status = "incomplete";
       const unresolvedMarkers = missingMarkers(settled.source).map((r) => r.id);

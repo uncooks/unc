@@ -3903,8 +3903,8 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it.each(["crash", "dropped reply"])(
-    "holds an interrupted bot scan across restart and omission on the effective port: %s",
+  it.each(["crash", "dropped reply", "no ready runtime"])(
+    "distinguishes unsent and interrupted bot reads across restart and omission on the effective port: %s",
     async (failure) => {
       const { db } = first;
       const route = {
@@ -3935,20 +3935,26 @@ describePostgres("project remote storage", () => {
       const transfer = { bot: true };
       const original = await startObservers(transfer, directory);
       expect(original.observers[0]?.routes).toEqual([remote.id]);
-      if (failure === "dropped reply") {
+      let pin = original;
+      const scan = () =>
+        runObserverAction(db, "observer", {
+          action: "scan",
+          accountId: owner.accountId,
+          integrationId,
+          original: pin.original,
+          runId: pin.runId,
+        });
+      const release = () =>
+        withObserverJournal(directory, pin, "use", (state) =>
+          db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
+        );
+      if (failure === "no ready runtime") {
+        expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 0 });
+        await expect(release()).rejects.toThrow();
+      } else if (failure === "dropped reply") {
         const replica = await activationReplica(transfer, true);
         try {
-          expect(
-            await replica.scan(() =>
-              runObserverAction(db, "observer", {
-                action: "scan",
-                accountId: owner.accountId,
-                integrationId,
-                original: original.original,
-                runId: original.runId,
-              }),
-            ),
-          ).toMatchObject({ status: "incomplete", unresolved: 1 });
+          expect(await replica.scan(scan)).toMatchObject({ status: "incomplete", unresolved: 1 });
           expect(replica.ops.some((op) => op.type === "gitlabBotCoverage")).toBe(true);
         } finally {
           await replica.close();
@@ -3961,8 +3967,23 @@ describePostgres("project remote storage", () => {
         // A kill during the following checkpoint can leave only an unlinked temporary file.
         writeFileSync(join(directory, crypto.randomUUID()), "partial checkpoint", { mode: 0o600 });
       }
-      const pin = await freezeObservers(db, directory, transfer, original);
+      pin = await freezeObservers(db, directory, transfer, original);
       vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+      if (failure === "no ready runtime") {
+        const replica = await activationReplica(transfer);
+        try {
+          expect(await replica.scan(scan)).toMatchObject({ status: "complete", unresolved: 0 });
+          expect(replica.ops.map((op) => op.type)).toEqual([
+            "gitlabBotIdentity",
+            "gitlabBotCoverage",
+          ]);
+          await release();
+        } finally {
+          await replica.close();
+          rmSync(directory, { recursive: true, force: true });
+        }
+        return;
+      }
       let visible = false;
       let proven = true;
       setGitlabHostOpsForTests(() => ({
@@ -3986,18 +4007,6 @@ describePostgres("project remote storage", () => {
         lookup: () => Promise.reject(new Error()),
         projects: () => Promise.reject(new Error()),
       }));
-      const scan = () =>
-        runObserverAction(db, "observer", {
-          action: "scan",
-          accountId: owner.accountId,
-          integrationId,
-          original: pin.original,
-          runId: pin.runId,
-        });
-      const release = () =>
-        withObserverJournal(directory, pin, "use", (state) =>
-          db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
-        );
       try {
         expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
         await expect(release()).rejects.toThrow();

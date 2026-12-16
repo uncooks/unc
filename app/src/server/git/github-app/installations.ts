@@ -5,6 +5,7 @@ import { forgeOAuthEndpoints } from "@/server/auth/forge-oauth-endpoints";
 import type { GithubAppCoverageEntry } from "@/server/db/json-types";
 import { publicFetch } from "@/server/network/public-fetch";
 import { getForgeTokenMinter, type ForgeTokenMinter } from "../forge-token-minter";
+import type { ObserverHooks } from "../observer-scan";
 import { repositoryCoordinates } from "../repo-url";
 import type { RepositoryObservation } from "@/server/runtime/protocol";
 import { GithubAppApiError, githubAppFetchOptions, parseNextLink, type FetchImpl } from "./client";
@@ -225,7 +226,7 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
-  single = false,
+  observer?: ObserverHooks,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -245,6 +246,8 @@ async function listInstallationRepositoryObjects(
     );
   }
   const progress = { harvested: false };
+  const single = !!observer;
+  observer?.beginEnumeration();
   try {
     return await paginate({
       operation: "installation repositories",
@@ -314,10 +317,10 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
-  single = false,
+  observer?: ObserverHooks,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
-    (await listInstallationRepositoryObjects(installationId, deps, observations, single)).map(
+    (await listInstallationRepositoryObjects(installationId, deps, observations, observer)).map(
       (repo) => ({
         repoId: String(repo.id),
         fullName: repo.full_name,
