@@ -233,6 +233,10 @@ function exactRepositoryObservation(repo: { id: number; full_name: string }) {
   }
 }
 
+type InventoryObserver = Pick<ObserverHooks, "beginEnumeration" | "observe"> & {
+  arm?: () => Promise<void>;
+};
+
 /**
  * The installation's complete repository list. This is the only place a token
  * for repository listing is minted, and it carries `COVERAGE_TOKEN_PERMISSIONS` only.
@@ -241,7 +245,7 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
-  observer?: Pick<ObserverHooks, "beginEnumeration" | "observe">,
+  observer?: InventoryObserver,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -309,11 +313,13 @@ async function listInstallationRepositoryObjects(
         fence && observer
           ? {
               ...deps,
-              fence: (send) =>
-                fence(() => {
+              fence: async (send) => {
+                await observer.arm?.();
+                await fence(() => {
                   observer.beginEnumeration();
                   send();
-                }),
+                });
+              },
             }
           : deps,
       signal,
@@ -361,7 +367,7 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
-  observer?: Pick<ObserverHooks, "beginEnumeration" | "observe">,
+  observer?: InventoryObserver,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
     (await listInstallationRepositoryObjects(installationId, deps, observations, observer)).map(

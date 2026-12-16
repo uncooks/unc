@@ -1091,7 +1091,16 @@ describePostgres("migration runner", () => {
     120000,
   );
 
-  it.each(["queued", "interrupted", "expired", "superseded", "lost"])(
+  it.each([
+    "queued",
+    "interrupted",
+    "expired",
+    "superseded",
+    "lost",
+    "restart lookup",
+    "restart mint",
+    "restart inventory",
+  ])(
     "accounts for an ungranted App route at transport dispatch: %s",
     async (mode) => {
       await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
@@ -1140,8 +1149,18 @@ describePostgres("migration runner", () => {
       vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
       const fake = createFakeGithubApp();
       fake.install(73, { selection: "selected" });
-      fake.setIntercept(({ path }) =>
-        path === "/app/installations/73"
+      const journal = () => db.transaction((tx) => checkpoint(tx, baseline));
+      let interrupted: capacity.Clearance | undefined;
+      fake.setIntercept(async ({ path }) => {
+        if (
+          !interrupted &&
+          ((mode === "restart lookup" && path === "/app/installations/73") ||
+            (mode === "restart mint" && path === "/app/installations/73/access_tokens"))
+        ) {
+          interrupted = await journal();
+          return new Response(null, { status: 403 });
+        }
+        return path === "/app/installations/73"
           ? Response.json({
               id: 73,
               account: { login: "acme", type: "Organization" },
@@ -1149,14 +1168,18 @@ describePostgres("migration runner", () => {
               suspended_at: null,
               permissions: { metadata: "read" },
             })
-          : undefined,
-      );
+          : undefined;
+      });
       vi.spyOn(minters, "getForgeTokenMinter").mockReturnValue(fake.minter);
-      const journal = () => db.transaction((tx) => checkpoint(tx, baseline));
       const mock = new MockAgent();
       mock.disableNetConnect();
       const api = mock.get<MockPool>("https://api.github.com");
       const request = { path: "/installation/repositories?per_page=100", method: "GET" };
+      if (mode === "restart inventory")
+        api.intercept(request).reply(async () => {
+          interrupted = await journal();
+          return { statusCode: 403, data: {} };
+        });
       if (mode === "lost") api.intercept(request).replyWithError(new Error("lost reply"));
       api.intercept(request).reply(200, { repositories: [], total_count: 0 });
       api
@@ -1223,6 +1246,18 @@ describePostgres("migration runner", () => {
           expect(fake.requests).toHaveLength(0);
           split.mockRestore();
           at += 155000;
+        } else if (mode.startsWith("restart ")) {
+          await mounted(db);
+          // Restore the committed checkpoint captured while the request awaited its reply.
+          const snapshot = interrupted;
+          if (!snapshot) throw new Error("Missing in-flight checkpoint");
+          expect(snapshot.pending[0]).toMatchObject({
+            admitted: true,
+            armed: mode === "restart inventory",
+          });
+          expect(dispatch).toHaveBeenCalledTimes(mode === "restart inventory" ? 1 : 0);
+          await db.transaction((tx) => capacity.saveCheckpoint(tx, snapshot));
+          at += 245000;
         } else if (mode === "interrupted") {
           const crash = vi
             .spyOn(capacity, "withUpgradeRead")
@@ -1252,8 +1287,9 @@ describePostgres("migration runner", () => {
         expect(await participant(db)).toBeNull();
         await runMigrations({ databaseUrl });
         await mounted(db);
-        if (mode === "lost") {
+        if (mode === "lost" || mode === "restart inventory") {
           expect(await participant(db)).toBeNull();
+          expect((await journal()).scans[0]?.unknown).toEqual([route.id]);
           await mounted(db);
         }
         expect(await participant(db)).not.toBeNull();

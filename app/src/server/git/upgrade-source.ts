@@ -234,7 +234,7 @@ export async function lockedAttempt(tx: Tx, scope: UpgradeScope, lateConflict = 
     if (!row || hashTaskStatePayload(observerKey(row)) !== owner.moved)
       throw new CoverageChangedError();
   }
-  return { input, state, project, receipt };
+  return { input, state, project, receipt, until: state.until };
 }
 
 export async function assertUpgradeDispatch(
@@ -242,7 +242,7 @@ export async function assertUpgradeDispatch(
   scope: UpgradeScope,
   command?: RuntimeCommandBody,
 ) {
-  const { input, state } = await lockedAttempt(tx, scope);
+  const { input, state, until } = await lockedAttempt(tx, scope);
   if (
     command?.type !== "ProviderOp" ||
     command.repoUrl !== scope.repoUrl ||
@@ -274,4 +274,5 @@ export async function assertUpgradeDispatch(
     )
       throw new CoverageChangedError();
   }
+  return until;
 }

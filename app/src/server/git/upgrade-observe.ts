@@ -108,7 +108,7 @@ async function activeScan(tx: Tx, run: string, attempt: string) {
   requireEvidence(c.run === run && p?.admitted && !p.replaced && o, "stale scan", "observer");
   const auth = await credential(tx, o);
   requireEvidence(p.until > (await observerClock(tx)), "expired scan", "observer");
-  return { o, auth };
+  return { o, auth, c, p };
 }
 
 export async function assertScanSend(
@@ -116,9 +116,10 @@ export async function assertScanSend(
   scope: Extract<AutomaticScope, { kind: "observer" }>,
   command: Extract<RuntimeCommandBody, { type: "ProviderOp" }>,
 ) {
-  const { o, auth } = await activeScan(tx, scope.runId, scope.automatic ?? "");
+  const { o, auth, p } = await activeScan(tx, scope.runId, scope.automatic ?? "");
   requireEvidence(
-    auth.provider !== "github_app" &&
+    (p.armed || command.op.type === "gitlabBotIdentity") &&
+      auth.provider !== "github_app" &&
       auth.provider === scope.provider &&
       o.accountId === scope.accountId &&
       o.id === scope.integrationId &&
@@ -147,6 +148,7 @@ export async function assertScanSend(
       "wrong bot route",
       o.id,
     );
+  return p.until;
 }
 
 function lose(c: Clearance, p: ScanAttempt) {
@@ -167,8 +169,8 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
   const at = await observerClock(tx);
   if (c.signing && c.signing.until > at && (!c.signing.complete || c.signing.complete + 5000 > at))
     return;
-  for (const p of c.pending) if (p.admitted && p.drain <= at) lose(c, p);
-  c.pending = c.pending.filter((p) => (p.admitted ? p.drain > at : !p.replaced && p.until > at));
+  for (const p of c.pending) if (p.armed && p.drain <= at) lose(c, p);
+  c.pending = c.pending.filter((p) => (p.armed ? p.drain > at : !p.replaced && p.until > at));
   if (
     scan.conflicts.length ||
     c.pending.some((p) => p.id === id && !p.replaced && p.until > at) ||
@@ -208,6 +210,7 @@ async function reserve(tx: Tx, id: string, renew: boolean) {
     // waiter (35s grace) after the caller stops awaiting the scan.
     drain: until + 155_000,
     admitted: false,
+    armed: false,
     replaced: false,
     routes: watched.map((r) => r.id),
   };
@@ -229,6 +232,15 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
     if (v != null) deadline = Math.min(deadline, Date.parse(v));
   };
   const { id, accountId, accessRevision, lifecycleRevision } = o;
+  // Commit possible inventory loss before dispatch. Identity lookups and
+  // token mints cannot carry repository observations. PAT probes share one arm.
+  let arming: Promise<void> | undefined;
+  const arm = () =>
+    (arming ??= db.transaction(async (tx) => {
+      const active = await activeScan(tx, run, p.attempt);
+      active.p.armed = true;
+      await saveCheckpoint(tx, active.c);
+    }));
   const enumerate = () => {
     accounted = false;
   };
@@ -271,6 +283,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
       );
       const observations: RepositoryObservation[] = [];
       await listInstallationRepositories(installation, { signal, fence }, observations, {
+        arm,
         beginEnumeration: enumerate,
         observe: () => {
           accounted = true;
@@ -311,6 +324,7 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
               id,
             );
             limit(identity.tokenExpiresAt);
+            await arm();
             enumerate();
             const result = await probeGitlabBot(
               { ...ops, identity: () => Promise.resolve(identity) },
@@ -351,7 +365,17 @@ async function collect(db: AppDb, { p, o, auth, uses, run, base }: Reservation) 
             );
             enumerate();
             const result = await verifyPatRepositories(db, {
-              admit: (read) => withUpgradeRead(db, base, p.until, read, p),
+              admit: (read) =>
+                withUpgradeRead(
+                  db,
+                  base,
+                  p.until,
+                  async () => {
+                    await arm();
+                    return read();
+                  },
+                  p,
+                ),
               accountId,
               token,
               gitProvider: config.provider,
@@ -425,12 +449,12 @@ async function settle(
       } else seen.push(route.id);
     }
   }
-  if (pending.admitted && (!result.accounted || at >= p.drain)) lose(c, pending);
+  if (pending.armed && (!result.accounted || at >= p.drain)) lose(c, pending);
   const latest = c.pending.filter((s) => s.id === p.id).at(-1)?.attempt === p.attempt;
   c.pending = c.pending.filter((s) => s.attempt !== p.attempt);
   if (
     latest &&
-    pending.admitted &&
+    pending.armed &&
     !pending.replaced &&
     result.accounted &&
     result.complete &&

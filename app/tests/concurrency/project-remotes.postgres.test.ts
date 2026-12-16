@@ -4369,7 +4369,19 @@ describePostgres("project remote storage", () => {
     }
   }, 120000);
 
-  it("observes then signs through the maintenance socket owner on automatic reconnect", async () => {
+  it(
+    "observes then signs through the maintenance socket owner on automatic reconnect",
+    () => automaticReconnect(),
+    120000,
+  );
+
+  it.each(["gitlabBotCoverage", "branch_rules"] as const)(
+    "refuses automatic %s when the final account lock clears at exclusive expiry",
+    (op) => automaticReconnect(op),
+    120000,
+  );
+
+  async function automaticReconnect(stall?: ProviderOperation["type"]) {
     const { db } = first;
     const origin = "http://forge.example:444";
     const repoUrl = origin + "/Team/Repo.git";
@@ -4426,10 +4438,38 @@ describePostgres("project remote storage", () => {
       installUpgradeHold(baseline.run);
       await start();
       expect(await proof()).toBeNull();
-      const replica = await activationReplica({}, undefined, effective);
+      const startAt = await db.transaction(observerInventory.observerClock);
+      let now = startAt;
+      const clock = vi
+        .spyOn(observerInventory, "observerClock")
+        .mockImplementation(() => Promise.resolve(now));
+      const blocker = await env.session("account-holder");
+      let blocked = false;
+      const replica = await activationReplica({}, undefined, effective, async (op, dispatch) => {
+        if (op.type !== stall) return dispatch();
+        const { operation } = await blocker.db.transaction(async (tx) => {
+          await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
+          const operation = dispatch();
+          const pids = await env.waitUntilBlocked(first, { operation });
+          blocked = pids.includes(blocker.pid);
+          now = startAt + 120000;
+          return { operation };
+        });
+        await operation;
+      });
       try {
         replica.setRule(false);
         await replica.scan(start);
+        if (stall) {
+          expect(blocked).toBe(true);
+          expect(replica.ops.map((o) => o.type)).toEqual(
+            stall === "gitlabBotCoverage"
+              ? ["gitlabBotIdentity"]
+              : ["gitlabBotIdentity", "gitlabBotCoverage"],
+          );
+          expect(await proof()).toBeNull();
+          return;
+        }
         expect(replica.ops.map((o) => o.type)).toEqual([
           "gitlabBotIdentity",
           "gitlabBotCoverage",
@@ -4440,13 +4480,14 @@ describePostgres("project remote storage", () => {
         expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", "127.0.0.1")).toBe(false);
         expect(runtimeConnections.readyRuntimeSessions()).toHaveLength(0);
       } finally {
+        clock.mockRestore();
         await replica.close();
       }
     } finally {
       vi.unstubAllGlobals();
       setTestDb(null);
     }
-  }, 120000);
+  }
 
   function activationReply(op: ProviderOperation, observed: boolean | null) {
     switch (op.type) {
@@ -4483,6 +4524,7 @@ describePostgres("project remote storage", () => {
       | "group failure"
       | "secret unavailable",
     gitlabProject?: string,
+    aroundFence?: (op: ProviderOperation, dispatch: () => Promise<void>) => Promise<void>,
   ) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -4521,7 +4563,11 @@ describePostgres("project remote storage", () => {
           .spyOn(runtimeConnections, "localReadySessions")
           .mockReturnValue([presence]);
         try {
-          await request.dispatchFence?.(() => ops.push(command.op));
+          const dispatch = async () => {
+            await request.dispatchFence?.(() => ops.push(command.op));
+          };
+          if (aroundFence) await aroundFence(command.op, dispatch);
+          else await dispatch();
         } finally {
           ready.mockRestore();
         }

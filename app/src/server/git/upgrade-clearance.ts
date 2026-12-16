@@ -225,6 +225,7 @@ export async function assertClearanceDispatch(
         ? hash(envelope) === hash(command.token)
         : pass.mint.some((m) => m.key === t.key && m.token === hash(command.token))),
   );
+  return pass.until;
 }
 
 async function signingCredential(

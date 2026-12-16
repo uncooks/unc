@@ -1791,13 +1791,14 @@ const providerDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
+            let automaticUntil: number | undefined;
             if (maintenance?.kind === "upgrade") {
               const { assertUpgradeDispatch } = await import("./upgrade-source");
-              await assertUpgradeDispatch(tx, maintenance, command);
+              automaticUntil = await assertUpgradeDispatch(tx, maintenance, command);
             }
             if (maintenance && maintenance.kind !== "upgrade" && maintenance.automatic) {
               const { assertClearanceDispatch } = await import("./upgrade-clearance");
-              await assertClearanceDispatch(tx, maintenance, command);
+              automaticUntil = await assertClearanceDispatch(tx, maintenance, command);
             }
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
             if (snapshot.setupActor)
@@ -1936,6 +1937,11 @@ const providerDispatchPolicy = defineDispatchPolicy(
               await assertNormalProviderDispatch(tx, snapshot.accountId, deletionProjectId);
             if (snapshot.webhookFence)
               await assertWebhookRegistrationFence(tx, snapshot.webhookFence, snapshot, op);
+            if (automaticUntil !== undefined) {
+              const { observerClock } = await import("./observer-inventory");
+              if ((await observerClock(tx)) >= automaticUntil)
+                throw unsentProviderDeadline("Git upgrade read expired");
+            }
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             if (send)

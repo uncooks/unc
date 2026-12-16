@@ -63,6 +63,7 @@ const pending = z.strictObject({
   until: z.number(),
   drain: z.number(),
   admitted: z.boolean(),
+  armed: z.boolean(),
   replaced: z.boolean(),
   routes: ids,
 });
