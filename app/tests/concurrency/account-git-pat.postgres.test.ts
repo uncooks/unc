@@ -1353,6 +1353,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(await a.ready()).toBe(false);
     await a.request();
     expect(await f.run()).toMatchObject({
+      coveredDemandRevision: null,
       inventoryStatus: "unknown",
       dueAt: expect.any(Date) as Date,
     });

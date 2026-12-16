@@ -246,10 +246,9 @@ export async function settlePinnedCi(
       await lockRemoteCoverage(tx, row.accountId);
       return !lags((await assertCiRead(tx, reader, fence)).owners);
     }));
-  const logs =
-    canPrepare && read.status === "ok"
-      ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
-      : null;
+  const logs = canPrepare
+    ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
+    : null;
   try {
     const result = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
@@ -280,7 +279,7 @@ export async function settlePinnedCi(
         .update(heads)
         .set({
           inventoryStatus: status,
-          coveredDemandRevision: missing || lag ? null : row.demandRevision,
+          coveredDemandRevision: read.status === "ok" && !lag ? row.demandRevision : null,
           pendingAttempts: missing
             ? []
             : settled || status === "empty"

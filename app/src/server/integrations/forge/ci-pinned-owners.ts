@@ -168,7 +168,7 @@ async function attemptEvidence(
   if (pr) return { link, designation: publication, pr };
   // An incomplete MR may retain an existing link, never authorize a new one.
   return pin.provider === "gitlab" && hints.some((a) => matches(a) && a.refData.providerId == null)
-    ? { deferred: link }
+    ? { deferred: true as const, link }
     : null;
 }
 
@@ -178,7 +178,7 @@ export interface PinnedOwner {
   prs: Artifact[];
   pushId: string | null;
   branches: Artifact[];
-  attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: unknown }>;
+  attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
 }
 
 /** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
@@ -347,8 +347,8 @@ export async function lockedCiOwners(
     const candidate = matches
       ? await attemptEvidence(tx, task.id, pin, sha, prs, hints, branchEvidence, pushes)
       : null;
-    const attempt = candidate && "link" in candidate ? candidate : null;
-    if (candidate && "deferred" in candidate) deferred.push(candidate.deferred);
+    const attempt = candidate?.deferred ? null : candidate;
+    if (candidate?.deferred) deferred.push(candidate.link);
     if (!prs.length && !branches.length && !pushId && !attempt) continue;
     liveWitness = true;
     if (reader) owners.push({ pin: reader, taskId: task.id, prs, branches, pushId, attempt });
