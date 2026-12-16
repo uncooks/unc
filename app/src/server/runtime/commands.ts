@@ -37,6 +37,7 @@ import {
   LIST_WORKTREES_MAX_PAGE_SIZE,
   RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
+  pinnedPushCapability,
   repositoryHookCapability,
   repositoryReadCapability,
   RUNTIME_PROTOCOL_VERSION,
@@ -117,6 +118,7 @@ export async function sendRuntimeCommand(
       // reaches a faked connection still meets the real schema.
       controlPlaneToRuntimeMessageSchema.parse(envelope);
       const requiredCapabilities = [
+        pinnedPushCapability(command),
         command.type === "ProviderOp"
           ? (repositoryHookCapability(command.op) ?? repositoryReadCapability(command.op))
           : undefined,
@@ -397,7 +399,10 @@ export function gitPushCommand(
   credential: ResolvedGitCredential,
   branch: string,
   start: GitPushStart &
-    Pick<Extract<RuntimeCommandBody, { type: "GitPush" }>, "verifiedOwner" | "probeCredential">,
+    Pick<
+      Extract<RuntimeCommandBody, { type: "GitPush" }>,
+      "verifiedOwner" | "probeCredential" | "pinned"
+    >,
 ): Extract<RuntimeCommandBody, { type: "GitPush" }> {
   const { mergeCheckBase, ...rest } = start;
   return {

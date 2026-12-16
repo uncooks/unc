@@ -993,6 +993,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert!(acks[0].get("result").is_none());
             }
             Command::GitPush {
+                pinned,
                 agent_id,
                 repo_url,
                 verified_owner,
@@ -1011,6 +1012,9 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                 assert_eq!(expected_remote_head_sha, Some("a".repeat(40)));
                 assert_eq!(already_landed_proof_sha, None);
                 assert_eq!(acks[0]["result"]["started"], true);
+                if case["name"] == "git-push-explicit-lease" {
+                    assert_eq!(pinned.unwrap().source_sha, Some("c".repeat(40)));
+                }
                 if case["name"] == "gitlab-oauth-push" {
                     assert_eq!(repo_url, "https://gitlab.example/team/repo");
                     assert_eq!(

@@ -59,6 +59,7 @@ import { armDeadEffectRepair } from "./lease";
 import { externalEffectRetryOperation } from "./external-retry";
 
 import {
+  recoveryLinkSql,
   externalEffectKinds as kinds,
   externalEffectKeysSql,
   externalEffectRecordedKeySql,
@@ -176,9 +177,18 @@ export async function prepareExpiredExternalEffectAdmission(
       and(
         eq(externalFailureBlockedWork.workKind, "task_effects"),
         eq(externalFailureBlockedWork.workId, effect.id),
+        effect.effectKind === "result_publish"
+          ? recoveryLinkSql(sql`${effect.id}`, sql`${externalFailureBlockedWork.causeId}`)
+          : undefined,
       ),
     )
     .orderBy(externalFailureCauses.id);
+  const pinned =
+    links.length > 0 &&
+    effect.effectKind === "result_publish" &&
+    !!(
+      await tx.select({ remoteId: tasks.remoteId }).from(tasks).where(eq(tasks.id, effect.taskId))
+    )[0]?.remoteId;
   for (const { cause } of links) {
     const { accountId, system, scopeKey, workKind, credentialKey } = cause;
     const admission = await externalCauseGate(
@@ -193,6 +203,7 @@ export async function prepareExpiredExternalEffectAdmission(
       {
         now,
         owner: { workKind: "task_effects", workId: effect.id, taskId: effect.taskId },
+        scopedOwnerLink: pinned,
       },
     );
     if (admission.blocked) return admission;
@@ -352,6 +363,7 @@ export async function prepareEffectExternalOperation(
     fingerprint?: string;
     recordedKey?: boolean;
     selected?: boolean;
+    pinnedPushId?: string;
   } = {},
 ): Promise<ExternalAdmission | null> {
   const owner = scope.getStore();
@@ -378,7 +390,9 @@ export async function prepareEffectExternalOperation(
       },
       () => Promise.resolve(captured),
     );
-  const recorded = options.recordedKey === true && credentialKey !== undefined;
+  const recorded =
+    (options.pinnedPushId !== undefined || options.recordedKey === true) &&
+    credentialKey !== undefined;
   const selected = options.selected === true;
   const selectionKey = JSON.stringify([operation, credentialKey, fingerprint, recorded, selected]);
   const pending = options.fresh ? undefined : owner.pending.get(selectionKey);
@@ -387,12 +401,18 @@ export async function prepareEffectExternalOperation(
     owner.db,
     {
       sql: recorded
-        ? externalEffectRecordedKeySql(sql`${owner.effect.id}`, operation, credentialKey)
+        ? externalEffectRecordedKeySql(
+            sql`${owner.effect.id}`,
+            operation,
+            credentialKey,
+            options.pinnedPushId ? { id: options.pinnedPushId, fingerprint } : undefined,
+          )
         : selected
           ? externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey, false, false)
           : externalEffectKeysSql(sql`${owner.effect.id}`, operation, credentialKey),
     },
     {
+      scopedOwnerLink: options.pinnedPushId !== undefined,
       owner: { workKind: "task_effects", workId: owner.effect.id, taskId: owner.effect.taskId },
       projectId: sql<string>`external_key.project_id`,
       selectedIntegrationId: sql<string | null>`external_key.integration_id`,
@@ -452,11 +472,13 @@ export async function prepareEffectExternalOperation(
 export async function prepareRecordedEffectExternalOperation(
   operation: string,
   identity: CredentialIdentity | null | undefined,
+  pinnedPushId?: string,
 ): Promise<ExternalAdmission | null> {
   if (!identity) return null;
   try {
     return await prepareEffectExternalOperation(operation, identity.key, undefined, {
       fingerprint: identity.fingerprint,
+      pinnedPushId,
       fresh: true,
       selected: true,
     });
@@ -543,6 +565,7 @@ export async function effectExternalFailure(
   error: object,
   operation?: string,
   credential?: string | CredentialIdentity | null,
+  pinnedPushId?: string,
 ): Promise<ExternalFailureReport | undefined> {
   const credentialKey = typeof credential === "string" ? credential : credential?.key;
   // A recorded identity or `null` never reuses a send-time admission or its attempt report.
@@ -591,7 +614,7 @@ export async function effectExternalFailure(
   if (!reachedOperation || credential === null) return undefined;
   const admission =
     typeof credential === "object"
-      ? await prepareRecordedEffectExternalOperation(reachedOperation, credential)
+      ? await prepareRecordedEffectExternalOperation(reachedOperation, credential, pinnedPushId)
       : await prepareEffectExternalOperation(reachedOperation, credentialKey);
   if (!admission) return undefined;
   const report = externalFailureReport(admission, current);

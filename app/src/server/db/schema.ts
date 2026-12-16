@@ -8083,6 +8083,15 @@ export const forgeTagConfirmations = pgTable(
  * insert) is the base branch the runtime merges the head with before pushing.
  */
 type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+export interface PinnedPushFence {
+  checkout: import("zod").infer<
+    typeof import("../task-state/effects/git-push-witness").sshPushExecutionSchema
+  >;
+  sourceSha?: string;
+  actorId: string | null;
+  generation?: Omit<import("../git/remote-connection").RemoteAnchor, "remoteId">;
+  episode?: { causeId: string; episode: number; failureRevision: number; credentialEpoch: number };
+}
 type StoredTokenPushCommand = Extract<RuntimeCommandBody, { type: "GitPush" }>;
 type StoredPushRenewal = Extract<RuntimeCommandBody, { type: "RenewGitPushCredential" }>;
 
@@ -8130,7 +8139,7 @@ export const gitPushRequests = pgTable(
      * Coverage revisions `command` was issued under, written with `command`.
      * Every send of the frozen command re-checks it; NULL (PAT or legacy) skips.
      */
-    credentialFence: jsonb("credential_fence").$type<CoverageFence>(),
+    credentialFence: jsonb("credential_fence").$type<CoverageFence | PinnedPushFence>(),
     /** Exact cause key and generation of the credential sealed into `command`. */
     credentialIdentity: jsonb("credential_identity").$type<CredentialIdentity>(),
     credentialExpiresAt: timestamp("credential_expires_at", { mode: "date", withTimezone: true }),

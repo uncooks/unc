@@ -13,6 +13,12 @@ import {
   assertUserCredentialFence,
 } from "@/server/git/user-credential-fence";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import {
+  lockRemoteCoverage,
+  finishRemoteFence,
+  remoteAnchorSchema,
+  type RemoteAnchor,
+} from "@/server/git/remote-connection";
 import { assertCoverageFence } from "@/server/git/connection";
 
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -208,6 +214,7 @@ async function assertRepositoryAccess(
 }
 
 export interface RepoRuntimeDispatchOptions {
+  pushAnchor?: RemoteAnchor;
   timeoutMs?: number;
   commandId?: WireCommandId;
   beforeDispatch?: () => Promise<void>;
@@ -230,6 +237,13 @@ export async function sendRepoRuntimeCommand(
   command: RepoRuntimeCommand,
   options: RepoRuntimeDispatchOptions = {},
 ) {
+  if (
+    Boolean(options.pushAnchor) !==
+    Boolean(
+      (command.type === "GitPush" || command.type === "RenewGitPushCredential") && command.pinned,
+    )
+  )
+    throw new CoverageChangedError();
   const repositoryAccess = commandRepositoryAccess(command);
   const sshPolicyFence =
     command.type === "GitPushSsh" || command.type === "SetGitPushSshPermission" ? true : undefined;
@@ -255,6 +269,7 @@ export async function sendRepoRuntimeCommand(
             dispatch,
             nonWaiting,
             sshPolicyFence,
+            options.pushAnchor,
           ),
         {
           policy:
@@ -267,6 +282,7 @@ export async function sendRepoRuntimeCommand(
                   repositoryAccess,
                   nonWaiting,
                   sshPolicyFence,
+                  pushAnchor: options.pushAnchor,
                 })
               : undefined,
         },
@@ -327,10 +343,20 @@ const repoDispatchPolicy = defineDispatchPolicy(
     repositoryAccess: repoAccessSchema.optional(),
     nonWaiting: z.literal(true).optional(),
     sshPolicyFence: z.literal(true).optional(),
+    pushAnchor: remoteAnchorSchema.optional(),
   }),
   async (
     { db, authority },
-    { target, coverageFence, userCredential, owners, repositoryAccess, nonWaiting, sshPolicyFence },
+    {
+      target,
+      coverageFence,
+      userCredential,
+      owners,
+      repositoryAccess,
+      nonWaiting,
+      sshPolicyFence,
+      pushAnchor,
+    },
     dispatch,
   ) => {
     if (!dispatch) return;
@@ -348,6 +374,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       dispatch,
       nonWaiting,
       sshPolicyFence,
+      pushAnchor,
     );
   },
 );
@@ -363,6 +390,7 @@ async function runRepoRuntimeDispatchFence(
   dispatch: () => void,
   nonWaiting?: true,
   sshPolicyFence?: true,
+  pushAnchor?: RemoteAnchor,
 ): Promise<void> {
   const lockAndSend = async (send: (() => void) | undefined) => {
     const fencedSend = async (tx: AppDbOrTx) => {
@@ -386,9 +414,14 @@ async function runRepoRuntimeDispatchFence(
       // Owner checks in `lockOwners` read the project; take it before the task.
       // An affirmative signed rule may be inserted even when there is no rule row to lock.
       // Its writer takes project SHARE. Take the stronger lock first; never upgrade it.
-      await lockProjectRow(tx, target.projectId, sshPolicyFence ? "no key update" : "share", {
-        nonWaiting: true,
-      });
+      await lockProjectRow(
+        tx,
+        target.projectId,
+        sshPolicyFence || pushAnchor ? "no key update" : "share",
+        {
+          nonWaiting: true,
+        },
+      );
       const taskPredicate = and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId));
       const [task] = await acquireRowLocks(tx, {
         site: "repository runtime task",
@@ -435,9 +468,25 @@ async function runRepoRuntimeDispatchFence(
       }
       if (repositoryAccess) await assertRepositoryAccess(tx, target, repositoryAccess);
       await lockOwners?.(tx);
+      if (pushAnchor) {
+        if ("$client" in tx) throw new CoverageChangedError();
+        await finishRemoteFence(tx, pushAnchor);
+      }
       send?.();
       return true;
     };
+    if (pushAnchor) {
+      await db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, pushAnchor.accountId, {
+          nonWaiting: true,
+          sessionGate: async () => {
+            await authority.assertHeld(tx, { nonWaiting: true });
+          },
+        });
+        await fencedSend(tx);
+      });
+      return;
+    }
     const sent = await authority.runFenced(
       db,
       fencedSend,

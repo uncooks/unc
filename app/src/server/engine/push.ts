@@ -317,7 +317,7 @@ export async function recordSuccessfulPush(
     stillOwnedForPublication?: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {
-  const tokenRepo = opts.ssh ? null : requireRepo(project);
+  const tokenRepo = opts.ssh || task.remoteId ? null : requireRepo(project);
   const artifact = await recordBranchPushArtifact(db, {
     taskId,
     project,
@@ -327,9 +327,12 @@ export async function recordSuccessfulPush(
     headSha,
     repositoryHeadAdvance: opts.repositoryHeadAdvance,
     ssh: opts.ssh,
+    pinned: !!task.remoteId,
     stillOwned: opts.stillOwned,
   });
   if (artifact === "not-owned") return "not-owned";
+  // The pinned continuation needs its own live PR authority, independent of this durable landing.
+  if (task.remoteId) return "recorded";
   let stillOwned = opts.stillOwned;
   if (opts.ssh) {
     // PR operations have a separate, live authority requirement; a stored SSH
@@ -434,6 +437,7 @@ export async function recordBranchPushArtifact(
     project: RepoProject;
     repository: SourceRepositoryIdentity;
     ssh?: true;
+    pinned?: boolean;
     agentId: number;
     branch: string;
     headSha: string;
@@ -452,7 +456,8 @@ export async function recordBranchPushArtifact(
   const branchUrl = `${branchBase}${branchSep}/tree/${encodeURIComponent(input.branch)}`;
   const sha = input.headSha.toLowerCase();
   const source = frozenForgeSource(input.repository);
-  if (!source || (input.ssh && !input.stillOwned)) return "not-owned";
+  const checkoutBound = input.ssh ?? input.pinned;
+  if (!source || (checkoutBound && !input.stillOwned)) return "not-owned";
 
   // A new head can invalidate the task's submitted Result inside this
   // transaction; its follow-up work is flushed after commit.
@@ -466,7 +471,7 @@ export async function recordBranchPushArtifact(
       .where(eq(projects.id, input.project.id));
     if (
       !currentProject ||
-      (!input.ssh &&
+      (!checkoutBound &&
         (currentProject.repoUrl !== input.repository.repoUrl ||
           !sameForgeSource(source, await projectForgeSource(tx, currentProject))))
     )
@@ -493,7 +498,7 @@ export async function recordBranchPushArtifact(
       )
       .limit(1);
     if (existing) {
-      if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+      if (!checkoutBound) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
       await cancelTaskCardMutation(tx, reservation.card);
       return "exists" as const;
     }
@@ -534,7 +539,7 @@ export async function recordBranchPushArtifact(
         artifactId: id,
       },
     });
-    if (!input.ssh) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
+    if (!checkoutBound) await demandPushedResultCi(tx, currentProject, input.taskId, sha, source);
     // Invalidation and the artifact share one cursor, including any repair notice and validation stop.
     const publication =
       postcommit.length > 0

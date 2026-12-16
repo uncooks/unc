@@ -107,7 +107,7 @@ function externalEffectKeysFromOwnerSql(
     }
     FROM (SELECT owner_project.*, ee.effect_kind FROM (${owner}) ee
       CROSS JOIN LATERAL (
-        SELECT et.created_by, project.* FROM tasks et
+        SELECT et.created_by, et.remote_id, project.* FROM tasks et
         CROSS JOIN LATERAL (
           SELECT id, account_id, git_provider, repo_url, forge_repo_id
           FROM projects WHERE id = et.project_id LIMIT 1
@@ -128,7 +128,7 @@ function externalEffectKeysFromOwnerSql(
           WHERE ai.account_id = ep.account_id AND ai.provider = 'gitlab_instance' AND ai.external_id = ${host} LIMIT 1) END
       AND (${userRequested ?? false} OR ca.forge_login <> '') AND ca.account_id ~ '^[1-9][0-9]*$' LIMIT 1) linked ON ops.operation IN ('push','pushBranch')
     CROSS JOIN LATERAL (SELECT false AS use_user UNION ALL SELECT true WHERE linked.id IS NOT NULL) identities
-    WHERE ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL
+    WHERE ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL AND NOT (ep.effect_kind='result_publish' AND ep.remote_id IS NOT NULL)
     ${
       operation
         ? sql`AND ops.operation = ${operation}`
@@ -151,8 +151,10 @@ const externalKind = sql`task_effects.effect_kind IN (${sql.join(
   sql`, `,
 )})`;
 /** Claims and demand exclude retained links; fresh causes are authoritative only at pre-I/O admission. */
+const pinnedTransport = sql`task_effects.effect_kind='result_publish' AND EXISTS (SELECT 1 FROM tasks pinned_owner WHERE pinned_owner.id=task_effects.task_id AND pinned_owner.remote_id IS NOT NULL)`;
+
 export function externalEffectSuppressedSql(): SQL<boolean> {
-  return sql<boolean>`CASE WHEN ${externalKind} THEN ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)} ELSE false END`;
+  return sql<boolean>`CASE WHEN ${pinnedTransport} THEN false WHEN ${externalKind} THEN ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)} ELSE false END`;
 }
 /** Only a declared exact-operation marker attributes the row clock to external work. */
 function attributableEffectRetrySql(): SQL<boolean> {
@@ -218,12 +220,34 @@ export function externalEffectCoarseObservationSql(): SQL<boolean> {
     ), false)) ELSE false END`;
 }
 
+/** Retained links are owner-wide on scalar publication, operation-specific for pinned transport. */
+export function recoveryLinkSql(effectId: SQL, causeId: SQL): SQL<boolean> {
+  const repository = repositoryScopeKeySql({
+    provider: sql`r.git_provider`,
+    repoUrl: sql`r.repo_url`,
+    repoId: sql`r.forge_repo_id`,
+  });
+  return sql<boolean>`NOT EXISTS (
+    SELECT 1 FROM task_effects e JOIN tasks t ON t.id=e.task_id
+    JOIN project_git_remotes r ON r.id=t.remote_id
+    JOIN external_failure_causes c ON c.id=${causeId}
+    WHERE e.id=${effectId} AND e.effect_kind='result_publish'
+      AND (c.work_kind <> 'forge_publish:push' OR c.scope_key <> ${repository}
+        OR c.system <> r.git_provider OR c.credential_key IS DISTINCT FROM coalesce((
+          SELECT p.credential_identity->>'key' FROM git_push_requests p
+          WHERE p.owner_effect_id=e.id AND p.credential_identity IS NOT NULL AND p.credential_fence ? 'checkout'
+          ORDER BY p.created_at DESC,p.id DESC LIMIT 1
+        ),c.credential_key))
+  )`;
+}
+
 /** Read-only recovery projection; retained links alone do not mean their cause is still blocked. */
 export function externalEffectRecoveryBlockedSql(effectId: SQL): SQL<boolean> {
   return sql<boolean>`EXISTS (
     SELECT 1 FROM external_failure_blocked_work linked
     JOIN external_failure_causes linked_cause ON linked_cause.id = linked.cause_id
     WHERE linked.work_kind = 'task_effects' AND linked.work_id = (${effectId})::text
+      AND ${recoveryLinkSql(effectId, sql`linked.cause_id`)}
       AND (linked_cause.blocked_at IS NOT NULL
         OR linked_cause.first_failed_at + interval '24 hours' <= statement_timestamp())
   ) OR EXISTS (
@@ -244,6 +268,7 @@ export function externalEffectRecordedKeySql(
   effectId: SQL,
   operation: string,
   credentialKey: string,
+  push?: { id: string; fingerprint?: string },
 ): SQL {
   const scopeKey = repositoryScopeKeySql({
     provider: sql`ep.git_provider`,
@@ -254,9 +279,10 @@ export function externalEffectRecordedKeySql(
     ${scopeKey} AS scope_key, ops.audit || ':' || ops.operation AS work_kind,
     ${credentialKey}::text AS credential_key, ep.id AS project_id,
     CASE WHEN ${credentialKey}::text ~ '^(app|gitlab_bot):' THEN split_part(${credentialKey}::text, ':', 2) END
-      AS integration_id, NULL::jsonb AS credential_fingerprint
-    FROM (SELECT p.id, p.account_id, p.git_provider, p.repo_url, p.forge_repo_id, ee.effect_kind
+      AS integration_id, ${push?.fingerprint ?? null}::jsonb AS credential_fingerprint
+    FROM (SELECT p.id, p.account_id, ${push ? sql`r.git_provider,r.repo_url,r.forge_repo_id` : sql`p.git_provider,p.repo_url,p.forge_repo_id`}, ee.effect_kind
       FROM task_effects ee JOIN tasks et ON et.id = ee.task_id JOIN projects p ON p.id = et.project_id
+      ${push ? sql`JOIN git_push_requests r ON r.owner_effect_id=ee.id AND r.task_id=et.id AND r.project_id=p.id AND r.id=${push.id} AND r.credential_fence ? 'checkout'` : sql``}
       WHERE ee.id = ${effectId} LIMIT 1) ep
     JOIN (VALUES ${sql.join(
       operations.map(
@@ -272,8 +298,9 @@ export function externalEffectRecordedBlockedSql(
   effectId: SQL,
   operation: string,
   credentialKey: string,
+  push?: { id: string },
 ): SQL<boolean> {
   return sql<boolean>`EXISTS (
-    SELECT 1 FROM (${externalEffectRecordedKeySql(effectId, operation, credentialKey)}) ek
+    SELECT 1 FROM (${externalEffectRecordedKeySql(effectId, operation, credentialKey, push)}) ek
     WHERE ${externalCauseBlockedSql(selectedKey)})`;
 }

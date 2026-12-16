@@ -1134,6 +1134,7 @@ fn secret_operations() -> Value {
             command["gitToken"] = sealed("git-token");
             command["authScheme"] = json!("github_token");
             command["credentialExpiresAt"] = Value::Null;
+            command["pinned"] = json!({"taskId":"9","worktreePath":"/repos/worktrees/repo/1","expectedExecutionGeneration":2,"expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":"c".repeat(40)});
         }
         cases.push(json!({"name":name, "message":command_message(&id, command), "acks":[CommandAckMessage::accepted_with_result(id.clone(), json!({"pushId":"explicit-lease", "started":true}))]}));
     }

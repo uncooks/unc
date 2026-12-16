@@ -1237,6 +1237,22 @@ describe("code-target checkout and push contracts", () => {
       expectedRemoteHeadSha: sha,
       ...credential,
     };
+    if (type === "GitPush") {
+      const pinned = {
+        ...exact,
+        taskId: "task-1",
+        worktreePath: "/repos/worktrees/repo/42",
+        sourceSha: "c".repeat(40),
+      };
+      expect(runtimeCommandBodySchema.parse({ ...command, pinned })).toMatchObject({
+        pinned,
+        expectedRemoteHeadSha: sha,
+      });
+      expect(
+        runtimeCommandBodySchema.safeParse({ ...command, pinned: { ...pinned, sourceSha: "abc" } })
+          .success,
+      ).toBe(false);
+    }
     expect(runtimeCommandBodySchema.parse(command)).toMatchObject({ expectedRemoteHeadSha: sha });
     expect(
       runtimeCommandBodySchema.parse({ ...command, alreadyLandedProofSha: sha }),

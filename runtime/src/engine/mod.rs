@@ -9406,6 +9406,7 @@ impl RuntimeEngine {
                 Ok(None)
             }
             Command::GitPush {
+                pinned,
                 agent_id,
                 repo_url,
                 verified_owner,
@@ -9431,6 +9432,7 @@ impl RuntimeEngine {
                 self.start_git_push(
                     "GitPush",
                     GitPushJob {
+                        pinned,
                         agent_id,
                         repo_url,
                         verified_owner,
@@ -9478,6 +9480,7 @@ impl RuntimeEngine {
                 self.start_git_push(
                     "GitPushSsh",
                     GitPushJob {
+                        pinned: None,
                         agent_id,
                         repo_url,
                         verified_owner,
@@ -11012,9 +11015,15 @@ impl RuntimeEngine {
         job: &GitPushJob,
         path: &std::path::Path,
     ) -> Result<PushExecutionEvidence> {
+        let pinned = job.pinned.as_ref().map(|p| SshPushExecution {
+            task_id: p.task_id.clone(),
+            execution_generation: p.expected_execution_generation,
+            spawn_incarnation_id: p.expected_spawn_incarnation_id,
+            worktree_path: p.worktree_path.clone().into(),
+        });
         let ssh = match &job.credential {
             GitPushCredential::Ssh(execution, _) => Some(execution),
-            GitPushCredential::Token(..) => None,
+            GitPushCredential::Token(..) => pinned.as_ref(),
         };
         let stale = || RuntimeError::Other("Git push execution or checkout does not match".into());
         let exact_session = if let Some(execution) = ssh {
@@ -11266,6 +11275,7 @@ impl RuntimeEngine {
             }
         };
         let job = RunningGitPush {
+            source_sha: job.pinned.and_then(|p| p.source_sha),
             repo_url: job.repo_url,
             verified_owner: job.verified_owner,
             branch: job.branch,
@@ -12894,6 +12904,7 @@ impl PushWorkspace {
 
 /// A push request before workspace admission.
 struct GitPushJob {
+    pinned: Option<crate::wire::PinnedPush>,
     agent_id: AgentId,
     repo_url: String,
     verified_owner: crate::types::VerifiedRepoOwner,
@@ -12910,6 +12921,7 @@ struct GitPushJob {
 
 /// A push that owns its branch reservation and active transport credential.
 struct RunningGitPush {
+    source_sha: Option<String>,
     repo_url: String,
     verified_owner: crate::types::VerifiedRepoOwner,
     branch: String,
@@ -13005,7 +13017,13 @@ async fn run_git_push_job(
                 Ok(())
             }) as Arc<repo::SshPushPermission<'static>>
         });
-    let landed = {
+    let source = job
+        .source_sha
+        .as_deref()
+        .map(git2::Oid::from_str)
+        .transpose()
+        .map_err(|_| RuntimeError::Other("Invalid push source".into()))?;
+    let (landed, source_pin) = {
         let (witness, target, branch) = (workspace.clone(), target.clone(), job.branch.clone());
         let expected_remote_head_sha = job.expected_remote_head_sha.clone();
         let already_landed_proof_sha = job.already_landed_proof_sha.clone();
@@ -13015,6 +13033,11 @@ async fn run_git_push_job(
                 let (resolved, _) = witness.verify()?;
                 let bare_path = resolved.bare().descriptor_path();
                 let head = crate::pre_push_hook::local_head(&bare_path, &branch)?;
+                if source.is_some_and(|sha| sha != head) {
+                    return Err(crate::types::WorktreeCliError::CommandFailed(
+                        "Result source changed".into(),
+                    ));
+                }
                 let remote = repo::remote_branch_head(&bare_path, &target, &branch)?;
                 if remote == Some(head) {
                     crate::git_transport::verify_already_landed(
@@ -13026,14 +13049,17 @@ async fn run_git_push_job(
                     if let Some(permission) = ssh_permission {
                         permission(crate::git_transport::GIT_NETWORK_OPERATION_TIMEOUT)?;
                     }
-                    return Ok(Some(head.to_string()));
+                    return Ok((Some(head.to_string()), None));
                 }
                 crate::git_transport::verify_expected_remote_head(
                     &branch,
                     expected_remote_head_sha.as_deref(),
                     remote,
                 )?;
-                Ok::<_, crate::types::WorktreeCliError>(None)
+                Ok::<_, crate::types::WorktreeCliError>((
+                    None,
+                    source.map(|head| crate::git_transport::PushPin { head, remote }),
+                ))
             })
             .await?
     };
@@ -13127,6 +13153,14 @@ async fn run_git_push_job(
             Some(pin)
         }
     };
+    if let (Some(check), Some(frozen)) = (pin, source_pin) {
+        if check.head != frozen.head {
+            return Err(RuntimeError::Other(
+                "Result source changed during hook".into(),
+            ));
+        }
+    }
+    let pin = pin.or(source_pin);
     if pin.is_some() && job.credential_expires_at.is_some() {
         let scheme = job.auth_scheme.ok_or_else(|| {
             RuntimeError::Other("expiring push requires an explicit authentication scheme".into())
@@ -28478,6 +28512,7 @@ esac
 
         // GitPush needs the coordinator worktree: the pre-push hook runs there.
         let push = |push_id: &str| Command::GitPush {
+            pinned: None,
             expected_remote_head_sha: None,
             already_landed_proof_sha: None,
             agent_id: agent_id.clone(),
@@ -29896,6 +29931,54 @@ mod cleanup_root_tests {
             renewal_fixture_with_options(ForgeOptions::default()).await
         }
 
+        #[tokio::test]
+        async fn git_push_source_is_independent_of_destination_under_claim() {
+            use crate::git_transport::test_forge::{commit_file, git};
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            for mode in ["match", "before", "hook", "lease"] {
+                let (engine, _repos, forge, mut pending, bare, wt, head) = renewal_fixture().await;
+                let remote = forge.repo_path(PUSH_TEST_REPO);
+                let current = || git(&remote, &["rev-parse", "refs/heads/feature"]);
+                let old = current();
+                pending.expected_remote_head_sha = Some(if mode == "lease" {
+                    "b".repeat(40)
+                } else {
+                    old.clone()
+                });
+                pending.credential_expires_at = None;
+                pending.merge_check_base = None;
+                let (mut job, workspace, lease) =
+                    engine.admit_git_push("GitPush", pending).await.unwrap();
+                job.source_sha = Some(head.clone());
+                if mode == "before" {
+                    commit_file(&bare, "feature", "README", "advanced");
+                }
+                if mode == "hook" {
+                    renewal_hook(&wt, "git update-ref refs/heads/feature HEAD^");
+                }
+                let result = crate::blocking::with_operation_lifetime(
+                    lease.clone(),
+                    run_git_push_job(
+                        job,
+                        workspace,
+                        lease,
+                        &engine.signal_tx,
+                        &engine.repo_locks,
+                        &engine.push_credential_renewals,
+                        &engine.ssh_push_permissions,
+                    ),
+                )
+                .await;
+                if mode == "match" {
+                    assert_eq!(result.unwrap(), head);
+                    assert_eq!(current(), head);
+                } else {
+                    assert!(result.is_err(), "{mode}");
+                    assert_eq!(current(), old);
+                }
+            }
+        }
+
         async fn run_fixture_push(engine: &RuntimeEngine, job: GitPushJob) -> Result<String> {
             let (job, workspace, lease) = engine.admit_git_push("GitPush", job).await?;
             crate::blocking::with_operation_lifetime(
@@ -29962,6 +30045,7 @@ mod cleanup_root_tests {
                 let mut signals = engine.subscribe_signals();
                 let ack = engine
                     .handle_command(Command::GitPush {
+                        pinned: None,
                         expected_remote_head_sha: None,
                         already_landed_proof_sha: None,
                         push_id: format!("classified-{name}"),
@@ -30083,6 +30167,7 @@ mod cleanup_root_tests {
             .await
             .unwrap();
             let job = GitPushJob {
+                pinned: None,
                 expected_remote_head_sha: None,
                 already_landed_proof_sha: None,
                 agent_id: AgentId::new("push-owner"),
@@ -30175,6 +30260,7 @@ mod cleanup_root_tests {
             for replace_checkout in [false, true] {
                 let (engine, repos, forge, mut job, bare, wt, _) = renewal_fixture().await;
                 job.credential_expires_at = None;
+                job.hook_timeout = Duration::from_secs(30);
                 let remote = forge.repo_path(PUSH_TEST_REPO);
                 let before = git(&remote, &["rev-parse", "refs/heads/feature"]);
                 job.expected_remote_head_sha = Some(before.clone());
@@ -30191,7 +30277,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 );
                 let mut signals = engine.subscribe_signals();
                 engine.start_git_push("GitPush", job).await.unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     while !entered.exists() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -30233,6 +30319,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             renewal_hook(&wt, "exit 0");
             let push_id = job.push_id.clone();
             let replacement = GitPushJob {
+                pinned: None,
                 expected_remote_head_sha: None,
                 already_landed_proof_sha: None,
                 agent_id: job.agent_id.clone(),
@@ -30645,6 +30732,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 &["worktree", "add", "--detach", wt.to_str().unwrap(), &lease],
             );
             let job = |proof: Option<String>| GitPushJob {
+                pinned: None,
                 agent_id: AgentId::new("owner"),
                 repo_url: url.clone(),
                 verified_owner: test_command_owner(&url),
@@ -30958,6 +31046,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             }
 
             let push = |push_id: &str| Command::GitPush {
+                pinned: None,
                 expected_remote_head_sha: None,
                 already_landed_proof_sha: None,
                 push_id: push_id.to_string(),

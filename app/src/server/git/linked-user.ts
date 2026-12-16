@@ -79,8 +79,10 @@ async function resolveLinkedUserPushFromRoot(
       remote ?? (await createGitProviderForProject(db, { projectId: project.id, actor: null }));
     if (
       !(await provider.checkUserPushAccess({ userId: link.accountId, login: link.login })).allowed
-    )
+    ) {
+      if (remote) throw new CoverageChangedError();
       return null;
+    }
     const token = await getForgeUserToken(db, link.userId, link.providerId, {
       minRemaining: 15 * 60_000,
       fresh,

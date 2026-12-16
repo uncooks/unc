@@ -128,16 +128,16 @@ function terminalGoalPushSql(kind?: PublicationKind): SQL {
 function publicationRoutingSql(kind?: PublicationKind): SQL {
   return sql`(SELECT CASE WHEN ${terminalGoalPushSql(kind)} THEN NULL::text
       WHEN p.id IS NULL THEN ${taskHost}
-      WHEN p.state = 'dispatching' THEN p.runtime_id END
+      WHEN p.state = 'dispatching' AND NOT (p.send_attempts > 0 AND coalesce(p.credential_fence ? 'checkout',false)) THEN p.runtime_id END
     FROM (SELECT ${currentPushIdSql(kind)} AS id OFFSET 0) wanted_push
-    LEFT JOIN LATERAL (SELECT id, state, runtime_id FROM git_push_requests
+    LEFT JOIN LATERAL (SELECT id, state, runtime_id, send_attempts, credential_fence FROM git_push_requests
       WHERE id = wanted_push.id LIMIT 1) p ON true)`;
 }
 
 function gitPushRoutingSql(runtimeId?: string | SQL): SQL {
   return sql`(SELECT p.runtime_id FROM git_push_requests p
     WHERE p.id = ${effectivePushIdSql(sql`task_effects.payload->>'pushId'`)}
-      AND p.state = 'dispatching' AND p.origin <> 'ssh'
+      AND p.state = 'dispatching' AND NOT (p.send_attempts > 0 AND coalesce(p.credential_fence ? 'checkout',false)) AND p.origin <> 'ssh'
       ${runtimeId === undefined ? sql`` : sql`AND p.runtime_id = ${runtimeId}`})`;
 }
 
@@ -147,11 +147,11 @@ function effectPushProbeRoutingSql(): SQL {
   const pushId = effectivePushIdSql(sql`CASE WHEN ${native} THEN task_effects.payload->>'pushId'
     ELSE ${currentPushSeedSql()} END`);
   return sql`(SELECT CASE WHEN ${terminalGoalPushSql()} THEN NULL::text
-      WHEN ${native} THEN CASE WHEN p.state = 'dispatching' AND p.origin <> 'ssh' THEN p.runtime_id END
+      WHEN ${native} THEN CASE WHEN p.state = 'dispatching' AND NOT (p.send_attempts > 0 AND coalesce(p.credential_fence ? 'checkout',false)) AND p.origin <> 'ssh' THEN p.runtime_id END
       WHEN p.id IS NULL THEN ${taskHost}
-      WHEN p.state = 'dispatching' THEN p.runtime_id END
+      WHEN p.state = 'dispatching' AND NOT (p.send_attempts > 0 AND coalesce(p.credential_fence ? 'checkout',false)) THEN p.runtime_id END
     FROM (SELECT ${pushId} AS id OFFSET 0) wanted_push
-    LEFT JOIN LATERAL (SELECT id, state, runtime_id, origin FROM git_push_requests
+    LEFT JOIN LATERAL (SELECT id, state, runtime_id, send_attempts, credential_fence, origin FROM git_push_requests
       WHERE id = wanted_push.id LIMIT 1) p ON true)`;
 }
 
@@ -258,7 +258,7 @@ const attemptAgentArm: CandidateArm = {
 
 const dispatchingPushTasks = (runtimeId: string | SQL) =>
   sql`SELECT p.task_id FROM git_push_requests p
-    WHERE p.runtime_id = ${runtimeId} AND p.state = 'dispatching'`;
+    WHERE p.runtime_id = ${runtimeId} AND p.state = 'dispatching' AND NOT (p.send_attempts > 0 AND coalesce(p.credential_fence ? 'checkout',false))`;
 
 // The exact push-chain decision is common to all three ways to reach a
 // publication. The owner union supplies only task keys, not routing policy.

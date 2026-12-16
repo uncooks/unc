@@ -1086,6 +1086,7 @@ pub enum WireCommand {
         credential_expires_at: Option<String>,
     },
     GitPush {
+        pinned: Option<PinnedPush>,
         #[serde(rename = "agentId")]
         agent_id: String,
         #[serde(rename = "repoUrl")]
@@ -4288,6 +4289,17 @@ fn validate_paired_repo_owner(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedPush {
+    pub task_id: String,
+    pub expected_execution_generation: u64,
+    #[serde(deserialize_with = "canonical_uuid")]
+    pub expected_spawn_incarnation_id: uuid::Uuid,
+    pub worktree_path: String,
+    pub source_sha: Option<String>,
+}
+
 fn validate_exact_execution(
     task_id: &str,
     generation: u64,
@@ -5165,6 +5177,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             credential_expires_at,
         }),
         WireCommand::GitPush {
+            pinned,
             agent_id,
             repo_url,
             verified_owner,
@@ -5179,6 +5192,17 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             pre_push_hook_timeout_secs,
             merge_check_base,
         } => Ok(Command::GitPush {
+            pinned: {
+                if let Some(p) = &pinned {
+                    validate_exact_execution(
+                        &p.task_id,
+                        p.expected_execution_generation,
+                        Some(&p.worktree_path),
+                    )?;
+                    validate_optional_remote_sha(p.source_sha.as_deref(), "sourceSha")?;
+                }
+                pinned
+            },
             agent_id: AgentId::new(agent_id),
             repo_url,
             verified_owner,
@@ -9319,6 +9343,30 @@ mod tests {
             }
             _ => panic!("expected GitPush"),
         }
+    }
+
+    #[test]
+    fn git_push_pinned_source_is_checked_separately() {
+        let command = |source: &str| {
+            let wire:WireCommand=decode_command(serde_json::json!({
+          "type":"GitPush","agentId":"42","credentialExpiresAt":null,
+          "repoUrl":"https://github.com/owner/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
+          "authScheme":"github_token","gitToken":"token","branch":"feature",
+          "pushId":"result-push","prePushHookTimeoutSecs":600,
+          "pinned":{"taskId":"task","worktreePath":"/test","expectedExecutionGeneration":2,
+          "expectedSpawnIncarnationId":"12345678-1234-4123-a123-123456789012","sourceSha":source}
+        })).unwrap();
+            wire_command_to_command(wire)
+        };
+        assert!(matches!(
+            command(&"a".repeat(40)).unwrap(),
+            Command::GitPush {
+                pinned: Some(_),
+                expected_remote_head_sha: None,
+                ..
+            }
+        ));
+        assert!(command("abc").is_err());
     }
 
     #[test]

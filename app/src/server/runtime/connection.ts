@@ -56,6 +56,7 @@ import {
   isEphemeralRuntimeTelemetrySignal,
   describeInvalidRuntimeFrame,
   parseInboundFromRuntime,
+  pinnedPushCapability,
   repositoryHookCapability,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
@@ -2312,6 +2313,8 @@ export async function sendCommandWithAckLocal(
   const hookCapability =
     message.command.type === "ProviderOp" && repositoryHookCapability(message.command.op);
   if (hookCapability) required.add(hookCapability);
+  const pushCapability = pinnedPushCapability(message.command);
+  if (pushCapability) required.add(pushCapability);
   for (const requiredCapability of required) {
     if (!capabilities?.has(requiredCapability)) {
       throw new CommandNotDispatchedError(

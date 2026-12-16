@@ -1037,6 +1037,7 @@ impl WsClient {
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
+                    "pinned_push_v1".to_owned(),
                 ])
                 .chain(
                     self.config
@@ -3358,6 +3359,7 @@ mod tests {
                     REPOSITORY_BOUND_READS_CAPABILITY,
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
+                    "pinned_push_v1",
                 ])
             );
             shutdown_tx.send_replace(true);

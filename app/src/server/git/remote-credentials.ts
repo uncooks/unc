@@ -125,6 +125,10 @@ export async function prepareRemoteHookAdmin(
   return { target, anchor, ...(await remoteHookCredential(db, selection)) };
 }
 
+export async function pinnedPushProbeCredential(db: AppDb, anchor: RemoteAnchor) {
+  return issue(db, anchor, { op: "provider_read", actor: null });
+}
+
 async function issue(
   db: AppDb,
   anchor: RemoteAnchor,
