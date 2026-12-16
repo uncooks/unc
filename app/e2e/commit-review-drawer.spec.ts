@@ -2207,7 +2207,12 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await enterReview(page);
     await page.getByTestId("diff-scope-task").click();
     await expect(page.getByTestId("diff-scope-task")).toHaveAttribute("aria-selected", "true");
-    await expect(content.getByTestId("commit-drawer-branch").first()).toBeVisible();
+    // Base from the saved task snapshot, then the head; the unmarked "base"
+    // placeholder shown while the snapshot loads does not count.
+    await expect(content.getByTestId("commit-drawer-branch")).toHaveText([
+      "master",
+      "unc/commit-review-454/coordinator",
+    ]);
     await expect(content.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
     await expect(content.locator('a[href*="/tree/"]')).toHaveCount(0);
     expect(await content.innerHTML()).not.toContain("github.com/acme/api/tree");

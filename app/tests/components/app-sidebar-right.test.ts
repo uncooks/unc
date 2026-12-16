@@ -641,7 +641,7 @@ describe("partitionArtifacts", () => {
 
   it("keeps a diff out of the git, memory and child-task sections", () => {
     const partitioned = partitionArtifacts([artifact({ id: "a-diff", type: "diff" })]);
-    expect(partitioned.git).toEqual({ pr: null, branch: null, commits: [] });
+    expect(partitioned.git).toEqual({ pr: null, branch: null, latestBranch: null, commits: [] });
     expect(partitioned).not.toHaveProperty("memories");
     expect(partitioned.childTasks).toEqual([]);
   });
@@ -961,12 +961,27 @@ describe("historical branch row", () => {
   });
 
   it("keeps a retained branch readable after the project loses its repository", () => {
-    expect(taskSidebarGitSection({ hasCodeRepo: true, retainedBranch: true })).toBe("full");
-    expect(taskSidebarGitSection({ hasCodeRepo: true, retainedBranch: false })).toBe("full");
-    expect(taskSidebarGitSection({ hasCodeRepo: false, retainedBranch: true })).toBe(
-      "retained-branch",
-    );
-    expect(taskSidebarGitSection({ hasCodeRepo: false, retainedBranch: false })).toBeNull();
+    const older = { ...branch, id: "b-0", createdAt: new Date("2026-09-16T10:00:00Z") };
+    const pr: SidebarArtifact = { ...branch, id: "p-1", type: "pr", title: "Fix", prNumber: 7 };
+    const withBranch = partitionArtifacts([branch, older]).git;
+    // The full section folds the branch into the PR; the PR is not drawn
+    // without Git controls, so it must not hide the branch there.
+    const withPr = partitionArtifacts([pr, branch, older]).git;
+    expect(withPr.branch).toBeNull();
+    const none = partitionArtifacts([pr]).git;
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: withBranch })).toEqual({
+      kind: "full",
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: none })).toEqual({ kind: "full" });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: withBranch })).toEqual({
+      kind: "retained-branch",
+      branch,
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: withPr })).toEqual({
+      kind: "retained-branch",
+      branch,
+    });
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: none })).toBeNull();
   });
 
   it("shows the open as busy, with a spinner in the icon slot, while it verifies", () => {

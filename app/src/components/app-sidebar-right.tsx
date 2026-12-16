@@ -1057,7 +1057,10 @@ export interface PartitionedArtifacts {
   childTasks: SidebarArtifact[];
   git: {
     pr: SidebarArtifact | null;
+    /** The newest pushed branch, or null when a PR stands in for it. */
     branch: SidebarArtifact | null;
+    /** The newest pushed branch, whether or not a PR exists. */
+    latestBranch: SidebarArtifact | null;
     commits: SidebarArtifact[];
   };
   screenshots: SidebarArtifact[];
@@ -1157,12 +1160,15 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
     }
   }
 
-  // Fold branch into PR when both exist
-  if (pr && branch) branch = null;
-
   return {
     childTasks,
-    git: { pr, branch, commits: sortCommitsChronologically(commits) },
+    git: {
+      pr,
+      // Fold branch into PR when both exist
+      branch: pr ? null : branch,
+      latestBranch: branch,
+      commits: sortCommitsChronologically(commits),
+    },
     screenshots,
     files,
   };
@@ -1173,16 +1179,18 @@ function repoWebBase(repoUrl: string): string {
 }
 
 /**
- * Which Git section the task sidebar draws. Actions, counts and commits need
- * the project's current repository; a pushed branch is history and stays
- * readable without it.
+ * Which Git section the task sidebar draws. Actions, counts, the PR and
+ * commits need the Git controls (a task that delivers code in a project with a
+ * current repository); a pushed branch is history and stays readable without
+ * them. The PR is not drawn there, so it cannot stand in for the branch.
  */
 export function taskSidebarGitSection(input: {
   hasCodeRepo: boolean;
-  retainedBranch: boolean;
-}): "full" | "retained-branch" | null {
-  if (input.hasCodeRepo) return "full";
-  return input.retainedBranch ? "retained-branch" : null;
+  git: PartitionedArtifacts["git"];
+}): { kind: "full" } | { kind: "retained-branch"; branch: SidebarArtifact } | null {
+  if (input.hasCodeRepo) return { kind: "full" };
+  const branch = input.git.latestBranch;
+  return branch ? { kind: "retained-branch", branch } : null;
 }
 
 function artifactHref(
@@ -2621,10 +2629,7 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
-  const gitSection = taskSidebarGitSection({
-    hasCodeRepo,
-    retainedBranch: partitioned.git.branch != null,
-  });
+  const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
   const listedChildIds = new Set(
@@ -3447,7 +3452,7 @@ function TaskRightSidebar() {
         })()}
 
       {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
-      {!!data && gitSection === "full" && (
+      {!!data && gitSection?.kind === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             {(() => {
@@ -3754,14 +3759,14 @@ function TaskRightSidebar() {
 
       {/* History outlives the project's repository: a pushed branch stays
           readable, and opens only if its original repository still verifies. */}
-      {!!data && gitSection === "retained-branch" && partitioned.git.branch && (
+      {!!data && gitSection?.kind === "retained-branch" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             <h3 className="sect">Git</h3>
           </div>
           <div className="flex flex-col gap-0.5">
             <ArtifactRow
-              artifact={partitioned.git.branch}
+              artifact={gitSection.branch}
               onSelect={setSelectedArtifact}
               gitProvider={null}
               repoUrl={null}
