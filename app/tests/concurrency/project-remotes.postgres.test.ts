@@ -1,3 +1,19 @@
+import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
+import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
+import { appRouter } from "@/server/trpc/router";
+import * as appSync from "@/server/git/github-app/installation-sync";
+import { setGitlabHostOpsForTests } from "@/server/git/gitlab-bot/host-ops";
+import * as observerInventory from "@/server/git/observer-inventory";
+import {
+  requireObserverWindow,
+  freezeObservers,
+  withObserverJournal,
+  checkObserverRelease,
+} from "@/server/git/observer-journal";
+import { runObserverAction } from "@/server/git/observer-scan";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { maintenanceHttp } from "@/server/runtime/maintenance";
+import { startScheduler } from "@/server/scheduler/runner";
 import * as remoteConnection from "@/server/git/remote-connection";
 import {
   projectRepositoryMetadata,
@@ -26,7 +42,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { offlineBackfill } from "@/server/git/offline-backfill";
-import { offlineSignedPolicy } from "@/server/git/offline-signed-policy";
+import { transferSchema, offlineSignedPolicy } from "@/server/git/offline-signed-policy";
 import { activateSignedPolicy } from "@/server/git/activate-signed-policy";
 import { installSignedPolicyActivationSignal } from "@/server/git/signed-policy-activation-signal";
 import { RuntimeReplicaRouter } from "@/server/replica/runtime";
@@ -148,7 +164,7 @@ import { openTestSecret, sealTestSecret, seedAccount, unverifiedPat } from "../h
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { signalEnvelope } from "../helpers/runtime-signal";
+import { activeAgentsSignal, signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
@@ -1374,6 +1390,439 @@ describePostgres("project remote storage", () => {
     checkedAt: "2025-01-01T01:02:03.123000Z",
   };
 
+  async function startObservers(transfer: object, directory: string) {
+    const { db } = first;
+    vi.stubEnv("BETTER_AUTH_SECRET", "observer-test-secret".repeat(3));
+    await db
+      .insert(users)
+      .values({ id: "observer", name: "Operator", email: "observer@example.test" });
+    await db.insert(members).values({
+      id: "observer",
+      organizationId: owner.accountId,
+      userId: "observer",
+      role: "admin",
+      createdAt: new Date(),
+    });
+    const pin = await freezeObservers(db, directory, transfer, null);
+    vi.stubEnv("UNC_GIT_MAINTENANCE", "activation");
+    vi.stubEnv("UNC_OBSERVER_DIR", directory);
+    vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+    vi.stubEnv("UNC_OBSERVER_ORIGINAL", pin.original);
+    return pin;
+  }
+
+  it("binds two consecutive exact ungranted PAT scans to current admin, run and deadlines", async () => {
+    const { db } = first;
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...repo, repoUrl: root.repoUrl }),
+    );
+    const pat = await seedGithubPat(
+      [root.repoUrl, secondRoot.repoUrl].map((repoUrl, i) => ({
+        repoUrl,
+        repoUrlKey: repositoryCoordinates(repoUrl).repoUrlKey,
+        forgeRepoId: i ? "43" : "42",
+        verifiedAt,
+      })),
+    );
+    const directory = mkdtempSync(join(tmpdir(), "held-pat-"));
+    const transfer = { test: true };
+    let pin = await startObservers(transfer, directory);
+    const action = (receiptId?: string) =>
+      runObserverAction(db, "observer", {
+        accountId: owner.accountId,
+        integrationId: pat.id,
+        runId: pin.runId,
+        original: pin.original,
+        ...(receiptId ? { action: "retire", receiptId } : { action: "scan" }),
+      });
+    const release = () =>
+      withObserverJournal(directory, pin, "use", (state) =>
+        db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
+      );
+    const expiry = new Date(Date.now() + 3600000);
+    let mode = "transient";
+    const spy = vi
+      .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+      .mockImplementation(function (this: RuntimeGitProvider, expected) {
+        const firstPath = expected === "42";
+        const response = () => {
+          const repositoryObservation = {
+            gitProvider: "github" as const,
+            repoUrl: this.repository.repoUrl,
+            repoId: firstPath ? "77" : "43",
+          };
+          if (mode === "denyA" || mode === "denyB") {
+            repositoryObservation.repoId = firstPath ? "42" : "43";
+            if ((mode === "denyA") === firstPath)
+              return {
+                denied: "write_denied" as const,
+                repositoryObservation,
+                cutoverExpiresAt: expiry.toISOString(),
+              };
+            return {
+              ...repositoryObservation,
+              owner: { login: "member", userId: "1", email: null },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            };
+          }
+          if (firstPath)
+            return {
+              denied: "repository_identity_mismatch" as const,
+              repositoryObservation,
+              cutoverExpiresAt: expiry.toISOString(),
+            };
+          if (mode === "transient") return { denied: "transient" as const, repositoryObservation };
+          if (mode === "missing") return { denied: "write_denied" as const, repositoryObservation };
+          if (mode === "success")
+            return {
+              ...repositoryObservation,
+              owner: { login: "member", userId: "1", email: null },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            };
+          return {
+            denied: "write_denied" as const,
+            repositoryObservation,
+            cutoverExpiresAt: expiry.toISOString(),
+          };
+        };
+        return Promise.resolve(response());
+      });
+    try {
+      const current = join(directory, "journal");
+      await expect(release()).rejects.toThrow("incomplete");
+      expect(await action()).toMatchObject({ status: "incomplete" });
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+      mode = "missing";
+      expect(await action()).toMatchObject({ status: "incomplete" });
+      for (const path of ["denyA", "denyB"]) {
+        mode = path;
+        expect(await action()).toMatchObject({ status: "denied" });
+      }
+      mode = "success";
+      expect(await action()).toMatchObject({ status: "denied" });
+      mode = "both";
+      expect(await action()).toMatchObject({ status: "denied" });
+      const prior = readFileSync(current);
+      mode = "transient";
+      expect(await action()).toMatchObject({ status: "incomplete" });
+      const latest = readFileSync(current);
+      writeFileSync(current, prior);
+      await expect(action()).rejects.toThrow("differs");
+      writeFileSync(current, latest);
+      mode = "both";
+      expect(await action()).toMatchObject({ status: "denied" });
+      const old = must((await action()).receiptId, "proof");
+      await expect(release()).rejects.toThrow("incomplete");
+      pin = await freezeObservers(db, directory, transfer, pin);
+      vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+      expect(await action()).toMatchObject({ status: "denied" });
+      const receipt = must((await action()).receiptId, "new proof");
+      await expect(action(old)).rejects.toThrow("stale");
+      const revoke = async (role: string) =>
+        db.update(members).set({ role }).where(eq(members.id, "observer"));
+      await revoke("member");
+      await expect(action(receipt)).rejects.toThrow("admin");
+      await revoke("admin");
+      const clock = vi
+        .spyOn(observerInventory, "observerClock")
+        .mockResolvedValue(expiry.getTime());
+      await expect(action(receipt)).rejects.toThrow("expired");
+      clock.mockRestore();
+      expect(await action(receipt)).toEqual({ status: "retired", receiptId: receipt });
+      const released = await release();
+      expect(released).toMatchObject({ validUntil: expiry.toISOString() });
+      const switchAt = (time: number) => () => {
+        requireObserverWindow(
+          Date.parse(released.checkedAt),
+          Date.parse(must(released.validUntil, "exclusive deadline")),
+          time,
+        );
+      };
+      expect(switchAt(expiry.getTime() - 1)).not.toThrow();
+      expect(switchAt(expiry.getTime())).toThrow("expired");
+      await revoke("member");
+      await expect(release()).rejects.toThrow("admin");
+      await revoke("admin");
+      await expect(action(receipt)).rejects.toThrow();
+      const late = vi.spyOn(observerInventory, "observerClock").mockResolvedValue(expiry.getTime());
+      await expect(release()).rejects.toThrow("expired");
+      late.mockRestore();
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+      expect(readFileSync(current, "utf8")).not.toContain("github-token");
+      await db
+        .update(accountIntegrations)
+        .set({ accessRevision: 2 })
+        .where(eq(accountIntegrations.id, pat.id));
+      await expect(release()).rejects.toThrow("generation");
+      await expect(freezeObservers(db, directory, transfer, pin)).rejects.toThrow("generation");
+    } finally {
+      spy.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("holds an interrupted bot scan across restart and omission on the effective port", async () => {
+    const { db } = first;
+    const route = {
+      ...owner,
+      gitProvider: "gitlab" as const,
+      defaultBranch: "main",
+      state: "attached" as const,
+      forgeRepoId: "42",
+      origin: "http://forge.example:444",
+      repoUrl: "http://forge.example:444/Team/Repo.git",
+    };
+    const remote = await db.transaction((tx) => insertProjectRemote(tx, route));
+    await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...route,
+        projectId: "two",
+        origin: "http://forge.example:445",
+        repoUrl: "http://forge.example:445/Team/Repo.git",
+      }),
+    );
+    const integrationId = await seedGitlabBot(db, {
+      ...owner,
+      host: "forge.example:444",
+      memberships: [],
+      grants: [],
+    });
+    const directory = mkdtempSync(join(tmpdir(), "held-bot-"));
+    const transfer = { bot: true };
+    const original = await startObservers(transfer, directory);
+    expect(original.observers[0]?.routes).toEqual([remote.id]);
+    await withObserverJournal(directory, original, "use", async (state, save) => {
+      state.pending = { id: integrationId, attempt: crypto.randomUUID(), routes: [remote.id] };
+      await save();
+    });
+    const pin = await freezeObservers(db, directory, transfer, original);
+    vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+    let visible = false;
+    setGitlabHostOpsForTests(() => ({
+      identity: () =>
+        Promise.resolve({ userId: "901", bot: true, username: "svc", tokenExpiresAt: null }),
+      coverage: () =>
+        Promise.resolve({
+          memberships: [],
+          writeEvidence: { canPush: true, tokenExpiresAt: null },
+          paginationComplete: true as const,
+          repositoryObservations: visible
+            ? [
+                {
+                  gitProvider: "gitlab" as const,
+                  repoUrl: "https://forge.example:444/Team/Repo",
+                  repoId: "101",
+                },
+              ]
+            : [],
+        }),
+      lookup: () => Promise.reject(new Error()),
+      projects: () => Promise.reject(new Error()),
+    }));
+    const scan = () =>
+      runObserverAction(db, "observer", {
+        action: "scan",
+        accountId: owner.accountId,
+        integrationId,
+        original: pin.original,
+        runId: pin.runId,
+      });
+    const release = () =>
+      withObserverJournal(directory, pin, "use", (state) =>
+        db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
+      );
+    try {
+      expect(await scan()).toMatchObject({ status: "incomplete", unresolved: 1 });
+      await expect(release()).rejects.toThrow();
+      visible = true;
+      expect(await scan()).toMatchObject({ status: "complete" });
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeTruthy();
+      await release();
+    } finally {
+      setGitlabHostOpsForTests(null);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects held multi-page and malformed App inventories without dropping valid sibling observations", async () => {
+    const { db } = first;
+    stubFakeGithubAppEnv(vi.stubEnv);
+    const fake = createFakeGithubApp();
+    fake.install(73);
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...repo, repoUrl: root.repoUrl }),
+    );
+    await db.insert(accountIntegrations).values({
+      id: "installation",
+      accountId: owner.accountId,
+      provider: "github_app",
+      externalId: "73",
+      displayName: "installation",
+      accessMode: "selected_projects",
+      config: {
+        targetLogin: "acme",
+        targetType: "Organization",
+        repositorySelection: "all",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+      },
+      coverage: [],
+    });
+    const directory = mkdtempSync(join(tmpdir(), "held-app-"));
+    const transfer = { app: true };
+    let pin = await startObservers(transfer, directory);
+    expect(pin.observers[0]).toMatchObject({ lastReportedSize: null });
+    const sync = appSync.syncInstallation;
+    const firstPage = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      full_name: i === 0 ? "team/repo" : "other/r" + String(i),
+    }));
+    let mode = "overflow";
+    const requests: string[] = [];
+    const spy = vi.spyOn(appSync, "syncInstallation").mockImplementation((database, input) =>
+      sync(database, {
+        ...input,
+        github: {
+          ...fake.deps,
+          fetch: (url) =>
+            Promise.resolve().then(() => {
+              requests.push(url);
+              if (mode === "duplicate")
+                return Response.json({
+                  total_count: 2,
+                  repositories: [firstPage[0], { id: 1, full_name: "other/second" }],
+                });
+              if (mode === "invalid")
+                return Response.json({
+                  total_count: 1,
+                  repositories: [{ id: 1, full_name: "invalid" }],
+                });
+              if (mode === "full")
+                return Response.json({ total_count: 100, repositories: firstPage });
+              if (mode === "malformed")
+                return Response.json({
+                  total_count: 2,
+                  repositories: [firstPage[0], { id: "bad" }],
+                });
+              if (mode === "overflow")
+                return Response.json(
+                  {
+                    total_count: 200,
+                    repositories: url.includes("&page=2")
+                      ? Array.from({ length: 100 }, (_, i) => ({
+                          id: i + 102,
+                          full_name: "other/r" + String(i + 102),
+                        }))
+                      : firstPage,
+                  },
+                  {
+                    headers: {
+                      link: '<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"',
+                    },
+                  },
+                );
+              return Response.json({ total_count: 0, repositories: [] });
+            }),
+        },
+      }),
+    );
+    const facts = {
+      id: 73,
+      targetLogin: "acme",
+      targetType: "Organization",
+      repositorySelection: "all",
+      suspendedAt: null,
+      permissions: { metadata: "read" },
+    } as const;
+    const installation = vi.spyOn(fake.minter, "getInstallation").mockResolvedValue(facts);
+    const scan = () =>
+      runObserverAction(db, "observer", {
+        action: "scan",
+        accountId: owner.accountId,
+        integrationId: "installation",
+        original: pin.original,
+        runId: pin.runId,
+      });
+    const release = () =>
+      withObserverJournal(directory, pin, "use", (state) =>
+        db.transaction((tx) => checkObserverRelease(tx, state, transfer)),
+      );
+    try {
+      for (const invalid of [
+        null,
+        { ...facts, permissions: undefined },
+        { ...facts, suspensionExplicit: false },
+        { ...facts, suspendedAt: verifiedAt },
+      ]) {
+        installation.mockResolvedValueOnce(invalid);
+        expect(await scan()).toMatchObject({ status: "incomplete" });
+      }
+      expect(requests).toEqual([]);
+      // An authenticated partial response must not be replayed against a new grant revision.
+      const revision = must((await db.select().from(accountIntegrations))[0], "App").accessRevision;
+      const change = async (value: number) =>
+        db
+          .update(accountIntegrations)
+          .set({ accessRevision: value })
+          .where(eq(accountIntegrations.id, "installation"));
+      installation.mockImplementationOnce(async () => {
+        await change(revision + 1);
+        return facts;
+      });
+      await expect(scan()).rejects.toThrow("generation");
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).toBeNull();
+      await expect(freezeObservers(db, directory, transfer, pin)).rejects.toThrow("generation");
+      await change(revision);
+      const restart = async () => {
+        pin = await freezeObservers(db, directory, transfer, pin);
+        vi.stubEnv("UNC_OBSERVER_RUN", pin.runId);
+      };
+      await restart();
+      mode = "empty";
+      expect(await scan()).toMatchObject({ status: "incomplete" });
+      await expect(release()).rejects.toThrow("contradiction");
+      requests.length = 0;
+      mode = "overflow";
+      expect(await scan()).toMatchObject({ status: "incomplete" });
+      expect(requests).toHaveLength(1);
+      await expect(release()).rejects.toThrow();
+      const marker = (await readProjectRemote(db, remote))?.repositoryConflictRevision;
+      expect(marker).toBeTruthy();
+      mode = "malformed";
+      expect(await scan()).toMatchObject({ status: "incomplete" });
+      expect((await readProjectRemote(db, remote))?.repositoryConflictRevision).not.toBe(marker);
+      for (const invalid of ["invalid", "duplicate"]) {
+        mode = invalid;
+        expect(await scan()).toMatchObject({ status: "incomplete" });
+      }
+      mode = "empty";
+      expect(await scan()).toMatchObject({ status: "complete" });
+      await release();
+      await restart();
+      expect(pin.observers[0]).toMatchObject({ lastReportedSize: 0 });
+      mode = "full";
+      expect(await scan()).toMatchObject({ status: "complete" });
+      await release();
+      await first.query(
+        "UPDATE github_app_installation_reconciles SET generation=generation+1 WHERE installation_id='73'",
+      );
+      await expect(release()).rejects.toThrow("generation");
+      await first.query(
+        "UPDATE account_integrations SET coverage=coverage || coverage WHERE id='installation'",
+      );
+      await expect(restart()).rejects.toThrow("over 100");
+      await db.delete(accountIntegrations);
+      await expect(freezeObservers(db, directory, transfer, pin)).rejects.toThrow();
+    } finally {
+      installation.mockRestore();
+      spy.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   async function activationReplica(transfer: Awaited<ReturnType<typeof offlineSignedPolicy>>) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -1381,7 +1830,8 @@ describePostgres("project remote storage", () => {
       runtimeId,
       connectionId: crypto.randomUUID(),
       activeConnectionSeq: 1,
-      ready: true,
+      ready: !process.env.UNC_OBSERVER_RUN,
+      maintenanceRun: process.env.UNC_OBSERVER_RUN,
       capabilities: ["repository-bound-reads-v1"],
     };
     await db
@@ -1418,7 +1868,29 @@ describePostgres("project remote storage", () => {
           kind: "commandAck",
           commandId,
           accepted: true,
-          result: { ok: true, value: { requiresSignedCommits: observed } },
+          result: {
+            ok: true,
+            value:
+              command.op.type === "verifyGitPatRepository"
+                ? {
+                    gitProvider: "github",
+                    repoUrl: root.repoUrl,
+                    repoId: "42",
+                    owner: { userId: "1", login: "member", email: null },
+                    expiresAt: null,
+                    membershipExpiresAt: null,
+                  }
+                : command.op.type === "gitlabBotIdentity"
+                  ? { userId: "901", bot: true, username: "svc", tokenExpiresAt: null }
+                  : command.op.type === "gitlabBotCoverage"
+                    ? {
+                        memberships: [],
+                        writeEvidence: { canPush: true, tokenExpiresAt: null },
+                        paginationComplete: true,
+                        repositoryObservations: [],
+                      }
+                    : { requiresSignedCommits: observed },
+          },
         };
       },
     });
@@ -1426,6 +1898,24 @@ describePostgres("project remote storage", () => {
     await ownerReplica.start();
     return {
       ops,
+      async scan(work: () => Promise<object>) {
+        const transport = new ReplicaTransport(network.endpoint().io);
+        const client = new RuntimeReplicaRouter(db, transport, {
+          sessions: () => [],
+          validate: () => Promise.resolve(false),
+          send: () => Promise.reject(new Error()),
+        });
+        await transport.start();
+        await client.start();
+        installRuntimeReplicaPort(client);
+        try {
+          return await work();
+        } finally {
+          installRuntimeReplicaPort(undefined);
+          await client.close();
+          await transport.close();
+        }
+      },
       activate(required: boolean | null) {
         observed = required;
         return activateSignedPolicy(
@@ -1476,8 +1966,10 @@ describePostgres("project remote storage", () => {
     ]);
     await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
 
-    const replica = await activationReplica(transfer);
     const scratch = mkdtempSync(join(tmpdir(), "signed-policy-release-"));
+    const botId = await seedGitlabBot(db, { ...owner, memberships: [], grants: [] });
+    const pin = await startObservers(transferSchema.parse(transfer), scratch);
+    const replica = await activationReplica(transfer);
     const release = (receipts: JsonValue) => {
       const file = join(scratch, "release.json");
       writeFileSync(file, JSON.stringify({ transfer, receipts }), { mode: 0o600 });
@@ -1502,6 +1994,47 @@ describePostgres("project remote storage", () => {
       );
     };
     try {
+      expect((await release([])).status).toBe(1);
+      const input = {
+        action: "scan" as const,
+        runId: pin.runId,
+        original: pin.original,
+        accountId: owner.accountId,
+        integrationId: must(
+          pin.observers.find((o) => o.provider === "git_pat"),
+          "PAT",
+        ).id,
+      };
+      const caller = appRouter.createCaller({
+        db,
+        session: { user: { id: "observer" }, session: {} },
+      } as never);
+      vi.stubEnv("UNC_GIT_MAINTENANCE", "fenced");
+      await startScheduler().stop();
+      await expect(caller.reconcileObserver(input)).rejects.toThrow("blocked");
+      vi.stubEnv("UNC_GIT_MAINTENANCE", "activation");
+      await expect(caller.reconcileObserver({ ...input, accountId: "wrong" })).rejects.toThrow(
+        "blocked",
+      );
+      await expect(
+        caller.reconcileObserver({ ...input, runId: crypto.randomUUID() }),
+      ).rejects.toThrow("blocked");
+      expect(await replica.scan(() => caller.reconcileObserver(input))).toMatchObject({
+        status: "complete",
+      });
+      expect(replica.ops.shift()).toMatchObject({
+        type: "verifyGitPatRepository",
+        cutoverExpiry: true,
+      });
+      const botResult = await replica.scan(() =>
+        runObserverAction(db, "observer", { ...input, integrationId: botId }),
+      );
+      expect(replica.ops.shift()).toMatchObject({ type: "gitlabBotIdentity" });
+      expect(replica.ops.shift()).toMatchObject({
+        type: "gitlabBotCoverage",
+        cutoverPagination: true,
+      });
+      expect(botResult).toMatchObject({ status: "complete" });
       const unknown = await replica.activate(null);
       expect(unknown).toEqual([]);
       expect(replica.ops).toHaveLength(1);
@@ -1521,7 +2054,7 @@ describePostgres("project remote storage", () => {
       ]);
       const allowed = await release(receipts);
       expect(allowed.status, allowed.stderr).toBe(0);
-      expect(JSON.parse(allowed.stdout)).toEqual({ verified: 1 });
+      expect(JSON.parse(allowed.stdout)).toMatchObject({ verified: 1, runId: pin.runId });
       expect(replica.ops).toEqual(
         Array.from({ length: 2 }, () => ({
           type: "branch_rules",
@@ -1558,6 +2091,7 @@ describePostgres("project remote storage", () => {
             store: { encrypted: false, tokenKid: null },
             connectionId: crypto.randomUUID(),
             runtimeId: localRuntimeId,
+            instanceId: crypto.randomUUID(),
             apiKey,
             version: "test",
             availableAdapters: [],
@@ -1567,7 +2101,31 @@ describePostgres("project remote storage", () => {
       );
       await ws.waitForAdmission();
       const authority = must(authorityForRuntime(localRuntimeId), "ready local socket");
-      markRuntimeReady(localRuntimeId, authority.connectionId, authority.activeConnectionSeq);
+      await startScheduler().stop();
+      expect(maintenanceHttp("GET", "/api/health", "127.0.0.1")).toBe(true);
+      expect(maintenanceHttp("GET", "/api/health", "172.20.0.2")).toBe(false);
+      expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver?batch=1", "127.0.0.1")).toBe(
+        false,
+      );
+      ws.send(
+        JSON.stringify(
+          signalEnvelope(
+            activeAgentsSignal([], authority.connectionId, {
+              streamEpoch: crypto.randomUUID(),
+              stateSequenceHighWater: 17,
+            }),
+          ),
+        ),
+      );
+      await vi.waitFor(() => {
+        expect(runtimeConnections.localReadySessions(pin.runId)).toHaveLength(1);
+      });
+      expect(runtimeConnections.localReadySessions()).toHaveLength(0);
+      expect(
+        await first.query("select * from runtime_state_stream_cursors where runtime_id=$1", [
+          localRuntimeId,
+        ]),
+      ).toHaveLength(0);
       ws.on("message", (data) => {
         const bytes = Buffer.isBuffer(data)
           ? data
@@ -1619,6 +2177,29 @@ describePostgres("project remote storage", () => {
       ]);
       const allowed = await release(dischargedReceipts);
       expect(allowed.status, allowed.stderr).toBe(0);
+      ws.send(JSON.stringify(signalEnvelope({ type: "RuntimeDraining" })));
+      await vi.waitFor(() => {
+        expect(runtimeConnections.localReadySessions(pin.runId)).toHaveLength(0);
+      });
+      expect(ws.readyState).toBe(1);
+      expect(
+        runtimeConnections.localRuntimePresence().find((p) => p.runtimeId === localRuntimeId)
+          ?.maintenanceRun,
+      ).toBeUndefined();
+      await expect(
+        runtimeConnections.sendCommandWithAckLocal(
+          localRuntimeId,
+          {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "command",
+            commandId: crypto.randomUUID(),
+            command: { type: "StopAgent", agentId: "1" },
+          } as never,
+          1000,
+          undefined,
+          authority,
+        ),
+      ).rejects.toThrow(/draining/i);
       expect(localOps).toEqual(
         Array.from({ length: 3 }, () => ({
           type: "branch_rules",

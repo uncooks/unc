@@ -1,3 +1,4 @@
+import { maintenanceMode } from "./maintenance";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
@@ -9460,6 +9461,8 @@ async function closeRuntimeSessionSteps(
   if (authority)
     markRuntimeUnready(runtimeId, authority.connectionId, authority.activeConnectionSeq);
 
+  if (maintenanceMode() && authority) return releaseRuntimeLease(db, runtimeId, authority, signal);
+
   // These in-memory effects are runtime-keyed too: a stale socket must not
   // reject a replacement's waiters. Hold durable
   // authority across each synchronous effect just as we do for DB mutations.
@@ -9717,6 +9720,16 @@ async function closeRuntimeSessionSteps(
     );
   }
 
+  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+  return releaseRuntimeLease(db, runtimeId, authority, signal);
+}
+
+async function releaseRuntimeLease(
+  db: AppDb,
+  runtimeId: string,
+  authority?: SessionAuthority,
+  signal?: AbortSignal,
+): Promise<RuntimeSessionCloseResult> {
   // Clear durable authority only after every effect that needs to prove it.
   // Do NOT clear connectedAt on disconnect. Its semantics are "first-or-most-recent
   // connection timestamp", not "live-connection timestamp". The handshake gate in
@@ -9739,7 +9752,7 @@ async function closeRuntimeSessionSteps(
         ),
       )
       .returning();
-  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+
   const disconnectedRows = await db
     .transaction(async (tx) => {
       await lockRuntimeAuthorityGates(tx, [runtimeId], "update");

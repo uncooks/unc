@@ -429,6 +429,94 @@ async fn tree_page(
         .collect::<Result<Vec<_>>>()?;
     Ok((files, next, total))
 }
+/// Ask for the first page of the remaining IDs. Advancing offsets can skip
+/// continuously visible projects when earlier memberships disappear.
+async fn held_listing(
+    t: &Transport,
+    path: &str,
+    query: &[(&str, &str)],
+    cap: usize,
+    mut observe: impl FnMut(&Value) -> Result<()>,
+) -> Result<Vec<Value>> {
+    let bad = || ProviderError::invalid("incomplete GitLab cutover inventory");
+    let mut out = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut paths = std::collections::HashSet::new();
+    let mut total = None;
+    let projects = path == "/projects";
+    let mut high = 0u64;
+    for _ in 0..MAX_PAGES {
+        let mut params = query.to_vec();
+        params.push(("page", "1"));
+        if projects {
+            if let Some(after) = ids.last() {
+                params.push(("id_after", after.as_str()));
+            }
+        } else {
+            for id in &ids {
+                params.push(("skip_groups[]", id.as_str()));
+            }
+        }
+        let reply = t
+            .request(Method::GET, path, &params, None, true, None, false)
+            .await?;
+        if reply.status.as_u16() != 200 {
+            reply.check()?;
+            return Err(bad());
+        }
+        let headers = reply.headers.clone();
+        let data = reply.json()?;
+        let rows = array(&data)?;
+        for row in rows {
+            observe(row)?;
+        }
+        let header = |key: &str| {
+            let mut values = headers.get_all(key).iter();
+            let first = values.next().ok_or_else(bad)?.to_str().map_err(|_| bad())?;
+            if values.next().is_some() {
+                return Err(bad());
+            }
+            Ok(first)
+        };
+        let remaining = header("x-total")?.parse::<usize>().map_err(|_| bad())?;
+        if remaining > cap - out.len()
+            || *total.get_or_insert(remaining) != out.len() + remaining
+            || rows.len() != remaining.min(100)
+            || header("x-page")? != "1"
+            || header("x-next-page")? != if remaining > 100 { "2" } else { "" }
+        {
+            return Err(bad());
+        }
+        for row in rows {
+            let key = row["id"].as_u64().filter(|n| *n > high).ok_or_else(bad)?;
+            let route = string(
+                row,
+                if projects {
+                    "path_with_namespace"
+                } else {
+                    "full_path"
+                },
+            )?;
+            if route.is_empty() || !paths.insert(route.to_owned()) {
+                return Err(bad());
+            }
+            if projects {
+                let access = row["permissions"].get("project_access").ok_or_else(bad)?;
+                if !access.is_null() && !matches!(access["access_level"].as_u64(), Some(1..=100)) {
+                    return Err(bad());
+                }
+            }
+            high = key;
+            ids.push(key.to_string());
+            out.push(row.clone());
+        }
+        if remaining <= 100 {
+            return Ok(out);
+        }
+    }
+    Err(bad())
+}
+
 /// Root-path listing with GitLab offset pagination, refusing more than `cap` rows.
 async fn root_listing(
     t: &Transport,
@@ -436,8 +524,12 @@ async fn root_listing(
     query: &[(&str, &str)],
     cap: usize,
     over_cap: &str,
+    strict: bool,
     mut observe: impl FnMut(&Value) -> Result<()>,
 ) -> Result<Vec<Value>> {
+    if strict {
+        return held_listing(t, path, query, cap, observe).await;
+    }
     let mut page = 1;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -545,9 +637,17 @@ impl BotObservations {
     }
 }
 
-async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool) -> Result<Value> {
+async fn bot_coverage(t: &Transport, user_id: &str, evidence: bool, strict: bool) -> Result<Value> {
     let mut observations = BotObservations::new();
-    let result = collect_bot_coverage(t, user_id, evidence, &mut observations).await;
+    if strict && !evidence {
+        return Err(ProviderError::invalid("missing coverage evidence"));
+    }
+    let mut result = collect_bot_coverage(t, user_id, evidence, strict, &mut observations).await;
+    if strict {
+        if let Ok(value) = &mut result {
+            value["paginationComplete"] = json!(true);
+        }
+    }
     if observations.entries.is_empty() {
         return result;
     }
@@ -566,6 +666,7 @@ async fn collect_bot_coverage(
     t: &Transport,
     user_id: &str,
     evidence: bool,
+    strict: bool,
     observations: &mut BotObservations,
 ) -> Result<Value> {
     let user = numeric(user_id)?;
@@ -593,6 +694,7 @@ async fn collect_bot_coverage(
         ],
         2000,
         "the bot can see more than 2000 groups",
+        strict,
         |_| Ok(()),
     )
     .await?;
@@ -642,6 +744,7 @@ async fn collect_bot_coverage(
         ],
         BOT_PROJECT_SCAN_CAP,
         "the bot can see more than 10000 projects",
+        strict,
         |project| {
             if evidence {
                 observations.observe(t, project)
@@ -853,7 +956,16 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         GitlabBotCoverage {
             user_id,
             include_evidence,
-        } => bot_coverage(t, &user_id, include_evidence == Some(true)).await,
+            cutover_pagination,
+        } => {
+            bot_coverage(
+                t,
+                &user_id,
+                include_evidence == Some(true),
+                cutover_pagination == Some(true),
+            )
+            .await
+        }
         GitlabBotProjects {
             coverage,
             cursor,
@@ -955,6 +1067,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
+            ..
         } => {
             let mut observed = None;
             let result = super::pat::gitlab(

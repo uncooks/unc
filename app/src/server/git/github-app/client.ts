@@ -121,6 +121,7 @@ export interface GithubAppInstallation {
   targetType: "User" | "Organization";
   repositorySelection: "all" | "selected";
   suspendedAt: string | null;
+  suspensionExplicit?: boolean;
   permissions?: Record<string, string>;
 }
 
@@ -129,6 +130,7 @@ export function parseGithubAppInstallation(value: JsonValue): GithubAppInstallat
   const type = parsed.account?.type ?? parsed.target_type;
   if (!parsed.account) throw new Error("GitHub installation has no target account");
   return {
+    ...(parsed.suspended_at === undefined ? { suspensionExplicit: false } : {}),
     id: parsed.id,
     targetLogin: parsed.account.login,
     targetType: type === "Organization" ? "Organization" : "User",

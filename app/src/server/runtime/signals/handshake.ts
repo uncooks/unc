@@ -1,3 +1,4 @@
+import { maintenanceMode } from "../maintenance";
 import { claimRuntimeAdmissionRow } from "@/server/runtime/runtime-row-lock";
 import { clearedToolchainsInstall } from "@/server/runtime/toolchains-install-status";
 import { sendConfigureToolchains } from "@/server/runtime/toolchains-sync";
@@ -576,7 +577,7 @@ export async function handleAdmissionProof(
 
   db = getDb();
   const authority = sessionAuthority(signal.runtimeId, signal.connectionId, activeConnectionSeq);
-  if (isFirstEverHandshake) {
+  if (isFirstEverHandshake && !maintenanceMode()) {
     await reconcileRoleAdapters(db, signal.runtimeId, authority);
   }
   const stillAuthoritative = await authority.runFenced(db, () => Promise.resolve(true));

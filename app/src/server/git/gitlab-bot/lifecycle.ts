@@ -1,3 +1,4 @@
+import type { ObserverHooks } from "../observer-scan";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
 import {
   lockAccountDeletionAuthority,
@@ -298,6 +299,7 @@ async function fetchState(
   db: AppDb,
   integrationId: string,
   snapshot: RefreshSnapshot,
+  strict = false,
 ): Promise<Fetched | "stale"> {
   const stored = await getEnvelopeWithIdentity(
     db,
@@ -329,6 +331,7 @@ async function fetchState(
       (observed) => {
         observations = observed;
       },
+      strict,
     );
     return { ok: true, probe, slot, envelope, observations };
   } catch (error) {
@@ -346,10 +349,14 @@ async function settleBotObservations(
   integrationId: string,
   snapshot: RefreshSnapshot,
   fetched: Fetched,
+  observer?: ObserverHooks,
 ) {
   const observations = hostObservations(snapshot.config.host, fetched.observations);
+  await observer?.observe(observations);
+  if (observer && observations.length !== fetched.observations.length)
+    throw new GitlabBotError("conflict");
   if (!observations.length) return;
-  await db.transaction(async (tx) => {
+  const committed = await db.transaction(async (tx) => {
     const account = await lockAccountDeletionAuthority(tx, snapshot.accountId);
     if (account.deletionStartedAt) return;
     await lockAccountKeyGenerations(tx, snapshot.accountId);
@@ -388,8 +395,11 @@ async function settleBotObservations(
         ),
       );
     if (!key || key.retire || !["active", "retiring"].includes(key.status)) return;
+    await observer?.before(tx);
     await recordRepositoryObservationsInTransaction(tx, snapshot.accountId, observations);
+    return true;
   });
+  if (observer && !committed) throw new GitlabBotError("conflict");
 }
 
 /**
@@ -400,14 +410,18 @@ async function settleBotObservations(
  */
 export async function refreshGitlabBot(
   db: AppDb,
-  input: { integrationId: string; hooks?: { afterFetch?: () => Promise<void> } },
+  input: {
+    integrationId: string;
+    observer?: ObserverHooks;
+    hooks?: { afterFetch?: () => Promise<void> };
+  },
 ): Promise<RefreshOutcome> {
   for (let attempt = 0; attempt < GITLAB_BOT_REFRESH_ATTEMPTS; attempt += 1) {
     const snapshot = await readSnapshot(db, input.integrationId);
-    const fetched = await fetchState(db, input.integrationId, snapshot);
+    const fetched = await fetchState(db, input.integrationId, snapshot, !!input.observer);
     if (fetched === "stale") continue;
     await input.hooks?.afterFetch?.();
-    await settleBotObservations(db, input.integrationId, snapshot, fetched);
+    await settleBotObservations(db, input.integrationId, snapshot, fetched, input.observer);
     if ("failure" in fetched) throw fetched.failure;
     const outcome = await db.transaction(async (tx) => {
       const [row] = await tx
@@ -422,6 +436,7 @@ export async function refreshGitlabBot(
       const now = new Date();
       if (!isDeepStrictEqual(fetched.slot, await lockBotSlot(tx, row.accountId, row.id)))
         return null;
+      await input.observer?.before(tx);
       const currentCoverage = gitlabBotCoverageEntries(row.coverage);
       let config: GitlabBotConfig;
       let coverage = currentCoverage;
@@ -489,11 +504,13 @@ export async function refreshGitlabBot(
         );
         await armUnresolvedGitlabProjects(tx, row.accountId);
       }
+      await input.observer?.after(tx, fetched.ok ? "complete" : "incomplete");
       return fetched.ok
         ? ({ kind: "synced", changed, namespaces: config.namespaces } as const)
         : ({ kind: "token_invalid", changed } as const);
     });
     if (outcome) return outcome;
+    if (input.observer) break;
   }
   throw new GitlabBotError("conflict");
 }

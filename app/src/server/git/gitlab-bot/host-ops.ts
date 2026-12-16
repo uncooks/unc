@@ -25,8 +25,12 @@ export interface GitlabBotProject {
 /** Host-scoped GitLab calls, run by a connected runtime. */
 export interface GitlabHostOps {
   identity(): Promise<GitlabBotIdentity>;
-  coverage(userId: string): Promise<
+  coverage(
+    userId: string,
+    strict?: boolean,
+  ): Promise<
     | {
+        paginationComplete?: true;
         memberships: GitlabBotMembership[];
         writeEvidence?: { canPush: boolean; tokenExpiresAt: string | null };
         repositoryObservations?: RepositoryObservation[];
@@ -67,7 +71,7 @@ export function gitlabHostOps(db: AppDbOrTx, input: GitlabHostOpsInput): GitlabH
   const provider = createGitlabHostProvider(db, input);
   return {
     identity: () => provider.gitlabBotIdentity(),
-    coverage: (userId) => provider.gitlabBotCoverageResult(userId),
+    coverage: (userId, strict) => provider.gitlabBotCoverageResult(userId, strict),
     projects: (request) => provider.gitlabBotProjects(request),
     lookup: (path) => provider.gitlabProjectLookup(path),
   };
@@ -107,10 +111,11 @@ export interface GitlabBotProbe {
 export async function probeGitlabBot(
   ops: GitlabHostOps,
   observe?: (observations: readonly RepositoryObservation[]) => void,
+  strict = false,
 ): Promise<GitlabBotProbe> {
   const identity = await ops.identity();
   if (!identity.bot) throw new GitlabNotABotError();
-  const result = await ops.coverage(identity.userId);
+  const result = await ops.coverage(identity.userId, strict);
   if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
   if ("denied" in result)
     throw new GitProviderError(
@@ -118,6 +123,8 @@ export async function probeGitlabBot(
       result.denied === "transient" ? 503 : null,
       result.denied,
     );
+  if (strict && (!result.paginationComplete || !result.writeEvidence))
+    throw new GitProviderError("Incomplete enumeration", null, "unverified");
   const { memberships, writeEvidence } = result;
   const namespaces = memberships
     .map((entry) => ({ ...entry, path: entry.path.toLowerCase() }))

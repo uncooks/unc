@@ -1,3 +1,4 @@
+import { withMaintenanceRead } from "@/server/runtime/maintenance";
 import { localReadySessions } from "@/server/runtime/connection";
 import type { AppDb } from "@/server/db/client";
 import { runtimeReplicaPort, installRuntimeReplicaPort } from "@/server/replica/runtime-port";
@@ -51,7 +52,7 @@ export async function activateSignedPolicyOnSocketOwner(db: AppDb, input: unknow
   const targets = await activationPolicyTargets(db, input);
   if (!targets.length) return [];
   requireEvidence(
-    localReadySessions().length > 0,
+    localReadySessions(process.env.UNC_OBSERVER_RUN).length > 0,
     "no ready local runtime socket owner",
     "activation",
   );
@@ -65,7 +66,21 @@ async function refreshActivationTargets(
   const receipts = [];
   for (const tuple of targets) {
     try {
-      const result = await refreshTransferredBranchRule(db, tuple, tuple);
+      const runId = process.env.UNC_OBSERVER_RUN;
+      const refresh = () => refreshTransferredBranchRule(db, tuple, tuple);
+      const result = await (runId
+        ? withMaintenanceRead(
+            {
+              kind: "signing",
+              runId,
+              accountId: tuple.accountId,
+              remoteId: tuple.remoteId,
+              branch: tuple.branch,
+              forgeRepoId: tuple.forgeRepoId,
+            },
+            refresh,
+          )
+        : refresh());
       if (result.requiresSignedCommits === false)
         receipts.push({ ...result, requiresSignedCommits: false as const });
     } catch (error) {

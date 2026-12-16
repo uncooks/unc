@@ -82,6 +82,7 @@ async function paginate<T>(input: {
   deps: GithubInstallationsDeps;
   signal: AbortSignal;
   onUnauthorized?: () => Error;
+  single?: boolean;
   observePage?: (page: readonly T[]) => void;
 }): Promise<T[]> {
   const origin = apiOrigin(input.deps);
@@ -121,6 +122,8 @@ async function paginate<T>(input: {
     } catch {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     }
+    if (input.single && response.headers.has("link"))
+      throw new GithubOperationFailedError(input.operation, "invalid_response");
     const next = parseNextLink(response.headers.get("link"));
     if (next !== null && new URL(next).origin !== origin) {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
@@ -217,6 +220,7 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
+  single = false,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -240,8 +244,30 @@ async function listInstallationRepositoryObjects(
       operation: "installation repositories",
       token,
       firstPath: "/installation/repositories?per_page=100",
-      parsePage: (json) => repositoriesPageSchema.parse(json).repositories,
+      single,
+      parsePage: (json) => {
+        if (single) {
+          const { repositories } = z.object({ repositories: z.array(jsonValueSchema) }).parse(json);
+          for (const row of repositories) {
+            const parsed = repositoriesPageSchema.shape.repositories.element.safeParse(row);
+            const observation = parsed.success && exactRepositoryObservation(parsed.data);
+            if (observation) observations.push(observation);
+          }
+          const { total_count: count } = z
+            .object({ total_count: z.number().int().min(0).max(100) })
+            .parse(json);
+          if (
+            count !== repositories.length ||
+            observations.length !== count ||
+            new Set(observations.map((r) => r.repoId)).size !== count ||
+            new Set(observations.map((r) => r.repoUrl.toLowerCase())).size !== count
+          )
+            throw new Error();
+        }
+        return repositoriesPageSchema.parse(json).repositories;
+      },
       observePage: (page) => {
+        if (single) return;
         for (const repo of page) {
           const observation = exactRepositoryObservation(repo);
           if (observation) observations.push(observation);
@@ -281,11 +307,14 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
+  single = false,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
-    (await listInstallationRepositoryObjects(installationId, deps, observations)).map((repo) => ({
-      repoId: String(repo.id),
-      fullName: repo.full_name,
-    })),
+    (await listInstallationRepositoryObjects(installationId, deps, observations, single)).map(
+      (repo) => ({
+        repoId: String(repo.id),
+        fullName: repo.full_name,
+      }),
+    ),
   );
 }

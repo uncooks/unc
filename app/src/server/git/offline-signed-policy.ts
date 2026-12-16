@@ -35,7 +35,7 @@ const entrySchema = z.discriminatedUnion("kind", [
     manifestBaseline: hash,
   }),
 ]);
-const transferSchema = z.strictObject({
+export const transferSchema = z.strictObject({
   entry: entrySchema,
   inventory: hash,
   routes: hash,
@@ -315,8 +315,13 @@ async function installed(tx: Tx, tuple: Tuple) {
 
 type Run = "capture" | "preflight" | "apply" | "verify" | "release";
 
-// oxlint-disable-next-line typescript/no-restricted-types -- Validate offline operator input before reading it.
-export async function offlineSignedPolicy(db: AppDb, input: unknown, run: Run) {
+export async function offlineSignedPolicy(
+  db: AppDb,
+  // oxlint-disable-next-line typescript/no-restricted-types -- Validate offline operator input before reading it.
+  input: unknown,
+  run: Run,
+  checkObservers?: (tx: Tx, transfer: Transfer) => Promise<object>,
+) {
   if (run === "capture") {
     const parsed = z.array(proofSchema).safeParse(input);
     requireEvidence(parsed.success, "invalid original ID evidence", "input");
@@ -413,7 +418,8 @@ export async function offlineSignedPolicy(db: AppDb, input: unknown, run: Run) {
         );
       }
     }
-    return { verified: live.tuples.length };
+    const observers = await checkObservers?.(tx, transfer);
+    return { verified: live.tuples.length, ...observers };
   });
 }
 

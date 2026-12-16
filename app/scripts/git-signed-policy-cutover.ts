@@ -1,8 +1,14 @@
+import {
+  checkObserverRelease,
+  freezeObservers,
+  observerRunSchema,
+  withObserverJournal,
+} from "../src/server/git/observer-journal";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { appRelations } from "../src/server/db/schema";
-import { offlineSignedPolicy } from "../src/server/git/offline-signed-policy";
+import { offlineSignedPolicy, transferSchema } from "../src/server/git/offline-signed-policy";
 import { closeProdPool, getDb } from "../src/server/db/client";
 import { replicaTransport } from "../src/server/replica";
 import { activateSignedPolicy } from "../src/server/git/activate-signed-policy";
@@ -30,13 +36,27 @@ async function main() {
   });
   try {
     const db = drizzle({ client, relations: appRelations });
-    if (
-      mode === "capture" ||
-      mode === "preflight" ||
-      mode === "apply" ||
-      mode === "verify" ||
-      mode === "release"
-    ) {
+    if (mode === "observers" || mode === "restart" || mode === "release") {
+      const directory = process.env.UNC_OBSERVER_DIR;
+      if (!directory) throw new Error();
+      const pin =
+        mode === "observers"
+          ? null
+          : observerRunSchema.parse({
+              original: process.env.UNC_OBSERVER_ORIGINAL,
+              runId: process.env.UNC_OBSERVER_RUN,
+            });
+      if (mode === "release")
+        return await withObserverJournal(directory, pin, "use", (state) =>
+          offlineSignedPolicy(db, input, "release", (tx, transfer) =>
+            checkObserverRelease(tx, state, transfer),
+          ),
+        );
+      const transfer = transferSchema.parse(input);
+      if (mode === "observers") await offlineSignedPolicy(db, transfer, "verify");
+      return await freezeObservers(db, directory, transfer, pin);
+    }
+    if (mode === "capture" || mode === "preflight" || mode === "apply" || mode === "verify") {
       return await offlineSignedPolicy(db, input, mode);
     }
     throw new Error();

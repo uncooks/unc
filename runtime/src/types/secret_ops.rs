@@ -251,6 +251,8 @@ pub enum ProviderOperation {
     },
     VerifyGitPatRepository {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_expiry: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         bot: Option<ExpectedBotGrant>,
         #[serde(
             default,
@@ -414,6 +416,8 @@ pub enum ProviderOperation {
     GitlabBotIdentity,
     /// Host-scoped: the bot's direct group and project memberships.
     GitlabBotCoverage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_pagination: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_evidence: Option<bool>,
         user_id: String,

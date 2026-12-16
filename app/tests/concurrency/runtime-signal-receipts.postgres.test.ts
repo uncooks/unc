@@ -53,7 +53,12 @@ import {
   verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
-import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  rejectPendingCommandsForRuntime,
+  localReadySessions,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { pauseTaskExecution } from "@/server/engine/task-pause";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { runRuntimePass } from "@/server/scheduler/runtime-pass";
@@ -128,6 +133,7 @@ import {
 } from "@/server/db/schema";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
+  closeRuntimeSession,
   handleRuntimeSignal,
   maybeProbeClaudeUsage,
   triggerClaudeUsageProbe,
@@ -2217,6 +2223,164 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
       ),
     };
   }
+
+  it("retains queued work through socket loss and graceful maintenance shutdown until normal replay", async () => {
+    const f = await fixture("working", false, "running", false, 1234, ulid());
+    const pool = env.pool(8);
+    const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
+    const key = `rt_${ulid()}`;
+    const { runtimeId, streamEpoch, spawnIncarnationId, turnEpoch } = f;
+    const { taskId, coordinator } = f.scaffold;
+    await db
+      .update(runtimes)
+      .set({ apiKeyHash: hashApiKey(key) })
+      .where(eq(runtimes.id, runtimeId));
+    await db.insert(pendingAgentInputs).values({
+      id: ulid(),
+      taskId,
+      targetAgentId: coordinator.id,
+      payload: "held input",
+      kind: "review_notice",
+    });
+    const retained = async () => ({
+      agent: await db.select().from(agents).where(eq(agents.id, coordinator.id)),
+      task: await db.select().from(tasks).where(eq(tasks.id, taskId)),
+      input: await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, taskId)),
+      events: await db.select().from(events).where(eq(events.taskId, taskId)).orderBy(events.id),
+      cursor: await db
+        .select()
+        .from(runtimeStateStreamCursors)
+        .where(eq(runtimeStateStreamCursors.runtimeId, runtimeId)),
+      receipts: await db
+        .select()
+        .from(runtimeSignalReceipts)
+        .where(eq(runtimeSignalReceipts.runtimeId, runtimeId)),
+    });
+    const before = await retained();
+    const run = crypto.randomUUID();
+    vi.stubEnv("UNC_OBSERVER_RUN", run);
+    const identity = {
+      agentId: String(coordinator.id),
+      executionGeneration: 0,
+      spawnIncarnationId,
+      turnEpoch,
+    };
+    const queued = signalEnvelope({
+      type: "AgentStateChanged",
+      ...identity,
+      streamEpoch,
+      stateSequence: 9,
+      state: { newState: "idle" },
+    });
+    setTestDb(db);
+    try {
+      for (const mode of ["activation", "fenced", undefined]) {
+        vi.stubEnv("UNC_GIT_MAINTENANCE", mode);
+        const closed = Promise.withResolvers<undefined>();
+        const server = await startRuntimeWsTestServer({
+          afterSocketClosed: () => {
+            closed.resolve(undefined);
+          },
+        });
+        const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+        const commands: string[] = [];
+        const acks: string[] = [];
+        ws.on("message", (raw) => {
+          const frame = JSON.parse(
+            Buffer.isBuffer(raw)
+              ? raw.toString("utf8")
+              : Buffer.from(raw as ArrayBuffer).toString("utf8"),
+          ) as { kind?: string; commandId?: string };
+          const ack = signalAckSchema.safeParse(frame);
+          if (ack.success) acks.push(ack.data.signalId);
+          const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
+          if (command.success) commands.push(command.data.command.type);
+          if (frame.kind === "command")
+            ws.send(
+              JSON.stringify({
+                v: RUNTIME_PROTOCOL_VERSION,
+                kind: "commandAck",
+                commandId: frame.commandId,
+                accepted: true,
+              }),
+            );
+        });
+        try {
+          await new Promise<void>((resolve, reject) => {
+            ws.once("open", resolve);
+            ws.once("error", reject);
+          });
+          const connectionId = crypto.randomUUID();
+          ws.send(
+            JSON.stringify(
+              signalEnvelope({
+                type: "Handshake",
+                store: { encrypted: false, tokenKid: null },
+                runtimeId,
+                apiKey: key,
+                connectionId,
+                instanceId: TEST_RUNTIME_INSTANCE_ID,
+                version: "test",
+                capabilities: [],
+                availableAdapters: [
+                  { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
+                ],
+              }),
+            ),
+          );
+          await ws.waitForAdmission();
+          ws.send(
+            JSON.stringify(
+              signalEnvelope(
+                activeAgentsSignal([{ ...identity, state: "working", pid: 1234 }], connectionId, {
+                  streamEpoch,
+                  stateSequenceHighWater: 8,
+                }),
+              ),
+            ),
+          );
+          await socketCheckpoint(ws);
+          await server.settle();
+          ws.send(JSON.stringify(queued));
+          await socketCheckpoint(ws);
+          await server.settle();
+          if (!mode) {
+            expect(acks).toContain(queued.signalId);
+            expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
+            expect((await retained()).cursor[0]?.sequence).toBe(9);
+            break;
+          }
+          expect(localReadySessions()).toEqual([]);
+          expect(localReadySessions(run)).toHaveLength(mode === "activation" ? 1 : 0);
+          expect(acks).not.toContain(queued.signalId);
+          expect(commands).toEqual([]);
+          if (mode === "fenced") {
+            const authority = must(authorityForRuntime(runtimeId), "graceful close");
+            rejectPendingCommandsForRuntime(runtimeId);
+            expect(await closeRuntimeSession(db, runtimeId, authority)).toBe("released");
+          }
+          ws.terminate();
+          await closed.promise;
+          expect(localReadySessions(run)).toEqual([]);
+          expect(
+            (await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0]
+              ?.activeConnectionId,
+          ).toBeNull();
+          expect(await retained()).toEqual(before);
+        } finally {
+          ws.terminate();
+          await server.close();
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      setTestDb(session.db);
+      await pool.end();
+    }
+  }, 60_000);
 
   it("withholds the socket ACK when receipt finalization rolls back", async () => {
     const f = await fixture("working", false, "running", false, 1234, ulid());
