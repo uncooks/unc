@@ -93,6 +93,7 @@ import {
 import type { AppDb } from "@/server/db/client";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
+import { pruneRuntimeBranches } from "@/server/engine/branch-prune";
 
 /**
  * Parse a positive-integer env var, falling back on missing/garbage/≤0 values.
@@ -460,6 +461,16 @@ export interface SweepSummary {
    * Paginated listing absence alone is never evidence for clearing a ref.
    */
   staleRefsCleared: number;
+  /**
+   * Local branches the runtimes deleted from their bare clones after a
+   * completed directory pass (`PruneBranches`). Runtimes without
+   * `prune_branches_v1`, an oversized keep set and a failed prune add nothing.
+   */
+  branchesPruned: number;
+  /** Local branches a runtime tried and failed to delete. */
+  branchPruneFailed: number;
+  /** Clones a runtime left untouched as a whole during its prune. */
+  branchPruneReposSkipped: number;
 }
 
 function emptyTally(): ByteTally {
@@ -1132,6 +1143,9 @@ export async function sweepWorktrees(
     cleanNotClaimed: 0,
     cleanNoCommand: 0,
     staleRefsCleared: 0,
+    branchesPruned: 0,
+    branchPruneFailed: 0,
+    branchPruneReposSkipped: 0,
   };
 
   const candidates: SweepCandidate[] = [];
@@ -1318,6 +1332,22 @@ export async function sweepWorktrees(
           `A configured cleanup command that never runs reclaims nothing.`,
       );
     }
+    // Only after a completed directory pass. Pruning is housekeeping: its
+    // failure costs disk, not correctness, so it warns and the sweep goes on.
+    try {
+      const prune = await pruneRuntimeBranches(db, runtimeId, {
+        authority: options.authority,
+        dispatchFence,
+      });
+      if (prune.status === "pruned") {
+        summary.branchesPruned += prune.result.deleted;
+        summary.branchPruneFailed += prune.result.failed;
+        summary.branchPruneReposSkipped += prune.result.reposSkipped;
+      }
+    } catch (err) {
+      if (err instanceof WakeupLeaseLostError || err instanceof SessionSupersededError) throw err;
+      console.warn(`[worktree-sweep] runtime ${runtimeId}: branch prune failed —`, err);
+    }
     retainBestCandidates(candidates, scan.candidates);
     summary.peakCandidatesRetained = Math.max(summary.peakCandidatesRetained, candidates.length);
 
@@ -1466,7 +1496,10 @@ export async function sweepWorktrees(
       `${String(summary.ownerChangedBeforeDelete)} skipped after the owner changed, ` +
       `${String(summary.cleaned)}/${String(summary.cleanAttempted)} kept tree(s) cleaned ` +
       `of ${String(summary.cleanDiscovered)} eligible, ` +
-      `${String(summary.staleRefsCleared)} stale ref(s) nulled).`,
+      `${String(summary.staleRefsCleared)} stale ref(s) nulled, ` +
+      `${String(summary.branchesPruned)} branch(es) pruned with ` +
+      `${String(summary.branchPruneFailed)} failed and ` +
+      `${String(summary.branchPruneReposSkipped)} repo(s) skipped).`,
   );
   // Every outcome, not just the happy one. Printed unconditionally: the whole
   // point is that a zero here has to be readable as a specific zero.
