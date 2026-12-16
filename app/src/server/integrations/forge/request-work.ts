@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { isCiRefDataKey } from "@/lib/ci-status";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDb } from "@/server/db/client";
 import {
   integrationInbox as inbox,
@@ -52,7 +53,7 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     payload: r,
     evidence: { status: "checking" },
   });
-  if (!created && urgent) {
+  if (!created && urgent && delivery.status === "pending") {
     await tx
       .update(work)
       .set({ dueAt: await dueWorkTime(tx) })
@@ -63,6 +64,7 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
         accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
       })
       .where(eq(inbox.id, delivery.inboxId));
+    await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
   }
   return delivery.id;
 }
@@ -243,7 +245,7 @@ export async function pollRequest(db: AppDb, id: string) {
       await armTaskDueWork(tx, r.taskId);
       await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
       await finishRemoteFence(tx, owner.pin);
-      const done = advanced || !!terminal;
+      const done = (advanced && !!artifact && !owner.linked) || !!terminal;
       const [released] = await tx
         .update(work)
         .set({
@@ -281,6 +283,11 @@ export async function pollRequest(db: AppDb, id: string) {
     return true;
   } catch (error) {
     await db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, r.taskId))
+        .for(TASK_ROW_LOCK);
       const [item] = await tx
         .update(work)
         .set({
@@ -290,13 +297,15 @@ export async function pollRequest(db: AppDb, id: string) {
         })
         .where(and(eq(work.id, id), eq(work.claimToken, claim.token)))
         .returning();
-      if (item)
+      if (item) {
         await tx
           .update(inbox)
           .set({
             accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
           })
           .where(eq(inbox.id, item.inboxId));
+        await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+      }
     });
     if (error instanceof CoverageChangedError) return false;
     throw error;

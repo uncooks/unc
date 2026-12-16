@@ -1255,17 +1255,26 @@ describePostgres("remote webhook transport", () => {
           stageVerified: (_, d) => Promise.resolve(d.binding),
         });
         const synthetic = "d".repeat(40);
+        if (event === "Job Hook") {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+          await reconcilePinnedCiDemand(first.db, original);
+          await first.query(
+            `update forge_ci_head_states set pr_witnesses='[{"prNumber":12,"coveredMrId":"112","pipelineId":"99","pipelineSha":null}]'`,
+          );
+        }
         const raw = {
           project_id: 100,
           project: { id: 100, web_url: row.target.repoUrl },
-          merge_request: { iid: 12 },
           ...(event === "Pipeline Hook"
             ? {
                 object_kind: "pipeline",
+                merge_request: { iid: 12 },
                 object_attributes: { id: 99, sha: synthetic, status: "failed", ref: headBranch },
               }
             : {
                 object_kind: "build",
+                pipeline_id: 99,
                 build_id: 31,
                 build_status: "failed",
                 ref: headBranch,

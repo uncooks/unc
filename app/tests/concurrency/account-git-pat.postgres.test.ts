@@ -3393,6 +3393,24 @@ describePostgres("account Git PAT authority races", () => {
     expect(await b.ready()).toBe(true);
   });
 
+  it("pinned CI holds a moved MR without blocking its peer and resumes on return", async () => {
+    const first = await pinnedFixture("gitlab");
+    const a = await first.attempt();
+    const other = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+    const b = await other.attempt();
+    other.hooks.movedMr = 8;
+    other.replies.push(pipeline(12));
+    const held = await other.run();
+    expect(held.pendingAttempts).toHaveLength(1);
+    expect(held.dueAt).not.toBeNull();
+    expect(await a.ready()).toBe(true);
+    expect(await b.ready()).toBe(false);
+    other.hooks.movedMr = undefined;
+    other.replies.push(pipeline(12), pipeline(13));
+    expect((await other.run()).pendingAttempts).toEqual([]);
+    expect(await b.ready()).toBe(true);
+  });
+
   it("pinned CI replays independent MR watermarks and keeps push failures in the aggregate", async () => {
     const first = await pinnedFixture("gitlab");
     const a = await first.attempt();
@@ -3775,6 +3793,17 @@ describePostgres("account Git PAT authority races", () => {
       expect(await pollRequest(reader.db, id)).toBe(true);
       expect(await ready()).toBe(true);
       expect(await f.pr(f.sibling)).not.toHaveProperty("merge_conflict");
+      const sources = await import("@/server/task-state/entity-source-declarations");
+      const publish = vi.spyOn(sources, "declareTaskEntitySources");
+      await writer.query(
+        "update integration_inbox_deliveries set due_at=now() where status='pending'",
+      );
+      f.hooks.denyMr = true;
+      await expect(pollRequest(reader.db, id)).rejects.toThrow();
+      expect(publish).toHaveBeenCalledWith(expect.anything(), f.taskId, [
+        "integration_inbox_deliveries",
+      ]);
+      expect(await ready()).toBe(false);
     },
   );
   it.each(["github", "gitlab"] as const)(
@@ -4412,6 +4441,7 @@ describePostgres("account Git PAT authority races", () => {
       after?: () => Promise<void>;
       merged?: boolean;
       advance?: string;
+      movedMr?: number;
       failedMr?: number;
       denyMr?: boolean;
       mergeable?: boolean | null;
@@ -4440,6 +4470,7 @@ describePostgres("account Git PAT authority races", () => {
       await hooks.after?.();
       let value: object;
       if (cmd.op.type === "getPullRequest") {
+        if (hooks.denyMr) return { ...ack, result: denied };
         value = {
           id: providerId,
           number,
@@ -4466,7 +4497,7 @@ describePostgres("account Git PAT authority races", () => {
           mergeable: true,
           targetBranch: "main",
           headBranch: "b1",
-          headSha: sha,
+          headSha: hooks.movedMr === cmd.op.number ? "d".repeat(40) : sha,
           mergeCommitSha: null,
           mergedAt: null,
           headRepository: { id: "41", fullPath: "team/subgroup/app" },
@@ -9000,6 +9031,18 @@ describePostgres("account Git PAT authority races", () => {
               expect(
                 (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.reviewNotifyDueAt,
               ).not.toBeNull();
+              const pollAgain = async () => {
+                await writer.query(
+                  "update integration_inbox_deliveries set due_at=now() where status='pending'",
+                );
+                await machine().drain();
+              };
+              status.headSha = "e".repeat(40);
+              await pollAgain();
+              expect(await ready()).toBe(false);
+              status.headSha = source.headSha;
+              await pollAgain();
+              expect(await ready()).toBe(true);
               expect(await maybeNotifyTaskReview(db, taskId, future, { machine: true })).toBe(true);
               expect(await maybeNotifyTaskReview(db, taskId, future, { machine: true })).toBe(
                 false,
@@ -9920,6 +9963,7 @@ describePostgres("account Git PAT authority races", () => {
           origin: "manual",
           ownerEffectId: null,
           headSha: advanced.headSha,
+          createdAt: new Date(prior.createdAt.getTime() + 1),
           completedAt: new Date(prior.completedAt.getTime() + 1),
         });
         const refresh = () => continuePinnedPublication(db, advanced);

@@ -311,7 +311,11 @@ export async function collectCiInventory(
   provider: Awaited<ReturnType<typeof prepareForgeRuntimeProvider>>,
   numbers: number[],
   pinned?: ReturnType<typeof import("./ci-pinned-owners").pinnedRequests>,
-): Promise<{ inventory: CommitChecks; byMr: ReadonlyMap<number, InventoryRead> }> {
+): Promise<{
+  inventory: CommitChecks;
+  byMr: ReadonlyMap<number, InventoryRead>;
+  displaced?: ReadonlySet<number>;
+}> {
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
     run: () => Promise<T>,
@@ -349,6 +353,7 @@ export async function collectCiInventory(
       failure,
     );
   }
+  const displaced = new Set<number>();
   const validated: { number: number; id: string }[] = [];
   for (const number of numbers) {
     if (
@@ -364,11 +369,11 @@ export async function collectCiInventory(
     if (
       pinned &&
       (target.number !== number ||
-        target.headSha.toLowerCase() !== row.headSha ||
         pinned.some((a) => a.prNumber === number && a.refData.providerId !== target.id))
     )
       throw new GitProviderError("MR witness changed", 503, "transient");
     if (target.headSha.toLowerCase() === row.headSha) validated.push({ number, id: target.id });
+    else if (pinned) displaced.add(number);
   }
   const reads: InventoryRead[] = [];
   let unknown = false;
@@ -481,7 +486,7 @@ export async function collectCiInventory(
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  return { inventory, byMr };
+  return { inventory, byMr, displaced };
 }
 
 /** Lock every owner first; no aggregate lock can precede a task or artifact lock. */

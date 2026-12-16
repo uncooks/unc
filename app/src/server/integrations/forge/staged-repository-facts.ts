@@ -89,7 +89,7 @@ interface RepositoryFactInput {
   source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
   signedGitlabId?: string;
-  reservation?: { binding: string; phase: "reserve" | "consume" };
+  reservation?: { pipelineId?: string; binding: string; phase: "reserve" | "consume" };
 }
 
 function ownership(ref: RemoteRef) {
@@ -233,7 +233,7 @@ export async function stageForgeRepositoryFact(
     frozen.machine = {
       state: "reserved",
       copies: [binding],
-      recipients: await freezeRecipients(tx, target, payload),
+      recipients: await freezeRecipients(tx, target, payload, reservation.pipelineId),
     };
   }
   const [inserted] = await tx
@@ -435,11 +435,12 @@ async function freezeRecipients(
   tx: Tx,
   target: RemoteHookTarget,
   payload: import("./contracts").ForgeCoreStatePayload,
+  pipelineId?: string,
 ) {
   const recipients: NonNullable<FrozenFact["machine"]>["recipients"] = [];
   const ci = payload.ci;
-  const known =
-    ci?.pipelineSha && target.provider === "gitlab"
+  const matching =
+    ci && (!!pipelineId || !!ci.pipelineSha) && target.provider === "gitlab"
       ? (
           await tx
             .select({ sha: heads.headSha, witnesses: heads.prWitnesses })
@@ -450,15 +451,34 @@ async function freezeRecipients(
                 eq(heads.provider, target.provider),
                 eq(heads.forgeRepoId, target.forgeRepoId),
                 eq(heads.host, new URL(target.origin).host),
-                sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`,
+                or(
+                  pipelineId
+                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineId }])}::jsonb`
+                    : undefined,
+                  ci.pipelineSha
+                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`
+                    : undefined,
+                ),
               ),
             )
         ).flatMap((row) =>
           row.witnesses
-            .filter((w) => w.pipelineSha === ci.pipelineSha)
-            .map((w) => ({ sha: row.sha, number: w.prNumber, id: w.coveredMrId })),
+            .filter(
+              (w) =>
+                (!!pipelineId && w.pipelineId === pipelineId) ||
+                (ci.pipelineSha &&
+                  (!pipelineId || !w.pipelineId) &&
+                  w.pipelineSha === ci.pipelineSha),
+            )
+            .map((w) => ({
+              sha: row.sha,
+              number: w.prNumber,
+              id: w.coveredMrId,
+              exact: !!pipelineId && w.pipelineId === pipelineId,
+            })),
         )
       : [];
+  const known = matching.some((k) => k.exact) ? matching.filter((k) => k.exact) : matching;
   const numbers = new Set(
     payload.cores.flatMap((c) => (c.kind === "pr" ? [c.payload.prNumber] : [])),
   );
@@ -495,7 +515,9 @@ async function freezeRecipients(
         return ci.headSha === sha || (target.provider === "gitlab" && !ci.sourceSha);
       });
       const pushId = (
-        ci ? !ci.mergeRequestIid && ci.headSha === sha : task.branch && branches.has(task.branch)
+        ci
+          ? !known.length && !ci.mergeRequestIid && ci.headSha === sha
+          : task.branch && branches.has(task.branch)
       )
         ? owner.pushId
         : null;

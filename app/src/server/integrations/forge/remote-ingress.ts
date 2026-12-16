@@ -39,7 +39,7 @@ import {
 import { normalizeCredentiallessForgeFacts } from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
-import { forgeObservedRepository } from "./normalize";
+import { forgeObservedRepository, id, object } from "./normalize";
 import { resolveRemoteForgeProjectDesignation } from "./project-designation";
 import {
   isForgeRemoteActivated,
@@ -472,6 +472,15 @@ async function stageFacts(
     authority: { provider: target.provider, accountId: target.accountId, repository },
     receivedAt: new Date(input.receivedAt),
   });
+  // Routing evidence only: preserve semantic keys and payload hashes on replay.
+  const pipelineId =
+    target.provider === "gitlab"
+      ? id(
+          input.event === "Pipeline Hook"
+            ? object(input.payload.object_attributes).id
+            : input.payload.pipeline_id,
+        )
+      : "";
   let admitted = false;
   for (const occurrence of facts)
     if (
@@ -479,7 +488,7 @@ async function stageFacts(
         target,
         source,
         occurrence,
-        reservation,
+        reservation: reservation && { ...reservation, pipelineId },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"
     )

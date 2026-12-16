@@ -164,7 +164,7 @@ async function apply(
     for (const artifact of owner.prs) {
       if (!artifact.prNumber) continue;
       const sample = claim.row.provider === "gitlab" ? byMr.get(artifact.prNumber) : read;
-      if (!sample) throw new StaleCiRead();
+      if (!sample) continue;
       const applied = await applyRecoveredCiSettlements(
         tx,
         { exactArtifact: artifact, source: pinnedSource(owner.pin) },
@@ -226,60 +226,62 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
     for (const request of pinnedRequests(owner))
       if (request.prNumber && !groups.has(request.prNumber)) groups.set(request.prNumber, []);
   }
-  return [...groups].map(([mr, recipients]) => {
-    const pipelineId = byMr.get(mr)?.mrPipelineId ?? null;
-    const ids = new Set(read.commonPipelineIds);
-    if (pipelineId) ids.add(pipelineId);
-    const items = read.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
-    const sample: Inventory = {
-      ...read,
-      items,
-      settlements: read.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
-      failedJobs: read.failedJobs.filter((j) =>
-        items.some((i) => i.kind === "job" && i.id === j.jobId),
-      ),
-    };
-    const status = items.length ? aggregateCiOutcome(items) : ("empty" as const);
-    const coveredMrId = owners.flatMap(pinnedRequests).find((r) => r.prNumber === mr)
-      ?.refData.providerId;
-    const prev = row.prWitnesses.find((w) => w.prNumber === mr && w.coveredMrId === coveredMrId);
-    const terminal =
-      status === "passed" || status === "failed" || status === "cancelled" ? status : null;
-    const fingerprint = terminal
-      ? ciGenerationFingerprint(terminal, items)
-      : status === "empty"
-        ? "empty"
-        : prev?.fingerprint;
-    const fresh = !prev?.episodeStart || fingerprint !== prev.fingerprint;
-    const start = fresh ? row.generation + 1 : (prev.episodeStart ?? row.generation + 1);
-    const pending = recipients.some((o) =>
-      row.pendingAttempts.some((a) => isDeepStrictEqual(a, o.attempt?.link)),
-    );
-    return {
-      mr,
-      recipients,
-      sample,
-      terminal,
-      fresh,
-      start,
-      pending,
-      witness: {
-        prNumber: mr,
-        pipelineSha: null,
-        pipelineId,
-        coveredMrId: typeof coveredMrId === "string" ? coveredMrId : undefined,
-        status,
-        episodeStart: start,
-        fingerprint,
-      },
-    };
-  });
+  return [...groups]
+    .filter(([mr]) => !mr || byMr.has(mr))
+    .map(([mr, recipients]) => {
+      const pipelineId = byMr.get(mr)?.mrPipelineId ?? null;
+      const ids = new Set(read.commonPipelineIds);
+      if (pipelineId) ids.add(pipelineId);
+      const items = read.items.filter((i) => i.pipelineId && ids.has(i.pipelineId));
+      const sample: Inventory = {
+        ...read,
+        items,
+        settlements: read.settlements.filter((s) => ids.has(String(s.progress?.pipelineId))),
+        failedJobs: read.failedJobs.filter((j) =>
+          items.some((i) => i.kind === "job" && i.id === j.jobId),
+        ),
+      };
+      const status = items.length ? aggregateCiOutcome(items) : ("empty" as const);
+      const coveredMrId = owners.flatMap(pinnedRequests).find((r) => r.prNumber === mr)
+        ?.refData.providerId;
+      const prev = row.prWitnesses.find((w) => w.prNumber === mr && w.coveredMrId === coveredMrId);
+      const terminal =
+        status === "passed" || status === "failed" || status === "cancelled" ? status : null;
+      const fingerprint = terminal
+        ? ciGenerationFingerprint(terminal, items)
+        : status === "empty"
+          ? "empty"
+          : prev?.fingerprint;
+      const fresh = !prev?.episodeStart || fingerprint !== prev.fingerprint;
+      const start = fresh ? row.generation + 1 : (prev.episodeStart ?? row.generation + 1);
+      const pending = recipients.some((o) =>
+        row.pendingAttempts.some((a) => isDeepStrictEqual(a, o.attempt?.link)),
+      );
+      return {
+        mr,
+        recipients,
+        sample,
+        terminal,
+        fresh,
+        start,
+        pending,
+        witness: {
+          prNumber: mr,
+          pipelineSha: null,
+          pipelineId,
+          coveredMrId: typeof coveredMrId === "string" ? coveredMrId : undefined,
+          status,
+          episodeStart: start,
+          fingerprint,
+        },
+      };
+    });
 }
 
 export async function settlePinnedCi(
   db: AppDb,
   claim: Claim,
-  { inventory: read, byMr }: Awaited<ReturnType<typeof collectCiInventory>>,
+  { inventory: read, byMr, displaced }: Awaited<ReturnType<typeof collectCiInventory>>,
   client: () => ReturnType<typeof pinnedCiProvider>,
   write: PinnedCiReceiptWriter,
 ): Promise<DueWorkOutcome> {
@@ -298,7 +300,10 @@ export async function settlePinnedCi(
   const scopes =
     row.provider === "gitlab" && read.status === "ok" ? gitlabScopes(claim, read, byMr) : null;
   const changed =
-    newEpisode || pendingAttempts.length > 0 || !!scopes?.some((s) => s.fresh && s.terminal);
+    newEpisode ||
+    (scopes
+      ? scopes.some((s) => s.terminal && (s.fresh || s.pending))
+      : pendingAttempts.length > 0);
   const generation = row.generation + 1;
   // Only an exact sibling sample can disprove a retained union watermark.
   const inherited = (artifact: Claim["owners"][number]["prs"][number]) => {
@@ -320,13 +325,17 @@ export async function settlePinnedCi(
   const lags = (current: Claim["owners"]) =>
     read.status === "ok" &&
     (current.some(
-      (o) => row.provider === "gitlab" && pinnedRequests(o).some((r) => !byMr.has(r.prNumber ?? 0)),
+      (o) =>
+        row.provider === "gitlab" &&
+        pinnedRequests(o).some(
+          (r) => !byMr.has(r.prNumber ?? 0) && !displaced?.has(r.prNumber ?? 0),
+        ),
     ) ||
       current.some((o) =>
         o.prs.some((a) => {
           if (row.provider === "github")
             return inventoryLagsProgress(a.refData, read, row.provider);
-          if (inherited(a)) return false;
+          if (inherited(a) || displaced?.has(a.prNumber ?? 0)) return false;
           const sample = byMr.get(a.prNumber ?? 0);
           const observed = readCiRun(a.refData)?.pipelineId;
           return (
@@ -339,6 +348,7 @@ export async function settlePinnedCi(
       ));
   // Never start optional I/O for a generation already behind a locked watermark.
   const canPrepare =
+    !displaced?.size &&
     newEpisode &&
     outcome === "failed" &&
     owners.length === 1 &&
@@ -422,7 +432,7 @@ export async function settlePinnedCi(
           coveredDemandRevision: read.status === "ok" && !lag ? row.demandRevision : null,
           pendingAttempts: missing
             ? []
-            : settled || status === "empty"
+            : !scopes && (settled || status === "empty")
               ? deferred
               : [
                   ...pendingAttempts.filter(
@@ -466,14 +476,16 @@ export async function settlePinnedCi(
         if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
       }
       let next: DueWorkOutcome = { next: null };
-      if (lag || (empty && row.terminalDemand) || status === "pending") {
-        const key = lag
-          ? "lagging"
-          : empty
-            ? "empty_terminal"
-            : read.status === "ok"
-              ? ciInventoryFingerprint(read.items)
-              : "unknown";
+      if (lag || displaced?.size || (empty && row.terminalDemand) || status === "pending") {
+        const key = displaced?.size
+          ? "displaced"
+          : lag
+            ? "lagging"
+            : empty
+              ? "empty_terminal"
+              : read.status === "ok"
+                ? ciInventoryFingerprint(read.items)
+                : "unknown";
         next = await scheduleUnsettledHead(
           tx,
           row,
