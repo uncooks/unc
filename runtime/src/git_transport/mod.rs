@@ -102,6 +102,11 @@ pub(crate) mod seams {
         /// callback.
         pub(crate) static TRANSFER_PROGRESS: RefCell<Option<TransferHook>> =
             const { RefCell::new(None) };
+        /// Runtime environment variables `env_first` reads from here instead
+        /// of the process environment: `Some` sets one, `None` unsets it.
+        /// Names not listed come from the process environment.
+        pub(crate) static ENV: RefCell<Vec<(&'static str, Option<String>)>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     pub(super) fn observe_transfer(stats: &git2::Progress<'_>) {
@@ -110,6 +115,17 @@ pub(crate) mod seams {
                 hook(stats);
             }
         });
+    }
+
+    /// The overridden value of `name`, or `None` when the test left it to
+    /// the process environment.
+    pub(super) fn env_override(name: &str) -> Option<Option<String>> {
+        ENV.with(|env| {
+            env.borrow()
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        })
     }
 }
 
@@ -466,8 +482,16 @@ fn credential_callback<'a>(
 fn env_first(names: &[&str]) -> Option<String> {
     names
         .iter()
-        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|name| env_var(name))
         .find(|value| !value.trim().is_empty())
+}
+
+fn env_var(name: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(value) = seams::env_override(name) {
+        return value;
+    }
+    std::env::var(name).ok()
 }
 
 fn no_proxy_matches(no_proxy: &str, host: &str) -> bool {
@@ -896,6 +920,21 @@ enum DeadlineScope {
     UntilIndexing,
 }
 
+/// How a fetch attempt negotiates with the remote and applies its refs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transfer {
+    /// libgit2 fetches into the repository: it offers the tips of a
+    /// date-ordered walk over every local ref as haves, then updates and
+    /// prunes the refs itself.
+    Direct,
+    /// The haves are at most [`NEGOTIATION_SEED_CAP`] tracking-ref tips (local
+    /// branch tips before the first tracking fetch), the default branch
+    /// first; see [`negotiated_fetch_once`]. A shallow
+    /// repository fetches [`Transfer::Direct`], since only libgit2's own
+    /// negotiation sends its shallow roots.
+    Negotiated,
+}
+
 /// One fetch attempt. Returns the remote's default branch when advertised.
 ///
 /// A fetch that fails on an unreadable loose ref heals the repository's
@@ -912,13 +951,22 @@ fn fetch_attempt(
     deadline: Option<FetchDeadline>,
     control: Option<&OperationControl>,
     scope: DeadlineScope,
+    transfer: Transfer,
 ) -> Result<FetchSummary, git2::Error> {
+    let negotiated = transfer == Transfer::Negotiated && !repo.is_shallow();
     let mut named: Vec<String> = Vec::new();
     loop {
-        let error = match fetch_once(
-            repo, url, credential, refspecs, tags, deadline, control, scope,
-        ) {
-            Ok(default_branch) => return Ok(default_branch),
+        let attempt = if negotiated {
+            negotiated_fetch_once(
+                repo, url, credential, refspecs, tags, deadline, control, scope,
+            )
+        } else {
+            fetch_once(
+                repo, url, credential, refspecs, tags, deadline, control, scope,
+            )
+        };
+        let error = match attempt {
+            Ok(summary) => return Ok(summary),
             Err(error) => error,
         };
         let Some(reference) = corrupt_loose_ref(&error) else {
@@ -951,52 +999,65 @@ fn corrupt_loose_ref(error: &git2::Error) -> Option<&str> {
         .filter(|name| name.starts_with("refs/"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fetch_once(
-    repo: &Repository,
-    url: &str,
-    credential: &Credential,
-    refspecs: &[&str],
-    tags: AutotagOption,
+/// Reflog message of the refs a fetch writes.
+const FETCH_REFLOG_MESSAGE: &str = "unc: fetch";
+
+/// Fails once the control is cancelled or past its deadline, or the deadline
+/// elapsed.
+fn check_bounds(
     deadline: Option<FetchDeadline>,
     control: Option<&OperationControl>,
-    scope: DeadlineScope,
-) -> Result<FetchSummary, git2::Error> {
+) -> Result<(), git2::Error> {
     if let Some(control) = control {
         control.check()?;
     }
     if let Some(deadline) = deadline {
         deadline.check_git()?;
     }
+    Ok(())
+}
+
+/// State the callbacks of one fetch attempt share. Each attempt starts from a
+/// fresh one.
+#[derive(Default)]
+struct FetchCallbackState {
+    secret_requests: Cell<u32>,
+    username_requests: Cell<u32>,
+    /// Latched once the attempt is past the deadline's scope; every progress
+    /// callback reads it.
+    indexing: Cell<bool>,
+}
+
+/// The options of one bare-clone fetch attempt, for `Remote::fetch` and
+/// `Remote::download` alike: credential and certificate callbacks bound to the
+/// origin of `url`, progress callbacks bounded by the deadline and the control
+/// in `scope`, the runtime's own proxy (never git config's) minus its
+/// `NO_PROXY` exclusions, redirects followed only on the initial request,
+/// prune, and `tags`.
+fn bare_fetch_options<'a>(
+    url: &str,
+    credential: &'a Credential,
+    state: &'a FetchCallbackState,
+    tags: AutotagOption,
+    deadline: Option<FetchDeadline>,
+    control: Option<&'a OperationControl>,
+    scope: DeadlineScope,
+) -> FetchOptions<'a> {
     let origin = origin_of(url);
-    let secret_requests = Cell::new(0);
-    let username_requests = Cell::new(0);
-    // Latched once the attempt is past the deadline's scope; every progress
-    // callback below reads it.
-    let indexing = &Cell::new(false);
+    let indexing = &state.indexing;
     let mut callbacks = RemoteCallbacks::new();
     let mut credentials = credential_callback(
         origin.clone(),
         credential,
-        &secret_requests,
-        &username_requests,
+        &state.secret_requests,
+        &state.username_requests,
     );
     callbacks.credentials(move |url, user, allowed| {
-        if let Some(control) = control {
-            control.check()?;
-        }
-        if let Some(deadline) = deadline {
-            deadline.check_git()?;
-        }
+        check_bounds(deadline, control)?;
         credentials(url, user, allowed)
     });
     callbacks.certificate_check(move |cert, host| {
-        if let Some(control) = control {
-            control.check()?;
-        }
-        if let Some(deadline) = deadline {
-            deadline.check_git()?;
-        }
+        check_bounds(deadline, control)?;
         certificate_check(cert, host)
     });
     let mut high_water = 0;
@@ -1030,10 +1091,9 @@ fn fetch_once(
         }
         may_continue(indexing.get(), deadline, control)
     });
-    let proxy = proxy_for(origin.as_ref());
     let mut proxy_options = ProxyOptions::new();
-    if let Some(proxy) = proxy.as_deref() {
-        proxy_options.url(proxy);
+    if let Some(proxy) = proxy_for(origin.as_ref()) {
+        proxy_options.url(&proxy);
     }
     let mut options = FetchOptions::new();
     options
@@ -1042,25 +1102,493 @@ fn fetch_once(
         .prune(FetchPrune::On)
         .download_tags(tags)
         .follow_redirects(RemoteRedirect::Initial);
+    options
+}
+
+/// A ref the remote advertised.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdvertisedRef {
+    name: String,
+    oid: Oid,
+}
+
+/// The advertisement of a remote that connected; it stays readable after the
+/// download or fetch returned.
+fn advertised_refs(remote: &git2::Remote<'_>) -> Result<Vec<AdvertisedRef>, git2::Error> {
+    Ok(remote
+        .list()?
+        .iter()
+        .map(|head| AdvertisedRef {
+            name: head.name().to_owned(),
+            oid: head.oid(),
+        })
+        .collect())
+}
+
+fn remote_default_branch(remote: &git2::Remote<'_>) -> Option<String> {
+    remote
+        .default_branch()
+        .ok()
+        .and_then(|name| name.as_str().ok().map(str::to_owned))
+}
+
+/// One fetch attempt that libgit2 negotiates, downloads and applies in
+/// `repo` itself.
+#[allow(clippy::too_many_arguments)]
+fn fetch_once(
+    repo: &Repository,
+    url: &str,
+    credential: &Credential,
+    refspecs: &[&str],
+    tags: AutotagOption,
+    deadline: Option<FetchDeadline>,
+    control: Option<&OperationControl>,
+    scope: DeadlineScope,
+) -> Result<FetchSummary, git2::Error> {
+    check_bounds(deadline, control)?;
+    let state = FetchCallbackState::default();
+    let mut options = bare_fetch_options(url, credential, &state, tags, deadline, control, scope);
     let mut remote = anonymous_remote(repo, url)?;
-    remote.fetch(refspecs, Some(&mut options), Some("unc: fetch"))?;
+    remote.fetch(refspecs, Some(&mut options), Some(FETCH_REFLOG_MESSAGE))?;
     // In `UntilIndexing` the pack and the refs are in place now; the checks
     // and refreshes below are local and finish regardless of the deadline.
     if scope == DeadlineScope::WholeAttempt {
-        if let Some(control) = control {
-            control.check()?;
+        check_bounds(deadline, control)?;
+    }
+    let advertised = advertised_refs(&remote)?;
+    finish_fetch(repo, refspecs, &advertised, remote_default_branch(&remote))
+}
+
+/// Most haves a negotiated fetch offers. libgit2 sends haves in rounds of 20
+/// and stops negotiating after the first round the remote acknowledges any
+/// of, so every seed goes out in the first round.
+const NEGOTIATION_SEED_CAP: usize = 20;
+
+/// A tip a negotiated fetch can offer as a have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeedCandidate {
+    /// The branch, without its `refs/remotes/origin/` or `refs/heads/`.
+    branch: String,
+    commit: Oid,
+    /// Committer time of `commit`, in seconds since the epoch.
+    time: i64,
+}
+
+/// The haves of a negotiated fetch: the commit of the `default_branch`
+/// candidate first, then the other candidates' commits newest first (ties by
+/// branch name), each commit once and at most [`NEGOTIATION_SEED_CAP`].
+fn select_seeds(candidates: &[SeedCandidate], default_branch: Option<&str>) -> Vec<Oid> {
+    let is_default = |candidate: &SeedCandidate| Some(candidate.branch.as_str()) == default_branch;
+    let mut ordered: Vec<&SeedCandidate> = candidates.iter().collect();
+    ordered.sort_by(|a, b| {
+        is_default(b)
+            .cmp(&is_default(a))
+            .then(b.time.cmp(&a.time))
+            .then_with(|| a.branch.cmp(&b.branch))
+    });
+    let mut seeds: Vec<Oid> = Vec::with_capacity(NEGOTIATION_SEED_CAP);
+    for candidate in ordered {
+        if seeds.len() == NEGOTIATION_SEED_CAP {
+            break;
         }
-        if let Some(deadline) = deadline {
-            deadline.check_git()?;
+        if !seeds.contains(&candidate.commit) {
+            seeds.push(candidate.commit);
         }
     }
+    seeds
+}
+
+/// The seed candidates of the bare clone `repo`: its direct
+/// `refs/remotes/origin/*` refs peeled to commits, or its direct
+/// `refs/heads/*` when it has none (the first fetch after a clone). Returns
+/// them with the default branch among them: the `refs/remotes/origin/HEAD`
+/// target, else the local default branch. A ref that does not peel to a
+/// commit is left out, since a candidate only steers negotiation.
+fn seed_candidates(repo: &Repository) -> Result<(Vec<SeedCandidate>, Option<String>), git2::Error> {
+    let mut candidates = direct_commits(repo, "refs/remotes/origin/")?;
+    if candidates.is_empty() {
+        candidates = direct_commits(repo, "refs/heads/")?;
+    }
+    let target_branch = |name: &str, prefix: &str| {
+        repo.find_reference(name)
+            .ok()
+            .and_then(|reference| {
+                reference
+                    .symbolic_target()
+                    .ok()
+                    .flatten()
+                    .and_then(|target| target.strip_prefix(prefix))
+                    .map(str::to_owned)
+            })
+            .filter(|branch| candidates.iter().any(|c| &c.branch == branch))
+    };
+    let default_branch = target_branch("refs/remotes/origin/HEAD", "refs/remotes/origin/")
+        .or_else(|| target_branch("HEAD", "refs/heads/"));
+    Ok((candidates, default_branch))
+}
+
+/// The direct refs under `prefix` that peel to commits.
+fn direct_commits(repo: &Repository, prefix: &str) -> Result<Vec<SeedCandidate>, git2::Error> {
+    let mut found = Vec::new();
+    for reference in repo.references_glob(&format!("{prefix}*"))? {
+        let Ok(reference) = reference else {
+            continue;
+        };
+        if reference.kind() != Some(git2::ReferenceType::Direct) {
+            continue;
+        }
+        let Some(branch) = reference
+            .name()
+            .ok()
+            .and_then(|name| name.strip_prefix(prefix))
+        else {
+            continue;
+        };
+        let Ok(commit) = reference.peel_to_commit() else {
+            continue;
+        };
+        found.push(SeedCandidate {
+            branch: branch.to_owned(),
+            commit: commit.id(),
+            time: commit.time().seconds(),
+        });
+    }
+    Ok(found)
+}
+
+// libgit2 1.9 exports and documents this in `git2/odb.h` (a NULL graph unsets
+// the commit-graph); libgit2-sys 0.18 has no binding for it.
+extern "C" {
+    fn git_odb_set_commit_graph(
+        odb: *mut libgit2_sys::git_odb,
+        cgraph: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int;
+}
+
+/// A scratch bare repository in the system temp dir, removed on drop, that a
+/// negotiated fetch downloads through. Its refs are the seeds, its
+/// `info/grafts` makes every candidate commit parentless, and it shares the
+/// bare clone's object database, so libgit2 offers exactly the seeds as haves
+/// and writes the pack into the bare clone's `objects/pack`.
+struct NegotiationRepo {
+    repo: Repository,
+    // Declared after `repo`, so the directory is removed after the repository
+    // closed.
+    _dir: tempfile::TempDir,
+}
+
+impl NegotiationRepo {
+    fn create(real: &Repository, grafted: &[Oid], seeds: &[Oid]) -> Result<Self, git2::Error> {
+        use git2::Binding;
+        let dir = tempfile::Builder::new()
+            .prefix("unc-negotiation-")
+            .tempdir()
+            .map_err(|error| scratch_error("create", &error))?;
+        drop(Repository::init_bare(dir.path())?);
+        let info = dir.path().join("info");
+        std::fs::create_dir_all(&info).map_err(|error| scratch_error("create info", &error))?;
+        let mut grafted = grafted.to_vec();
+        grafted.sort();
+        grafted.dedup();
+        let grafts: String = grafted.iter().map(|oid| format!("{oid}\n")).collect();
+        std::fs::write(info.join("grafts"), grafts)
+            .map_err(|error| scratch_error("write grafts", &error))?;
+        // libgit2 loads `info/grafts` when `git_repository_open_ext` opens a
+        // repository; `git_repository_open_bare` skips them.
+        let repo = Repository::open_ext(
+            dir.path(),
+            git2::RepositoryOpenFlags::NO_SEARCH | git2::RepositoryOpenFlags::BARE,
+            std::iter::empty::<&std::ffi::OsStr>(),
+        )?;
+        // A handle of its own, whose object database the scratch repository
+        // takes over; the caller's handle keeps its own.
+        let shared = Repository::open_bare(real.path())?;
+        let odb = shared.odb()?;
+        // libgit2's revwalk reads a commit's parents from the commit-graph
+        // before it parses the commit, which skips the grafts. Without the
+        // graph every commit is parsed and grafted.
+        // SAFETY: `odb` is a live object database handle; libgit2 frees the
+        // graph it held and takes NULL as "no graph".
+        if unsafe { git_odb_set_commit_graph(odb.raw(), std::ptr::null_mut()) } != 0 {
+            return Err(git2::Error::from_str(
+                "negotiation repository: cannot unset the commit-graph",
+            ));
+        }
+        repo.set_odb(&odb)?;
+        for (index, seed) in seeds.iter().enumerate() {
+            repo.reference(&format!("refs/seeds/{index}"), *seed, false, "unc: seed")?;
+        }
+        Ok(Self { repo, _dir: dir })
+    }
+}
+
+fn scratch_error(what: &str, error: &std::io::Error) -> git2::Error {
+    git2::Error::new(
+        ErrorCode::GenericError,
+        ErrorClass::Os,
+        format!("negotiation repository: {what}: {error}"),
+    )
+}
+
+/// One fetch attempt into the bare clone `repo` that offers chosen haves.
+///
+/// libgit2 offers the date-ordered tips of every local ref, 20 per round, and
+/// stops after the first round the remote acknowledges any of. Behind many
+/// branches newer than the default branch, that round can miss the default
+/// branch, and the remote then resends all history only the default branch
+/// reaches. Here the download runs in a [`NegotiationRepo`] whose refs are at
+/// most [`NEGOTIATION_SEED_CAP`] seeds, the default branch first (see
+/// [`select_seeds`]), so one round carries them all. Wants, refspecs, tag mode
+/// and transport options are those of [`fetch_once`]; the advertised refs are
+/// then applied to `repo` by [`apply_advertised_refs`], and the same local
+/// refreshes follow.
+#[allow(clippy::too_many_arguments)]
+fn negotiated_fetch_once(
+    repo: &Repository,
+    url: &str,
+    credential: &Credential,
+    refspecs: &[&str],
+    tags: AutotagOption,
+    deadline: Option<FetchDeadline>,
+    control: Option<&OperationControl>,
+    scope: DeadlineScope,
+) -> Result<FetchSummary, git2::Error> {
+    check_bounds(deadline, control)?;
+    // The scratch repository does not read the bare clone's config, so a
+    // rewrite planted there is refused here, before any network I/O.
+    drop(anonymous_remote(repo, url)?);
+    TrackingRefspec::parse_all(refspecs)?;
+    let (candidates, local_default) = seed_candidates(repo)?;
+    let seeds = select_seeds(&candidates, local_default.as_deref());
+    let grafted: Vec<Oid> = candidates
+        .iter()
+        .map(|candidate| candidate.commit)
+        .collect();
+    let (advertised, default_branch) = {
+        let scratch = NegotiationRepo::create(repo, &grafted, &seeds)?;
+        let state = FetchCallbackState::default();
+        let mut options =
+            bare_fetch_options(url, credential, &state, tags, deadline, control, scope);
+        let mut remote = anonymous_remote(&scratch.repo, url)?;
+        remote.download(refspecs, Some(&mut options))?;
+        if scope == DeadlineScope::WholeAttempt {
+            check_bounds(deadline, control)?;
+        }
+        (advertised_refs(&remote)?, remote_default_branch(&remote))
+    };
+    // The pack is in place. In `UntilIndexing` the ref updates and refreshes
+    // below are local and finish regardless of the deadline.
+    apply_advertised_refs(repo, refspecs, tags, &advertised)?;
+    finish_fetch(repo, refspecs, &advertised, default_branch)
+}
+
+/// A forced fetch refspec from `refs/heads/` into `refs/remotes/`: one branch
+/// (`+refs/heads/<x>:refs/remotes/origin/<x>`) or every branch through one
+/// trailing `*` on both sides (`+refs/heads/*:refs/remotes/origin/*`). These
+/// are the forms [`apply_advertised_refs`] applies.
+#[derive(Clone, Copy, Debug)]
+struct TrackingRefspec<'a> {
+    source: &'a str,
+    destination: &'a str,
+    /// `source` and `destination` are prefixes ending in `/`.
+    glob: bool,
+}
+
+impl<'a> TrackingRefspec<'a> {
+    fn parse(refspec: &'a str) -> Result<Self, git2::Error> {
+        let unsupported = || {
+            git2::Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Invalid,
+                format!("unsupported refspec for a negotiated fetch: {refspec}"),
+            )
+        };
+        let (source, destination) = refspec
+            .strip_prefix('+')
+            .and_then(|spec| spec.split_once(':'))
+            .ok_or_else(unsupported)?;
+        let (source, destination, glob) =
+            match (source.strip_suffix('*'), destination.strip_suffix('*')) {
+                (Some(source), Some(destination))
+                    if source.ends_with('/') && destination.ends_with('/') =>
+                {
+                    (source, destination, true)
+                }
+                (None, None) => (source, destination, false),
+                _ => return Err(unsupported()),
+            };
+        if !source.starts_with("refs/heads/")
+            || !destination.starts_with("refs/remotes/")
+            || source.contains('*')
+            || destination.contains('*')
+        {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            source,
+            destination,
+            glob,
+        })
+    }
+
+    fn parse_all(refspecs: &[&'a str]) -> Result<Vec<Self>, git2::Error> {
+        refspecs.iter().copied().map(Self::parse).collect()
+    }
+
+    /// The tracking ref of the advertised ref `name`, when this refspec takes
+    /// it.
+    fn destination_of(&self, name: &str) -> Option<String> {
+        map_ref(name, self.source, self.destination, self.glob)
+    }
+
+    /// The advertised ref the tracking ref `name` stands for, when `name` lies
+    /// under this refspec's destination.
+    fn source_of(&self, name: &str) -> Option<String> {
+        map_ref(name, self.destination, self.source, self.glob)
+    }
+}
+
+fn map_ref(name: &str, from: &str, to: &str, glob: bool) -> Option<String> {
+    if glob {
+        name.strip_prefix(from)
+            .filter(|rest| !rest.is_empty())
+            .map(|rest| format!("{to}{rest}"))
+    } else {
+        (name == from).then(|| to.to_owned())
+    }
+}
+
+/// Apply a fetch's advertised refs `heads` to the bare clone `repo` with
+/// libgit2's `update_tips` and prune rules for `refspecs` (see
+/// [`TrackingRefspec`]) and `tags`:
+///
+/// - each advertised branch a refspec takes force-updates or creates its
+///   tracking ref;
+/// - under a glob refspec's destination, a non-symbolic tracking ref whose
+///   branch is no longer advertised is deleted;
+/// - with `AutotagOption::Auto`, an advertised tag whose object is in the
+///   object database and that `repo` lacks is created. Existing tags are
+///   never overwritten and unadvertised tags are never read.
+///   `AutotagOption::None` applies no tags.
+///
+/// An existing ref is read through a lookup, which reports an unreadable
+/// loose ref as `corrupted loose reference file: <ref>`.
+fn apply_advertised_refs(
+    repo: &Repository,
+    refspecs: &[&str],
+    tags: AutotagOption,
+    heads: &[AdvertisedRef],
+) -> Result<(), git2::Error> {
+    let specs = TrackingRefspec::parse_all(refspecs)?;
+    let follow_tags = match tags {
+        // An anonymous remote follows tags automatically unless told
+        // otherwise.
+        AutotagOption::Auto | AutotagOption::Unspecified => true,
+        AutotagOption::None => false,
+        AutotagOption::All => {
+            return Err(git2::Error::new(
+                ErrorCode::InvalidSpec,
+                ErrorClass::Invalid,
+                "a negotiated fetch does not fetch every tag",
+            ))
+        }
+    };
+    let odb = repo.odb()?;
+    for head in heads {
+        if !git2::Reference::is_valid_name(&head.name) {
+            continue;
+        }
+        if head.name.starts_with("refs/tags/") {
+            if follow_tags && odb.exists(head.oid) {
+                create_tag(repo, head)?;
+            }
+            continue;
+        }
+        for spec in &specs {
+            if let Some(tracking) = spec.destination_of(&head.name) {
+                update_tracking_ref(repo, &tracking, head.oid)?;
+            }
+        }
+    }
+    prune_tracking_refs(repo, &specs, heads)
+}
+
+fn update_tracking_ref(repo: &Repository, name: &str, oid: Oid) -> Result<(), git2::Error> {
+    match repo.refname_to_id(name) {
+        Ok(current) if current == oid => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    repo.reference(name, oid, true, FETCH_REFLOG_MESSAGE)?;
+    Ok(())
+}
+
+fn create_tag(repo: &Repository, head: &AdvertisedRef) -> Result<(), git2::Error> {
+    match repo.find_reference(&head.name) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match repo.reference(&head.name, head.oid, false, FETCH_REFLOG_MESSAGE) {
+        Ok(_) => Ok(()),
+        Err(error) if error.code() == ErrorCode::Exists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn prune_tracking_refs(
+    repo: &Repository,
+    specs: &[TrackingRefspec<'_>],
+    heads: &[AdvertisedRef],
+) -> Result<(), git2::Error> {
+    let advertised: std::collections::HashSet<&str> =
+        heads.iter().map(|head| head.name.as_str()).collect();
+    let mut stale = std::collections::BTreeSet::new();
+    for spec in specs.iter().filter(|spec| spec.glob) {
+        for reference in repo.references_glob(&format!("{}*", spec.destination))? {
+            let reference = reference?;
+            let Ok(name) = reference.name() else {
+                continue;
+            };
+            let kept = specs
+                .iter()
+                .filter_map(|spec| spec.source_of(name))
+                .any(|source| advertised.contains(source.as_str()));
+            if !kept {
+                stale.insert(name.to_owned());
+            }
+        }
+    }
+    for name in stale {
+        let mut reference = match repo.find_reference(&name) {
+            Ok(reference) => reference,
+            Err(error) if error.code() == ErrorCode::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if reference.kind() != Some(git2::ReferenceType::Symbolic) {
+            reference.delete()?;
+        }
+    }
+    Ok(())
+}
+
+/// The local steps after a bare-clone fetch applied the advertised refs: an
+/// exact branch refspec must name an advertised branch, and a full tracking
+/// fetch refreshes the idle local default and `origin/HEAD`.
+fn finish_fetch(
+    repo: &Repository,
+    refspecs: &[&str],
+    advertised: &[AdvertisedRef],
+    default_branch: Option<String>,
+) -> Result<FetchSummary, git2::Error> {
     // libgit2 can succeed with no matching refs. An exact branch refresh must
     // not treat that as evidence that its cached tracking ref is current.
     if let [refspec] = refspecs {
         if let Some((source, _)) = refspec.trim_start_matches('+').split_once(':') {
             if source.starts_with("refs/heads/")
                 && !source.contains('*')
-                && !remote.list()?.iter().any(|head| head.name() == source)
+                && !advertised.iter().any(|head| head.name == source)
             {
                 return Err(git2::Error::new(
                     ErrorCode::NotFound,
@@ -1070,10 +1598,6 @@ fn fetch_once(
             }
         }
     }
-    let default_branch = remote
-        .default_branch()
-        .ok()
-        .and_then(|name| name.as_str().ok().map(str::to_owned));
     let mut warnings = Vec::new();
     if refspecs.contains(&"+refs/heads/*:refs/remotes/origin/*") {
         if let Err(error) = refresh_local_default(repo, default_branch.as_deref()) {
@@ -1212,10 +1736,11 @@ fn fetch_refs(
     ))
 }
 
-/// Fetch `refspecs` into a bare clone. The deadline (and the control's) stops
-/// an attempt only until libgit2 resolves the deltas of a fully received
-/// pack, and no attempt starts after it; an attempt that got past that point
-/// finishes and reports success unless a cancellation flag stopped it first.
+/// Fetch `refspecs` into a bare clone through [`Transfer::Negotiated`]. The
+/// deadline (and the control's) stops an attempt only until libgit2 resolves
+/// the deltas of a fully received pack, and no attempt starts after it; an
+/// attempt that got past that point finishes and reports success unless a
+/// cancellation flag stopped it first.
 #[allow(clippy::too_many_arguments)]
 fn fetch_refs_controlled(
     bare_path: &Path,
@@ -1254,6 +1779,7 @@ fn fetch_refs_controlled(
                 deadline,
                 control,
                 DeadlineScope::UntilIndexing,
+                Transfer::Negotiated,
             )
         },
     );
@@ -1345,6 +1871,7 @@ pub fn fetch_start_point_controlled(
                 deadline,
                 control,
                 DeadlineScope::WholeAttempt,
+                Transfer::Direct,
             )?;
             Ok((quarantine, source))
         },
@@ -1428,6 +1955,7 @@ pub fn clone_bare_controlled(
                 deadline,
                 control,
                 DeadlineScope::WholeAttempt,
+                Transfer::Direct,
             )
         },
     );
@@ -1524,6 +2052,40 @@ pub fn push_branch(
     )
 }
 
+/// The tracking-ref refresh before a merge check or push: a negotiated
+/// `+refs/heads/*:refs/remotes/origin/*` fetch with prune and followed tags.
+/// The network deadline bounds it until libgit2 resolves the deltas of a
+/// fully received pack; an attempt past that point applies its refs and
+/// succeeds.
+fn refresh_tracking_refs(
+    repo: &Repository,
+    url: &str,
+    credential: &Credential,
+    policy: RetryPolicy,
+) -> Attempted<FetchSummary> {
+    let deadline = default_deadline(None, None, GIT_NETWORK_OPERATION_TIMEOUT);
+    with_retry_control(
+        "git fetch origin",
+        policy,
+        deadline,
+        None,
+        LateSuccess::Accept,
+        || {
+            fetch_attempt(
+                repo,
+                url,
+                credential,
+                &["+refs/heads/*:refs/remotes/origin/*"],
+                AutotagOption::Auto,
+                deadline,
+                None,
+                DeadlineScope::UntilIndexing,
+                Transfer::Negotiated,
+            )
+        },
+    )
+}
+
 /// Fetch origin, then require the local head of `branch` to merge cleanly
 /// into the fetched `refs/remotes/origin/<base>`. A failed fetch fails the
 /// check, since a cached base proves nothing about the remote's.
@@ -1555,18 +2117,7 @@ pub fn check_mergeable(
             }
         }
     };
-    let fetched = with_retry("git fetch origin", policy, |deadline| {
-        fetch_attempt(
-            &repo,
-            url,
-            credential,
-            &["+refs/heads/*:refs/remotes/origin/*"],
-            AutotagOption::Auto,
-            deadline,
-            None,
-            DeadlineScope::WholeAttempt,
-        )
-    });
+    let fetched = refresh_tracking_refs(&repo, url, credential, policy);
     let result = fetched.result.and_then(|_| {
         let head = repo.refname_to_id(&local_ref).map_err(|error| {
             WorktreeCliError::CommandFailed(format!(
@@ -1849,18 +2400,7 @@ fn push(
     // the remote. Best effort without a merge check: the push surfaces any
     // real network error. A merge check needs the fresh base, so there a
     // failed fetch fails the push.
-    let fetched = with_retry("git fetch origin", policy, |deadline| {
-        fetch_attempt(
-            &repo,
-            url,
-            credential,
-            &["+refs/heads/*:refs/remotes/origin/*"],
-            AutotagOption::Auto,
-            deadline,
-            None,
-            DeadlineScope::WholeAttempt,
-        )
-    });
+    let fetched = refresh_tracking_refs(&repo, url, credential, policy);
     // A successful fetch is fresh remote evidence, including for a stale hook lease.
     let already_landed =
         fetched.result.is_ok() && repo.refname_to_id(&tracking_ref).ok() == Some(head);
