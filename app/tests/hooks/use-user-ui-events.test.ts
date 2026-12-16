@@ -9,7 +9,7 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
-import { UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
@@ -524,6 +524,25 @@ describe("connection edge during visibility catch-up", () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(queryClient.getQueryData(otherProject)).toBeUndefined();
     await settle();
+  });
+
+  it("on reconnect, unconfirms every repository read and drops it", async () => {
+    const queryClient = new QueryClient();
+    const reads = [
+      getQueryKey(trpc.task.repositorySetup, { ...scope }, "query"),
+      getQueryKey(trpc.project.listRepoFiles, { projectId: "other-project" }, "query"),
+    ];
+    const kept = getQueryKey(trpc.task.taskMetaSlice, scope, "query");
+    for (const key of [...reads, kept]) queryClient.setQueryData(key, { cached: true });
+    const before = readRepositorySignal(scope.projectId);
+    const otherBefore = readRepositorySignal("other-project");
+    const done = catchUpRepositoryReads(queryClient);
+    // Before any read settles: an answer from before the reconnect is not current.
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 1);
+    expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
+    await done;
+    for (const key of reads) expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryData(kept)).toEqual({ cached: true });
   });
 
   it("refreshes open runtime-name readers on runtimeChanged", async () => {

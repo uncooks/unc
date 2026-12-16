@@ -163,9 +163,11 @@ export function MentionPopover({
       : { projectId },
     { enabled: referenceOpen && hasRepo },
   );
-  // A scoped answer names the pair it listed; one for another pair is dropped.
+  // A scoped answer names the pair it listed; one for another pair is dropped,
+  // and a refused refresh hides the paths an earlier answer listed.
   const repoFileRows =
-    !scopedFiles || (repoFiles && repositoryResponseMatches(filesData, repoFiles.pair))
+    !scopedFiles ||
+    (repoFiles && !filesError && repositoryResponseMatches(filesData, repoFiles.pair))
       ? (filesData?.files ?? [])
       : [];
   const uploadListInput = uploadScope

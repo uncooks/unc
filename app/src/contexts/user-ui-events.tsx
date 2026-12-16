@@ -172,6 +172,16 @@ const REPOSITORY_READ_PATHS = new Set([
 ]);
 
 /**
+ * Reconnect catch-up for repository reads: a missed project or access change
+ * may have retired a remote or revoked access, so every answer read before
+ * the reconnect stops counting as confirmed now, and is read again.
+ */
+export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> {
+  bumpRepositorySignal();
+  return resetRepositoryReads(queryClient);
+}
+
+/**
  * Drop every repository read of a project (all projects when none is named):
  * the task repository setup, branch checks and file trees at any ref or scope.
  * A project change can retire a remote, move its default or revoke its
@@ -1185,6 +1195,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     const generation = clientCacheGeneration();
     // A failure in one family must not stop waiting for the other.
     await Promise.allSettled([
+      observeClientWork(catchUpRepositoryReads(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
       observeClientWork(
         utils.invalidate(undefined, {

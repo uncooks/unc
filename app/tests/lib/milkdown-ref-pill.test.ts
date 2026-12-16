@@ -531,6 +531,27 @@ describe("milkdown-ref-pill", () => {
       listeners.get("compositionend")?.();
       expect(fileLinksInert(asView())).toBe(true);
     });
+
+    it.each([
+      [false, [true, false]],
+      [true, [false, true]],
+    ])(
+      "applies only the latest request when a composition ends (inert at start: %s)",
+      (initial, requests) => {
+        const { view, asView, render, listeners } = mountedView();
+        setFileLinksInert(asView(), initial);
+        view.composing = true;
+        for (const inert of requests) setFileLinksInert(asView(), inert);
+        expect(fileLinksInert(asView())).toBe(initial);
+        view.composing = false;
+        listeners.get("compositionend")?.();
+        expect(fileLinksInert(asView())).toBe(initial);
+        const drawn = render();
+        expect([...drawn.pill, ...drawn.link].map((dom) => dom.nodeName)).toEqual(
+          initial ? ["SPAN", "SPAN"] : ["A", "A"],
+        );
+      },
+    );
   });
 
   describe("deleteAdjacentRefPill", () => {

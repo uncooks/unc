@@ -26,6 +26,8 @@ const fakes = vi.hoisted(() => ({
   fetchSetup: vi.fn<() => Promise<RepositorySetup>>(),
   checkBranch: vi.fn<(input: BranchCheckInput) => Promise<object>>(),
   branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => object>(),
+  treeQuery: vi.fn<(input: object, options: { enabled: boolean }) => object>(),
+  resetTree: vi.fn<(input: object) => Promise<void>>(),
 }));
 
 vi.mock("react", async (original) => {
@@ -151,6 +153,7 @@ vi.mock("@/components/providers", () => {
             fetch: (input: BranchCheckInput) => fakes.checkBranch(input),
             cancel: () => Promise.resolve(),
           },
+          listRepoFiles: { reset: (input: object) => fakes.resetTree(input) },
         },
         workflow: {
           get: {
@@ -170,6 +173,7 @@ vi.mock("@/components/providers", () => {
             isError: repo.failed,
             dataUpdatedAt: repo.updatedAt,
             fetchStatus: "idle",
+            refetch: () => readSetupAgain(),
           }),
         },
         update: { useMutation: () => ({ mutateAsync: fakes.update }) },
@@ -192,16 +196,24 @@ vi.mock("@/components/providers", () => {
       project: {
         get: {
           useQuery: () => ({
-            data: {
-              repoUrl: "https://example.com/org/repo.git",
-              connection: { ready: projectReady },
-              defaultBranch: "main",
-            },
+            data:
+              projectSummary === "missing"
+                ? undefined
+                : {
+                    repoUrl:
+                      projectSummary === "no-url" ? null : "https://example.com/org/repo.git",
+                    connection: { ready: projectReady },
+                    defaultBranch: "main",
+                  },
           }),
         },
         checkBranchExists: {
           useQuery: (input: BranchCheckInput, options: { enabled: boolean }) =>
             (fakes.branchQuery(input, options) as object | undefined) ?? {},
+        },
+        listRepoFiles: {
+          useQuery: (input: object, options: { enabled: boolean }) =>
+            (fakes.treeQuery(input, options) as object | undefined) ?? {},
         },
         listLinks: emptyQuery,
       },
@@ -309,6 +321,8 @@ let loadedWorkflows = workflows;
 let uploads: string[] = [];
 let runtimes = [runtime];
 let projectReady = true;
+/** The project summary: complete, without a scalar repository URL, or not loaded. */
+let projectSummary: "full" | "no-url" | "missing" = "full";
 /** The card revision the page's task snapshot shows; none by default. */
 let shownCard: number | undefined;
 
@@ -402,6 +416,7 @@ beforeEach(() => {
   uploads = [];
   runtimes = [runtime];
   projectReady = true;
+  projectSummary = "full";
   shownCard = undefined;
   repo.server = legacySetup;
   repo.cached = legacySetup;
@@ -2350,6 +2365,179 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.setTaskKind).not.toHaveBeenCalled();
     expect(ui.type().value).toEqual(["answer"]);
     expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_UNVERIFIED);
+  });
+
+  it.each(["no-url", "missing"] as const)(
+    "drives the row and Go from the task setup when the project summary is %s",
+    async (summary) => {
+      projectSummary = summary;
+      serveRepository(convertedSetup);
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
+      expect(ui.editor()).toMatchObject({
+        fileLinks: { webUrl: "https://github.com/org/repo", ref: "main" },
+      });
+      ui.go();
+      await ui.settle();
+      expect(checkedPairs()).toEqual(["r-origin:main"]);
+      expectStart(basic);
+    },
+  );
+
+  it("holds Go on a remote that is not ready while the project summary is not loaded", async () => {
+    projectSummary = "missing";
+    serveRepository({ ...convertedSetup, remotes: [{ ...originRemote, ready: false }] });
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.message()).toBe(REPOSITORY_NOT_READY);
+    expect(ui.goDisabled()).toBe(true);
+    expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
+  });
+
+  it("explains a pin with no remote left whatever the project summary says", async () => {
+    projectSummary = "no-url";
+    serveRepository({ ...convertedSetup, remotes: [] });
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.branch()).toMatchObject({ value: "main", disabled: true });
+    expect(ui.message()).toBe(REPOSITORY_UNAVAILABLE);
+    expect(ui.goDisabled()).toBe(true);
+  });
+
+  it("keeps the last pair locked with a retry when a reset read fails", async () => {
+    serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "release/next" });
+    const ui = pairUi();
+    await ui.settle();
+    // A project change drops the cached setup; the read that replaces it fails.
+    repo.cached = undefined;
+    repo.failed = true;
+    await ui.advance();
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-another", branch: "release/next" },
+      disabled: true,
+    });
+    expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
+    const unverified = ui.pick("task-setup-base-branch-unverified");
+    const retry = [unverified.children]
+      .flat()
+      .flatMap((child) => jsxNodes<ElementProps>(child))
+      .find(({ props }) => typeof props.onClick === "function");
+    expect(retry).toBeDefined();
+    const reads = fakes.fetchSetup.mock.calls.length;
+    repo.failed = false;
+    retry?.props.onClick?.();
+    await ui.settle();
+    expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 1);
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-another", branch: "release/next" },
+      disabled: false,
+    });
+  });
+
+  it("shows a saved switch whose read-back failed, not the older cached pair", async () => {
+    serveRepository(convertedSetup);
+    const ui = pairUi();
+    await ui.settle();
+    await ui.choose({ remoteId: "r-another", branch: "main" }, false);
+    // The read before the write succeeds; the read-back after it fails.
+    fakes.fetchSetup.mockImplementationOnce(serveSetup).mockImplementationOnce(() => {
+      repo.failed = true;
+      return Promise.reject(rpcError("INTERNAL_SERVER_ERROR"));
+    });
+    await ui.commit();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("main", 5, "r-another")]);
+    expect(repo.cached).toMatchObject({ remoteId: "r-origin", cardChangeSeq: 5 });
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-another", branch: "main" },
+      disabled: true,
+    });
+    expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    repo.failed = false;
+    await serveSetup();
+    await ui.settle();
+    expect(ui.pair()).toMatchObject({
+      value: { remoteId: "r-another", branch: "main" },
+      disabled: false,
+    });
+  });
+
+  it("keeps a cleared branch empty while the user types, and skips a blank commit", async () => {
+    serveRepository(convertedSetup);
+    const ui = pairUi();
+    await ui.settle();
+    ui.pair().onOpen();
+    ui.pair().onChange({ remoteId: "r-origin", branch: "" }, true);
+    await ui.advance();
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "" });
+    ui.pair().onChange({ remoteId: "r-origin", branch: "d" }, true);
+    await ui.advance();
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "d" });
+    ui.pair().onChange({ remoteId: "r-origin", branch: "" }, true);
+    await ui.advance();
+    await ui.commit();
+    expect(fakes.update).not.toHaveBeenCalled();
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
+    await ui.choose({ remoteId: "r-origin", branch: "" });
+    ui.pair().onChange({ remoteId: "r-origin", branch: "develop" }, true);
+    await ui.advance();
+    await ui.commit();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("develop", 5, "r-origin")]);
+  });
+
+  it("withdraws file links on a refused read of the saved pair until a later read succeeds", async () => {
+    serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "main" });
+    const live = { webUrl: "https://github.com/org/another", ref: "main" };
+    const answer = { exists: true, remoteId: "r-another", baseBranch: "main" };
+    const recheck = vi.fn(() => Promise.resolve());
+    let check: object = { data: answer, dataUpdatedAt: 1 };
+    fakes.branchQuery.mockImplementation((_input, { enabled }) =>
+      enabled ? { ...check, refetch: recheck } : {},
+    );
+    const listed = { files: [{ path: "README.md" }], remoteId: "r-another", baseBranch: "main" };
+    fakes.treeQuery.mockImplementation(() => ({ data: listed, dataUpdatedAt: 1 }));
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.editor()).toMatchObject({ fileLinks: live });
+    // A timeout is advice: access still stands.
+    check = { data: answer, dataUpdatedAt: 1, error: rpcError("TIMEOUT"), errorUpdatedAt: 2 };
+    await ui.advance();
+    expect(ui.editor()).toMatchObject({ fileLinks: live });
+    expect(fakes.resetTree).not.toHaveBeenCalled();
+    // The provider refuses the pair the setup still reports as ready: links go
+    // inert, and the tree listed before the refusal is dropped from the picker.
+    check = { data: answer, dataUpdatedAt: 1, error: rpcError("BAD_REQUEST"), errorUpdatedAt: 3 };
+    await ui.advance();
+    expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    expect(fakes.resetTree.mock.calls).toEqual([
+      [
+        {
+          projectId: scope.projectId,
+          scope: { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" },
+          ref: "main",
+        },
+      ],
+    ]);
+    expect(recheck).not.toHaveBeenCalled();
+    // A later tree answer for the pair restores it, and checks the branch again.
+    fakes.treeQuery.mockImplementation(() => ({
+      data: { files: [], remoteId: "r-another", baseBranch: "main" },
+      dataUpdatedAt: 4,
+    }));
+    await ui.advance();
+    expect(ui.editor()).toMatchObject({ fileLinks: live });
+    expect(recheck).toHaveBeenCalledTimes(1);
+    // Then a refused tree refresh withdraws it again; the picker hides that
+    // tree itself, so it is not dropped.
+    fakes.treeQuery.mockImplementation(() => ({
+      data: { files: [], remoteId: "r-another", baseBranch: "main" },
+      dataUpdatedAt: 4,
+      error: rpcError("FORBIDDEN"),
+      errorUpdatedAt: 5,
+    }));
+    await ui.advance();
+    expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    expect(fakes.resetTree).toHaveBeenCalledTimes(1);
   });
 
   it("opens file references on the saved, confirmed pair only", async () => {

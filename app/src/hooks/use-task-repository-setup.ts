@@ -46,7 +46,11 @@ export function useTaskRepositorySetup(input: {
   // screen, unconfirmed, until the new one arrives. Callers mount this hook
   // per task, so the previous answer is always this task's.
   const query = trpc.task.repositorySetup.useQuery(key, { placeholderData: keepPreviousData });
-  const data = query.data;
+  // A read that fails after a reset has no data of its own: the last answer
+  // stays on screen, unconfirmed, until a read succeeds.
+  const lastAnswer = useRef(query.data);
+  if (query.data !== undefined) lastAnswer.current = query.data;
+  const data = query.data ?? (query.isError ? lastAnswer.current : undefined);
   const signal = useRepositorySignal(projectId);
   // The signal generation the cached answer was read under. A mounted cache
   // entry is current: every signal resets it.
@@ -113,6 +117,9 @@ export function useTaskRepositorySetup(input: {
     current,
     confirmed,
     failed: query.isError,
+    fetching,
+    /** Read the setup again after a failure, without waiting for Go. */
+    retry: query.refetch,
     cardAhead,
     fetchFresh,
     readCached,

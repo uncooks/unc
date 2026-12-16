@@ -506,6 +506,9 @@ export function fileLinksInert(view: Pick<EditorView, "state">): boolean {
   return refPillContextKey.getState(view.state)?.inertFiles === true;
 }
 
+/** The file-link state requested during an editor's composition. */
+const composedInert = new WeakMap<EditorView, boolean>();
+
 /**
  * Make file references plain text, or links again. Pills follow their
  * decoration. A formatted file link is a link mark, and mark views see no
@@ -515,17 +518,26 @@ export function fileLinksInert(view: Pick<EditorView, "state">): boolean {
  * composition to end.
  */
 export function setFileLinksInert(view: EditorView, inert: boolean): void {
-  if (view.isDestroyed || fileLinksInert(view) === inert) return;
+  if (view.isDestroyed) return;
   if (view.composing) {
-    view.dom.addEventListener(
-      "compositionend",
-      () => {
-        setFileLinksInert(view, inert);
-      },
-      { once: true },
-    );
+    // Only the latest request applies when the composition ends, whatever
+    // the editor shows meanwhile.
+    const waiting = composedInert.has(view);
+    composedInert.set(view, inert);
+    if (!waiting)
+      view.dom.addEventListener(
+        "compositionend",
+        () => {
+          const latest = composedInert.get(view);
+          composedInert.delete(view);
+          if (latest !== undefined) setFileLinksInert(view, latest);
+        },
+        { once: true },
+      );
     return;
   }
+  composedInert.delete(view);
+  if (fileLinksInert(view) === inert) return;
   view.dispatch(
     view.state.tr.setMeta(refPillContextKey, { inertFiles: inert }).setMeta("addToHistory", false),
   );
