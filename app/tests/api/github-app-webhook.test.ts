@@ -9,7 +9,7 @@ import {
 } from "@/server/external-failure";
 import { runForgeDueUnit, projectForgeFailureKey } from "@/server/git/forge-retry";
 import { externalFailureBlockedWork } from "@/server/db/schema";
-import { GithubAppApiError } from "@/server/git/github-app/client";
+import { GithubAppApiError, GithubAppNotConfiguredError } from "@/server/git/github-app/client";
 import { forgeCiHeadStates } from "@/server/db/schema";
 import { FORGE_SEED_CATALOG_VERSION } from "@/server/integrations/forge/loop-seeds";
 import { LOOP_SEED_SCHEMA_VERSION } from "@/server/integrations/routing/seed-state";
@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import {
   externalFailureCauses,
+  instanceSettings,
   integrationLoopSeedDemands,
   integrationLoopSeedStates,
   tasks,
@@ -104,7 +105,7 @@ import { FAKE_GITHUB_SHA, createFakeGithubProvider } from "../helpers/fake-githu
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { openTestSecret, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import * as publicNetwork from "@/server/network/public-fetch";
 
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -116,7 +117,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { POST as postAppWebhook } from "@/app/api/webhooks/github-app/route";
 import { POST as postProjectWebhook } from "@/app/api/webhooks/[projectId]/route";
-import { encryptAppSecret, decryptAppSecret } from "@/server/app-secrets";
+import { encryptAppSecret, decryptAppSecret, encryptGithubAppSecret } from "@/server/app-secrets";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import * as webhookSetup from "@/server/git/webhook-setup";
 import {
@@ -142,6 +143,8 @@ vi.mock("@/server/runtime/commands", async (original) => {
 });
 import {
   createFakeGithubApp,
+  fakeStoredGithubApp,
+  FAKE_GITHUB_APP_CREDENTIALS,
   FAKE_GITHUB_API,
   stubFakeGithubAppEnv,
   type FakeGithubApp,
@@ -396,6 +399,185 @@ describe("GitHub App webhook receipt", () => {
 });
 
 describe("GitHub App lifecycle reconcile", () => {
+  it.each([
+    ["inline", "removed"],
+    ["scheduled", "removed"],
+    ["inline", "replaced"],
+    ["scheduled", "replaced"],
+  ])("rejects a first lookup with no outbound request (%s, issuer %s)", async (mode, change) => {
+    vi.unstubAllEnvs();
+    const setting = fakeStoredGithubApp(userId);
+    await db.insert(instanceSettings).values({ key: "github_app", value: setting });
+    const before = github.requests.length;
+    const minter = new InAppForgeTokenMinter({ db, fetch: github.fetch });
+    const lookup = vi
+      .spyOn(github.minter, "getInstallation")
+      .mockImplementationOnce(async (id, signal) => {
+        // The sync has read the stored generation, but the minter has not loaded its key.
+        const app = eq(instanceSettings.key, "github_app");
+        if (change === "removed") await db.delete(instanceSettings).where(app);
+        else
+          await db
+            .update(instanceSettings)
+            .set({ value: { ...setting, privateKeyCiphertext: "as1.replaced" } })
+            .where(app);
+        return minter.getInstallation(id, signal);
+      });
+    const response = await deliver(
+      sign(lifecyclePayload("removed")),
+      {
+        event: mode === "inline" ? "installation_repositories" : "ping",
+      },
+      { loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS) },
+    );
+    if (mode === "inline") {
+      expect(response.status).toBe(500);
+      expect((await receipts())[0]).toMatchObject({ status: "failed", lastError: "sync_conflict" });
+    } else {
+      expect(response.status).toBe(200);
+      expect(await runReconcileJob()).toEqual(["42"]);
+      expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+    }
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(github.requests).toHaveLength(before);
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+    expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+    expect(await isPending()).toBe(true);
+    expect(await db.select().from(externalFailureCauses)).toEqual([]);
+  });
+
+  it.each([
+    ["inline", "metadata"],
+    ["scheduled", "metadata"],
+    ["inline", "token"],
+    ["scheduled", "token"],
+  ])("allows restored metadata after local issuer removal (%s, before %s)", async (mode, stage) => {
+    vi.unstubAllEnvs();
+    const app = FAKE_GITHUB_APP_CREDENTIALS;
+    const value = {
+      ...fakeStoredGithubApp(userId),
+      clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+      privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+      webhookSecretCiphertext: encryptGithubAppSecret("webhookSecret", SECRET),
+    };
+    const restore = () => db.insert(instanceSettings).values({ key: "github_app", value });
+    await restore();
+    github.deps.minter = new InAppForgeTokenMinter({
+      db,
+      fetch: github.fetch,
+      apiOrigin: FAKE_GITHUB_API,
+    });
+    github.install(42, { repos: [A] });
+    const before = github.requests.length;
+    const installation = "/app/installations/42";
+    const metadata = () =>
+      Response.json({
+        id: app.appId,
+        slug: app.slug,
+        name: "unc",
+        html_url: value.htmlUrl,
+        owner: null,
+        permissions: {},
+        events: ["push"],
+      });
+    github.setIntercept(async ({ path }) => {
+      if (path === (stage === "metadata" ? installation : "/app"))
+        await db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+      return path === "/app" ? metadata() : undefined;
+    });
+    const response = await deliver(sign(lifecyclePayload("removed")), {
+      event: mode === "inline" ? "installation_repositories" : "ping",
+    });
+    if (mode === "inline") {
+      expect(response.status).toBe(500);
+      expect((await receipts())[0]).toMatchObject({ status: "failed", lastError: "sync_conflict" });
+    } else {
+      expect(response.status).toBe(200);
+      expect(await runReconcileJob()).toEqual(["42"]);
+      expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+    }
+    expect(github.requests.slice(before).map((r) => r.path)).toEqual(
+      stage === "metadata" ? [installation] : [installation, "/app"],
+    );
+    expect(await db.select().from(externalFailureCauses)).toEqual([]);
+    expect(await coverageIds()).toEqual([A.id, B.id]);
+    expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+    expect(await isPending()).toBe(true);
+
+    await restore();
+    const retry = github.requests.length;
+    github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+    expect(
+      (await deliver(sign(lifecyclePayload("removed")), { event: "installation_repositories" }))
+        .status,
+    ).toBe(200);
+    expect(github.requests.slice(retry).map((r) => r.path)).toContain("/app");
+    expect((await installationRow()).config).toMatchObject({ capabilities: { events: ["push"] } });
+    expect(await coverageIds()).toEqual([A.id]);
+    expect(await isPending()).toBe(false);
+  });
+
+  it("records a real metadata denial independently of healthy coverage", async () => {
+    github.install(42, { repos: [A] });
+    github.setIntercept(({ path }) =>
+      path === "/app" ? new Response("{}", { status: 403 }) : undefined,
+    );
+    expect(
+      (await deliver(sign(lifecyclePayload("removed")), { event: "installation_repositories" }))
+        .status,
+    ).toBe(200);
+    expect(await coverageIds()).toEqual([A.id]);
+    expect((await installationRow()).healthError).toBeNull();
+    const causes = await db.select().from(externalFailureCauses);
+    expect(causes).toMatchObject([{ workKind: "github_app_installation:getApp", httpStatus: 403 }]);
+    expect(causes[0]?.blockedAt).toBeInstanceOf(Date);
+  });
+
+  it.each(["inline", "scheduled"])(
+    "keeps revoked held coverage out of the provider ledger (%s)",
+    async (mode) => {
+      github.install(42, { repos: [A] });
+      const revoke = vi.fn(() => {
+        vi.unstubAllEnvs();
+        return Promise.reject(new GithubAppNotConfiguredError());
+      });
+      github.setIntercept(async (request) => {
+        if (request.path === "/installation/repositories") {
+          // Force diagnostic contention, then revoke after the retry reads its generation.
+          await db
+            .update(accountIntegrations)
+            .set({ config: sql`${accountIntegrations.config} - 'capabilities'` });
+          vi.spyOn(github.minter, "getInstallation").mockImplementationOnce(revoke);
+        }
+        return undefined;
+      });
+      const response = await deliver(sign(lifecyclePayload("removed")), {
+        event: mode === "inline" ? "installation_repositories" : "ping",
+      });
+      if (mode === "inline") {
+        expect(response.status).toBe(500);
+        expect((await receipts())[0]).toMatchObject({
+          status: "failed",
+          lastError: "sync_conflict",
+        });
+      } else {
+        expect(response.status).toBe(200);
+        expect(await runReconcileJob()).toEqual(["42"]);
+        expect((await reconcileRow())?.retryLastError).toBe("sync_conflict");
+      }
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(await coverageIds()).toEqual([A.id, B.id]);
+      expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
+      expect(await isPending()).toBe(true);
+      expect(
+        await db
+          .select()
+          .from(externalFailureCauses)
+          .where(eq(externalFailureCauses.workKind, "github_app_installation:getInstallation")),
+      ).toEqual([]);
+    },
+  );
+
   it("settles installation access failures and admits new lifecycle deliveries without provider I/O", async () => {
     let reads = 0;
     github.setIntercept((request) => {
