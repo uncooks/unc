@@ -1942,8 +1942,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     });
     return true;
   };
-  // A draft typed while the setup was held saves only on an explicit commit:
-  // Enter, a new edit, or Go.
+  // A draft typed while the setup was held saves only on Enter or Go. A new
+  // edit replaces it with a draft that follows its layout's usual rules.
   useLayoutEffect(() => {
     if (pairHeld && editBaseBranch?.repository) heldDrafts.current.add(editBaseBranch);
   });
