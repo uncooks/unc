@@ -203,6 +203,130 @@ pub(super) fn verify_checkout(
     ))
 }
 
+impl RuntimeEngine {
+    /// A failed reservation can outlive the exact owner's discard. Settle
+    /// its own empty record without acquiring any authority to unlink.
+    pub(super) async fn empty_review_reservation(
+        &self,
+        record: &crate::ws_client::ExitedAgentRecord,
+    ) -> Result<bool> {
+        if !record.review_reservation {
+            return Ok(false);
+        }
+        let store = self
+            .signal_tx
+            .durable_store()
+            .ok_or_else(review::mismatch)?;
+        if store.review_proof(record.agent_id.clone()).await?.is_some()
+            || store
+                .legacy_review(record.agent_id.clone())
+                .await?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(wt) = record.worktree.clone() else {
+            return Ok(true);
+        };
+        let roots = self.cleanup_roots.clone().ok_or_else(review::mismatch)?;
+        blocking_phase(move || {
+            Ok(Self::durable_root_matches(&roots.worktrees, &wt)
+                && roots
+                    .worktrees
+                    .directory_identity(Path::new(&wt.relative))?
+                    .is_none()
+                && roots
+                    .repo_store
+                    .partial_unlink_proof(&roots.worktrees.path().join(&wt.relative))?
+                    .is_none())
+        })
+        .await
+    }
+
+    /// A legacy terminal can be the sole witness to a parked checkout.
+    /// Check it before making discard or reconciliation durable.
+    pub(super) async fn admit_retained_git_cleanup(
+        &self,
+        record: &crate::ws_client::ExitedAgentRecord,
+    ) -> Result<()> {
+        let Some(store) = self.signal_tx.durable_store() else {
+            return Ok(());
+        };
+        let (Some(bare), Some(wt)) = (&record.bare_repo, &record.worktree) else {
+            return Ok(());
+        };
+        let id = record.agent_id.clone();
+        let proof = store
+            .review_for_cleanup(
+                id.clone(),
+                record.execution_generation,
+                record.spawn_incarnation_id,
+            )
+            .await?;
+        if proof.is_none() && record.review_reservation {
+            return Err(RuntimeError::Other(
+                "review reservation lacks checkout proof".into(),
+            ));
+        }
+        let legacy = bare.target_inode == 0 && wt.target_inode != 0;
+        if !legacy && proof.is_none() {
+            return Ok(());
+        }
+        let roots = self.cleanup_roots.clone().ok_or_else(review::mismatch)?;
+        let key = CleanupExecutionKey {
+            agent_id: AgentId::new(id),
+            execution_generation: record.execution_generation,
+            spawn_incarnation_id: record.spawn_incarnation_id,
+        };
+        let path = roots.worktrees.path().join(&wt.relative);
+        let wt = wt.clone();
+        let name = bucket(Path::new(&wt.relative))?;
+        let guard = self.repo_locks.acquire_normalized(name).await;
+        let cwd = path.clone();
+        let bare = bare.clone();
+        let partial = git_blocking_phase(move || {
+            let _guard = guard;
+            let target = (wt.target_device, wt.target_inode);
+            let current = roots
+                .worktrees
+                .directory_identity(Path::new(&wt.relative))?;
+            if !Self::durable_root_matches(&roots.worktrees, &wt)
+                || current.is_some_and(|inode| inode != target)
+            {
+                return Err(review::mismatch());
+            }
+            if retained_cleanup_repo(&roots, &path, &key, Some(target))?.is_some() {
+                return Ok(true);
+            }
+            if current.is_none() {
+                return Err(review::mismatch());
+            }
+            let repo = roots
+                .repo_store
+                .lookup_bucket(bucket(Path::new(&wt.relative))?)?
+                .ok_or_else(review::mismatch)?;
+            if !Self::durable_root_matches(&roots.repos, &bare)
+                || repo.layout().bare_relative() != Path::new(&bare.relative)
+                || (!legacy && repo.bare().identity()? != (bare.target_device, bare.target_inode))
+                || roots
+                    .repo_store
+                    .verify_workspace(&repo, &path)?
+                    .identity()?
+                    != target
+            {
+                return Err(review::mismatch());
+            }
+            Ok(false)
+        })
+        .await?;
+        if legacy && !partial {
+            self.persist_session_locator_before_removal(record, Some(&cwd))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Call with the path claim and its physical store lock held. Path-only
 /// authority can establish confinement, but cannot select a bare clone to
 /// prune without an independent binding or a persisted bare inode.
@@ -231,6 +355,11 @@ pub(super) fn unlink_git_workspace(
     let current_workspace = roots.worktrees.directory_identity(relative)?;
     let mut proof = store.partial_unlink_proof(&abs)?;
     if current_workspace.is_none() && proof.is_none() {
+        if expected_bare.is_some_and(|b| b.target_inode == 0)
+            && expected_workspace.is_some_and(|(_, ino)| ino != 0)
+        {
+            return Err(review::mismatch());
+        }
         // A missing checkout needs no unlink or prune, but a supplied
         // binding must not transfer authority over that agent's artifacts.
         if let Some(binding) = binding {
@@ -275,6 +404,74 @@ pub(super) fn unlink_git_workspace(
             return Err(RuntimeError::Other(
                 "worktree cleanup bare identity changed".into(),
             ));
+        }
+    }
+    // A terminal receipt identifies a cleanup attempt, not necessarily
+    // the checkout it is allowed to remove. Fence both before unlink.
+    let mut retire = None;
+    let mut legacy = None;
+    if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
+        let id = relative
+            .file_name()
+            .and_then(|p| p.to_str())
+            .ok_or_else(review::mismatch)?;
+        let runtime = tokio::runtime::Handle::current();
+        let key = owner.filter(|key| key.agent_id.0 == id);
+        if let Some(saved) = runtime.block_on(journal.review_for_cleanup(
+            id.to_owned(),
+            key.and_then(|k| k.execution_generation),
+            key.and_then(|k| k.spawn_incarnation_id),
+        ))? {
+            let address = &saved.execution;
+            let target = proof
+                .as_ref()
+                .map(|p| p.workspace_identity)
+                .or(current_workspace);
+            if address.cwd.as_deref() != abs.to_str()
+                || !address.repo.as_ref().is_some_and(|r| {
+                    r.endpoint_key == resolved.marker().endpoint_key
+                        && r.owner == resolved.marker().owner
+                })
+                || saved.workspace
+                    != RuntimeEngine::durable_relative_path(&roots.worktrees, relative, target)?
+                || saved.bare
+                    != RuntimeEngine::durable_relative_path(
+                        &roots.repos,
+                        &resolved.layout().bare_relative(),
+                        Some(resolved.bare().identity()?),
+                    )?
+            {
+                return Err(review::mismatch());
+            }
+            retire = Some((journal, saved));
+        } else if let Some(park) = runtime.block_on(journal.legacy_review(id.to_owned()))? {
+            let target = proof
+                .as_ref()
+                .map(|p| p.workspace_identity)
+                .or(current_workspace);
+            if !key.is_some_and(|k| {
+                k.execution_generation == park.execution_generation
+                    && k.spawn_incarnation_id == park.spawn_incarnation_id
+            }) || park.worktree.as_ref()
+                != Some(&RuntimeEngine::durable_relative_path(
+                    &roots.worktrees,
+                    relative,
+                    target,
+                )?)
+                || park.bare_repo.as_ref()
+                    != Some(&RuntimeEngine::durable_relative_path(
+                        &roots.repos,
+                        &resolved.layout().bare_relative(),
+                        None,
+                    )?)
+            {
+                return Err(review::mismatch());
+            }
+            // Retention advances its own progress receipt before retiring
+            // the exit. A standalone exact removal must settle it here.
+            if expected_bare.is_none() {
+                legacy = Some((journal, park));
+            }
         }
     }
     let tuple = owner.and_then(|key| {
@@ -339,6 +536,15 @@ pub(super) fn unlink_git_workspace(
         store.prune_absent_workspace(&current, &abs)?;
     }
     if let Some(proof) = proof {
+        // Keep the exact pre-unlink witness until proof retirement is durable.
+        if let Some((journal, saved)) = retire {
+            tokio::runtime::Handle::current().block_on(journal.retire_review(saved))?;
+        }
+        if let Some((journal, mut park)) = legacy {
+            park.keep_worktree = false;
+            park.worktree_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;
+            tokio::runtime::Handle::current().block_on(journal.update_exited_agent(park))?;
+        }
         store.finish_partial_unlink(&proof)?;
     }
     Ok(())

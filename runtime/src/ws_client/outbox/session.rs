@@ -50,10 +50,48 @@ pub(crate) struct SessionPurgeReceipt {
     pub complete: bool,
 }
 
+/// Independent of the latest candidate cwd and of terminal envelope compaction.
+/// Only verified checkout creation and an installed handle can supply this.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewProof {
+    pub execution: SessionExecution,
+    pub workspace: DurableRelativePath,
+    pub bare: DurableRelativePath,
+    pub installed: bool,
+}
+
+impl ReviewProof {
+    pub(crate) fn same_checkout(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.bare == other.bare
+            && self.execution.repo == other.execution.repo
+            && self.execution.cwd == other.execution.cwd
+            && self.execution.key.agent_id == other.execution.key.agent_id
+            && self.execution.key.task_id == other.execution.key.task_id
+    }
+
+    fn valid_for(&self, attempt: &SessionExecutionKey) -> bool {
+        let key = &self.execution.key;
+        valid_execution(&self.execution)
+            && self.execution.cwd.is_some()
+            && self.execution.repo.is_some()
+            && key.agent_id == attempt.agent_id
+            && key.task_id == attempt.task_id
+            && key.generation <= attempt.generation
+            && valid_relative_path(&self.workspace, 2)
+            && self.workspace.target_inode != 0
+            && valid_relative_path(&self.bare, 1)
+            && self.bare.target_inode != 0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSessions {
     attempt: SessionExecutionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<ReviewProof>,
     first: bool,
     execution: Option<SessionExecution>,
 }
@@ -123,6 +161,37 @@ fn receipt_key(key: &SessionExecutionKey) -> (String, u64, Uuid) {
 }
 
 impl SessionJournal {
+    pub(super) fn has_review(&self, id: &str) -> bool {
+        self.agents
+            .get(id)
+            .is_some_and(|agent| agent.review.is_some())
+    }
+
+    /// A failed resume can advance the attempt without transferring the
+    /// checkout. Only the proof owner or the exact admitted attempt can discard it.
+    pub(super) fn review_for_cleanup(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        incarnation: Option<Uuid>,
+    ) -> io::Result<Option<&ReviewProof>> {
+        let Some(agent) = self.agents.get(id) else {
+            return Ok(None);
+        };
+        let Some(proof) = agent.review.as_ref() else {
+            return Ok(None);
+        };
+        let exact = |key: &SessionExecutionKey| {
+            key.agent_id == id
+                && Some(key.generation) == generation
+                && Some(key.incarnation) == incarnation
+        };
+        if !exact(&proof.execution.key) && !exact(&agent.attempt) {
+            return Err(redacted_error("review checkout cleanup owner changed"));
+        }
+        Ok(Some(proof))
+    }
+
     pub(super) fn execution(&self, agent: &str) -> Option<&SessionExecution> {
         self.agents.get(agent).and_then(|a| a.execution.as_ref())
     }
@@ -144,6 +213,7 @@ impl SessionJournal {
         match entry {
             Entry::Agent(a) => {
                 if !valid_key(&a.attempt)
+                    || a.review.as_ref().is_some_and(|p| !p.valid_for(&a.attempt))
                     || a.execution.as_ref().is_some_and(|e| {
                         !valid_execution(e)
                             || e.key.agent_id != a.attempt.agent_id
@@ -201,6 +271,23 @@ impl DurableSignalOutbox {
     }
 }
 
+impl ExitedIndex {
+    fn legacy_reviews(&self, id: &str) -> impl Iterator<Item = &ExitedAgentRecord> {
+        self.by_agent
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.records.get(key))
+            .filter(|r| {
+                r.keep_worktree
+                    && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
+                    && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
+                    && r.worktree_disposition == ExitedAgentDisposition::Retained
+                    && r.terminal_kind == ExitedAgentTerminalKind::AgentExited
+            })
+    }
+}
+
 impl DurableSignalStore {
     pub(crate) async fn begin_session_execution(&self, key: SessionExecutionKey) -> io::Result<()> {
         self.writer
@@ -231,15 +318,194 @@ impl DurableSignalStore {
                     && prior.is_none()
                     && !o.exited.by_agent.contains_key(&key.agent_id)
                     && !o.exited.sidecars.sessions.contains_key(&key.agent_id);
+                let review = prior.and_then(|p| p.review.clone());
                 let execution = prior.and_then(|p| p.execution.clone());
                 o.write_session_entry(Entry::Agent(AgentSessions {
                     attempt: key,
+                    review,
                     first,
                     execution,
                 }))
             })
             .await
             .map_err(|_| redacted_error("session attempt journal unavailable"))?
+    }
+
+    /// Consult the writer's index: cleanup can retire a legacy park before
+    /// the successor ACK reaches the engine's exit cache.
+    pub(crate) async fn legacy_review(
+        &self,
+        agent: String,
+    ) -> io::Result<Option<ExitedAgentRecord>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .legacy_reviews(&agent)
+                    .min_by_key(|r| (r.execution_generation, r.ordinal))
+                    .cloned()
+            })
+            .await
+            .map_err(|_| redacted_error("legacy review lookup failed"))
+    }
+
+    pub(crate) async fn review_proof(&self, agent: String) -> io::Result<Option<ReviewProof>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&agent)
+                    .and_then(|a| a.review.clone())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))
+    }
+
+    pub(crate) async fn review_for_cleanup(
+        &self,
+        id: String,
+        generation: Option<u64>,
+        incarnation: Option<Uuid>,
+    ) -> io::Result<Option<ReviewProof>> {
+        self.writer
+            .run(move |o| {
+                o.exited
+                    .sidecars
+                    .session_journal
+                    .review_for_cleanup(&id, generation, incarnation)
+                    .map(|proof| proof.cloned())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
+    }
+
+    /// Adoption proves the parked inode, not installation of the adopter.
+    /// Keep the park's execution as owner until the launch commits.
+    pub(crate) async fn adopt_review(
+        &self,
+        mut proof: ReviewProof,
+        park: ExitedAgentRecord,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let id = &park.agent_id;
+                let mut agent = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| redacted_error("missing review attempt"))?;
+                if agent.review.is_some()
+                    || agent.attempt != proof.execution.key
+                    || !o.exited.legacy_reviews(id).any(|p| p == &park)
+                    || park.worktree.as_ref() != Some(&proof.workspace)
+                    || park.bare_repo.as_ref()
+                        != Some(&DurableRelativePath {
+                            target_device: 0,
+                            target_inode: 0,
+                            ..proof.bare.clone()
+                        })
+                {
+                    return Err(redacted_error("legacy review witness changed"));
+                }
+                proof.execution.key.generation = park
+                    .execution_generation
+                    .ok_or_else(|| redacted_error("missing parked generation"))?;
+                proof.execution.key.incarnation = park
+                    .spawn_incarnation_id
+                    .ok_or_else(|| redacted_error("missing parked identity"))?;
+                if !proof.valid_for(&agent.attempt) {
+                    return Err(redacted_error("invalid legacy review owner"));
+                }
+                if park.live_session_facts.session_id.is_some() {
+                    if read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id) {
+                        return Err(redacted_error("legacy review task mismatch"));
+                    }
+                    o.write_exact_locator(Some(park), proof.execution.clone())?;
+                }
+                agent.review = Some(proof);
+                o.write_session_entry(Entry::Agent(agent))
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
+    }
+
+    pub(crate) async fn record_review(&self, proof: ReviewProof) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let key = &proof.execution.key;
+                let mut agent = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&key.agent_id)
+                    .cloned()
+                    .ok_or_else(|| redacted_error("missing review attempt"))?;
+                if agent.attempt != *key
+                    || !proof.valid_for(key)
+                    || (proof.installed && agent.execution.as_ref() != Some(&proof.execution))
+                    || agent.review.as_ref().is_some_and(|old| {
+                        !old.same_checkout(&proof) || (old.installed && !proof.installed)
+                    })
+                {
+                    return Err(redacted_error("review workspace identity changed"));
+                }
+                if agent.review.as_ref() == Some(&proof) {
+                    return Ok(());
+                }
+                agent.review = Some(proof);
+                o.write_session_entry(Entry::Agent(agent))
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
+    }
+
+    pub(crate) async fn retire_review(&self, proof: ReviewProof) -> io::Result<()> {
+        self.writer
+            .run(move |o| {
+                let Some(mut agent) = o
+                    .exited
+                    .sidecars
+                    .session_journal
+                    .agents
+                    .get(&proof.execution.key.agent_id)
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                if agent.review.as_ref() == Some(&proof) {
+                    // Discard can finish before the successor ACK. Settle the
+                    // adopted park first, while replay still has the proof.
+                    let legacy_bare = DurableRelativePath {
+                        target_device: 0,
+                        target_inode: 0,
+                        ..proof.bare
+                    };
+                    let parks: Vec<_> = o
+                        .exited
+                        .legacy_reviews(&agent.attempt.agent_id)
+                        .filter(|r| {
+                            r.worktree.as_ref() == Some(&proof.workspace)
+                                && r.bare_repo.as_ref() == Some(&legacy_bare)
+                        })
+                        .cloned()
+                        .collect();
+                    for mut park in parks {
+                        park.keep_worktree = false;
+                        park.worktree_disposition = ExitedAgentDisposition::Cleaned;
+                        o.update_exited_agent(park)?;
+                    }
+                    agent.review = None;
+                    o.write_session_entry(Entry::Agent(agent))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| redacted_error("review journal unavailable"))?
     }
 
     pub(crate) async fn record_session_execution(
@@ -267,6 +533,9 @@ impl DurableSignalStore {
                         .is_some_and(|e| e.key == execution.key && *e != execution)
                 {
                     return Err(redacted_error("conflicting session execution evidence"));
+                }
+                if agent.execution.as_ref() != Some(&execution) {
+                    o.preserve_review_facts(&execution.key.agent_id)?;
                 }
                 agent.execution = Some(execution);
                 o.write_session_entry(Entry::Agent(agent))

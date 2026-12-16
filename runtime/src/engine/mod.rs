@@ -13,6 +13,9 @@ mod model_resolution_tests;
 pub mod process_tree;
 pub(super) mod repo_preparation;
 mod retention;
+mod review;
+#[cfg(test)]
+mod review_tests;
 pub mod session_export;
 mod session_paths;
 #[cfg(test)]
@@ -439,6 +442,7 @@ fn git_is_on_first_parent_history(
 /// cancel an in-flight spawn and lets `active_agents()` report the agent as
 /// `Starting` so a reconnect mid-clone does not reconcile it away.
 struct SpawnReservation {
+    review: bool,
     /// Cooperative cancel flag, checked at each spawn checkpoint. Set by
     /// `StopAgent`. Guarantees we never orphan a process: cancellation either
     /// lands before the process is launched (clean) or after the agent is fully
@@ -1918,6 +1922,10 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_phase_gate: Arc<std::sync::Mutex<Option<SpawnPhaseGate>>>,
     #[cfg(test)]
+    pub(crate) fail_next_launch: Arc<AtomicBool>,
+    #[cfg(test)]
+    http_review_script: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
     linked_store_lock_blocked: Arc<[tokio::sync::Notify; 3]>,
     #[cfg(test)]
     prewarm_mock: bool,
@@ -1969,6 +1977,7 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    signals: Option<SignalSender>,
     repo_locks: Arc<RepoLockMap>,
     repos: crate::safe_remove::PinnedRoot,
     repo_store: Arc<repo::RepoStore>,
@@ -2079,6 +2088,7 @@ impl CleanupRoots {
         )?);
         Ok(Self {
             repo_locks: Arc::new(RepoLockMap::new()),
+            signals: None,
             worktrees_identity: worktrees.identity()?,
             repos,
             repo_store,
@@ -2255,6 +2265,7 @@ impl RuntimeEngine {
             runtime_private: playwright_cache,
             agent_dir: artifacts,
             live_session_facts,
+            review_reservation: false,
             superseded: Vec::new(),
         })
     }
@@ -2658,7 +2669,7 @@ impl RuntimeEngine {
         keep_worktree: bool,
         lease: &Arc<workspace_claims::WorkspaceClaimLease>,
     ) -> Result<Option<crate::ws_client::ExitedAgentRecord>> {
-        let input = {
+        let (input, review) = {
             let agents = self.agents.read().await;
             let _exited = self.exited_agents.read().await;
             let spawning = self.spawning.read().await;
@@ -2666,12 +2677,14 @@ impl RuntimeEngine {
                 return Ok(None);
             }
             match owner {
-                TerminalOwner::Installed => {
-                    self.retirement_input_for_handle(&agents[&key.agent_id])
-                }
-                TerminalOwner::Spawning => {
-                    self.retirement_input_for_reservation(&spawning[&key.agent_id])
-                }
+                TerminalOwner::Installed => (
+                    self.retirement_input_for_handle(&agents[&key.agent_id]),
+                    false,
+                ),
+                TerminalOwner::Spawning => (
+                    self.retirement_input_for_reservation(&spawning[&key.agent_id]),
+                    spawning[&key.agent_id].review,
+                ),
             }
         };
         crate::blocking::with_operation_lifetime(
@@ -2685,7 +2698,10 @@ impl RuntimeEngine {
             ),
         )
         .await
-        .map(Some)
+        .map(|mut record| {
+            record.review_reservation = review;
+            Some(record)
+        })
     }
 
     fn retirement_owner_matches(
@@ -2815,6 +2831,7 @@ impl RuntimeEngine {
             return Ok(true);
         }
 
+        self.promote_review_on_exit(&store, &key).await?;
         let Some(owned) = self
             .retirement_record_for_owner(
                 TerminalOwner::Installed,
@@ -3223,6 +3240,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -3299,6 +3317,10 @@ impl RuntimeEngine {
             #[cfg(test)]
             spawn_phase_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
+            fail_next_launch: Arc::default(),
+            #[cfg(test)]
+            http_review_script: Arc::default(),
+            #[cfg(test)]
             linked_store_lock_blocked: Arc::default(),
             #[cfg(test)]
             prewarm_mock: false,
@@ -3342,6 +3364,7 @@ impl RuntimeEngine {
             // failed, which is not always this one.
             let mut roots = CleanupRoots::admit(&path)?;
             roots.repo_locks = self.repo_locks.clone();
+            roots.signals = Some(self.signal_tx.clone());
             self.repos_dir = Some(roots.repos.path().to_owned());
             self.opencode_auth =
                 crate::adapter::OpencodeAuthState::new(Some(roots.opencode_auth.clone()));
@@ -4101,11 +4124,32 @@ impl RuntimeEngine {
     /// stored paths. The successor record itself is left as it is.
     async fn stop_superseded_execution(
         &self,
-        successor: crate::ws_client::ExitedAgentRecord,
+        requested: &CleanupExecutionKey,
+        mut successor: crate::ws_client::ExitedAgentRecord,
         keep_worktree: bool,
     ) -> Result<()> {
         if keep_worktree {
             return Ok(());
+        }
+        if let Some(store) = self.signal_tx.durable_store() {
+            if let Some(proof) = store
+                .review_for_cleanup(
+                    successor.agent_id.clone(),
+                    requested.execution_generation,
+                    requested.spawn_incarnation_id,
+                )
+                .await?
+            {
+                if successor.worktree.as_ref() != Some(&proof.workspace)
+                    || successor.bare_repo.as_ref() != Some(&proof.bare)
+                {
+                    return Err(review::mismatch());
+                }
+                successor.execution_generation = requested.execution_generation;
+                successor.spawn_incarnation_id = requested.spawn_incarnation_id;
+            } else if successor.review_reservation {
+                return Err(review::mismatch());
+            }
         }
         self.refuse_while_replacement_owns(&successor, true).await?;
         let agent_id = AgentId::new(successor.agent_id.clone());
@@ -4157,16 +4201,22 @@ impl RuntimeEngine {
             return Ok(ExitedConsumeOutcome::Missing);
         };
         if !keep_worktree && record.keep_worktree {
+            let empty = self.empty_review_reservation(&record).await?;
+            if !empty {
+                self.admit_retained_git_cleanup(&record).await?;
+            }
             record.keep_worktree = false;
             // Classify before the write: a replacement-owned tree goes straight
             // to its terminal disposition, so no Pending record that only a
             // retry could clear ever reaches disk.
-            record.worktree_disposition =
-                if self.exited_worktree_owner(&record).await? == ExitedWorktreeOwner::Replacement {
-                    crate::ws_client::ExitedAgentDisposition::ReplacementOwned
-                } else {
-                    crate::ws_client::ExitedAgentDisposition::Pending
-                };
+            record.worktree_disposition = if empty {
+                crate::ws_client::ExitedAgentDisposition::Cleaned
+            } else if self.exited_worktree_owner(&record).await? == ExitedWorktreeOwner::Replacement
+            {
+                crate::ws_client::ExitedAgentDisposition::ReplacementOwned
+            } else {
+                crate::ws_client::ExitedAgentDisposition::Pending
+            };
             record = self.persist_exited_agent(key, record).await?;
             if record.phase == crate::ws_client::ExitedAgentPhase::Deleted {
                 // Services were already clean and the write retired the record;
@@ -4419,7 +4469,7 @@ impl RuntimeEngine {
                         .await
                         .map_err(|error| RuntimeError::Other(error.to_string()))?;
                     if let Some(successor) = successor {
-                        self.stop_superseded_execution(successor, keep_worktree)
+                        self.stop_superseded_execution(&requested_key, successor, keep_worktree)
                             .await?;
                         return Ok(StopAgentOutcome::Stopped);
                     }
@@ -4858,19 +4908,58 @@ impl RuntimeEngine {
             .cloned()
     }
 
+    #[cfg(test)]
     async fn exited_export_metadata(
         &self,
         agent_id: &AgentId,
         roots: &CleanupRoots,
     ) -> Result<ExitedSessionMetadata> {
-        let record = self.latest_session_exit(agent_id).await;
-        let (locator, execution) = match self.durable_store.read().await.clone() {
+        self.export_metadata_for_session(agent_id, roots, None)
+            .await
+    }
+
+    async fn export_metadata_for_session(
+        &self,
+        agent_id: &AgentId,
+        roots: &CleanupRoots,
+        session_id: Option<&str>,
+    ) -> Result<ExitedSessionMetadata> {
+        let mut record = self.latest_session_exit(agent_id).await;
+        let (locator, mut execution) = match self.durable_store.read().await.clone() {
             Some(store) => (
                 store.session_locator(agent_id.0.clone()).await?,
                 store.session_execution(agent_id.0.clone()).await?,
             ),
             None => (None, None),
         };
+        // An uninstalled reservation has no adapter facts. Use the paired
+        // locator for the requested session or the exact journal exit.
+        if record.as_ref().is_some_and(|r| r.review_reservation) || record.is_none() {
+            if let Some(located) = locator
+                .as_ref()
+                .filter(|l| l.session_id.as_deref() == session_id && session_id.is_some())
+                .and_then(|l| l.execution.as_ref())
+                .filter(|l| {
+                    execution.as_ref().is_none_or(|e| {
+                        e.key.task_id == l.key.task_id && e.cwd == l.cwd && e.repo == l.repo
+                    })
+                })
+            {
+                execution = Some(located.clone());
+                record = None;
+            } else if let Some(e) = &execution {
+                record = self
+                    .exited_agents
+                    .read()
+                    .await
+                    .get(&CleanupExecutionKey {
+                        agent_id: agent_id.clone(),
+                        execution_generation: Some(e.key.generation),
+                        spawn_incarnation_id: Some(e.key.incarnation),
+                    })
+                    .cloned();
+            }
+        }
         let roots = roots.clone();
         let data = crate::blocking::run_blocking(move || {
             let from_locator = locator.as_ref().is_some_and(|l| {
@@ -5452,6 +5541,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5511,6 +5601,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5594,6 +5685,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -5701,6 +5793,7 @@ impl RuntimeEngine {
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -6437,7 +6530,7 @@ impl RuntimeEngine {
         agent_id: &AgentId,
         expected_execution_generation: u64,
         expected_spawn_incarnation_id: uuid::Uuid,
-    ) -> Result<std::path::PathBuf> {
+    ) -> Result<review::LiveReview> {
         let matches = |generation: Option<u64>, incarnation: Option<uuid::Uuid>| {
             generation.unwrap_or(0) == expected_execution_generation
                 && incarnation.unwrap_or_else(uuid::Uuid::nil) == expected_spawn_incarnation_id
@@ -6449,15 +6542,7 @@ impl RuntimeEngine {
                 found_owner = true;
                 let status = handle.status_rx.borrow().clone();
                 if matches(status.execution_generation, status.spawn_incarnation_id) {
-                    return handle
-                        .worktree_path
-                        .clone()
-                        .filter(|_| handle.repo_root.is_some())
-                        .ok_or_else(|| {
-                            RuntimeError::Other(format!(
-                                "ReviewCheckoutFailed: agent {agent_id} has no git worktree"
-                            ))
-                        });
+                    return review::LiveReview::from_handle(handle);
                 }
             }
         }
@@ -6577,6 +6662,14 @@ impl RuntimeEngine {
             worktree_path,
             last_activity: SystemTime::now(),
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn assert_spawn_settled_for_test(&self, id: &AgentId) {
+        assert!(Self::spawn_barrier_open_in(
+            &*self.exited_agents.read().await,
+            id
+        ));
     }
 
     /// Whether no exit record of `agent_id` holds back a new execution: none
@@ -7817,6 +7910,10 @@ impl RuntimeEngine {
                 }
                 let phase = Arc::new(AtomicU8::new(SpawnPhase::Adapter as u8));
                 let capture_source = fork_from.clone();
+                let review_attempt = matches!(git.as_ref().map(|g| &g.worktree),
+                    Some(WorktreeKind::Branch { review_head_sha: Some(_), .. })
+                ).then(|| (engine.clone(), task_id.clone()));
+                let is_review = review_attempt.is_some();
                 let make_params = {
                     let engine = engine.clone();
                     let agent_id = agent_id.clone();
@@ -7902,7 +7999,15 @@ impl RuntimeEngine {
                     if spawn_start_rx.await.is_err() {
                         return;
                     }
-                    let ready = match toolchains {
+                    // A discard-stop can arrive during toolchain preparation.
+                    // Journal the exact cleanup key, not a cwd or checkout witness.
+                    let admission = match review_attempt {
+                        Some((owner, task)) => owner.begin_session_attempt(
+                            &id_for_task, &task, execution_generation, spawn_incarnation_id_for_task,
+                        ).await,
+                        None => Ok(()),
+                    };
+                    let ready = admission.is_ok() && match toolchains {
                         Some(state) => state.wait_for_spawn(waiter, &capture_cancel, &filesystem_notify_for_task).await,
                         None => true,
                     };
@@ -7918,12 +8023,14 @@ impl RuntimeEngine {
                             );
                         }
                     }
-                    let spawn_result = if ready {
+                    let spawn_result = if let Err(error) = admission {
+                        Ok(Ok(Err(error)))
+                    } else if ready {
                         let params = make_params();
-                        tokio::time::timeout_at(
-                            tokio::time::Instant::from_std(params.deadline),
-                            AssertUnwindSafe(perform_spawn(params)).catch_unwind(),
-                        ).await
+                        let deadline = params.deadline.into();
+                        let launched = AtomicBool::new(false);
+                        let work = AssertUnwindSafe(perform_spawn(params, &launched)).catch_unwind();
+                        review::spawn_deadline(deadline, &launched, work).await
                     } else {
                         Ok(Ok(Ok(SpawnOutcome::Cancelled)))
                     };
@@ -8076,6 +8183,7 @@ impl RuntimeEngine {
                 spawning_w.insert(
                     agent_id.clone(),
                     SpawnReservation {
+                        review: is_review,
                         cancel,
                         keep_worktree_on_cancel,
                         worktree_relative: reserved_worktree_relative,
@@ -9187,27 +9295,20 @@ impl RuntimeEngine {
                 expected_spawn_incarnation_id,
                 review_head_sha,
             } => {
-                if let Some(sha) = review_head_sha {
-                    let path = self
-                        .review_worktree(
+                let _review_claim = if let Some(sha) = review_head_sha {
+                    Some(
+                        self.check_live_review(
                             &agent_id,
                             expected_execution_generation,
                             expected_spawn_incarnation_id,
+                            sha,
+                            false,
                         )
-                        .await?;
-                    let probe = path.clone();
-                    let expected = sha.clone();
-                    let matches = crate::blocking::run_blocking(move || {
-                        worktree::review_head_matches(&probe, &expected)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !matches {
-                        return Err(RuntimeError::Other(format!(
-                            "ReviewHeadMoved: worktree of agent {agent_id} is not detached at {sha}"
-                        )));
-                    }
-                }
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 self.send_exact_agent_command(
                     &agent_id,
                     expected_execution_generation,
@@ -9227,24 +9328,15 @@ impl RuntimeEngine {
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => {
-                let path = self
-                    .review_worktree(
+                let _claim = self
+                    .check_live_review(
                         &agent_id,
                         expected_execution_generation,
                         expected_spawn_incarnation_id,
+                        sha.clone(),
+                        true,
                     )
                     .await?;
-                let target = sha.clone();
-                crate::blocking::run_blocking(move || {
-                    worktree::checkout_review_commit(&path, &target)
-                })
-                .await
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "ReviewCheckoutFailed: checkout task failed: {error}"
-                    ))
-                })?
-                .map_err(|error| RuntimeError::Other(error.to_string()))?;
                 Ok(Some(
                     serde_json::json!({ "headSha": sha.to_ascii_lowercase() }),
                 ))
@@ -10369,7 +10461,11 @@ impl RuntimeEngine {
                         (cwd, None, Some(facts), false)
                     } else {
                         let exited = self
-                            .exited_export_metadata(&agent_id, cleanup_roots)
+                            .export_metadata_for_session(
+                                &agent_id,
+                                cleanup_roots,
+                                session_id.as_deref(),
+                            )
                             .await?;
                         if let Some(e) = exited.execution.as_ref() {
                             hints.check(e)?;
@@ -12091,6 +12187,7 @@ fn retract_queued_input(
 /// issued against the now-live agent can get in front of it. The spawn's own
 /// `first_input` (its `continueInput`) goes ahead of that queue: it was
 /// accepted with the spawn itself.
+#[cfg(test)]
 async fn install_spawned(
     agents: &Arc<RwLock<HashMap<AgentId, SupervisorHandle>>>,
     spawning: &Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
@@ -12100,8 +12197,57 @@ async fn install_spawned(
     cancel: &Arc<AtomicBool>,
     first_input: Option<SupervisorMsg>,
 ) -> Result<SpawnOutcome> {
+    install_ready(
+        None,
+        agents,
+        spawning,
+        agent_id,
+        handle,
+        sup_tx,
+        cancel,
+        first_input,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_ready(
+    review: Option<(
+        &review::Start,
+        &RuntimeEngine,
+        std::time::Instant,
+        &tokio::sync::Notify,
+    )>,
+    agents: &Arc<RwLock<HashMap<AgentId, SupervisorHandle>>>,
+    spawning: &Arc<RwLock<HashMap<AgentId, SpawnReservation>>>,
+    agent_id: &AgentId,
+    handle: SupervisorHandle,
+    sup_tx: mpsc::UnboundedSender<SupervisorMsg>,
+    cancel: &Arc<AtomicBool>,
+    first_input: Option<SupervisorMsg>,
+) -> Result<SpawnOutcome> {
+    let ready = match review {
+        Some((start, _, deadline, notify)) => start.wait_ready(deadline, cancel, notify).await,
+        None => true,
+    };
     let mut agents_w = agents.write().await;
     let mut spawning_w = spawning.write().await;
+    if let Some((start, engine, deadline, _)) = review {
+        let eligible = ready
+            && !cancel.load(Ordering::SeqCst)
+            && !agents_w.contains_key(agent_id)
+            && spawning_w
+                .get(agent_id)
+                .is_some_and(|r| Arc::ptr_eq(&r.cancel, cancel))
+            && std::time::Instant::now() < deadline;
+        if !eligible || engine.install_review(agent_id, &handle).await.is_err() {
+            let _ = sup_tx.send(SupervisorMsg::Stop { reason: None });
+            start.finish(false);
+            // The supervisor publishes against the still-owned reservation.
+            return Ok(SpawnOutcome::Spawned);
+        }
+        start.finish(true);
+    }
     let reservation = spawning_w.remove(agent_id);
     // Defensive: the synchronous dup-guard makes a competing live handle
     // impossible, but if one somehow exists, abort the process we just
@@ -13530,7 +13676,7 @@ async fn wait_spawn_phase_gate(engine: &RuntimeEngine, phase: SpawnPhase) {
     }
 }
 
-async fn perform_spawn(params: SpawnParams) -> Result<SpawnOutcome> {
+async fn perform_spawn(params: SpawnParams, launched: &AtomicBool) -> Result<SpawnOutcome> {
     let (tx, rx) = watch::channel(None);
     let sender = params.signal_tx.clone();
     let agent = params.agent_id.clone();
@@ -13538,7 +13684,7 @@ async fn perform_spawn(params: SpawnParams) -> Result<SpawnOutcome> {
     let incarnation = params.spawn.spawn_incarnation_id.unwrap_or_default();
     let cancel = params.cancel.clone();
     let result = repo_preparation::with_reporter(
-        perform_spawn_inner(params, tx),
+        perform_spawn_inner(params, tx, launched),
         rx,
         sender,
         agent,
@@ -13556,6 +13702,7 @@ async fn perform_spawn(params: SpawnParams) -> Result<SpawnOutcome> {
 async fn perform_spawn_inner(
     params: SpawnParams,
     progress_tx: repo_preparation::ProgressTx,
+    launched: &AtomicBool,
 ) -> Result<SpawnOutcome> {
     let SpawnParams {
         deadline,
@@ -13609,14 +13756,23 @@ async fn perform_spawn_inner(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SpawnOutcome::Cancelled);
     }
-    engine
-        .begin_session_attempt(
-            &agent_id,
-            &task_id,
-            execution_generation,
-            spawn.spawn_incarnation_id,
-        )
-        .await?;
+    let review_target = git.as_ref().and_then(|gc| match &gc.worktree {
+        WorktreeKind::Branch {
+            review_head_sha, ..
+        } => review_head_sha.clone(),
+        _ => None,
+    });
+    let review_start = review_target.as_ref().map(|_| review::Start::new());
+    if review_target.is_none() {
+        engine
+            .begin_session_attempt(
+                &agent_id,
+                &task_id,
+                execution_generation,
+                spawn.spawn_incarnation_id,
+            )
+            .await?;
+    }
     let session_repo = session_paths::spawn_session_repo(git.as_ref())?;
     spawn.model = adapter_catalog.resolve_model(adapter.name(), &spawn.model)?;
     filesystem_ops.fetch_add(1, Ordering::SeqCst);
@@ -13725,6 +13881,19 @@ async fn perform_spawn_inner(
         let replacement_relative = std::path::Path::new("worktrees")
             .join(selection.layout.worktree_relative(&agent_id.0)?);
         let is_resume = fork_from.is_none() && session_id.is_some();
+        let review = if review_target.is_some() {
+            let key = crate::ws_client::SessionExecutionKey {
+                agent_id: agent_id.0.clone(),
+                task_id: task_id.clone(),
+                generation: execution_generation.ok_or_else(review::mismatch)?,
+                incarnation: spawn.spawn_incarnation_id.ok_or_else(review::mismatch)?,
+            };
+            Some(Arc::new(
+                review::Resume::load(&engine, key, &selection, &replacement_path).await?,
+            ))
+        } else {
+            None
+        };
         let healthy_to_reuse = move |path: &std::path::Path, kind: &WorktreeKind| match kind {
             WorktreeKind::Branch {
                 branch,
@@ -13736,11 +13905,11 @@ async fn perform_spawn_inner(
             } => {
                 !adopt_remote_head
                     && expected_remote_head_sha.is_none()
-                    && (is_resume || *preserve_existing_branch)
-                    && if let Some(sha) = review_head_sha.as_deref() {
-                        worktree::review_head_matches(path, sha)
+                    && if review_head_sha.is_some() {
+                        worktree::worktree_is_healthy_for_review(path, branch)
                     } else {
-                        worktree::worktree_is_healthy_on_branch(path, branch)
+                        (is_resume || *preserve_existing_branch)
+                            && worktree::worktree_is_healthy_on_branch(path, branch)
                     }
             }
             WorktreeKind::Detached { .. } => {
@@ -13781,6 +13950,8 @@ async fn perform_spawn_inner(
                 let relative = replacement_relative.clone();
                 let path = wt_path.clone();
                 let worktree_kind = gc.worktree.clone();
+                let review = review.clone();
+                let roots = engine.cleanup_roots.clone();
                 let guard = repo_guard.clone();
                 blocking_phase(move || {
                     let _guard = guard;
@@ -13799,6 +13970,17 @@ async fn perform_spawn_inner(
                         None
                     };
                     let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
+                    if let Some(review) = review {
+                        review.verify(
+                            roots.as_ref().ok_or_else(review::mismatch)?,
+                            &selection,
+                            &path,
+                            prior.is_some(),
+                        )?;
+                        if prior.is_some() && !healthy {
+                            return Err(review::mismatch());
+                        }
+                    }
                     Ok((prior, resolved, healthy))
                 })
                 .await?
@@ -13959,7 +14141,15 @@ async fn perform_spawn_inner(
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_start_point_observed(&bare_path, sha, &preparation)?;
                 }
-                if !healthy {
+                let missing_review = match &gc.worktree {
+                    WorktreeKind::Branch { review_head_sha: Some(sha), .. } if healthy => {
+                        let bare = git2::Repository::open_bare(&bare_path)?;
+                        let odb = bare.odb()?;
+                        !odb.exists(git2::Oid::from_str(sha)?)
+                    }
+                    _ => false,
+                };
+                if !healthy || missing_review {
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_observed(
                         &bare_path,
@@ -14162,13 +14352,13 @@ async fn perform_spawn_inner(
                                     true,
                                 )?;
                             }
-                            if cancelled() {
+                            if cancelled() && review_head_sha.is_none() {
                                 return Ok(None);
                             }
                             if let Some(sha) = review_head_sha.as_deref() {
-                                if !worktree::review_head_matches(&wt_path, sha) {
-                                    worktree::checkout_review_commit(&wt_path, sha)?;
-                                }
+                                review.as_ref().ok_or_else(review::mismatch)?.checkout(
+                                    &cleanup_roots, &checked, prior_workspace.as_ref(), &branch, sha, cancelled,
+                                )?;
                                 if cancelled() {
                                     return Ok(None);
                                 }
@@ -14377,7 +14567,7 @@ async fn perform_spawn_inner(
         // runtime, same as every other teardown path.
         let keep_reused_workspace = keep_worktree_on_cancel.load(Ordering::SeqCst);
         let created_workspace = if git_backed {
-            created_git_worktree
+            created_git_worktree && review_target.is_none()
         } else {
             created_scratch_workspace
         };
@@ -14715,6 +14905,12 @@ async fn perform_spawn_inner(
     SpawnPhase::Launch.set(&phase);
     #[cfg(test)]
     wait_spawn_phase_gate(&engine, SpawnPhase::Launch).await;
+    #[cfg(test)]
+    if engine.fail_next_launch.swap(false, Ordering::SeqCst) {
+        return Err(RuntimeError::Other(
+            "injected adapter launch failure".into(),
+        ));
+    }
     if let (Some(binding), Some(marker), Some(expected), Some(path)) = (
         &repo_binding,
         &store_marker,
@@ -14739,6 +14935,11 @@ async fn perform_spawn_inner(
                     "Git checkout changed before adapter launch".into(),
                 ));
             }
+            if let Some(sha) = review_target {
+                if !worktree::review_head_matches(&expected.descriptor_path(), &sha) {
+                    return Err(review::mismatch());
+                }
+            }
             Ok(())
         })
         .await?;
@@ -14752,6 +14953,22 @@ async fn perform_spawn_inner(
             .await
             .unwrap_or(crate::sandbox::Restriction::Failed)
     };
+    #[cfg(test)]
+    let (adapter, program, args, session_id) =
+        match engine.http_review_script.lock().unwrap().take() {
+            Some(script) => {
+                std::fs::write(runtime_dir.join("opencode-command-policy.json"), "[]")?;
+                (
+                    Arc::new(crate::adapter::OpenCodeAdapter) as Arc<dyn Adapter>,
+                    "/bin/bash".to_owned(),
+                    vec!["-c".into(), script],
+                    Some("ses_missing".into()),
+                )
+            }
+            None => (adapter, program, args, session_id),
+        };
+    let mut signal_tx = signal_tx;
+    signal_tx.review_start = review_start.clone();
     let outcome = match adapter.spawn_mode() {
         SpawnMode::Pty => {
             // Record the whole PTY session to the per-agent artifacts dir.
@@ -14774,6 +14991,7 @@ async fn perform_spawn_inner(
             .await?;
 
             // The supervisor can publish AgentSpawned as soon as it starts.
+            launched.store(review_start.is_some(), Ordering::Release);
             progress_tx.send_replace(None);
             let first_input = continue_input_message(spawn.continue_input.clone());
             let hb = Duration::from_secs(spawn.inactivity_idle_secs.max(1));
@@ -14870,31 +15088,49 @@ async fn perform_spawn_inner(
                 guard_docker_claim,
             )
             .instrument(agent_span);
+            let start = review_start.clone();
+            let keep = keep_worktree_on_cancel.clone();
             let join = tokio::spawn(async move {
                 supervisor.await;
+                let installed = match start {
+                    Some(start) => start.supervisor_ended().await,
+                    None => true,
+                };
                 let Some(terminal_signal) = terminal_rx.recv().await else {
                     tracing::error!(agent = %completion_agent_id, "supervisor ended without a terminal outcome");
                     return;
                 };
                 completion_engine
                     .finish_terminal_signal(
-                        TerminalOwner::Installed,
+                        if installed {
+                            TerminalOwner::Installed
+                        } else {
+                            TerminalOwner::Spawning
+                        },
                         completion_agent_id,
                         execution_generation,
                         completion_incarnation,
                         terminal_signal,
-                        !cleanup_required_for_task.load(Ordering::SeqCst),
+                        if installed {
+                            !cleanup_required_for_task.load(Ordering::SeqCst)
+                        } else {
+                            keep.load(Ordering::SeqCst)
+                        },
                         completion_for_task,
                     )
                     .await;
             });
             let sup_tx_for_cancel = sup_tx.clone();
-            install_spawned(
+            install_ready(
+                review_start
+                    .as_deref()
+                    .map(|s| (s, &engine, deadline, filesystem_notify.as_ref())),
                 &agents,
                 &spawning,
                 &agent_id,
                 SupervisorHandle {
                     repo_binding,
+                    store_marker,
                     workspace_root,
                     tx: sup_tx,
                     status_rx,
@@ -14958,6 +15194,7 @@ async fn perform_spawn_inner(
                 &sandbox,
             )
             .map_err(|e| RuntimeError::Other(format!("http child spawn: {e}")))?;
+            launched.store(review_start.is_some(), Ordering::Release);
             progress_tx.send_replace(None);
 
             let (sup_tx, sup_rx) = mpsc::unbounded_channel();
@@ -15096,31 +15333,49 @@ async fn perform_spawn_inner(
                 guard_docker_claim,
             )
             .instrument(agent_span);
+            let start = review_start.clone();
+            let keep = keep_worktree_on_cancel.clone();
             let join = tokio::spawn(async move {
                 supervisor.await;
+                let installed = match start {
+                    Some(start) => start.supervisor_ended().await,
+                    None => true,
+                };
                 let Some(terminal_signal) = terminal_rx.recv().await else {
                     tracing::error!(agent = %completion_agent_id, "supervisor ended without a terminal outcome");
                     return;
                 };
                 completion_engine
                     .finish_terminal_signal(
-                        TerminalOwner::Installed,
+                        if installed {
+                            TerminalOwner::Installed
+                        } else {
+                            TerminalOwner::Spawning
+                        },
                         completion_agent_id,
                         execution_generation,
                         completion_incarnation,
                         terminal_signal,
-                        !cleanup_required_for_task.load(Ordering::SeqCst),
+                        if installed {
+                            !cleanup_required_for_task.load(Ordering::SeqCst)
+                        } else {
+                            keep.load(Ordering::SeqCst)
+                        },
                         completion_for_task,
                     )
                     .await;
             });
             let sup_tx_for_cancel = sup_tx.clone();
-            install_spawned(
+            install_ready(
+                review_start
+                    .as_deref()
+                    .map(|s| (s, &engine, deadline, filesystem_notify.as_ref())),
                 &agents,
                 &spawning,
                 &agent_id,
                 SupervisorHandle {
                     repo_binding,
+                    store_marker,
                     workspace_root,
                     tx: sup_tx,
                     status_rx,
@@ -19592,6 +19847,7 @@ esac
             runtime_private: None,
             agent_dir: None,
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
+            review_reservation: false,
             superseded: Vec::new(),
         }
     }
@@ -20054,6 +20310,7 @@ esac
         engine.spawning.write().await.insert(
             id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: None,
@@ -20684,6 +20941,7 @@ esac
         SupervisorHandle {
             repo_binding: None,
             workspace_root: None,
+            store_marker: None,
             tx,
             status_rx,
             repo_root,
@@ -20877,6 +21135,7 @@ esac
                 runtime_private: None,
                 agent_dir: None,
                 live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
+                review_reservation: false,
                 superseded: Vec::new(),
             },
         );
@@ -21250,7 +21509,7 @@ esac
         (url, owner, binding, worktree)
     }
 
-    async fn export_test_server() -> (
+    pub(super) async fn export_test_server() -> (
         String,
         Arc<tokio::sync::Semaphore>,
         mpsc::UnboundedReceiver<Vec<u8>>,
@@ -21281,7 +21540,7 @@ esac
         (base, events, uploaded)
     }
 
-    async fn read_export_test_zip(
+    pub(super) async fn read_export_test_zip(
         uploaded: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     ) -> std::collections::BTreeMap<String, String> {
         use std::io::Read as _;
@@ -21806,7 +22065,9 @@ esac
         assert!(!json.contains("127.0.0.1"));
     }
 
-    async fn retained_inventory(engine: &RuntimeEngine) -> Vec<crate::types::RetainedEntry> {
+    pub(super) async fn retained_inventory(
+        engine: &RuntimeEngine,
+    ) -> Vec<crate::types::RetainedEntry> {
         let page = engine
             .handle_command(Command::ListRetainedMetadata {
                 page_size: 128,
@@ -22794,6 +23055,7 @@ esac
         fn spawning_reservation(&self, generation: u64) -> SpawnReservation {
             let join = tokio::spawn(std::future::pending::<()>());
             SpawnReservation {
+                review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(
@@ -24556,6 +24818,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel,
                 worktree_relative: None,
@@ -24619,6 +24882,7 @@ esac
         abort: AbortHandle,
     ) -> SpawnReservation {
         SpawnReservation {
+            review: false,
             cancel,
             keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
             worktree_relative: None,
@@ -24673,6 +24937,7 @@ esac
         let handle = SupervisorHandle {
             repo_binding: None,
             workspace_root: None,
+            store_marker: None,
             tx,
             status_rx,
             repo_root: None,
@@ -25852,6 +26117,7 @@ esac
             runtime_private: None,
             agent_dir: None,
             live_session_facts: crate::ws_client::DurableLiveSessionFacts::default(),
+            review_reservation: false,
             superseded: Vec::new(),
         }
     }
@@ -26591,6 +26857,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
                 worktree_relative: None,
@@ -26771,6 +27038,7 @@ esac
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -26917,6 +27185,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
                 worktree_relative: None,
@@ -27195,6 +27464,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(relative),
@@ -27321,6 +27591,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: Arc::new(AtomicBool::new(cancel)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(relative),
@@ -27979,6 +28250,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
                 worktree_relative: Some(relative),
@@ -28503,6 +28775,7 @@ esac
             SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,

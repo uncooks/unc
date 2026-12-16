@@ -2712,6 +2712,7 @@ impl LiveSessionFacts {
 
 pub struct SupervisorHandle {
     pub repo_binding: Option<crate::repo::RepoBinding>,
+    pub store_marker: Option<crate::repo::StoreOwnerMarker>,
     pub workspace_root: Option<crate::safe_remove::PinnedRoot>,
     pub tx: mpsc::UnboundedSender<SupervisorMsg>,
     pub status_rx: watch::Receiver<AgentRecord>,
@@ -3879,19 +3880,20 @@ async fn run_supervisor_with_git(
     // group-level kill. Snapshot them (while the tree is still intact) right
     // before we tear the agent down, so they can be SIGKILLed individually.
     let mut escapee_pids: Vec<u32> = Vec::new();
-    let _ = signal_tx
-        .send(Signal::AgentSpawned {
-            checked_out_head_sha,
-            agent_id: agent_id.clone(),
-            execution_generation,
-            spawn_incarnation_id,
-            turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
-            pid,
-            worktree_name: worktree_name.clone(),
-            worktree_path: worktree_path.clone(),
-        })
-        .await;
-
+    if signal_tx.review_ready().await {
+        let _ = signal_tx
+            .send(Signal::AgentSpawned {
+                checked_out_head_sha,
+                agent_id: agent_id.clone(),
+                execution_generation,
+                spawn_incarnation_id,
+                turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
+                pid,
+                worktree_name: worktree_name.clone(),
+                worktree_path: worktree_path.clone(),
+            })
+            .await;
+    }
     let mut detector = StateDetector::with_defaults(adapter.screen_parser()).with_reset_zone(
         crate::adapter::claude_reset_parse::ResetZone::from_tz_env(session.child_tz()),
     );
@@ -11325,6 +11327,7 @@ mod tests {
             super::SupervisorHandle {
                 repo_binding: None,
                 workspace_root: None,
+                store_marker: None,
                 tx,
                 status_rx,
                 repo_root: None,
@@ -11564,6 +11567,7 @@ mod tests {
                 super::SupervisorHandle {
                     repo_binding: None,
                     workspace_root: None,
+                    store_marker: None,
                     tx,
                     status_rx,
                     repo_root: Some(harness.dir.path().to_path_buf()),

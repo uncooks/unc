@@ -532,8 +532,8 @@ fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-#[test]
-fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_that_spelling() {
+#[tokio::test]
+async fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_that_spelling() {
     use std::io::Write;
     use std::process::Stdio;
     use unc_runtime::repo::{LegacyPreflightResult, RepoBinding, RepoStore};
@@ -625,6 +625,43 @@ fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_that_spel
         fs::read_to_string(parked.join("seed.txt")).unwrap(),
         "dirty"
     );
+    drop(resolved);
+    drop(store);
+    let id = AgentId::new("17");
+    write_v35_parked_exit(
+        volume.path(),
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        volume.path(),
+        &parked,
+        &bare,
+        &id,
+        uuid::Uuid::new_v4(),
+    );
+    let engine = durable_engine(volume.path()).await;
+    let mut signals = engine.subscribe_signals();
+    for (generation, route) in [(2, saved), (3, origin)] {
+        let mut command =
+            review_spawn_command(&id, route, &head, generation, uuid::Uuid::new_v4(), None);
+        let Command::SpawnAgent { git: Some(git), .. } = &mut command else {
+            unreachable!()
+        };
+        git.git_token = "unused-test-token".into();
+        git.auth_scheme = Some(unc_runtime::types::GitAuthScheme::GitlabPrivateToken);
+        git.verified_owner = unc_runtime::types::VerifiedRepoOwner {
+            provider: GitProviderKind::Gitlab,
+            forge_origin: "https://forge.example.test".into(),
+            repository_id: "123".into(),
+        };
+        let WorktreeKind::Branch { branch, .. } = &mut git.worktree else {
+            unreachable!()
+        };
+        *branch = "parked".into();
+        let outcome = spawn_outcome(&engine, &mut signals, command).await;
+        assert_eq!(checkout_path(&outcome), parked);
+        assert!(unc_runtime::worktree::review_head_matches(&parked, &head));
+        assert_eq!(fs::read(parked.join("seed.txt")).unwrap(), b"dirty");
+        stop_keep_worktree(&engine, &mut signals, &id).await;
+    }
 }
 
 fn branch_spawn_command(
@@ -675,28 +712,27 @@ fn branch_spawn_command(
     }
 }
 
-async fn stop_keep_worktree(
-    engine: &RuntimeEngine,
-    signals: &mut tokio::sync::broadcast::Receiver<Signal>,
-    id: &AgentId,
-) {
+fn checkout_path(outcome: &Signal) -> std::path::PathBuf {
+    match outcome {
+        Signal::AgentSpawned {
+            worktree_path: Some(path),
+            ..
+        } => path.clone(),
+        other => panic!("expected git-backed AgentSpawned, got {other:?}"),
+    }
+}
+
+async fn durable_engine(root: &std::path::Path) -> RuntimeEngine {
+    let engine = RuntimeEngine::new().with_repos_dir(Some(root.into()));
     engine
-        .handle_command(Command::StopAgent {
-            agent_id: id.clone(),
-            reason: None,
-            keep_worktree: true,
-            expected_execution_generation: None,
-            expected_spawn_incarnation_id: None,
-        })
+        .install_durable_signal_store_at(
+            root,
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            root.join("codex-home"),
+        )
         .await
         .unwrap();
-    wait_for(
-        signals,
-        Duration::from_secs(10),
-        |signal| matches!(signal, Signal::AgentExited { agent_id, .. } if agent_id == id),
-    )
-    .await
-    .expect("agent exited");
+    engine
 }
 
 #[tokio::test]
@@ -706,19 +742,33 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
         init_repo(origin.path());
         let repo_url = origin.path().to_str().unwrap();
         let repos = tempfile::tempdir().unwrap();
-        let bare = unc_runtime::repo::ensure_bare_clone(repos.path(), repo_url, "", None).unwrap();
+        use unc_runtime::repo::{RepoBinding, RepoStore, RepoTransport};
+        let store = RepoStore::open(
+            unc_runtime::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap(),
+        )
+        .unwrap();
+        let binding = RepoBinding::local(origin.path()).unwrap();
+        let transport = RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        let bare = store
+            .initialize(&store.provisional(&binding).unwrap(), &binding, |root| {
+                transport.clone_into(root, unc_runtime::git_transport::SPAWN_NETWORK_RETRY, None)
+            })
+            .unwrap()
+            .layout()
+            .bare_path();
+        drop(store);
         git_output(origin.path(), &["branch", "release"]);
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let engine = durable_engine(repos.path()).await;
         let mut signals = engine.subscribe_signals();
         let id = AgentId::new("goal-resume");
         let branch = "goal/coordinator";
-        engine
-            .handle_command(branch_spawn_command(
-                &id, repo_url, branch, false, false, None,
-            ))
-            .await
-            .unwrap();
-        let path = spawned_worktree_path(&mut signals, &id).await;
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(&id, repo_url, branch, false, false, None),
+        )
+        .await;
+        let path = checkout_path(&outcome);
         assert!(!unc_runtime::worktree::branch_ref_exists(&bare, "release"));
         let base = git_output(&bare, &["rev-parse", "origin/release"]);
         fs::write(path.join("local-work.txt"), "committed goalie work").unwrap();
@@ -734,18 +784,13 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
         if session_id.is_some() {
             fs::rename(origin.path(), &unavailable_origin).unwrap();
         }
-        engine
-            .handle_command(branch_spawn_command(
-                &id,
-                repo_url,
-                branch,
-                false,
-                true,
-                session_id.clone(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(spawned_worktree_path(&mut signals, &id).await, path);
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(&id, repo_url, branch, false, true, session_id.clone()),
+        )
+        .await;
+        assert_eq!(checkout_path(&outcome), path);
         if session_id.is_some() {
             fs::rename(&unavailable_origin, origin.path()).unwrap();
         }
@@ -763,18 +808,13 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
             &bare,
             &["worktree", "remove", "--force", path.to_str().unwrap()],
         );
-        engine
-            .handle_command(branch_spawn_command(
-                &id,
-                repo_url,
-                branch,
-                false,
-                true,
-                session_id.clone(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(spawned_worktree_path(&mut signals, &id).await, path);
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(&id, repo_url, branch, false, true, session_id.clone()),
+        )
+        .await;
+        assert_eq!(checkout_path(&outcome), path);
         assert_eq!(git_head(&path), head);
         stop_keep_worktree(&engine, &mut signals, &id).await;
 
@@ -784,24 +824,13 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
             &bare,
             &["update-ref", "-d", &format!("refs/heads/{branch}")],
         );
-        engine
-            .handle_command(branch_spawn_command(
-                &id,
-                repo_url,
-                branch,
-                false,
-                true,
-                session_id.clone(),
-            ))
-            .await
-            .unwrap();
-        let failure = wait_for(
+        let outcome = spawn_outcome(
+            &engine,
             &mut signals,
-            Duration::from_secs(10),
-            |signal| matches!(signal, Signal::SpawnFailed { agent_id, .. } if agent_id == &id),
+            branch_spawn_command(&id, repo_url, branch, false, true, session_id.clone()),
         )
-        .await
-        .unwrap();
+        .await;
+        let failure = outcome;
         assert!(
             matches!(failure, Signal::SpawnFailed { error, .. } if error.contains("PreserveExistingBranch: local branch"))
         );
@@ -814,24 +843,20 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
         // A child requires its local parent even if its destination already exists.
         let child = AgentId::new("goal-child");
         git_output(&bare, &["branch", "child/coordinator", &head]);
-        engine
-            .handle_command(branch_spawn_command(
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            branch_spawn_command(
                 &child,
                 repo_url,
                 "child/coordinator",
                 true,
                 false,
                 session_id,
-            ))
-            .await
-            .unwrap();
-        let failure = wait_for(
-            &mut signals,
-            Duration::from_secs(10),
-            |signal| matches!(signal, Signal::SpawnFailed { agent_id, .. } if agent_id == &child),
+            ),
         )
-        .await
-        .unwrap();
+        .await;
+        let failure = outcome;
         assert!(
             matches!(failure, Signal::SpawnFailed { error, .. } if error.contains("local_start_point requested but local branch 'refs/heads/release' does not exist"))
         );
@@ -899,17 +924,9 @@ fn remote_branch_spawn(
     session: Option<String>,
 ) -> Command {
     let mut command = branch_spawn_command(id, url, "feature/x", false, preserve, session);
-    let Command::SpawnAgent {
-        git: Some(git),
-        spawn,
-        ..
-    } = &mut command
-    else {
+    let Command::SpawnAgent { git: Some(git), .. } = &mut command else {
         unreachable!()
     };
-    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    spawn.execution_generation = Some(GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
-    spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
     let WorktreeKind::Branch {
         expected_remote_head_sha,
         adopt_remote_head,
@@ -927,33 +944,34 @@ fn remote_branch_spawn(
     command
 }
 
-async fn remote_spawn_outcome(
+async fn spawn_outcome(
     engine: &RuntimeEngine,
     signals: &mut tokio::sync::broadcast::Receiver<Signal>,
-    command: Command,
+    mut command: Command,
 ) -> Signal {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match engine.handle_command(command.clone()).await {
-                Ok(_) => break,
-                Err(error)
-                    if error
-                        .to_string()
-                        .contains("agent exit publication or cleanup pending") =>
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await
-                }
-                Err(error) => panic!("spawn ACK: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("terminal cleanup completed");
-    let outcome = wait_for(signals, Duration::from_secs(20), |signal| {
-        matches!(
-            signal,
-            Signal::AgentSpawned { .. } | Signal::SpawnFailed { .. }
-        )
+    let Command::SpawnAgent {
+        agent_id: id,
+        spawn,
+        ..
+    } = &mut command
+    else {
+        unreachable!()
+    };
+    if spawn.execution_generation.is_none() {
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        spawn.execution_generation =
+            Some(GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+    }
+    let (id, generation, incarnation) = (
+        id.clone(),
+        spawn.execution_generation,
+        spawn.spawn_incarnation_id,
+    );
+    engine.assert_spawn_settled_for_test(&id).await;
+    engine.handle_command(command).await.expect("spawn ACK");
+    let outcome = wait_for(signals, Duration::from_secs(10), |signal| {
+        matches!(signal, Signal::AgentSpawned { agent_id, execution_generation,spawn_incarnation_id,.. } | Signal::SpawnFailed { agent_id, execution_generation,spawn_incarnation_id,.. } if *agent_id==id && *execution_generation==generation && *spawn_incarnation_id==incarnation)
     })
     .await
     .expect("spawn outcome");
@@ -976,11 +994,12 @@ async fn remote_spawn_outcome(
             })
             .await
             .unwrap();
+        engine.assert_spawn_settled_for_test(agent_id).await;
     }
     outcome
 }
 
-async fn remote_stop_keep_worktree(
+async fn stop_keep_worktree(
     engine: &RuntimeEngine,
     signals: &mut tokio::sync::broadcast::Receiver<Signal>,
     id: &AgentId,
@@ -1002,10 +1021,11 @@ async fn remote_stop_keep_worktree(
     wait_for(
         signals,
         Duration::from_secs(10),
-        |signal| matches!(signal, Signal::AgentExited { agent_id, .. } if agent_id == id),
+        |signal| matches!(signal, Signal::AgentExited { agent_id, execution_generation,spawn_incarnation_id,.. } if agent_id == id && *execution_generation==record.execution_generation && *spawn_incarnation_id==record.spawn_incarnation_id),
     )
     .await
     .expect("agent exited");
+    engine.assert_spawn_settled_for_test(id).await;
 }
 
 fn advance_remote_branch(origin: &std::path::Path, message: &str) -> String {
@@ -1024,18 +1044,10 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
     let initial = git_output(origin.path(), &["rev-parse", "feature/x"]);
     let repos = tempfile::tempdir().unwrap();
     let url = origin.path().to_str().unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().into()));
-    engine
-        .install_durable_signal_store_at(
-            repos.path(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            repos.path().join("codex-home"),
-        )
-        .await
-        .unwrap();
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
     let id = AgentId::new("remote-initial");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, Some(&initial.to_uppercase()), None, false, None),
@@ -1045,16 +1057,16 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
         matches!(outcome, Signal::AgentSpawned { checked_out_head_sha: Some(ref sha), .. } if sha == &initial),
         "{outcome:?}"
     );
-    let wt = unc_runtime::repo::worktree_dir_for(repos.path(), url, &id.0);
+    let wt = checkout_path(&outcome);
     assert_eq!(
         git_output(&wt, &["symbolic-ref", "HEAD"]),
         "refs/heads/feature/x"
     );
     assert_eq!(git_output(&wt, &["rev-parse", "HEAD"]), initial);
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+    stop_keep_worktree(&engine, &mut signals, &id).await;
     fs::write(wt.join("seed.txt"), "dirty tracked").unwrap();
     fs::write(wt.join("untracked.txt"), "keep me").unwrap();
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(
@@ -1082,9 +1094,9 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
         "dirty tracked"
     );
     assert!(wt.join("untracked.txt").exists());
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+    stop_keep_worktree(&engine, &mut signals, &id).await;
     let moved = advance_remote_branch(origin.path(), "external advance");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(
@@ -1105,7 +1117,7 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
         git_output(origin.path(), &["rev-parse", "feature/x"]),
         moved
     );
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, None, None, true, None),
@@ -1127,7 +1139,7 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
         "dirty tracked"
     );
     assert!(wt.join("untracked.txt").exists());
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+    stop_keep_worktree(&engine, &mut signals, &id).await;
     git_output(&wt, &["add", "-A"]);
     git_output(
         &wt,
@@ -1144,7 +1156,7 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
     let local = git_output(&wt, &["rev-parse", "HEAD"]);
     let offline = origin.path().with_extension("offline");
     fs::rename(origin.path(), &offline).unwrap();
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, None, None, true, Some("mock-session".into())),
@@ -1162,7 +1174,7 @@ async fn remote_head_checkout_reuses_dirty_tree_and_preserve_ignores_remote_move
         "{outcome:?}"
     );
     assert_eq!(git_output(&wt, &["rev-parse", "HEAD"]), local);
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+    stop_keep_worktree(&engine, &mut signals, &id).await;
 }
 
 #[tokio::test]
@@ -1173,18 +1185,10 @@ async fn remote_head_modes_refuse_branch_in_use_without_eviction() {
     let initial = git_output(origin.path(), &["rev-parse", "feature/x"]);
     let repos = tempfile::tempdir().unwrap();
     let url = origin.path().to_str().unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().into()));
-    engine
-        .install_durable_signal_store_at(
-            repos.path(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            repos.path().join("codex-home"),
-        )
-        .await
-        .unwrap();
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
     let owner = AgentId::new("remote-owner");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&owner, url, Some(&initial), None, false, None),
@@ -1194,14 +1198,14 @@ async fn remote_head_modes_refuse_branch_in_use_without_eviction() {
         matches!(outcome, Signal::AgentSpawned { .. }),
         "{outcome:?}"
     );
-    let wt = unc_runtime::repo::worktree_dir_for(repos.path(), url, &owner.0);
+    let wt = checkout_path(&outcome);
     fs::write(wt.join("retained.txt"), "another agent's work").unwrap();
     for (name, expected, adopt, preserve) in [
         ("remote-other-first", Some(initial.as_str()), None, false),
         ("remote-other-adopt", None, Some(initial.as_str()), false),
         ("remote-other-preserve", None, None, true),
     ] {
-        let outcome = remote_spawn_outcome(
+        let outcome = spawn_outcome(
             &engine,
             &mut signals,
             remote_branch_spawn(&AgentId::new(name), url, expected, adopt, preserve, None),
@@ -1220,7 +1224,7 @@ async fn remote_head_modes_refuse_branch_in_use_without_eviction() {
             "refs/heads/feature/x"
         );
     }
-    remote_stop_keep_worktree(&engine, &mut signals, &owner).await;
+    stop_keep_worktree(&engine, &mut signals, &owner).await;
 }
 
 #[tokio::test]
@@ -1231,18 +1235,10 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
     let initial = git_output(origin.path(), &["rev-parse", "feature/x"]);
     let repos = tempfile::tempdir().unwrap();
     let url = origin.path().to_str().unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().into()));
-    engine
-        .install_durable_signal_store_at(
-            repos.path(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            repos.path().join("codex-home"),
-        )
-        .await
-        .unwrap();
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
     let id = AgentId::new("remote-adopt");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, Some(&initial), None, false, None),
@@ -1252,8 +1248,8 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
         matches!(outcome, Signal::AgentSpawned { .. }),
         "{outcome:?}"
     );
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
-    let wt = unc_runtime::repo::worktree_dir_for(repos.path(), url, &id.0);
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let wt = checkout_path(&outcome);
     // Staged, unstaged and untracked work each prevents reset.
     for dirty in ["tracked", "staged", "untracked"] {
         let path = wt.join(if dirty == "untracked" {
@@ -1265,7 +1261,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
         if dirty == "staged" {
             git_output(&wt, &["add", "seed.txt"]);
         }
-        let outcome = remote_spawn_outcome(
+        let outcome = spawn_outcome(
             &engine,
             &mut signals,
             remote_branch_spawn(&id, url, None, Some(&initial), false, None),
@@ -1296,7 +1292,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
         ],
     );
     let local = git_output(&wt, &["rev-parse", "HEAD"]);
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, Some(&initial), None, false, None),
@@ -1306,7 +1302,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
         matches!(outcome, Signal::SpawnFailed { ref error, error_class: Some(unc_runtime::types::ErrorClass::RemoteHeadMoved), .. } if error.starts_with("ExpectedRemoteLocalRefMoved:")),
         "{outcome:?}"
     );
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, None, Some(&initial), false, None),
@@ -1324,7 +1320,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
     );
     let remote = advance_remote_branch(origin.path(), "after task push");
     for _ in 0..2 {
-        let outcome = remote_spawn_outcome(
+        let outcome = spawn_outcome(
             &engine,
             &mut signals,
             remote_branch_spawn(&id, url, None, Some(&initial), false, None),
@@ -1335,7 +1331,7 @@ async fn remote_head_adopt_refuses_dirty_and_unpushed_then_adopts_reachable_head
             "{outcome:?}"
         );
         assert_eq!(git_output(&wt, &["rev-parse", "HEAD"]), remote);
-        remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+        stop_keep_worktree(&engine, &mut signals, &id).await;
     }
 }
 
@@ -1351,18 +1347,10 @@ async fn remote_head_adopt_uses_prefetch_local_evidence_for_idle_default_branch(
     let initial = git_output(origin.path(), &["rev-parse", "feature/x"]);
     let repos = tempfile::tempdir().unwrap();
     let url = origin.path().to_str().unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().into()));
-    engine
-        .install_durable_signal_store_at(
-            repos.path(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            repos.path().join("codex-home"),
-        )
-        .await
-        .unwrap();
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
     let id = AgentId::new("remote-default");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, Some(&initial), None, false, None),
@@ -1372,12 +1360,15 @@ async fn remote_head_adopt_uses_prefetch_local_evidence_for_idle_default_branch(
         matches!(outcome, Signal::AgentSpawned { .. }),
         "{outcome:?}"
     );
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
-    let bare = unc_runtime::repo::ensure_bare_clone(repos.path(), url, "", None).unwrap();
-    let wt = unc_runtime::repo::worktree_dir_for(repos.path(), url, &id.0);
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let wt = checkout_path(&outcome);
+    let bare = std::path::PathBuf::from(git_output(
+        &wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
     git_output(&bare, &["worktree", "remove", wt.to_str().unwrap()]);
     let moved = advance_remote_branch(origin.path(), "default advanced");
-    let outcome = remote_spawn_outcome(
+    let outcome = spawn_outcome(
         &engine,
         &mut signals,
         remote_branch_spawn(&id, url, None, Some(&initial), false, None),
@@ -1392,7 +1383,7 @@ async fn remote_head_adopt_uses_prefetch_local_evidence_for_idle_default_branch(
         "refs/heads/feature/x"
     );
     assert_eq!(git_output(&wt, &["rev-parse", "HEAD"]), moved);
-    remote_stop_keep_worktree(&engine, &mut signals, &id).await;
+    stop_keep_worktree(&engine, &mut signals, &id).await;
 }
 
 fn review_spawn_command(
@@ -1443,29 +1434,28 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
     let origin = tempfile::tempdir().unwrap();
     init_repo(origin.path());
     let repo_url = origin.path().to_str().unwrap();
+    fs::write(origin.path().join("stable"), "base").unwrap();
+    git_output(origin.path(), &["add", "stable"]);
+    git_output(origin.path(), &["commit", "-qm", "stable"]);
     let first = git_head(origin.path());
     git_output(origin.path(), &["checkout", "-q", "-b", "release"]);
     fs::write(origin.path().join("seed.txt"), "attempt-2").unwrap();
     git_output(origin.path(), &["commit", "-qam", "attempt 2"]);
     let second = git_head(origin.path());
     let repos = tempfile::tempdir().unwrap();
-    let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+    let engine = durable_engine(repos.path()).await;
     let mut signals = engine.subscribe_signals();
     let id = AgentId::new("review-validator");
     let incarnation = uuid::Uuid::from_u128(1);
 
-    engine
-        .handle_command(review_spawn_command(
-            &id,
-            repo_url,
-            &first,
-            1,
-            incarnation,
-            None,
-        ))
-        .await
-        .unwrap();
-    let path = spawned_worktree_path(&mut signals, &id).await;
+    let path = checkout_path(
+        &spawn_outcome(
+            &engine,
+            &mut signals,
+            review_spawn_command(&id, repo_url, &first, 1, incarnation, None),
+        )
+        .await,
+    );
     assert_eq!(git_head(&path), first);
     assert!(unc_runtime::worktree::review_head_matches(&path, &first));
     wait_for(&mut signals, Duration::from_secs(10), |s| {
@@ -1527,39 +1517,52 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
 
     // Respawn mid-review: the detached worktree is healthy and reused.
     fs::write(path.join("notes.txt"), "kept").unwrap();
-    engine
-        .handle_command(Command::StopAgent {
-            agent_id: id.clone(),
-            reason: None,
-            keep_worktree: true,
-            expected_execution_generation: Some(1),
-            expected_spawn_incarnation_id: Some(incarnation),
-        })
-        .await
-        .unwrap();
-    wait_for(
-        &mut signals,
-        Duration::from_secs(10),
-        |s| matches!(s, Signal::AgentExited { agent_id, .. } if agent_id == &id),
-    )
-    .await
-    .expect("validator exited");
-    let resumed = uuid::Uuid::from_u128(2);
-    engine
-        .handle_command(review_spawn_command(
-            &id,
-            repo_url,
-            &first,
-            2,
-            resumed,
-            Some("validator-session".into()),
-        ))
-        .await
-        .unwrap();
-    let resumed_path = spawned_worktree_path(&mut signals, &id).await;
-    assert_eq!(resumed_path, path);
-    assert_eq!(git_head(&path), first);
-    assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "kept");
+    fs::write(path.join("stable"), "tracked edit").unwrap();
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let offline = origin.path().with_extension("offline");
+    fs::rename(origin.path(), &offline).unwrap();
+    for generation in [2, 3] {
+        let resumed = uuid::Uuid::new_v4();
+        let target = if generation == 2 {
+            first.clone()
+        } else {
+            fs::write(origin.path().join("seed.txt"), "published after parking").unwrap();
+            git_output(origin.path(), &["commit", "-qam", "third"]);
+            git_head(origin.path())
+        };
+        let session = (generation == 2).then(|| "validator-session".into());
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            review_spawn_command(&id, repo_url, &target, generation, resumed, session),
+        )
+        .await;
+        if generation == 2 {
+            fs::rename(&offline, origin.path()).unwrap();
+        }
+        assert_eq!(checkout_path(&outcome), path);
+        assert!(unc_runtime::worktree::review_head_matches(&path, &target));
+        engine
+            .handle_command(Command::CheckoutReviewHead {
+                agent_id: id.clone(),
+                sha: target.clone(),
+                expected_execution_generation: generation,
+                expected_spawn_incarnation_id: resumed,
+            })
+            .await
+            .unwrap();
+        engine
+            .handle_command(send_review_input(&id, &target, generation, resumed))
+            .await
+            .unwrap();
+        assert_eq!(git_head(&path), target);
+        assert_eq!(fs::read_to_string(path.join("notes.txt")).unwrap(), "kept");
+        assert_eq!(
+            fs::read_to_string(path.join("stable")).unwrap(),
+            "tracked edit"
+        );
+        stop_keep_worktree(&engine, &mut signals, &id).await;
+    }
 }
 
 /// Seed the compacted on-disk record of an acknowledged v35 park. v35 kept a
@@ -1768,7 +1771,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         spawn.execution_generation = Some(1);
         spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
     }
-    let other_path = match remote_spawn_outcome(&engine, &mut signals, other_spawn).await {
+    let other_path = match spawn_outcome(&engine, &mut signals, other_spawn).await {
         Signal::AgentSpawned {
             worktree_path: Some(path),
             ..
@@ -1815,7 +1818,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             }
             command
         };
-    let resumed = remote_spawn_outcome(
+    let resumed = spawn_outcome(
         &engine,
         &mut signals,
         claude_spawn(
@@ -1849,7 +1852,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         b"A dirty untracked"
     );
 
-    let forked = remote_spawn_outcome(
+    let forked = spawn_outcome(
         &engine,
         &mut signals,
         claude_spawn(
@@ -1934,11 +1937,9 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         .handle_command(remove(url_b))
         .await
         .expect_err("colliding store must not authorize deletion");
-    assert!(
-        wrong_store
-            .to_string()
-            .contains("worktree path belongs to a different Git store"),
-        "{wrong_store}"
+    assert_eq!(
+        wrong_store.to_string(),
+        "RemoveWorktree repository ownership mismatch"
     );
     assert_eq!(git_head(&legacy_cwd), unpublished);
     engine
@@ -1964,4 +1965,262 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         url_b
     );
     engine.stop_all_agents().await;
+}
+#[tokio::test]
+async fn review_refuses_unsafe_switches_without_mutating_the_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    let url = origin.path().to_str().unwrap();
+    let first = git_head(origin.path());
+    git_output(origin.path(), &["checkout", "-qb", "release"]);
+    fs::write(origin.path().join("seed.txt"), "target").unwrap();
+    fs::write(origin.path().join("note"), "tracked in target").unwrap();
+    git_output(origin.path(), &["add", "."]);
+    git_output(origin.path(), &["commit", "-qm", "target"]);
+    let target = git_head(origin.path());
+    let repos = tempfile::tempdir().unwrap();
+    let engine = durable_engine(repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("review-conflict");
+    let start = |sha: &str, n| review_spawn_command(&id, url, sha, n, uuid::Uuid::new_v4(), None);
+    let path = checkout_path(&spawn_outcome(&engine, &mut signals, start(&first, 1)).await);
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let admin = std::path::PathBuf::from(git_output(&path, &["rev-parse", "--absolute-git-dir"]));
+    let hooks = repos.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(&hook, "#!/bin/sh\ntouch hook-ran\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git_output(
+        &path,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    fs::write(path.join("notes.txt"), "keep").unwrap();
+    for (n, case) in [
+        "tracked",
+        "staged",
+        "untracked",
+        "ignored",
+        "merge",
+        "rebase",
+        "missing",
+        "branch",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = match case {
+            "tracked" | "staged" => "seed.txt",
+            "untracked" | "ignored" => "note",
+            _ => "notes.txt",
+        };
+        let local = path.join(file);
+        fs::write(&local, "keep").unwrap();
+        let merge = admin.join("MERGE_HEAD");
+        let rebase = admin.join("rebase-merge");
+        match case {
+            "staged" => {
+                git_output(&path, &["add", "seed.txt"]);
+            }
+            "ignored" => fs::write(path.join(".gitignore"), "note\n").unwrap(),
+            "merge" => fs::write(&merge, format!("{target}\n")).unwrap(),
+            "rebase" => fs::create_dir(&rebase).unwrap(),
+            "branch" => {
+                git_output(&path, &["branch", "unexpected", &first]);
+                git_output(&path, &["symbolic-ref", "HEAD", "refs/heads/unexpected"]);
+            }
+            _ => {}
+        }
+        let index = fs::read(admin.join("index")).unwrap();
+        let head = fs::read(admin.join("HEAD")).unwrap();
+        let missing = "ab".repeat(20);
+        let outcome = spawn_outcome(
+            &engine,
+            &mut signals,
+            start(
+                if case == "missing" { &missing } else { &target },
+                n as u64 + 2,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(outcome,Signal::SpawnFailed{ref error,..} if error.contains("ReviewCheckoutFailed")),
+            "{case}: {outcome:?}"
+        );
+        assert_eq!(fs::read(admin.join("HEAD")).unwrap(), head);
+        assert_eq!(fs::read(admin.join("index")).unwrap(), index, "{case}");
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert_eq!(fs::read(path.join("notes.txt")).unwrap(), b"keep");
+        assert!(!path.join("hook-ran").exists());
+        match case {
+            "tracked" | "staged" => {
+                git_output(&path, &["reset", "--hard", &first]);
+            }
+            "untracked" | "ignored" => fs::remove_file(local).unwrap(),
+            "merge" => {
+                assert_eq!(fs::read_to_string(&merge).unwrap(), format!("{target}\n"));
+                fs::remove_file(merge).unwrap();
+            }
+            "rebase" => fs::remove_dir(rebase).unwrap(),
+            "branch" => {
+                git_output(&path, &["update-ref", "--no-deref", "HEAD", &first]);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        checkout_path(&spawn_outcome(&engine, &mut signals, start(&target, 10)).await),
+        path
+    );
+    assert!(!path.join("hook-ran").exists());
+    assert_eq!(git_head(&path), target);
+    assert_eq!(fs::read(path.join("notes.txt")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn review_fences_live_and_parked_checkout_identity_even_at_the_same_commit() {
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    let url = origin.path().to_str().unwrap();
+    git_output(origin.path(), &["branch", "release"]);
+    let sha = git_head(origin.path());
+    let other = tempfile::tempdir().unwrap();
+    let other_url = other.path().to_str().unwrap();
+    git_output(origin.path(), &["clone", url, other_url]);
+    git_output(other.path(), &["branch", "release"]);
+    let repos = tempfile::tempdir().unwrap();
+    let engine = durable_engine(repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("review-proof");
+    let token = uuid::Uuid::new_v4();
+    let path = checkout_path(
+        &spawn_outcome(
+            &engine,
+            &mut signals,
+            review_spawn_command(&id, url, &sha, 1, token, None),
+        )
+        .await,
+    );
+    let other_path = checkout_path(
+        &spawn_outcome(
+            &engine,
+            &mut signals,
+            review_spawn_command(
+                &AgentId::new("other"),
+                other_url,
+                &sha,
+                1,
+                uuid::Uuid::new_v4(),
+                None,
+            ),
+        )
+        .await,
+    );
+    assert_eq!(git_head(&other_path), sha);
+    let parked = repos.path().join("parked");
+    fs::write(path.join("notes"), "keep").unwrap();
+    fs::rename(&path, &parked).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::copy(parked.join(".git"), path.join(".git")).unwrap();
+    assert_eq!(git_head(&path), sha);
+    for cmd in [
+        Command::CheckoutReviewHead {
+            agent_id: id.clone(),
+            sha: sha.clone(),
+            expected_execution_generation: 1,
+            expected_spawn_incarnation_id: token,
+        },
+        send_review_input(&id, &sha, 1, token),
+    ] {
+        let error = engine.handle_command(cmd).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("ReviewCheckoutFailed:"),
+            "{error}"
+        );
+    }
+    fs::remove_dir_all(&path).unwrap();
+    fs::rename(&parked, &path).unwrap();
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let result = spawn_outcome(
+        &engine,
+        &mut signals,
+        review_spawn_command(&id, other_url, &sha, 2, uuid::Uuid::new_v4(), None),
+    )
+    .await;
+    assert!(matches!(result, Signal::SpawnFailed { .. }), "{result:?}");
+    assert!(!other_path.parent().unwrap().join(&id.0).exists());
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    let url = origin.path().to_str().unwrap();
+    git_output(origin.path(), &["branch", "release"]);
+    let sha = git_head(origin.path());
+    let repos = tempfile::tempdir().unwrap();
+    let engine = durable_engine(repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("review-cleanup");
+    let start = |n| review_spawn_command(&id, url, &sha, n, uuid::Uuid::from_u128(n.into()), None);
+    let path = checkout_path(&spawn_outcome(&engine, &mut signals, start(1)).await);
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    fs::write(path.join("notes"), "keep").unwrap();
+    engine
+        .handle_command(Command::PurgeAgentSession {
+            agent_id: id.clone(),
+            repo_url: Some(url.into()),
+            verified_owner: Some(repo_owner::local()),
+            task_id: "1".into(),
+            expected_execution_generation: 1,
+            expected_spawn_incarnation_id: uuid::Uuid::from_u128(1),
+            worktree_path: Some(path.to_str().unwrap().into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        checkout_path(&spawn_outcome(&engine, &mut signals, start(2)).await),
+        path
+    );
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+    engine
+        .handle_command(Command::StopAgent {
+            agent_id: id.clone(),
+            reason: None,
+            keep_worktree: false,
+            expected_execution_generation: Some(2),
+            expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(2)),
+        })
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        checkout_path(&spawn_outcome(&engine, &mut signals, start(3)).await),
+        path
+    );
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    let remove = Command::RemoveWorktree {
+        repo_url: Some(url.into()),
+        verified_owner: Some(repo_owner::local()),
+        worktree_path: path.to_str().unwrap().into(),
+        expected_agent_id: Some(id.clone()),
+        expected_execution_generation: Some(3),
+        expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(3)),
+    };
+    engine.handle_command(remove.clone()).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        checkout_path(&spawn_outcome(&engine, &mut signals, start(4)).await),
+        path
+    );
+    stop_keep_worktree(&engine, &mut signals, &id).await;
+    fs::write(path.join("notes"), "replacement").unwrap();
+    let _ = engine.handle_command(remove).await;
+    assert_eq!(
+        checkout_path(&spawn_outcome(&engine, &mut signals, start(5)).await),
+        path
+    );
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"replacement");
 }
