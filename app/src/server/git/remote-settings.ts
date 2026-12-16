@@ -19,8 +19,10 @@ import { matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
 import { effectiveGitRepoUrl } from "./repo-url";
 import { remoteConnections } from "./remote-connection";
-
 import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
+
+export { lockRemoteSettings, stale } from "./remote-settings-lock";
+
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
 

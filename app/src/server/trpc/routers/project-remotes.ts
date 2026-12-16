@@ -1,6 +1,5 @@
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
 import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
-import { lockRemoteSettings, stale } from "@/server/git/remote-settings-lock";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -38,7 +37,12 @@ import {
   probeRemote,
   recoverRemoteRepository,
 } from "@/server/git/remote-credentials";
-import { remoteViews, removalBlockers } from "@/server/git/remote-settings";
+import {
+  remoteViews,
+  removalBlockers,
+  lockRemoteSettings,
+  stale,
+} from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";

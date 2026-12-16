@@ -524,7 +524,8 @@ describe("account Git PAT administration", () => {
           }));
           await expect(api.updateBranch(edit)).rejects.toMatchObject({
             code: "PRECONDITION_FAILED",
-            message: expect.stringContaining("Could not verify"),
+            message:
+              "Could not verify the branch. Check repository access and runtime availability.",
           });
         }
         expect(await current()).toMatchObject({ version: edit.version });
