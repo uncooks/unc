@@ -1035,6 +1035,7 @@ describe("pending integration roots", () => {
       const result = await admit(parentOccurrence());
       await processIntegrationDelivery(db, result.deliveryId!);
       expect((await delivery(result.deliveryId))?.status).toBe("held");
+      if (mode === "reopen") await seedVerifiedGitCoordinator(db, s);
       await closeRootOwner();
       const [closed] = await db
         .select()
@@ -1859,6 +1860,7 @@ describe("outbound root reply acceptance", () => {
         connectionKey: apiKeyId,
       };
       await db.transaction((tx) => setConnectionDefaultProject(tx, identity, s.projectId));
+      if (mode !== "open") await seedVerifiedGitCoordinator(db, s);
       if (mode === "close before root") await closeRootOwner();
       function post(text: string, idempotencyKey = randomUUID()) {
         return db.transaction((tx) =>
@@ -2625,6 +2627,7 @@ describe("ambient routing authority", () => {
   it("an addressed reply retains canonical reopen authority", async () => {
     const claim = await rootOwner(false, true, { mode: "reopen", ttlDays: 7 });
     await db.transaction((tx) => confirmPendingRoot(tx, claim.id, conversationKey()));
+    await seedVerifiedGitCoordinator(db, s);
     await closeRootOwner();
     const value = parentOccurrence({ reopenAuthority: true, routingKeys: [conversationKey()] });
     value.parentSubjectKey = undefined;
@@ -6158,6 +6161,13 @@ describe("forge activated webhook to task", () => {
       },
     });
   }
+  async function seedReopenCoordinator(provider: "github" | "gitlab") {
+    const forgeOrigin = provider === "github" ? "https://github.com" : "https://gitlab.com";
+    await seedVerifiedGitCoordinator(db, s, {
+      repoUrl: `${forgeOrigin}/acme/api`,
+      verifiedOwner: { provider, forgeOrigin, repositoryId: "7" },
+    });
+  }
   async function setup(provider: "github" | "gitlab" = "github", seed = true) {
     if (provider === "github") stubFakeGithubAppEnv(vi.stubEnv);
     else {
@@ -8762,6 +8772,7 @@ describe("forge activated webhook to task", () => {
         .update(projectLoopRevisions)
         .set({ config: { ...revision.config, afterClose: { mode: "reopen", ttlDays: 7 } } })
         .where(eq(projectLoopRevisions.id, revisionId));
+      await seedReopenCoordinator("github");
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await closeRootOwner();
       const body = "@unc " + "context ".repeat(40) + "\ncritical instruction after character 200";
@@ -8831,6 +8842,7 @@ describe("forge activated webhook to task", () => {
       .returning();
     if (!worker) throw new Error("missing worker");
     s.worker = { id: worker.id, wireName: worker.wireName };
+    await seedReopenCoordinator(provider);
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     await closeRootOwner();
     return async (body: string) => {
@@ -10164,6 +10176,7 @@ describe("forge activated webhook to task", () => {
     "checks owner lifecycle before identity demand through signed ingress: $owner, unmapped=$unmapped",
     async ({ owner, unmapped }) => {
       await setup();
+      if (owner === "reopen") await seedReopenCoordinator("github");
       const addressed = owner === "stop" || owner === "expired" || owner === "reopen";
       if (owner !== "open") {
         await installLegacyTaskStatusPreset(
