@@ -477,7 +477,7 @@ function gitProviderFailureSummary(error: GitProviderError): string {
   return error.statusCode === null ? kind : `${kind}, HTTP ${String(error.statusCode)}`;
 }
 
-/** Capture only the immutable request coordinates, not its mutable head or status. */
+/** Capture immutable pull-request coordinates. */
 async function readArchivePullRequestReference(
   db: AppDbOrTx,
   task: Pick<typeof tasks.$inferSelect, "id" | "projectId">,
@@ -567,7 +567,7 @@ function archiveRepositoryChanged() {
   });
 }
 
-/** Read the verified owner's PR, never the same local number on a replacement repository. */
+/** Read status from the verified original repository. */
 async function readArchivePullRequestMerge(
   db: AppDb,
   project: typeof projects.$inferSelect,
@@ -2096,7 +2096,26 @@ export const taskOrchestrationRouter = router({
         : null;
       if (archive?.merge) {
         const { merge: mergedStatus, verification } = archive;
-        const { provider: gitProvider, host, forgeRepoId } = verification.source;
+        const {
+          selected,
+          source: { provider: gitProvider, host, forgeRepoId },
+        } = verification;
+        const assertRequestEvidence = async (
+          tx: Tx,
+          current: typeof tasks.$inferSelect | undefined,
+        ) => {
+          if (
+            !current ||
+            !(await archiveEvidenceStillCurrent(
+              tx,
+              current,
+              project,
+              reference,
+              selected.kind === "pinned" ? undefined : verification,
+            ))
+          )
+            throw archiveRepositoryChanged();
+        };
         const ingested = await ingestProviderTerminalEvent(
           ctx.db,
           {
@@ -2116,15 +2135,9 @@ export const taskOrchestrationRouter = router({
             }),
             participantUserId: ctx.session.user.id,
           },
-          {
-            assertLockedTask: async (tx, current) => {
-              if (
-                !current ||
-                !(await archiveEvidenceStillCurrent(tx, current, project, reference, verification))
-              )
-                throw archiveRepositoryChanged();
-            },
-          },
+          selected.kind === "pinned"
+            ? { archiveTaskPin: { repository: selected, assertRequestEvidence } }
+            : { assertLockedTask: assertRequestEvidence },
         );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion
