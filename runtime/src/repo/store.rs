@@ -111,6 +111,9 @@ pub struct StoreOwnerMarker {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct QuarantineMarker {
+    /// Only an isolated replacement may be released by restoring the exact original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced: Option<StoreOwnerMarker>,
     version: u8,
     bucket: String,
     endpoint_keys: BTreeSet<String>,
@@ -558,10 +561,7 @@ impl RepoStore {
             // Only a confirmed conflicting structural witness is durable;
             // transient I/O errors deny access without rewriting authority.
             if error.kind() == io::ErrorKind::InvalidData {
-                self.write_quarantine(
-                    layout.bucket(),
-                    BTreeSet::from([binding.endpoint_key().into()]),
-                )?;
+                self.quarantine_conflict(&marker, &bare, binding.endpoint_key())?;
             }
             return Err(error);
         }
@@ -859,9 +859,8 @@ impl RepoStore {
             if let Some(marker) = self.owner_marker(bucket)? {
                 if marker.endpoint_key != key || self.check_marker(&layout, &bare, &marker).is_err()
                 {
-                    let keys = BTreeSet::from([key, marker.endpoint_key]);
                     if repair {
-                        self.write_quarantine(bucket, keys)?;
+                        self.quarantine_conflict(&marker, &bare, &key)?;
                     }
                     index.quarantined.insert(bucket.into());
                 }
@@ -891,7 +890,50 @@ impl RepoStore {
                 }
             }
         }
+        if repair {
+            for bucket in index.quarantined.clone() {
+                let Some(q) = self.quarantine_marker(&bucket)? else {
+                    continue;
+                };
+                let Some(marker) = q.displaced else { continue };
+                if q.endpoint_keys == BTreeSet::from([marker.endpoint_key.clone()])
+                    && index.by_endpoint.get(&marker.endpoint_key)
+                        == Some(&BTreeSet::from([bucket.clone()]))
+                    && self.restored(&marker)?
+                {
+                    index.quarantined.remove(&bucket);
+                }
+            }
+        }
         Ok(index)
+    }
+
+    fn restored(&self, marker: &StoreOwnerMarker) -> io::Result<bool> {
+        let _lock = self.lock("quarantine.lock")?;
+        let bucket = &marker.bucket;
+        let layout = self.layout(bucket);
+        if self
+            .quarantine_marker(bucket)?
+            .and_then(|q| q.displaced)
+            .as_ref()
+            != Some(marker)
+            || self.owner_marker(bucket)?.as_ref() != Some(marker)
+        {
+            return Ok(false);
+        }
+        let Ok(bare) = self.root.child(&layout.bare_relative(), false) else {
+            return Ok(false);
+        };
+        if self.check_marker(&layout, &bare, marker).is_err()
+            || self.validate_registrations(&layout, &bare, marker).is_err()
+        {
+            return Ok(false);
+        }
+        self.private.remove_regular(&quarantine_path(bucket))?;
+        self.private
+            .child(Path::new("quarantine"), false)?
+            .sync_directory()?;
+        Ok(true)
     }
 
     fn owner_marker(&self, bucket: &str) -> io::Result<Option<StoreOwnerMarker>> {
@@ -920,15 +962,46 @@ impl RepoStore {
         Ok(marker)
     }
 
-    fn write_quarantine(&self, bucket: &str, mut keys: BTreeSet<String>) -> io::Result<()> {
+    fn quarantine_conflict(
+        &self,
+        marker: &StoreOwnerMarker,
+        bare: &PinnedRoot,
+        key: &str,
+    ) -> io::Result<()> {
+        let displaced = (marker.bare_identity != bare.identity()?
+            && marker.volume_identity == self.root.identity()?
+            && marker.endpoint_key == key
+            && sole_origin(bare).is_ok_and(|url| url == marker.origin_url))
+        .then(|| marker.clone());
+        self.record_quarantine(
+            &marker.bucket,
+            BTreeSet::from([key.into(), marker.endpoint_key.clone()]),
+            displaced,
+        )
+    }
+
+    fn write_quarantine(&self, bucket: &str, keys: BTreeSet<String>) -> io::Result<()> {
+        self.record_quarantine(bucket, keys, None)
+    }
+
+    fn record_quarantine(
+        &self,
+        bucket: &str,
+        mut keys: BTreeSet<String>,
+        mut displaced: Option<StoreOwnerMarker>,
+    ) -> io::Result<()> {
         let _lock = self.lock("quarantine.lock")?;
         if let Some(existing) = self.quarantine_marker(bucket)? {
+            if existing.displaced != displaced {
+                displaced = None;
+            }
             keys.extend(existing.endpoint_keys);
         }
         write_json(
             &self.private,
             &quarantine_path(bucket),
             &QuarantineMarker {
+                displaced,
                 version: 1,
                 bucket: bucket.into(),
                 endpoint_keys: keys,
@@ -2289,6 +2362,18 @@ mod tests {
         assert!(later.lookup(&binding).is_err());
         assert!(later.lookup(&gitlab(url, "12")).is_err());
         assert!(later.quarantine_marker(bucket).unwrap().is_some());
+        fs::remove_dir_all(&bare).unwrap();
+        fs::rename(bare.with_extension("displaced"), &bare).unwrap();
+        assert!(open(&root).lookup(&binding).unwrap().is_some());
+        fs::rename(&bare, bare.with_extension("displaced")).unwrap();
+        bare_legacy(&root, bucket, url);
+        assert!(open(&root).lookup(&binding).is_err());
+        later
+            .write_quarantine(bucket, BTreeSet::from([binding.endpoint_key().into()]))
+            .unwrap();
+        fs::remove_dir_all(&bare).unwrap();
+        fs::rename(bare.with_extension("displaced"), &bare).unwrap();
+        assert!(open(&root).lookup(&binding).is_err());
 
         let duplicates = tempfile::tempdir().unwrap();
         bare_legacy(&duplicates, bucket, url);

@@ -126,10 +126,13 @@ impl Fixture {
         };
         *branch = format!("validator/{}", self.id.0);
         *review_head_sha = (!matches!(kind, Ordinary | ParkBeforeAssignment)).then(|| sha.into());
-        let Command::SpawnAgent { git, .. } = &mut command else {
+        let Command::SpawnAgent {
+            git: git_config, ..
+        } = &mut command
+        else {
             unreachable!()
         };
-        *git = Some(config);
+        *git_config = Some(config);
         let gate = Gate(Arc::default());
         match kind {
             StopBeforeCreation | DiscardAfterVerification => {
@@ -309,6 +312,26 @@ impl Fixture {
                 }
                 if kind != ParkBeforeAssignment {
                     assert!(worktree::review_head_matches(path, sha));
+                }
+                if n == 1 && matches!(self.id.0.as_str(), "4715" | "4716" | "4717") {
+                    let bare = self.engine.agents.read().await[&self.id]
+                        .repo_root
+                        .clone()
+                        .unwrap();
+                    let saved = bare.parent().unwrap().parent().unwrap().join("before-park");
+                    fs::write(path.join("notes"), "keep").unwrap();
+                    if self.id.0 == "4716" {
+                        fs::rename(&bare, &saved).unwrap();
+                        fs::create_dir(&bare).unwrap();
+                        git(&bare, &["init", "--bare"]);
+                        git(&bare, &["remote", "add", "origin", &self.url]);
+                        fs::write(bare.join("other"), "untouched").unwrap();
+                    } else {
+                        fs::rename(path, &saved).unwrap();
+                        fs::create_dir(path).unwrap();
+                        fs::copy(saved.join(".git"), path.join(".git")).unwrap();
+                        fs::write(path.join("other"), "untouched").unwrap();
+                    }
                 }
                 if self.id.0 == "ack-stale" && n == 2 {
                     let recovered = self.reopen().await;
@@ -578,6 +601,9 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
         ("cancel-first-assignment", ParkBeforeAssignment),
         // Retention inventory requires a positive decimal agent ID.
         ("4714", ParkBeforeAssignment),
+        ("4715", ParkBeforeAssignment),
+        ("4716", ParkBeforeAssignment),
+        ("4717", ParkBeforeAssignment),
         ("remove-without-repo", Review),
         // Reopen against the same volume only after all other cases.
         ("4713", LaunchFailure),
@@ -595,6 +621,71 @@ async fn review_provenance_survives_socket_ack_and_compaction() {
             if kind == ParkBeforeAssignment {
                 r.attempt(1, &r.first, kind).await;
                 assert!(store.review_proof(name.into()).await.unwrap().is_none());
+                if matches!(name, "4715" | "4716" | "4717") {
+                    let saved = root.path().join("before-park");
+                    let bare = layout.bare_path();
+                    let occupant = if name == "4716" { &bare } else { &r.path };
+                    let original = fs::metadata(&saved).unwrap().ino();
+                    let key = (name.to_owned(), Some(1), Some(Uuid::from_u128(1)));
+                    let record = store.exited_agent(key).await.unwrap().unwrap();
+                    assert!(record.installed_checkout);
+                    let target = if name == "4716" {
+                        record.bare_repo
+                    } else {
+                        record.worktree
+                    };
+                    assert_eq!(target.unwrap().target_inode, original);
+                    if name == "4717" {
+                        r.attempt(2, &r.first, ChangedIdentity).await;
+                        assert!(engine.review_command(r.remove(2)).await.is_err());
+                    }
+                    let reopened = Box::pin(r.reopen()).await;
+                    let entry = tests::retained_inventory(&reopened).await.into_iter()
+                        .find(|e| matches!(e, crate::types::RetainedEntry::Workspace{agent_id, execution_generation:Some(1),..} if agent_id==name))
+                        .unwrap();
+                    assert!(reopened.review_command(r.remove(1)).await.is_err());
+                    assert!(reopened
+                        .repo_store()
+                        .unwrap()
+                        .partial_unlink_proof(&r.path)
+                        .unwrap()
+                        .is_none());
+                    assert!(reopened
+                        .reconcile_retained(entry.clone(), crate::types::RetainedScope::Workspace)
+                        .await
+                        .is_err());
+                    assert!(!reopened
+                        .signal_tx
+                        .durable_store()
+                        .unwrap()
+                        .retirement_started(entry.clone())
+                        .await
+                        .unwrap());
+                    drop(reopened);
+                    assert_eq!(fs::read(occupant.join("other")).unwrap(), b"untouched");
+                    fs::remove_dir_all(occupant).unwrap();
+                    fs::rename(&saved, occupant).unwrap();
+                    assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+                    if name == "4717" {
+                        r.attempt(3, &r.first, Review).await;
+                        assert!(r.proof().await.installed);
+                        assert_eq!(r.proof().await.workspace.target_inode, original);
+                        assert!(engine.review_command(r.remove(1)).await.is_err());
+                        engine.review_command(r.remove(3)).await.unwrap();
+                    } else {
+                        let restored = Box::pin(r.reopen()).await;
+                        if name == "4716" {
+                            restored
+                                .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
+                                .await
+                                .unwrap();
+                        } else {
+                            restored.review_command(r.remove(1)).await.unwrap();
+                        }
+                    }
+                    assert!(!r.path.exists());
+                    return;
+                }
                 let inode = fs::metadata(&r.path).unwrap().ino();
                 fs::write(r.path.join("notes"), b"keep").unwrap();
                 if name == "4714" {

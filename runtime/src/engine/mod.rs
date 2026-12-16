@@ -935,6 +935,7 @@ type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking:
 
 /// Immutable descriptor metadata inputs, captured under short ownership guards.
 struct RetirementInput {
+    installed: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
     git_worktree: bool,
     roots: Option<CleanupRoots>,
     worktree_relative: Option<std::path::PathBuf>,
@@ -2539,6 +2540,10 @@ impl RuntimeEngine {
 
     fn retirement_input_for_handle(&self, handle: &SupervisorHandle) -> RetirementInput {
         RetirementInput {
+            installed: handle
+                .workspace_root
+                .clone()
+                .zip(handle.store_marker.as_ref().map(|m| m.bare_identity)),
             git_worktree: handle.repo_root.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: handle.worktree_relative.clone(),
@@ -2557,6 +2562,7 @@ impl RuntimeEngine {
 
     fn retirement_input_for_reservation(&self, reservation: &SpawnReservation) -> RetirementInput {
         RetirementInput {
+            installed: None,
             git_worktree: reservation.bare_relative.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: reservation.worktree_relative.clone(),
@@ -2578,6 +2584,7 @@ impl RuntimeEngine {
         let spawn_incarnation_id = key.spawn_incarnation_id;
         proof.assert_agent(agent_id);
         let RetirementInput {
+            installed,
             git_worktree,
             roots: root_snapshot,
             worktree_relative,
@@ -2605,7 +2612,13 @@ impl RuntimeEngine {
                     } else {
                         &roots.agents
                     };
-                    Self::durable_relative_path(root, relative, root.directory_identity(relative)?)
+                    // An installed checkout is the descriptor admitted at launch,
+                    // not whatever now occupies the same pathname.
+                    let identity = match &installed {
+                        Some((workspace, _)) => Some(workspace.identity()?),
+                        None => root.directory_identity(relative)?,
+                    };
+                    Self::durable_relative_path(root, relative, identity)
                 })
                 .transpose()
                 .map_err(|error| RuntimeError::Other(error.to_string()))?;
@@ -2614,7 +2627,10 @@ impl RuntimeEngine {
                 .map(|(roots, relative)| {
                     // Failure to observe a bare clone does not prevent exit
                     // publication; it leaves no independent prune authority.
-                    let identity = roots.repos.directory_identity(relative).ok().flatten();
+                    let identity = match &installed {
+                        Some((_, identity)) => Some(*identity),
+                        None => roots.repos.directory_identity(relative).ok().flatten(),
+                    };
                     Self::durable_relative_path(&roots.repos, relative, identity)
                 })
                 .transpose()
@@ -2681,7 +2697,7 @@ impl RuntimeEngine {
         keep_worktree: bool,
         lease: &Arc<workspace_claims::WorkspaceClaimLease>,
     ) -> Result<Option<crate::ws_client::ExitedAgentRecord>> {
-        let (input, review, installed) = {
+        let (input, review) = {
             let agents = self.agents.read().await;
             let _exited = self.exited_agents.read().await;
             let spawning = self.spawning.read().await;
@@ -2691,19 +2707,15 @@ impl RuntimeEngine {
             match owner {
                 TerminalOwner::Installed => {
                     let handle = &agents[&key.agent_id];
-                    let pins = handle
-                        .workspace_root
-                        .clone()
-                        .zip(handle.store_marker.as_ref().map(|m| m.bare_identity));
-                    (self.retirement_input_for_handle(handle), false, pins)
+                    (self.retirement_input_for_handle(handle), false)
                 }
                 TerminalOwner::Spawning => (
                     self.retirement_input_for_reservation(&spawning[&key.agent_id]),
                     spawning[&key.agent_id].review,
-                    None,
                 ),
             }
         };
+        let installed = input.installed.is_some();
         crate::blocking::with_operation_lifetime(
             lease.clone(),
             self.exited_agent_record_from_input(
@@ -2717,14 +2729,8 @@ impl RuntimeEngine {
         .await
         .map(|mut record| {
             record.review_reservation = review;
-            record.installed_checkout = installed.is_some_and(|(workspace, bare)| {
-                record.worktree.as_ref().is_some_and(|w| {
-                    workspace.identity().ok() == Some((w.target_device, w.target_inode))
-                }) && record
-                    .bare_repo
-                    .as_ref()
-                    .is_some_and(|b| bare == (b.target_device, b.target_inode))
-            });
+            record.installed_checkout =
+                installed && record.worktree.is_some() && record.bare_repo.is_some();
             Some(record)
         })
     }
