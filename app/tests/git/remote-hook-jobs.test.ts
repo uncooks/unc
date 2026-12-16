@@ -8,9 +8,11 @@ import {
   integrationChangeEvents,
   projectGitRemotes,
   projectHookCleanups,
+  projectHookReconciles,
   projects,
   projectWebhookRegistrations,
   remoteHookReconciles,
+  hardDeletionRequests,
   runtimes,
   secrets,
 } from "@/server/db/schema";
@@ -937,8 +939,121 @@ describe("remote hook jobs", () => {
     },
   );
 
+  it("retiring a never-sent registration leaves fresh demand after reconcile settlement", async () => {
+    const { db, credentialWitness } = await setupVerifiedPat();
+    await db.insert(projectWebhookRegistrations).values({
+      id: crypto.randomUUID(),
+      projectId: a.projectId,
+      remoteId: a.remoteId,
+      provider: a.provider,
+      repoUrl: a.repoUrl,
+      forgeRepoId: a.forgeRepoId,
+      state: "creating",
+      credentialWitness,
+      callbackUrl: "https://unc.example/api/webhooks/project/a",
+      createdAt: past,
+    });
+    const deps = dependencies();
+    const job = createRemoteHookReconcileJob(db, deps);
+    await db.transaction((tx) => armRemoteHookReconcile(tx, a));
+    const first = must((await job.claim(db, { limit: 1 }))[0], "initial claim");
+    await job.complete(first, await job.run(first));
+    expect(deps.registration.register).not.toHaveBeenCalled();
+    const resumed = must((await job.claim(db, { limit: 1 }))[0], "rearmed claim");
+    expect(resumed.row.demandGeneration).toBeGreaterThan(first.row.demandGeneration);
+    await job.complete(resumed, await job.run(resumed));
+    expect(deps.registration.register).toHaveBeenCalledTimes(1);
+    expect(await job.claim(db, { limit: 1 })).toEqual([]);
+  });
+
+  it("wakes only the capable idle runtime for a deletion-owned hook", async () => {
+    const { db, credentialWitness } = await setupVerifiedPat();
+    const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+    const { idle, jobs } = createRemoteAutomation(db, {
+      pending: () => Promise.resolve(false),
+      claim: () => Promise.resolve(null),
+      reconcile: () => Promise.resolve(null),
+      settle: () => Promise.resolve({ kind: "settled" as const }),
+      settled: () => Promise.resolve(true),
+    });
+    expect(jobs.changes.name).toBe("remote-hook-change-consumer");
+    const { accountId, projectId } = owner;
+    const now = new Date();
+    await db.update(projects).set({
+      gitUpgrade: {
+        run: crypto.randomUUID(),
+        source: null,
+        tasks: [],
+        work: [],
+        hook: true,
+        signing: [],
+        observers: [],
+        status: "pending",
+      },
+    });
+    await db.insert(projectHookCleanups).values({
+      id: "cleanup",
+      accountId,
+      projectId,
+      remoteId: a.remoteId,
+      remoteProjectId: projectId,
+      repoUrl: a.repoUrl,
+      provider: a.provider,
+      forgeRepoId: a.forgeRepoId,
+      callbackUrl: "https://unc.example/api/webhooks/project/a",
+      credentialWitness,
+      hookId: "17",
+
+      dueAt: past,
+    });
+    for (const id of ["old", "ready"])
+      await db.insert(runtimes).values({
+        id,
+        name: id,
+        accountId,
+        apiKeyHash: id,
+        type: "unc_cloud",
+        status: "idle",
+        capabilities: id === "old" ? [] : [REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      });
+    await db.insert(projectHookReconciles).values({ projectId, dueAt: past });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    await db.update(projects).set({ canvasDeletionStartedAt: now });
+    await db
+      .insert(hardDeletionRequests)
+      .values({ id: projectId, kind: "project", projectId, accountId });
+    await db.update(projectHookCleanups).set({ deletionRequestId: projectId });
+    expect(await idle.hasRuntimeDueWork(db, "old", now)).toBe(false);
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    expect(await idle.isRuntimeQuiet(db, "ready", now)).toBe(false);
+    await db.update(accounts).set({ deletionStartedAt: now });
+    await db.update(hardDeletionRequests).set({ dueAt: null });
+    await db.insert(hardDeletionRequests).values({ id: accountId, kind: "account", accountId });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    await db.update(projectHookCleanups).set({ deletionRequestId: accountId });
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
+    await connectTestRuntime(db, "ready", {
+      session: registerStubRuntimeSocket("ready", capabilities),
+    });
+    await db.update(projectHookCleanups).set({
+      providerDispatchStartedAt: now,
+      providerDispatchLeaseUntil: new Date(now.getTime() + 60000),
+    });
+    await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, "old"));
+    await connectTestRuntime(db, "old", {
+      session: registerStubRuntimeSocket("old", capabilities),
+    });
+    const at = new Date();
+    expect(await idle.hasRuntimeDueWork(db, "ready", at)).toBe(false);
+    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(false);
+    expect(await db.transaction((tx) => idle.markRuntimeIdleIfQuiet(tx, "ready", at))).toBe(false);
+    await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: past, dueAt: null });
+    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(true);
+  });
+
   it("parks a permanent operation failure without suppressing a sibling or rotated generation", async () => {
-    const { db } = instance;
+    const { db, credentialWitness: witness } = await setupVerifiedPat();
     const input = { target: a, credential: witness, operation: "registerWebhook" as const };
     const deps = dependencies();
     deps.registration.register.mockImplementationOnce(async () =>
@@ -959,7 +1074,7 @@ describe("remote hook jobs", () => {
     expect(
       await remoteHookFailureBlocked(db, {
         ...input,
-        credential: { ...witness, lifecycleRevision: 2 },
+        credential: { ...witness, lifecycleRevision: witness.lifecycleRevision + 1 },
       }),
     ).toBe(false);
     expect(remoteHookFailureKey(a, witness, "deleteWebhook").workKind).not.toBe(failure?.workKind);

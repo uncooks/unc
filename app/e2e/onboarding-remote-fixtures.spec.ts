@@ -439,7 +439,14 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await repoUrl.evaluate((input) => {
       input.setAttribute("data-e2e-held-open", "");
     });
-    fixtures.surfaces = { remotes: false, removal: false, recovery: false, branchEditing: false };
+    fixtures.surfaces = {
+      remotes: false,
+      removal: false,
+      recovery: false,
+      branchEditing: false,
+      hooks: false,
+      forge: false,
+    };
     const from = fixtures.mark();
     await gitContinue.click();
     // The page remounts the step on the path the server now serves.
@@ -465,7 +472,14 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   });
 
   await test.step("8. a failed native coverage read offers Retry, then Continue verifies once", async () => {
-    fixtures.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+    fixtures.surfaces = {
+      remotes: true,
+      removal: true,
+      recovery: true,
+      branchEditing: true,
+      hooks: false,
+      forge: false,
+    };
     const reload = fixtures.mark();
     await page.reload();
     await expect(gitHeading).toBeVisible();
@@ -565,7 +579,14 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await expect(create).toBeEnabled();
     const before = fixtures.mark();
     const held = fixtures.holdSurfaces();
-    fixtures.surfaces = { remotes: false, removal: false, recovery: false, branchEditing: false };
+    fixtures.surfaces = {
+      remotes: false,
+      removal: false,
+      recovery: false,
+      branchEditing: false,
+      hooks: false,
+      forge: false,
+    };
     // Dispatch the edit and submit in one turn, before any autosave timer can run.
     await slug.evaluate(async (input) => {
       if (!(input instanceof HTMLInputElement)) throw new Error("Missing slug");
@@ -589,7 +610,14 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     const longSlug = "z".repeat(129);
     await slug.fill(longSlug);
     await description.fill("Local description");
-    fixtures.surfaces = { remotes: true, removal: true, recovery: true, branchEditing: true };
+    fixtures.surfaces = {
+      remotes: true,
+      removal: true,
+      recovery: true,
+      branchEditing: true,
+      hooks: false,
+      forge: false,
+    };
     const focus = fixtures.holdSurfaces();
     await page.evaluate(() =>
       document.dispatchEvent(new Event("visibilitychange", { bubbles: true })),

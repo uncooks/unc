@@ -9861,6 +9861,20 @@ describe("explicit forge automation Connect", () => {
       }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     await staged.setForgeRoutingDefault(defaultForm);
+    const { createSeedCatchUp } = await import("@/server/integrations/routing/loop-seeds");
+    const catchUp = createSeedCatchUp(db, "remote-forge");
+    expect((await catchUp({ maxPages: 1, pageSize: 1 })).status).toBe("scanning");
+    const resumed = createSeedCatchUp(db, "remote-forge");
+    expect((await resumed()).status).toBe("retry");
+    expect((await resumed()).status).toBe("settled");
+    expect((await staged.forgeAutomation(first)).status.routingDefault).toEqual({
+      savedProjectId: s.projectId,
+      eligible: true,
+    });
+    expect((await staged.forgeAutomation(second)).status.routingDefault).toEqual({
+      savedProjectId: null,
+      eligible: false,
+    });
     await db.transaction(async (tx) => {
       const connection = {
         accountId: s.accountId,

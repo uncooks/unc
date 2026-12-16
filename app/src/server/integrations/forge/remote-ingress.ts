@@ -89,12 +89,14 @@ function normalizationRepository(input: RemoteHookRetryEnvelope, authority: Forg
 }
 
 /** Discovery uses the retained account prefix, never locks another destination out of order. */
-async function discoverDestinations(
+export async function discoverDestinations(
   tx: Tx,
-  input: RemoteHookRetryEnvelope,
+  target: Pick<
+    RemoteHookRetryEnvelope["target"],
+    "accountId" | "remoteId" | "provider" | "origin" | "forgeRepoId"
+  >,
   source: ForgeRemoteAuthority,
 ) {
-  const { target } = input;
   const rows = await tx
     .select({
       remoteId: projectGitRemotes.id,
@@ -367,7 +369,7 @@ async function firstBind(
     ? await prepareForgeRemoteAuthority(tx, input.target, automation)
     : null;
   if (!authority) return { version: 1, authority: null, occurrences: [] };
-  const discovery = await discoverDestinations(tx, input, authority);
+  const discovery = await discoverDestinations(tx, input.target, authority);
   const bots =
     input.target.provider === "gitlab"
       ? await tx

@@ -1,3 +1,4 @@
+import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { runtimePresentation, type RuntimeChoice } from "@/lib/runtime-choice";
 import {
@@ -488,11 +489,43 @@ export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorU
       const [connection] = await remoteConnections(tx, [ref]);
       const choices = forgeAutomationSchema.safeParse(row.forgeAutomation).data ?? null;
       const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
+      let routingDefault: { savedProjectId: string | null; eligible: boolean } | null = null;
+      if (frozen) {
+        const { readForgeRepositoryDefaultProject } = await import("../routing/forge-defaults");
+        const savedProjectId = await readForgeRepositoryDefaultProject(
+          tx,
+          {
+            accountId: ref.accountId,
+            provider: frozen.provider,
+            connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+          },
+          { origin: row.origin, id: frozen.repository.id },
+        );
+        const { discoverDestinations } = await import("./remote-ingress");
+        routingDefault = {
+          savedProjectId,
+          eligible:
+            !!savedProjectId &&
+            (
+              await discoverDestinations(
+                tx,
+                {
+                  ...ref,
+                  provider: frozen.provider,
+                  origin: row.origin,
+                  forgeRepoId: frozen.repository.id,
+                },
+                frozen,
+              )
+            ).destinations.has(savedProjectId),
+        };
+      }
       const invalidFields =
         choices && applicable ? await forgeAutomationChoiceErrors(tx, ref.projectId, choices) : {};
       return {
         status: {
           epoch: row.activationEpoch,
+          routingDefault,
           authorityVersion: frozen ? remoteForgeAuthorityVersion(frozen) : null,
           ready: frozen !== null,
           state: choices
@@ -653,6 +686,7 @@ export function disconnectRemoteForgeAutomation(
         sessionGate: () => requireForgeSettingsMember(tx, input, actorUserId, true),
       });
       await lockForgeRemoteTargets(tx, [input], { write: true });
+      if (await projectUpgradeHeld(tx, input.projectId)) remoteForgeChanged();
       const row = await readForgeRemote(tx, input);
       if (!row || row.activationEpoch !== input.expectedEpoch) remoteForgeChanged();
       if (!row.forgeAutomation) return { disconnected: true as const, epoch: row.activationEpoch };

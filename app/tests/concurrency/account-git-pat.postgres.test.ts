@@ -10308,10 +10308,10 @@ describePostgres("account Git PAT authority races", () => {
               await coverage(true);
               await pollAgain();
               expect(await ready()).toBe(true);
-              const wake = async () =>
+              const wake = async (mode: "candidate" | "exact" = "exact") =>
                 (
                   await db.execute(
-                    sql`select ${machine().demand(runtimeId, new Date("2002-01-01"), "exact")} as demand`,
+                    sql`select ${machine().demand(runtimeId, new Date("2002-01-01"), mode)} as demand`,
                   )
                 ).rows[0]?.demand;
               await writer.query(
@@ -10319,6 +10319,7 @@ describePostgres("account Git PAT authority races", () => {
                 [original.id],
               );
               expect(await wake()).toBe(true);
+              expect(await wake("candidate")).toBe(true);
               await db
                 .update(resultAttempts)
                 .set({ state: "changes_requested" })
