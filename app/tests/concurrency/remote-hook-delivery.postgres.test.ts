@@ -108,7 +108,13 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { must } from "../helpers/assert";
-import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { syncInstallation } from "@/server/git/github-app/installation-sync";
+import {
+  createFakeGithubApp,
+  FAKE_GITHUB_APP_CREDENTIALS,
+  stubFakeGithubAppEnv,
+} from "../helpers/fake-github-app";
 import { installTriggerGate } from "../helpers/postgres-lock-probes";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
@@ -2824,6 +2830,182 @@ describePostgres("remote webhook transport", () => {
         expect(await aliases()).toMatchObject([
           { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
         ]);
+      },
+    );
+
+    function blockersFor({ target }: Remote) {
+      return first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const settings = await lockRemoteSettings(tx, target);
+        return removalBlockers(
+          tx,
+          settings,
+          must(
+            settings.rows.find((row) => row.id === target.remoteId),
+            "attached remote",
+          ),
+        );
+      });
+    }
+
+    async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
+      await first.db
+        .update(projectGitRemotes)
+        .set({
+          webhookId: null,
+          webhookSecret: null,
+          webhookCallbackUrl: null,
+          webhookIntegrationId: null,
+          webhookRegistrarKind: null,
+          webhookCredentialWitness: null,
+          webhookInstalledGeneration: null,
+          webhookEventsVersion: 0,
+        })
+        .where(eq(projectGitRemotes.id, remoteId));
+      const createdAt = now();
+      const admin = projectRemotesRouter.createCaller({
+        db: first.db,
+        session: {
+          session: {
+            id: "settings",
+            userId,
+            expiresAt: new Date(createdAt.getTime() + 86400000),
+            token: "test",
+            createdAt,
+            updatedAt: createdAt,
+            activeOrganizationId: accountId,
+          },
+          user: {
+            id: userId,
+            name: userId,
+            email: "forge-writer@example.test",
+            emailVerified: true,
+            image: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        },
+      });
+      const { version } = await admin.get({ accountId, projectId });
+      expect(
+        (await admin.remove({ accountId, projectId, remoteId, version })).retirement,
+      ).toMatchObject({ kind: "settled" });
+    }
+
+    it("keeps native refresh and its unconsumed App change independent of GitLab retirement", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const gitlab = await remote("a", "gl", "other", "gitlab", "101");
+      await installApp(["a"]);
+      await activate(ra);
+      expect((await signedNative("refresh", comment(31, 300, "@unc implement"))).status).toBe(200);
+      expect(await blockersFor(ra)).toContainEqual(
+        expect.stringContaining("installation reconcile"),
+      );
+      expect(await blockersFor(gitlab)).toEqual([]);
+      const github = createFakeGithubApp();
+      github.install(42, {
+        login: "org",
+        repos: [
+          { id: 100, fullName: "org/shared" },
+          { id: 102, fullName: "org/added" },
+        ],
+      });
+      expect(
+        await syncInstallation(first.db, {
+          installationId: 42,
+          trigger: "refresh",
+          github: github.deps,
+        }),
+      ).toMatchObject({ kind: "synced" });
+      expect(
+        await first.query(
+          "select kind from integration_change_events where provider='github_app' and consumed_at is null",
+        ),
+      ).toContainEqual({ kind: "synced" });
+      expect(await blockersFor(ra)).toContainEqual(
+        expect.stringContaining("hook eligibility change"),
+      );
+      await removeUnhooked(gitlab);
+    });
+
+    it.each(["early", "replacement"] as const)(
+      "holds all accepted mailbox sources and only the actual destination (%s edit)",
+      async (timing) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        const rc = await remote("c", "rc", "shared");
+        const rd = await remote("d", "rd", "shared");
+        await installApp(["a", "b", "c", "d"]);
+        const a = await activate(ra),
+          b = await activate(rb),
+          c = await activate(rc),
+          d = await activate(rd);
+        const body = "@unc d implement followup";
+        const raw = comment(52, 502, body);
+        const queued = await directAttempt(a, "second", raw);
+        expect(queued.createProjectId).toBe("d");
+        const root = await directAttempt(
+          b,
+          "root",
+          comment(52, 501, timing === "early" ? "@unc b discuss" : "@unc b implement root"),
+        );
+        await settleDestinationCopy(root.id, first.db, "created", null);
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { projectId: "b", remoteId: timing === "early" ? null : "rb" },
+        ]);
+        const edit = async () => {
+          const changed = await directAttempt(c, "edit", {
+            ...raw,
+            action: "edited",
+            changes: { body: { from: body } },
+            comment: {
+              id: 502,
+              body: "@unc d implement updated text",
+              updated_at: "2026-10-20T10:01:00.000Z",
+              user: actor,
+            },
+          });
+          await settleDestinationCopy(
+            changed.id,
+            first.db,
+            "followup",
+            timing === "early" ? "staged_awaiting_original" : "edited",
+          );
+          return changed;
+        };
+        const early = timing === "early" ? await edit() : null;
+        await processStagedForgeDelivery(first.db, queued.id);
+        expect((await deliveries()).find((x) => x.id === queued.id)).toMatchObject({
+          status: "settled",
+          destinationProjectId: "b",
+          decision: "followup",
+        });
+        const change = early ?? (await edit());
+        const [mail] = await first.db.select().from(taskInputMailbox);
+        expect(mail).toMatchObject({ deliveryId: early ? queued.id : change.id, drainedAt: null });
+        expect(mail?.payload).toContain("updated text");
+        await disconnect(d.ref);
+        await removeUnhooked(d);
+        if (early) await disconnect(a.ref);
+        const blocker = expect.stringContaining("queued Forge mailbox");
+        for (const row of [a, b, c])
+          expect(await blockersFor(row), row.target.projectId).toContainEqual(blocker);
+        if (early) {
+          // Simulate the unmounted consumer's terminal write.
+          await first.db
+            .update(taskInputMailbox)
+            .set({ drainedAt: now(), dueAt: null })
+            .where(eq(taskInputMailbox.deliveryId, queued.id));
+        } else {
+          const deletion = await directAttempt(c, "cancel", {
+            ...raw,
+            action: "deleted",
+            comment: { id: 502, body, updated_at: "2026-10-20T10:02:00.000Z", user: actor },
+          });
+          await settleDestinationCopy(deletion.id, first.db, "followup", "deleted");
+          expect(await first.db.$count(taskInputMailbox)).toBe(0);
+        }
+        for (const row of [a, b, c]) expect(await blockersFor(row)).not.toContainEqual(blocker);
       },
     );
 

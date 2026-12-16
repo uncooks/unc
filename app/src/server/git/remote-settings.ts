@@ -194,19 +194,28 @@ function pendingScope(row: Remote) {
     (${repository}->>'id' is null or ${repository}->>'id'=${forgeRepoId})
     and (${repository}->>'host' is null or ${repository}->>'host'=${host})
   `;
+  // Refresh can change repository coverage. Only provider, host and grant scope
+  // rule out an installation; historical events can outlive the grant itself.
+  const githubApp = gitProvider === "github" && host === "github.com";
   return sql`with
     installations as (
-      select external_id from account_integrations where account_id=${accountId} and provider='github_app'
+      select external_id, id, access_mode from account_integrations
+      where ${githubApp} and account_id=${accountId} and provider='github_app'
     ),
     project_hook_cleanups as (
       select * from project_hook_cleanups where project_id=${projectId} and remote_id is null
         and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
     ),
     github_app_installation_reconciles as (
-      select * from github_app_installation_reconciles where installation_id in (select * from installations)
+      select * from github_app_installation_reconciles where installation_id in (
+        select external_id from installations i where i.access_mode='all_projects'
+          or exists(select from account_integration_projects p
+            where p.account_integration_id=i.id and p.project_id=${projectId})
+      )
     ),
     integration_change_events as (
       select * from integration_change_events where account_id=${accountId}
+        and (provider<>'github_app' or ${githubApp})
     ),
     project_hook_reconciles as (
       select * from project_hook_reconciles where project_id=${projectId}
@@ -229,7 +238,7 @@ function pendingScope(row: Remote) {
           and ${transportRoute(sql`(remote_retry->'forgeRouting')`)})
       )) or (scope='project' and project_id=${projectId}
         and (retry_repo_snapshot->>'forgeRepoId' is null or retry_repo_snapshot->>'forgeRepoId'=${forgeRepoId}))
-        or (scope='installation' and installation_id in (select * from installations)
+        or (scope='installation' and installation_id in (select external_id from installations)
           and installation_fanout is null)
     ),
     webhook_installation_targets as (
@@ -397,6 +406,32 @@ async function taskBlocker(tx: Tx, remote: Remote) {
   return null;
 }
 
+// Mailbox handoff settles the delivery. Keep the sources that drain reauthorizes:
+// the current input, its canonical original and the winning staged edit.
+async function hasQueuedForgeMail(tx: Tx, row: Remote) {
+  const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
+  const result = await tx.execute(sql`
+    select 1 from task_input_mailbox m
+    join integration_inbox_deliveries d on d.id=m.delivery_id
+    join integration_inbox i on i.id=d.inbox_id
+    join tasks t on t.id=m.task_id
+    left join integration_subjects s on s.task_id=m.task_id and s.mailbox_entry_id=m.id
+    left join integration_inbox_deliveries original on original.id=s.canonical_delivery_id
+    left join integration_inbox oi on oi.id=original.inbox_id
+    where m.drained_at is null and d.account_id=${row.accountId}
+      and i.provider in ('github','gitlab')
+      and ((t.project_id=${row.projectId} and t.remote_id=${row.id})
+        or exists (
+          select from (values (i.access_target), (oi.access_target),
+            (s.winning_content->'stagedAccessTarget')) as source(evidence)
+          where evidence#>'{frozen,authority,anchor}' @> ${ref}::jsonb
+            or (d.destination_project_id=${row.projectId} and
+              evidence#>'{frozen,routing,destinations}' @> jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))
+        ))
+    limit 1`);
+  return result.rows.length > 0;
+}
+
 export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   const blockers: string[] = [];
   if (row.isDefault && settings.rows.some((r) => r.state === "attached" && r.id !== row.id))
@@ -419,6 +454,8 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
     blockers.push("Finish pending repository observations before removal.");
   const task = await taskBlocker(tx, row);
   if (task) blockers.push(task);
+  if (await hasQueuedForgeMail(tx, row))
+    blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
   if (pending) blockers.push("Finish or reconcile pending " + pending.kind + " before removal.");
   return blockers;

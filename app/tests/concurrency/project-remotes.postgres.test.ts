@@ -1064,11 +1064,15 @@ describePostgres("project remote storage", () => {
         payload: { headSha: null, routingRefusal: "tag_commit_unverified" },
       });
       expect(factory).not.toHaveBeenCalled();
-      // The same evidence in the scalar tag lane remains usable.
+      // A scalar tag with provider time remains usable for release verification.
       const scalarTagId = crypto.randomUUID();
       await db.insert(integrationInbox).values({
         ...storedTag,
         id: scalarTagId,
+        payload: {
+          ...z.record(z.string(), z.json()).parse(storedTag.payload),
+          providerTime: observedAt.toISOString(),
+        },
         connectionKey: release.connectionKey,
         eventClass: "fresh",
         eventType: `${provider}.tag`,
@@ -1110,9 +1114,13 @@ describePostgres("project remote storage", () => {
       };
       if (isGitlab) {
         expect(await preflight()).toEqual([]);
-        await first.query("update webhook_deliveries set status='failed' where delivery_id='tag'");
+        await first.query(
+          "update webhook_deliveries set delivery_id='missing' where delivery_id='tag'",
+        );
         expect(await preflight()).toHaveLength(1);
-        await first.query("update webhook_deliveries set status='done' where delivery_id='tag'");
+        await first.query(
+          "update webhook_deliveries set delivery_id='tag' where delivery_id='missing'",
+        );
         await retryLegacy();
       }
       await expect(handoff(true)).rejects.toThrow("force handoff rollback");
