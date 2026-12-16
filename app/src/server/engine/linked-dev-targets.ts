@@ -1,3 +1,7 @@
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projectLinks, projects, tasks, workflows } from "@/server/db/schema";
@@ -24,8 +28,6 @@ export async function listLinkedDevTargets(
       .select({
         projectId: projects.id,
         slug: projects.slug,
-        defaultBranch: projects.defaultBranch,
-        repoUrl: projects.repoUrl,
       })
       .from(projects)
       .where(and(eq(projects.id, session.projectId), eq(projects.accountId, session.accountId)))
@@ -34,8 +36,6 @@ export async function listLinkedDevTargets(
       .select({
         projectId: projects.id,
         slug: projects.slug,
-        defaultBranch: projects.defaultBranch,
-        repoUrl: projects.repoUrl,
       })
       .from(projectLinks)
       .innerJoin(
@@ -81,12 +81,24 @@ export async function listLinkedDevTargets(
         if (!(error instanceof HandoffRefusal)) throw error;
       }
     }
-    const targets = [
+    const authorized = [
       ...own.map((target) => ({ ...target, current: true })),
       ...eligible
         .filter((target) => target.projectId !== session.projectId)
         .map((target) => ({ ...target, current: false })),
     ];
+    const repositories = await projectRepositoryMetadata(
+      tx,
+      authorized.map((t) => t.projectId),
+      mountedMetadataMode,
+      { accountId: session.accountId },
+    );
+    const targets = authorized.flatMap((target) => {
+      const repo = repositories.get(target.projectId);
+      return repo
+        ? [{ ...target, defaultBranch: repo.summary.defaultBranch, hasRepo: repo.hasRepository }]
+        : [];
+    });
     const active = targets.length
       ? await tx
           .select({
@@ -133,14 +145,14 @@ export async function listLinkedDevTargets(
         projectId: target.projectId,
         slug: target.slug,
         defaultBranch: target.defaultBranch,
-        hasRepo: target.repoUrl !== null,
+        hasRepo: target.hasRepo,
         current: target.current,
         workflows: active
           .filter(
             (w) =>
               w.projectId === target.projectId &&
               // A goal workflow needs Code, which needs a repository.
-              (!w.isGoalWorkflow || target.repoUrl !== null) &&
+              (!w.isGoalWorkflow || target.hasRepo) &&
               (!policy || policy.has(w.id)),
           )
           .map((w) => ({ id: w.id, name: w.name })),

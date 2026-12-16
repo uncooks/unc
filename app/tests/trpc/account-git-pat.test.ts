@@ -452,7 +452,9 @@ describe("account Git PAT administration", () => {
           session: registerStubRuntimeSocket(runtimeId, caps),
         });
       const editor = ["repository-editor-reads-v1"];
-      const upgraded = [...editor, "settings-branch-proof-v1"];
+      const bound = ["repository-bound-branches-v1"];
+      const proofCaps = ["settings-branch-proof-v1"];
+      const upgraded = [...bound, ...proofCaps];
       await reconnect(editor);
       await caller.accountGitPat.create({
         ...(await input([a, b], gitProvider)),
@@ -479,7 +481,12 @@ describe("account Git PAT administration", () => {
       const signal = vi.spyOn(userSignals, "publishProjectChanged");
       try {
         send.mockClear();
-        await expect(api.updateBranch(edit)).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+        for (const partial of [editor, bound, proofCaps]) {
+          await reconnect(partial);
+          await expect(api.updateBranch(edit)).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+          });
+        }
         expect(send).not.toHaveBeenCalled();
         await reconnect(upgraded);
         const outsider = await otherActor();
@@ -499,9 +506,9 @@ describe("account Git PAT administration", () => {
           op: { type: "checkBranch", expectedRepositoryId: "43", branch: "only/on-a" },
         });
         expect(call[7]).toBe("settings-branch-proof-v1");
-        // Even if an editor-only peer reconnects, neither the direct nor the relay owner can send this command.
-        await reconnect(editor);
-        const capabilities = [...editor, call[7] ?? ""];
+        // Branch lookup support alone cannot authorize a settings proof on reconnect.
+        await reconnect(bound);
+        const capabilities = [...bound, call[7] ?? ""];
         for (const dispatch of [sendCommandWithAck, sendCommandWithAckLocal]) {
           await expect(
             dispatch(runtimeId, wireEnvelopeOf(call), 1000, capabilities),
@@ -559,7 +566,7 @@ describe("account Git PAT administration", () => {
     const runtimeId = await connect();
     await connectTestRuntime(db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, [
-        "repository-editor-reads-v1",
+        "repository-bound-branches-v1",
         "settings-branch-proof-v1",
       ]),
     });

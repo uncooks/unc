@@ -99,8 +99,23 @@ pub async fn write_spawn_snapshot(artifacts_dir: Option<&Path>, snapshot: SpawnS
 }
 
 async fn write_file(path: &Path, bytes: &[u8]) {
-    if let Err(e) = tokio::fs::write(path, bytes).await {
-        tracing::warn!(path = %path.display(), "spawn snapshot: write: {e}");
+    let output = path.to_owned();
+    let bytes = bytes.to_owned();
+    let result = crate::blocking::run_blocking(move || {
+        let root = crate::safe_remove::PinnedRoot::admit(
+            output.parent().expect("snapshot file has a parent"),
+            false,
+        )?;
+        root.write_regular_atomic(
+            Path::new(output.file_name().expect("snapshot file name")),
+            &bytes,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(path = %path.display(), "spawn snapshot: write: {error}"),
+        Err(error) => tracing::warn!(path = %path.display(), "spawn snapshot task: {error}"),
     }
 }
 

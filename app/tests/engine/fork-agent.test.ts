@@ -18,6 +18,7 @@ import {
 } from "@/server/engine/fork-spawn-reissue";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { RawData } from "ws";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
 import { seedProjectGitToken } from "../helpers/secrets";
@@ -79,8 +80,8 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
-import { buildMcpSession } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
+import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
@@ -99,17 +100,43 @@ vi.mock("@/server/engine/user-signals", { spy: true });
 const publishMock = vi.mocked(publishCommittedTaskMutationWithoutPreImage);
 
 afterEach(() => {
+  vi.restoreAllMocks();
   setGitCredentialResolverForTests(null);
 });
 
 type RuntimeCommand = z.infer<typeof controlPlaneToRuntimeMessageSchema>["command"];
 type SpawnAgentCommand = Extract<RuntimeCommand, { type: "SpawnAgent" }>;
 
+async function scaffoldForkTask(db: AppDb, opts: ScaffoldOpts) {
+  const fixture = await scaffoldTask(db, opts);
+  await seedVerifiedGitTaskAgents(db, fixture);
+  return fixture;
+}
+
 beforeEach(() => {
   process.env.VITEST = "true";
   resetRuntimeConnectionsForTests();
   publishMock.mockClear();
   publishMock.mockResolvedValue(undefined);
+  // The fake supervisor handles the real spawn/capture protocol, not forge reads.
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
+    this: RuntimeGitProvider,
+  ) {
+    const { repoUrl } = this.repository;
+    if (repoUrl === FIXTURE_GIT_ROUTE.repoUrl)
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      });
+    if (repoUrl === "https://github.com/target/fork-advisory")
+      return Promise.resolve({
+        gitProvider: "github",
+        defaultBranch: "target-main",
+        repoId: "124",
+      });
+    throw new Error("Unexpected repository in fork fixture");
+  });
 });
 
 function wsRawToUtf8(raw: RawData): string {
@@ -465,7 +492,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -506,6 +533,7 @@ describe("fork_agent coordinator tool", () => {
         repoUrl: "https://github.com/target/fork-advisory",
         defaultBranch: "target-main",
         gitProvider: "github",
+        forgeRepoId: "124",
       });
       await seedProjectGitToken(db, {
         accountId: scaffold.accountId,
@@ -756,7 +784,7 @@ describe("fork_agent coordinator tool", () => {
           accountId,
         });
 
-        const scaffold = await scaffoldTask(db, {
+        const scaffold = await scaffoldForkTask(db, {
           withWorker: true,
           workerState: "idle",
           withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -914,7 +942,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1029,7 +1057,7 @@ describe("fork_agent coordinator tool", () => {
         accountId,
       });
 
-      const scaffold = await scaffoldTask(db, {
+      const scaffold = await scaffoldForkTask(db, {
         withWorker: true,
         workerState: "idle",
         withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1137,7 +1165,7 @@ describe("fork_agent spawn settlement", () => {
     const { runtimeId, apiKey } = await createTestRuntime(db, {
       accountId: ulid(),
     });
-    const scaffold = await scaffoldTask(db, {
+    const scaffold = await scaffoldForkTask(db, {
       withWorker: true,
       workerState: "idle",
       withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
@@ -1573,7 +1601,12 @@ describe("fork_agent spawn settlement", () => {
         n: 3,
         assignments: ["assign1", "assign2", "assign3"],
       });
-      const third = await thirdSpawn.promise;
+      const third = await Promise.race([
+        thirdSpawn.promise,
+        forking.then(() => {
+          throw new Error("Forking settled before sending the third SpawnAgent");
+        }),
+      ]);
       const fork3Id = Number(third.agentId);
       const attemptOf = async () => {
         const [attempt] = await db
@@ -2047,6 +2080,8 @@ describe("fork_agent spawn settlement", () => {
           roleId: scaffold.workerRoleId,
           state: "unknown",
           agentConfig: src.agentConfig,
+          executionProjectId: src.executionProjectId,
+          executionRepo: src.executionRepo,
           worktreePath: "",
           branchName: "",
           wireName: "dev_9",

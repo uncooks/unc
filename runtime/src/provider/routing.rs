@@ -1077,7 +1077,7 @@ async fn remove(t: &Transport, target: ForgeCommentTarget, path: &str) -> Result
     reply.check().map_err(|e| t.uncertain(e))?;
     Ok(json!({"status":"deleted"}))
 }
-pub(super) fn sha(value: &Value) -> Result<String> {
+fn sha(value: &Value) -> Result<String> {
     let value = value
         .as_str()
         .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit()))

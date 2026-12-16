@@ -1,3 +1,7 @@
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
 import { taskRepositoryMode } from "@/server/git/task-repository";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { preferredValidationEffort } from "@/server/engine/preferred-validation-effort";
@@ -264,27 +268,27 @@ export function registerManagerTools(
     { description: "Project and repository summary (no secrets)", inputSchema: {} },
     async () =>
       runTool("get_project", {}, async () => {
-        // Same owning-project rule as the coordinator's copy: repo facts
-        // describe the checkout the agent is standing in. For a manager the two
-        // can never differ — the manager role cannot be scoped (`role.update`
-        // and `update_role` both refuse it) — so this shares the expression
-        // rather than carving out a special case that would rot if that ever
-        // changed.
+        // The Manager describes project defaults, not a task's checkout.
         const ownerProjectId = session.scopeProjectId ?? session.projectId;
         const rows = await db
-          .select(projectRepoSelection())
+          .select({ slug: projects.slug, description: projects.description })
           .from(projects)
-          .where(eq(projects.id, ownerProjectId))
+          .where(and(eq(projects.id, ownerProjectId), eq(projects.accountId, session.accountId)))
           .limit(1);
         const p = rows[0];
-        if (!p) throw new McpToolError("project not found");
+        const repo = (
+          await projectRepositoryMetadata(db, [ownerProjectId], mountedMetadataMode, {
+            accountId: session.accountId,
+          })
+        ).get(ownerProjectId);
+        if (!p || !repo) throw new McpToolError("project not found");
         const scoped = ownerProjectId !== session.projectId;
         return {
           id: session.projectWire,
           slug: session.projectSlug,
-          repo_url: p.repoUrl,
-          default_branch: p.defaultBranch,
-          git_provider: p.gitProvider,
+          repo_url: repo.summary.repoUrl,
+          default_branch: repo.summary.defaultBranch,
+          git_provider: repo.summary.gitProvider,
           description: p.description,
           ...(scoped ? { execution_project: p.slug, read_only: true } : {}),
         };

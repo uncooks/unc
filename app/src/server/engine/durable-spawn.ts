@@ -1,3 +1,10 @@
+import type { GitConfigInput, LinkedRepoInput } from "@/server/runtime/commands";
+import {
+  readSpawnCredentialUse,
+  renewSpawnRepoCredential,
+  restoreLinkedSpawnCredentials,
+  restoreSpawnRepoCredential,
+} from "./spawn-repository-credentials";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
 import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { spawnRepoOwner } from "./linked-repos";
@@ -278,18 +285,19 @@ export async function dispatchDurableSpawnLaunch(
       agentId: agent.id,
       runtimeId: attempt.runtimeId,
       generation: attempt.executionGeneration,
+      spawnIncarnationId: attempt.spawnIncarnationId,
       snapshot: executionTarget.snapshot,
       worktreePath: agent.worktreePath,
       authority,
     })) === "stale"
   )
     return "stale";
-  const restoreRepo = <T extends { expiresAt?: string | null }>(repo: T) => ({
+  const restoreRepo = <T extends { expiresAt?: string | null }>({ expiresAt, ...repo }: T) => ({
     ...repo,
-    expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null,
+    expiresAt: expiresAt ? new Date(expiresAt) : null,
   });
-  let gitConfig = launch.gitConfig ? restoreRepo(launch.gitConfig) : null;
-  let linkedRepos = launch.linkedRepos.map(restoreRepo);
+  let gitConfig: GitConfigInput | null = launch.gitConfig ? restoreRepo(launch.gitConfig) : null;
+  let linkedRepos: LinkedRepoInput[] = launch.linkedRepos.map(restoreRepo);
   if (gitConfig) assertSpawnGitExecution(spawnRepoOwner(gitConfig), executionTarget.snapshot);
   else if (executionTarget.snapshot.kind === "git")
     throw new Error("Durable spawn repository is missing");
@@ -304,50 +312,92 @@ export async function dispatchDurableSpawnLaunch(
       worktree: codeTargetWorktree(codeTargetLaunch, task.codeTarget.baseBranch),
     };
   }
-  if (attempt.credentialReissueRoot !== undefined) {
-    const identity = attempt.credentialReissueRepo;
-    const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
-      (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
-    );
-    const failedRepo = matches[0];
-    if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
-      throw new Error("Expired spawn repository owner is absent");
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, failedRepo.credentialProjectId));
+  const credentialUse = await readSpawnCredentialUse(db, attempt);
+  if (credentialUse) {
+    const identity = credentialUse.renewRepo;
+    const original = credentialUse.expiries;
+    const main = original.filter(({ remote }) => remote && remote.linkedBranch === undefined);
+    if (gitConfig?.remoteCredential) {
+      const entry = main[0];
+      if (
+        main.length !== 1 ||
+        !entry?.remote ||
+        (identity !== undefined && entry.remote.envelope.ct !== gitConfig.gitToken?.ct)
+      )
+        throw new Error("Durable spawn credential evidence changed");
+      const credential =
+        entry.repoUrl === identity
+          ? await renewSpawnRepoCredential(db, executionTarget, entry)
+          : restoreSpawnRepoCredential(executionTarget, entry);
+      gitConfig = {
+        ...gitConfig,
+        gitToken: credential.envelope,
+        remoteCredential: credential.witness,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+      };
+    } else if (main.length) {
+      throw new Error("Durable spawn repository credential owner changed");
+    }
     if (
-      !project ||
-      projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
-    )
-      throw new Error("Expired spawn repository changed");
-    const credential = await resolveGitCredential(db, {
-      projectId: failedRepo.credentialProjectId,
-      op: "fetch",
-      actor: null,
-      fresh: true,
-    });
+      linkedRepos.some((repo) => repo.remoteCredential) ||
+      original.some(({ remote }) => remote?.linkedBranch !== undefined)
+    ) {
+      linkedRepos = await restoreLinkedSpawnCredentials(
+        db,
+        task.projectId,
+        linkedRepos,
+        original,
+        identity,
+      );
+    }
+    if (
+      identity !== undefined &&
+      !original.some((entry) => entry.repoUrl === identity && entry.remote)
+    ) {
+      const matches = [...(gitConfig ? [gitConfig] : []), ...linkedRepos].filter(
+        (repo) => credentialRepoIdentity(repo.repoUrl) === identity,
+      );
+      const failedRepo = matches[0];
+      if (matches.length !== 1 || !failedRepo?.credentialProjectId || !failedRepo.verifiedOwner)
+        throw new Error("Expired spawn repository owner is absent");
+      const [project] = await db
+        .select(projectRepoSelection())
+        .from(projects)
+        .where(eq(projects.id, failedRepo.credentialProjectId));
+      if (
+        !project ||
+        projectGitRoute(project, failedRepo.verifiedOwner)?.repoUrl !== failedRepo.repoUrl
+      )
+        throw new Error("Expired spawn repository changed");
+      const credential = await resolveGitCredential(db, {
+        projectId: failedRepo.credentialProjectId,
+        op: "fetch",
+        actor: null,
+        fresh: true,
+      });
 
-    await verifyGitTransportOwner(db, {
-      accountId: project.accountId,
-      provider: failedRepo.verifiedOwner.provider,
-      repoUrl: failedRepo.repoUrl,
-      forgeRepoId: failedRepo.verifiedOwner.repositoryId,
-      credential,
-    });
+      await verifyGitTransportOwner(db, {
+        accountId: project.accountId,
+        provider: failedRepo.verifiedOwner.provider,
+        repoUrl: failedRepo.repoUrl,
+        forgeRepoId: failedRepo.verifiedOwner.repositoryId,
+        credential,
+      });
 
-    const replace = <T extends { repoUrl: string }>(repo: T): T =>
-      credentialRepoIdentity(repo.repoUrl) === identity
-        ? {
-            ...repo,
-            gitToken: credential.envelope,
-            authScheme: credential.authScheme,
-            coverageFence: credential.coverageFence,
-            expiresAt: credential.expiresAt,
-          }
-        : repo;
-    gitConfig = gitConfig ? replace(gitConfig) : null;
-    linkedRepos = linkedRepos.map(replace);
+      const replace = <T extends { repoUrl: string }>(repo: T): T =>
+        credentialRepoIdentity(repo.repoUrl) === identity
+          ? {
+              ...repo,
+              gitToken: credential.envelope,
+              authScheme: credential.authScheme,
+              coverageFence: credential.coverageFence,
+              expiresAt: credential.expiresAt,
+            }
+          : repo;
+      gitConfig = gitConfig ? replace(gitConfig) : null;
+      linkedRepos = linkedRepos.map(replace);
+    }
   }
   const mcpSessionToken = await signMcpJwt(
     {
@@ -372,6 +422,7 @@ export async function dispatchDurableSpawnLaunch(
     gitConfig,
     codeTargetLaunch,
     linkedRepos,
+    requireCurrentLinkedSlug: attempt.firstStart === true && credentialUse === null,
     autoResumeOnQuota: attempt.autoResumeOnQuota ?? false,
     authority,
     spawnAttempt: attempt,

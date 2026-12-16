@@ -15,6 +15,115 @@ pub(super) fn verified_binding(
     }
 }
 
+pub(super) fn repo_fingerprint(endpoint_key: &str, owner: &repo::RepoOwner) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(serde_json::to_vec(&(endpoint_key, owner)).expect("serializable store owner"))
+        .into()
+}
+
+pub(super) fn binding_fingerprint(binding: &repo::RepoBinding) -> [u8; 32] {
+    repo_fingerprint(binding.endpoint_key(), binding.owner())
+}
+
+pub(super) fn check_repo_fingerprint(binding: &repo::RepoBinding, proof: [u8; 32]) -> Result<()> {
+    if binding_fingerprint(binding) == proof {
+        Ok(())
+    } else {
+        Err(RuntimeError::Other(
+            "RemoveWorktree repository ownership mismatch".into(),
+        ))
+    }
+}
+
+fn proof_matches(
+    proof: &repo::PartialUnlinkProof,
+    key: &CleanupExecutionKey,
+    workspace: Option<(u64, u64)>,
+) -> bool {
+    proof.agent_id == key.agent_id.0
+        && Some(proof.execution_generation) == key.execution_generation
+        && Some(proof.spawn_incarnation_id) == key.spawn_incarnation_id
+        && workspace.is_none_or(|inode| proof.workspace_identity == inode)
+}
+
+/// A partial unlink proof survives loss of a reciprocal registration and
+/// does not depend on whatever store now occupies the bucket.
+pub(super) fn retained_cleanup_repo(
+    roots: &CleanupRoots,
+    path: &Path,
+    key: &CleanupExecutionKey,
+    workspace: Option<(u64, u64)>,
+) -> Result<Option<[u8; 32]>> {
+    let Some(proof) = roots.repo_store.partial_unlink_proof(path)? else {
+        return Ok(None);
+    };
+    if !proof_matches(&proof, key, workspace) {
+        return Err(RuntimeError::Other(
+            "RemoveWorktree pre-unlink owner mismatch".into(),
+        ));
+    }
+    Ok(Some(repo_fingerprint(
+        &proof.store.endpoint_key,
+        &proof.store.owner,
+    )))
+}
+
+/// Prove the physical checkout before admitting qualified cleanup. Under its
+/// bucket lock and workspace claim, preserve reciprocal registration evidence
+/// across the interval between fsyncing the cleanup journal and unlinking.
+pub(super) fn prepare_qualified_removal(
+    roots: &CleanupRoots,
+    relative: &Path,
+    binding: &repo::RepoBinding,
+    key: Option<&CleanupExecutionKey>,
+    workspace: (u64, u64),
+) -> Result<[u8; 32]> {
+    let store = &roots.repo_store;
+    let bucket = bucket(relative)?;
+    let path = roots.worktrees.path().join(relative);
+    if store.root().directory_identity(Path::new("worktrees"))? != Some(roots.worktrees.identity()?)
+        || roots.worktrees.directory_identity(relative)? != Some(workspace)
+    {
+        return Err(RuntimeError::Other(
+            "RemoveWorktree workspace identity changed".into(),
+        ));
+    }
+    let resolved = store
+        .lookup(binding)?
+        .filter(|r| r.bucket() == bucket)
+        .ok_or_else(|| {
+            RuntimeError::Other("RemoveWorktree repository ownership mismatch".into())
+        })?;
+    let fingerprint = repo_fingerprint(&resolved.marker().endpoint_key, &resolved.marker().owner);
+    if let Some(proof) = store.partial_unlink_proof(&path)? {
+        if key.is_none_or(|key| !proof_matches(&proof, key, Some(workspace))) {
+            return Err(RuntimeError::Other(
+                "RemoveWorktree pre-unlink owner mismatch".into(),
+            ));
+        }
+        store
+            .resume_partial_unlink(&resolved, &proof)?
+            .ok_or_else(|| {
+                RuntimeError::Other("RemoveWorktree workspace identity changed".into())
+            })?;
+    } else if let Some((key, generation, incarnation)) =
+        key.and_then(|k| Some((k, k.execution_generation?, k.spawn_incarnation_id?)))
+    {
+        let proof =
+            store.record_pre_unlink(&resolved, &path, &key.agent_id.0, generation, incarnation)?;
+        if proof.workspace_identity != workspace {
+            return Err(RuntimeError::Other(
+                "RemoveWorktree workspace identity changed".into(),
+            ));
+        }
+    } else if store.verify_workspace(&resolved, &path)?.identity()? != workspace {
+        return Err(RuntimeError::Other(
+            "RemoveWorktree workspace identity changed".into(),
+        ));
+    }
+    Ok(fingerprint)
+}
+
 pub(super) fn bucket(relative: &Path) -> Result<&str> {
     use std::path::Component::Normal;
     let [Normal(bucket), Normal(agent)] = relative.components().collect::<Vec<_>>()[..] else {

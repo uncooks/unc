@@ -23,7 +23,18 @@ import {
   validations,
   workflows,
 } from "@/server/db/schema";
-import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  ExecutionRepoUnavailableError,
+  resolveStoredReadOnlyExecutionTarget,
+} from "@/server/engine/agent-execution-repo";
+import {
+  pinnedRepositoryMatchesSnapshot,
+  readPinnedRepositoryReadiness,
+  readTaskExecutionRepository,
+  TaskRepositoryExecutionHeld,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
 import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
 import { RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { recordRetryContinueTranscript } from "@/server/engine/recovery-continue";
@@ -108,6 +119,42 @@ export interface ScheduledDispatchConfiguration {
   workflow: typeof workflows.$inferSelect;
   coordinatorRole: typeof roles.$inferSelect;
   project: typeof projects.$inferSelect;
+}
+
+/** Recheck the retained checkout before a scheduled retry claims a new generation. */
+async function retryCheckoutEntitled(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  snapshot: typeof agents.$inferSelect.executionRepo,
+) {
+  try {
+    const repository = await readTaskExecutionRepository(tx, task);
+    if (
+      repository.kind === "pinned" &&
+      !(await readPinnedRepositoryReadiness(tx, repository))?.ready
+    )
+      return false;
+    if (snapshot?.readOnly) {
+      const target = await resolveStoredReadOnlyExecutionTarget(tx, task.projectId, snapshot);
+      return (
+        !target.pinnedRepository ||
+        (await readPinnedRepositoryReadiness(tx, target.pinnedRepository))?.ready === true
+      );
+    }
+    return (
+      repository.kind !== "pinned" ||
+      (snapshot !== null && pinnedRepositoryMatchesSnapshot(repository, snapshot))
+    );
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only typed checkout refusals become a hold; SQL errors escape.
+  } catch (error) {
+    if (
+      error instanceof TaskRepositoryExecutionHeld ||
+      error instanceof TaskRepositoryUnavailable ||
+      error instanceof ExecutionRepoUnavailableError
+    )
+      return false;
+    throw error;
+  }
 }
 
 /** Advisory immutable launch snapshots; canonical first start owns locked admission. */
@@ -591,6 +638,7 @@ export async function resumeRetryParkedAgent(
           };
         }
         if (stateRow.rolloverActive) return reject();
+        if (!(await retryCheckoutEntitled(tx, task, lockedAgent.executionRepo))) return reject();
         if (!isRetryEnabled(lockedAgent, quotaPolicy.autoResumeOnQuota)) return reject();
         if (!(await lockRuntimeEligibilityForTask(tx, runtime.id, selected.taskId))) {
           return reject();

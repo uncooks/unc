@@ -1,3 +1,9 @@
+import { normalizeBranchName } from "@/lib/git-ref";
+import {
+  boundBaseProvisionSource,
+  type BaseBranchProvisionPayload,
+} from "@/lib/task-state/first-start-provision";
+import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { assertBranchRules } from "@/server/git/branch-rules";
 import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
 import {
@@ -27,6 +33,7 @@ import {
 } from "@/server/runtime/presence";
 import { GitProviderError } from "@/server/git/errors";
 import { createGitProviderForProject } from "@/server/git/provider";
+import type { SelectedBranchProvider } from "@/server/git/remote-credentials";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
@@ -145,6 +152,46 @@ export async function ensureBaseBranchAvailable(
     throw new GitProviderError(`Branch "${branch}" does not exist on origin`, 404);
   }
   await gitProvider.pushBranch({ branchName: branch, baseShaOrRef: repo.defaultBranch });
+}
+
+/** Check the exact writable branch before branch existence or creation. */
+async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, branch: string) {
+  const normalized = normalizeBranchName(branch);
+  if (!normalized.ok || normalized.value !== branch)
+    throw new GitProviderError("Invalid base branch.");
+  const { assertSelectedRemoteBranchRules } = await import("@/server/git/remote-branch-rules");
+  await assertSelectedRemoteBranchRules(db, target, branch);
+  return target.provider.checkBranch(branch);
+}
+
+export async function checkSelectedBaseBranch(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  opts?: { branch?: string },
+): Promise<{ exists: boolean }> {
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  return checkSelectedBranch(
+    db,
+    await createSelectedBranchProvider(db, selected),
+    opts?.branch ?? selected.baseBranch,
+  );
+}
+
+/** Retry by lookup, never by blindly replaying the potentially accepted creation. */
+export async function ensureSelectedBaseBranchAvailable(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  recipe: BaseBranchProvisionPayload,
+) {
+  if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
+    throw new GitProviderError("Base branch provisioning authority is missing.");
+  const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  const target = await createSelectedBranchProvider(db, selected, recipe);
+  if ((await checkSelectedBranch(db, target, recipe.branch)).exists) return;
+  await target.provider.pushBranch({
+    branchName: recipe.branch,
+    baseShaOrRef: boundBaseProvisionSource(recipe),
+  });
 }
 
 /**
@@ -810,7 +857,7 @@ export async function selectRuntimeForProviderOp(
     accountId: string;
     taskId?: string;
     requiredCapability?: string;
-    additionalRequiredCapability?: string;
+    requiredCapabilities?: readonly string[];
   },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
@@ -818,8 +865,10 @@ export async function selectRuntimeForProviderOp(
   const candidates = connected.filter(
     (runtime) =>
       (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
-      (!opts.additionalRequiredCapability ||
-        runtimeHasCapability(runtime.id, opts.additionalRequiredCapability)) &&
+      (opts.requiredCapabilities?.every((capability) =>
+        runtimeHasCapability(runtime.id, capability),
+      ) ??
+        true) &&
       ready.some(
         (session) =>
           session.runtimeId === runtime.id &&

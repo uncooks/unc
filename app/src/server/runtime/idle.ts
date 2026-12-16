@@ -5,6 +5,7 @@ import { withoutJit } from "@/server/db/jit";
 import { compiledSql, type SqlArgs } from "@/server/db/compiled-sql";
 import { compiledClockArg } from "@/server/db/clock-arg";
 import { ACTIVE_GIT_PUSH_STATES } from "@/server/engine/git-push-requests";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { runtimeDueWorkArmsSql } from "@/server/scheduler/due-work-jobs";
 import { effectRoutingSql } from "@/server/task-state/effects/lanes";
 import {
@@ -49,7 +50,7 @@ const hasDueWorkStatement = compiledSql(
   (variant: "statement" | "bound", args: SqlArgs<{ runtimeId: string; now: Date }>) =>
     sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${args.runtimeId}
         AND ${runtimeHasDueWorkSql(args.runtimeId, variant === "bound" ? compiledClockArg(args.now) : undefined)} LIMIT 1`,
-  (variant) => variant,
+  (variant) => `${variant}:${String(taskRepositoryExecutionEnabled())}`,
 );
 
 /**
@@ -81,7 +82,7 @@ const pollScreen = compiledSql(
       args.runtimeId,
       variant === "wake" ? undefined : compiledClockArg(args.now),
     ),
-  (variant) => variant,
+  (variant) => `${variant}:${String(taskRepositoryExecutionEnabled())}`,
 );
 
 export async function hasRuntimeDueWork(
@@ -154,7 +155,7 @@ const quietStatement = compiledSql(
   "isRuntimeQuiet",
   (_variant: null, args: SqlArgs<{ runtimeId: string; now: Date }>) =>
     sql`SELECT ${runtimeQuietSql(args.runtimeId, compiledClockArg(args.now))} AS "quiet"`,
-  () => "",
+  () => String(taskRepositoryExecutionEnabled()),
 );
 
 export async function isRuntimeQuiet(

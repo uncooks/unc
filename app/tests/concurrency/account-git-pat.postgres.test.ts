@@ -4021,7 +4021,7 @@ describePostgres("account Git PAT authority races", () => {
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, [
-        "repository-editor-reads-v1",
+        "repository-bound-branches-v1",
         "settings-branch-proof-v1",
       ]),
     });

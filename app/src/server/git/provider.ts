@@ -1,4 +1,5 @@
 import { lockBranchTarget } from "./remote-settings-lock";
+import { remoteAnchorSchema } from "./remote-credential-contract";
 import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import {
   setupActorSchema,
@@ -6,6 +7,13 @@ import {
   lockRemoteSetupDispatch,
   type SetupActor,
 } from "./setup-actor";
+import { TRPCError } from "@trpc/server";
+import {
+  baseBranchProvisionPayloadSchema,
+  boundBaseProvisionSource,
+  type BaseBranchProvisionPayload,
+} from "@/lib/task-state/first-start-provision";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
   withUnsentDispatchContention,
@@ -65,18 +73,13 @@ import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-erro
 import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
 import { WebhookRegistrationChangedError } from "@/server/git/errors";
-import {
-  remoteAnchorSchema,
-  lockRemoteCoverage,
-  finishRemoteFence,
-  type RemoteAnchor,
-} from "./remote-connection";
+import { lockRemoteCoverage, finishRemoteFence, type RemoteAnchor } from "./remote-connection";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { accountKeys } from "@/server/db/schema";
 import {
   providerOperationSchema,
-  repositoryHookCapability,
-  repositoryReadCapability,
+  providerOperationCapability,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
   assertWebhookRegistrationFence,
@@ -92,6 +95,9 @@ import {
   resultMemberMergeCommands,
   integrationOutbox,
   projectHookCleanups,
+  tasks,
+  taskStates,
+  taskEffects,
 } from "@/server/db/schema";
 import type { SourceRepositoryIdentity } from "@/server/db/json-types";
 import {
@@ -132,6 +138,7 @@ import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/co
 import {
   authorityForRuntime,
   localReadySessions,
+  localRuntimePresence,
   CommandAckLostError,
   CommandNotDispatchedError,
   CommandPayloadTooLargeError,
@@ -172,6 +179,7 @@ export interface HookCleanupLeaseOwner {
 }
 interface ProviderSnapshot {
   remote?: RemoteAnchor;
+  baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
   setupActor?: SetupActor;
   frozenForgeAuthority?: ForgeFrozenAuthority;
   webhookFence?: WebhookRegistrationFence;
@@ -366,7 +374,9 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         (this.snapshot.projectId ?? null) !== remote.projectId
       )
         throw new CoverageChangedError();
-      checkRemoteOperation(remote, op, this.snapshot.setupActor);
+      if (this.snapshot.baseProvision)
+        checkBaseProvisionOperation(remote, this.snapshot.baseProvision.recipe, op);
+      else checkRemoteOperation(remote, op, this.snapshot.setupActor);
     }
     const witness = createSendWitness();
     return withUnsentDispatchContention(
@@ -425,15 +435,18 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         : leaseSignal;
     }
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
+    const operationCapability = providerOperationCapability(op);
+    const requiredCapabilities = this.snapshot.baseProvision
+      ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
+      : this.snapshot.setupActor?.branchEdit
+        ? ["settings-branch-proof-v1"]
+        : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
-      const additionalRequiredCapability = this.snapshot.setupActor?.branchEdit
-        ? "settings-branch-proof-v1"
-        : undefined;
       const runtime = await selectRuntimeForProviderOp(this.db, {
-        additionalRequiredCapability,
         ...this.snapshot,
-        requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
+        requiredCapability: operationCapability,
+        requiredCapabilities,
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -479,24 +492,40 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const context = { db: this.db as AppDb, authority };
         const common = { runtime: { id: runtime.id }, op, deadlineAt, nonWaiting } as const;
         const remote = this.snapshot.remote;
-        if (remote && options.dispatchLease) throw new CoverageChangedError();
-        const fence = remote
-          ? remoteDispatchPolicy.fence(context, {
-              ...common,
-              anchor: remote,
-              setupActor: this.snapshot.setupActor,
-              historicalRead: options.historicalRead,
-              kid: credential.envelope.kid,
-              expiresAt: credential.expiresAt?.getTime() ?? null,
-            })
-          : providerDispatchPolicy.fence(context, {
-              ...common,
-              snapshot: this.snapshot,
-              coverageFence: credential.coverageFence,
-              dispatchLease: options.dispatchLease,
-              readOnly: options.readOnly,
-              callBudgetMs: deadlineMs,
-            });
+        const provision = this.snapshot.baseProvision;
+        if (
+          remote &&
+          (!!options.dispatchLease !== !!provision || (provision && this.snapshot.setupActor))
+        )
+          throw new CoverageChangedError();
+        const fence =
+          remote && provision && options.dispatchLease
+            ? remoteProvisionDispatchPolicy.fence(context, {
+                ...common,
+                ...provision,
+                anchor: remote,
+                kid: credential.envelope.kid,
+                expiresAt: credential.expiresAt?.getTime() ?? null,
+                lease: options.dispatchLease,
+                callBudgetMs: deadlineMs,
+              })
+            : remote
+              ? remoteDispatchPolicy.fence(context, {
+                  ...common,
+                  anchor: remote,
+                  setupActor: this.snapshot.setupActor,
+                  historicalRead: options.historicalRead,
+                  kid: credential.envelope.kid,
+                  expiresAt: credential.expiresAt?.getTime() ?? null,
+                })
+              : providerDispatchPolicy.fence(context, {
+                  ...common,
+                  snapshot: this.snapshot,
+                  coverageFence: credential.coverageFence,
+                  dispatchLease: options.dispatchLease,
+                  readOnly: options.readOnly,
+                  callBudgetMs: deadlineMs,
+                });
         // The bridge can return a relayed post-send error. Only the socket owner
         // can certify no-send once command dispatch is invoked.
         witness.sendStarted = true;
@@ -525,7 +554,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
-          additionalRequiredCapability,
+          requiredCapabilities?.find((capability) => capability !== operationCapability),
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -599,6 +628,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             attempt === 0 &&
             credential.expiresAt !== null &&
             (!this.snapshot.remote || credential.principal === "github_app") &&
+            (!this.snapshot.baseProvision || op.type !== "pushBranch") &&
             (error.class === "unauthorized" ||
               (error.class === "merge_refused" && error.httpStatus === 401))
           )
@@ -760,7 +790,16 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   pushBranch(input: Types.PushBranchInput) {
-    return this.run({ type: "pushBranch", ...input }, providerOpResultSchemas.pushBranch);
+    return this.run(
+      {
+        type: "pushBranch",
+        ...input,
+        ...(this.snapshot.baseProvision
+          ? { expectedRepositoryId: this.expectedRepositoryId() }
+          : {}),
+      },
+      providerOpResultSchemas.pushBranch,
+    );
   }
   createPullRequest(
     input: Types.CreatePullRequestInput,
@@ -1790,9 +1829,9 @@ function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor
         return;
     }
   } else if (
-    (op.type === "checkBranch" ||
+    (op.type === "checkUserPushAccess" ||
+      op.type === "checkBranch" ||
       op.type === "listRepoFiles" ||
-      op.type === "checkUserPushAccess" ||
       op.type === "branch_rules" ||
       op.type === "getPullRequest" ||
       op.type === "findPullRequests") &&
@@ -1859,7 +1898,14 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 ? op.expectedRepositoryId
                 : undefined,
               "read",
-              setupActor?.recovery?.version,
+              {
+                branchIndependent:
+                  (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                  (anchor.remoteId !== null && op.type === "branch_rules")
+                    ? true
+                    : undefined,
+                expectedRecoveryVersion: setupActor?.recovery?.version,
+              },
             );
             if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
               throw new CoverageChangedError();
@@ -1871,6 +1917,172 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         ),
       dispatch,
       historicalRead ? true : nonWaiting,
+    );
+  },
+);
+
+function checkBaseProvisionOperation(
+  anchor: RemoteAnchor,
+  recipe: BaseBranchProvisionPayload,
+  op: ProviderOperation,
+) {
+  const bound = recipe.bound;
+  const owner = bound?.repositoryOwner;
+  if (
+    !bound ||
+    !owner ||
+    !anchor.remoteId ||
+    anchor.purpose !== "automation" ||
+    anchor.remoteId !== bound.remoteId ||
+    anchor.repoUrl !== recipe.repoUrl ||
+    anchor.provider !== owner.provider ||
+    anchor.forgeRepoId !== owner.repositoryId ||
+    anchor.projectId !== recipe.projectId ||
+    (op.type !== "checkBranch" && op.type !== "pushBranch" && op.type !== "branch_rules") ||
+    op.expectedRepositoryId !== owner.repositoryId ||
+    (op.type === "pushBranch"
+      ? op.branchName !== recipe.branch || op.baseShaOrRef !== boundBaseProvisionSource(recipe)
+      : op.branch !== recipe.branch)
+  )
+    throw new CoverageChangedError();
+}
+
+/** The physical sender validates the exact effect recipe and automation grant together. */
+const remoteProvisionDispatchPolicy = defineDispatchPolicy(
+  "git-remote-base-provision-v1",
+  z.strictObject({
+    runtime: z.strictObject({ id: z.string() }),
+    anchor: z.lazy(() => remoteAnchorSchema),
+    kid: z.string(),
+    expiresAt: z.number().nullable(),
+    op: providerOperationSchema,
+    taskId: z.string(),
+    recipe: baseBranchProvisionPayloadSchema,
+    lease: providerDispatchLeaseSchema,
+    callBudgetMs: z.number().int().positive(),
+    deadlineAt: z.number(),
+    nonWaiting: z.literal(true).optional(),
+  }),
+  async (
+    { db, authority },
+    {
+      runtime,
+      anchor,
+      kid,
+      expiresAt,
+      op,
+      taskId,
+      recipe,
+      lease,
+      callBudgetMs,
+      deadlineAt,
+      nonWaiting,
+    },
+    dispatch,
+  ) => {
+    if (!dispatch) return;
+    checkBaseProvisionOperation(anchor, recipe, op);
+    if (
+      runtime.id !== authority.runtimeId ||
+      lease.owner.kind !== "effect" ||
+      (anchor.slot && anchor.slot.kid !== kid)
+    )
+      throw new CoverageChangedError();
+    const effectId = lease.owner.id;
+    const { assertSelectedBaseProvisionRecipe } =
+      await import("@/server/task-state/goal-base-provision-intent");
+    return withUnsentDispatchContentionRetry(
+      "base branch provision dispatch",
+      (send) =>
+        withLockSite("base branch provision dispatch", () =>
+          db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, anchor.accountId, {
+              sessionGate: async () => {
+                await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
+                await authority.assertHeld(tx);
+              },
+            });
+            await assertProviderRuntime(tx, runtime, anchor.accountId);
+            const projectId = recipe.projectId;
+            // Project and remote before task and effect, the same prefix as setup saves.
+            await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
+            await assertNormalProviderDispatch(tx, anchor.accountId, projectId);
+            const [task] = await tx
+              .select()
+              .from(tasks)
+              .where(and(eq(tasks.id, taskId), eq(tasks.projectId, projectId)))
+              .for(TASK_ROW_LOCK, { noWait: true })
+              .limit(1);
+            if (!task) throw new CoverageChangedError();
+            try {
+              await assertSelectedBaseProvisionRecipe(tx, task, recipe);
+            } catch (error) {
+              if (error instanceof TRPCError) throw new CoverageChangedError();
+              throw error;
+            }
+            const attempt = await assertProviderDispatchLease(tx, lease, {
+              accountId: anchor.accountId,
+              projectId,
+            });
+            const [effect] = await tx
+              .select({ payload: taskEffects.payload })
+              .from(taskEffects)
+              .innerJoin(
+                taskStates,
+                and(
+                  eq(taskStates.taskId, taskEffects.taskId),
+                  eq(taskStates.cycle, taskEffects.originCycle),
+                ),
+              )
+              .where(
+                and(
+                  eq(taskEffects.id, effectId),
+                  eq(taskEffects.taskId, taskId),
+                  eq(taskEffects.effectKind, "base_branch_provision"),
+                  eq(taskEffects.target, recipe.branch),
+                ),
+              )
+              .limit(1);
+            if (!effect || !isDeepStrictEqual(effect.payload, recipe))
+              throw new CoverageChangedError();
+            if (attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
+              throw new ProviderDispatchLeaseExpired();
+            const [key] = await tx
+              .select({
+                status: accountKeys.status,
+                retireRequestedAt: accountKeys.retireRequestedAt,
+                now: sql<number>`extract(epoch from clock_timestamp()) * 1000`.mapWith(Number),
+              })
+              .from(accountKeys)
+              .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)))
+              .limit(1);
+            if (
+              !key ||
+              key.status === "retired" ||
+              key.retireRequestedAt ||
+              (expiresAt !== null && key.now >= expiresAt)
+            )
+              throw new CoverageChangedError();
+            if (Date.now() >= deadlineAt)
+              throw unsentProviderDeadline("Repository operation deadline elapsed");
+            const session = localRuntimePresence().find(
+              (candidate) =>
+                candidate.runtimeId === runtime.id &&
+                candidate.connectionId === authority.connectionId &&
+                candidate.activeConnectionSeq === authority.activeConnectionSeq,
+            );
+            if (
+              !session?.ready ||
+              !REPOSITORY_BOUND_PROVISION_CAPABILITIES.every((capability) =>
+                session.capabilities.includes(capability),
+              )
+            )
+              throw new RuntimeRequiredError(undefined, { mutationUnsent: true });
+            send?.();
+          }),
+        ),
+      dispatch,
+      nonWaiting,
     );
   },
 );
