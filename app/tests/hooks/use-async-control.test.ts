@@ -696,7 +696,12 @@ interface FieldProps {
   ref?: { current: { blur: () => void } | null };
   onSave?: () => void;
   onChange?: (event: { target: { value: string } }) => void;
-  onKeyDown?: (event: { key: string; preventDefault: () => void }) => void;
+  onKeyDown?: (event: {
+    key: string;
+    preventDefault: () => void;
+    stopPropagation?: () => void;
+  }) => void;
+  onBlur?: (event: { relatedTarget: { blur: () => void } | null }) => void;
 }
 
 const placeholder = "Repository alias";
@@ -805,6 +810,43 @@ describe("InlineEdit", () => {
     expect(view()).toMatchObject({ value: "B", state: "saved", dirty: false });
     q.readAt(0).resolve({ value: "B" });
     await tick();
+  });
+
+  it("reports a draft from the first edit until it saves or is discarded, however focus moves", async () => {
+    const save = vi
+      .fn<(value: string) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("write refused"))
+      .mockResolvedValueOnce(undefined);
+    const onDraftChange = vi.fn();
+    const view = () => inlineView({ placeholder, value: "A", save, confirm: done, onDraftChange });
+    view();
+    expect(onDraftChange.mock.calls).toEqual([[false]]);
+    view().type("B");
+    view().type("BC");
+    expect(onDraftChange.mock.calls).toEqual([[false], [true]]);
+
+    // Tabbing to the Save check keeps the draft, and so does a failed save.
+    const field = view();
+    const check = { blur: vi.fn() };
+    must(field.check?.ref, "save check ref").current = check;
+    field.input.onBlur?.({ relatedTarget: check });
+    view().submit();
+    await tick();
+    expect(view()).toMatchObject({ value: "BC", state: "error", dirty: true });
+    view().input.onBlur?.({ relatedTarget: null });
+    expect(view().value).toBe("BC");
+    expect(onDraftChange.mock.calls).toEqual([[false], [true]]);
+
+    // Saving ends it; a new edit starts another, and Escape ends that one.
+    view().submit();
+    await tick();
+    expect(view()).toMatchObject({ state: "saved", dirty: false });
+    expect(save.mock.calls).toEqual([["BC"], ["BC"]]);
+    expect(onDraftChange.mock.calls).toEqual([[false], [true], [false]]);
+    view().type("D");
+    view().input.onKeyDown?.({ key: "Escape", preventDefault: vi.fn(), stopPropagation: vi.fn() });
+    view();
+    expect(onDraftChange.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
   });
 
   it.each(["Enter", "check"] as const)(

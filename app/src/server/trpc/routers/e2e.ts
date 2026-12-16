@@ -8231,6 +8231,29 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       });
       return { userId };
     }),
+  /**
+   * Publishes one real user signal frame through the production publishers, so
+   * a spec can assert what an open view refetches for exactly that frame kind.
+   */
+  publishUserSignal: protectedProcedure
+    .input(
+      z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("projectListChanged"), accountId: z.string().min(1) }),
+        z.strictObject({ kind: z.literal("projectChanged"), projectId: z.string().min(1) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled())
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      if (input.kind === "projectListChanged") {
+        await assertMemberOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        await publishProjectListChanged(ctx.db, input.accountId);
+      } else {
+        await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+        await publishProjectChanged(ctx.db, input.projectId);
+      }
+      return { published: input.kind };
+    }),
   /** A bound GitHub App installation row in one of its UI states. */
   seedGithubAppInstallation: protectedProcedure
     .input(
@@ -8241,6 +8264,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         targetType: z.enum(["User", "Organization"]),
         repositorySelection: z.enum(["all", "selected"]),
         repositories: z.array(z.string().min(1)).max(500),
+        pushReady: z.boolean().optional(),
         state: z.enum(["active", "suspended", "sync_failed", "uninstalled"]),
       }),
     )

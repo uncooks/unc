@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { readWorkflowList } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import { useAsyncControl } from "@/hooks/use-async-control";
 import { useSettingSource } from "@/hooks/use-setting-source";
@@ -405,6 +407,7 @@ function IntegrationDetailSubview({
   integrationId: string;
   projects: readonly IntegrationProjectOption[];
 }) {
+  const client = useQueryClient();
   const utils = trpc.useUtils();
   const subview = useSettingsSubview();
   const health = useServerHealth();
@@ -522,7 +525,7 @@ function IntegrationDetailSubview({
   const loadProjectOptions = async (projectId: string) => {
     const [runtimes, workflows] = await Promise.all([
       utils.runtime.listForProject.fetch({ projectId }),
-      utils.workflow.list.fetch({ projectId }),
+      readWorkflowList(utils, client, projectId),
     ]);
     return {
       runtimes: runtimes.map(({ id, name, kind, assignee }) => ({

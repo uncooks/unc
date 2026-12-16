@@ -250,7 +250,7 @@ export function ChildWorkflowsSelect({
           (role) =>
             childConfigKey(wf.id, role.id) in value && !sameConfig(roleCfg(wf, role), role.agent),
         ).length;
-  const checkedCount = pristine
+  const allowedCount = pristine
     ? workflows.length
     : new Set(
         Object.keys(value)
@@ -287,7 +287,7 @@ export function ChildWorkflowsSelect({
 
   const toggle = (wf: ChildWorkflowOption) => {
     if (isChecked(wf)) {
-      if (checkedCount <= 1) return; // never leave zero allowed
+      if (allowedCount <= 1) return; // never leave zero allowed
       const base = pristine ? materializeFull() : value;
       const next = Object.fromEntries(
         Object.entries(base).filter(([k]) => parseChildConfigKey(k)?.workflowId !== wf.id),
@@ -341,8 +341,11 @@ export function ChildWorkflowsSelect({
   const changedTotal = workflows.reduce((sum, wf) => sum + changedRoles(wf), 0);
   const selectionLabel = pristine
     ? "All workflows"
-    : `${String(checkedCount)} of ${String(workflows.length)}`;
-  const triggerLabel = triggerValue ?? selectionLabel;
+    : `${String(workflows.filter(isChecked).length)} of ${String(workflows.length)}`;
+  const triggerLabel =
+    triggerValue && !pristine && !workflows.some(isChecked)
+      ? "No allowed workflows available"
+      : (triggerValue ?? selectionLabel);
 
   const roleRow = (wf: ChildWorkflowOption, role: ResolvedRole) => {
     const key = childConfigKey(wf.id, role.id);
@@ -425,7 +428,7 @@ export function ChildWorkflowsSelect({
           <WorkflowPanelList title={`Allowed workflows${scopeLabel ? ` · ${scopeLabel}` : ""}`}>
             {workflows.map((wf) => {
               const checked = isChecked(wf);
-              const disableUncheck = checked && checkedCount <= 1;
+              const disableUncheck = checked && allowedCount <= 1;
               const changed = changedRoles(wf);
               const active = wf.id === focusedWf?.id;
               return (
@@ -529,18 +532,21 @@ export function useCollabChildProjects(projectId: string, enabled: boolean) {
  * One project's group of a collab's child-workflow policy. `value` is the
  * whole composite-key map; the control edits only the keys of this project's
  * workflows and `onChange` hands back the whole map with every other key kept.
- * Renders `fallback` while the project lists no workflows or cannot be read.
+ * Only an unrestricted group without choices renders `fallback`.
  */
 export function CollabChildWorkflowGroup({
   groupProjectId,
   value,
   onChange,
   render,
+  row = (content) => content,
   fallback = null,
 }: {
   groupProjectId: string;
   /** Shown instead while the project lists no workflows. */
   fallback?: ReactNode;
+  /** Keep the project label around the picker and its non-editable states. */
+  row?: (content: ReactNode) => ReactNode;
   value: Record<string, AgentConfig>;
   onChange: (
     next: Record<string, AgentConfig>,
@@ -553,27 +559,65 @@ export function CollabChildWorkflowGroup({
     onChange: (next: Record<string, AgentConfig>, role?: WorkerRoleEdit) => void;
   }) => ReactNode;
 }) {
-  const { data } = trpc.workflow.childConfigs.useQuery(
+  // Eligibility can hide a saved Goal, but it still belongs to this project
+  // for both normalization and the server's restricted-edit claims.
+  const membership = trpc.workflow.list.useQuery({ projectId: groupProjectId }, { retry: false });
+  const eligible = trpc.workflow.childConfigs.useQuery(
     { projectId: groupProjectId, includeGoal: true },
     { retry: false },
   );
-  const workflows = useMemo<ChildWorkflowOption[]>(() => data ?? [], [data]);
-  const ids = useMemo(() => new Set(workflows.map((wf) => wf.id)), [workflows]);
+  const retry = () =>
+    row(
+      <button
+        type="button"
+        className="btn btn-ghost"
+        onClick={() => {
+          void membership.refetch();
+          void eligible.refetch();
+        }}
+      >
+        Retry loading workflows
+      </button>,
+    );
+  if (membership.isError || eligible.isError) return retry();
+  if (!membership.data || !eligible.data)
+    return row(<span className="text-13 text-t3">Loading workflows…</span>);
+  const workflows = eligible.data;
+  const ids = new Set(
+    membership.data
+      .filter(
+        (wf) =>
+          !wf.isCollabWorkflow &&
+          !wf.isManagerWorkflow &&
+          wf.projectId === groupProjectId &&
+          !wf.deletedAt,
+      )
+      .map((wf) => wf.id),
+  );
+  if (workflows.some((wf) => !ids.has(wf.id)))
+    return membership.isFetching || eligible.isFetching
+      ? row(<span className="text-13 text-t3">Loading workflows…</span>)
+      : retry();
   const inGroup = (key: string) => {
     const workflowId = parseChildConfigKey(key)?.workflowId;
     return workflowId !== undefined && ids.has(workflowId);
   };
   const groupValue = Object.fromEntries(Object.entries(value).filter(([key]) => inGroup(key)));
-  if (workflows.length === 0) return fallback;
-  return render({
-    workflows,
-    value: groupValue,
-    onChange: (next, role) => {
-      const kept = Object.entries(value).filter(([key]) => !inGroup(key));
-      onChange({ ...Object.fromEntries(kept), ...next }, role, {
-        projectId: groupProjectId,
-        workflowIds: [...ids],
-      });
-    },
-  });
+  if (workflows.length === 0)
+    return Object.keys(groupValue).length
+      ? row(<span className="text-13 text-t3">Restricted · no allowed workflows available</span>)
+      : fallback;
+  return row(
+    render({
+      workflows,
+      value: groupValue,
+      onChange: (next, role) => {
+        const kept = Object.entries(value).filter(([key]) => !inGroup(key));
+        onChange({ ...Object.fromEntries(kept), ...next }, role, {
+          projectId: groupProjectId,
+          workflowIds: [...ids],
+        });
+      },
+    }),
+  );
 }

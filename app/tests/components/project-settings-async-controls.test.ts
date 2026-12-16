@@ -246,6 +246,18 @@ vi.mock("@/components/providers", () => {
         role: { list: query },
         task: { projectSetupSlice: query },
         directory: { listAccountIntegrations: query },
+        // Every scalar save first reads the served contract, which keeps the legacy rows.
+        remoteCutover: {
+          surfaces: { fetch: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
+        },
+        client: {
+          remoteCutover: {
+            surfaces: {
+              query: () =>
+                Promise.resolve({ remotes: false, removal: false, branchEditing: false }),
+            },
+          },
+        },
       }),
       project: {
         get: {
@@ -286,6 +298,18 @@ vi.mock("@/components/providers", () => {
           }),
         },
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
+      },
+      // The served router has no project remotes procedures: the legacy rows render.
+      remoteCutover: {
+        surfaces: {
+          _def: () => ({ path: ["remoteCutover", "surfaces"] }),
+          useQuery: () => ({
+            data: { remotes: false, removal: false, branchEditing: false },
+            isPending: false,
+            error: null,
+            refetch: vi.fn(),
+          }),
+        },
       },
       instanceAdmin: {
         privateForgeHosts: {
@@ -730,6 +754,7 @@ it("keeps a refused same-origin repository URL as a dirty draft while the baseli
 
   repo.fill(next);
   repo.submit();
+  await tick();
   expect(fake.updateRepo).toHaveBeenCalledExactlyOnceWith({ id: projectId, repoUrl: next });
   repo.assertState(next, "saving", false);
   expect(fake.subview).toBeNull();
