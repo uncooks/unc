@@ -1737,10 +1737,35 @@ fn read_state_file(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether the worktree registration `dir` provably has no checkout: it is
+/// not locked, its `gitdir` backlink is an absolute `<checkout>/.git`, and
+/// `<checkout>` does not exist. An orphan's `RemoveWorktree` unlinks the
+/// checkout and leaves such a registration. Anything less, such as a missing,
+/// relative or malformed backlink or an unreadable path, proves nothing.
+fn checkout_is_gone(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !absent(&dir.join("locked")) {
+        return false;
+    }
+    let Ok(backlink) = std::fs::read(dir.join("gitdir")) else {
+        return false;
+    };
+    let Some(backlink) = backlink.strip_suffix(b"\n") else {
+        return false;
+    };
+    let backlink = Path::new(std::ffi::OsStr::from_bytes(backlink));
+    if !backlink.is_absolute() || backlink.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return false;
+    }
+    backlink.parent().is_some_and(absent)
+}
+
 /// Branches the bare `HEAD` and every worktree registration hold: a
 /// registration's `HEAD`, the branch a rebase or bisect will return to, and
-/// the branches a rebase updates. Anything unreadable is an error, so the
-/// caller leaves the clone alone.
+/// the branches a rebase updates. A registration whose checkout is provably
+/// gone holds nothing. Anything unreadable is an error, so the caller leaves
+/// the clone alone.
 fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
     let mut holds = HashSet::new();
     hold_head(&bare.join("HEAD"), &mut holds)?;
@@ -1757,6 +1782,9 @@ fn read_branch_holds(bare: &Path) -> Result<HashSet<String>, String> {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => continue,
             Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+        if checkout_is_gone(&dir) {
+            continue;
         }
         hold_head(&dir.join("HEAD"), &mut holds)?;
         for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
@@ -1860,26 +1888,6 @@ pub fn prune_branches_chunk(
     // Reftable keeps `HEAD` files as placeholders; the hold rules read files.
     if std::fs::symlink_metadata(bare.join("reftable")).is_ok() {
         return Err(PruneSkip::Rule("reftable ref storage".into()));
-    }
-    // A registration whose checkout is gone still names a branch in its
-    // `HEAD`; a checkout unlinked without its clone (an orphan's removal)
-    // leaves one behind. `git worktree prune` drops such registrations, as
-    // every repository-scoped worktree removal does, so they stop holding
-    // their branches. Locked registrations stay. A failed prune keeps them,
-    // and they keep holding.
-    match prune_git(bare, &["worktree", "prune"], None, read_bound(budget)?) {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => tracing::warn!(
-            bare = %bare.display(),
-            status = %out.status,
-            stderr = %stderr_tail(&out.stderr),
-            "worktree registration prune failed"
-        ),
-        Err(error) => tracing::warn!(
-            bare = %bare.display(),
-            %error,
-            "worktree registration prune did not complete"
-        ),
     }
     let mut holds = read_branch_holds(bare).map_err(PruneSkip::Rule)?;
     let refs =
@@ -3029,9 +3037,6 @@ mod tests {
             repo.branch("done", &repo.base);
             let wt = repo.bare.join("worktrees/agent");
             std::fs::create_dir_all(&wt).unwrap();
-            // Locked: `git worktree prune` keeps a registration without a
-            // checkout only then.
-            std::fs::write(wt.join("locked"), "fixture\n").unwrap();
             if label != "absent HEAD" && label != "unreadable HEAD" {
                 std::fs::write(wt.join("HEAD"), format!("{}\n", repo.tip)).unwrap();
             }
@@ -3154,7 +3159,7 @@ mod tests {
     #[test]
     fn unusable_default_tracking_ref_makes_nothing_deletable() {
         type Case = (&'static str, fn(&PruneRepo));
-        let cases: [Case; 5] = [
+        let cases: [Case; 6] = [
             ("origin/HEAD aimed at a local-only branch", |repo| {
                 repo.branch("local-only", &repo.tip);
                 repo.git(&[
@@ -3192,6 +3197,16 @@ mod tests {
                     "refs/remotes/origin/HEAD",
                     "refs/remotes/origin/gone",
                 ]);
+            }),
+            // A default whose name is not UTF-8 (`é` as the byte 0xE9).
+            ("origin/HEAD aimed at a non-UTF-8 ref", |repo| {
+                let target: &[u8] = b"refs/remotes/origin/caf\xe9";
+                assert!(repo.try_git_bytes(&[b"update-ref", target, repo.base.as_bytes()]));
+                assert!(repo.try_git_bytes(&[
+                    b"symbolic-ref",
+                    b"refs/remotes/origin/HEAD",
+                    target
+                ]));
             }),
         ];
         for (label, setup) in cases {
@@ -3232,9 +3247,6 @@ mod tests {
             let wt = repo.bare.join("worktrees").join(name);
             std::fs::create_dir_all(&wt).unwrap();
             std::fs::write(wt.join("HEAD"), head).unwrap();
-            // Locked: `git worktree prune` keeps a registration without a
-            // checkout only then.
-            std::fs::write(wt.join("locked"), "fixture\n").unwrap();
             for (path, content) in files {
                 std::fs::create_dir_all(wt.join(path).parent().unwrap()).unwrap();
                 std::fs::write(wt.join(path), content).unwrap();
@@ -3302,25 +3314,36 @@ mod tests {
     }
 
     #[test]
-    fn a_registration_whose_checkout_is_gone_stops_holding_unless_locked() {
+    fn only_a_registration_whose_checkout_is_provably_gone_stops_holding() {
         let dir = tempfile::tempdir().unwrap();
         let repo = PruneRepo::init(&dir.path().join("repo.git"));
         let checkout = |name: &str| dir.path().join(format!("checkout-{name}"));
-        for name in ["orphaned", "locked", "live"] {
+        let names = ["orphaned", "locked", "live", "no-backlink", "bad-backlink"];
+        for name in names {
             repo.branch(name, &repo.base);
             repo.git(&["worktree", "add", checkout(name).to_str().unwrap(), name]);
         }
         repo.git(&["worktree", "lock", checkout("locked").to_str().unwrap()]);
         // An orphan's removal unlinks the checkout and leaves its registration.
-        for name in ["orphaned", "locked"] {
+        for name in ["orphaned", "locked", "no-backlink"] {
             std::fs::remove_dir_all(checkout(name)).unwrap();
         }
+        let registration = |name: &str| repo.bare.join(format!("worktrees/checkout-{name}"));
+        std::fs::remove_file(registration("no-backlink").join("gitdir")).unwrap();
+        // A live checkout whose backlink is malformed keeps its branch and its
+        // metadata.
+        std::fs::write(registration("bad-backlink").join("gitdir"), "").unwrap();
 
         assert_eq!(prune(&repo, &[]).unwrap(), deleted(1));
 
         assert!(!repo.has_branch("orphaned"));
-        assert!(!repo.bare.join("worktrees/checkout-orphaned").exists());
-        assert!(repo.has_branch("locked") && repo.has_branch("live"));
+        for name in &names[1..] {
+            assert!(repo.has_branch(name), "{name} must survive");
+        }
+        for name in names {
+            assert!(registration(name).join("HEAD").is_file(), "{name}");
+        }
+        assert!(registration("bad-backlink").join("index").is_file());
     }
 
     #[test]
