@@ -5154,7 +5154,8 @@ it("binds the selected branch provider to the repository ID and fences mutation 
   const { REPOSITORY_BOUND_BRANCHES_CAPABILITY, REPOSITORY_BOUND_PROVISION_CAPABILITIES } =
     await import("@/server/runtime/protocol");
   const appId = "bound-branch-app";
-  const memberId = "bound-branch-member";
+  const memberId = ulid();
+  const provisionerId = ulid();
   const effectId = ulid();
   const leaseToken = crypto.randomUUID();
   const repoUrl = "https://github.com/o/selected";
@@ -5179,10 +5180,15 @@ it("binds the selected branch provider to the repository ID and fences mutation 
   });
   vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
   try {
+    await db.insert(users).values({
+      id: provisionerId,
+      name: "Bound branch provisioner",
+      email: `${provisionerId}@example.test`,
+    });
     await db.insert(members).values({
       id: memberId,
       organizationId: ACCOUNT,
-      userId: "provider-user",
+      userId: provisionerId,
       role: "member",
       createdAt: new Date(),
     });
@@ -5230,7 +5236,7 @@ it("binds the selected branch provider to the repository ID and fences mutation 
       },
       {
         goalBaseProvision: {
-          actor: { userId: "provider-user" },
+          actor: { userId: provisionerId },
           request: {
             kind: "create_if_missing",
             expectedCardChangeSeq: row.cardChangeSeq,
@@ -5337,5 +5343,6 @@ it("binds the selected branch provider to the repository ID and fences mutation 
     await db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, remote.id));
     await db.delete(accountIntegrations).where(eq(accountIntegrations.id, appId));
     await db.delete(members).where(eq(members.id, memberId));
+    await db.delete(users).where(eq(users.id, provisionerId));
   }
 });
