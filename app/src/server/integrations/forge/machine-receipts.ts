@@ -33,7 +33,7 @@ import { appendMachineInput } from "../routing/mailbox";
 import { evaluateConditions } from "../routing/template-language/conditions";
 import { render } from "../routing/template-language/render";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
-import { lockedCiTask, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
+import { lockedCiOwners, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   forgeCiPayloadSchema,
@@ -75,7 +75,11 @@ export const machineReceiptSchema = z.object({
 });
 type Recipient = z.infer<typeof recipientSchema>;
 
-async function route(tx: Tx, owner: PinnedOwner, payload: Receipt["payload"]) {
+async function route(
+  tx: Tx,
+  owner: Pick<PinnedOwner, "pin" | "taskId">,
+  payload: Receipt["payload"],
+) {
   const { pin, taskId } = owner;
   const { accountId, projectId, remoteId, provider } = pin;
   const authority = await prepareForgeRemoteAuthority(tx, { accountId, projectId, remoteId }, pin);
@@ -256,7 +260,15 @@ async function serve(db: AppDb, id: string, taskId: string) {
       });
       await prelockResultReviewTransaction(tx, prepared, { noWait: true });
     }
-    const owner = await lockedCiTask(tx, taskId, payload.headSha);
+    const {
+      owners: [owner],
+      liveWitness,
+      taskPin: pin,
+    } = await lockedCiOwners(tx, {
+      accountId: input.accountId,
+      taskId,
+      headSha: payload.headSha.toLowerCase(),
+    });
     const [state] = await tx
       .select({ remote: tasks.remoteId, phase: taskStates.phase })
       .from(tasks)
@@ -290,7 +302,9 @@ async function serve(db: AppDb, id: string, taskId: string) {
       return null;
     const witness = head.prWitnesses.find((w) => w.prNumber === evidence.mr);
     const start =
-      evidence.mr === undefined ? await pinnedEpisodeStart(tx, head) : witness?.episodeStart;
+      evidence.mr === undefined && !r.mailboxId
+        ? await pinnedEpisodeStart(tx, head)
+        : witness?.episodeStart;
     const status = evidence.mr === undefined ? head.inventoryStatus : witness?.status;
     const [attempt] = attemptId
       ? await tx
@@ -302,32 +316,38 @@ async function serve(db: AppDb, id: string, taskId: string) {
     const stale =
       state?.phase === "closed" ||
       state?.remote !== r.remoteId ||
-      (!!attemptId && (!result || attempt?.state !== "submitted")) ||
-      (!!start && mark.generation < start);
+      (!r.mailboxId &&
+        ((!attemptId && !liveWitness) ||
+          (!!attemptId && (!result || attempt?.state !== "submitted")) ||
+          (!!start && mark.generation < start)));
     let post, event;
     if (stale) r.disposition = "stale";
     else {
-      if (state.phase === "setup") return null;
       if (
-        !owner ||
-        !start ||
-        !status ||
-        status === "unknown" ||
-        status === "pending" ||
-        head.coveredDemandRevision !== head.demandRevision
+        state.phase === "setup" ||
+        !pin ||
+        pin.projectId !== r.projectId ||
+        pin.remoteId !== r.remoteId ||
+        (payload.uploadRefs && evidence.logOwnerTaskId !== taskId)
       )
         return null;
+      // Accepted follow-ups already own a FIFO position and a decision. A
+      // rerun cannot withdraw them or turn them back into a review command.
       if (
-        status !== payload.outcome ||
-        owner.pin.projectId !== r.projectId ||
-        (attemptId &&
-          (owner.attempt?.link.attemptId !== attemptId ||
-            !mark.attempts.some((a) => a.taskId === taskId && a.attemptId === attemptId))) ||
-        (evidence.mr &&
-          !pinnedRequests(owner).some(
-            (p) => p.prNumber === evidence.mr && p.refData.providerId === witness?.coveredMrId,
-          )) ||
-        (payload.uploadRefs && evidence.logOwnerTaskId !== taskId)
+        r.mailboxId
+          ? !evidence.transfer
+          : !owner ||
+            !start ||
+            !status ||
+            status !== payload.outcome ||
+            head.coveredDemandRevision !== head.demandRevision ||
+            (attemptId &&
+              (owner.attempt?.link.attemptId !== attemptId ||
+                !mark.attempts.some((a) => a.taskId === taskId && a.attemptId === attemptId))) ||
+            (evidence.mr &&
+              !pinnedRequests(owner).some(
+                (p) => p.prNumber === evidence.mr && p.refData.providerId === witness?.coveredMrId,
+              ))
       )
         return null;
       if (
@@ -339,7 +359,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
         ))
       )
         return null;
-      const live = await route(tx, owner, payload);
+      const live = await route(tx, { taskId, pin }, payload);
       if (
         !live ||
         live.activation !== r.activation ||
@@ -402,7 +422,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
       r.disposition = "served";
       r.inputId = inputId.id;
       event = inputId.event;
-      await finishRemoteFence(tx, owner.pin);
+      await finishRemoteFence(tx, pin);
     }
     await tx
       .update(inbox)

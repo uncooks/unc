@@ -3796,7 +3796,7 @@ describePostgres("account Git PAT authority races", () => {
       const sources = await import("@/server/task-state/entity-source-declarations");
       const publish = vi.spyOn(sources, "declareTaskEntitySources");
       await writer.query(
-        "update integration_inbox_deliveries set due_at=now() where status='pending'",
+        "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",
       );
       f.hooks.denyMr = true;
       await expect(pollRequest(reader.db, id)).rejects.toThrow();
@@ -3852,6 +3852,36 @@ describePostgres("account Git PAT authority races", () => {
       expect(f.sends).toHaveLength(sends);
     },
   );
+  it("pinned CI machine retires a superseded push before delivering the next failure", async () => {
+    const f = await pinnedFixture("github", { pushOnly: true });
+    await f.activate();
+    const { ci } = machine();
+    const original = await f.claim();
+    f.replies.push(inventory("failure", "old"));
+    await ci.complete(original, await ci.run(original));
+    await f.push(later);
+    f.hooks.readSha = later;
+    expect(
+      await f.db.transaction((tx) => demandPinnedCi(tx, { taskId: f.taskId, sha: later })),
+    ).toBe(true);
+    const [head] = await f.db.select().from(heads).where(eq(heads.headSha, later));
+    if (!head) throw Error("missing second push");
+    const next = await ci.claim(head.id, clock);
+    if (!next) throw Error("missing second claim");
+    f.replies.push(inventory("failure", "new"));
+    await ci.complete(next, await ci.run(next));
+    await machine().drain();
+    const inputs = (await f.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.payload).toContain("new");
+    const rows = await f.db.select().from(integrationInbox).orderBy(integrationInbox.createdAt);
+    expect(rows.map((r) => r.accessTarget.frozen)).toMatchObject([
+      { recipients: [{ disposition: "stale" }] },
+      { recipients: [{ disposition: "served" }] },
+    ]);
+  });
   it("pinned CI machine rejects an ended episode before serving the identical failure", async () => {
     const f = await pinnedFixture();
     await f.activate();
@@ -3884,8 +3914,8 @@ describePostgres("account Git PAT authority races", () => {
     const { ci } = machine();
     const c = await b.claim();
     b.replies.push(
-      withPush(pipeline(12), pipeline(5)),
-      withPush(pipeline(13, 13, "failure"), pipeline(5)),
+      withPush(pipeline(12, 12, "success", "sibling"), pipeline(5)),
+      withPush(pipeline(13, 13, "failure", "red-test"), pipeline(5)),
     );
     await ci.complete(c, await ci.run(c));
     expect(await green.ready()).toBe(true);
@@ -3896,9 +3926,12 @@ describePostgres("account Git PAT authority races", () => {
       { mr: 8, recipients: [{ taskId: b.taskId }] },
     ]);
     await machine().drain();
-    expect(
-      (await b.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
-    ).toMatchObject([{ taskId: b.taskId }]);
+    const inputs = (await b.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    expect(inputs).toMatchObject([{ taskId: b.taskId }]);
+    expect(inputs[0]?.payload).toContain("red-test");
+    expect(inputs[0]?.payload).not.toContain("sibling");
   });
   it("pinned CI machine follows an owned PR advance without moving the submitted snapshot", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -3915,7 +3948,7 @@ describePostgres("account Git PAT authority races", () => {
     ]);
     expect((await f.db.select().from(heads)).map((r) => r.headSha)).toContain(next);
   });
-  it.each(["queued", "mailbox", "unproved"] as const)(
+  it.each(["queued", "mailbox", "mailbox-after-pass", "unproved"] as const)(
     "pinned CI machine transfers restored scalar %s exclusively",
     async (scenario) => {
       const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
@@ -3952,7 +3985,7 @@ describePostgres("account Git PAT authority races", () => {
       };
       const actor = { providerUserId: "", machine: true, isBot: true };
       const receivedAt = new Date();
-      const box = scenario === "mailbox";
+      const box = scenario.startsWith("mailbox");
       const key = {
         accountId,
         provider: "github",
@@ -4034,6 +4067,11 @@ describePostgres("account Git PAT authority races", () => {
           outcomeDeliveryId: delivery.id,
         })
         .where(eq(heads.id, head.id));
+      if (scenario === "mailbox-after-pass")
+        await db
+          .update(heads)
+          .set({ inventoryStatus: "passed", lastOutcome: "passed", generation: 2 })
+          .where(eq(heads.id, head.id));
       const migrate = () =>
         db.transaction(async (tx) => {
           await migrateStoppedGit(tx);
@@ -4051,6 +4089,32 @@ describePostgres("account Git PAT authority races", () => {
         return;
       }
       await release();
+      if (scenario === "mailbox") {
+        vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+          token: "synthetic-installation",
+          expiresAt: new Date(Date.now() + 3600000),
+          permissions: {
+            metadata: "read",
+            contents: "write",
+            pull_requests: "write",
+            actions: "read",
+            statuses: "read",
+            checks: "read",
+            workflows: "write",
+          },
+          repositoryIds: [41],
+          repositorySelection: "selected",
+        });
+        await f.demand();
+        f.replies.push(inventory("success"));
+        const { ci } = machine();
+        const c = await f.claim();
+        const observed = await ci.run(c);
+        await ci.complete(c, observed);
+        expect((await f.read()).inventoryStatus, JSON.stringify({ observed, sends: f.sends })).toBe(
+          "passed",
+        );
+      }
       await machine().drain();
       await release();
       await machine().drain();
@@ -4061,7 +4125,11 @@ describePostgres("account Git PAT authority races", () => {
       expect(await db.select().from(resultAttempts)).toMatchObject([
         { state: box ? "submitted" : "changes_requested" },
       ]);
-      if (box) expect(inputs[0]?.payload).toContain("accepted original body");
+      if (box) {
+        expect(inputs[0]?.payload).toContain("accepted original body");
+        expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
+        expect((await db.select().from(taskInputMailbox))[0]?.drainedAt).not.toBeNull();
+      }
     },
   );
   it.each(["github", "gitlab"] as const)(
@@ -4166,6 +4234,7 @@ describePostgres("account Git PAT authority races", () => {
       }
       await machine().drain();
       await machine().drain();
+      for (const input of await inputs()) expect(input.payload).toContain("build");
       expect((await inputs()).map((i) => i.taskId).sort()).toEqual([a.taskId, b.taskId].sort());
       expect(await b.db.select().from(resultAttempts)).toMatchObject([
         { state: "changes_requested" },
@@ -4441,6 +4510,7 @@ describePostgres("account Git PAT authority races", () => {
       after?: () => Promise<void>;
       merged?: boolean;
       advance?: string;
+      readSha?: string;
       movedMr?: number;
       failedMr?: number;
       denyMr?: boolean;
@@ -4507,7 +4577,10 @@ describePostgres("account Git PAT authority races", () => {
       else if (cmd.op.type === "listCiJobArtifacts")
         value = { scope: "job:9", artifacts: [], truncated: false };
       else {
-        expect(cmd.op).toMatchObject({ sha, ...(github ? {} : { verifyEmptyCommit: true }) });
+        expect(cmd.op).toMatchObject({
+          sha: hooks.readSha ?? sha,
+          ...(github ? {} : { verifyEmptyCommit: true }),
+        });
         if (!github) {
           expect(runtimeHasCapability(args[0], SCOPED_GITLAB_CI)).toBe(true);
           expect(runtimeHasCapability(args[0], GITLAB_CI_PROOF)).toBe(true);
@@ -4610,6 +4683,8 @@ describePostgres("account Git PAT authority races", () => {
       projectId,
       id,
       async activate() {
+        const { CI_FOLLOWUP_TEMPLATE } =
+          await import("@/server/integrations/forge/seed-definitions");
         ensureRoutingProviders();
         await db
           .insert(projectMembers)
@@ -4656,7 +4731,7 @@ describePostgres("account Git PAT authority races", () => {
               },
               config: {
                 ownerResolver: "task_code",
-                messages: { [eventType]: "Failure: {event.text}" },
+                messages: { [eventType]: CI_FOLLOWUP_TEMPLATE },
                 channelReplies: "{event.text}",
                 attachAsChannel: false,
                 afterClose: { mode: "stop" as const, ttlDays: 0 },
@@ -9019,7 +9094,7 @@ describePostgres("account Git PAT authority races", () => {
                 ]);
               status.mergeable = true;
               await writer.query(
-                "update integration_inbox_deliveries set due_at=now() where status='pending'",
+                "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",
               );
               await machine().drain();
               expect(await ready()).toBe(gh);
@@ -9033,7 +9108,7 @@ describePostgres("account Git PAT authority races", () => {
               ).not.toBeNull();
               const pollAgain = async () => {
                 await writer.query(
-                  "update integration_inbox_deliveries set due_at=now() where status='pending'",
+                  "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",
                 );
                 await machine().drain();
               };

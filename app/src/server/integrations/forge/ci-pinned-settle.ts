@@ -9,7 +9,7 @@ import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { artifacts, forgeCiHeadStates as heads, integrationInbox } from "@/server/db/schema";
-import { formatCiCancelledSummary } from "@/server/engine/messages";
+import { formatCiCancelledSummary, formatCiFailureHeader } from "@/server/engine/messages";
 import type { CommitChecks } from "@/server/git/provider-types";
 import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
 import type { pinnedCiProvider } from "@/server/git/remote-credentials";
@@ -23,6 +23,7 @@ import { finalizePendingUpload } from "@/server/storage/pending-upload";
 import type { Tx } from "@/server/task-state/tx";
 import {
   aggregateCiOutcome,
+  CI_FAILED_CONCLUSIONS,
   ciGenerationFingerprint,
   ciInventoryFingerprint,
   type CiSettledOutcome,
@@ -116,10 +117,21 @@ async function receipt(
     },
     failureSummary:
       logs?.summary ??
-      (outcome === "cancelled"
-        ? formatCiCancelledSummary(row.headSha, cancelledCiNames(read))
-        : ""),
-    ...(logs?.summaryFormat ? { failureSummaryFormat: logs.summaryFormat } : {}),
+      (outcome === "failed"
+        ? formatCiFailureHeader({
+            headSha: row.headSha,
+            failedNames: [
+              ...read.items
+                .filter((i) => CI_FAILED_CONCLUSIONS.has(i.conclusion ?? ""))
+                .map((i) => i.name),
+              ...read.failedJobs.map((j) => j.name),
+            ],
+            cancelledNames: cancelledCiNames(read),
+          })
+        : outcome === "cancelled"
+          ? formatCiCancelledSummary(row.headSha, cancelledCiNames(read))
+          : ""),
+    ...(outcome === "failed" ? { failureSummaryFormat: "markdown" } : {}),
     uploadRefs: formatCiUploadRefs(logs?.staged ?? []),
   });
   const occurrenceId = ciOutcomeOccurrenceId(row, generation) + (scope ? ":mr:" + scope.mr : "");

@@ -360,12 +360,7 @@ export function formatCiFailureNotice(
   const cost = (lines: readonly string[]) => lines.reduce((sum, line) => sum + line.length + 1, 0);
   const sections: string[][] = [];
   const overflow: CiFailureNotice["overflow"] = {};
-  const nameList = (names: readonly string[]) =>
-    clipEscaped([...new Set(names)].join(", "), HEADER_NAMES_MAX);
-  const header = [
-    `CI failed on ${facts.headSha}: ${nameList(facts.failedNames)}`,
-    ...(facts.cancelledNames?.length ? [`Cancelled: ${nameList(facts.cancelledNames)}`] : []),
-  ].join("\n");
+  const header = formatCiFailureHeader(facts);
   if (facts.jobs.length) {
     const listed = facts.jobs.slice(0, CI_NOTICE_MAX_FAILED_JOBS);
     const more = facts.jobs.length - listed.length;
@@ -543,6 +538,18 @@ export function formatCiFailureNotice(
     text: [header, ...sections.map((lines) => lines.join("\n"))].join("\n\n"),
     overflow,
   };
+}
+
+/** Bounded provider evidence, including when a receipt has no private uploads. */
+export function formatCiFailureHeader(
+  facts: Pick<CiFailureNoticeFacts, "headSha" | "failedNames" | "cancelledNames">,
+) {
+  const nameList = (names: readonly string[]) =>
+    clipEscaped([...new Set(names)].join(", "), HEADER_NAMES_MAX);
+  return [
+    `CI failed on ${facts.headSha}: ${nameList(facts.failedNames)}`,
+    ...(facts.cancelledNames?.length ? [`Cancelled: ${nameList(facts.cancelledNames)}`] : []),
+  ].join("\n");
 }
 
 /** Summary of a CI run that only cancellations kept from passing; it carries no failure detail. */

@@ -123,11 +123,12 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
     head.provider !== i.provider ||
     head.host !== payload.repository.host ||
     head.forgeRepoId !== payload.repository.id ||
-    head.inventoryStatus !== payload.outcome ||
-    head.coveredDemandRevision !== head.demandRevision ||
     i.occurrenceId !== ciOutcomeOccurrenceId(head, mark.generation) ||
     mark.generation > head.generation ||
-    mark.generation < (await pinnedEpisodeStart(tx, head))
+    (!box &&
+      (head.inventoryStatus !== payload.outcome ||
+        head.coveredDemandRevision !== head.demandRevision ||
+        mark.generation < (await pinnedEpisodeStart(tx, head))))
   )
     return "unproved episode";
   const [prior] = await tx

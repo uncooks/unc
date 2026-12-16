@@ -313,7 +313,9 @@ export async function lockedCiOwners(
   const owners: PinnedOwner[] = [];
   const deferred: (typeof forgeCiHeadStates.$inferSelect)["pendingAttempts"] = [];
   let liveWitness = false;
-  if (!pins.size) return { owners, liveWitness, deferred };
+  // An admitted mailbox input needs current access, not an outstanding CI owner.
+  const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
+  if (!pins.size) return { owners, liveWitness, deferred, taskPin };
   const locked = await tx
     .select()
     .from(tasks)
@@ -422,7 +424,7 @@ export async function lockedCiOwners(
       });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred };
+  return { owners, liveWitness, deferred, taskPin };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
