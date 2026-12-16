@@ -408,11 +408,18 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
           apiOrigin: FAKE_GITHUB_API,
         }),
       };
+      let deletion: ReturnType<PostgresSession["query"]> | undefined;
       const sync = () =>
         syncInstallation(db(first), {
           installationId: 42,
           trigger: "lifecycle",
           github: githubDeps,
+          // Order the separate coverage publication after the queued deletion commits.
+          hooks: {
+            afterFetch: async () => {
+              await deletion;
+            },
+          },
         });
       const causes = () =>
         keeper.query(
@@ -454,7 +461,6 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       });
       const attempt = sync();
       const settled = Promise.allSettled([attempt]);
-      let deletion: ReturnType<PostgresSession["query"]> | undefined;
       try {
         expect(await env.waitUntilBlocked(first, { operation: attempt })).toContain(second.pid);
         const [activity] = await keeper.query<{ query: string }>(
