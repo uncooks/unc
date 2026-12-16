@@ -688,8 +688,9 @@ function repositoryHookColumns() {
 export const projects = pgTable(
   "projects",
   {
-    gitUpgrade: jsonb("git_upgrade").$type<import("../git/upgrade-state").UpgradeState>(),
+    // Drizzle uses the first selected column to detect a missing project in left joins.
     id: text("id").primaryKey(),
+    gitUpgrade: jsonb("git_upgrade").$type<import("../git/upgrade-state").UpgradeState>(),
     slug: text("slug").notNull(),
     accountId: text("account_id")
       .notNull()

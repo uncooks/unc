@@ -4,6 +4,7 @@ import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import * as minters from "@/server/git/forge-token-minter";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
+import { projectRepoSelection } from "@/server/engine/repo";
 import { taskRepositoryMode } from "@/server/git/task-repository";
 import { observerClock } from "@/server/git/observer-inventory";
 import { checkUpgrade } from "@/server/git/upgrade-state";
@@ -42,7 +43,7 @@ import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Client, Pool } from "pg";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -260,6 +261,13 @@ describePostgres("migration runner", () => {
     });
     expect(await checkUpgrade(db)).toEqual(first);
     expect(await cli().done).toMatchObject({ code: 0 });
+    const joinedProject = () =>
+      db
+        .select({ project: projectRepoSelection() })
+        .from(accountIntegrations)
+        .leftJoin(projects, eq(projects.accountId, accountIntegrations.accountId))
+        .where(eq(accountIntegrations.id, "installation"));
+    expect(await joinedProject()).toEqual([{ project: null }]);
     const repoUrl = "https://github.com/team/repo";
     const gitToken = await sealTestSecret(
       db,
@@ -288,6 +296,9 @@ describePostgres("migration runner", () => {
         onboardingManagerTasks: false,
       });
       expect(project?.id).toBeTruthy();
+      expect(await joinedProject()).toMatchObject([
+        { project: { id: project?.id, gitUpgrade: null } },
+      ]);
       expect(validate).toHaveBeenCalledWith("main");
       expect(
         (await client.query("select scope,scope_id from secrets where name='git_token'")).rows,
