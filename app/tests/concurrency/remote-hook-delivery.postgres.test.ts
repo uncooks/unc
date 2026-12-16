@@ -46,7 +46,11 @@ import { ensureRoutingProviders } from "@/server/integrations/routing/providers"
 import { RoutingDeferred } from "@/server/integrations/routing/settlement-errors";
 import type { Tx } from "@/server/task-state/tx";
 import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-state/create";
-import { startRoutedTaskBatch } from "@/server/engine/routed-task-start";
+import * as routed from "@/server/engine/routed-task-start";
+import * as scheduled from "@/server/engine/scheduled-dispatch";
+import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
+import { loopRouter } from "@/server/trpc/routers/loop";
+import { startRoutedTaskBatch, startRoutedTask } from "@/server/engine/routed-task-start";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
@@ -63,6 +67,7 @@ import {
   artifacts,
   credentialAccounts,
   gitPushRequests,
+  pendingAgentInputs,
   integrationInbox,
   integrationInboxDeliveries,
   integrationReceipts,
@@ -842,41 +847,43 @@ describePostgres("remote webhook transport", () => {
         const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
         const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
         const value =
-          op.type === "checkBranch"
-            ? { exists: true }
-            : op.type === "verifyGitPatRepository"
-              ? {
-                  gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                    ? "gitlab"
-                    : "github",
-                  repoId,
-                  repoUrl: command.repoUrl,
-                  owner: { userId: String(actor.id), login: actor.login, email: null },
-                  expiresAt: null,
-                  membershipExpiresAt: null,
-                }
-              : op.type === "getMemberAccessLevel"
-                ? { accessLevel: 40 }
-                : op.type === "getCollaboratorPermission"
-                  ? {
-                      permission: "write",
-                      userId: String(actor.id),
-                    }
-                  : op.type === "getPullRequestTarget"
+          op.type === "branch_rules"
+            ? { requiresSignedCommits: false }
+            : op.type === "checkBranch"
+              ? { exists: true }
+              : op.type === "verifyGitPatRepository"
+                ? {
+                    gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                      ? "gitlab"
+                      : "github",
+                    repoId,
+                    repoUrl: command.repoUrl,
+                    owner: { userId: String(actor.id), login: actor.login, email: null },
+                    expiresAt: null,
+                    membershipExpiresAt: null,
+                  }
+                : op.type === "getMemberAccessLevel"
+                  ? { accessLevel: 40 }
+                  : op.type === "getCollaboratorPermission"
                     ? {
-                        id: "987",
-                        number: op.number,
-                        state: "open",
-                        webUrl: `${command.repoUrl}/pull/${op.number}`,
-                        mergeable: true,
-                        targetBranch: baseBranch,
-                        headBranch,
-                        headSha: readHeadSha,
-                        headRepository: { id: readRepoId, fullPath },
-                        mergeCommitSha: null,
-                        mergedAt: null,
+                        permission: "write",
+                        userId: String(actor.id),
                       }
-                    : null;
+                    : op.type === "getPullRequestTarget"
+                      ? {
+                          id: "987",
+                          number: op.number,
+                          state: "open",
+                          webUrl: `${command.repoUrl}/pull/${op.number}`,
+                          mergeable: true,
+                          targetBranch: baseBranch,
+                          headBranch,
+                          headSha: readHeadSha,
+                          headRepository: { id: readRepoId, fullPath },
+                          mergeCommitSha: null,
+                          mergedAt: null,
+                        }
+                      : null;
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
@@ -1099,7 +1106,7 @@ describePostgres("remote webhook transport", () => {
             userId,
           ),
         );
-        return { connection, revisionId: loop.revisionId };
+        return { connection, loopId, revisionId: loop.revisionId };
       });
       return { ...row, ...published, workflowId, choices, ref };
     }
@@ -1212,7 +1219,7 @@ describePostgres("remote webhook transport", () => {
         forgeLogin: actor.login,
       });
       await installPat(row);
-      await activate(row);
+      const binding = await activate(row);
       const note = (id: number) =>
         signedDirect(
           row,
@@ -1240,6 +1247,13 @@ describePostgres("remote webhook transport", () => {
       await recover("91");
       await processPending();
       expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
+      const task = await assertCreated(binding);
+      expect(task.autoStartRequestedAt).not.toBeNull();
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      expect(await startRoutedTask(second.db, task.id)).toBe("started");
+      expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
+        { taskId: task.id, dispatchGuard: { kind: "forge_assignment" } },
+      ]);
       expect((await note(92)).status).toBe(200);
       await processPending();
       expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
@@ -1885,7 +1899,149 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("leaves pending staged work to the staged processor and stages no first-start demand", async () => {
+    function browserContext() {
+      return {
+        db: first.db,
+        session: {
+          session: {
+            id: "test-session",
+            userId,
+            expiresAt: new Date(Date.now() + 86400000),
+            token: "test",
+            createdAt: now(),
+            updatedAt: now(),
+            activeOrganizationId: accountId,
+          },
+          user: {
+            id: userId,
+            name: "test",
+            email: "test@test.local",
+            emailVerified: true,
+            image: null,
+            createdAt: now(),
+            updatedAt: now(),
+          },
+        },
+      };
+    }
+    it.each(["current", "disconnected", "revoked at commit"])(
+      "guards scratch Start from task provenance: %s",
+      async (mode) => {
+        const ra = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        const binding = await activate(ra);
+        vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
+        expect(
+          (await signedNative("scratch-browser", comment(71, 457, "@unc discuss a scratch task")))
+            .status,
+        ).toBe(200);
+        await processPending();
+        const task = must((await first.db.select().from(tasks))[0], "scratch task");
+        expect(task.remoteId).toBeNull();
+        expect(task.autoStartRequestedAt).not.toBeNull();
+        const caller = taskOrchestrationRouter.createCaller(browserContext());
+        const start = () =>
+          caller.startTask({
+            projectId: "a",
+            taskId: task.id,
+            runtimeId,
+            adapterType: "claude",
+            model: "sonnet",
+            action: { kind: "start_task", ownerKind: "task", ownerId: null },
+            commandId: randomUUID(),
+          });
+        if (mode === "current") {
+          await start();
+          expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
+            { taskId: task.id, dispatchGuard: { kind: "forge_assignment" } },
+          ]);
+          return;
+        }
+        if (mode === "disconnected") {
+          await disconnect(binding.ref);
+          await expect(start()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+        } else {
+          const launch = scheduled.spawnCoordinatorAndDeliverTask;
+          vi.spyOn(scheduled, "spawnCoordinatorAndDeliverTask").mockImplementationOnce(
+            async (db, options) => {
+              await second.db
+                .delete(accountIntegrationProjects)
+                .where(eq(accountIntegrationProjects.projectId, "a"));
+              return launch(db, options);
+            },
+          );
+          expect(await routed.startRoutedTask(first.db, task.id)).toBe("skipped");
+        }
+        expect(await first.db.select().from(tasks)).toMatchObject([
+          { id: task.id, autoStartRequestedAt: null },
+        ]);
+        await expect(start()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+        expect(await first.db.$count(agents)).toBe(0);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+      },
+    );
+
+    it("previews the connected destination locally and retires only its disconnected demand", async () => {
+      const ra = await remote("a", "ra", "shared");
+      const rb = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      const a = await activate(ra);
+      const b = await activate(rb);
+      await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        await setForgeRepositoryDefaultProject(tx, a.connection, { origin, id: repoId }, "a");
+      });
+      expect(
+        (await signedDirect(a, "preview-b", comment(63, 354, "@unc b implement preview"))).status,
+      ).toBe(200);
+      const sample = must((await first.db.select().from(integrationInbox))[0], "input");
+      const caller = loopRouter.createCaller(browserContext());
+      const preview = () =>
+        caller.testMatch({
+          loopId: b.loopId,
+          payload: sample.payload,
+          sample: {
+            actor: { providerUserId: String(actor.id), bot: false },
+            text: sample.envelope.text,
+          },
+        });
+      const before = operations.length;
+      const result = await preview();
+      expect(result).toMatchObject({ winningLoopId: b.loopId, pending: ["permission_witness"] });
+      expect(operations).toHaveLength(before);
+      expect(await first.db.$count(tasks)).toBe(0);
+      expect(await deliveries()).toHaveLength(1);
+      await processPending();
+      const task = await assertCreated(b);
+      expect(task.autoStartRequestedAt).not.toBeNull();
+      const blocked = (binding: typeof b) =>
+        first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          const settings = await lockRemoteSettings(tx, binding.ref);
+          return (
+            await removalBlockers(
+              tx,
+              settings,
+              must(
+                settings.rows.find((r) => r.id === binding.target.remoteId),
+                "attached",
+              ),
+            )
+          ).some((x) => x.includes("pending Forge assignment"));
+        });
+      expect(await blocked(a)).toBe(true);
+      expect(await blocked(b)).toBe(true);
+      await disconnect(b.ref);
+      const offline = operations.length;
+      expect(await preview()).toMatchObject({ decision: "refused" });
+      expect(await startRoutedTask(second.db, task.id)).toBe("skipped");
+      expect(await blocked(a)).toBe(false);
+      expect(await blocked(b)).toBe(false);
+      expect(await first.db.$count(agents)).toBe(0);
+      expect(operations).toHaveLength(offline);
+    });
+    it("leaves pending staged work to the staged processor and starts the winner only in the converted lane", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const a = await activate(row);
@@ -1901,9 +2057,29 @@ describePostgres("remote webhook transport", () => {
       await processStagedForgeDelivery(first.db, pending.id);
       const task = await assertCreated(a);
       expect(task.autoStartRequestedAt).toBeNull();
-      expect(await first.db.select().from(agents)).toEqual([]);
-      expect(await first.db.select().from(taskEffects)).toEqual([]);
-      expect(runtimeCommands.every((type) => type === "ProviderOp")).toBe(true);
+      expect(task.integrationProvenance?.forgeStart?.deliveryId).toBe(pending.id);
+      expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
+        {
+          id: task.integrationProvenance?.forgeAssignment?.pendingId,
+          taskId: task.id,
+          kind: "task_assignment",
+          dispatchGuard: { kind: "forge_assignment", deliveryId: pending.id },
+        },
+      ]);
+      const reasons = await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        const settings = await lockRemoteSettings(tx, a.ref);
+        return removalBlockers(
+          tx,
+          settings,
+          must(
+            settings.rows.find((r) => r.id === a.target.remoteId),
+            "source",
+          ),
+        );
+      });
+      expect(reasons).toContainEqual(expect.stringContaining("pending Forge assignment"));
+      await processStagedForgeDelivery(first.db, pending.id);
 
       const scalarId = ulid();
       await first.db.transaction(async (tx) => {
@@ -1944,10 +2120,15 @@ describePostgres("remote webhook transport", () => {
             and(eq(taskEffects.taskId, scalarId), eq(taskEffects.effectKind, "runtime_spawn")),
           ),
       ).toHaveLength(1);
-      expect(await first.db.select().from(agents).where(eq(agents.taskId, task.id))).toEqual([]);
+      expect(await first.db.select().from(agents).where(eq(agents.taskId, task.id))).toHaveLength(
+        1,
+      );
       expect(
-        await first.db.select().from(taskEffects).where(eq(taskEffects.taskId, task.id)),
-      ).toEqual([]);
+        await first.db
+          .select()
+          .from(taskEffects)
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn"))),
+      ).toHaveLength(1);
     });
 
     it("retains an aged staged inbox and receipt until its destination drains", async () => {
@@ -2172,7 +2353,7 @@ describePostgres("remote webhook transport", () => {
         await first.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)),
       ).toEqual([closed]);
       expect(await first.db.select().from(tasks)).toMatchObject([
-        { id: task.id, autoStartRequestedAt: null },
+        { id: task.id, autoStartRequestedAt: task.autoStartRequestedAt },
       ]);
       expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
       expect(await first.db.select().from(taskEffects)).toEqual(effects);

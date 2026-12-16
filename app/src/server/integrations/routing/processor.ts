@@ -429,7 +429,11 @@ export async function applyRouting(
     return applyRoutingInTransaction(tx, context, plan, application);
   });
   await publishRoutingApplication(db, application);
-  if (taskId && !isStagedForgeDelivery(context.inbox))
+  if (
+    taskId &&
+    (!isStagedForgeDelivery(context.inbox) ||
+      (!context.inbox.actor.machine && !context.inbox.actor.isBot))
+  )
     await startMaterializedTask(db, taskId, context.delivery.id);
 }
 

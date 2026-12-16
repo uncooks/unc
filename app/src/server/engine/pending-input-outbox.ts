@@ -420,6 +420,20 @@ async function removePendingInput(
 
   await settleDecisionRuntimeInput(tx, candidate);
   const removed = deleted[0];
+  if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason !== "consumed") {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Terminal disposition of the exact pending assignment.
+    await tx
+      .update(tasks)
+      .set({
+        integrationProvenance: sql`jsonb_set(${tasks.integrationProvenance},'{forgeAssignment,refused}','true')`,
+      })
+      .where(
+        and(
+          eq(tasks.id, removed.taskId),
+          sql`${tasks.integrationProvenance}#>>'{forgeAssignment,pendingId}'=${removed.id}`,
+        ),
+      );
+  }
   if (removed && input.restoreCoveredNotices && input.reason !== "consumed") {
     const restored =
       input.restoreCoveredNotices === true
@@ -1057,6 +1071,20 @@ export async function terminallyRemovePendingInputsForTask(
   const plain: PendingInputTerminalRemovalIdentity[] = [];
   for (const row of rows) {
     if (row.integrationDeliveryId) continue;
+    if (
+      row.kind === "task_assignment" &&
+      row.dispatchGuard?.kind === "forge_assignment" &&
+      row.dispatchGuard.attempt?.phase === "possible_send"
+    ) {
+      const attempt = row.dispatchGuard.attempt;
+      if (
+        attempt.pendingId === row.id &&
+        attempt.attemptId === row.deliveryAttemptId &&
+        attempt.incarnation === row.sentSpawnIncarnationId &&
+        row.notificationId?.startsWith(`first-start-assignment:${input.taskId}:`)
+      )
+        continue;
+    }
     if (!needsPerRowTerminalRemoval(row.row)) {
       plain.push(pendingInputTerminalRemovalIdentity(row));
       continue;

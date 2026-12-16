@@ -6599,7 +6599,22 @@ export type ReviewReminderOwner =
     };
 
 /** Eligibility facts persisted with a runtime input and checked under owner locks. */
+export interface InputTransportAttempt {
+  phase: "pre_frame" | "possible_send";
+  runtimeId: string;
+  executionGeneration: number;
+  incarnation: string;
+  attemptId: string;
+  pendingId: string;
+}
+
 export type PendingInputDispatchGuard =
+  | {
+      kind: "forge_assignment";
+      deliveryId: string;
+      executionGeneration: number;
+      attempt?: InputTransportAttempt;
+    }
   | { kind: "git_push_remote_head_moved"; cycle: number; coordinatorAgentId: number; epoch: number }
   | {
       kind: "nudge";

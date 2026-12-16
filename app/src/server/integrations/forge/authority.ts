@@ -887,6 +887,21 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return forgeRemoteSubscriptionConfigSchema.safeParse(config).data ?? {};
     },
     async testMatchAuthority(tx, input) {
+      if (input.occurrence) {
+        const { previewRemoteRouting } = await import("./remote-ingress");
+        const remote = await previewRemoteRouting(tx, input.projectId, input.occurrence);
+        if (remote) {
+          if ("refused" in remote) return { refused: remote.refused };
+          const config = forgeRemoteSubscriptionConfigSchema.safeParse(input.config).data;
+          if (
+            !config ||
+            config.repository.host !== remote.authority.repository.host ||
+            config.repository.id !== remote.authority.repository.id
+          )
+            return { refused: "repository_identity_mismatch" };
+          return { ok: true, accessTarget: { kind, frozen: remote } };
+        }
+      }
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);
       if (!config.success) return { refused: "invalid_authority_config" };
       const payload = forgePayloadSchema.safeParse(input.payload);

@@ -8,7 +8,11 @@ import type { ChildTaskTransitionPayload } from "@/lib/child-task-transition";
 import type { ExternalFailureOperation } from "@/lib/chat-failure-operation";
 import type { RuntimeAdapterType, RuntimeModelTier } from "@/lib/adapter-types";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
-import type { PendingAgentInputKind, GitProvider } from "@/server/db/schema";
+import type {
+  FrozenDocumentManifestEntry,
+  PendingAgentInputKind,
+  GitProvider,
+} from "@/server/db/schema";
 import type { LegacyTaskStatus, TaskStateTransitionEvent } from "@/lib/task-state/events";
 import type { GoalBaseProvisionIntent } from "@/lib/task-state/first-start-provision";
 import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
@@ -1767,6 +1771,24 @@ export interface RenderedSegment {
 }
 
 export interface TaskIntegrationProvenance {
+  forgeAssignment?: {
+    notificationId: string;
+    agentId: number;
+    executionGeneration: number;
+    pendingId: string;
+    payload: string;
+    documentManifest: readonly FrozenDocumentManifestEntry[];
+    refused?: true;
+  };
+  forgeStart?: {
+    deliveryId: string;
+    runtimeId: string;
+    actorId: string;
+    subscriptionId: string;
+    revisionId: string;
+    subjectRevision: string | null;
+    baseBranch: string | null;
+  };
   title?: RenderedSegment[];
   brief?: RenderedSegment[];
   content?: RenderedSegment[];

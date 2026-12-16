@@ -381,6 +381,25 @@ async function hasQueuedForgeMail(tx: Tx, row: Remote) {
   return result.rows.length > 0;
 }
 
+/** The assignment is owed independently of a Code pin, including for scratch work. */
+async function hasForgeStartDemand(tx: Tx, row: Remote) {
+  const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
+  const result = await tx.execute(sql`
+ select 1 from integration_inbox i
+ join integration_inbox_deliveries d on d.inbox_id=i.id
+ join tasks t on t.inbox_delivery_id=d.id and t.id=d.task_id
+ where i.account_id=${row.accountId} and i.access_target#>>'{frozen,mode}'='remote_ingress'
+ and d.decision='created' and d.destination_project_id=t.project_id
+ and t.integration_provenance#>>'{forgeStart,deliveryId}'=d.id::text
+ and (t.auto_start_requested_at is not null or
+  (t.initial_assignment_handed_off_at is null and t.integration_provenance->'forgeAssignment' is not null
+   and t.integration_provenance#>>'{forgeAssignment,refused}' is distinct from 'true'))
+ and (i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb or
+ (t.project_id=${row.projectId} and i.access_target#>'{frozen,routing,destinations}' @>
+ jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))) limit 1`);
+  return result.rows.length > 0;
+}
+
 export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   const blockers: string[] = [];
   if (row.isDefault && settings.rows.some((r) => r.state === "attached" && r.id !== row.id))
@@ -403,6 +422,8 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
     blockers.push("Finish pending repository observations before removal.");
   const task = await taskBlocker(tx, row);
   if (task) blockers.push(task);
+  if (await hasForgeStartDemand(tx, row))
+    blockers.push("Finish or cancel the pending Forge assignment before removal.");
   if (await hasQueuedForgeMail(tx, row))
     blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
