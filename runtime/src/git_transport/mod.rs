@@ -864,30 +864,36 @@ fn refresh_local_default(
 
 /// Point `refs/remotes/origin/HEAD` at the advertised default's tracking ref,
 /// as `git clone` does, so agents can name the default branch (`origin/HEAD`)
-/// without fetching. A direct ref of that name is a fetched branch called
-/// `HEAD` and is left alone.
-fn refresh_origin_head(repo: &Repository, default_branch: Option<&str>) -> Result<(), git2::Error> {
+/// without fetching. The name is bytes, so a default whose name is not UTF-8
+/// is followed too and `origin/HEAD` never names a former default. A direct
+/// ref of that name is a fetched branch called `HEAD` and is left alone.
+fn refresh_origin_head(
+    repo: &Repository,
+    default_branch: Option<&[u8]>,
+) -> Result<(), git2::Error> {
     const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
-    let Some(branch) = default_branch.and_then(|name| name.strip_prefix("refs/heads/")) else {
+    let Some(branch) = default_branch.and_then(|name| name.strip_prefix(b"refs/heads/")) else {
         return Ok(());
     };
-    let target = format!("refs/remotes/origin/{branch}");
-    match repo.find_reference(&target) {
-        Ok(_) => {}
-        Err(error) if error.code() == ErrorCode::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let target = [b"refs/remotes/origin/".as_slice(), branch].concat();
+    if raw_ref::lookup(repo, &target)?.is_none() {
+        return Ok(());
     }
     match repo.find_reference(ORIGIN_HEAD) {
         Ok(current) => match current.symbolic_target_bytes() {
-            Some(current) if current == target.as_bytes() => return Ok(()),
+            Some(current) if current == target.as_slice() => return Ok(()),
             Some(_) => {}
             None => return Ok(()),
         },
         Err(error) if error.code() == ErrorCode::NotFound => {}
         Err(error) => return Err(error),
     }
-    repo.reference_symbolic(ORIGIN_HEAD, &target, true, "unc: refresh origin/HEAD")?;
-    Ok(())
+    raw_ref::symbolic_create(
+        repo,
+        ORIGIN_HEAD.as_bytes(),
+        &target,
+        "unc: refresh origin/HEAD",
+    )
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -1142,11 +1148,10 @@ fn advertised_refs(remote: &git2::Remote<'_>) -> Result<Vec<AdvertisedRef>, git2
         .collect())
 }
 
-fn remote_default_branch(remote: &git2::Remote<'_>) -> Option<String> {
-    remote
-        .default_branch()
-        .ok()
-        .and_then(|name| name.as_str().ok().map(str::to_owned))
+/// The advertised default branch as bytes: git permits a name that is not
+/// UTF-8.
+fn remote_default_branch(remote: &git2::Remote<'_>) -> Option<Vec<u8>> {
+    remote.default_branch().ok().map(|name| name.to_vec())
 }
 
 /// One fetch attempt that libgit2 negotiates, downloads and applies in
@@ -1528,6 +1533,37 @@ mod raw_ref {
         Ok(Some(unsafe { Reference::from_raw(raw) }))
     }
 
+    pub(super) fn symbolic_create(
+        repo: &Repository,
+        name: &[u8],
+        target: &[u8],
+        log_message: &str,
+    ) -> Result<(), Error> {
+        let name = c_name(name)?;
+        let target = c_name(target)?;
+        let log_message = CString::new(log_message)
+            .map_err(|_| Error::from_str("reflog message contains NUL"))?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: `repo` is a live handle and the strings are NUL-terminated;
+        // the created ref is freed right away.
+        let code = unsafe {
+            libgit2_sys::git_reference_symbolic_create(
+                &mut raw,
+                repo.raw(),
+                name.as_ptr(),
+                target.as_ptr(),
+                1,
+                log_message.as_ptr(),
+            )
+        };
+        if code < 0 {
+            return Err(Error::last_error(code));
+        }
+        // SAFETY: libgit2 returned a ref owned by the caller.
+        drop(unsafe { Reference::from_raw(raw) });
+        Ok(())
+    }
+
     pub(super) fn create(
         repo: &Repository,
         name: &[u8],
@@ -1682,7 +1718,7 @@ fn finish_fetch(
     repo: &Repository,
     refspecs: &[&str],
     advertised: &[AdvertisedRef],
-    default_branch: Option<String>,
+    default_branch: Option<Vec<u8>>,
 ) -> Result<FetchSummary, git2::Error> {
     // libgit2 can succeed with no matching refs. An exact branch refresh must
     // not treat that as evidence that its cached tracking ref is current.
@@ -1700,9 +1736,15 @@ fn finish_fetch(
             }
         }
     }
+    // The local default and the summary name branches as UTF-8; a default
+    // whose name is not UTF-8 has no local default to refresh.
+    let utf8_default = default_branch
+        .as_deref()
+        .and_then(|name| std::str::from_utf8(name).ok())
+        .map(str::to_owned);
     let mut warnings = Vec::new();
     if refspecs.contains(&"+refs/heads/*:refs/remotes/origin/*") {
-        if let Err(error) = refresh_local_default(repo, default_branch.as_deref()) {
+        if let Err(error) = refresh_local_default(repo, utf8_default.as_deref()) {
             tracing::warn!(%error, "local default branch refresh skipped after successful fetch");
             warnings.push(FetchWarning {
                 substep: FetchSubstep::LocalDefault,
@@ -1718,7 +1760,7 @@ fn finish_fetch(
         }
     }
     Ok(FetchSummary {
-        default_branch,
+        default_branch: utf8_default,
         warnings,
     })
 }

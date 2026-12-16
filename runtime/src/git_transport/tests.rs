@@ -3764,11 +3764,13 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
             .unwrap()
             .find_reference("refs/remotes/origin/HEAD")
             .unwrap()
-            .symbolic_target()
-            .unwrap()
-            .map(str::to_owned)
+            .symbolic_target_bytes()
+            .map(<[u8]>::to_vec)
     };
-    assert_eq!(origin_head().as_deref(), Some("refs/remotes/origin/main"));
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/main"[..])
+    );
 
     // An exact fetch of an unrelated UTF-8 branch updates its tracking ref.
     let feature = commit_on(&origin, "feature", "feature advance");
@@ -3777,14 +3779,18 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
         .unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
 
-    // A remote HEAD at a non-UTF-8 branch names no default branch, so the
-    // fetch keeps `origin/HEAD` and the local default.
+    // A remote HEAD moved to a non-UTF-8 branch moves `origin/HEAD` with it,
+    // so `origin/HEAD` never names the former default. The local default,
+    // named as UTF-8, is left as it was.
     git_raw(&origin, &[b"symbolic-ref", b"HEAD", b"refs/heads/caf\xe9"]).unwrap();
     let local_main = ref_id(&bare, "refs/heads/main");
     let main = commit_on(&origin, "main", "advance again");
     fetch(&bare, &url, &token(), FAST).result.unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
-    assert_eq!(origin_head().as_deref(), Some("refs/remotes/origin/main"));
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/caf\xe9"[..])
+    );
     assert_eq!(ref_id(&bare, "refs/heads/main"), local_main);
     assert_ne!(local_main, main);
 
@@ -3795,6 +3801,10 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
     fetch(&bare, &url, &token(), FAST).result.unwrap();
     assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
     assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/main"[..])
+    );
 }
 
 #[test]
