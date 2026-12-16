@@ -22,6 +22,7 @@ import { RuntimeCreateForm, type CreatedRuntimePayload } from "@/components/runt
 import { RuntimeCreatedConnectPanel } from "@/components/runtime-created-connect-panel";
 import { OnboardingGit } from "@/components/onboarding-git";
 import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
+import { RemoteSurfacesRetry } from "@/components/repository-cutover";
 import { Input } from "@/components/ui/input";
 import { SettingsLoading, SettingsRow, SettingsSection } from "@/components/ui/settings";
 import { Toaster } from "@/components/ui/sonner";
@@ -392,12 +393,17 @@ function OnboardingContent() {
   const remoteSurfaces = useRemoteSurfaces({
     enabled: progress?.step === "git" || progress?.step === "project",
   });
-  const remotePath =
-    remoteSurfaces.surfaces === undefined
-      ? "pending"
-      : remoteSurfaces.surfaces.remotes
-        ? "remotes"
-        : "legacy";
+  const remotePath = remoteSurfaces.surfaces?.remotes ? "remotes" : "legacy";
+  // The repository steps mount once the served contract is known, so a draft
+  // typed into them is never wiped by the remount that resolving it would cause.
+  const surfacesUnresolved =
+    remoteSurfaces.surfaces === undefined ? (
+      remoteSurfaces.error ? (
+        <RemoteSurfacesRetry onRetry={remoteSurfaces.retry} />
+      ) : (
+        <SettingsLoading data-testid="onboarding-surfaces-loading" />
+      )
+    ) : null;
   const [errorStep, setErrorStep] = useState(current);
   if (errorStep !== current) {
     setErrorStep(current);
@@ -830,23 +836,25 @@ function OnboardingContent() {
                     title="Connect Git"
                     description="Pick the repository for your first project, then choose how agents reach it."
                   >
-                    <Suspense fallback={<SettingsLoading />}>
-                      <OnboardingGit
-                        key={`${String(externalRevision)}:${remotePath}`}
-                        remotes={remoteSurfaces.surfaces?.remotes}
-                        saved={{ draft: progress.draft, sources: progress.sources }}
-                        accountId={progress.accountId}
-                        sources={progress.sources}
-                        initialDraft={progress.draft}
-                        revision={progress.revision}
-                        runtimeId={progress.runtimeId}
-                        stagedToken={stagedToken}
-                        onStageToken={setStagedToken}
-                        outcome={progress.lastGithubOutcome}
-                        save={saveGit}
-                        refresh={refresh}
-                      />
-                    </Suspense>
+                    {surfacesUnresolved ?? (
+                      <Suspense fallback={<SettingsLoading />}>
+                        <OnboardingGit
+                          key={`${String(externalRevision)}:${remotePath}`}
+                          remotes={remoteSurfaces.surfaces?.remotes}
+                          saved={{ draft: progress.draft, sources: progress.sources }}
+                          accountId={progress.accountId}
+                          sources={progress.sources}
+                          initialDraft={progress.draft}
+                          revision={progress.revision}
+                          runtimeId={progress.runtimeId}
+                          stagedToken={stagedToken}
+                          onStageToken={setStagedToken}
+                          outcome={progress.lastGithubOutcome}
+                          save={saveGit}
+                          refresh={refresh}
+                        />
+                      </Suspense>
+                    )}
                   </SettingsSection>
                 ) : null}
                 {progress?.step === "project" && progress.accountId ? (
@@ -855,45 +863,48 @@ function OnboardingContent() {
                     title="Create your first project"
                     description="You can skip and come back later from your organization page."
                   >
-                    <ProjectCreateForm
-                      key={`${String(externalRevision)}:${remotePath}`}
-                      onCreatingChange={setProjectCreating}
-                      accountId={progress.accountId}
-                      repository={projectRepository(progress, stagedToken)}
-                      onboarding={{
-                        initialDraft: progress.draft,
-                        // The form reads this at mount, before the progress effect runs.
-                        revision: () =>
-                          Math.max(progressRef.current?.revision ?? 0, progress.revision),
-                        saveDraft,
-                        refresh,
-                        onBack: backToGit,
-                      }}
-                      cancelLabel="Skip"
-                      onCancel={() => {
-                        void save({ complete: true })
-                          .then(() => {
-                            // No project means no manager chat: open the org's Projects settings.
-                            const accountId = progressRef.current?.accountId;
-                            const account = orgs.data?.find((a) => a.id === accountId);
-                            if (!account) throw new Error("Onboarding organization is not loaded");
-                            router.push(
-                              `/home?accountSlug=${encodeURIComponent(account.slug)}&settings=org-projects`,
-                            );
-                          })
-                          .catch((e: Error) => {
-                            setError(e);
-                          });
-                      }}
-                      onCreated={(project) => {
-                        setStagedToken(null);
-                        // Progress is already gone by now; the last saved one names the org.
-                        const accountId = progressRef.current?.accountId;
-                        const account = orgs.data?.find((a) => a.id === accountId);
-                        if (!account) throw new Error("Onboarding organization is not loaded");
-                        router.push(projectPath(account.slug, project.slug));
-                      }}
-                    />
+                    {surfacesUnresolved ?? (
+                      <ProjectCreateForm
+                        key={`${String(externalRevision)}:${remotePath}`}
+                        onCreatingChange={setProjectCreating}
+                        accountId={progress.accountId}
+                        repository={projectRepository(progress, stagedToken)}
+                        onboarding={{
+                          initialDraft: progress.draft,
+                          // The form reads this at mount, before the progress effect runs.
+                          revision: () =>
+                            Math.max(progressRef.current?.revision ?? 0, progress.revision),
+                          saveDraft,
+                          refresh,
+                          onBack: backToGit,
+                        }}
+                        cancelLabel="Skip"
+                        onCancel={() => {
+                          void save({ complete: true })
+                            .then(() => {
+                              // No project means no manager chat: open the org's Projects settings.
+                              const accountId = progressRef.current?.accountId;
+                              const account = orgs.data?.find((a) => a.id === accountId);
+                              if (!account)
+                                throw new Error("Onboarding organization is not loaded");
+                              router.push(
+                                `/home?accountSlug=${encodeURIComponent(account.slug)}&settings=org-projects`,
+                              );
+                            })
+                            .catch((e: Error) => {
+                              setError(e);
+                            });
+                        }}
+                        onCreated={(project) => {
+                          setStagedToken(null);
+                          // Progress is already gone by now; the last saved one names the org.
+                          const accountId = progressRef.current?.accountId;
+                          const account = orgs.data?.find((a) => a.id === accountId);
+                          if (!account) throw new Error("Onboarding organization is not loaded");
+                          router.push(projectPath(account.slug, project.slug));
+                        }}
+                      />
+                    )}
                   </SettingsSection>
                 ) : null}
               </>

@@ -173,7 +173,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   await page.getByTestId("settings-runtime-submit").click();
   const apiKeyField = page.getByTestId("settings-runtime-api-key");
   await expect(apiKeyField).toBeVisible();
-  // Holding the first surfaces read renders the Git step before the served contract is known.
+  // Holding the first surfaces read keeps the Git form unmounted until the served contract is known.
   const firstSurfaces = fixtures.holdSurfaces();
   runtime = await connectFakeRuntime(client, appBaseURL(), {
     created: {
@@ -187,14 +187,13 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   const projectHeading = page.getByRole("heading", { name: "Create your first project" });
   await expect(gitHeading).toBeVisible({ timeout: RUNTIME_CONNECT_TIMEOUT_MS });
   const repoUrl = page.getByTestId("onboarding-repo-url");
-  // The step mounted while the contract was unresolved remounts once it resolves.
+  // No form exists to take a draft that resolving the contract would discard.
   await firstSurfaces.arrived;
-  await repoUrl.evaluate((input) => {
-    input.setAttribute("data-e2e-unresolved", "");
-  });
+  await expect(page.getByTestId("onboarding-surfaces-loading")).toBeVisible();
+  await expect(repoUrl).toHaveCount(0);
   firstSurfaces.release();
-  await expect(page.locator("[data-e2e-unresolved]")).toHaveCount(0);
   await expect(repoUrl).toBeEditable();
+  await expect(page.getByTestId("onboarding-surfaces-loading")).toHaveCount(0);
   const token = page.getByTestId("onboarding-token");
   const stagedToken = page.getByTestId("onboarding-token-replace");
   const gitContinue = page.getByTestId("onboarding-git-continue");
