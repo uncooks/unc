@@ -2296,6 +2296,7 @@ fn preparation_cancellation_stops_retry_and_backoff() {
         },
         None,
         Some(&control),
+        LateSuccess::Refuse,
         || {
             calls += 1;
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2657,6 +2658,332 @@ fn default_budget_only_without_caller_bounds() {
             .0,
         supplied.0
     );
+}
+
+/// Clears the fetch seams when a test ends, panics included.
+struct ResetSeams;
+
+impl Drop for ResetSeams {
+    fn drop(&mut self) {
+        seams::DEADLINE_EXPIRED.with(|expired| expired.set(false));
+        let hook = seams::TRANSFER_PROGRESS.with(|hook| hook.borrow_mut().take());
+        drop(hook);
+    }
+}
+
+fn force_deadline_expired(expired: bool) {
+    seams::DEADLINE_EXPIRED.with(|flag| flag.set(expired));
+}
+
+fn on_transfer_progress(hook: impl FnMut(&git2::Progress<'_>) + 'static) {
+    seams::TRANSFER_PROGRESS.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn test_control(deadline: Instant, cancelled: bool) -> OperationControl {
+    OperationControl {
+        deadline,
+        cancelled: vec![std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            cancelled,
+        ))],
+        progress: None,
+    }
+}
+
+#[test]
+fn only_cancellation_stops_a_fetch_that_resolves_deltas() {
+    let _reset = ResetSeams;
+    let later = Instant::now() + Duration::from_secs(60);
+    let live = FetchDeadline(later);
+    let elapsed = FetchDeadline(Instant::now());
+    let open = test_control(later, false);
+    let expired = test_control(Instant::now(), false);
+    let cancelled = test_control(later, true);
+    let cases = [
+        (false, None, None, true),
+        (false, Some(live), Some(&open), true),
+        (false, Some(elapsed), None, false),
+        (false, Some(elapsed), Some(&open), false),
+        (false, None, Some(&expired), false),
+        (false, Some(live), Some(&cancelled), false),
+        (true, None, None, true),
+        (true, Some(live), Some(&open), true),
+        (true, Some(elapsed), None, true),
+        (true, Some(elapsed), Some(&expired), true),
+        (true, None, Some(&cancelled), false),
+        (true, Some(live), Some(&cancelled), false),
+    ];
+    for (case, (indexing, deadline, control, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            may_continue(indexing, deadline, control),
+            expected,
+            "case {case}: indexing={indexing}"
+        );
+    }
+
+    // The seam elapses every deadline and leaves cancellation alone.
+    force_deadline_expired(true);
+    assert!(!live.active());
+    assert!(live.check().is_err());
+    assert!(live.check_git().is_err());
+    assert!(!open.active());
+    assert!(!open.cancelled());
+    assert!(cancelled.cancelled());
+    assert!(!may_continue(false, Some(live), Some(&open)));
+    assert!(may_continue(true, Some(live), Some(&open)));
+    assert!(!may_continue(true, Some(live), Some(&cancelled)));
+}
+
+#[test]
+fn late_success_is_kept_only_when_accepted() {
+    let _reset = ResetSeams;
+    let later = || Instant::now() + Duration::from_secs(60);
+    for late_success in [LateSuccess::Accept, LateSuccess::Refuse] {
+        // The deadline elapses, the control's deadline elapses, or a
+        // cancellation flag is set while the attempt runs.
+        for stop in ["deadline", "control deadline", "cancel"] {
+            let operation = test_control(later(), false);
+            let (deadline, control) = match stop {
+                "deadline" => (Some(FetchDeadline(later())), None),
+                _ => (None, Some(&operation)),
+            };
+            let mut calls = 0;
+            let result = with_retry_control("fetch", FAST, deadline, control, late_success, || {
+                calls += 1;
+                match stop {
+                    "cancel" => control.unwrap().cancelled[0]
+                        .store(true, std::sync::atomic::Ordering::SeqCst),
+                    _ => force_deadline_expired(true),
+                }
+                Ok(7)
+            });
+            force_deadline_expired(false);
+            assert_eq!((calls, result.attempts), (1, 1), "{late_success:?} {stop}");
+            match late_success {
+                LateSuccess::Accept => assert_eq!(result.result.unwrap(), 7, "{stop}"),
+                LateSuccess::Refuse => {
+                    let error = result.result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("deadline elapsed"),
+                        "{stop}: {error}"
+                    );
+                    assert_eq!(error.error_class(), crate::types::ErrorClass::Transient);
+                }
+            }
+        }
+
+        // A failed attempt reports the deadline and starts no retry.
+        let mut calls = 0;
+        let result = with_retry_control(
+            "fetch",
+            FAST,
+            Some(FetchDeadline(later())),
+            None,
+            late_success,
+            || {
+                calls += 1;
+                force_deadline_expired(true);
+                Err::<(), _>(git2::Error::new(
+                    ErrorCode::GenericError,
+                    ErrorClass::Net,
+                    "connection reset",
+                ))
+            },
+        );
+        force_deadline_expired(false);
+        assert_eq!((calls, result.attempts), (1, 1), "{late_success:?}");
+        let error = result.result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fetch: FetchRepo execution deadline elapsed"),
+            "{late_success:?}: {error}"
+        );
+
+        // No attempt starts after the deadline.
+        let result = with_retry_control(
+            "fetch",
+            FAST,
+            Some(FetchDeadline(Instant::now())),
+            None,
+            late_success,
+            || -> Result<(), git2::Error> { panic!("an attempt started after the deadline") },
+        );
+        assert_eq!(result.attempts, 0);
+        assert!(result.result.is_err());
+    }
+}
+
+/// A forge repo, `clones` runtime clones with fresh tracking refs, then two
+/// origin commits on `main` that each rewrite a ~64 KiB text file, so the
+/// pack a fetch of `main` receives holds deltas. Returns the forge, the
+/// clones, and origin's `main` before and after the commits.
+fn forge_with_delta_pack(
+    clones: usize,
+) -> (
+    TestForge,
+    Vec<(tempfile::TempDir, std::path::PathBuf)>,
+    String,
+    String,
+) {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let clones: Vec<_> = (0..clones)
+        .map(|_| {
+            let (dir, bare) = runtime_clone(&forge, "repo");
+            fetch(&bare, &forge.url("repo"), &token(), FAST)
+                .result
+                .unwrap();
+            (dir, bare)
+        })
+        .collect();
+    let origin = forge.repo_path("repo");
+    let before = ref_id(&origin, "refs/heads/main");
+    let text = |revision: usize| -> String {
+        (0..2048)
+            .map(|line| {
+                if line % 512 == 0 {
+                    format!("line {line:05} at revision {revision}\n")
+                } else {
+                    format!("line {line:05} of the delta fixture\n")
+                }
+            })
+            .collect()
+    };
+    commit_file(&origin, "main", "large.txt", &text(1));
+    let after = commit_file(&origin, "main", "large.txt", &text(2));
+    (forge, clones, before, after)
+}
+
+/// How a test bounds a bare-clone fetch: a `FetchDeadline` or an
+/// `OperationControl`.
+#[derive(Clone, Copy, Debug)]
+enum FetchBound {
+    Deadline,
+    Control,
+}
+
+fn bounded_fetch(
+    forge: &TestForge,
+    bare: &Path,
+    bound: FetchBound,
+    control: &OperationControl,
+) -> Attempted<()> {
+    match bound {
+        FetchBound::Deadline => fetch_bounded(
+            bare,
+            &forge.url("repo"),
+            &token(),
+            None,
+            FAST,
+            FetchDeadline(Instant::now() + Duration::from_secs(60)),
+        ),
+        FetchBound::Control => {
+            fetch_controlled(bare, &forge.url("repo"), &token(), FAST, Some(control))
+        }
+    }
+}
+
+#[test]
+fn a_deadline_at_the_end_of_pack_receipt_fails_the_fetch_and_keeps_tracking_refs() {
+    let (forge, clones, before, _) = forge_with_delta_pack(2);
+    for (bound, (_dir, bare)) in [FetchBound::Deadline, FetchBound::Control]
+        .into_iter()
+        .zip(&clones)
+    {
+        let _reset = ResetSeams;
+        let received = std::rc::Rc::new(Cell::new(false));
+        let resolving = std::rc::Rc::new(Cell::new(false));
+        on_transfer_progress({
+            let (received, resolving) = (received.clone(), resolving.clone());
+            move |stats| {
+                if stats.total_deltas() > 0 {
+                    resolving.set(true);
+                } else if stats.total_objects() > 0
+                    && stats.received_objects() == stats.total_objects()
+                {
+                    received.set(true);
+                    force_deadline_expired(true);
+                }
+            }
+        });
+        let control = test_control(Instant::now() + Duration::from_secs(60), false);
+        let result = bounded_fetch(&forge, bare, bound, &control);
+        assert!(received.get(), "{bound:?}: the whole pack arrived");
+        assert!(
+            !resolving.get(),
+            "{bound:?}: aborted before delta resolution"
+        );
+        let error = result.result.unwrap_err();
+        assert!(
+            error.to_string().contains("deadline elapsed"),
+            "{bound:?}: {error}"
+        );
+        assert_eq!(error.error_class(), crate::types::ErrorClass::Transient);
+        assert_eq!(
+            result.attempts, 1,
+            "{bound:?}: no attempt after the deadline"
+        );
+        assert_eq!(
+            ref_id(bare, "refs/remotes/origin/main"),
+            before,
+            "{bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_deadline_during_delta_resolution_lets_the_fetch_finish() {
+    let (forge, clones, before, after) = forge_with_delta_pack(2);
+    for (bound, (_dir, bare)) in [FetchBound::Deadline, FetchBound::Control]
+        .into_iter()
+        .zip(&clones)
+    {
+        let _reset = ResetSeams;
+        let resolving = std::rc::Rc::new(Cell::new(false));
+        on_transfer_progress({
+            let resolving = resolving.clone();
+            move |stats| {
+                if stats.total_deltas() > 0 && !resolving.get() {
+                    resolving.set(true);
+                    force_deadline_expired(true);
+                }
+            }
+        });
+        let control = test_control(Instant::now() + Duration::from_secs(60), false);
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), before);
+        let result = bounded_fetch(&forge, bare, bound, &control);
+        assert!(resolving.get(), "{bound:?}: the pack must hold deltas");
+        result
+            .result
+            .unwrap_or_else(|error| panic!("{bound:?}: {error}"));
+        assert_eq!(result.attempts, 1, "{bound:?}");
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), after, "{bound:?}");
+    }
+}
+
+#[test]
+fn a_cancel_during_delta_resolution_fails_the_fetch() {
+    let _reset = ResetSeams;
+    let (forge, clones, before, _) = forge_with_delta_pack(1);
+    let (_dir, bare) = &clones[0];
+    let control = test_control(Instant::now() + Duration::from_secs(60), false);
+    let cancel = control.cancelled[0].clone();
+    let resolving = std::rc::Rc::new(Cell::new(false));
+    on_transfer_progress({
+        let resolving = resolving.clone();
+        move |stats| {
+            if stats.total_deltas() > 0 {
+                resolving.set(true);
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    let result = fetch_controlled(bare, &forge.url("repo"), &token(), FAST, Some(&control));
+    assert!(resolving.get(), "the pack must hold deltas");
+    let error = result.result.unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(result.attempts, 1);
+    assert_eq!(ref_id(bare, "refs/remotes/origin/main"), before);
 }
 
 #[test]

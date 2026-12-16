@@ -49,12 +49,15 @@ pub struct OperationControl {
 }
 
 impl OperationControl {
-    fn active(&self) -> bool {
-        !self
-            .cancelled
+    /// True once any cancellation flag (stop, spawn abort) is set. The
+    /// deadline plays no part.
+    fn cancelled(&self) -> bool {
+        self.cancelled
             .iter()
             .any(|cancel| cancel.load(std::sync::atomic::Ordering::SeqCst))
-            && std::time::Instant::now() < self.deadline
+    }
+    fn active(&self) -> bool {
+        !self.cancelled() && !deadline_forced_expired() && std::time::Instant::now() < self.deadline
     }
     fn check(&self) -> Result<(), git2::Error> {
         if self.active() {
@@ -65,6 +68,59 @@ impl OperationControl {
             ))
         }
     }
+}
+
+/// Whether a fetch callback lets libgit2 go on. Until the indexer resolves
+/// deltas, the deadline and the control (cancellation and its deadline) bound
+/// the attempt; from then on only cancellation stops it.
+fn may_continue(
+    indexing: bool,
+    deadline: Option<FetchDeadline>,
+    control: Option<&OperationControl>,
+) -> bool {
+    if indexing {
+        !control.is_some_and(OperationControl::cancelled)
+    } else {
+        deadline.is_none_or(FetchDeadline::active) && control.is_none_or(OperationControl::active)
+    }
+}
+
+/// Test seams for the fetch callbacks. libgit2 runs callbacks on the thread
+/// that called the fetch, so a test that calls a fetch directly controls them
+/// through these thread-locals.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::cell::{Cell, RefCell};
+
+    pub(crate) type TransferHook = Box<dyn FnMut(&git2::Progress<'_>)>;
+
+    thread_local! {
+        /// Every `FetchDeadline` and `OperationControl` deadline reads as
+        /// elapsed while set.
+        pub(crate) static DEADLINE_EXPIRED: Cell<bool> = const { Cell::new(false) };
+        /// Called with the stats at the start of each fetch transfer-progress
+        /// callback.
+        pub(crate) static TRANSFER_PROGRESS: RefCell<Option<TransferHook>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe_transfer(stats: &git2::Progress<'_>) {
+        TRANSFER_PROGRESS.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(stats);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+fn deadline_forced_expired() -> bool {
+    seams::DEADLINE_EXPIRED.with(Cell::get)
+}
+
+#[cfg(not(test))]
+fn deadline_forced_expired() -> bool {
+    false
 }
 
 fn transfer_percent(received: usize, objects: usize, indexed: usize, deltas: usize) -> Option<u8> {
@@ -216,11 +272,15 @@ impl FetchDeadline {
     }
 
     pub fn check(self) -> Result<(), WorktreeCliError> {
-        if self.remaining().is_zero() {
+        if self.elapsed() {
             Err(Self::error())
         } else {
             Ok(())
         }
+    }
+
+    fn elapsed(self) -> bool {
+        deadline_forced_expired() || self.remaining().is_zero()
     }
 
     pub fn error() -> WorktreeCliError {
@@ -241,7 +301,7 @@ impl FetchDeadline {
     }
 
     fn active(self) -> bool {
-        !self.remaining().is_zero()
+        !self.elapsed()
     }
 }
 
@@ -556,7 +616,19 @@ fn with_retry_deadline<T>(
     deadline: Option<FetchDeadline>,
     op: impl FnMut() -> Result<T, git2::Error>,
 ) -> Attempted<T> {
-    with_retry_control(label, policy, deadline, None, op)
+    with_retry_control(label, policy, deadline, None, LateSuccess::Refuse, op)
+}
+
+/// What [`with_retry_control`] does with an attempt that succeeded although
+/// the deadline elapsed or the control stopped while it ran. A failed attempt
+/// reports the deadline or cancellation either way, and no new attempt starts
+/// after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateSuccess {
+    /// Return the success: the attempt's work is complete and applied.
+    Accept,
+    /// Report the deadline or cancellation instead of the success.
+    Refuse,
 }
 
 fn with_retry_control<T>(
@@ -564,6 +636,7 @@ fn with_retry_control<T>(
     policy: RetryPolicy,
     deadline: Option<FetchDeadline>,
     control: Option<&OperationControl>,
+    late_success: LateSuccess,
     mut op: impl FnMut() -> Result<T, git2::Error>,
 ) -> Attempted<T> {
     let mut attempts = 0;
@@ -589,7 +662,15 @@ fn with_retry_control<T>(
             }
         }
         attempts += 1;
-        let outcome = op();
+        let outcome = match op() {
+            Ok(value) if late_success == LateSuccess::Accept => {
+                return Attempted {
+                    result: Ok(value),
+                    attempts,
+                }
+            }
+            outcome => outcome,
+        };
         if control.is_some_and(|c| !c.active()) {
             return Attempted {
                 result: Err(WorktreeCliError::Transport {
@@ -802,12 +883,26 @@ struct FetchSummary {
     warnings: Vec<FetchWarning>,
 }
 
+/// What the deadline of a fetch attempt bounds. Cancellation flags of an
+/// [`OperationControl`] stop the attempt in either scope until the download
+/// returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineScope {
+    /// Every callback and the end of the attempt check the deadline.
+    WholeAttempt,
+    /// The deadline bounds the attempt until libgit2 resolves the deltas of a
+    /// fully received pack. Delta resolution, ref updates and the local
+    /// refreshes after them then run to completion.
+    UntilIndexing,
+}
+
 /// One fetch attempt. Returns the remote's default branch when advertised.
 ///
 /// A fetch that fails on an unreadable loose ref heals the repository's
 /// corrupt refs and fetches again. libgit2 stops at the first unreadable ref,
 /// so this repeats while each failure names a ref not seen before and the
 /// healer repaired something; the corrupt refs bound it.
+#[allow(clippy::too_many_arguments)]
 fn fetch_attempt(
     repo: &Repository,
     url: &str,
@@ -816,10 +911,13 @@ fn fetch_attempt(
     tags: AutotagOption,
     deadline: Option<FetchDeadline>,
     control: Option<&OperationControl>,
+    scope: DeadlineScope,
 ) -> Result<FetchSummary, git2::Error> {
     let mut named: Vec<String> = Vec::new();
     loop {
-        let error = match fetch_once(repo, url, credential, refspecs, tags, deadline, control) {
+        let error = match fetch_once(
+            repo, url, credential, refspecs, tags, deadline, control, scope,
+        ) {
             Ok(default_branch) => return Ok(default_branch),
             Err(error) => error,
         };
@@ -853,6 +951,7 @@ fn corrupt_loose_ref(error: &git2::Error) -> Option<&str> {
         .filter(|name| name.starts_with("refs/"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_once(
     repo: &Repository,
     url: &str,
@@ -861,6 +960,7 @@ fn fetch_once(
     tags: AutotagOption,
     deadline: Option<FetchDeadline>,
     control: Option<&OperationControl>,
+    scope: DeadlineScope,
 ) -> Result<FetchSummary, git2::Error> {
     if let Some(control) = control {
         control.check()?;
@@ -871,6 +971,9 @@ fn fetch_once(
     let origin = origin_of(url);
     let secret_requests = Cell::new(0);
     let username_requests = Cell::new(0);
+    // Latched once the attempt is past the deadline's scope; every progress
+    // callback below reads it.
+    let indexing = &Cell::new(false);
     let mut callbacks = RemoteCallbacks::new();
     let mut credentials = credential_callback(
         origin.clone(),
@@ -898,6 +1001,13 @@ fn fetch_once(
     });
     let mut high_water = 0;
     callbacks.transfer_progress(move |stats| {
+        #[cfg(test)]
+        seams::observe_transfer(&stats);
+        // libgit2 sets `total_deltas` once the whole pack arrived and its
+        // trailer checksum matched, as the indexer starts resolving deltas.
+        if scope == DeadlineScope::UntilIndexing && stats.total_deltas() > 0 {
+            indexing.set(true);
+        }
         if let Some(percent) = transfer_percent(
             stats.received_objects(),
             stats.total_objects(),
@@ -909,13 +1019,16 @@ fn fetch_once(
                 sink(high_water);
             }
         }
-        deadline.is_none_or(FetchDeadline::active) && control.is_none_or(OperationControl::active)
+        may_continue(indexing.get(), deadline, control)
     });
-    callbacks.sideband_progress(move |_| {
-        deadline.is_none_or(FetchDeadline::active) && control.is_none_or(OperationControl::active)
-    });
+    callbacks.sideband_progress(move |_| may_continue(indexing.get(), deadline, control));
     callbacks.update_tips(move |_, _, _| {
-        deadline.is_none_or(FetchDeadline::active) && control.is_none_or(OperationControl::active)
+        // libgit2 updates refs only after the download returned, so a pack
+        // without deltas also has its refs applied in full.
+        if scope == DeadlineScope::UntilIndexing {
+            indexing.set(true);
+        }
+        may_continue(indexing.get(), deadline, control)
     });
     let proxy = proxy_for(origin.as_ref());
     let mut proxy_options = ProxyOptions::new();
@@ -931,11 +1044,15 @@ fn fetch_once(
         .follow_redirects(RemoteRedirect::Initial);
     let mut remote = anonymous_remote(repo, url)?;
     remote.fetch(refspecs, Some(&mut options), Some("unc: fetch"))?;
-    if let Some(control) = control {
-        control.check()?;
-    }
-    if let Some(deadline) = deadline {
-        deadline.check_git()?;
+    // In `UntilIndexing` the pack and the refs are in place now; the checks
+    // and refreshes below are local and finish regardless of the deadline.
+    if scope == DeadlineScope::WholeAttempt {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        if let Some(deadline) = deadline {
+            deadline.check_git()?;
+        }
     }
     // libgit2 can succeed with no matching refs. An exact branch refresh must
     // not treat that as evidence that its cached tracking ref is current.
@@ -1095,6 +1212,10 @@ fn fetch_refs(
     ))
 }
 
+/// Fetch `refspecs` into a bare clone. The deadline (and the control's) stops
+/// an attempt only until libgit2 resolves the deltas of a fully received
+/// pack, and no attempt starts after it; an attempt that got past that point
+/// finishes and reports success unless a cancellation flag stopped it first.
 #[allow(clippy::too_many_arguments)]
 fn fetch_refs_controlled(
     bare_path: &Path,
@@ -1117,9 +1238,25 @@ fn fetch_refs_controlled(
             }
         }
     };
-    let attempted = with_retry_control("git fetch origin", policy, deadline, control, || {
-        fetch_attempt(&repo, url, credential, refspecs, tags, deadline, control)
-    });
+    let attempted = with_retry_control(
+        "git fetch origin",
+        policy,
+        deadline,
+        control,
+        LateSuccess::Accept,
+        || {
+            fetch_attempt(
+                &repo,
+                url,
+                credential,
+                refspecs,
+                tags,
+                deadline,
+                control,
+                DeadlineScope::UntilIndexing,
+            )
+        },
+    );
     Attempted {
         result: attempted.result.map(|summary| summary.warnings),
         attempts: attempted.attempts,
@@ -1192,6 +1329,7 @@ pub fn fetch_start_point_controlled(
         policy,
         deadline,
         control,
+        LateSuccess::Refuse,
         || {
             // Each retry starts empty too: a partial failed transfer is not
             // evidence that a later remote still supplies the requested SHA.
@@ -1206,6 +1344,7 @@ pub fn fetch_start_point_controlled(
                 AutotagOption::None,
                 deadline,
                 control,
+                DeadlineScope::WholeAttempt,
             )?;
             Ok((quarantine, source))
         },
@@ -1273,17 +1412,25 @@ pub fn clone_bare_controlled(
             }
         }
     };
-    let attempted = with_retry_control("git clone --bare", policy, deadline, control, || {
-        fetch_attempt(
-            &repo,
-            url,
-            credential,
-            &["+refs/heads/*:refs/heads/*"],
-            AutotagOption::All,
-            deadline,
-            control,
-        )
-    });
+    let attempted = with_retry_control(
+        "git clone --bare",
+        policy,
+        deadline,
+        control,
+        LateSuccess::Refuse,
+        || {
+            fetch_attempt(
+                &repo,
+                url,
+                credential,
+                &["+refs/heads/*:refs/heads/*"],
+                AutotagOption::All,
+                deadline,
+                control,
+                DeadlineScope::WholeAttempt,
+            )
+        },
+    );
     let result = attempted.result.and_then(|summary| {
         let fail = |what: &str, error: git2::Error| {
             WorktreeCliError::CommandFailed(format!(
@@ -1417,6 +1564,7 @@ pub fn check_mergeable(
             AutotagOption::Auto,
             deadline,
             None,
+            DeadlineScope::WholeAttempt,
         )
     });
     let result = fetched.result.and_then(|_| {
@@ -1710,6 +1858,7 @@ fn push(
             AutotagOption::Auto,
             deadline,
             None,
+            DeadlineScope::WholeAttempt,
         )
     });
     // A successful fetch is fresh remote evidence, including for a stale hook lease.
