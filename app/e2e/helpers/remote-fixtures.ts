@@ -1,4 +1,4 @@
-import type { Page, Request, Route } from "@playwright/test";
+import type { Page, Request, Response, Route } from "@playwright/test";
 import {
   TRPCError,
   type inferRouterError,
@@ -8,7 +8,9 @@ import {
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 import { TRPC_ERROR_CODES_BY_KEY, type TRPC_ERROR_CODE_KEY } from "@trpc/server/rpc";
 import superjson from "superjson";
+import { z } from "zod";
 import { isJsonObject, type JsonObject, type JsonValue } from "@/lib/json-value";
+import type { SealedSecretInput } from "@/lib/sealed-secret";
 import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/engine/messages/sentinels";
 import { repositoryCoordinates } from "@/server/git/repo-url";
@@ -67,6 +69,11 @@ interface Operation {
   input: JsonValue | undefined;
 }
 
+/** What the page received for one operation. */
+export type CallOutcome =
+  | { kind: "result"; data: JsonValue }
+  | { kind: "error"; code: string; message: string };
+
 export interface CallEntry {
   /** Position in the page's tRPC traffic, counting every operation. */
   seq: number;
@@ -74,6 +81,8 @@ export interface CallEntry {
   type: "query" | "mutation";
   owner: "fixture" | "real";
   input: JsonValue | undefined;
+  /** Set once the page's response body for this operation was read. */
+  outcome?: CallOutcome;
 }
 
 type Answer =
@@ -140,6 +149,30 @@ interface FixtureRemote {
   connection: Connection | null;
   blockers: string[];
 }
+
+/** The native connection the saved first-run draft names. */
+interface NativeChoice {
+  kind: "github_app" | "gitlab_bot";
+  integrationId: string;
+}
+
+/** The fields of `bootstrap.status` the server's first-run checks read. */
+const onboardingStatusSchema = z.object({
+  progress: z
+    .object({
+      revision: z.number(),
+      step: z.string(),
+      accountId: z.string().nullable(),
+      draft: z.object({
+        repoUrl: z.string(),
+        source: z.enum(["github", "gitlab", "pat"]),
+        integrationId: z.string(),
+        connectRepository: z.boolean(),
+      }),
+      sources: z.object({ github: z.boolean(), gitlab: z.boolean(), pat: z.boolean() }),
+    })
+    .nullable(),
+});
 
 interface FixtureProject {
   id: string;
@@ -248,6 +281,18 @@ function batchStatus(items: readonly JsonValue[]): number {
   return statuses.size === 1 && only !== undefined ? only : 207;
 }
 
+/** One item of a tRPC response body, as the client decodes it. */
+function outcomeOf(item: JsonValue | undefined): CallOutcome | undefined {
+  if (item === undefined || !isJsonObject(item)) return undefined;
+  const result = item.result;
+  if (result !== undefined && isJsonObject(result) && result.data !== undefined)
+    return { kind: "result", data: superjson.parse<JsonValue>(JSON.stringify(result.data)) };
+  const error = item.error;
+  if (error === undefined || !isJsonObject(error)) return undefined;
+  const shape = superjson.parse<ErrorShape>(JSON.stringify(error));
+  return { kind: "error", code: shape.data.code, message: shape.message };
+}
+
 function envelope(answer: Exclude<Answer, { kind: "abort" }>): JsonValue {
   return answer.kind === "result"
     ? { result: { data: serialize(answer.data) } }
@@ -263,12 +308,13 @@ async function realCall(
   page: Page,
   path: string,
   type: "query" | "mutation",
-  input: object,
+  input?: object,
 ): Promise<JsonValue> {
   const serialized = JSON.stringify(superjson.serialize(input));
+  const query = input === undefined ? "" : `?input=${encodeURIComponent(serialized)}`;
   const response =
     type === "query"
-      ? await page.request.get(`${TRPC_PREFIX}${path}?input=${encodeURIComponent(serialized)}`, {
+      ? await page.request.get(`${TRPC_PREFIX}${path}${query}`, {
           timeout: REAL_CALL_TIMEOUT_MS,
           maxRetries: READ_RESET_RETRIES,
         })
@@ -341,10 +387,15 @@ export class RemoteFixtures {
   private readonly grants: Grant[] = [];
   private readonly repositories = new Map<string, { forgeRepoId: string; defaultBranch: string }>();
   private readonly faults = new Map<RemoteProcedure, Fault[]>();
+  private readonly surfaceHolds: Extract<Fault, { kind: "hold" }>[] = [];
   private readonly served: { path: string; code: string; message: string; status: number }[] = [];
   private aborted = 0;
   private pending = 0;
+  private patSerial = 0;
   private readonly sent: string[] = [];
+  private readonly refusedPats = new Set<string>();
+  /** The log entries of each intercepted request, in request order, awaiting its response. */
+  private readonly byRequest = new WeakMap<Request, { batch: boolean; entries: CallEntry[] }>();
 
   private constructor(
     private readonly page: Page,
@@ -357,6 +408,7 @@ export class RemoteFixtures {
     page.on("request", (request) => {
       fixtures.sent.push(`${request.url()}\n${request.postData() ?? ""}`);
     });
+    page.on("response", (response) => void fixtures.settle(response));
     page.on("websocket", (socket) => {
       if (!/\/ws\/user(\?|$)/.test(socket.url())) return;
       socket.on("framereceived", ({ payload }) => {
@@ -389,9 +441,14 @@ export class RemoteFixtures {
     return this.calls.filter((call) => call.path === path && call.seq > after);
   }
 
-  /** Every request the page sent (URL and body) that contains `text`. */
-  requestsContaining(text: string): string[] {
-    return this.sent.filter((request) => request.includes(text));
+  /** How many requests the page has sent; `requestsContaining` can start from it. */
+  get sentCount(): number {
+    return this.sent.length;
+  }
+
+  /** Every request the page sent (URL and body) from position `from` on that contains `text`. */
+  requestsContaining(text: string, from = 0): string[] {
+    return this.sent.slice(from).filter((request) => request.includes(text));
   }
 
   /** Browser diagnostics the fixture's own refusals and dropped responses produce. */
@@ -505,6 +562,18 @@ export class RemoteFixtures {
     else this.refuseNext("probe", "PRECONDITION_FAILED", RUNTIME_REQUIRED_CODE);
   }
 
+  /** The next first-run probe is denied: forge access, or no runtime to reach the forge. */
+  denyNextOnboardingProbe(reason: "access" | "runtime"): void {
+    if (reason === "access")
+      this.refuseNext("probeOnboarding", "BAD_REQUEST", ACCESS_DENIED_MESSAGE);
+    else this.refuseNext("probeOnboarding", "PRECONDITION_FAILED", RUNTIME_REQUIRED_CODE);
+  }
+
+  /** The forge refuses every token ending in `last4`; any other token is accepted. */
+  refusePat(last4: string): void {
+    this.refusedPats.add(last4);
+  }
+
   /** The next call to `procedure` commits, then its response errors or is dropped. */
   failAfterCommit(procedure: RemoteProcedure, outcome: "error" | "abort"): void {
     this.enqueue(procedure, { kind: "afterCommit", outcome });
@@ -512,22 +581,40 @@ export class RemoteFixtures {
 
   /** The next call to `procedure` commits on arrival; its response waits for `release`. */
   hold(procedure: RemoteProcedure, outcome: "respond" | "abort" = "respond"): HeldResponse {
+    const { fault, response } = this.held(outcome);
+    this.enqueue(procedure, fault);
+    return response;
+  }
+
+  /** The next surfaces read waits for `release`, then answers the surfaces set at that time. */
+  holdSurfaces(): HeldResponse {
+    const { fault, response } = this.held("respond");
+    this.surfaceHolds.push(fault);
+    return response;
+  }
+
+  private held(outcome: "respond" | "abort"): {
+    fault: Extract<Fault, { kind: "hold" }>;
+    response: HeldResponse;
+  } {
     const arrival = Promise.withResolvers<undefined>();
     const release = Promise.withResolvers<undefined>();
-    this.enqueue(procedure, {
-      kind: "hold",
-      outcome,
-      arrive: () => {
-        arrival.resolve(undefined);
-      },
-      released: release.promise,
-    });
     return {
-      arrived: arrival.promise,
-      release: () => {
-        const at = this.seq;
-        release.resolve(undefined);
-        return at;
+      fault: {
+        kind: "hold",
+        outcome,
+        arrive: () => {
+          arrival.resolve(undefined);
+        },
+        released: release.promise,
+      },
+      response: {
+        arrived: arrival.promise,
+        release: () => {
+          const at = this.seq;
+          release.resolve(undefined);
+          return at;
+        },
       },
     };
   }
@@ -680,17 +767,11 @@ export class RemoteFixtures {
     return fresh;
   }
 
-  private async create(
-    input: Inputs["createForAccount"],
-    onboarding?: { revision: number },
-  ): Promise<Outputs["createForAccount"]> {
+  private async create(input: Inputs["createForAccount"]): Promise<Outputs["createForAccount"]> {
     this.assertAccount(input.accountId);
     const { preview, ...fields } = input;
     const confirmed = preview ? this.confirmPreview(preview, null) : null;
-    const created = await createRealProject(this.page, {
-      ...fields,
-      ...(onboarding ? { onboarding } : {}),
-    });
+    const created = await createRealProject(this.page, fields);
     this.adopt(created);
     if (confirmed)
       this.seedRemote(created, {
@@ -702,6 +783,139 @@ export class RemoteFixtures {
       id: created.id as Outputs["createForAccount"]["id"],
       slug: created.slug,
       accountId: input.accountId,
+    };
+  }
+
+  /**
+   * The server's first-run checks, against the progress the real server saved:
+   * the exact revision and step, the saved repository, and a token exactly when
+   * the saved source is a PAT. Returns the native connection the draft names.
+   */
+  private async firstRun(
+    request: {
+      accountId: string;
+      revision: number;
+      step: "git" | "project";
+      gitToken: SealedSecretInput | undefined;
+    },
+    repoUrl: string | null,
+  ): Promise<NativeChoice | null> {
+    const { progress } = onboardingStatusSchema.parse(
+      await realCall(this.page, "bootstrap.status", "query"),
+    );
+    if (!progress) throw new Refusal("FORBIDDEN", "Onboarding is not in progress");
+    if (progress.revision !== request.revision)
+      throw new Refusal("CONFLICT", "Setup changed in another tab. Reload to continue.");
+    if (progress.accountId !== request.accountId)
+      throw new Refusal(
+        "CONFLICT",
+        `Setup moved to organization ${progress.accountId ?? "none"}, not ${request.accountId}. Reload to continue.`,
+      );
+    if (progress.step !== request.step)
+      throw new Refusal(
+        "CONFLICT",
+        `Setup moved to the ${progress.step} step, not ${request.step}. Reload to continue.`,
+      );
+    const { draft, sources } = progress;
+    if (request.step === "project" && draft.connectRepository !== (repoUrl !== null))
+      throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+    if (repoUrl === null) {
+      if (request.gitToken) throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      return null;
+    }
+    let saved: string | null = null;
+    try {
+      saved = this.canonical(draft.repoUrl).repoUrl;
+    } catch {
+      /* A saved URL the contract refuses matches nothing. */
+    }
+    if (
+      !sources[draft.source] ||
+      saved !== repoUrl ||
+      (draft.source === "pat") !== (request.gitToken !== undefined)
+    )
+      throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+    if (draft.source === "pat") return null;
+    return {
+      kind: draft.source === "github" ? "github_app" : "gitlab_bot",
+      integrationId: draft.integrationId,
+    };
+  }
+
+  /** A first-run verification: the PAT against the forge, or the covering integration. */
+  private onboardingPreview(
+    repoUrl: string,
+    choice: NativeChoice | null,
+    gitToken: SealedSecretInput | undefined,
+  ): Outputs["probe"] {
+    if (gitToken) {
+      if (gitToken.last4 !== null && this.refusedPats.has(gitToken.last4))
+        throw new Refusal("BAD_REQUEST", ACCESS_DENIED_MESSAGE);
+      const coordinates = repositoryCoordinates(repoUrl);
+      const known = this.repository(repoUrl);
+      return {
+        repoUrl: coordinates.repoUrl,
+        gitProvider: coordinates.gitProvider,
+        origin: coordinates.origin,
+        forgeRepoId: known.forgeRepoId,
+        defaultBranch: known.defaultBranch,
+      };
+    }
+    const connection = this.connectionFor(repoUrl, null, false);
+    if (
+      connection.ready &&
+      choice &&
+      (connection.kind !== choice.kind || connection.integrationId !== choice.integrationId)
+    )
+      throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+    return this.preview(repoUrl, null);
+  }
+
+  /**
+   * The first-run create: the same checks, then the real onboarding create,
+   * which completes setup, and the verified remote under the new project.
+   */
+  private async createOnboarding(
+    input: Inputs["createOnboarding"],
+  ): Promise<Outputs["createOnboarding"]> {
+    const { revision, gitToken, preview, ...fields } = input;
+    this.assertAccount(fields.accountId);
+    const repoUrl = preview ? this.canonical(preview.repoUrl).repoUrl : null;
+    const choice = await this.firstRun(
+      { accountId: fields.accountId, revision, step: "project", gitToken },
+      repoUrl,
+    );
+    const confirmed = repoUrl ? this.onboardingPreview(repoUrl, choice, gitToken) : null;
+    if (
+      preview &&
+      (!confirmed ||
+        (["repoUrl", "gitProvider", "origin", "forgeRepoId", "defaultBranch"] as const).some(
+          (field) => confirmed[field] !== preview[field],
+        ))
+    )
+      throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+    const created = await createRealProject(this.page, { ...fields, onboarding: { revision } });
+    this.adopt(created);
+    if (confirmed) {
+      if (gitToken) {
+        this.patSerial += 1;
+        this.grant(confirmed.repoUrl, {
+          kind: "pat",
+          integrationId: `int_fixture_pat_${String(this.patSerial)}`,
+          label: "Personal access token",
+          projects: [created.id],
+        });
+      }
+      this.seedRemote(created, {
+        name: "origin",
+        repoUrl: confirmed.repoUrl,
+        defaultBranch: confirmed.defaultBranch,
+      });
+    }
+    return {
+      id: created.id as Outputs["createOnboarding"]["id"],
+      slug: created.slug,
+      accountId: fields.accountId,
     };
   }
 
@@ -764,13 +978,14 @@ export class RemoteFixtures {
       this.assertAccount(accountId);
       return Promise.resolve(this.preview(repoUrl, projectId ?? null));
     },
-    probeOnboarding: ({ accountId, repoUrl }) => {
+    probeOnboarding: async ({ accountId, repoUrl, revision, step, gitToken }) => {
       this.assertAccount(accountId);
-      return Promise.resolve(this.preview(repoUrl, null));
+      const canonical = this.canonical(repoUrl).repoUrl;
+      const choice = await this.firstRun({ accountId, revision, step, gitToken }, canonical);
+      return this.onboardingPreview(canonical, choice, gitToken);
     },
     createForAccount: (input) => this.create(input),
-    createOnboarding: ({ revision, gitToken: _gitToken, ...input }) =>
-      this.create(input, { revision }),
+    createOnboarding: (input) => this.createOnboarding(input),
     add: ({ accountId, projectId, version, preview, name }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
@@ -812,7 +1027,14 @@ export class RemoteFixtures {
   }
 
   private async answer(operation: Operation): Promise<Answer> {
-    if (operation.path === SURFACES_PATH) return { kind: "result", data: { ...this.surfaces } };
+    if (operation.path === SURFACES_PATH) {
+      const held = this.surfaceHolds.shift();
+      if (held) {
+        held.arrive();
+        await held.released;
+      }
+      return { kind: "result", data: { ...this.surfaces } };
+    }
     const procedure = remoteProcedure(operation.path.slice(REMOTES_PREFIX.length));
     const fault = procedure ? this.faults.get(procedure)?.shift() : undefined;
     let answer: Answer;
@@ -887,21 +1109,41 @@ export class RemoteFixtures {
     return { items: body, response };
   }
 
-  private record(operation: Operation, type: CallEntry["type"]): void {
+  private record(operation: Operation, type: CallEntry["type"]): CallEntry {
     this.seq += 1;
-    this.calls.push({
+    const entry: CallEntry = {
       seq: this.seq,
       path: operation.path,
       type,
       owner: owned(operation.path) ? "fixture" : "real",
       input: operation.input,
+    };
+    this.calls.push(entry);
+    return entry;
+  }
+
+  /** Attaches what the page received to each operation of an intercepted request. */
+  private async settle(response: Response): Promise<void> {
+    const request = this.byRequest.get(response.request());
+    if (!request) return;
+    let body: JsonValue;
+    try {
+      body = (await response.json()) as JsonValue;
+    } catch {
+      // A page torn down mid-response leaves no body to read.
+      return;
+    }
+    const items = request.batch ? (Array.isArray(body) ? body : []) : [body];
+    request.entries.forEach((entry, index) => {
+      entry.outcome = outcomeOf(items[index]);
     });
   }
 
   private async handle(route: Route): Promise<void> {
     try {
       const parsed = parseOperations(route.request());
-      for (const operation of parsed.operations) this.record(operation, parsed.type);
+      const entries = parsed.operations.map((operation) => this.record(operation, parsed.type));
+      this.byRequest.set(route.request(), { batch: parsed.batch, entries });
       if (!parsed.operations.some((operation) => owned(operation.path))) {
         await route.fallback();
         return;
