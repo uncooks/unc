@@ -490,8 +490,6 @@ async function readArchivePullRequestMerge(
   provider: NonNullable<typeof projects.$inferSelect.gitProvider>;
   repository: NonNullable<Awaited<ReturnType<typeof freezeProviderTerminalRepository>>> | null;
 } | null> {
-  const selected = await readTaskExecutionRepository(db, task, project);
-  if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project))) return null;
   const [pullRequest] = await db
     .select({ prNumber: artifacts.prNumber })
     .from(artifacts)
@@ -509,6 +507,12 @@ async function readArchivePullRequestMerge(
     number = publication?.number ?? null;
   }
   if (number === null) return null;
+  const selected = await readTaskExecutionRepository(db, task, project);
+  if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project)))
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: `Could not verify pull request #${String(number)} status: task repository is unavailable`,
+    });
   const providerName =
     selected.kind === "pinned" ? selected.verifiedOwner.provider : requireRepo(project).gitProvider;
   let status: PullRequestStatus;

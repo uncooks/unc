@@ -68,12 +68,13 @@ import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
  * credential-free `remote.origin.url` and injects the token per fetch, so the
  * agent's shell has nothing to push with.
  */
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   agents,
   events,
+  projectGitRemotes,
   projectLinks,
   projects,
   spawnCredentialWitnesses,
@@ -106,6 +107,35 @@ export type LinkedRepoHostProject = MaybeRepoProject & {
   accountId: string;
 };
 
+async function hostHasRepository(
+  db: AppDbOrTx,
+  host: Pick<LinkedRepoHostProject, "id" | "accountId" | "repoUrl">,
+): Promise<boolean> {
+  if (host.repoUrl !== null) return true;
+  const [remote] = await db
+    .select({ id: projectGitRemotes.id })
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.projectId, host.id),
+        eq(projectGitRemotes.accountId, host.accountId),
+        ne(projectGitRemotes.state, "retired"),
+      ),
+    )
+    .limit(1);
+  return remote !== undefined;
+}
+
+/** Call under the project lock that also fences repository attachment. */
+export async function assertLinkedRepoScratchHost(tx: AppDbOrTx, projectId: string) {
+  const [host] = await tx
+    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  if (!host || (await hostHasRepository(tx, host)))
+    throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
+}
+
 /**
  * Resolve the read-only checkouts a manager spawn on `runtimeId` should carry.
  *
@@ -123,7 +153,7 @@ export async function resolveLinkedRepoWorkspaces(
   },
 ): Promise<LinkedRepoWorkspace[]> {
   const { hostProject } = opts;
-  if (hasRepo(hostProject) || (await projectHasRepositoryRows(db, hostProject.id))) return [];
+  if (await hostHasRepository(db, hostProject)) return [];
   const rows = await db
     .select({
       ...projectRepoSelection(),
@@ -253,7 +283,7 @@ export async function assertLinkedRepoWorkspaceOwners(
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, opts.taskId));
-  if (host?.repoUrl !== null || (await projectHasRepositoryRows(tx, host.id)))
+  if (!host || (await hostHasRepository(tx, host)))
     throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
   for (const repo of [...opts.repos].sort((a, b) =>
     (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),

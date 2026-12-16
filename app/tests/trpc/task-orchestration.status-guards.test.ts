@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { GitProviderError } from "@/server/git/errors";
+import { insertProjectRemote } from "@/server/git/project-remotes";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
@@ -117,7 +118,7 @@ import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestratio
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { createGitProviderForProject, RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import {
   ingestProviderTerminalEvent,
@@ -700,6 +701,84 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
 }
 
 describe("updateStatus on a merged pull request", () => {
+  it.each(["no reference", "PR artifact", "publication only"] as const)(
+    "archives a held checkout only without PR evidence: %s",
+    async (evidence) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "0");
+      const { db, pglite } = await createTestDatabase();
+      const readStatus = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus");
+      vi.mocked(createGitProviderForProject).mockClear();
+      try {
+        const setup = evidence === "no reference";
+        const s = await scaffoldTask(
+          db,
+          setup
+            ? { withWorker: false, taskStatus: "created" }
+            : { withWorker: false, coordinatorState: "working" },
+        );
+        if (!setup) {
+          await seedPublishedReview(db, s);
+          if (evidence === "PR artifact")
+            await db
+              .delete(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.taskId, s.taskId));
+          else
+            await db
+              .delete(artifacts)
+              .where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "pr")));
+        }
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId: s.accountId,
+            projectId: s.projectId,
+            defaultBranch: "main",
+            state: "attached",
+            origin: "https://github.com",
+            gitProvider: "github",
+            repoUrl: "https://github.com/o/r",
+            forgeRepoId: "7",
+          }),
+        );
+        await updateTaskPolicy(db, s.taskId, { deliveryCode: "required" });
+        await db
+          .update(tasks)
+          .set({ remoteId: remote.id, baseBranch: "main" })
+          .where(eq(tasks.id, s.taskId));
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        const request = {
+          projectId: s.projectId,
+          id: s.taskId,
+          ...(await abandonActionCredentials(db, s.taskId, "held-checkout-archive")),
+        };
+        const cancellations = () =>
+          db
+            .select({ id: events.id })
+            .from(events)
+            .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskCancelled")));
+        if (setup) {
+          expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "setup" });
+          const archived = await caller.updateStatus(request);
+          expect(archived).toMatchObject({ outcome: "abandoned" });
+          expect(await caller.updateStatus(request)).toEqual(archived);
+          expect(await cancellations()).toHaveLength(1);
+        } else {
+          await expect(caller.updateStatus(request)).rejects.toMatchObject({
+            code: "PRECONDITION_FAILED",
+            message: "Pinned task repositories require upgraded Git consumers",
+          });
+          expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "assess" });
+          expect(await cancellations()).toHaveLength(0);
+        }
+        expect(createGitProviderForProject).not.toHaveBeenCalled();
+        expect(readStatus).not.toHaveBeenCalled();
+      } finally {
+        readStatus.mockRestore();
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it("completes the task through the provider merge and replays the exact command", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

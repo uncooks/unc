@@ -31,6 +31,7 @@ import {
   type AgentExecutionTarget,
 } from "./agent-execution-repo";
 import { attributedCredentialExpired, credentialRepoIdentity } from "./credential-expiry";
+import { assertLinkedRepoScratchHost } from "./linked-repos";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
@@ -125,6 +126,7 @@ export async function assertSpawnRepositoryCredentials(
     )
   )
     throw new SessionSupersededError("Linked spawn credential does not match the launch manifest");
+  if (linked.length) await assertLinkedRepoScratchHost(tx, task.projectId);
   const credentials = [];
   if (snapshot?.kind === "git") {
     const target = await resolveAgentSnapshotTarget(tx, task, snapshot);

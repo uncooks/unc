@@ -1,4 +1,8 @@
-import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import {
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
@@ -981,6 +985,22 @@ async function convertLinkedFixture(db: TestDb, fixture: Scaffold, shared = fals
   };
 }
 
+function attachHostRepo(db: TestDb, { accountId, hostId }: Scaffold) {
+  const { repoUrl, verifiedOwner } = fixtureRoute("product");
+  return db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      accountId,
+      projectId: hostId,
+      defaultBranch: "main",
+      state: "attached",
+      origin: verifiedOwner.forgeOrigin,
+      gitProvider: verifiedOwner.provider,
+      repoUrl,
+      forgeRepoId: verifiedOwner.repositoryId,
+    }),
+  );
+}
+
 it("captures a linked read-only checkout even when its default requires signed commits", async () => {
   const { db, pglite } = await createTestDatabase();
   const rules = vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
@@ -1188,6 +1208,8 @@ describe("manager start on an idle runtime", () => {
     "legacy_cutover_witness_drift",
     "switched_default",
     "revoked_after_mark",
+    "retired_host",
+    "host_attached_after_mark",
     "explicit_empty",
     "missing",
   ] as const)(
@@ -1230,9 +1252,26 @@ describe("manager start on an idle runtime", () => {
           }
         }
         let converted =
-          variant === "switched_default" || variant === "revoked_after_mark"
+          variant === "switched_default" ||
+          variant === "revoked_after_mark" ||
+          variant === "retired_host" ||
+          variant === "host_attached_after_mark"
             ? await convertLinkedFixture(db, s)
             : null;
+        if (variant === "retired_host") {
+          const remote = await attachHostRepo(db, s);
+          expect(
+            await resolveLinkedRepoWorkspaces(db, {
+              hostProject: await hostProject(db, s.hostId),
+              runtimeId: s.runtimeId,
+            }),
+          ).toEqual([]);
+          await db.transaction(async (tx) => {
+            const target = { accountId: s.accountId, projectId: s.hostId, id: remote.id };
+            await retireProjectRemote(tx, target, "retiring");
+            await retireProjectRemote(tx, target, "retired");
+          });
+        }
         if (variant === "explicit_empty")
           await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.hostId));
         const first = await startManager(db, s);
@@ -1242,6 +1281,25 @@ describe("manager start on an idle runtime", () => {
         if (!firstOwner) throw new Error("First spawn missing");
         const [originalAgent] = await db.select().from(agents).where(eq(agents.id, first.agentId));
         expect(firstOwner.state).toBe("succeeded");
+        if (variant === "retired_host" || variant === "host_attached_after_mark") {
+          const [originalWitness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, firstOwner.id));
+          expect(originalWitness?.repoExpiries).toMatchObject([
+            {
+              remote: { linkedDirectory: "be", witness: { anchor: { projectId: s.linkedIds.be } } },
+            },
+          ]);
+          const firstSpawn = vi
+            .mocked(commands.sendRuntimeCommand)
+            .mock.calls.map(([, command]) => command)
+            .find((command) => command.type === "SpawnAgent");
+          expect(firstSpawn).toMatchObject({
+            type: "SpawnAgent",
+            linkedRepos: converted?.expected,
+          });
+        }
         const freshLegacyToken =
           variant === "legacy_cleanup_busy"
             ? await seedProjectGitToken(db, {
@@ -1422,23 +1480,28 @@ describe("manager start on an idle runtime", () => {
               ),
             );
         });
+        const attach = vi.fn(async () => {
+          await attachHostRepo(db, s);
+        });
         const afterMark =
           variant === "revoked_after_mark"
             ? revoke
-            : variant === "legacy_cutover_renamed_after_mark"
-              ? async () => {
-                  await rename();
-                }
-              : variant === "legacy_cutover_witness_drift"
+            : variant === "host_attached_after_mark"
+              ? attach
+              : variant === "legacy_cutover_renamed_after_mark"
                 ? async () => {
-                    await db
-                      .update(spawnCredentialWitnesses)
-                      .set({
-                        repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
-                      })
-                      .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+                    await rename();
                   }
-                : undefined;
+                : variant === "legacy_cutover_witness_drift"
+                  ? async () => {
+                      await db
+                        .update(spawnCredentialWitnesses)
+                        .set({
+                          repoExpiries: sql`jsonb_set(${spawnCredentialWitnesses.repoExpiries}, '{0,remote,linkedDirectory}', '"other-directory"')`,
+                        })
+                        .where(eq(spawnCredentialWitnesses.effectId, owner.id));
+                    }
+                  : undefined;
         await runEffectSweep(db, {
           effectIds: [owner.id],
           limit: 1,
@@ -1502,6 +1565,7 @@ describe("manager start on an idle runtime", () => {
           .mock.calls.filter(([, command]) => command.type === "SpawnAgent");
         if (
           variant === "revoked_after_mark" ||
+          variant === "host_attached_after_mark" ||
           variant === "missing" ||
           variant === "legacy_cutover_conflicting_proof" ||
           variant === "legacy_cutover_attempted" ||
@@ -1509,6 +1573,7 @@ describe("manager start on an idle runtime", () => {
           variant === "legacy_cutover_witness_drift"
         ) {
           expect(revoke).toHaveBeenCalledTimes(variant === "revoked_after_mark" ? 1 : 0);
+          expect(attach).toHaveBeenCalledTimes(variant === "host_attached_after_mark" ? 1 : 0);
           expect(spawns).toHaveLength(afterMark ? 1 : 0);
           expect(acceptedSpawns).toBe(0);
           if (migrating) expect(converted?.fake.issued).toHaveLength(afterMark ? 1 : 0);
