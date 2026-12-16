@@ -1,3 +1,4 @@
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
 import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
@@ -5430,17 +5431,17 @@ describe("staged repository-scoped Forge seed recovery", () => {
       { repoId: "7", fullName: "acme/alpha", key: "acme/alpha" },
       { repoId: "8", fullName: "acme/beta", key: "acme/beta" },
     ];
-    await db.insert(accountIntegrations).values({
+    const app = {
       id: integrationId,
       accountId: s.accountId,
-      provider: "github_app",
+      provider: "github_app" as const,
       displayName: "Shared Forge connection",
       externalId: "42",
-      accessMode: "all_projects",
+      accessMode: "all_projects" as const,
       config: {
         targetLogin: "acme",
-        targetType: "Organization",
-        repositorySelection: "selected",
+        targetType: "Organization" as const,
+        repositorySelection: "selected" as const,
         suspendedAt: null,
         boundByUserId: s.userId,
         coverageSyncedAt: now,
@@ -5453,7 +5454,8 @@ describe("staged repository-scoped Forge seed recovery", () => {
       },
       coverage,
       createdBy: s.userId,
-    });
+    };
+    await db.insert(accountIntegrations).values(app);
     const remotes = await db.transaction(async (tx) => {
       const result = [];
       for (const repo of coverage)
@@ -5486,8 +5488,8 @@ describe("staged repository-scoped Forge seed recovery", () => {
       name: "Repository seed conversation",
       isCollabWorkflow: true,
     });
-    for (const remote of remotes)
-      await db
+    const activate = (tx: AppDbOrTx, remote: typeof a) =>
+      tx
         .update(projectGitRemotes)
         .set({
           forgeAutomation: {
@@ -5502,15 +5504,28 @@ describe("staged repository-scoped Forge seed recovery", () => {
           },
         })
         .where(eq(projectGitRemotes.id, remote.id));
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL unc.git_backfill = 'on'`);
+      await activate(tx, a);
+    });
+    expect(await db.select().from(integrationLoopSeedDemands)).toEqual([]);
+    expect(await db.select().from(integrationLoopSeedStates)).toEqual([]);
+    expect(
+      await db
+        .select()
+        .from(integrationConnectionDefaults)
+        .where(eq(integrationConnectionDefaults.provider, "github")),
+    ).toEqual([]);
+    await activate(db, b);
 
     const staged = { mode: "remote-forge", pageSize: 1, maxMs: 60_000 } as const;
     const scopedKey = (remoteId: string) =>
       JSON.stringify(["forge-remote-seed-v1", connection.connectionKey, remoteId]);
     const aKey = scopedKey(a.id);
     const bKey = scopedKey(b.id);
-    expect(
-      (await db.select().from(integrationLoopSeedDemands)).map((row) => row.connectionKey),
-    ).toEqual(expect.arrayContaining([aKey, bKey]));
+    const demandKeys = async () =>
+      (await db.select().from(integrationLoopSeedDemands)).map((row) => row.connectionKey).sort();
+    expect(await demandKeys()).toEqual([bKey]);
     expect(await reconcileIntegrationLoopSeeds(db)).toEqual({ attempted: 0, failed: 0 });
     expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 2, failed: 0 });
     expect(await db.select().from(integrationLoopSeedDemands)).toEqual([]);
@@ -5537,6 +5552,118 @@ describe("staged repository-scoped Forge seed recovery", () => {
     ).toEqual([aKey]);
     expect(await reconcileIntegrationLoopSeeds(db, staged)).toEqual({ attempted: 1, failed: 0 });
     expect(await db.select().from(projectLoops)).toEqual(heads);
+
+    // A competing installation changes eligibility on just its covered repository.
+    const competingAlpha = randomUUID();
+    const competingBeta = randomUUID();
+    const candidate = (id: string, externalId: string, repo: (typeof coverage)[number]) => ({
+      ...app,
+      id,
+      externalId,
+      accessMode: "selected_projects" as const,
+      coverage: [repo],
+    });
+    await db
+      .insert(accountIntegrations)
+      .values([
+        candidate(competingAlpha, "43", required(coverage[0])),
+        candidate(competingBeta, "44", required(coverage[1])),
+      ]);
+    expect(await demandKeys()).toEqual([]);
+    const grant = {
+      accountId: s.accountId,
+      projectId: s.projectId,
+      accountIntegrationId: competingAlpha,
+    };
+    await db.insert(accountIntegrationProjects).values(grant);
+    expect(await demandKeys()).toEqual([aKey]);
+    await db.delete(integrationLoopSeedDemands);
+    await db
+      .update(accountIntegrationProjects)
+      .set({ accountIntegrationId: competingBeta })
+      .where(eq(accountIntegrationProjects.accountIntegrationId, competingAlpha));
+    expect(await demandKeys()).toEqual([aKey, bKey].sort());
+    await db.delete(integrationLoopSeedDemands);
+    await db.delete(accountIntegrations).where(eq(accountIntegrations.id, competingBeta));
+    expect(await demandKeys()).toEqual([bKey]);
+    await db.delete(integrationLoopSeedDemands);
+    await db.delete(accountIntegrations).where(eq(accountIntegrations.id, competingAlpha));
+    expect(await demandKeys()).toEqual([]);
+
+    const patId = randomUUID();
+    const patConfig = {
+      provider: "github" as const,
+      origin: a.origin,
+      owner: { login: "test-owner", email: null },
+      expiresAt: null,
+      refreshSeq: 0,
+      verifiedSecret: null,
+    };
+    await db.insert(accountIntegrations).values({
+      ...app,
+      id: patId,
+      provider: "git_pat",
+      externalId: null,
+      config: patConfig,
+      coverage: [],
+    });
+    const { sealTestSecret } = await import("../helpers/secrets");
+    const { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } =
+      await import("@/server/kbs/secrets-store");
+    const slot = { scope: "account" as const, scopeId: patId, name: SECRET_NAMES.gitPatToken };
+    const writeSlot = async (value: string) =>
+      putSealedSecret(db, {
+        accountId: s.accountId,
+        ...slot,
+        ...(await sealTestSecret(db, s.accountId, value)),
+      });
+    await writeSlot("initial-synthetic-pat");
+    expect(await demandKeys()).toEqual([]);
+    const stored = required(await getEnvelopeWithIdentity(db, slot));
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...patConfig,
+          verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+        },
+        coverage: [
+          {
+            forgeRepoId: required(a.forgeRepoId),
+            repoUrl: a.repoUrl,
+            repoUrlKey: a.repoUrlKey,
+            verifiedAt: now,
+          },
+        ],
+      })
+      .where(eq(accountIntegrations.id, patId));
+    expect(await demandKeys()).toEqual([aKey]);
+    await db.delete(integrationLoopSeedDemands);
+    await writeSlot("replacement-synthetic-pat");
+    expect(await demandKeys()).toEqual([aKey]);
+    await db.delete(integrationLoopSeedDemands);
+
+    const alphaLoop = required(
+      (await db.select().from(projectSubscriptions)).find(
+        (sub) =>
+          sub.authorityConfig.repository &&
+          isJsonObject(sub.authorityConfig.repository) &&
+          sub.authorityConfig.repository.id === alpha.id,
+      ),
+    );
+    await db
+      .update(projectLoops)
+      .set({ name: "Authored alpha seed" })
+      .where(eq(projectLoops.id, alphaLoop.loopId));
+    expect(await demandKeys()).toEqual([aKey]);
+    await db.delete(integrationLoopSeedDemands);
+
+    await db
+      .update(members)
+      .set({ role: "member" })
+      .where(and(eq(members.organizationId, s.accountId), eq(members.userId, s.userId)));
+    expect(await demandKeys()).toEqual([aKey, bKey].sort());
+    await db.delete(integrationLoopSeedDemands);
     await db
       .update(accountIntegrations)
       .set({ coverage: [required(coverage[0])] })
