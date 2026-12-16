@@ -425,6 +425,47 @@ normal configuration, with no activation override:
 base_compose up -d --no-deps --force-recreate app
 ```
 
+### Historical branch links — required before reopening ingress
+
+Keep ingress closed until the matching browser is deployed and the checks below
+pass together. Use disposable fixtures for replacement and retirement.
+
+- In `components/app-sidebar-right.tsx`, replace `ArtifactRow`'s reconstructed
+  `artifactHref` for `branch-pushed` only. Call
+  `task.resolveHistoricalBranchLink.mutate({taskId, artifactId: artifact.id})`
+  with the owning task. Do not require or fall back to project Git settings.
+- For both replay and live rows in `lib/chat-transcript-events.ts` and
+  `components/chat/transcript-event-row.tsx`, ignore any branch event URL
+  **including cached v35 rows**. Branch before the generic URL fallback.
+  Use the owning task and original event ID:
+  `task.resolveHistoricalBranchLink.mutate({taskId, eventId: ev.id})`.
+  Missing IDs or uncorroborated legacy data mean text only. New wire payloads
+  omit branch URLs; stored events are unchanged. Keep PR, commit and other
+  actions separate.
+- Add the exact procedure path to the `httpLink` side of the split in
+  `lib/trpc-links.ts`. Use the imperative client on explicit click, no prefetch,
+  background refresh, automatic retry or persistent href. At most one open
+  in flight per item. Multi-operation HTTP requests get null for these opens.
+  One open permits one proof: PAT/bot metadata plus verification, or App
+  metadata with at most one authorization retry. Each App attempt can issue
+  two installation-token POSTs including one clock-skew retry (four total).
+  SSH admission is independent of historical link proof.
+- Reserve a blank tab during the click and detach its opener. Navigate it
+  with a `no-referrer` policy only for a still-current successful response.
+  A successful open returns a URL for immediate navigation. Later forge
+  changes can invalidate it.
+  Discard on item/task/account/access or remote changes, newer request or
+  unmount. On null, rejection, cancellation or invalidation close the inert
+  tab and retain the text. A new click starts from scratch.
+- Verify a delayed matching A proof actually navigates from the sidebar,
+  persisted v35 transcript and new SSH transcript even with a sibling default.
+  For each delayed success, verify the destination has a null `window.opener`
+  and the forge receives no `Referer` header.
+  Record A's SSH push, replace A with B at the same path, then check a tab with
+  cached v35 data and reload all three readers. Require retained labels, no
+  navigation to B and no stale href. Repeat with missing coverage and retired
+  or reused names. Confirm no probes on ordinary history loads or SSH push.
+
 Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
 
 ## Project settings and creation handoff
@@ -434,7 +475,9 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 - Replace project.repositoryCoverage (including useRepositoryCoverage, Git-step queries and all invalidations, including integration/access changes) with coverage({accountId, repoUrl, projectId?}). Use ready, kind, integrationId, label and problems. Discovery is not proof. For ordinary ProjectCreateForm and repository settings remove PAT sealing, token controls and credential assertions. Use probe with the same arguments; include projectId only for attaching. Show Integrations for uncovered/tied URLs. Pass the entire returned preview unchanged (repoUrl, origin, gitProvider, forgeRepoId, defaultBranch). Discard on URL change or conflict. Save repeats verification; never reconstruct server handles.
 - createForAccount({accountId, slug, description?, memoryEnabled?, defaultKinds?, playbookIds?, preview?}) returns {id, slug, accountId}. Omit preview for no Git. On successful create refetch project metadata and settings. Do not retry a completed setup on a lost response: refresh onboarding status/project list.
 - First run only: keep the current screens. Use coverage to populate the existing App/bot selection (kind and integrationId must match); never auto-select a PAT instead. Flush sources, draft.source, integrationId and URL. Use the **revision returned by that flush**, not a captured render revision, in probeOnboarding({accountId, repoUrl, step:"git", revision, gitToken?}). Only the PAT source sends the staged sealed token. Skip → Back may still have connectRepository false at Git. After success save connectRepository true and advance to Project against the flushed revision. Probe again with step:"project" and current saved revision, then createOnboarding with the creation fields, that revision, exact Project preview and same sealed gitToken for PAT only. Skip sets connectRepository false and submits neither token nor preview. Refresh stale progress, never retry against a newer draft automatically. Only PRECONDITION_FAILED with repository_runtime_required signals reconnect, not PAT denial/expiry (BAD_REQUEST); keep the user on Git for correction. The token stays in memory only. Re-read bootstrap status after completion.
-- Merge list({accountId}) / get({accountId, projectId}) by projectId with non-Git project metadata. Use defaultRemoteId (null = no Git), attached remotes and their own connection; show non-attached states for recovery only. Send accountId, projectId and returned version on all edits. add takes preview and name (required after first). setDefault, updateBranch (+defaultBranch), removalPreflight and remove take remoteId. Preflight blockers are advisory; switch default first if others remain. Refetch both views on successful write, projectChanged or conflict. Never retarget. Do not invalidate pinned work on a default change.
+- Merge list({accountId}) / get({accountId, projectId}) by projectId with non-Git project metadata. Use defaultRemoteId (null = no Git), attached remotes and their own connection; show non-attached states for recovery only. Send accountId, projectId and returned version on configuration edits. add takes preview and name (required after first). setDefault, updateBranch (+defaultBranch), removalPreflight and remove take remoteId. Preflight blockers are advisory; switch default first if others remain. Refetch both views on successful write, projectChanged or conflict. Never retarget. Do not invalidate pinned work on a default change.
+- Show `conflicted` as a repository identity block, even with working credentials. Only offer “Reverify original repository” on an attached row with a non-null `recoveryVersion` (current account admin/owner). Confirm the displayed name, URL and original provider ID. After restoring that repository at its route, explicitly call `projectRemotes.reverify({accountId, projectId, remoteId: row.id, recoveryVersion: row.recoveryVersion})`. Send the reviewed row’s remote ID and recovery version unchanged. No SSH key or client proof. Existing eligible App, bot or account PAT coverage must prove the original ID. No credential fallback on denial. SSH itself needs no new grant.
+- `{status: "verified"}` clears only that marker and emits projectChanged; refetch list, get and metadata. Signed policy and other admission checks still apply to a **new** operation. Never retry work or reverify automatically. FORBIDDEN: remove the action and refresh access. CONFLICT: reload and review the current row. PRECONDITION_FAILED: verification unresolved; check the original route, Integrations and runtime. Refetch even on failure or lost response: fresh contradictory evidence can advance the marker. Ordinary probes and inventory refresh cannot clear it. Ship the authenticated observation producers and reconcile existing evidence before enabling recovery; upgrade all socket owners together.
 - Remove scalar project.probeRepository, repositoryCoverage, createForAccount and project.update Git fields/side effects, project token reads/projections and secret writes together. Keep non-Git updates, branch naming and author preferences. Convert e2e fixtures separately. **Do not mount updateBranch** until the runtime verifies branch existence against the exact pinned repository and settlement fences that proof. Syntax and credential checks alone are not sufficient.
 
 ### Release blockers

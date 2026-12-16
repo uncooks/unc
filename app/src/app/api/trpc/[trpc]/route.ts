@@ -10,6 +10,7 @@ const handler = (req: Request) =>
     router: appRouter,
     createContext: async ({ info }) => {
       const ctx = await createTRPCContext(req.headers);
+      ctx.requestCallCount = info.calls.length;
       if (info.isBatchCall && info.type === "query")
         ctx.projectAccessBatch = createProjectAccessBatch(ctx.db);
       return ctx;

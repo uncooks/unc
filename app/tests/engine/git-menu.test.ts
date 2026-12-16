@@ -37,6 +37,7 @@ import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
 import * as userSignals from "@/server/engine/user-signals";
 import * as gitProvider from "@/server/git/provider";
+import * as spawnRepair from "@/server/engine/spawn-repair";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
@@ -52,6 +53,7 @@ let deliveryModule: typeof import("@/server/engine/delivery");
 beforeAll(async () => {
   deliveryModule = await import("@/server/engine/delivery");
   vi.spyOn(deliveryModule, "deliverOrQueueToAgent");
+  vi.spyOn(spawnRepair, "dispatchQueuedInputAfterCommit").mockResolvedValue(undefined);
   vi.spyOn(runtimeConnection, "isRuntimeConnected");
   vi.spyOn(runtimeConnection, "authorityForRuntime");
   checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
@@ -270,35 +272,36 @@ describe("pushCoordinator — unconditional push", () => {
     }
   });
 
-  it.each(["manual", "auto", "ssh"] as const)(
-    "pushes the retained repo on the task pin while its coordinator is stopped: %s",
+  it.each(["manual", "auto", "ssh", "ssh-foreign"] as const)(
+    "enforces the retained checkout runtime while its coordinator is stopped: %s",
     async (mode) => {
       const { db, pglite } = await createTestDatabase();
       try {
+        const ssh = mode === "ssh" || mode === "ssh-foreign";
         const s = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
         const binding = {
           ...FIXTURE_GIT_ROUTE,
           verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
         };
-        const pinnedRemote =
-          mode === "ssh"
-            ? await db.transaction((tx) =>
-                insertProjectRemote(tx, {
-                  accountId: s.accountId,
-                  projectId: s.projectId,
-                  state: "attached",
-                  gitProvider: binding.verifiedOwner.provider,
-                  origin: binding.verifiedOwner.forgeOrigin,
-                  repoUrl: binding.repoUrl,
-                  forgeRepoId: binding.verifiedOwner.repositoryId,
-                  defaultBranch: "main",
-                }),
-              )
-            : null;
+        const pinnedRemote = ssh
+          ? await db.transaction((tx) =>
+              insertProjectRemote(tx, {
+                accountId: s.accountId,
+                projectId: s.projectId,
+                state: "attached",
+                gitProvider: binding.verifiedOwner.provider,
+                origin: binding.verifiedOwner.forgeOrigin,
+                repoUrl: binding.repoUrl,
+                forgeRepoId: binding.verifiedOwner.repositoryId,
+                defaultBranch: "main",
+              }),
+            )
+          : null;
         if (pinnedRemote) await seedVerifiedGitCoordinator(db, s, binding);
         const pinned = await createTestRuntime(db, { accountId: s.accountId });
         await connectTestRuntime(db, pinned.runtimeId);
-        await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+        if (!ssh)
+          await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
         const foreign = await createTestRuntime(db, {
           accountId: "another-account",
         });
@@ -315,12 +318,8 @@ describe("pushCoordinator — unconditional push", () => {
           .update(agents)
           .set({
             runtimeId: mode === "ssh" ? pinned.runtimeId : foreign.runtimeId,
-            ...(mode === "ssh"
-              ? {
-                  executionGeneration: 8,
-                  turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-                }
-              : {}),
+            ...(ssh ? { executionGeneration: 8 } : {}),
+            turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
             state: "unknown",
             pid: null,
             intentionalStopAt: new Date(),
@@ -330,20 +329,21 @@ describe("pushCoordinator — unconditional push", () => {
         const { pushCoordinator, pushCoordinatorIfDirty, pushCoordinatorWithSshKey } =
           await import("@/server/engine/push");
         if (mode === "manual") await pushCoordinator(db, s.taskId);
-        else if (mode === "ssh")
-          await pushCoordinatorWithSshKey(
+        else if (ssh) {
+          const key = await sealTestSecret(
             db,
-            s.taskId,
-            (
-              await sealTestSecret(
-                db,
-                s.accountId,
-                "TEST-SSH-KEY",
-                sshKeyBinding("https://github.com/o/r"),
-              )
-            ).envelope,
+            s.accountId,
+            "TEST-SSH-KEY",
+            sshKeyBinding(binding.repoUrl),
           );
-        else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
+          const pushing = pushCoordinatorWithSshKey(db, s.taskId, key.envelope);
+          if (mode === "ssh-foreign") {
+            await expect(pushing).rejects.toThrow("code_target_repository_mismatch");
+            expect(runtimeCommands.sendRuntimeCommand).not.toHaveBeenCalled();
+            return;
+          }
+          await pushing;
+        } else expect(await pushCoordinatorIfDirty(db, s.taskId)).toEqual({ started: true });
         expect(vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls[0]?.[0]).toBe(
           pinned.runtimeId,
         );
@@ -544,18 +544,25 @@ describe("gitRebase tRPC mutation", () => {
 
     await caller.task.gitRebase({ projectId: s.projectId, taskId: s.taskId });
 
-    // deliverOrQueueToAgent called with the plain prompt — no commit SHA.
-    expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).toHaveBeenCalledTimes(1);
-    const [, deliverArgs] = vi.mocked(deliveryModule.deliverOrQueueToAgent).mock.calls[0] ?? [];
-    expect(deliverArgs).toMatchObject({
-      taskId: s.taskId,
+    const [queued] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(
+        and(
+          eq(pendingAgentInputs.taskId, s.taskId),
+          eq(pendingAgentInputs.kind, "git_sync_request"),
+        ),
+      );
+    const [chat] = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+    expect(queued).toMatchObject({
       targetAgentId: s.coordinator.id,
       payload: REBASE_TEXT,
       interruptAfterInput: true,
-      recordSystemInput: false,
+      triggeringEventId: chat?.id,
     });
-    // Threads the UserChat event id so the client pending-bubble correlates.
-    expect((deliverArgs as { triggeringEventId?: string | null }).triggeringEventId).toBeTruthy();
   }, 30_000);
 
   it("appends a UserChat event for the coordinator with the rebase text", async () => {
@@ -612,7 +619,12 @@ describe("gitRebase tRPC mutation", () => {
           dispatchClaimedAt: pendingAgentInputs.dispatchClaimedAt,
         })
         .from(pendingAgentInputs)
-        .where(eq(pendingAgentInputs.targetAgentId, s.coordinator.id));
+        .where(
+          and(
+            eq(pendingAgentInputs.targetAgentId, s.coordinator.id),
+            eq(pendingAgentInputs.notificationId, notificationId),
+          ),
+        );
       expect(pending).toEqual({ notificationId, dispatchClaimedAt: null });
     },
     30_000,
@@ -858,7 +870,7 @@ describe("gitFetch tRPC mutation", () => {
     }
   });
 
-  it("reports one git_setup warning without reporting a downstream merge refusal", async () => {
+  it("replays merge without another fetch, input or git_setup warning", async () => {
     const { s, caller } = await setupGitMenuCaller(db);
     const input = { projectId: s.projectId, taskId: s.taskId, requestId: crypto.randomUUID() };
     vi.mocked(runtimeCommands.sendRuntimeCommand).mockImplementation(async (...args) => {
@@ -873,11 +885,22 @@ describe("gitFetch tRPC mutation", () => {
         },
       };
     });
-    vi.mocked(deliveryModule.deliverOrQueueToAgent).mockRejectedValue(
-      new Error("merge delivery refused"),
-    );
-    await expect(caller.task.gitMerge(input)).rejects.toThrow("merge delivery refused");
-    await expect(caller.task.gitMerge(input)).rejects.toThrow("merge delivery refused");
+    const first = await caller.task.gitMerge(input);
+    await expect(caller.task.gitMerge(input)).resolves.toEqual(first);
+    expect(
+      vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls.map(([, command]) => command.type),
+    ).toEqual(["ProviderOp", "FetchRepo"]);
+    expect(
+      await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, s.taskId),
+            eq(pendingAgentInputs.kind, "git_sync_request"),
+          ),
+        ),
+    ).toHaveLength(1);
     expect(await fetchNotices(s.taskId)).toEqual([
       {
         agentId: s.coordinator.id,
@@ -925,14 +948,19 @@ describe("gitMerge tRPC mutation", () => {
     const calls = vi.mocked(runtimeCommands.sendRuntimeCommand).mock.calls;
     expect(calls.map(([, command]) => command.type)).toEqual(["ProviderOp", "FetchRepo"]);
 
-    expect(vi.mocked(deliveryModule.deliverOrQueueToAgent)).toHaveBeenCalledTimes(1);
-    const [, deliverArgs] = vi.mocked(deliveryModule.deliverOrQueueToAgent).mock.calls[0] ?? [];
-    expect(deliverArgs).toMatchObject({
-      taskId: s.taskId,
+    const [queued] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(
+        and(
+          eq(pendingAgentInputs.taskId, s.taskId),
+          eq(pendingAgentInputs.kind, "git_sync_request"),
+        ),
+      );
+    expect(queued).toMatchObject({
       targetAgentId: s.coordinator.id,
       payload: MERGE_TEXT,
       interruptAfterInput: true,
-      recordSystemInput: false,
     });
 
     const rows = await db.select().from(events).where(eq(events.taskId, s.taskId));

@@ -67,7 +67,7 @@ const declarations: Record<string, ExternalWorkRegistration> = {
   ]),
   github_app_hook_redelivery: entry("github", "Webhook redelivery", ["getDelivery", "redeliver"]),
   forge_merge: entry("github", "Result merge", ["getPullRequest", "mergePullRequest"]),
-  forge_branch_write: entry("github", "Base branch", ["checkBranch", "pushBranch"]),
+  forge_branch_write: entry("github", "Base branch", ["checkBranch", "pushBranch", "branch_rules"]),
   forge_publish: entry("github", "Result publication", [
     "push",
     "findPullRequests",

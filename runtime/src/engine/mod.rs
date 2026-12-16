@@ -935,7 +935,7 @@ struct RetirementInput {
     roots: Option<CleanupRoots>,
     worktree_relative: Option<std::path::PathBuf>,
     bare_relative: Option<std::path::PathBuf>,
-    rollout: Option<std::path::PathBuf>,
+    session: agent_supervisor::SessionExportFacts,
 }
 
 /// A test hold on one spawn phase: the phase it parks and the gate it waits on.
@@ -1962,9 +1962,9 @@ struct CleanReservation {
 }
 
 struct ExitedSessionMetadata {
-    worktree: Option<std::path::PathBuf>,
-    facts: Option<Arc<agent_supervisor::LiveSessionFacts>>,
+    facts: Option<agent_supervisor::SessionExportFacts>,
     execution: Option<crate::ws_client::SessionExecution>,
+    unpaired_facts: bool,
 }
 
 #[derive(Clone)]
@@ -2528,7 +2528,7 @@ impl RuntimeEngine {
                         .ok()
                         .map(|p| p.to_owned())
                 }),
-            rollout: handle.live_facts.codex_rollout_path(),
+            session: handle.live_facts.snapshot(),
         }
     }
 
@@ -2538,7 +2538,7 @@ impl RuntimeEngine {
             roots: self.cleanup_roots.clone(),
             worktree_relative: reservation.worktree_relative.clone(),
             bare_relative: reservation.bare_relative.clone(),
-            rollout: None,
+            session: Default::default(),
         }
     }
 
@@ -2559,7 +2559,7 @@ impl RuntimeEngine {
             roots: root_snapshot,
             worktree_relative,
             bare_relative,
-            rollout,
+            session,
         } = input;
         let agent_id = agent_id.clone();
         let terminal_signal = terminal_signal.clone();
@@ -2625,7 +2625,9 @@ impl RuntimeEngine {
                 .transpose()
                 .map_err(|error| RuntimeError::Other(error.to_string()))?;
             let codex_rollout = roots
-                .map(|roots| path_from_absolute(&roots.codex_home, rollout.as_deref()))
+                .map(|roots| {
+                    path_from_absolute(&roots.codex_home, session.codex_rollout_path.as_deref())
+                })
                 .transpose()
                 .map_err(|error| RuntimeError::Other(error.to_string()))?
                 .flatten();
@@ -2640,7 +2642,10 @@ impl RuntimeEngine {
                 bare_repo,
                 playwright_cache,
                 artifacts,
-                crate::ws_client::DurableLiveSessionFacts { codex_rollout },
+                crate::ws_client::DurableLiveSessionFacts {
+                    session_id: session.session_id,
+                    codex_rollout,
+                },
             )
         })
         .await
@@ -4874,44 +4879,54 @@ impl RuntimeEngine {
                         >= (r.execution_generation.unwrap_or(0), r.ordinal.unwrap_or(0))
                 })
             });
-            let rollout = if from_locator {
-                locator
-                    .as_ref()
-                    .and_then(|l| l.rollout.clone())
-                    .or_else(|| {
-                        record
-                            .as_ref()
-                            .and_then(|r| r.live_session_facts.codex_rollout.clone())
-                    })
+            // Keep the session tag, rollout and execution source together.
+            let (session_id, rollout, fact_owner) = if from_locator {
+                let locator = locator.as_ref().expect("locator selected");
+                (
+                    locator.session_id.clone(),
+                    locator.rollout.clone(),
+                    locator
+                        .execution
+                        .as_ref()
+                        .map(|e| (Some(e.key.generation), Some(e.key.incarnation))),
+                )
+            } else if let Some(record) = &record {
+                (
+                    record.live_session_facts.session_id.clone(),
+                    record.live_session_facts.codex_rollout.clone(),
+                    Some((record.execution_generation, record.spawn_incarnation_id)),
+                )
             } else {
-                record
-                    .as_ref()
-                    .and_then(|r| r.live_session_facts.codex_rollout.clone())
+                (None, None, None)
             };
-            let located = locator.and_then(|l| l.execution);
+            let located = locator.as_ref().and_then(|l| l.execution.as_ref());
             let execution = match (located, execution) {
                 (Some(l), Some(e)) if e.key.generation >= l.key.generation => Some(e),
-                (Some(l), _) => Some(l),
+                (Some(l), _) => Some(l.clone()),
                 (None, e) => e,
             };
-            let worktree = execution
-                .as_ref()
-                .and_then(|e| e.cwd.as_ref())
-                .map(std::path::PathBuf::from);
-            let facts = rollout
-                .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
-                .map(|path| {
-                    let facts =
-                        Arc::new(crate::engine::agent_supervisor::LiveSessionFacts::default());
-                    facts.set_codex_rollout_path(
-                        &roots.codex_home.descriptor_path().join(path.relative),
-                    );
-                    facts
-                });
+            let proven_fact_owner = fact_owner.filter(|&key| {
+                if from_locator {
+                    located == execution.as_ref()
+                } else {
+                    execution
+                        .as_ref()
+                        .is_none_or(|e| key == (Some(e.key.generation), Some(e.key.incarnation)))
+                }
+            });
+            let unpaired_facts =
+                proven_fact_owner.is_none() && (fact_owner.is_some() || session_id.is_some());
+            let facts = proven_fact_owner.map(|_| agent_supervisor::SessionExportFacts {
+                session_id,
+                codex_rollout_path: rollout
+                    .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
+                    .map(|path| roots.codex_home.path().join(path.relative)),
+                http_base_url: None,
+            });
             ExitedSessionMetadata {
-                worktree,
                 facts,
                 execution,
+                unpaired_facts,
             }
         })
         .await
@@ -4985,6 +5000,77 @@ impl RuntimeEngine {
             count = expired.len(),
             "pruned expired completed worktree cleanup records"
         );
+    }
+
+    async fn retained_removal_repo(
+        &self,
+        roots: &CleanupRoots,
+        path: &std::path::Path,
+        key: &CleanupExecutionKey,
+        workspace: Option<(u64, u64)>,
+    ) -> Result<[u8; 32]> {
+        let probe_roots = roots.clone();
+        let probe_path = path.to_owned();
+        let probe_key = key.clone();
+        if let Some(proof) = blocking_phase(move || {
+            workspace_removal::retained_cleanup_repo(
+                &probe_roots,
+                &probe_path,
+                &probe_key,
+                workspace,
+            )
+        })
+        .await?
+        {
+            return Ok(proof);
+        }
+        let repo = self.cleanup_session_repo(key, path).await?;
+        Ok(workspace_removal::repo_fingerprint(
+            &repo.endpoint_key,
+            &repo.owner,
+        ))
+    }
+
+    async fn check_removal_receipt(
+        &self,
+        roots: &CleanupRoots,
+        record: &crate::ws_client::WorktreeCleanupRecord,
+        relative: &std::path::Path,
+        scratch: bool,
+        binding: Option<&repo::RepoBinding>,
+    ) -> Result<()> {
+        use crate::ws_client::WorktreeCleanupPhase;
+        let scratch_alias = binding.is_none()
+            && is_scratch_alias(record, scratch, relative)
+            && matches!(
+                record.phase,
+                WorktreeCleanupPhase::WorktreeRemoved | WorktreeCleanupPhase::Completed
+            );
+        if (!scratch_alias
+            && (record.agent_scratch != scratch
+                || record.worktree_relative.as_str() != relative.as_os_str()))
+            || !cleanup_record_roots_match(&roots.agents, &roots.runtime_private, record).await?
+        {
+            return Err(RuntimeError::Other(
+                "RemoveWorktree cleanup receipt identity mismatch".into(),
+            ));
+        }
+        if let Some(binding) = binding {
+            let proof = match record.repo_fingerprint {
+                Some(proof) => proof,
+                None => {
+                    self.retained_removal_repo(
+                        roots,
+                        &roots.worktrees.path().join(relative),
+                        &Self::worktree_cleanup_key(record),
+                        Some((record.workspace_device, record.workspace_inode)),
+                    )
+                    .await?
+                }
+            };
+            workspace_removal::check_repo_fingerprint(binding, proof)?;
+        }
+        Ok(())
     }
 
     async fn persist_worktree_cleanup(
@@ -10202,45 +10288,91 @@ impl RuntimeEngine {
                     verified_owner.as_ref(),
                     saved_worktree_path,
                 )?;
-                let live_identity = self
-                    .agents
-                    .read()
-                    .await
-                    .get(&agent_id)
-                    .and_then(|h| h.worktree_path.clone());
-                let ExitedSessionMetadata {
-                    worktree: exited_identity,
-                    facts: exited_facts,
-                    execution,
-                    ..
-                } = self
-                    .exited_export_metadata(&agent_id, cleanup_roots)
-                    .await?;
-                // Recovered workspace caches can only identify a physical tree,
-                // not its historical cwd spelling after an offline mount rename.
-                if let Some(e) = execution.as_ref().filter(|e| e.cwd.is_some()) {
-                    hints.check(e)?;
+                let export_claim = self
+                    .workspace_claims
+                    .try_claim(
+                        workspace_claims::WorkspaceClaimKeys {
+                            agent_id: Some(agent_id.clone()),
+                            workspace: None,
+                        },
+                        workspace_claims::WorkspaceClaimKind::AgentOperation,
+                    )
+                    .map_err(|_| RuntimeError::Other("session export owner is changing".into()))?;
+                if self.spawning.read().await.contains_key(&agent_id)
+                    || self.deferred_spawns.read().await.contains_key(&agent_id)
+                {
+                    return Err(RuntimeError::Other(
+                        "session export owner is changing".into(),
+                    ));
                 }
-                let cached = if self.signal_tx.durable_store().is_none() {
+                let live = self.agents.read().await.get(&agent_id).map(|h| {
+                    (
+                        h.worktree_path.clone(),
+                        h.repo_binding.clone(),
+                        h.status_rx.borrow().adapter.clone(),
+                        h.live_facts.snapshot(),
+                    )
+                });
+                let live_owner = live.is_some();
+                let (live_cwd, exited_execution, facts, unpaired_facts) =
+                    if let Some((cwd, binding, live_adapter, facts)) = live {
+                        if live_adapter != adapter {
+                            return Err(RuntimeError::Other(
+                                "session adapter does not match export address".into(),
+                            ));
+                        }
+                        hints.check_live(binding.as_ref(), cwd.as_deref())?;
+                        (cwd, None, Some(facts), false)
+                    } else {
+                        let exited = self
+                            .exited_export_metadata(&agent_id, cleanup_roots)
+                            .await?;
+                        if let Some(e) = exited.execution.as_ref() {
+                            hints.check(e)?;
+                        }
+                        (None, exited.execution, exited.facts, exited.unpaired_facts)
+                    };
+                let matches_session = facts
+                    .as_ref()
+                    .and_then(|facts| facts.session_id.as_ref())
+                    .zip(session_id.as_ref())
+                    .is_some_and(|(actual, requested)| !actual.is_empty() && actual == requested);
+                let tagged = facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.session_id.is_some());
+                let live_facts = facts.filter(|_| matches_session);
+                let cached = if hints.cwd.is_none()
+                    && repo_url.is_none()
+                    && self.signal_tx.durable_store().is_none()
+                {
+                    let scratch = cleanup_roots
+                        .agents
+                        .path()
+                        .join(&agent_id.0)
+                        .join("scratch");
                     self.workspace_identities
                         .read()
                         .await
                         .get(&agent_id)
+                        .filter(|id| id.path == scratch)
                         .map(|id| id.path.clone())
                 } else {
                     None
                 };
-                let worktree_path = if let Some(cwd) = live_identity.or(exited_identity).or(cached)
-                {
-                    if hints
-                        .cwd
-                        .as_ref()
-                        .is_some_and(|p| std::path::Path::new(p).as_os_str() != cwd.as_os_str())
-                    {
-                        return Err(RuntimeError::Other(
-                            "session cwd does not match export address".into(),
-                        ));
-                    }
+                // A historical cwd locates only the exact session's transcript.
+                // A supplied cwd instead selects the physical checkout lane.
+                let historical_cwd = exited_execution
+                    .filter(|e| {
+                        hints.cwd.is_none()
+                            && matches_session
+                            && hints.repo == e.repo
+                            && e.key.agent_id == agent_id.0
+                    })
+                    .and_then(|e| e.cwd)
+                    .map(std::path::PathBuf::from)
+                    .filter(|cwd| cwd.is_absolute());
+                let transcript_only = historical_cwd.is_some();
+                let worktree_path = if let Some(cwd) = live_cwd.or(historical_cwd).or(cached) {
                     cwd
                 } else {
                     self.existing_export_cwd(
@@ -10264,33 +10396,37 @@ impl RuntimeEngine {
                     "ExportAgentSession: derived session paths"
                 );
 
-                // A live handle is a bonus, never a requirement: it carries the
-                // provider's authoritative codex rollout path and opencode's
-                // still-listening HTTP base URL.
-                let live_facts = self
-                    .agents
-                    .read()
-                    .await
-                    .get(&agent_id)
-                    .map(|h| h.live_facts.clone())
-                    .or(exited_facts);
-
-                // Re-derived rather than read off a handle, for the same
-                // liveness-independence reason.
+                // Unscoped artifacts may describe another session. Only an
+                // exact dead scratch layout can prove ownership without a tag.
+                let proven_untagged_scratch = !live_owner
+                    && !tagged
+                    && !unpaired_facts
+                    && repo_url.is_none()
+                    && hints.cwd.is_some()
+                    && self
+                        .existing_export_cwd(&agent_id, &hints, None, None)
+                        .await
+                        .is_ok();
+                let include_artifacts =
+                    !transcript_only && (matches_session || proven_untagged_scratch);
                 let admission_roots = cleanup_roots.clone();
                 let admission_id = agent_id.clone();
                 let admission_workspace = worktree_path.clone();
                 let (artifacts_root, claude_project_root) = blocking_phase(move || {
-                    let artifacts_root = match admission_roots
-                        .runtime_private
-                        .child(std::path::Path::new(admission_id.0.as_str()), false)
-                    {
-                        Ok(root) => Some(root),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(error) => {
-                            return Err(RuntimeError::Other(format!(
-                                "ExportAgentSession artifact admission failed: {error}"
-                            )))
+                    let artifacts_root = if !include_artifacts {
+                        None
+                    } else {
+                        match admission_roots
+                            .runtime_private
+                            .child(std::path::Path::new(admission_id.0.as_str()), false)
+                        {
+                            Ok(root) => Some(root),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(error) => {
+                                return Err(RuntimeError::Other(format!(
+                                    "ExportAgentSession artifact admission failed: {error}"
+                                )))
+                            }
                         }
                     };
                     let project_name = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(
@@ -10340,7 +10476,12 @@ impl RuntimeEngine {
                 // transcript can far outlast the control plane's ack timeout,
                 // and completion is signalled by the upload POST anyway. The ack
                 // means "accepted", nothing more.
-                tokio::spawn(session_export::run_export(job));
+                let local = job.clone();
+                let members =
+                    blocking_phase(move || Ok(session_export::capture_local_members(&local)))
+                        .await?;
+                drop(export_claim);
+                tokio::spawn(session_export::run_export(job, members));
                 Ok(None)
             }
             // These commands are intercepted and handled at the WsClient layer
@@ -10409,6 +10550,11 @@ impl RuntimeEngine {
                     .as_ref()
                     .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
                 let agent_scratch = wt.strip_prefix(roots.agents.path()).is_ok();
+                if agent_scratch && binding.is_some() {
+                    return Err(RuntimeError::Other(
+                        "RemoveWorktree scratch is not a Git checkout".into(),
+                    ));
+                }
                 let pinned_worktrees = if agent_scratch {
                     roots.agents.clone()
                 } else {
@@ -10446,26 +10592,20 @@ impl RuntimeEngine {
                     }
                     _ => None,
                 };
-                let completed_record = match exact_key.as_ref() {
-                    Some(key) => self.worktree_cleanups.read().await.get(key).cloned(),
-                    None => None,
-                };
-                if let Some(record) = completed_record {
-                    let roots_match =
-                        cleanup_record_roots_match(&pinned_agents, &pinned_runtime, &record)
-                            .await?;
-                    // The scratch alias replays here too: a scratch command
-                    // that finished a git record (below) wrote `Completed` to
-                    // that record, and repeating it must not delete whatever
-                    // has since been created at the scratch path.
-                    let same_command = (record.worktree_relative == relative.to_string_lossy()
-                        && record.agent_scratch == agent_scratch)
-                        || is_scratch_alias(&record, agent_scratch, &relative);
-                    if same_command
-                        && roots_match
-                        && record.phase == crate::ws_client::WorktreeCleanupPhase::Completed
-                    {
-                        return Ok(None);
+                if let Some(key) = exact_key.as_ref() {
+                    let receipt = self.worktree_cleanups.read().await.get(key).cloned();
+                    if let Some(record) = receipt {
+                        self.check_removal_receipt(
+                            roots,
+                            &record,
+                            &relative,
+                            agent_scratch,
+                            binding.as_ref(),
+                        )
+                        .await?;
+                        if record.phase == crate::ws_client::WorktreeCleanupPhase::Completed {
+                            return Ok(None);
+                        }
                     }
                 }
                 // A cleanup running in the directory about to be deleted would
@@ -10476,35 +10616,6 @@ impl RuntimeEngine {
                 if let Some(owner) = expected_agent_id.as_ref() {
                     self.cancel_cleanup_for_agent(owner).await?;
                 }
-                let snapshot_keys = self
-                    .workspace_claim_keys(expected_agent_id.clone(), &wt, true)
-                    .await?;
-                self.ensure_workspace_idle(snapshot_keys, "RemoveWorktree")
-                    .await?;
-                // Admission above guarantees an owner always carries a generation.
-                if let (Some(agent_id), Some(generation)) =
-                    (expected_agent_id.as_ref(), expected_execution_generation)
-                {
-                    self.signal_tx
-                        .snapshots
-                        .capture_final_owner_snapshot(
-                            &agent_id.0,
-                            generation,
-                            expected_spawn_incarnation_id,
-                            std::path::Path::new(&worktree_path),
-                        )
-                        .await;
-                } else {
-                    self.signal_tx
-                        .snapshots
-                        .capture_final_path(std::path::Path::new(&worktree_path))
-                        .await;
-                }
-
-                let mut cleanup_record = match exact_key.as_ref() {
-                    Some(key) => self.worktree_cleanups.read().await.get(key).cloned(),
-                    None => None,
-                };
                 // The per-agent artifacts dir shares the WORKTREE's lifetime —
                 // it holds the PTY recording `ExportAgentSession` reads — and it
                 // sits outside the worktrees root, so nothing below reclaims it
@@ -10550,6 +10661,18 @@ impl RuntimeEngine {
                     .await?;
                 let lifetime: Arc<dyn Send + Sync> = Arc::new((lease, cleanup_permit));
                 return crate::blocking::with_operation_lifetime(lifetime, async {
+                let mut cleanup_record = match exact_key.as_ref() {
+                    Some(key) => self.worktree_cleanups.read().await.get(key).cloned(),
+                    None => None,
+                };
+                if let Some(record) = cleanup_record.as_ref() {
+                    self.check_removal_receipt(
+                        roots, record, &relative, agent_scratch, binding.as_ref(),
+                    ).await?;
+                    if record.phase == crate::ws_client::WorktreeCleanupPhase::Completed {
+                        return Ok(None);
+                    }
+                }
                 if agent_scratch {
                     self.unblock_scratch_parent(&pinned_agents, &relative).await?;
                 }
@@ -10664,12 +10787,77 @@ impl RuntimeEngine {
                         &owner, expected_execution_generation, expected_spawn_incarnation_id, &wt,
                     ).await?;
                 }
-                // The record pins the directory about to be deleted. A tree that
-                // is already gone has nothing to pin, so its exact cleanup goes
-                // straight to the artifact removal below without one.
+                let mut repo_fingerprint = cleanup_record.as_ref().and_then(|record| record.repo_fingerprint);
+                if let Some(binding) = binding.as_ref() {
+                    if let (Some(key), Some(store)) = (exact_key.as_ref(), self.signal_tx.durable_store()) {
+                        if store.session_attempt(key.agent_id.0.clone()).await?.is_some_and(|owner|
+                            Some(owner.generation) != key.execution_generation
+                                || Some(owner.incarnation) != key.spawn_incarnation_id)
+                        {
+                            return Err(RuntimeError::Other("RemoveWorktree execution owner changed".into()));
+                        }
+                    }
+                    if let Some(inode) = current_workspace_identity {
+                        if let Some(key) = exact_key.as_ref().filter(|_| self.signal_tx.durable_store().is_some()) {
+                            let frozen = self.cleanup_session_repo(key, &wt).await?;
+                            workspace_removal::check_repo_fingerprint(binding,
+                                workspace_removal::repo_fingerprint(&frozen.endpoint_key, &frozen.owner))?;
+                        }
+                        let bucket = workspace_removal::bucket(&relative)?;
+                        let bucket_guard = self.repo_locks.acquire_normalized(bucket).await;
+                        let roots = roots.clone();
+                        let relative = relative.clone();
+                        let binding = binding.clone();
+                        let key = exact_key.clone();
+                        repo_fingerprint = Some(git_blocking_phase(move || {
+                            let _guard = bucket_guard;
+                            workspace_removal::prepare_qualified_removal(
+                                &roots, &relative, &binding, key.as_ref(), inode,
+                            )
+                        }).await?);
+                    } else if repo_fingerprint.is_none() {
+                        let key = exact_key.as_ref().ok_or_else(|| RuntimeError::Other(
+                            "RemoveWorktree absent checkout requires exact ownership evidence".into()
+                        ))?;
+                        repo_fingerprint = Some(self.retained_removal_repo(roots, &wt, key, None).await?);
+                        workspace_removal::check_repo_fingerprint(binding, repo_fingerprint.unwrap())?;
+                    }
+                }
+                if let Some(record) = cleanup_record.as_mut() {
+                    if record.repo_fingerprint.is_none() && repo_fingerprint.is_some() {
+                        record.version = 3;
+                        record.repo_fingerprint = repo_fingerprint;
+                        self.persist_worktree_cleanup(record.clone()).await?;
+                    }
+                }
+                // Admission above guarantees an owner always carries a generation.
+                if let (Some(agent_id), Some(generation)) =
+                    (expected_agent_id.as_ref(), expected_execution_generation)
+                {
+                    self.signal_tx
+                        .snapshots
+                        .capture_final_owner_snapshot(
+                            &agent_id.0,
+                            generation,
+                            expected_spawn_incarnation_id,
+                            std::path::Path::new(&worktree_path),
+                        )
+                        .await;
+                } else {
+                    self.signal_tx
+                        .snapshots
+                        .capture_final_path(std::path::Path::new(&worktree_path))
+                        .await;
+                }
+
+
+                // Fsync the original store/target witness before unlink. An
+                // independently proven, already absent qualified target pins
+                // absence, never the inode of a future workspace.
                 if cleanup_record.is_none() {
+                    let admitted = current_workspace_identity.or_else(|| repo_fingerprint.map(|_| (0, 0)));
                     if let (Some(key), Some((workspace_device, workspace_inode))) =
-                        (exact_key.as_ref(), current_workspace_identity)
+                        (exact_key.as_ref(), admitted)
                     {
                         let generation = key.execution_generation.ok_or_else(|| {
                             RuntimeError::Other("missing exact cleanup generation".into())
@@ -10686,13 +10874,14 @@ impl RuntimeEngine {
                                     &agents_root, &relative, agents_root.directory_identity(&relative)?,
                                 )
                                     .map_err(|e| RuntimeError::Other(e.to_string()))?,
-                                Self::durable_relative_path(&runtime_root, &relative, None)
-                                    .map_err(|e| RuntimeError::Other(e.to_string()))?,
+                                Self::durable_relative_path(
+                                    &runtime_root, &relative, runtime_root.directory_identity(&relative)?,
+                                ).map_err(|e| RuntimeError::Other(e.to_string()))?,
                             ))
                         })
                         .await?;
                         let record = crate::ws_client::WorktreeCleanupRecord {
-                            version: 2,
+                            version: if repo_fingerprint.is_some() { 3 } else { 2 },
                             agent_id: key.agent_id.0.clone(),
                             execution_generation: generation,
                             spawn_incarnation_id: incarnation,
@@ -10704,6 +10893,7 @@ impl RuntimeEngine {
                             root_inode: durable_path.root_inode,
                             workspace_device,
                             workspace_inode,
+                            repo_fingerprint,
                             phase: crate::ws_client::WorktreeCleanupPhase::Pending,
                         };
                         self.persist_worktree_cleanup(record.clone()).await?;
@@ -10813,12 +11003,14 @@ impl RuntimeEngine {
                     )];
                     let parent_root = pinned_agents.clone();
                     let parent_path = std::path::PathBuf::from(&owner_for_agent);
+                    let pinned_artifacts = cleanup_record.as_ref().filter(|record| record.version == 3);
                     let admitted_parent = cleanup_record.as_ref().map(|record| {
                         (record.agent_root.target_device, record.agent_root.target_inode)
                     }).filter(|identity| *identity != (0, 0));
+                    let require_parent_match = pinned_artifacts.is_some() || admitted_parent.is_some();
                     let expected_parent = blocking_phase(move || {
                         let found = parent_root.directory_identity(&parent_path)?;
-                        if found.is_some() && admitted_parent.is_some() && found != admitted_parent {
+                        if found.is_some() && require_parent_match && found != admitted_parent {
                             return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
                         }
                         Ok(found)
@@ -10852,9 +11044,23 @@ impl RuntimeEngine {
                         }
                     })
                     .await?;
+                    let admitted_runtime = pinned_artifacts.map(|record| {
+                        (record.runtime_root.target_device, record.runtime_root.target_inode)
+                    });
                     blocking_phase(move || {
+                        let path = std::path::Path::new(&owner);
+                        if let Some(identity) = admitted_runtime {
+                            return match pinned_runtime.directory_identity(path)? {
+                                None => Ok(()),
+                                Some(found) if found == identity => {
+                                    pinned_runtime.remove_dir_all_if_identity(path, identity.0, identity.1)?;
+                                    Ok(())
+                                }
+                                Some(_) => Err(RuntimeError::Other("RemoveWorktree runtime root was replaced".into())),
+                            };
+                        }
                         pinned_runtime
-                            .remove_dir_all(std::path::Path::new(&owner))
+                            .remove_dir_all(path)
                             .or_else(|e| {
                                 (e.kind() == std::io::ErrorKind::NotFound)
                                     .then_some(())
@@ -14583,6 +14789,7 @@ async fn perform_spawn_inner(
                 agent_id = %agent_id,
                 worktree = worktree_name.as_deref().unwrap_or_default(),
             );
+            let live_facts = Arc::new(agent_supervisor::LiveSessionFacts::default());
             let supervisor = supervise_with_panic_guard(
                 run_supervisor(
                     id,
@@ -14607,6 +14814,7 @@ async fn perform_spawn_inner(
                     proxy_claim_task,
                     docker_claim_task,
                     repository_flush_rx,
+                    live_facts.clone(),
                 ),
                 guard_id,
                 pid,
@@ -14654,11 +14862,7 @@ async fn perform_spawn_inner(
                     playwright_cache_dir,
                     artifacts_dir,
                     agent_root: Some(agent_root.clone()),
-                    // A PTY adapter publishes nothing here: its transcript is
-                    // the recording plus whatever the adapter writes to disk.
-                    live_facts: std::sync::Arc::new(
-                        crate::engine::agent_supervisor::LiveSessionFacts::default(),
-                    ),
+                    live_facts,
                     completion: completion.clone(),
                     repository_flush: Some(repository_flush_tx),
                 },
@@ -19000,6 +19204,158 @@ esac
     }
 
     #[tokio::test]
+    async fn qualified_cleanup_replay_binds_original_owner_across_restart() {
+        let disk = tempfile::tempdir().unwrap();
+        let repos = disk.path().join("repos");
+        let claude = disk.path().join("claude");
+        let codex = disk.path().join("codex");
+        let agent = AgentId::new("329");
+        let generation = 6;
+        let incarnation = uuid::Uuid::new_v4();
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        let store = || {
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+        };
+        engine
+            .install_durable_signal_store(Arc::new(store().await.unwrap()))
+            .await
+            .unwrap();
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(incarnation),
+                Some(crate::ws_client::SessionRepo {
+                    endpoint_key: binding.endpoint_key().into(),
+                    owner: binding.owner().clone(),
+                }),
+                &cwd,
+            )
+            .await
+            .unwrap();
+        let command = |url: &str, owner: crate::types::VerifiedRepoOwner, incarnation| {
+            Command::RemoveWorktree {
+                repo_url: Some(url.into()),
+                verified_owner: Some(owner),
+                worktree_path: cwd.to_str().unwrap().into(),
+                expected_agent_id: Some(agent.clone()),
+                expected_execution_generation: Some(generation),
+                expected_spawn_incarnation_id: Some(incarnation),
+            }
+        };
+        let alias = "https://www.github.com/ORG/EXPORT.git";
+        let mut wrong = owner.clone();
+        wrong.repository_id = "4243".into();
+        assert!(engine
+            .handle_command(command(&url, wrong.clone(), incarnation))
+            .await
+            .is_err());
+        assert!(cwd.exists());
+        let artifact = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&agent.0);
+        std::fs::create_dir_all(&artifact).unwrap();
+        std::fs::write(artifact.join("original"), b"remove").unwrap();
+
+        // Simulate interruption after unlink but before artifact cleanup.
+        engine
+            .fail_next_remove_worktree_artifact_cleanup
+            .store(true, Ordering::SeqCst);
+        assert!(engine
+            .handle_command(command(&url, owner.clone(), incarnation))
+            .await
+            .is_err());
+        assert!(!cwd.exists());
+        assert!(artifact.join("original").exists());
+        drop(engine);
+
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(store().await.unwrap()))
+            .await
+            .unwrap();
+        assert!(engine
+            .handle_command(command(alias, wrong.clone(), incarnation))
+            .await
+            .is_err());
+        assert!(artifact.join("original").exists());
+        engine
+            .handle_command(command(alias, owner.clone(), incarnation))
+            .await
+            .unwrap();
+        assert!(!artifact.exists());
+        drop(engine);
+
+        // A completed replay must not resolve or modify the store/checkout
+        // now at the saved path, even if a different owner claims the receipt.
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("replacement"), b"keep").unwrap();
+        std::fs::create_dir_all(&artifact).unwrap();
+        std::fs::write(artifact.join("replacement"), b"keep").unwrap();
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(store().await.unwrap()))
+            .await
+            .unwrap();
+        assert!(engine
+            .handle_command(command(alias, wrong.clone(), incarnation))
+            .await
+            .is_err());
+        engine
+            .handle_command(command(alias, owner.clone(), incarnation))
+            .await
+            .unwrap();
+
+        // Completed v2 receipts need independent evidence of the original
+        // store even though the same named bucket and path still exist.
+        let key = CleanupExecutionKey {
+            agent_id: agent.clone(),
+            execution_generation: Some(generation),
+            spawn_incarnation_id: Some(incarnation),
+        };
+        let mut legacy = engine
+            .worktree_cleanups
+            .read()
+            .await
+            .get(&key)
+            .unwrap()
+            .clone();
+        legacy.version = 2;
+        legacy.repo_fingerprint = None;
+        engine
+            .persist_worktree_cleanup(legacy.clone())
+            .await
+            .unwrap();
+        assert!(engine
+            .handle_command(command(alias, wrong, incarnation))
+            .await
+            .is_err());
+        engine
+            .handle_command(command(alias, owner.clone(), incarnation))
+            .await
+            .unwrap();
+        legacy.spawn_incarnation_id = uuid::Uuid::new_v4();
+        let missing_incarnation = legacy.spawn_incarnation_id;
+        engine.persist_worktree_cleanup(legacy).await.unwrap();
+        assert!(engine
+            .handle_command(command(alias, owner, missing_incarnation))
+            .await
+            .is_err());
+        assert!(cwd.join("replacement").exists());
+        assert!(artifact.join("replacement").exists());
+    }
+
+    #[tokio::test]
     async fn completed_exact_cleanup_replay_is_a_side_effect_free_success() {
         let disk = tempfile::tempdir().unwrap();
         let repos = tempfile::tempdir().unwrap();
@@ -20772,6 +21128,541 @@ esac
         );
     }
 
+    fn init_export_git_checkout(
+        engine: &RuntimeEngine,
+        agent: &AgentId,
+    ) -> (
+        String,
+        crate::types::VerifiedRepoOwner,
+        repo::RepoBinding,
+        std::path::PathBuf,
+    ) {
+        let url = "https://github.com/org/export".to_owned();
+        let owner = crate::types::VerifiedRepoOwner {
+            provider: crate::types::GitProviderKind::Github,
+            forge_origin: "https://github.com".into(),
+            repository_id: "4242".into(),
+        };
+        let binding = repo_binding_for_command(&url, &owner).unwrap();
+        let store = &engine.cleanup_roots.as_ref().unwrap().repo_store;
+        let layout = store.provisional(&binding).unwrap();
+
+        let source = tempfile::tempdir().unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(source.path(), &["init", "-b", "main"]);
+        git(
+            source.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "root",
+            ],
+        );
+        store
+            .initialize(&layout, &binding, |bare| {
+                git(bare.path(), &["init", "--bare", "-b", "main"]);
+                git(
+                    bare.path(),
+                    &[
+                        "fetch",
+                        source.path().to_str().unwrap(),
+                        "HEAD:refs/heads/main",
+                    ],
+                );
+                git(bare.path(), &["remote", "add", "origin", &url]);
+                Ok(())
+            })
+            .unwrap();
+        let worktree = layout.worktree_path(&agent.0).unwrap();
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        worktree::worktree_add_branch(
+            &layout.bare_path(),
+            &worktree,
+            "checkout",
+            "HEAD",
+            false,
+            false,
+        )
+        .unwrap();
+        (url, owner, binding, worktree)
+    }
+
+    async fn export_test_server() -> (
+        String,
+        Arc<tokio::sync::Semaphore>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (upload, uploaded) = mpsc::unbounded_channel();
+        let events = Arc::new(tokio::sync::Semaphore::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/events",
+                axum::routing::get({
+                    let events = events.clone();
+                    move || async move {
+                        events.acquire().await.unwrap().forget();
+                        "{}\n"
+                    }
+                }),
+            )
+            .route(
+                "/upload",
+                axum::routing::post(move |body: axum::body::Bytes| async move {
+                    upload.send(body.to_vec()).unwrap();
+                    axum::http::StatusCode::NO_CONTENT
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, events, uploaded)
+    }
+
+    async fn read_export_test_zip(
+        uploaded: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> std::collections::BTreeMap<String, String> {
+        use std::io::Read as _;
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), uploaded.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        (0..archive.len())
+            .map(|i| {
+                let mut entry = archive.by_index(i).unwrap();
+                let mut content = String::new();
+                entry.read_to_string(&mut content).unwrap();
+                (entry.name().to_owned(), content)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn export_registered_parked_git_checkout_requires_exact_store_and_session() {
+        let disk = tempfile::tempdir().unwrap();
+        let engine = engine_with_test_cleanup_roots(
+            &disk.path().join("repos"),
+            &disk.path().join("claude"),
+            &disk.path().join("codex"),
+        );
+        let agent = AgentId::new("53");
+        let (url, owner, _, cwd) = init_export_git_checkout(&engine, &agent);
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let artifacts = roots.runtime_private.path().join(&agent.0);
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(
+            crate::pty::recorder::pty_recording_path_for(&artifacts),
+            "unscoped parked Git cast",
+        )
+        .unwrap();
+        let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        let transcript = roots
+            .claude_projects
+            .path()
+            .join(project.file_name().unwrap());
+        std::fs::create_dir_all(transcript.join("sess-1/subagents")).unwrap();
+        std::fs::write(transcript.join("sess-1.jsonl"), "{\"type\":\"original\"}\n").unwrap();
+        std::fs::write(transcript.join("sess-1/subagents/child.jsonl"), "{}\n").unwrap();
+        std::fs::write(
+            transcript.join("sess-2.jsonl"),
+            "{\"type\":\"replacement\"}\n",
+        )
+        .unwrap();
+        let (server, events, mut uploaded) = export_test_server().await;
+        let command = |url: String, owner| Command::ExportAgentSession {
+            agent_id: agent.clone(),
+            adapter: "claude".into(),
+            session_id: Some("sess-1".into()),
+            repo_url: Some(url),
+            verified_owner: owner,
+            worktree_path: Some(cwd.to_str().unwrap().into()),
+            export_id: "parked".into(),
+            events_url: format!("{server}/events"),
+            upload_url: format!("{server}/upload"),
+            manifest: "{}".into(),
+        };
+        let alias = "https://www.github.com/ORG/EXPORT.git";
+        let mut wrong = owner.clone();
+        wrong.repository_id = "4243".into();
+        assert!(engine
+            .handle_command(command(url.clone(), Some(wrong)))
+            .await
+            .is_err());
+        assert!(engine
+            .handle_command(command(url.clone(), None))
+            .await
+            .is_err());
+        let mut nonliteral = command(url.clone(), Some(owner.clone()));
+        if let Command::ExportAgentSession { worktree_path, .. } = &mut nonliteral {
+            *worktree_path = Some(format!("{}/.", cwd.display()));
+        }
+        assert!(engine.handle_command(nonliteral).await.is_err());
+        engine
+            .handle_command(command(alias.into(), Some(owner.clone())))
+            .await
+            .unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip["transcript/claude/sess-1.jsonl"].contains("original"));
+        assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
+        assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
+        std::fs::remove_file(cwd.join(".git")).unwrap();
+        assert!(engine
+            .handle_command(command(url, Some(owner)))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn export_cleaned_git_checkout_requires_the_retained_session_address() {
+        let disk = tempfile::tempdir().unwrap();
+        let repos = disk.path().join("repos");
+        let claude = disk.path().join("claude");
+        let codex = disk.path().join("codex");
+        let agent = AgentId::new("749");
+        let generation = 4;
+        let incarnation = uuid::Uuid::new_v4();
+        let open_store = || {
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+        };
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
+            .await
+            .unwrap();
+        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+        let session_repo = crate::ws_client::SessionRepo {
+            endpoint_key: binding.endpoint_key().into(),
+            owner: binding.owner().clone(),
+        };
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(incarnation),
+                Some(session_repo.clone()),
+                &cwd,
+            )
+            .await
+            .unwrap();
+        let mut handle = fake_supervisor_handle_for_identity(
+            &agent,
+            Some(resolved.layout().bare_path()),
+            Some(cwd.clone()),
+            Some(generation),
+            Some(incarnation),
+        );
+        handle.repo_binding = Some(binding);
+        handle.live_facts.set_session("sess-1", None);
+        engine.agents.write().await.insert(agent.clone(), handle);
+        let projects = roots.claude_projects.path();
+        let project_path = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        let project = projects.join(project_path.file_name().unwrap());
+        std::fs::create_dir_all(project.join("sess-1/subagents")).unwrap();
+        std::fs::write(project.join("sess-1.jsonl"), "{\"type\":\"original\"}\n").unwrap();
+        std::fs::write(project.join("sess-1/subagents/child.jsonl"), "{}\n").unwrap();
+        std::fs::write(project.join("sess-2.jsonl"), "{}\n").unwrap();
+        engine
+            .retire_exact_agent(
+                &agent,
+                Some(generation),
+                Some(incarnation),
+                Signal::AgentExited {
+                    agent_id: agent.clone(),
+                    execution_generation: Some(generation),
+                    spawn_incarnation_id: Some(incarnation),
+                    exit_code: Some(0),
+                    signal: None,
+                    exit_reason: ExitReason::Clean,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        engine
+            .handle_command(Command::RemoveWorktree {
+                repo_url: Some(url.clone()),
+                verified_owner: Some(owner.clone()),
+                worktree_path: cwd.to_str().unwrap().into(),
+                expected_agent_id: Some(agent.clone()),
+                expected_execution_generation: Some(generation),
+                expected_spawn_incarnation_id: Some(incarnation),
+            })
+            .await
+            .unwrap();
+        assert!(!cwd.exists());
+        drop(engine);
+
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        let store = Arc::new(open_store().await.unwrap());
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(locator.session_id.as_deref(), Some("sess-1"));
+
+        let (server, events, mut uploaded) = export_test_server().await;
+        let command =
+            |owner, session_id: Option<&str>, worktree_path| Command::ExportAgentSession {
+                agent_id: agent.clone(),
+                adapter: "claude".into(),
+                session_id: session_id.map(str::to_owned),
+                repo_url: Some("https://www.github.com/ORG/EXPORT.git".into()),
+                verified_owner: owner,
+                worktree_path,
+                export_id: "cleaned".into(),
+                events_url: format!("{server}/events"),
+                upload_url: format!("{server}/upload"),
+                manifest: "{}".into(),
+            };
+        let mut wrong_owner = owner.clone();
+        wrong_owner.repository_id = "4243".into();
+        for refused in [
+            command(Some(wrong_owner), Some("sess-1"), None),
+            command(None, Some("sess-1"), None),
+            command(Some(owner.clone()), Some("sess-2"), None),
+            command(Some(owner.clone()), None, None),
+            command(
+                Some(owner.clone()),
+                Some("sess-1"),
+                Some(cwd.to_str().unwrap().into()),
+            ),
+        ] {
+            assert!(engine.handle_command(refused).await.is_err());
+        }
+
+        // A cast can reappear independently of the removed checkout.
+        let artifacts = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .runtime_private
+            .path()
+            .join(&agent.0);
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(
+            crate::pty::recorder::pty_recording_path_for(&artifacts),
+            "unrelated cast",
+        )
+        .unwrap();
+        assert!(!cwd.exists());
+        engine
+            .handle_command(command(Some(owner.clone()), Some("sess-1"), None))
+            .await
+            .unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip["transcript/claude/sess-1.jsonl"].contains("original"));
+        assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
+        assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
+
+        // A recreated directory is not a registered checkout.
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("copied"), "unrelated checkout contents").unwrap();
+        assert!(engine
+            .handle_command(command(
+                Some(owner.clone()),
+                Some("sess-1"),
+                Some(cwd.to_str().unwrap().into()),
+            ))
+            .await
+            .is_err());
+
+        let other_incarnation = uuid::Uuid::new_v4();
+        engine
+            .begin_session_attempt(&agent, "1", Some(generation), Some(other_incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(
+                &agent,
+                "1",
+                Some(generation),
+                Some(other_incarnation),
+                Some(session_repo),
+                &cwd,
+            )
+            .await
+            .unwrap();
+        assert!(engine
+            .handle_command(command(Some(owner), Some("sess-1"), None))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn export_same_cwd_replacement_does_not_substitute_transcript_or_artifacts() {
+        let disk = tempfile::tempdir().unwrap();
+        let engine = engine_with_test_cleanup_roots(
+            &disk.path().join("repos"),
+            &disk.path().join("claude"),
+            &disk.path().join("codex"),
+        );
+        engine
+            .install_durable_signal_store(Arc::new(
+                crate::ws_client::DurableSignalStore::open(
+                    disk.path(),
+                    "01TEST00000000000000000000",
+                )
+                .await
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let agent = AgentId::new("807");
+        let cwd = roots.agents.path().join(&agent.0).join("scratch");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let original = roots
+            .codex_home
+            .path()
+            .join("sessions/rollout-sess-1.jsonl");
+        let replacement = original.with_file_name("rollout-sess-2.jsonl");
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        std::fs::write(
+            &original,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-1\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &replacement,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-2\"}}\n",
+        )
+        .unwrap();
+        let artifact = roots.runtime_private.path().join(&agent.0);
+        std::fs::create_dir_all(&artifact).unwrap();
+        let cast = artifact.join(crate::pty::recorder::RECORDING_FILE_NAME);
+        let record_cast = |text| {
+            let mut recorder =
+                crate::pty::recorder::PtyRecorder::create(&cast, 80, 24, "xterm", 4096).unwrap();
+            recorder.record(text);
+            recorder.flush();
+        };
+        record_cast(b"S");
+
+        let handle_for = |generation, id, rollout: &std::path::Path| {
+            let mut handle = fake_supervisor_handle_for_identity(
+                &agent,
+                None,
+                Some(cwd.clone()),
+                Some(generation),
+                Some(uuid::Uuid::new_v4()),
+            );
+            let mut record = handle.status_rx.borrow().clone();
+            record.adapter = "codex".into();
+            let (_, receiver) = watch::channel(record);
+            handle.status_rx = receiver;
+            handle.live_facts.set_session(id, Some(rollout));
+            handle
+        };
+        let first = handle_for(1, "sess-1", &original);
+        let mutable_facts = first.live_facts.clone();
+        engine.agents.write().await.insert(agent.clone(), first);
+        let (server, events, mut uploaded) = export_test_server().await;
+        let command = |id: &str| Command::ExportAgentSession {
+            agent_id: agent.clone(),
+            adapter: "codex".into(),
+            session_id: Some("sess-1".into()),
+            repo_url: None,
+            verified_owner: None,
+            worktree_path: Some(cwd.to_str().unwrap().into()),
+            export_id: id.into(),
+            events_url: format!("{server}/events"),
+            upload_url: format!("{server}/upload"),
+            manifest: "{}".into(),
+        };
+
+        // Hold the event fetch until the accepted export's source paths and
+        // live facts have been replaced.
+        engine.handle_command(command("captured")).await.unwrap();
+        mutable_facts.set_session("sess-2", Some(&replacement));
+        engine
+            .agents
+            .write()
+            .await
+            .insert(agent.clone(), handle_for(2, "sess-2", &replacement));
+        record_cast(b"T");
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip["pty/session.cast"].contains("\"S\""));
+        assert!(zip.contains_key("transcript/codex/rollout-sess-1.jsonl"));
+        assert!(!zip.contains_key("transcript/codex/rollout-sess-2.jsonl"));
+
+        // The second command arrives after replacement, with the old session id.
+        engine.handle_command(command("stale")).await.unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip.contains_key("transcript/codex/rollout-sess-1.jsonl"));
+        assert!(!zip.contains_key("transcript/codex/rollout-sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
+
+        let token = engine.agents.read().await[&agent]
+            .status_rx
+            .borrow()
+            .spawn_incarnation_id
+            .unwrap();
+        test_session_witness(&engine, &agent, 2, token, &cwd).await;
+        engine
+            .retire_exact_agent(
+                &agent,
+                Some(2),
+                Some(token),
+                Signal::AgentExited {
+                    agent_id: agent.clone(),
+                    execution_generation: Some(2),
+                    spawn_incarnation_id: Some(token),
+                    exit_code: Some(0),
+                    signal: None,
+                    exit_reason: ExitReason::Clean,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        engine
+            .handle_command(command("stale-retained"))
+            .await
+            .unwrap();
+        events.add_permits(1);
+        let zip = read_export_test_zip(&mut uploaded).await;
+        assert!(zip.contains_key("transcript/codex/rollout-sess-1.jsonl"));
+        assert!(!zip.contains_key("transcript/codex/rollout-sess-2.jsonl"));
+        assert!(!zip.contains_key("pty/session.cast"));
+    }
+
     #[tokio::test]
     async fn session_export_metadata_survives_exact_retirement_and_restart() {
         let disk = tempfile::tempdir().unwrap();
@@ -20815,7 +21706,7 @@ esac
                 Some(8),
                 Some(incarnation),
             );
-            handle.live_facts.set_codex_rollout_path(&rollout);
+            handle.live_facts.set_session("sess-1", Some(&rollout));
             handle
                 .live_facts
                 .set_http_base_url("http://127.0.0.1:43123");
@@ -20855,17 +21746,16 @@ esac
         );
         let roots = engine.cleanup_roots.as_ref().unwrap();
         let ExitedSessionMetadata {
-            worktree: captured_worktree,
-            facts,
-            ..
+            execution, facts, ..
         } = engine
             .exited_export_metadata(&agent_id, roots)
             .await
             .unwrap();
-        assert!(captured_worktree.unwrap().ends_with(relative_worktree));
+        let captured_worktree = execution.unwrap().cwd.unwrap();
+        assert!(std::path::Path::new(&captured_worktree).ends_with(relative_worktree));
         assert!(facts
             .unwrap()
-            .codex_rollout_path()
+            .codex_rollout_path
             .unwrap()
             .ends_with(rollout_relative));
         let json = serde_json::to_string(&reopened.pending_exited_agents().await.unwrap()).unwrap();
@@ -21248,7 +22138,10 @@ esac
             .unwrap()
             .expect("workspace retirement persisted a session locator");
         assert_eq!(metadata.execution, saved_locator.execution);
-        assert_eq!(metadata.worktree.as_deref(), Some(f.worktree.as_path()));
+        assert_eq!(
+            metadata.execution.unwrap().cwd.as_deref(),
+            f.worktree.to_str()
+        );
         assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
         std::fs::create_dir(&f.worktree).unwrap();
         f.engine

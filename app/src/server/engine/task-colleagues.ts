@@ -255,12 +255,6 @@ export async function joinColleague(
     throw new McpToolError(`${role.name} cannot join this task`);
   }
   const agentConfig = await resolveColleagueAgentConfig(db, task, role);
-  const executionTarget = await resolveNewAgentExecutionTarget(
-    db,
-    task.projectId,
-    role.id,
-    task.codeTarget ? "required" : task.deliveryCode,
-  );
 
   const takenWires = new Set(
     (
@@ -292,21 +286,32 @@ export async function joinColleague(
         await assertChatRoutingActive(tx, task.id);
         // The task lock serializes joins and rollover arming.
         const [owner] = await tx
-          .select({ agent: agents, rolloverActive: activeConversationBranchRolloverSql(tasks.id) })
+          .select({
+            task: tasks,
+            agent: agents,
+            rolloverActive: activeConversationBranchRolloverSql(tasks.id),
+          })
           .from(tasks)
           .leftJoin(agents, and(eq(agents.taskId, tasks.id), eq(agents.roleId, role.id)))
           .where(eq(tasks.id, task.id))
           .limit(1);
+        if (!owner) throw new McpToolError("task not found");
+        if (owner.agent) return { value: { agent: owner.agent, joined: false }, sources: [] };
+        const executionTarget = await resolveNewAgentExecutionTarget(
+          tx,
+          owner.task.projectId,
+          role.id,
+          owner.task.codeTarget ? "required" : owner.task.deliveryCode,
+          owner.task,
+        );
         if (
           executionTarget.snapshot.kind === "git" &&
           !executionTarget.snapshot.readOnly &&
-          owner?.rolloverActive
+          owner.rolloverActive
         )
           throw new McpToolError(
             "Wait for conversation branch rollover before joining a writable colleague",
           );
-        const raced = owner?.agent;
-        if (raced) return { value: { agent: raced, joined: false }, sources: [] };
         const [row] = await tx
           .insert(agents)
           .values({

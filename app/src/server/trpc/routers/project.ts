@@ -54,7 +54,11 @@ import { loadProjectHookMode } from "@/server/git/github-app/project-hook-mode";
 import { armProjectWebhookReconciles } from "@/server/git/gitlab-bot/webhook-reconcile";
 import { withWebhookSetupFailure } from "@/server/git/webhook-setup-failure";
 import { armProjectHookReconcile } from "@/server/git/github-app/project-hook-demand";
-import type { WebhookBotDenied } from "@/server/db/json-types";
+import {
+  defaultRepositoryConnections,
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
 import { GITLAB_BOT_WEBHOOK_DENIED_MESSAGE } from "@/lib/gitlab-bot";
 import { repoUrlHost } from "@/server/git/gitlab-bot/coverage";
 import {
@@ -165,6 +169,7 @@ import {
   getProjectForAccount,
   getProjectForAccountDeletion,
   getProjectForUser,
+  withProjectReadSnapshot,
 } from "@/server/trpc/access";
 import { resolveProjectRoute, resolveTaskRoute } from "@/server/routing/resolve";
 import { protectedProcedure, router } from "@/server/trpc/init";
@@ -249,25 +254,33 @@ function toBrowserProject(
   };
 }
 
-/** {@link toBrowserProject} with the owning account's slug read alongside. */
-async function loadBrowserProject(db: AppDb, project: typeof projects.$inferSelect) {
-  const [account] = await db
-    .select({ slug: accounts.slug })
-    .from(accounts)
-    .where(eq(accounts.id, project.accountId))
-    .limit(1);
-  if (!account) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-  const tokens = await listProjection(db, "project", project.id);
-  const token = tokens.find((row) => row.name === SECRET_NAMES.gitToken);
-  const [connection] = await resolveProjectConnections(db, [
-    { ...project, hasGitToken: Boolean(token) },
-  ]);
+async function loadBrowserProject(tx: SetupTx, id: string) {
+  const [row] = await tx
+    .select({ project: projects, accountSlug: accounts.slug, source: connectionColumns() })
+    .from(projects)
+    .innerJoin(accounts, eq(accounts.id, projects.accountId))
+    .where(eq(projects.id, id));
+  if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+  const [view] = await withConnections(tx, [row]);
+  if (!view) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+  const token = view.legacy
+    ? (await listProjection(tx, "project", id)).find((item) => item.name === SECRET_NAMES.gitToken)
+    : null;
   return toBrowserProject(
-    project,
-    account.slug,
+    {
+      ...row.project,
+      ...view.summary,
+      gitTokenLogin: view.legacy ? row.project.gitTokenLogin : null,
+      gitTokenEmail: view.legacy ? row.project.gitTokenEmail : null,
+    },
+    row.accountSlug,
     token ? { last4: token.last4 } : null,
-    connection ? toConnectionView(connection, project) : null,
+    view.connection,
   );
+}
+
+function mutationProjectView(db: AppDb, id: string) {
+  return db.transaction((tx) => loadBrowserProject(tx, id), { isolationLevel: "repeatable read" });
 }
 
 type SetupTx = import("@/server/task-state/tx").Tx;
@@ -521,7 +534,7 @@ export async function createProjectInAccount(
 
   await publishProjectListChanged(db, accountId);
   await publishNoticesToConnectedMembers(db, accountId);
-  return project ? await loadBrowserProject(db, project) : undefined;
+  return project ? await mutationProjectView(db, project.id) : undefined;
 }
 
 const listFilesCache = new Map<string, { at: number; result: ListFilesResult }>();
@@ -625,64 +638,50 @@ export function rethrowListFilesError(
   throw e;
 }
 
-/** Columns the connection policy reads; stripped again by {@link withConnections}. */
 function connectionColumns() {
   return {
-    connectionAccountId: projects.accountId,
-    connectionForgeRepoId: projects.forgeRepoId,
-    connectionHasPat: secretExistsSql("project", sql`projects.id`, SECRET_NAMES.gitToken),
-    connectionWebhookId: projects.webhookId,
-    connectionWebhookBotDenied: projects.webhookBotDenied,
+    id: projects.id,
+    accountId: projects.accountId,
+    forgeRepoId: projects.forgeRepoId,
+    hasGitToken: secretExistsSql("project", sql`projects.id`, SECRET_NAMES.gitToken),
+    webhookId: projects.webhookId,
+    webhookBotDenied: projects.webhookBotDenied,
   };
 }
 
-/** Attach each row's connection view, resolved for the whole page in one query. */
-async function withConnections<
-  T extends {
-    id: string;
-    repoUrl: string | null;
-    defaultBranch: string | null;
-    gitProvider: (typeof gitProviderEnum)[number] | null;
-    connectionAccountId: string;
-    connectionForgeRepoId: string | null;
-    connectionHasPat: boolean;
-    connectionWebhookId: string | null;
-    connectionWebhookBotDenied: WebhookBotDenied | null;
-  },
->(db: AppDb, rows: T[]) {
-  const connections = await resolveProjectConnections(
-    db,
-    rows.map((row) => ({
-      id: row.id,
-      accountId: row.connectionAccountId,
-      repoUrl: row.repoUrl,
-      defaultBranch: row.defaultBranch,
-      gitProvider: row.gitProvider,
-      forgeRepoId: row.connectionForgeRepoId,
-      hasGitToken: row.connectionHasPat,
-    })),
+type ConnectionSource = Pick<
+  typeof projects.$inferSelect,
+  "id" | "accountId" | "forgeRepoId" | "webhookId" | "webhookBotDenied"
+> & { hasGitToken: boolean };
+
+/** Call within the authorized page snapshot. Never mix scalar and attached credentials. */
+async function withConnections<T extends { source: ConnectionSource }>(tx: SetupTx, rows: T[]) {
+  const metadata = await projectRepositoryMetadata(
+    tx,
+    rows.map((r) => r.source.id),
+    mountedMetadataMode,
+    { includeDeleting: true },
   );
-  return rows.map(
-    (
-      {
-        connectionAccountId: _a,
-        connectionForgeRepoId: _f,
-        connectionHasPat: _p,
-        connectionWebhookId: webhookId,
-        connectionWebhookBotDenied: webhookBotDenied,
-        ...row
-      },
-      i,
-    ) => {
-      const connection = connections[i];
-      return {
-        ...row,
-        connection: connection
-          ? toConnectionView(connection, { webhookId, webhookBotDenied })
-          : null,
-      };
-    },
-  );
+  const defaults = await defaultRepositoryConnections(tx, metadata);
+  const legacyRows = rows.flatMap(({ source }) => {
+    const repo = metadata.get(source.id);
+    return repo?.legacy ? [{ ...source, ...repo.summary }] : [];
+  });
+  const connections = await resolveProjectConnections(tx, legacyRows);
+  const scalar = new Map(legacyRows.map((r, i) => [r.id, connections[i]]));
+  return rows.map(({ source, ...row }) => {
+    const repo = metadata.get(source.id);
+    if (!repo || repo.accountId !== source.accountId)
+      throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+    const old = scalar.get(source.id);
+    const view = defaults.get(source.id);
+    let connection: ProjectConnectionView | null = old ? toConnectionView(old, source) : null;
+    if (view) {
+      const { kind, integrationId, label, ready, problems, warnings } = view;
+      connection = { kind, integrationId, label, ready, problems, warnings };
+    }
+    return { row, summary: repo.summary, legacy: repo.legacy, connection };
+  });
 }
 
 /** A project id from browser input must belong to the account the call names. */
@@ -751,38 +750,45 @@ export const projectRouter = router({
       await publishLoopChanged(ctx.db, input.projectId);
       return result;
     }),
-  list: protectedProcedure.query(async ({ ctx }) => {
-    const userId = ctx.session.user.id;
-    const rows = await ctx.db
-      .select({
-        ...connectionColumns(),
-        id: projects.id,
-        slug: projects.slug,
-        accountId: projects.accountId,
-        accountSlug: accounts.slug,
-        accountPosition: members.position,
-        repoUrl: projects.repoUrl,
-        defaultBranch: projects.defaultBranch,
-        gitProvider: projects.gitProvider,
-        description: projects.description,
-        managerRoleId: projects.managerRoleId,
-        webhookId: projects.webhookId,
-        nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
-        autoResumeOnQuota: projects.autoResumeOnQuota,
-        memoryEmbeddingSearch: projects.memoryEmbeddingSearch,
-        position: projects.position,
-        createdAt: projects.createdAt,
-      })
-      .from(projects)
-      .innerJoin(accounts, eq(accounts.id, projects.accountId))
-      .innerJoin(
-        members,
-        and(eq(members.organizationId, projects.accountId), eq(members.userId, userId)),
-      )
-      .where(projectAccessSql(projects.id))
-      .orderBy(asc(projects.position), asc(projects.createdAt));
-    return withConnections(ctx.db, rows);
-  }),
+  list: protectedProcedure.query(({ ctx }) =>
+    ctx.db.transaction(
+      async (tx) => {
+        const userId = ctx.session.user.id;
+        const rows = await tx
+          .select({
+            source: connectionColumns(),
+            id: projects.id,
+            slug: projects.slug,
+            accountId: projects.accountId,
+            accountSlug: accounts.slug,
+            accountPosition: members.position,
+            description: projects.description,
+            managerRoleId: projects.managerRoleId,
+            webhookId: projects.webhookId,
+            nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+            autoResumeOnQuota: projects.autoResumeOnQuota,
+            memoryEmbeddingSearch: projects.memoryEmbeddingSearch,
+            position: projects.position,
+            createdAt: projects.createdAt,
+          })
+          .from(projects)
+          .innerJoin(accounts, eq(accounts.id, projects.accountId))
+          .innerJoin(
+            members,
+            and(eq(members.organizationId, projects.accountId), eq(members.userId, userId)),
+          )
+          .where(projectAccessSql(projects.id))
+          .orderBy(asc(projects.position), asc(projects.createdAt));
+        return (await withConnections(tx, rows)).map(({ row, summary, legacy, connection }) => ({
+          ...row,
+          ...summary,
+          webhookId: legacy ? row.webhookId : null,
+          connection,
+        }));
+      },
+      { isolationLevel: "repeatable read" },
+    ),
+  ),
 
   /**
    * Resolve human-readable route slugs to internal ids for the client-side
@@ -853,40 +859,44 @@ export const projectRouter = router({
   /** Projects in a specific org — used by /orgs/[slug] Projects tab. Membership required; gitToken excluded. */
   listForAccount: protectedProcedure
     .input(z.object({ accountId: z.string().min(1) }))
-    .query(async ({ ctx, input }) => {
-      await assertMemberOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const rows = await ctx.db
-        .select({
-          ...connectionColumns(),
-          id: projects.id,
-          slug: projects.slug,
-          repoUrl: projects.repoUrl,
-          defaultBranch: projects.defaultBranch,
-          gitProvider: projects.gitProvider,
-          createdAt: projects.createdAt,
-        })
-        .from(projects)
-        .where(
-          and(
-            eq(projects.accountId, input.accountId),
-            or(
-              projectAccessSql(projects.id),
-              inArray(
-                projects.id,
-                ctx.db.select({ id: hardDeletionRequests.id }).from(hardDeletionRequests),
+    .query(({ ctx, input }) =>
+      ctx.db.transaction(
+        async (tx) => {
+          await assertMemberOfAccount(tx, ctx.session.user.id, input.accountId);
+          const rows = await tx
+            .select({
+              source: connectionColumns(),
+              id: projects.id,
+              slug: projects.slug,
+              createdAt: projects.createdAt,
+            })
+            .from(projects)
+            .where(
+              and(
+                eq(projects.accountId, input.accountId),
+                or(
+                  projectAccessSql(projects.id),
+                  inArray(
+                    projects.id,
+                    tx.select({ id: hardDeletionRequests.id }).from(hardDeletionRequests),
+                  ),
+                ),
               ),
-            ),
-          ),
-        );
-      const deletions = await loadHardDeletionStates(
-        ctx.db,
-        rows.map((row) => row.id),
-      );
-      return (await withConnections(ctx.db, rows)).map((row) => ({
-        ...row,
-        deletion: deletions.get(row.id) ?? null,
-      }));
-    }),
+            );
+          const deletions = await loadHardDeletionStates(
+            tx,
+            rows.map((row) => row.id),
+          );
+          return (await withConnections(tx, rows)).map(({ row, summary, connection }) => ({
+            ...row,
+            ...summary,
+            connection,
+            deletion: deletions.get(row.id) ?? null,
+          }));
+        },
+        { isolationLevel: "repeatable read" },
+      ),
+    ),
 
   /** Deleted projects of an organization whose teardown left repository hooks behind. */
   listDeletionOutcomes: protectedProcedure
@@ -1096,8 +1106,9 @@ export const projectRouter = router({
   get: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.id);
-      return loadBrowserProject(ctx.db, project);
+      return withProjectReadSnapshot(ctx.db, ctx.session.user.id, input.id, (tx) =>
+        loadBrowserProject(tx, input.id),
+      );
     }),
 
   /** The project page's Manager section: onboarding tasks, setup steps, composer default agent. */
@@ -1839,7 +1850,7 @@ export const projectRouter = router({
       if (!repointing && (patch.slug !== undefined || patch.gitTokenEmail !== undefined))
         await publishNoticesToConnectedMembers(ctx.db, accountId);
       const rows = await ctx.db.select().from(projects).where(eq(projects.id, input.id)).limit(1);
-      return rows[0] ? await loadBrowserProject(ctx.db, rows[0]) : undefined;
+      return rows[0] ? await mutationProjectView(ctx.db, input.id) : undefined;
     }),
 
   /** Delete a project in a specific org — used by /orgs/[slug] Projects tab. Admin or owner required. */

@@ -38,8 +38,7 @@ import {
   RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   pinnedPushCapability,
-  repositoryHookCapability,
-  repositoryReadCapability,
+  providerOperationCapability,
   RUNTIME_PROTOCOL_VERSION,
   controlPlaneToRuntimeMessageSchema,
   type ControlPlaneToRuntimeMessage,
@@ -119,9 +118,7 @@ export async function sendRuntimeCommand(
       controlPlaneToRuntimeMessageSchema.parse(envelope);
       const requiredCapabilities = [
         pinnedPushCapability(command),
-        command.type === "ProviderOp"
-          ? (repositoryHookCapability(command.op) ?? repositoryReadCapability(command.op))
-          : undefined,
+        command.type === "ProviderOp" ? providerOperationCapability(command.op) : undefined,
         command.type === "OpencodeAuth" ? OPENCODE_AUTH_CAPABILITY : undefined,
         command.type === "ConfigureToolchains" ? TOOLCHAINS_CAPABILITY : undefined,
         (command.type === "SpawnAgent" &&
@@ -243,6 +240,7 @@ export interface GitConfigInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 /**
@@ -266,6 +264,7 @@ export interface LinkedRepoInput {
   coverageFence?: CoverageFence | null;
   expiresAt?: Date | null;
   credentialProjectId?: string;
+  remoteCredential?: import("@/server/git/remote-credentials").ExecutionFetchCredentialWitness;
 }
 
 export function spawnAgentCommand(opts: {
@@ -367,6 +366,7 @@ function wireGitConfig(gitConfig: GitConfigInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 
@@ -376,6 +376,7 @@ function wireLinkedRepo(repo: LinkedRepoInput) {
   delete wire.coverageFence;
   delete wire.expiresAt;
   delete wire.credentialProjectId;
+  delete wire.remoteCredential;
   return wire;
 }
 
@@ -509,7 +510,7 @@ export function prepareRepoCommand(
 export function fetchRepoCommand(
   agentId: string,
   repository: VerifiedGitRepository,
-  credential: ResolvedGitCredential,
+  credential: Pick<ResolvedGitCredential, "envelope" | "authScheme">,
   branch?: string,
   deadlineMs?: number,
 ): Extract<RuntimeCommandBody, { type: "FetchRepo" }> {
@@ -1053,6 +1054,8 @@ export function exportAgentSessionCommand(args: {
   adapter: RuntimeAdapterType;
   sessionId: string | null;
   repoUrl: string | null;
+  verifiedOwner?: VerifiedRepositoryOwner;
+  worktreePath?: string;
   exportId: string;
   eventsUrl: string;
   uploadUrl: string;

@@ -15,14 +15,6 @@ export {
   type RuntimeOwnerCheck,
 } from "./dispatch-policy-registry";
 
-export const spawnCoverageSchema = z.array(
-  z.object({
-    integrationId: z.string(),
-    lifecycleRevision: z.number(),
-    accessRevision: z.number(),
-  }),
-);
-
 export const sessionDispatchPolicy = defineDispatchPolicy(
   "session",
   z.null(),

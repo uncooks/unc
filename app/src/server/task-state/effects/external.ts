@@ -1,3 +1,4 @@
+import { baseBranchProvisionPayloadSchema } from "@/lib/task-state/first-start-provision";
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 import type { JsonValue } from "@/lib/json-value";
 import { withProviderSendBinder } from "@/server/git/provider-send-binder";
@@ -85,6 +86,12 @@ const scope = new AsyncLocalStorage<{
   cache: ExternalAttemptCache;
 }>();
 
+function isBoundBaseProvision(effect: TaskEffectRow) {
+  if (effect.effectKind !== "base_branch_provision") return false;
+  const parsed = baseBranchProvisionPayloadSchema.safeParse(effect.payload);
+  return parsed.success && parsed.data.bound !== undefined;
+}
+
 /** Opt-in scope: ordinary provider callers retain their credential/runtime selection order. */
 export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () => T): T {
   ensureExternalEffectsRegistered();
@@ -95,7 +102,7 @@ export function withExternalEffect<T>(db: AppDb, effect: TaskEffectRow, run: () 
         {
           nonWaiting: true,
           tracks: externalEffectTracksOperation,
-          prepare: assertEffectExternalOperation,
+          prepare: isBoundBaseProvision(effect) ? undefined : assertEffectExternalOperation,
           run: ({ operation, credential, fresh }, send) =>
             runEffectExternalOperation(operation, credential, send, { fresh }),
         },
@@ -222,13 +229,17 @@ export async function runEffectExternalOperation<T>(
   if (!current) return run();
   const kind = kinds[current.effect.effectKind];
   if (!kind || !externalWorkRegistration(kind).operations.includes(operation)) return run();
-  const admission = await prepareEffectExternalOperation(
-    operation,
+  const key =
     credential && (credential.userFence || credential.authority)
       ? credentialKeyFor(credential)
-      : undefined,
-    credential ?? undefined,
-    options,
+      : undefined;
+  const boundProvision = isBoundBaseProvision(current.effect);
+  if (boundProvision && key === undefined) throw new ExternalAdmissionSupersededError("credential");
+  const admission = await prepareEffectExternalOperation(
+    operation,
+    key,
+    boundProvision ? undefined : (credential ?? undefined),
+    boundProvision ? { ...options, recordedKey: true } : options,
   );
   if (!admission) return run();
   if (admission.blocked) throw new ExternalCauseBlockedError(admission);
@@ -611,7 +622,8 @@ export async function effectExternalFailure(
   }
   const kind = kinds[owner.effect.effectKind];
   const reachedOperation = operation ?? (kind && externalWorkRegistration(kind).operations[0]);
-  if (!reachedOperation || credential === null) return undefined;
+  if (!reachedOperation || credential === null || isBoundBaseProvision(owner.effect))
+    return undefined;
   const admission =
     typeof credential === "object"
       ? await prepareRecordedEffectExternalOperation(reachedOperation, credential, pinnedPushId)
@@ -625,7 +637,11 @@ export async function effectExternalFailure(
 export function externalEffectTracksOperation(operation: string): boolean {
   const current = scope.getStore();
   const kind = current && kinds[current.effect.effectKind];
-  return !!kind && externalWorkRegistration(kind).operations.includes(operation);
+  return (
+    !!kind &&
+    externalWorkRegistration(kind).operations.includes(operation) &&
+    (operation !== "branch_rules" || isBoundBaseProvision(current.effect))
+  );
 }
 
 async function lockEffectOwners(tx: AppDbOrTx, links: readonly BlockedExternalWork[]) {

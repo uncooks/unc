@@ -9,9 +9,11 @@ import {
   providerOperationSchema,
   providerOpErrorSchema,
   providerOpResultSchemas,
-  HOOK_CALLBACK_MISMATCH,
+  providerOperationCapability,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
-  repositoryHookCapability,
+  HOOK_CALLBACK_MISMATCH,
   RUNTIME_PROTOCOL_VERSION,
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
@@ -747,6 +749,51 @@ describe("secret-consuming runtime operation schemas", () => {
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
   });
 
+  it.each([
+    [samples.checkBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.pushBranch[0], REPOSITORY_BOUND_BRANCHES_CAPABILITY],
+    [samples.listRepoFiles[0], REPOSITORY_EDITOR_READS_CAPABILITY],
+  ] as const)(
+    "keeps %j legacy omission distinct from an explicit repository ID",
+    (op, capability) => {
+      const command = providerCommand(op);
+      expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
+      expect(providerOperationCapability(op)).toBeUndefined();
+
+      const bound = { ...op, expectedRepositoryId: "12345678901234567890" };
+      expect(runtimeCommandBodySchema.parse({ ...command, op: bound })).toEqual({
+        ...command,
+        op: bound,
+      });
+      expect(providerOperationCapability(bound)).toBe(capability);
+
+      for (const id of [null, 1, "", "0", "01", "-1", "1\n", "1".repeat(21)]) {
+        expect(
+          runtimeCommandBodySchema.safeParse({
+            ...command,
+            op: { ...op, expectedRepositoryId: id },
+          }).success,
+        ).toBe(false);
+      }
+    },
+  );
+
+  it("admits a full-length literal branch ref only with an immutable repository ID", () => {
+    const source = `refs/heads/${"a".repeat(256)}`;
+    const op = { ...samples.pushBranch[0], baseShaOrRef: source };
+    expect(providerOperationSchema.safeParse(op).success).toBe(false);
+    expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: "7" }).success).toBe(
+      true,
+    );
+    expect(
+      providerOperationSchema.safeParse({
+        ...op,
+        expectedRepositoryId: "7",
+        baseShaOrRef: "b".repeat(267),
+      }).success,
+    ).toBe(false);
+  });
+
   it("validates OAuth refresh envelopes and bounded result classes", () => {
     const accessToken = {
       ...TEST_SEALED_ENVELOPE,
@@ -1079,11 +1126,11 @@ describe("repository-bound webhook protocol", () => {
       ...(legacy.type === "deleteWebhook" ? { url } : {}),
     };
     expect(providerOperationSchema.parse(op)).toEqual(op);
-    expect(repositoryHookCapability(providerOperationSchema.parse(op))).toBe(
+    expect(providerOperationCapability(providerOperationSchema.parse(op))).toBe(
       REPOSITORY_BOUND_HOOKS_CAPABILITY,
     );
     expect(providerOperationSchema.parse(legacy)).toEqual(legacy);
-    expect(repositoryHookCapability(legacy)).toBeUndefined();
+    expect(providerOperationCapability(legacy)).toBeUndefined();
     for (const id of ["", "0", "01", "-1", "1/path", "1\n", "1".repeat(21), 1, null])
       expect(providerOperationSchema.safeParse({ ...op, expectedRepositoryId: id }).success).toBe(
         false,
