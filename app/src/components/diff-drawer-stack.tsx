@@ -42,7 +42,7 @@ function useDiffReviewSettlement(
 ) {
   const drafts = useCommandDraftStore();
   const outbox = useCommandOutbox();
-  const { owner, sent, setComments, setEditing, uploadOwnership } = draft;
+  const { owner, sent, readComments, setComments, setEditing, uploadOwnership } = draft;
   const closeIfEmpty = useEventCallback((settledScope: string, hasRemaining: boolean) => {
     if (
       settledScope === scopeKey &&
@@ -62,7 +62,7 @@ function useDiffReviewSettlement(
         const sentBodies = new Map(batch.comments.map(({ id, body }) => [id, body]));
         const shouldKeep = (comment: DiffReviewDraft["comments"][number]) =>
           comment.scopeKey !== batch.scopeKey || sentBodies.get(comment.id) !== comment.body;
-        const remaining = draft.readComments().filter(shouldKeep);
+        const remaining = readComments().filter(shouldKeep);
         drafts.settle(entry.commandId, batch.noteSnapshot);
         setComments((current) => current.filter(shouldKeep));
         setEditing((current) =>
@@ -72,7 +72,7 @@ function useDiffReviewSettlement(
         );
         closeIfEmpty(batch.scopeKey, remaining.length > 0);
       }),
-    [sent, drafts, draft.readComments, setComments, setEditing, closeIfEmpty],
+    [sent, drafts, readComments, setComments, setEditing, closeIfEmpty],
   );
   useEffect(
     () =>

@@ -244,7 +244,7 @@ function LoadedRevision({
     consumedNoteRef.current = liveNote;
     setCreateOpen(true);
   }
-  const noteText = note.fieldProps.value ?? "";
+  const noteText = note.fieldProps.value;
 
   return (
     <CommentUploadsProvider beginBatch={note.beginBatch}>

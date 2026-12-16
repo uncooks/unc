@@ -657,7 +657,8 @@ export function DiffReview({
     slices: DIFF_REVIEW_SLICES,
   });
   const command = useTaskCommand(projectId, taskId, "result", `diff:${taskId}:${scopeKey}`);
-  const submit = { isPending: command.pending };
+  const commandPending = command.pending;
+  const submit = { isPending: commandPending };
   // One flag for both panes, so the tree and the diff never resolve a frame
   // apart. `viewportResolved` is in it because `viewType` decides the whole
   // table structure — painting split and remounting to unified is worse than
@@ -712,8 +713,8 @@ export function DiffReview({
   const { uploading } = note;
   // The card waits on the same gates as Send, including a general-comment upload.
   const paneComments = useMemo(
-    () => lineComments.map((comment) => ({ ...comment, pending: command.pending, uploading })),
-    [lineComments, command.pending, uploading],
+    () => lineComments.map((comment) => ({ ...comment, pending: commandPending, uploading })),
+    [lineComments, commandPending, uploading],
   );
 
   function sendFromButton() {
