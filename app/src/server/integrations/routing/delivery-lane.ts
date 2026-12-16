@@ -1,0 +1,32 @@
+import { sql, type SQL } from "drizzle-orm";
+import type { InboxOccurrence } from "./registry";
+
+export type RoutingDeliveryLane = "scalar" | "staged-forge";
+
+/** Match the mode marker even for invalid stored evidence; never fall back to scalar. */
+export function isStagedForgeDelivery(inbox: Pick<InboxOccurrence, "accessTarget">) {
+  const frozen = inbox.accessTarget.frozen;
+  return (
+    frozen !== null &&
+    typeof frozen === "object" &&
+    !Array.isArray(frozen) &&
+    frozen.mode === "remote_ingress"
+  );
+}
+
+export function routingDeliveryLaneSql(lane: RoutingDeliveryLane) {
+  const staged = sql`EXISTS (
+    SELECT 1 FROM integration_inbox i
+    WHERE i.id = integration_inbox_deliveries.inbox_id
+      AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+  )`;
+  return lane === "staged-forge" ? staged : sql`NOT ${staged}`;
+}
+
+export function scalarMailboxSql(deliveryId: SQL = sql`task_input_mailbox.delivery_id`) {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM integration_inbox_deliveries d
+    JOIN integration_inbox i ON i.id = d.inbox_id
+    WHERE d.id = ${deliveryId} AND i.access_target#>>'{frozen,mode}' = 'remote_ingress'
+  )`;
+}

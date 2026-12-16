@@ -1,3 +1,4 @@
+import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { jsonValueSchema } from "@/lib/json-value";
 import { sameLoopHistory } from "@/server/db/loop-history";
@@ -166,6 +167,7 @@ export async function selectDecisionGroup(
   actor: IntegrationActor,
   inbox: InboxOccurrence,
 ): Promise<InboxDelivery> {
+  if (isStagedForgeDelivery(inbox)) throw new RoutingRefusal("remote_forge_decision_unsupported");
   const members = await lockDecisionMembers(tx, root);
   const live = members.find((row) => row.id === root.id);
   if (!live?.decisionState) throw new RoutingRetry("decision_missing");
@@ -198,6 +200,7 @@ export async function routeDecisionGroup(
   const spec = specFor(inbox);
   const key = spec?.key(inbox);
   if (!spec || !key || inbox.eventClass !== "fresh") return false;
+  if (isStagedForgeDelivery(inbox)) throw new RoutingRefusal("remote_forge_decision_unsupported");
   const plan = await db.transaction((tx) => planRouting(tx, delivery, { dryRun: false, inbox }));
   const [observedRoot] = await db
     .select()
@@ -515,6 +518,7 @@ class DecisionGroupReopen extends Error {
 /** One transaction owns every append/skip in the staged snapshot, never a ready prefix. */
 async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Promise<void> {
   const snapshot = await groupSnapshot(db, claimed.id);
+  if (snapshot.some(({ inbox }) => isStagedForgeDelivery(inbox))) return;
   const root = snapshot.find((row) => row.delivery.id === claimed.id)?.delivery;
   const rootInbox = snapshot.find((row) => row.delivery.id === claimed.id)?.inbox;
   if (!root?.decisionState || !root.decisionKey || !rootInbox || !claimed.decisionClaimToken)
@@ -1130,6 +1134,7 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
     ...columns,
     name: "integration-decision-group",
     extraPredicate: and(
+      routingDeliveryLaneSql("scalar"),
       isNull(integrationInboxDeliveries.decisionGroupId),
       sql`${integrationInboxDeliveries.decisionState} IS NOT NULL`,
     ),
@@ -1228,7 +1233,7 @@ export async function processDecisionGroup(db: AppDb, id: string): Promise<void>
   const rows = await claimDueRows(db, {
     ...columns,
     limit: 1,
-    extraPredicate: eq(integrationInboxDeliveries.id, id),
+    extraPredicate: and(eq(integrationInboxDeliveries.id, id), routingDeliveryLaneSql("scalar")),
   });
   for (const row of rows) {
     const outcome = await job.run(row);
@@ -1243,6 +1248,7 @@ function exhaustedDecisionGroupCandidates(db: AppDb) {
     .from(integrationInboxDeliveries)
     .where(
       and(
+        routingDeliveryLaneSql("scalar"),
         isNotNull(integrationInboxDeliveries.decisionRetryGaveUpAt),
         isNull(integrationInboxDeliveries.decisionClaimToken),
         isNull(integrationInboxDeliveries.decisionGroupId),
@@ -1262,7 +1268,7 @@ async function settleExhaustedDecisionGroups(db: AppDb): Promise<void> {
       const [live] = await tx
         .select()
         .from(integrationInboxDeliveries)
-        .where(eq(integrationInboxDeliveries.id, row.id))
+        .where(and(eq(integrationInboxDeliveries.id, row.id), routingDeliveryLaneSql("scalar")))
         .for("update");
       if (!live?.decisionRetryGaveUpAt || live.decisionClaimToken) return null;
       const token = ulid();

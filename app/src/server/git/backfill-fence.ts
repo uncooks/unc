@@ -1,11 +1,13 @@
 import { sql } from "drizzle-orm";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
+import type { ForgeAdoptionCopies } from "./backfill-forge";
 import { requireEvidence, type Tx } from "./backfill-evidence";
 
 // The operator fence spans transactions. NOWAIT also refuses a concurrent writer
 // at each checkpoint rather than waiting on a possibly live application.
 export async function fence(tx: Tx) {
   await tx.execute(sql`set local time zone 'UTC'`);
+  await tx.execute(sql`set local unc.git_backfill = 'on'`);
   await tx.execute(sql`lock table projects, project_git_remotes, secrets, account_keys,
  account_integrations, account_integration_projects, tasks, task_states, task_results,
  github_app_installation_reconciles, integration_change_events, instance_settings, credential_accounts,
@@ -149,10 +151,41 @@ const scopedRows = {
   integration_delivery_failures: sql`select f.* from integration_delivery_failures f join (${forgeOutbox}) o on o.id=f.outbox_id`,
 };
 
-export async function frozenInventory(tx: Tx) {
+/** Freeze additional inventory sources for the one-transaction adoption pass. */
+export async function fenceForgeAdoption(tx: Tx) {
+  await fence(tx);
+  const tables = [...unchangedTables, ...Object.keys(scopedRows), "accounts"];
+  const identifiers = [...new Set(tables)].sort().map((table) => sql.identifier(table));
+  await tx.execute(
+    sql`lock table ${sql.join(identifiers, sql`, `)} in share row exclusive mode nowait`,
+  );
+}
+
+export async function frozenInventory(tx: Tx, exclude?: ForgeAdoptionCopies) {
   const sources = [
     ...unchangedTables.map((name) => [name, sql`select * from ${sql.identifier(name)}`] as const),
-    ...Object.entries(scopedRows),
+    ...Object.entries(scopedRows).map(([name, rows]) => {
+      const scoped =
+        name === "integration_connection_defaults"
+          ? exclude?.defaults
+          : name === "integration_loop_seed_states"
+            ? exclude?.states
+            : undefined;
+      if (!scoped?.length) return [name, rows] as const;
+      const owner =
+        name === "integration_connection_defaults"
+          ? { column: sql.identifier("account_id"), field: sql`'accountId'` }
+          : { column: sql.identifier("project_id"), field: sql`'projectId'` };
+      return [
+        name,
+        sql`select original.* from (${rows}) original where not exists (
+        select from jsonb_array_elements(${JSON.stringify(scoped)}::jsonb) copy
+        where original.${owner.column} = copy ->> ${owner.field}
+          and original.provider = copy ->> 'provider'
+          and original.connection_key = copy ->> 'connectionKey'
+      )`,
+      ] as const;
+    }),
   ];
   // Fixed-width row hashes sorted as bytea keep duplicates and ignore heap
   // order, text collation and the insertion order of a restored backup.

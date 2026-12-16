@@ -1,4 +1,11 @@
 import {
+  checkFrozenForgeCandidateRoute,
+  matchesFrozenForgeCandidate,
+  readFrozenForgeOwner,
+  remoteRoutingEvidence,
+} from "../forge/remote-routing";
+import { readForgeConversationClaims } from "../forge/remote-routing-owner";
+import {
   isRuntimeReachableByProject,
   runtimeMatchesTaskOwner,
 } from "@/server/engine/runtime-pinning";
@@ -295,7 +302,12 @@ export async function planCreateCandidates(
         : "no_create_project";
   let conditionResults: RoutingPlan["conditionResults"] = [];
   for (const candidate of delivery.candidates) {
-    if (candidate.action !== "create" || (onlyLoopId && candidate.loopId !== onlyLoopId)) continue;
+    if (
+      candidate.action !== "create" ||
+      (onlyLoopId && candidate.loopId !== onlyLoopId) ||
+      !matchesFrozenForgeCandidate(inbox, candidate)
+    )
+      continue;
     const [revision] = await tx
       .select()
       .from(projectLoopRevisions)
@@ -634,6 +646,10 @@ async function evaluateOwnerDecision(
   });
   if ("refused" in access)
     return { ...base, decision: routingRefusalDecision(access.refused), reason: access.refused };
+  if (profile.candidate) {
+    const route = await checkFrozenForgeCandidateRoute(tx, inbox, profile.candidate);
+    if ("refused" in route) return { ...base, decision: "refused", reason: route.refused };
+  }
   const reuse = await checkAuthorityTaskReuse(tx, inbox, profile.task);
   if ("refused" in reuse) return { ...base, decision: "refused", reason: reuse.refused };
   if (activeBot)
@@ -899,6 +915,14 @@ async function readClaimsDecision(
   delivery: InboxDelivery,
   subject: PreviewSubject,
 ) {
+  const evidence = remoteRoutingEvidence(inbox);
+  if (evidence) {
+    const owner = await readFrozenForgeOwner(tx, inbox);
+    if (owner && "refused" in owner)
+      return { mismatch: false, plan: emptyPlan("refused", owner.refused) };
+    const claims = await readForgeConversationClaims(tx, evidence.authority, inbox.conversationKey);
+    if (claims.length) return readClaimSetDecision(tx, inbox, delivery, claims, true, subject);
+  }
   const groupKey = getIntegrationProvider(inbox.provider).eventTypes[
     inbox.eventType
   ]?.decisionGroup?.key(inbox);
@@ -952,6 +976,10 @@ async function preflightCreate(
     actor: inbox.actor,
   });
   if ("refused" in access) return refuse(access.refused);
+  if (plan.candidate) {
+    const route = await checkFrozenForgeCandidateRoute(tx, inbox, plan.candidate);
+    if ("refused" in route) return refuse(route.refused);
+  }
   if (!revision.workflowId || !revision.workflowKind || !revision.runAsUserId)
     return refuse("workflow_kind_invalid");
   const [workflow] = await tx
@@ -1112,6 +1140,16 @@ export async function readPreIdentityRoutingDecision(
       : null;
     if (projection?.alreadyRouted) return null;
     const demand = projection?.inbox ?? inbox;
+    const remote = remoteRoutingEvidence(demand);
+    if (remote) {
+      const canonical = await readFrozenForgeOwner(tx, demand);
+      if (canonical && "refused" in canonical) return emptyPlan("refused", canonical.refused);
+      if (
+        canonical &&
+        (await readForgeConversationClaims(tx, remote.authority, demand.conversationKey)).length
+      )
+        return null;
+    }
     const keys = await deriveHolderKeys(tx, demand);
     if ((await findRoutingHolder(tx, keys, demand.accountId, demand)).length) return null;
     const parent = await type?.resolveParentRoot?.(tx, demand);
@@ -1505,6 +1543,9 @@ async function evaluateEffectiveRoutingDecision(
     const holder = await readClaimSetDecision(tx, inbox, delivery, holders, true, subject);
     if (holder.plan) return holder.plan;
   }
+  const canonical = await readFrozenForgeOwner(tx, inbox);
+  if (canonical)
+    return emptyPlan("refused", "refused" in canonical ? canonical.refused : "owner_unauthorized");
   const checked = await preflightCreate(tx, inbox, plan, subject);
   if (
     checked.decision === "created" &&
