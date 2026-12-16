@@ -279,8 +279,9 @@ test("TEAM-01 Colleagues join and take work from chat", async ({ page }, info) =
           const composer = await composeTeamChat(page, `[@docs](agent://docs) ${REQUEST}`);
           await composer.press("End");
           await composer.pressSequentially(" #");
-          await page.getByTestId("mention-category-tasks").click();
-          await page.getByTestId(`mention-task-${relatedRef}`).click();
+          const menu = page.getByTestId("chat-composer");
+          await menu.getByTestId("mention-category-tasks").click();
+          await menu.getByTestId(`mention-task-${relatedRef}`).click();
           await expect(composer.locator(`a[href="${relatedRef}"]`)).toBeVisible();
           await page.getByTestId("task-chat-send").click();
           const assignment = await observer.waitForPrompt(

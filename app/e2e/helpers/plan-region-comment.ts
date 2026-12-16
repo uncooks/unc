@@ -51,7 +51,11 @@ export async function addPlanRegionComment(
   if (mentionUserId) {
     await editor.press("End");
     await editor.pressSequentially(" @");
-    await page.getByTestId(`mention-user-${mentionUserId}`).click();
+    // The Plan tray's general comment keeps its own mention list mounted: take the card's.
+    await scope
+      .getByTestId("anchored-comment-popover")
+      .getByTestId(`mention-user-${mentionUserId}`)
+      .click();
     await expect(
       editor.locator(`a[href="user://${encodeURIComponent(mentionUserId)}"]`),
     ).toBeVisible();

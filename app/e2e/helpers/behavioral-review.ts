@@ -175,8 +175,10 @@ export async function mentionValidator(
   await expect(composer).toBeVisible({ timeout: 20_000 });
   await composer.click();
   await page.keyboard.type("@Rev");
-  const join = page.getByTestId(`mention-join-role-${roleId}`);
-  const existing = page.getByTestId("mention-agent-reviewer");
+  // An open Result or Plan keeps its own comment field's mention list mounted: take the composer's.
+  const menu = page.getByTestId("chat-composer");
+  const join = menu.getByTestId(`mention-join-role-${roleId}`);
+  const existing = menu.getByTestId("mention-agent-reviewer");
   await expect(join.or(existing)).toBeVisible();
   if (await join.isVisible()) await join.click();
   else await existing.click();
