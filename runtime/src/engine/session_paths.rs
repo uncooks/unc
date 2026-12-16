@@ -139,6 +139,54 @@ fn witness_path(roots: &CleanupRoots, record: &ExitedAgentRecord, saved: &Path) 
 }
 
 impl RuntimeEngine {
+    /// Even a sessionless branch wake must not move away from a parked
+    /// validator simply because the provisional endpoint now selects elsewhere.
+    pub(super) async fn legacy_spawn_park(
+        &self,
+        agent: &AgentId,
+        spawn: &SpawnConfig,
+        selection: &SpawnRepoSelection,
+        path: &Path,
+    ) -> Result<Option<ExitedAgentRecord>> {
+        let expected = spawn.legacy_park.as_ref();
+        let park = match self.signal_tx.durable_store() {
+            Some(store) => store.legacy_review(agent.0.clone()).await?,
+            None => None,
+        };
+        let Some(record) = park else {
+            if expected.is_some() {
+                return Err(ambiguous_cwd());
+            }
+            return Ok(None);
+        };
+        let roots = self.cleanup_roots.as_ref().ok_or_else(ambiguous_cwd)?;
+        if let Some(expected) = expected {
+            if self.runtime_id.as_ref() != Some(&expected.runtime_id)
+                || expected.worktree_path.as_os_str() != path.as_os_str()
+                || record.execution_generation != Some(expected.execution_generation)
+                || spawn.execution_generation != record.execution_generation
+                || record.spawn_incarnation_id != Some(expected.spawn_incarnation_id)
+                || record.spawn_incarnation_id == spawn.spawn_incarnation_id
+                || !record.phase.is_acknowledged()
+            {
+                return Err(ambiguous_cwd());
+            }
+        }
+        let wt = record.worktree.as_ref().ok_or_else(ambiguous_cwd)?;
+        if roots.worktrees.path().join(&wt.relative).as_os_str() != path.as_os_str()
+            || record.bare_repo
+                != Some(Self::durable_relative_path(
+                    &roots.repos,
+                    &selection.layout.bare_relative(),
+                    None,
+                )?)
+            || !Self::durable_root_matches(&roots.worktrees, wt)
+        {
+            return Err(ambiguous_cwd());
+        }
+        Ok(Some(record))
+    }
+
     pub(super) async fn begin_session_attempt(
         &self,
         agent: &AgentId,

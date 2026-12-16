@@ -17,7 +17,8 @@ pub use command::{
     UploadEntry, WorktreeKind,
 };
 pub use config::{
-    ContinueInput, HarnessSettings, McpConfig, McpServerEntry, ModelEntry, ModelTier, SpawnConfig,
+    ContinueInput, HarnessSettings, LegacyPark, McpConfig, McpServerEntry, ModelEntry, ModelTier,
+    SpawnConfig,
 };
 pub use error::{
     AdapterError, ErrorClass, RuntimeError, SpawnError, WorktreeCliError, WorktreePaths,

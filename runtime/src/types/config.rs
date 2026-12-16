@@ -316,9 +316,22 @@ fn contains_json_null(value: &Value) -> bool {
     }
 }
 
+/// Frozen predecessor supplied by a matched, authorized resume.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LegacyPark {
+    pub runtime_id: String,
+    pub execution_generation: u64,
+    #[serde(deserialize_with = "crate::wire::canonical_uuid")]
+    pub spawn_incarnation_id: Uuid,
+    pub worktree_path: PathBuf,
+    pub published_heads: Vec<String>,
+}
+
 /// Parameters needed to spawn a CLI in a PTY.
 #[derive(Clone)]
 pub struct SpawnConfig {
+    pub legacy_park: Option<LegacyPark>,
     pub model: String,
     /// Control-plane execution incarnation. Returned on terminal signals so a
     /// delayed old supervisor cannot clobber a replacement.
@@ -367,6 +380,7 @@ impl std::fmt::Debug for ContinueInput {
 impl Default for SpawnConfig {
     fn default() -> Self {
         Self {
+            legacy_park: None,
             model: "sonnet".to_string(),
             execution_generation: None,
             effort: None,

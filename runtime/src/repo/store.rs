@@ -512,7 +512,7 @@ impl RepoStore {
                 .directory_identity(&self.layout(bucket).bare_relative())?
                 .is_some()
             {
-                return Err(invalid("Git store has no offline ownership proof"));
+                return Err(invalid("Git store has no verified ownership proof"));
             }
             return Ok(None);
         };
@@ -542,7 +542,7 @@ impl RepoStore {
                     .directory_identity(&Path::new("worktrees").join(layout.bucket()))?
                     .is_some()
             {
-                return Err(invalid("Git store has no offline ownership proof"));
+                return Err(invalid("Git store has no verified ownership proof"));
             }
             return Ok(None);
         };
@@ -835,6 +835,11 @@ impl RepoStore {
             let bare = match self.root.child(&layout.bare_relative(), false) {
                 Ok(bare) => bare,
                 Err(_) if index.quarantined.contains(bucket) => continue,
+                Err(_) if !marked.contains(bucket) => {
+                    index.unproven.insert(bucket.into());
+                    index.quarantined.insert(bucket.into());
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let origin_url = match sole_origin(&bare) {
@@ -850,6 +855,11 @@ impl RepoStore {
                     }
                     index.quarantined.insert(bucket.into());
                     index.unproven.insert(bucket.into());
+                    continue;
+                }
+                Err(_) if !marked.contains(bucket) => {
+                    index.unproven.insert(bucket.into());
+                    index.quarantined.insert(bucket.into());
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -896,7 +906,8 @@ impl RepoStore {
                     continue;
                 };
                 let Some(marker) = q.displaced else { continue };
-                if q.endpoint_keys == BTreeSet::from([marker.endpoint_key.clone()])
+                if marker.bucket == bucket
+                    && q.endpoint_keys == BTreeSet::from([marker.endpoint_key.clone()])
                     && index.by_endpoint.get(&marker.endpoint_key)
                         == Some(&BTreeSet::from([bucket.clone()]))
                     && self.restored(&marker)?
@@ -1035,11 +1046,28 @@ impl RepoStore {
         binding: &RepoBinding,
         frozen_repo_url: &str,
     ) -> io::Result<LegacyPreflightResult> {
+        let _lock = self.lock("volume.lock")?;
+        let (candidate, worktree_paths) =
+            self.legacy_candidate(bucket, binding, frozen_repo_url)?;
+        let marker = candidate.marker;
+        write_json(&self.private, &owner_path(bucket), &marker)?;
+        self.refresh()?;
+        Ok(LegacyPreflightResult {
+            marker,
+            worktree_paths,
+        })
+    }
+
+    fn legacy_candidate(
+        &self,
+        bucket: &str,
+        binding: &RepoBinding,
+        frozen_repo_url: &str,
+    ) -> io::Result<(ResolvedRepo, Vec<PathBuf>)> {
         validate_bucket(bucket)?;
         if bucket.starts_with(KEY_PREFIX) {
             return Err(invalid("a keyed Git store cannot be adopted as legacy"));
         }
-        let _lock = self.lock("volume.lock")?;
         let index = self.refresh()?;
         if index.select(binding.endpoint_key())? != Some(bucket) {
             return Err(invalid(
@@ -1073,12 +1101,64 @@ impl RepoStore {
             ));
         }
         let worktree_paths = self.validate_registrations(&layout, &bare, &marker)?;
-        write_json(&self.private, &owner_path(bucket), &marker)?;
-        self.refresh()?;
-        Ok(LegacyPreflightResult {
-            marker,
+        Ok((
+            ResolvedRepo {
+                layout,
+                bare,
+                marker,
+            },
             worktree_paths,
-        })
+        ))
+    }
+
+    /// The caller holds the physical bucket guard. Network verification
+    /// runs outside the short volume metadata transaction.
+    pub(crate) fn adopt_parked(
+        &self,
+        layout: &RepoLayout,
+        binding: &RepoBinding,
+        park: &crate::types::LegacyPark,
+        transport: &super::RepoTransport,
+        preparation: &super::Preparation,
+        verify: impl Fn(&ResolvedRepo) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let bucket = layout.bucket();
+        if self.owner_marker(bucket)?.is_some() {
+            return Ok(());
+        }
+        if super::normalize_repo_name(binding.endpoint()) != bucket {
+            return Err(invalid("unexpected legacy checkout bucket"));
+        }
+        let candidate = {
+            let _lock = self.lock("volume.lock")?;
+            self.legacy_candidate(bucket, binding, binding.endpoint())?
+                .0
+        };
+        verify(&candidate)?;
+        let fresh = tempfile::tempdir()?;
+        let destination = PinnedRoot::admit(fresh.path(), false)?;
+        transport
+            .clone_into(
+                &destination,
+                crate::git_transport::SPAWN_NETWORK_RETRY,
+                Some(preparation),
+            )
+            .map_err(|_| invalid("cannot verify published Git history"))?;
+        let _lock = self.lock("volume.lock")?;
+        let (checked, paths) = self.legacy_candidate(bucket, binding, binding.endpoint())?;
+        if candidate.marker != checked.marker {
+            return Err(invalid("legacy Git store changed during verification"));
+        }
+        verify(&checked)?;
+        verify_published_history(&checked.bare, &destination, &paths, park, preparation)
+            .map_err(|_| invalid("unverified legacy Git history"))?;
+        verify(&checked)?;
+        if !preparation.control.active() {
+            return Err(invalid("legacy verification cancelled"));
+        }
+        write_json(&self.private, &owner_path(bucket), checked.marker())?;
+        self.refresh()?;
+        Ok(())
     }
 
     fn check_marker(
@@ -2195,6 +2275,72 @@ fn read_path_file(root: &PinnedRoot, file: &str, prefix: &str) -> io::Result<Opt
     Ok(Some(clean))
 }
 
+/// All commits (including detached history) must be independently published.
+/// Index-only blobs and working files do not establish or need history authority.
+fn verify_published_history(
+    bare: &PinnedRoot,
+    fresh: &PinnedRoot,
+    paths: &[PathBuf],
+    park: &crate::types::LegacyPark,
+    preparation: &super::Preparation,
+) -> Result<(), git2::Error> {
+    use git2::{ObjectType, Oid, Repository};
+    let unknown = || git2::Error::from_str("unproven published history");
+    let repo = Repository::open_bare(bare.descriptor_path())?;
+    let upstream = Repository::open_bare(fresh.descriptor_path())?;
+    let published = upstream.odb()?;
+    let local = repo.odb()?;
+    let mut receipts = BTreeSet::new();
+    let mut pending = Vec::new();
+    for head in &park.published_heads {
+        let id = Oid::from_str(head)?;
+        if local.exists(id) {
+            pending.push(id);
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if !preparation.control.active() {
+            return Err(unknown());
+        }
+        if published.exists(id) || !receipts.insert(id) {
+            continue;
+        }
+        let object = local.read(id)?;
+        if object.kind() != ObjectType::Commit
+            || Oid::hash_object(ObjectType::Commit, object.data())? != id
+        {
+            return Err(unknown());
+        }
+        pending.extend(repo.find_commit(id)?.parent_ids());
+    }
+    let known = |id| receipts.contains(&id) || published.exists(id);
+    let mut verified = true;
+    local.foreach(|id| {
+        verified = preparation.control.active()
+            && (known(*id)
+                || local
+                    .read_header(*id)
+                    .is_ok_and(|(_, kind)| kind != ObjectType::Commit));
+        verified
+    })?;
+    if !verified {
+        return Err(unknown());
+    }
+    for reference in repo.references()? {
+        let id = reference?.resolve()?.target().ok_or_else(unknown)?;
+        if !known(id) || !local.exists(id) {
+            return Err(unknown());
+        }
+    }
+    for path in paths {
+        let checkout = Repository::open(path)?;
+        if !known(checkout.head()?.peel_to_commit()?.id()) {
+            return Err(unknown());
+        }
+    }
+    Ok(())
+}
+
 fn legacy_origin_spelling(url: &str) -> io::Result<String> {
     if url.starts_with('/') {
         return Ok(url.into());
@@ -2345,6 +2491,28 @@ mod tests {
         drop(lock);
         RepoStore::quarantine_offline(pin(), bucket, &[url.into()]).unwrap();
         assert!(store.verified_retention_scope().is_err());
+    }
+
+    #[test]
+    fn unclassified_bucket_blocks_blind_allocation_but_not_known_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://forge.example.test/org/repo";
+        let binding = gitlab(url, "11");
+        let bucket = "forge.example.test-org-repo";
+        bare_legacy(&root, bucket, url);
+        open(&root)
+            .record_legacy_offline(bucket, &binding, url)
+            .unwrap();
+        let broken = root.path().join("broken.git");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("notes"), "keep").unwrap();
+        let reopened = open(&root);
+        assert!(reopened.lookup(&binding).unwrap().is_some());
+        assert!(reopened.lookup_bucket("broken").is_err());
+        assert!(reopened
+            .provisional(&gitlab("https://forge.example.test/other/repo", "12"))
+            .is_err());
+        assert_eq!(fs::read(broken.join("notes")).unwrap(), b"keep");
     }
 
     #[test]

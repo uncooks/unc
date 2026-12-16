@@ -13978,8 +13978,26 @@ async fn perform_spawn_inner(
         let replacement_path = selection.layout.worktree_path(&agent_id.0)?;
         let replacement_relative = std::path::Path::new("worktrees")
             .join(selection.layout.worktree_relative(&agent_id.0)?);
-        let is_resume = fork_from.is_none() && session_id.is_some();
-        let review = if review_target.is_some() {
+        let legacy = engine
+            .legacy_spawn_park(&agent_id, &spawn, &selection, &replacement_path)
+            .await?;
+        if legacy.is_some()
+            && (fork_from.is_some()
+                || !matches!(
+                    &gc.worktree,
+                    WorktreeKind::Branch {
+                        start_point_sha: None,
+                        expected_remote_head_sha: None,
+                        adopt_remote_head: false,
+                        adopt_local_expected_sha: None,
+                        ..
+                    }
+                ))
+        {
+            return Err(review::mismatch());
+        }
+        let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
+        let review = if review_target.is_some() || spawn.legacy_park.is_some() {
             let key = crate::ws_client::SessionExecutionKey {
                 agent_id: agent_id.0.clone(),
                 task_id: task_id.clone(),
@@ -14051,12 +14069,51 @@ async fn perform_spawn_inner(
                 let review = review.clone();
                 let roots = engine.cleanup_roots.clone();
                 let guard = repo_guard.clone();
-                blocking_phase(move || {
+                let handoff = spawn.legacy_park.clone();
+                let preparation = preparation.clone();
+                let ca = ca.clone();
+                let auth = gc.auth_scheme;
+                let token = gc.git_token.clone();
+                git_blocking_phase(move || {
                     let _guard = guard;
                     if stores.provisional(&selection.binding)? != selection.layout {
                         return Err(RuntimeError::Other(
                             "Git store path changed since reservation".into(),
                         ));
+                    }
+                    if let Some(record) = &legacy {
+                        let wt = record.worktree.as_ref().ok_or_else(review::mismatch)?;
+                        let identity = (wt.target_device, wt.target_inode);
+                        if stores.root().directory_identity(&relative)? != Some(identity) {
+                            return Err(review::mismatch());
+                        }
+                        if let Some(park) = &handoff {
+                            let transport = repo::RepoTransport::from_binding(
+                                &selection.binding,
+                                &token,
+                                auth,
+                                None,
+                                ca.as_deref(),
+                            )?;
+                            stores.adopt_parked(
+                                &selection.layout,
+                                &selection.binding,
+                                park,
+                                &transport,
+                                &preparation,
+                                |candidate| {
+                                    let pinned = stores.verify_workspace(candidate, &path)?;
+                                    if pinned.identity()? != identity
+                                        || !healthy_to_reuse(&path, &worktree_kind)
+                                    {
+                                        return Err(std::io::Error::other(
+                                            "legacy checkout changed",
+                                        ));
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
                     }
                     let resolved = stores.lookup(&selection.binding)?;
                     let prior = if stores.root().directory_identity(&relative)?.is_some() {
@@ -14068,6 +14125,16 @@ async fn perform_spawn_inner(
                         None
                     };
                     let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
+                    if let Some(record) = legacy {
+                        let wt = record.worktree.ok_or_else(review::mismatch)?;
+                        if !healthy
+                            || !resolved.as_ref().is_some_and(|r| r.marker().legacy)
+                            || prior.as_ref().ok_or_else(review::mismatch)?.identity()?
+                                != (wt.target_device, wt.target_inode)
+                        {
+                            return Err(review::mismatch());
+                        }
+                    }
                     if let Some(review) = review {
                         review.verify(
                             roots.as_ref().ok_or_else(review::mismatch)?,

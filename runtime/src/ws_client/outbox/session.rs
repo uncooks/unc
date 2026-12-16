@@ -352,13 +352,15 @@ impl DurableSignalStore {
     ) -> io::Result<Option<ExitedAgentRecord>> {
         self.writer
             .run(move |o| {
-                o.exited
-                    .legacy_reviews(&agent)
-                    .min_by_key(|r| (r.execution_generation, r.ordinal))
-                    .cloned()
+                let mut parks = o.exited.legacy_reviews(&agent);
+                let park = parks.next().cloned();
+                if parks.next().is_some() {
+                    return Err(redacted_error("ambiguous legacy checkout"));
+                }
+                Ok(park)
             })
             .await
-            .map_err(|_| redacted_error("legacy review lookup failed"))
+            .map_err(|_| redacted_error("legacy review lookup failed"))?
     }
 
     pub(crate) async fn review_proof(&self, agent: String) -> io::Result<Option<ReviewProof>> {

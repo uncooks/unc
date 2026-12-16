@@ -52,6 +52,7 @@ enum Attempt {
     HttpFailure,
     HttpRejected,
     LegacyRefusal,
+    LegacyUpgrade,
     RemoveLegacy,
     RecoverLegacy,
     InterruptStop,
@@ -133,13 +134,27 @@ impl Fixture {
             unreachable!()
         };
         *git_config = Some(config);
+        if kind == LegacyUpgrade {
+            let Command::SpawnAgent { spawn, .. } = &mut command else {
+                unreachable!()
+            };
+            spawn.legacy_park = Some(crate::types::LegacyPark {
+                runtime_id: "01TEST00000000000000000000".into(),
+                execution_generation: 1,
+                spawn_incarnation_id: Uuid::from_u128(42),
+                worktree_path: self.path.clone(),
+                published_heads: vec![],
+            });
+        }
         let gate = Gate(Arc::default());
         match kind {
             StopBeforeCreation | DiscardAfterVerification => {
                 *self.engine.spawn_git_gate.lock().unwrap() = Some(gate.0.clone())
             }
             StopBeforeLaunch => self.engine.hold_launch_for_test(gate.0.clone()),
-            LaunchFailure => self.engine.fail_next_launch.store(true, Ordering::SeqCst),
+            LaunchFailure | LegacyUpgrade => {
+                self.engine.fail_next_launch.store(true, Ordering::SeqCst)
+            }
             _ => {}
         }
         let mut server = None;
@@ -353,7 +368,7 @@ impl Fixture {
             (Signal::SpawnFailed { error, .. }, FetchFailure) => {
                 assert!(error.to_lowercase().contains("fetch"), "{error}")
             }
-            (Signal::SpawnFailed { error, .. }, LaunchFailure) => {
+            (Signal::SpawnFailed { error, .. }, LaunchFailure | LegacyUpgrade) => {
                 assert!(error.contains("injected adapter launch failure"), "{error}")
             }
             (Signal::SpawnFailed { error, .. }, Conflict) => {
@@ -438,6 +453,9 @@ impl Fixture {
             TRANSCRIPT
         );
         let (server, events, mut uploaded) = tests::export_test_server().await;
+        // The terminal signal or previous upload can precede release of
+        // the agent claim. Wait for that release before the one-shot export.
+        drop(engine.claim_agent_operation(&self.id).await);
         engine
             .review_command(Command::ExportAgentSession {
                 agent_id: self.id.clone(),
@@ -1054,6 +1072,11 @@ async fn review_legacy_discard_before_socket_ack_permits_fresh_start() {
 }
 
 #[tokio::test]
+async fn review_legacy_first_use_survives_candidate_failure_and_ack() {
+    legacy_review_transition(Attempt::LegacyUpgrade).await;
+}
+
+#[tokio::test]
 async fn review_legacy_candidate_failure_exports_after_reopen() {
     legacy_review_transition(Attempt::LaunchFailure).await;
 }
@@ -1105,19 +1128,27 @@ async fn legacy_review_transition(transition: Attempt) {
     }
     fs::write(path.join("notes"), "keep").unwrap();
     let inode = fs::metadata(&path).unwrap().ino();
-    let engine = Arc::new(test_engine(root.path()));
+    let engine = Arc::new(
+        test_engine(root.path()).with_runtime_id(Some("01TEST00000000000000000000".into())),
+    );
     let roots = engine.cleanup_roots.as_ref().unwrap();
     let binding = repo::RepoBinding::local(&origin).unwrap();
-    roots
-        .repo_store
-        .record_legacy_offline(&repo::normalize_repo_name(url), &binding, url)
-        .unwrap();
+    if transition != Attempt::LegacyUpgrade {
+        roots
+            .repo_store
+            .record_legacy_offline(&repo::normalize_repo_name(url), &binding, url)
+            .unwrap();
+    }
     let store = Arc::new(
         DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
             .await
             .unwrap(),
     );
-    let token = Uuid::from_u128(1);
+    let token = Uuid::from_u128(if transition == Attempt::LegacyUpgrade {
+        42
+    } else {
+        1
+    });
     let exit = Signal::AgentExited {
         agent_id: id.clone(),
         execution_generation: Some(1),
@@ -1211,6 +1242,17 @@ async fn legacy_review_transition(transition: Attempt) {
         }
         let lease = r.engine.claim_agent_operation(&r.id).await;
         drop(lease);
+        if transition == Attempt::LegacyUpgrade {
+            r.attempt(1, &r.second, transition).await;
+            let proof = r.proof().await;
+            assert_eq!(proof.execution.key.incarnation, token);
+            assert_eq!(proof.workspace.target_inode, inode);
+            Box::pin(r.assert_export(&r.reopen().await)).await;
+            r.attempt(2, &r.second, Attempt::Review).await;
+            assert_eq!(fs::metadata(&r.path).unwrap().ino(), inode);
+            assert_eq!(fs::read(r.path.join("notes")).unwrap(), b"keep");
+            return;
+        }
         if matches!(
             transition,
             Attempt::RemoveLegacy

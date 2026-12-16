@@ -1631,6 +1631,171 @@ fn write_v35_parked_exit(
 }
 
 #[tokio::test]
+async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
+    use unc_runtime::repo::{self, RepoBinding, RepoStore};
+    use unc_runtime::safe_remove::PinnedRoot;
+    let runtime_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for case in [
+        "clean",
+        "review",
+        "deleted",
+        "unproved",
+        "mixed",
+        "unknown",
+        "changed-origin",
+        "wrong-path",
+        "replacement",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let repos = root.path().join("repos");
+        let origin = root.path().join("a-b/c");
+        let other = root.path().join("a/b-c");
+        for dir in [&origin, &other] {
+            fs::create_dir_all(dir).unwrap();
+            init_repo(dir);
+            git_output(dir, &["checkout", "-qb", "release"]);
+        }
+        let url = origin.to_str().unwrap();
+        let collider = other.to_str().unwrap();
+        assert_eq!(
+            repo::normalize_repo_name(url),
+            repo::normalize_repo_name(collider)
+        );
+        let base = git_head(&origin);
+        let id = AgentId::new("4705");
+        let token = uuid::Uuid::new_v4();
+        let mut published_heads = vec![];
+        if matches!(case, "deleted" | "unproved") {
+            git_output(&origin, &["checkout", "-qb", "feature"]);
+            git_output(&origin, &["commit", "--allow-empty", "-m", "deleted"]);
+            if case == "deleted" {
+                published_heads.push(git_head(&origin));
+            }
+            git_output(&origin, &["checkout", "release"]);
+        }
+        if case == "mixed" {
+            git_output(&other, &["checkout", "-qb", "foreign"]);
+            git_output(&other, &["commit", "--allow-empty", "-m", "unrelated"]);
+            repo::ensure_bare_clone(&repos, collider, "", None).unwrap();
+        }
+        let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
+        if case == "mixed" {
+            git_output(&bare, &["fetch", "origin", "release"]);
+            assert_eq!(git_output(&bare, &["remote", "get-url", "origin"]), url);
+        }
+        if matches!(case, "deleted" | "unproved") {
+            git_output(&origin, &["branch", "-D", "feature"]);
+        }
+        let cwd = repo::worktree_dir_for(&repos, url, &id.0);
+        fs::create_dir_all(cwd.parent().unwrap()).unwrap();
+        git_output(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/validator",
+                cwd.to_str().unwrap(),
+                &base,
+            ],
+        );
+        if case == "review" {
+            git_output(&cwd, &["checkout", "--detach"]);
+        }
+        let original = PinnedRoot::admit(&cwd, false).unwrap();
+        write_v35_parked_exit(root.path(), runtime_id, &repos, &cwd, &bare, &id, token);
+        if case == "replacement" {
+            let saved = root.path().join("saved");
+            fs::rename(&cwd, &saved).unwrap();
+            fs::create_dir(&cwd).unwrap();
+            fs::copy(saved.join(".git"), cwd.join(".git")).unwrap();
+        }
+        if case == "changed-origin" {
+            git_output(&bare, &["remote", "set-url", "origin", collider]);
+        }
+        if case != "clean" {
+            fs::write(cwd.join("notes"), case).unwrap();
+        }
+        let engine = RuntimeEngine::new()
+            .with_runtime_id(Some(runtime_id.into()))
+            .with_repos_dir(Some(repos.clone()));
+        engine
+            .install_durable_signal_store_at(root.path(), runtime_id, root.path().join("codex"))
+            .await
+            .unwrap();
+        let mut signals = engine.subscribe_signals();
+        let mut command = if case == "review" {
+            review_spawn_command(&id, url, &base, 1, uuid::Uuid::new_v4(), None)
+        } else {
+            branch_spawn_command(&id, url, "task/validator", false, false, None)
+        };
+        let Command::SpawnAgent { spawn, .. } = &mut command else {
+            unreachable!()
+        };
+        spawn.execution_generation = Some(1);
+        spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+        if case != "unknown" {
+            spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                runtime_id: runtime_id.into(),
+                execution_generation: 1,
+                spawn_incarnation_id: token,
+                worktree_path: if case == "wrong-path" {
+                    cwd.join("other")
+                } else {
+                    cwd.clone()
+                },
+                published_heads,
+            });
+        }
+        let outcome = spawn_outcome(&engine, &mut signals, command).await;
+        let stores = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
+        if matches!(case, "clean" | "review" | "deleted") {
+            assert_eq!(checkout_path(&outcome), cwd, "{case}");
+            assert_eq!(
+                original.identity().unwrap(),
+                PinnedRoot::admit(&cwd, false).unwrap().identity().unwrap()
+            );
+            assert!(
+                stores
+                    .lookup(&RepoBinding::local(&origin).unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .marker()
+                    .legacy
+            );
+            if case == "review" {
+                assert!(unc_runtime::worktree::review_head_matches(&cwd, &base));
+            }
+            engine.stop_all_agents().await;
+        } else {
+            assert!(
+                matches!(outcome, Signal::SpawnFailed { .. }),
+                "{case}: {outcome:?}"
+            );
+            assert!(
+                stores
+                    .lookup_bucket(&repo::normalize_repo_name(url))
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(fs::read_dir(repos.join("worktrees")).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(&repos)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.path().extension().is_some_and(|s| s == "git"))
+                    .count(),
+                1
+            );
+        }
+        if case != "clean" {
+            assert_eq!(fs::read(cwd.join("notes")).unwrap(), case.as_bytes());
+        }
+        assert_eq!(git_head(&cwd), base);
+    }
+}
+
+#[tokio::test]
 async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
@@ -1644,16 +1809,23 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     const NAME: &str = "v35_parked_worktree_survives_upgrade_and_isolated_collision";
     let config = tempfile::tempdir().unwrap();
     if std::env::var_os(CHILD).is_none() {
-        let status = StdCommand::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env(CHILD, "1")
-            .env("CLAUDE_CONFIG_DIR", config.path().join("claude"))
-            .env("CODEX_HOME", config.path().join("codex"))
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated v35 upgrade fixture failed");
+        for mode in ["offline", "matched"] {
+            let status = StdCommand::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, mode)
+                .env("CLAUDE_CONFIG_DIR", config.path().join("claude"))
+                .env("CODEX_HOME", config.path().join("codex"))
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated v35 upgrade fixture failed: {mode}"
+            );
+        }
         return;
     }
+    let matched = std::env::var(CHILD).unwrap() == "matched";
+    let generation = if matched { 1 } else { 2 };
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -1727,14 +1899,18 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         legacy_incarnation,
     );
 
-    // Independent historical ownership is established in the fixture by
-    // constructing the v35 bare and checkout from A alone before cutover.
-    let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
-    let preflight = store
-        .record_legacy_offline(&bucket, &RepoBinding::local(&origin_a).unwrap(), url_a)
-        .unwrap();
-    assert_eq!(preflight.worktree_paths, [legacy_cwd.clone()]);
-    drop(store);
+    if matched {
+        git_output(&legacy_cwd, &["push", "origin", branch]);
+    } else {
+        // Independent historical ownership is established in the fixture by
+        // constructing the v35 bare and checkout from A alone before cutover.
+        let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
+        let preflight = store
+            .record_legacy_offline(&bucket, &RepoBinding::local(&origin_a).unwrap(), url_a)
+            .unwrap();
+        assert_eq!(preflight.worktree_paths, [legacy_cwd.clone()]);
+        drop(store);
+    }
 
     let engine = RuntimeEngine::new()
         .with_runtime_id(Some(runtime_id.into()))
@@ -1807,6 +1983,15 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
                 ..
             } = &mut command
             {
+                if matched && id == &source {
+                    spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                        runtime_id: runtime_id.into(),
+                        execution_generation: 1,
+                        spawn_incarnation_id: legacy_incarnation,
+                        worktree_path: legacy_cwd.clone(),
+                        published_heads: vec![],
+                    });
+                }
                 *adapter = "claude".into();
                 spawn.env.insert(
                     "PATH".into(),
@@ -1825,7 +2010,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             &source,
             branch,
             &source_session,
-            2,
+            generation,
             resumed_incarnation,
             None,
         ),
@@ -1897,14 +2082,14 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             agent_id: source.clone(),
             reason: None,
             keep_worktree: true,
-            expected_execution_generation: Some(2),
+            expected_execution_generation: Some(generation),
             expected_spawn_incarnation_id: Some(resumed_incarnation),
         })
         .await
         .unwrap();
     wait_for(&mut signals, Duration::from_secs(10), |signal| {
         matches!(signal,
-        Signal::AgentExited { agent_id, execution_generation: Some(2), .. } if agent_id == &source)
+        Signal::AgentExited { agent_id, execution_generation: Some(n), .. } if agent_id == &source && *n == generation)
     })
     .await
     .expect("resumed source parked");
@@ -1913,7 +2098,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         verified_owner: Some(repo_owner::local()),
         worktree_path: legacy_cwd.to_str().unwrap().into(),
         expected_agent_id: Some(source.clone()),
-        expected_execution_generation: Some(2),
+        expected_execution_generation: Some(generation),
         expected_spawn_incarnation_id: Some(resumed_incarnation),
     };
     let raw = serde_json::from_value(json!({
@@ -1922,7 +2107,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         "verifiedOwner": repo_owner::local(),
         "worktreePath": legacy_cwd,
         "expectedAgentId": source.0,
-        "expectedExecutionGeneration": 2,
+        "expectedExecutionGeneration": generation,
         "expectedSpawnIncarnationId": resumed_incarnation,
     }))
     .unwrap();
