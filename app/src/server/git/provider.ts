@@ -1,3 +1,4 @@
+import { lockBranchTarget } from "./remote-settings-lock";
 import { remoteAnchorSchema } from "./remote-credential-contract";
 import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import {
@@ -445,15 +446,17 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     const operationCapability = providerOperationCapability(op);
-    const provisionCapabilities = this.snapshot.baseProvision
+    const requiredCapabilities = this.snapshot.baseProvision
       ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
-      : undefined;
+      : this.snapshot.setupActor?.branchEdit
+        ? ["settings-branch-proof-v1"]
+        : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const runtime = await selectRuntimeForProviderOp(this.db, {
         ...this.snapshot,
         requiredCapability: pinnedCapability ?? operationCapability,
-        requiredCapabilities: provisionCapabilities,
+        requiredCapabilities,
       });
       const authority = authorityForRuntime(runtime.id);
       if (
@@ -564,7 +567,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           ),
           pinnedCapability && !operationCapability
             ? pinnedCapability
-            : provisionCapabilities?.find((capability) => capability !== operationCapability),
+            : requiredCapabilities?.find((capability) => capability !== operationCapability),
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -1821,6 +1824,11 @@ function checkRemoteOperation(
   actor?: SetupActor,
   ci?: CiReadFence,
 ) {
+  if (
+    actor?.branchEdit &&
+    (actor.onboarding || actor.recovery || !anchor.remoteId || op.type !== "checkBranch")
+  )
+    throw new CoverageChangedError();
   if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))
     throw new CoverageChangedError();
   if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
@@ -1959,6 +1967,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                     : undefined,
                 op.type === "readCommitChecks" ? op.expectedPullRequestId : undefined,
               );
+            if (setupActor?.branchEdit)
+              await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
             const now = await finishRemoteFence(
               tx,
               anchor,
@@ -1968,13 +1978,15 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               "read",
               {
                 branchIndependent:
-                  op.type === "checkBranch" ||
+                  (op.type === "checkBranch" && !setupActor?.branchEdit) ||
                   (anchor.remoteId !== null && op.type === "branch_rules")
                     ? true
                     : undefined,
                 expectedRecoveryVersion: setupActor?.recovery?.version,
               },
             );
+            if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
+              throw new CoverageChangedError();
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");

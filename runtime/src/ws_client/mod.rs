@@ -104,6 +104,7 @@ const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
 pub const GITLAB_CI_PROOF: &str = "gitlab-ci-proof-v2";
+pub const SETTINGS_BRANCH_PROOF_CAPABILITY: &str = "settings-branch-proof-v1";
 pub const REPOSITORY_EDITOR_READS_CAPABILITY: &str = "repository-editor-reads-v1";
 pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
 pub const REPOSITORY_BOUND_HOOKS_CAPABILITY: &str = "repository-bound-hooks-v1";
@@ -1040,6 +1041,7 @@ impl WsClient {
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
                     GITLAB_CI_PROOF.to_owned(),
+                    SETTINGS_BRANCH_PROOF_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
                 ])
                 .chain(
@@ -3363,6 +3365,7 @@ mod tests {
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
                     GITLAB_CI_PROOF,
+                    SETTINGS_BRANCH_PROOF_CAPABILITY,
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY
                 ])
             );
