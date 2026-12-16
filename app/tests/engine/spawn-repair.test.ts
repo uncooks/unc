@@ -1,3 +1,8 @@
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { sealTestSecret } from "../helpers/secrets";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
@@ -40,6 +45,10 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
+  roles,
+  accountIntegrations,
+  spawnCredentialWitnesses,
+  gitPushRequests,
   pendingAgentInputs,
   plans,
   projects,
@@ -486,6 +495,242 @@ async function dispatchOnlySpawnChild(db: AppDb, taskId: string) {
   expect(children[0]?.payload).toMatchObject({ restartBudget: "charge" });
   return dispatchRuntimeSpawnEffectById(db, children[0]?.id ?? "");
 }
+
+describe("legacy validator resume", () => {
+  it.each(["valid", "missing", "conflict", "stale-path", "stale-park"] as const)(
+    "checks the parked execution through dispatch: %s",
+    async (mode) => {
+      const { db, pglite } = await createTestDatabase();
+      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "parked-validator",
+        expiresAt: new Date(Date.now() + 3600000),
+        permissions: { contents: "read", metadata: "read" },
+        repositoryIds: [17],
+        repositorySelection: "selected",
+      });
+      try {
+        const f = await scaffoldNeverSpawnedWorker(db);
+        if (!f.worker) throw new Error("Missing validator");
+        const id = f.worker.id;
+        const [rt] = await db
+          .select()
+          .from(runtimes)
+          .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
+        if (!rt) throw new Error("Missing runtime");
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const repoUrl = "https://github.com/o/pinned";
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId: f.accountId,
+            projectId: f.projectId,
+            defaultBranch: "main",
+            state: "attached",
+            gitProvider: "github",
+            origin: "https://github.com",
+            name: "original",
+            repoUrl,
+            forgeRepoId: "17",
+          }),
+        );
+        await db.insert(accountIntegrations).values({
+          id: ulid(),
+          accountId: f.accountId,
+          provider: "github_app",
+          externalId: "1917",
+          displayName: "Validator installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
+        });
+        const sha = fullGitShaSchema.parse("a".repeat(40));
+        // A cached ID on a URL-only success cannot attest a deleted branch.
+        const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
+        const published = "b".repeat(40);
+        for (const kind of ["verified", "cached", "wrong-owner"]) {
+          if (mode === "missing" && kind === "verified") continue;
+          if (mode !== "conflict" && kind === "wrong-owner") continue;
+          const owner = {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: kind === "wrong-owner" ? "18" : "17",
+          } as const;
+          const pushId = ulid();
+          const execution = {
+            expectedExecutionGeneration: 0,
+            expectedSpawnIncarnationId: crypto.randomUUID(),
+            worktreePath: "/repos/worktrees/github.com-o-pinned/" + String(f.coordinator.id),
+          };
+          const headSha =
+            kind === "verified" ? published : kind === "cached" ? "c".repeat(40) : "d".repeat(40);
+          await db.insert(gitPushRequests).values({
+            id: pushId,
+            projectId: f.projectId,
+            taskId: f.taskId,
+            runtimeId: rt.id,
+            coordinatorAgentId: f.coordinator.id,
+            gitProvider: "github",
+            repoUrl,
+            forgeRepoId: "17",
+            branch: kind,
+            defaultBranch: "main",
+            origin: "manual",
+            timeoutSeconds: 30,
+            state: "succeeded",
+            headSha,
+            completedAt: new Date(),
+            deadlineAt: new Date(),
+            sendAttempts: 1,
+            dispatchInstanceId: "test",
+            credentialFence: {
+              checkout: { ...execution, verifiedOwner: owner },
+              actorId: null,
+              sourceSha: headSha,
+            },
+            command: {
+              type: "GitPush",
+              pushId,
+              agentId: String(f.coordinator.id),
+              repoUrl,
+              branch: kind,
+              prePushHookTimeoutSecs: 30,
+              pinned: { ...execution, taskId: f.taskId, sourceSha: headSha },
+              verifiedOwner: owner,
+              gitToken: envelope,
+              authScheme: "github_token",
+              credentialExpiresAt: null,
+            },
+          });
+          if (kind === "cached")
+            await db
+              .update(gitPushRequests)
+              .set({
+                command: sql`${gitPushRequests.command} - 'verifiedOwner' - 'pinned'`,
+                credentialFence: null,
+              })
+              .where(eq(gitPushRequests.id, pushId));
+        }
+        await updateTaskPolicy(db, f.taskId, {
+          runtimeId: rt.id,
+          baseBranch: "main",
+          deliveryCode: "required",
+          remoteId: remote.id,
+          ...(mode === "missing"
+            ? {}
+            : {
+                codeTarget: {
+                  kind: "trigger_pr_head" as const,
+                  branch: "feature",
+                  baseBranch: "main",
+                  initialHeadSha: sha,
+                  repository: { forgeRepoId: "17", repoUrl, provider: "github" as const },
+                },
+                codeTargetRemoteHeadSha: sha,
+                codeTargetEpoch: 1,
+              }),
+        });
+        await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
+        const worktreePath = "/repos/worktrees/github.com-o-pinned/" + String(id);
+        const incarnation = crypto.randomUUID();
+        const snapshot = {
+          kind: "git",
+          projectId: f.projectId,
+          repoUrl,
+          defaultBranch: "main",
+          gitProvider: "github",
+          readOnly: false,
+        } as const;
+        await db
+          .update(agents)
+          .set({
+            runtimeId: rt.id,
+            worktreePath,
+            turnIncarnationId: incarnation,
+            branchName: "validator",
+            executionProjectId: f.projectId,
+            executionRepo: snapshot,
+          })
+          .where(eq(agents.id, id));
+        await db.update(runtimes).set({ connectionLeaseAt: new Date(0) });
+        vi.mocked(isRuntimeConnected).mockReturnValue(false);
+        await deliverAssignment(db, f, "review");
+        vi.mocked(isRuntimeConnected).mockReturnValue(true);
+        await db.update(runtimes).set({ connectionLeaseAt: new Date() });
+        await makeClaimsAvailable(db, f.taskId);
+        await sweepClaims(db);
+        const children = await spawnChildren(db, f.taskId);
+        if (mode === "missing" || mode === "conflict") {
+          expect(children).toHaveLength(0);
+          const [saved] = await db.select().from(agents).where(eq(agents.id, id));
+          expect(saved).toMatchObject({ executionRepo: snapshot, turnIncarnationId: incarnation });
+          return;
+        }
+        const [child] = children;
+        if (!child) throw new Error("Missing runtime spawn child");
+        const park = {
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          worktreePath,
+          runtimeId: rt.id,
+          publishedHeads: [published],
+        };
+        const sent = vi.fn();
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const result = await acceptRuntimeCommand(...args);
+          sent(args[1]);
+          return result;
+        });
+        const marked = vi.fn(async () => {
+          if (mode === "stale-path")
+            await db.update(agents).set({ worktreePath: "/other" }).where(eq(agents.id, id));
+          if (mode === "stale-park")
+            await db
+              .update(agents)
+              .set({
+                executionRepo: sql`jsonb_set(${agents.executionRepo},'{legacyPark,spawnIncarnationId}',to_jsonb(${crypto.randomUUID()}::text))`,
+              })
+              .where(eq(agents.id, id));
+        });
+        await runEffectSweep(db, { effectIds: [child.id], afterRuntimeDispatchMarked: marked });
+        const [outcome] = await spawnChildren(db, f.taskId);
+        expect(marked, JSON.stringify([outcome?.state, outcome?.lastError])).toHaveBeenCalledOnce();
+        const [witness] = await db
+          .select()
+          .from(spawnCredentialWitnesses)
+          .where(eq(spawnCredentialWitnesses.effectId, child.id));
+        expect(witness?.repoExpiries[0]?.legacyPark).toEqual(park);
+        if (mode === "valid")
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              legacyPark: park,
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId: "17",
+              },
+            },
+          });
+        else expect(sent).not.toHaveBeenCalled();
+      } finally {
+        mint.mockRestore();
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
 
 describe("delivery-owned agent spawn claim", () => {
   it("survives the post-restart socket gap and spawns once the socket registers", async () => {

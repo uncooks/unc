@@ -1610,6 +1610,7 @@ export type InstanceSettingValue =
 
 /** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
+  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
   repoUrl: string;
   expiresAt: string | null;
   remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;

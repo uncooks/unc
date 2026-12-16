@@ -6,6 +6,7 @@ import {
 } from "@/server/task-state/spawn-dispatch-contract";
 import {
   assertLegacyLinkedSpawnAllowed,
+  assertParkedSpawn,
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
   isBoundLinkedCredential,
@@ -986,6 +987,7 @@ async function lockRuntimeStartDispatchOwners(
       .limit(1);
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
+    assertParkedSpawn(agent, expiries);
     if (input.launch.gitRepoOwner)
       assertSpawnGitExecution(input.launch.gitRepoOwner, agent.executionRepo);
     if (input.attempt.restartBudget !== "manual_reset" && isSpawnFailureFence(agent.errorType))

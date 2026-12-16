@@ -212,6 +212,7 @@ export function opencodeAuthCommand(
 export const OPENCODE_AUTH_TIMEOUT_MS = 60_000;
 
 export interface GitConfigInput {
+  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
   /** Required at wire dispatch; retained inputs may predate ownership evidence. */
   verifiedOwner?: VerifiedRepositoryOwner;
   repoUrl: string;

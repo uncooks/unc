@@ -9,6 +9,7 @@ import {
 } from "@/server/task-state/spawn-dispatch-contract";
 import {
   assertLegacyLinkedSpawnAllowed,
+  assertParkedSpawn,
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
   isBoundLinkedCredential,
@@ -4905,6 +4906,7 @@ export async function dispatchSpawnFenced(
       .select({
         managerAuthority: agentManagerAuthoritySql(agents.id),
         executionRepo: agents.executionRepo,
+        worktreePath: agents.worktreePath,
         executionGeneration: agents.executionGeneration,
         incarnation: agents.turnIncarnationId,
         runtimeId: agents.runtimeId,
@@ -4931,6 +4933,7 @@ export async function dispatchSpawnFenced(
       row.managerAuthority !== opts.expectedManagerAuthority
     )
       throw new SessionSupersededError("Manager authority changed before spawn dispatch");
+    assertParkedSpawn(row, expiries);
     if (opts.gitRepoOwner) assertSpawnGitExecution(opts.gitRepoOwner, row.executionRepo);
     if (await readTaskExecutionPaused(tx, { taskId: opts.taskId, agentId: opts.agentId }))
       throw new TaskExecutionPausedBeforeDispatchError();
@@ -5284,6 +5287,16 @@ export async function respawnAgent(
   const managerAuthority = snapshot.managerAuthority;
   const attempt = opts?.spawnAttempt;
   const credentialUse = attempt ? await readSpawnCredentialUse(db, attempt) : null;
+  if (credentialUse) assertParkedSpawn(agent, credentialUse.expiries);
+  if (executionTarget.snapshot.kind === "git" && executionTarget.snapshot.legacyPark) {
+    const park = executionTarget.snapshot.legacyPark;
+    if (
+      agent.worktreePath !== park.worktreePath ||
+      rt.id !== park.runtimeId ||
+      agent.executionGeneration !== park.executionGeneration
+    )
+      throw new SessionSupersededError("Parked execution moved");
+  }
   const reissueRepo = credentialUse?.renewRepo;
   const boundLinked = credentialUse?.expiries.filter(
     ({ remote }) => remote?.linkedBranch !== undefined,

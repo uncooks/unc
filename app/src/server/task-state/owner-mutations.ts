@@ -1,3 +1,4 @@
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { forgeItemIntentSchema, forgeProviderSchema } from "@/server/integrations/forge/contracts";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
@@ -218,10 +219,12 @@ const executionRepoSchema = z.discriminatedUnion("kind", [
       gitProvider: z.enum(["github", "gitlab"]),
       readOnly: z.boolean(),
       effectiveRepoUrl: effectiveGitRepoUrlSchema.optional(),
+      legacyPark: legacyParkSchema.optional(),
       verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
     })
     .strict()
-    .refine(({ effectiveRepoUrl, verifiedOwner, gitProvider }) => {
+    .refine(({ effectiveRepoUrl, verifiedOwner, gitProvider, legacyPark, readOnly }) => {
+      if (legacyPark && (readOnly || !verifiedOwner)) return false;
       // Historical intents can have neither field. A partial or contradictory
       // binding never qualifies as historical evidence.
       if (effectiveRepoUrl === undefined || verifiedOwner === undefined)
