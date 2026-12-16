@@ -2263,12 +2263,58 @@ describePostgres("project remote storage", () => {
       nativeChoices.runAsUserId,
     );
 
+    // The installed direct hook has its own real PAT witness. The App remains
+    // the automation winner for both attached projects.
+    const { integrationId } = await createGitPat(db, {
+      accountId: intake.accountId,
+      actorUserId: nativeChoices.runAsUserId,
+      gitProvider: "github",
+      repoUrls: [intake.repoUrl],
+      token: await sealTestSecret(
+        db,
+        intake.accountId,
+        "direct-intake-fixture-pat",
+        gitTokenBinding(intake.origin),
+      ),
+      access: { mode: "selected_projects", projectIds: [intake.projectId] },
+    });
+    const [savedRegistrar] = await db
+      .select()
+      .from(accountIntegrations)
+      .where(eq(accountIntegrations.id, integrationId));
+    const registrar = must(savedRegistrar, "installed PAT registrar");
+    const slot = must(
+      await getEnvelopeWithIdentity(
+        db,
+        {
+          scope: "account",
+          scopeId: integrationId,
+          name: SECRET_NAMES.gitPatToken,
+        },
+        { exactTimestamp: true },
+      ),
+      "installed PAT slot",
+    );
     const callback = `https://hooks.example/api/webhooks/${intake.projectId}/${intake.id}`;
     const key = "test-intake-signing-key";
     await db
       .update(projectGitRemotes)
       .set({
         webhookId: "71",
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: integrationId,
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId,
+          lifecycleRevision: registrar.lifecycleRevision,
+          accessRevision: registrar.accessRevision,
+          slot: {
+            secretId: slot.secretId,
+            updatedAt: slot.secretUpdatedAt,
+            kid: slot.envelope.kid,
+          },
+        },
+
         webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
         webhookInstalledGeneration: crypto.randomUUID(),
         webhookCallbackUrl: callback,
