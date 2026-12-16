@@ -281,16 +281,6 @@ function OnboardingContent() {
     if (!(await publishStatus(status))) return "superseded" as const;
     return status.progress ? ("unfinished" as const) : ("completed" as const);
   }, [utils, publishStatus]);
-  // A tab returned to after another one moved setup on reads where it stands.
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [refresh]);
   useEffect(() => {
     const unsubscribe = browserServerReachability()?.subscribe((reachable) => {
       if (!reachable) void refresh();
@@ -506,6 +496,16 @@ function OnboardingContent() {
       clearTimeout(t);
     };
   }, [progress?.step, progress?.runtimeId, runtimeConnected, go]);
+  // A tab returned to after another one moved setup on reads where it stands.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refresh]);
   async function submitRegister() {
     const orgSlug = accountSlugFieldSchema().safeParse(normalizeAccountSlug(orgValue));
     if (collectOrganization && !orgSlug.success) {

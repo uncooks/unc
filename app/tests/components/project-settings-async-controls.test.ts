@@ -248,7 +248,7 @@ vi.mock("@/components/providers", () => {
         directory: { listAccountIntegrations: query },
         // Every scalar save first reads the served contract, which keeps the legacy rows.
         remoteCutover: {
-          surfaces: { cancel: () => Promise.resolve(), setData: vi.fn() },
+          surfaces: { cancel: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
         },
         client: {
           remoteCutover: {

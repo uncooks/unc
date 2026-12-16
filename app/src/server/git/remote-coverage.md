@@ -488,21 +488,39 @@ Stop intake, drain with old consumers and stop workers. Run app/scripts/task-rep
 
 The client is built on the projectRemotes contract but switches on what the server serves. remoteCutover.surfaces reports three groups from appRouter._def.procedures: remotes (list, get, coverage, probe, probeOnboarding, createForAccount, createOnboarding, add, setDefault), removal (removalPreflight, remove) and branchEditing (updateBranch). A group is on only when every procedure in it is mounted. Until then New project, the Projects table, onboarding and Repository & Git settings use the scalar procedures unchanged. The UI does not ship separately: release it only together with the mount and the e2e reruns below.
 
-- **Switch.** Mounting projectRemotes in the served record of trpc/router.ts is the only switch. There is no flag and no NODE_ENV gate. Open forms force a fresh surfaces read before each write. On a mismatch they send nothing and show the stale notice. Remounted forms then use the served contract.
-- **Scalar retirement in the same release.** surfaces detects capability; it does not fence writes. A tab loaded before the switch can still call the scalar procedures. Retire them at the same offline switch, together with their token reads and secret writes: project.probeRepository, project.repositoryCoverage, the Git fields of project.createForAccount and project.update. After that, a stale scalar write fails with NOT_FOUND instead of writing the old shape.
-- **removal gate.** Mount removalPreflight and remove only after every claim writer locks project before remote/task and rechecks attachment (see Release blockers). The dialog treats preflight as advisory: PRECONDITION_FAILED from remove keeps it open and re-runs preflight at the current version.
+- **Switch.** Mounting projectRemotes in the served record of trpc/router.ts is the only switch. There is no flag and no NODE_ENV gate. Every write forces a fresh surfaces read as its last await before sending, and sends only if the form, draft and path that started it are still current. On a mismatch it sends nothing and shows the stale notice. Remounted forms then use the served contract.
+- **Scalar retirement in the same release.** surfaces detects capability; it does not fence writes. A tab loaded before the switch can still call the scalar procedures. Retire every scalar Git route at the same offline switch, together with its token reads and secret writes:
+  - project.probeRepository;
+  - project.repositoryCoverage;
+  - the Git fields of project.createForAccount, including the onboarding intent it carries;
+  - project.update repository URL, default branch and git token replacement.
+
+  After that, a stale scalar write fails with NOT_FOUND instead of writing the old shape. Keep the non-Git fields of project.update.
+
+- **Account PAT listing.** Ordinary forms never ask for a token. A PAT reaches a project only through account PAT management with an explicit grant. Org Integrations must list the account PATs and focus the one named by a connection's integrationId. Re-verify this on the mounted router with the e2e case "a PAT-backed remote's Connection Open → opens its integration". Onboarding keeps its PAT step and sends the sealed token only for the PAT source.
+- **Integration signals.** Coverage reads refetch on mount, on focus and after a denial (staleTime 0), so returning from Integrations shows the new answer. No user signal is published when an integration's grants change, or when it is installed, suspended, revoked or deleted. Publish one for both grant and lifecycle changes before cross-tab live updates can be relied on.
+- **removal gate.** Mount removalPreflight and remove only after every claim writer locks project before remote/task and rechecks attachment (see Release blockers). The dialog treats preflight as advisory. A stale answer (CONFLICT or PRECONDITION_FAILED) starts one recovery per dialog session: a fresh get, then at most one preflight at the returned version. Check again repeats that recovery on request.
 - **branchEditing gate.** Mount updateBranch only after the runtime verifies that the branch exists on the exact selected remote, and save rechecks remote identity before writing. The branch editor is built and tested against the typed contract but stays read-only until branchEditing is on.
 - **Playbook eligibility.** playbook.listForProject and install decide repository eligibility from the scalar repoUrl via hasRepo. They must read attached remotes before the switch, so that the first attach and the last removal change which workflows a project offers. The client already invalidates playbook.listForProject({projectId}) after every add and remove settlement, including uncertain outcomes and after the form unmounted.
-- **Integration access.** Changing an integration's grants publishes no user signal. Coverage reads refetch on mount, on focus and after a denial (staleTime 0), so returning from Integrations shows the new answer. Cross-tab live updates need a signal on grant changes.
 - **Per-remote hooks and Forge.** Settings show one connection per remote. They send no scalar hook or Forge request for a non-default remote. Webhook and Forge actions per remote come with their repository-scoped server contracts.
-- **Account PATs.** Ordinary forms never ask for a token. A PAT reaches a project only through account PAT management with an explicit grant. Onboarding keeps its PAT step and sends the sealed token only for the PAT source.
-- **Rollback limit.** Before the first write through the new contract, rolling back means redeploying without the mount; the UI then returns to the scalar path. After a second remote, a default change or a removal, the scalar fields no longer describe the project (there is no scalar mirror), so roll forward instead.
+- **Rollback boundary.** Before the first write through the new contract, rolling back means redeploying without the mount; the UI then returns to the scalar path. Any new-path write ends that window: a create with or without Git, a first attach, an add, a default change, a branch save or a removal. After one, the scalar fields no longer describe the project (there is no scalar mirror), so roll forward instead.
 
 ### Verification at cutover
 
-- Run the live lane on its own instance: `pnpm test:e2e project-remotes-cutover.spec.ts`. It intercepts nothing, uses real Git (UNC_E2E_REAL_GIT=1), and fails setup unless the real surfaces report remotes and removal. Its updateBranch case requires branchEditing. Add a CI step at cutover, in shard 1 after the onboarding remote fixtures step: `unset PLAYWRIGHT_BASE_URL; pnpm test:e2e project-remotes-cutover.spec.ts`.
-- Convert the fixture cases to the mounted router. Retire e2e/helpers/remote-fixtures.ts with them. These cases are the remotes describe block in e2e/project-settings.spec.ts and e2e/onboarding-remote-fixtures.spec.ts. Keep their assertions.
-- Rerun e2e/onboarding-first-run.spec.ts and move its legacy assertions to the served contract, keeping the URL sanitization and the no-secret check.
+Fixture lanes run on every build. They stub the projectRemotes contract in the browser and prove client behaviour only:
+
+- e2e/project-settings.spec.ts, its remotes describe block;
+- e2e/onboarding-remote-fixtures.spec.ts.
+
+Convert them to the mounted router at cutover and retire e2e/helpers/remote-fixtures.ts with them. Keep their assertions.
+
+Mandatory at cutover, against the mounted router:
+
+- The live lane, on its own instance: `pnpm test:e2e project-remotes-cutover.spec.ts`. It intercepts nothing, uses real Git (UNC_E2E_REAL_GIT=1), and fails setup unless the real surfaces report remotes and removal. Its updateBranch case requires branchEditing. Add a CI step in shard 1 after the onboarding remote fixtures step: `unset PLAYWRIGHT_BASE_URL; pnpm test:e2e project-remotes-cutover.spec.ts`.
+- e2e/onboarding-first-run.spec.ts, with its legacy assertions moved to the served contract. Keep the URL sanitization, the no-secret check and the second-tab race.
+- The PAT Connection Open case above.
+
+The remaining gates are not covered by any lane: Release blockers, the removal and branchEditing gates, playbook eligibility, integration signals and scalar retirement.
 
 ### Legacy removal points
 

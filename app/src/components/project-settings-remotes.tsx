@@ -731,6 +731,8 @@ function RemoveRemoteDialog({
   /** The served contract could not be read, so Remove sent nothing. */
   const [checkFailed, setCheckFailed] = useState(false);
   const [pending, setPending] = useState(false);
+  /** A removal is being prepared or sent: a second press sends nothing. */
+  const removing = useRef(false);
   const live = (id: number) => session.current === id;
   const clean = check.status === "answered" && check.blockers.length === 0;
   const blockers = check.status === "answered" ? check.blockers : refusal ? [refusal] : [];
@@ -738,10 +740,6 @@ function RemoveRemoteDialog({
   /** Ends the session; the next opening starts from a fresh check. */
   function close(): void {
     session.current += 1;
-    setCheck({ status: "checking" });
-    setRefusal(null);
-    setNotice(null);
-    setCheckFailed(false);
     onClose();
   }
 
@@ -797,13 +795,19 @@ function RemoveRemoteDialog({
   useEffect(() => {
     if (!open) return;
     begin();
+    // However the dialog closes, its answers stay with that session.
     return () => {
       session.current += 1;
+      setCheck({ status: "checking" });
+      setRefusal(null);
+      setNotice(null);
+      setCheckFailed(false);
     };
   }, [open]);
 
   async function confirmRemove(): Promise<void> {
-    if (!clean || pending) return;
+    if (!clean || removing.current) return;
+    removing.current = true;
     const id = session.current;
     const target = { ...owner, version: check.version, remoteId: remote.id };
     // A refusal that says the settings or the blockers moved is recovered from here.
@@ -846,6 +850,7 @@ function RemoveRemoteDialog({
       )
         throw error;
     } finally {
+      removing.current = false;
       setPending(false);
     }
   }

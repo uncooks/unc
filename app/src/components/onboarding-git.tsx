@@ -834,7 +834,9 @@ export function OnboardingGit({
     const started = generation.current;
     const values = { sources: oneSource(source), draft: draftFor(source) };
     attempted.current = JSON.stringify(values);
-    const savedRevision = await save(values, revision, undefined, guard);
+    const savedRevision = await (guard
+      ? save(values, revision, undefined, guard)
+      : save(values, revision));
     return savedRevision !== null && generation.current === started ? savedRevision : null;
   }
 

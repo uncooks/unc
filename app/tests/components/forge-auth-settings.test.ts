@@ -58,6 +58,7 @@ import { AlertDialog } from "@/components/ui/alert-dialog";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { sealSecret } from "@/lib/sealed-secret";
 import { RepoUrlRow, strictRepositoryUrl } from "@/components/repository-fields";
+import { StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
 import {
   EMPTY_ONBOARDING_DRAFT,
   type OnboardingStagedToken,
@@ -112,10 +113,19 @@ import { repositoryCoordinates } from "@/server/git/repo-url";
 
 const mocks = vi.hoisted(() => ({
   surfaces: { remotes: false, removal: false, branchEditing: false },
+  surfacesInvalidate: vi.fn(() => Promise.resolve()),
   remotesProbe: vi.fn(),
   remotesCoverageInvalidate: vi.fn(() => Promise.resolve()),
   /** The project remotes coverage answer and when it was fetched. */
   remotesCoverage: null as { data: object; at: number } | null,
+  /** A failed scoped coverage read, and the refetch its Retry calls. */
+  remotesCoverageError: null as Error | null,
+  remotesCoverageRefetch: vi.fn(),
+  /** The forced capability read a write makes as its last await. */
+  surfacesRead: vi.fn(),
+  /** A direct setup status read, and the cache writes it publishes. */
+  statusRead: vi.fn(),
+  statusSetData: vi.fn(),
   appConfigured: false,
   createdPublic: false,
   omitCreatedPublic: false,
@@ -162,6 +172,7 @@ const mocks = vi.hoisted(() => ({
    */
   storeSubscriptions: null as null | (() => void)[],
   replace: vi.fn(),
+  push: vi.fn(),
   appLoading: false,
   inventory: [] as {
     id?: string;
@@ -378,7 +389,7 @@ vi.mock("react", async (original) => {
   };
 });
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn(), replace: mocks.replace, refresh: vi.fn() }),
+  useRouter: () => ({ push: mocks.push, replace: mocks.replace, refresh: vi.fn() }),
   useSearchParams: () => mocks.params,
 }));
 vi.mock("@/contexts/tenant-host", async (original) => ({
@@ -410,7 +421,8 @@ vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
       client: {
-        remoteCutover: { surfaces: { query: () => Promise.resolve(mocks.surfaces) } },
+        remoteCutover: { surfaces: { query: mocks.surfacesRead } },
+        bootstrap: { status: { query: mocks.statusRead } },
         project: {
           probeRepository: { mutate: mocks.probeRepository },
           createForAccount: { mutate: mocks.onboardingCreate },
@@ -429,7 +441,8 @@ vi.mock("@/components/providers", () => ({
                   sources: mocks.onboardingSources ?? { github: false, gitlab: false, pat: false },
                 },
           }),
-          setData: vi.fn(),
+          setData: mocks.statusSetData,
+          cancel: () => Promise.resolve(),
           invalidate: mocks.invalidateBootstrap,
         },
       },
@@ -446,9 +459,11 @@ vi.mock("@/components/providers", () => ({
         surfaces: {
           cancel: () => Promise.resolve(),
           setData: () => undefined,
-          invalidate: () => Promise.resolve(),
+          getData: () => undefined,
+          invalidate: mocks.surfacesInvalidate,
         },
       },
+      runtime: { repositoryStatus: { invalidate: () => Promise.resolve() } },
       accountGitPat: {
         list: {
           invalidate: mocks.pat.invalidateList,
@@ -508,11 +523,11 @@ vi.mock("@/components/providers", () => ({
         useQuery: () => ({
           data: mocks.remotesCoverage?.data,
           isSuccess: mocks.remotesCoverage !== null,
-          isError: false,
+          isError: mocks.remotesCoverageError !== null,
           isPlaceholderData: false,
           dataUpdatedAt: mocks.remotesCoverage?.at ?? 0,
-          error: null,
-          refetch: vi.fn(),
+          error: mocks.remotesCoverageError,
+          refetch: mocks.remotesCoverageRefetch,
         }),
       },
     },
@@ -696,10 +711,17 @@ beforeEach(() => {
   mocks.remotesProbe.mockReset();
   mocks.remotesCoverageInvalidate.mockClear();
   mocks.remotesCoverage = null;
+  mocks.remotesCoverageError = null;
+  mocks.remotesCoverageRefetch.mockReset();
+  mocks.surfacesRead.mockReset().mockImplementation(() => Promise.resolve(mocks.surfaces));
+  mocks.surfacesInvalidate.mockClear();
+  mocks.statusRead.mockReset();
+  mocks.statusSetData.mockReset();
   mocks.captureEffects = false;
   mocks.effects = [];
   mocks.liveStores = false;
   mocks.replace.mockReset();
+  mocks.push.mockReset();
   mocks.appLoading = false;
   mocks.inventory = [];
   mocks.params = new URLSearchParams();
@@ -3088,6 +3110,11 @@ it.each([
   },
 );
 
+/** The Continue action a guarded step save carries into the page's save queue. */
+function isActionGuard(value: { current?: () => boolean; check?: () => Promise<void> }): boolean {
+  return typeof value.current === "function" && typeof value.check === "function";
+}
+
 describe("onboarding repository choice", () => {
   const pat = { github: false, gitlab: false, pat: true };
   const none = { github: false, gitlab: false, pat: false };
@@ -3378,7 +3405,7 @@ describe("onboarding repository choice", () => {
     expect(onStageToken).toHaveBeenCalledWith(null);
   });
   it("probes the chosen URL, stages the token and clears repo-less playbooks on Continue", async () => {
-    const save = vi.fn().mockResolvedValue(true);
+    const save = vi.fn().mockResolvedValue(2);
     const onStageToken = vi.fn();
     const git = captureGit({
       sources: pat,
@@ -3411,8 +3438,18 @@ describe("onboarding repository choice", () => {
           },
         },
         1,
+        2,
+        expect.toSatisfy(isActionGuard),
       );
     });
+    // Continue flushes under the same action, then moves only the progress it saved.
+    expect(save).toHaveBeenNthCalledWith(
+      1,
+      expect.any(Object),
+      1,
+      undefined,
+      expect.toSatisfy(isActionGuard),
+    );
     expect(mocks.probeRepository).toHaveBeenCalledWith({
       accountId: "a",
       repoUrl: "https://github.com/acme/repo",
@@ -3422,7 +3459,7 @@ describe("onboarding repository choice", () => {
     expect(onStageToken).toHaveBeenCalledWith(staged);
   });
   it("seals a freshly typed token and does not include it in progress patches", async () => {
-    const save = vi.fn().mockResolvedValue(true);
+    const save = vi.fn().mockResolvedValue(2);
     const onStageToken = vi.fn();
     const git = captureGit({ sources: pat, save, onStageToken });
     git
@@ -3452,6 +3489,8 @@ describe("onboarding repository choice", () => {
           },
         },
         1,
+        2,
+        expect.toSatisfy(isActionGuard),
       );
     });
     expect(JSON.stringify(save.mock.calls)).not.toContain("test-token-long");
@@ -3636,6 +3675,7 @@ describe("onboarding repository choice", () => {
         expect.objectContaining({ step: "project", sources: pat }),
         1,
         4,
+        expect.toSatisfy(isActionGuard),
       );
       expect(mocks.probeRepository).not.toHaveBeenCalled();
       expect(JSON.stringify(save.mock.calls)).not.toContain("test-token-long");
@@ -3719,6 +3759,133 @@ describe("onboarding repository choice", () => {
         expect(continueButton(git)?.props.disabled).toBe(!savedPat);
       },
     );
+  });
+
+  describe("a Continue bound to the draft it read", () => {
+    const edits = {
+      URL: (git: ReturnType<typeof captureGit>) => {
+        git
+          .nodes()
+          .find((n) => n.type === RepoUrlRow)
+          ?.props.onChange?.("https://github.com/acme/other");
+      },
+      token: (git: ReturnType<typeof captureGit>) => {
+        git
+          .nodes()
+          .find((n) => n.props.id === "onboarding-token")
+          ?.props.onChange?.("replaced-token-long");
+      },
+    };
+    it.each([
+      ["scalar", "URL"],
+      ["scalar", "token"],
+      ["remotes", "URL"],
+      ["remotes", "token"],
+    ] as const)(
+      "on the %s contract sends no probe or step save after a %s edit during its check",
+      async (path, edit) => {
+        mocks.surfaces = { remotes: path === "remotes", removal: false, branchEditing: false };
+        const save = vi.fn().mockResolvedValue(4);
+        const git = captureGit({ remotes: path === "remotes", sources: pat, save });
+        git
+          .nodes()
+          .find((n) => n.props.id === "onboarding-token")
+          ?.props.onChange?.("test-token-long");
+        const held = Promise.withResolvers<object>();
+        mocks.surfacesRead.mockReturnValueOnce(held.promise);
+        git
+          .nodes()
+          .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+          ?.props.onClick?.();
+        await vi.waitFor(() => {
+          expect(mocks.surfacesRead).toHaveBeenCalledOnce();
+        });
+        edits[edit](git);
+        held.resolve(mocks.surfaces);
+        await held.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mocks.probeRepository).not.toHaveBeenCalled();
+        expect(mocks.remotesProbe).not.toHaveBeenCalled();
+        expect(save.mock.calls.some(([values]) => "step" in (values as object))).toBe(false);
+
+        // A new Continue reads the edited draft.
+        mocks.remotesProbe.mockResolvedValue({});
+        git
+          .nodes()
+          .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+          ?.props.onClick?.();
+        const probe = path === "remotes" ? mocks.remotesProbe : mocks.probeRepository;
+        await vi.waitFor(() => {
+          expect(probe).toHaveBeenCalledOnce();
+        });
+        const sent = JSON.stringify(probe.mock.calls[0]?.[0]);
+        if (edit === "URL") expect(sent).toContain("acme/other");
+        else expect(sent).toContain('"last4":"long"');
+        await vi.waitFor(() => {
+          expect(save.mock.calls.filter(([values]) => "step" in (values as object))).toHaveLength(
+            1,
+          );
+        });
+      },
+    );
+
+    it("re-reads the served contract when probeOnboarding is missing", async () => {
+      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
+      mocks.remotesProbe.mockRejectedValue(
+        new TRPCClientError("No procedure", {
+          result: {
+            error: {
+              code: -32004,
+              message: "No procedure",
+              data: { code: "NOT_FOUND", httpStatus: 404 },
+            },
+          },
+        }),
+      );
+      const save = vi.fn().mockResolvedValue(4);
+      const git = captureGit({ remotes: true, sources: pat, save });
+      git
+        .nodes()
+        .find((n) => n.props.id === "onboarding-token")
+        ?.props.onChange?.("test-token-long");
+      git
+        .nodes()
+        .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+        ?.props.onClick?.();
+      await vi.waitFor(() => {
+        expect(mocks.surfacesInvalidate).toHaveBeenCalledOnce();
+      });
+      expect(save.mock.calls.some(([values]) => "step" in (values as object))).toBe(false);
+    });
+
+    it("offers Retry for a failed native coverage read, and PAT does not wait on it", async () => {
+      mocks.surfaces = { remotes: true, removal: true, branchEditing: false };
+      mocks.remotesCoverageError = new Error("Coverage lookup failed");
+      const native = captureGit({ remotes: true });
+      const retry = native
+        .nodes()
+        .find((n) => n.props["data-testid"] === "onboarding-coverage-retry");
+      expect(retry).toBeDefined();
+      retry?.props.onClick?.();
+      expect(mocks.remotesCoverageRefetch).toHaveBeenCalledOnce();
+
+      mocks.remotesProbe.mockResolvedValue({});
+      const save = vi.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(5);
+      const git = captureGit({ remotes: true, sources: pat, save });
+      git
+        .nodes()
+        .find((n) => n.props.id === "onboarding-token")
+        ?.props.onChange?.("test-token-long");
+      git
+        .nodes()
+        .find((n) => n.props["data-testid"] === "onboarding-git-continue")
+        ?.props.onClick?.();
+      await vi.waitFor(() => {
+        expect(save).toHaveBeenCalledTimes(2);
+      });
+      expect(mocks.remotesProbe).toHaveBeenCalledOnce();
+    });
   });
 
   describe("page fences", () => {
@@ -3808,6 +3975,191 @@ describe("onboarding repository choice", () => {
           step: "connect",
           revision: 1,
         });
+      });
+    });
+
+    /** A Continue or Create action: current until ended, with an optional capability check. */
+    function action(check?: () => Promise<void>) {
+      const state = { alive: true };
+      return { state, guard: { current: () => state.alive, ...(check ? { check } : {}) } };
+    }
+    function holdFirstSave(result: ReturnType<typeof progressAt>) {
+      const held = Promise.withResolvers<object>();
+      mocks.saveProgress.mockReturnValueOnce(held.promise);
+      return () => {
+        held.resolve(result);
+      };
+    }
+
+    it("drops a guarded Git save queued behind a held one once its action ended", async () => {
+      const tree = capturePage("git");
+      const release = holdFirstSave(progressAt(2, "git"));
+      const { save } = gitStep(tree());
+      const first = save({ draft: { repoUrl: "https://github.com/acme/one" } }, 1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      });
+      const continued = action();
+      const flush = save(
+        { draft: { repoUrl: "https://github.com/acme/abandoned" } },
+        1,
+        undefined,
+        continued.guard,
+      );
+      continued.state.alive = false;
+      release();
+      await expect(first).resolves.toBe(2);
+      await expect(flush).resolves.toBeNull();
+      expect(mocks.saveProgress).toHaveBeenCalledOnce();
+    });
+
+    it("stops a guarded save at its in-queue contract check when the contract moved during the wait", async () => {
+      const tree = capturePage("git");
+      const release = holdFirstSave(progressAt(2, "git"));
+      const { save } = gitStep(tree());
+      void save({ draft: { repoUrl: "https://github.com/acme/one" } }, 1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      });
+      // Nothing about the page changes: only the server's answer does.
+      let served = false;
+      const check = vi.fn(() =>
+        served ? Promise.reject(new StaleRepositoryFormError()) : Promise.resolve(),
+      );
+      const continued = action(check);
+      const step = save({ step: "project" }, 1, undefined, continued.guard);
+      served = true;
+      expect(check).not.toHaveBeenCalled();
+      release();
+      await expect(step).rejects.toBeInstanceOf(StaleRepositoryFormError);
+      expect(check).toHaveBeenCalledOnce();
+      expect(mocks.saveProgress).toHaveBeenCalledOnce();
+    });
+
+    it("refuses a queued Project flush once newer progress arrived during its check", async () => {
+      const tree = capturePage("project");
+      const checked = Promise.withResolvers<undefined>();
+      const create = action(() => checked.promise);
+      const { saveDraft } = projectStep(tree());
+      const flush = saveDraft({ slug: "mine" }, 1, create.guard);
+      // Another tab saved the Project step; this tab's cache shows it.
+      mocks.cachedRevision = 5;
+      checked.resolve(undefined);
+      await expect(flush).resolves.toBeNull();
+      expect(mocks.saveProgress).not.toHaveBeenCalled();
+    });
+
+    it("sends a queued autosave but not a Create flush abandoned by Skip", async () => {
+      const tree = capturePage("project");
+      const release = holdFirstSave(progressAt(2, "project"));
+      mocks.saveProgress.mockResolvedValueOnce(progressAt(3, "project"));
+      const { saveDraft } = projectStep(tree());
+      void saveDraft({ slug: "one" }, 1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      });
+      const create = action();
+      const flush = saveDraft({ slug: "abandoned" }, 1, create.guard);
+      const autosave = saveDraft({ slug: "typed" }, 1);
+      create.state.alive = false;
+      release();
+      await expect(flush).resolves.toBeNull();
+      await expect(autosave).resolves.toBe(3);
+      expect(
+        mocks.saveProgress.mock.calls.map(([input]) => (input as { draft?: object }).draft),
+      ).toEqual([{ slug: "one" }, { slug: "typed" }]);
+    });
+
+    function projectForm(tree: ReactNode) {
+      const form = jsxNodes<Parameters<typeof ProjectCreateForm>[0] & { children?: ReactNode }>(
+        tree,
+      ).find((node) => node.type === ProjectCreateForm);
+      if (!form) throw new Error("Missing Project step");
+      return form.props;
+    }
+
+    it("refuses a queued Skip once another tab's newer Project status arrived, without leaving", async () => {
+      const tree = capturePage("project");
+      const release = holdFirstSave(progressAt(2, "project"));
+      const { saveDraft } = projectStep(tree());
+      void saveDraft({ slug: "one" }, 1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      });
+      projectForm(tree()).onCancel?.();
+      mocks.cachedRevision = 5;
+      release();
+      await vi.waitFor(() => {
+        expect(mocks.invalidateBootstrap).toHaveBeenCalledOnce();
+      });
+      expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      expect(mocks.push).not.toHaveBeenCalled();
+    });
+
+    it("keeps the form usable after a Skip that failed before commit, and never sends the abandoned flush", async () => {
+      const tree = capturePage("project");
+      const release = holdFirstSave(progressAt(2, "project"));
+      const { saveDraft } = projectStep(tree());
+      void saveDraft({ slug: "one" }, 1);
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledOnce();
+      });
+      const abandoned = action();
+      const flush = saveDraft({ slug: "abandoned" }, 1, abandoned.guard);
+      // Skip ends the pending Create, then asks to complete setup.
+      abandoned.state.alive = false;
+      mocks.saveProgress.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      projectForm(tree()).onCancel?.();
+      release();
+      await expect(flush).resolves.toBeNull();
+      await vi.waitFor(() => {
+        expect(mocks.saveProgress).toHaveBeenCalledTimes(2);
+      });
+      // The refresh shows the same revision: setup is still in progress here.
+      mocks.saveProgress.mockResolvedValueOnce(progressAt(3, "project"));
+      const created = action();
+      await expect(saveDraft({ slug: "later" }, 2, created.guard)).resolves.toBe(3);
+      expect(mocks.saveProgress.mock.calls).toEqual([
+        [{ draft: { slug: "one" }, revision: 1 }],
+        [{ complete: true, revision: 2 }],
+        [{ draft: { slug: "later" }, revision: 2 }],
+      ]);
+      expect(mocks.push).not.toHaveBeenCalled();
+    });
+
+    it("publishes no direct status read older than the progress already shown", async () => {
+      const tree = capturePage("project");
+      mocks.saveProgress.mockResolvedValueOnce(progressAt(4, "project"));
+      const { saveDraft, reconcile } = projectStep(tree());
+      const read = Promise.withResolvers<object>();
+      mocks.statusRead.mockReturnValueOnce(read.promise);
+      const settled = reconcile();
+      // The edited draft saved and rendered while the read was out.
+      await expect(saveDraft({ slug: "edited" }, 1)).resolves.toBe(4);
+      mocks.statusSetData.mockClear();
+      read.resolve({
+        isFirstRun: false,
+        progress: { ...progressAt(2, "project"), accountId: "a" },
+      });
+      await expect(settled).resolves.toBe("superseded");
+      expect(mocks.statusSetData).not.toHaveBeenCalled();
+    });
+
+    it("never replaces a completed status with an older progress read", async () => {
+      const tree = capturePage("project");
+      const { reconcile } = projectStep(tree());
+      mocks.onboardingCompleted = true;
+      mocks.statusRead.mockResolvedValueOnce({
+        isFirstRun: false,
+        progress: { ...progressAt(3, "project"), accountId: "a" },
+      });
+      await expect(reconcile()).resolves.toBe("superseded");
+      expect(mocks.statusSetData).not.toHaveBeenCalled();
+      mocks.statusRead.mockResolvedValueOnce({ isFirstRun: false, progress: null });
+      await expect(reconcile()).resolves.toBe("completed");
+      expect(mocks.statusSetData).toHaveBeenCalledExactlyOnceWith(undefined, {
+        isFirstRun: false,
+        progress: null,
       });
     });
 
