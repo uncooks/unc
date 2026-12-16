@@ -178,6 +178,8 @@ class SetupGeneration {
 interface BranchDraft {
   value: string;
   typeIntent: number;
+  /** The typed intent live when this draft was made, if any. */
+  intentId?: number;
   /**
    * A project with remotes: the remote the draft selects, the saved pair the
    * edit started from, and how many own repository writes had been
@@ -1171,6 +1173,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // A branch the user typed for this pair, kept for the goal provisioning
   // consent; see `goalBaseProvisionCandidate`.
   const [typedIntent, setTypedIntent] = useState<TypedBaseIntent | null>(null);
+  // The live typed intent for async writes, which outlive their render.
+  const typedIntentRef = useRef<TypedBaseIntent | null>(null);
+  const intentIds = useRef(0);
+  const setIntent = (next: TypedBaseIntent | null) => {
+    typedIntentRef.current = next;
+    setTypedIntent(next);
+  };
   const [repositoryNotice, setRepositoryNotice] = useState<string | null>(null);
   // A pressed Retry: the setup's, or the branch check's for one pair with the
   // message its line had. Its line and button stay until the read settles.
@@ -1445,7 +1454,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // A choice landing on Other clears the branch once it lands; branch drafts
     // typed before that must not be retired as unchanged meanwhile.
     if (next.deliveryCode === "not_required") pendingAnswers.current.add(intent);
-    setTypedIntent(null);
+    setIntent(null);
     void identityCtl.set({ ...next, intent }).then(() => pendingAnswers.current.delete(intent));
   };
 
@@ -1845,7 +1854,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const dropRepositoryDraft = (draft: BranchDraft) => {
     retiredDrafts.current.add(draft);
     setEditBaseBranch((current) => (current === draft ? null : current));
-    setTypedIntent(null);
+    setIntent(null);
     setRepositoryNotice(REPOSITORY_CHANGED);
     publishBranchChange();
   };
@@ -1879,14 +1888,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       if (branchActive.current) retireBranchDraft(submission.draft);
       return;
     }
+    let revision: number | null;
     try {
-      await updateBaseBranchMut.mutateAsync({
+      ({ repositoryPairRevision: revision } = await updateBaseBranchMut.mutateAsync({
         ...scope,
         baseBranch: submission.value,
         expectedCardChangeSeq: setup.cardChangeSeq,
         // One remote is implied; several need the choice.
         ...(repositoryRowLayout(setup) === "multi" ? { remoteId: pair.remoteId } : {}),
-      });
+      }));
     } catch (error) {
       // The draft stays for the next commit or Go, against a fresh revision.
       if (error instanceof Error && repositoryErrorCode(error) === "CONFLICT")
@@ -1895,6 +1905,16 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     recordRepositoryWrite(pair, setup.cardChangeSeq, submission.draft);
     await observeRepositoryWrite();
+    // The revision certifies the intent this save was made under, only while
+    // it is still live and names the pair written.
+    const intent = typedIntentRef.current;
+    if (
+      revision !== null &&
+      intent !== null &&
+      intent.id === submission.draft.intentId &&
+      samePair({ remoteId: intent.remoteId, baseBranch: intent.branch }, pair)
+    )
+      setIntent({ ...intent, writtenSeq: revision });
     if (!branchActive.current) return;
     retiredDrafts.current.add(submission.draft);
     setEditBaseBranch((current) => (current === submission.draft ? null : current));
@@ -1998,14 +2018,28 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     bumpGeneration();
     const remote = repositoryRemote(converted, next.remoteId);
     const branch = next.branch.trim();
-    setTypedIntent(
-      typed && remote && branch && branch !== remote.defaultBranch
-        ? { remoteId: remote.id, branch, sourceDefault: remote.defaultBranch }
-        : null,
-    );
+    // A typed branch other than the default and the saved pair is a new
+    // intent; anything else, the saved value retyped included, ends it.
+    const saved = acknowledgedPair(converted);
+    const intent: TypedBaseIntent | null =
+      typed &&
+      remote &&
+      branch &&
+      branch !== remote.defaultBranch &&
+      !samePair(saved, { remoteId: remote.id, baseBranch: branch })
+        ? {
+            id: ++intentIds.current,
+            remoteId: remote.id,
+            branch,
+            sourceDefault: remote.defaultBranch,
+            writtenSeq: null,
+          }
+        : null;
+    setIntent(intent);
     const draft: BranchDraft = {
       value: next.branch,
       typeIntent: latestTypeIntent,
+      ...(intent ? { intentId: intent.id } : {}),
       repository: {
         remoteId: next.remoteId,
         basis: current ? current.basis : acknowledgedPair(converted),
@@ -2014,7 +2048,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     };
     // The typed text stays until the commit: a cleared field resolves to the
     // default only when it is written, so the user can type into it.
-    const saved = acknowledgedPair(converted);
     if (
       saved?.remoteId === next.remoteId &&
       saved.baseBranch === next.branch &&
@@ -2046,14 +2079,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const opened = pairEditOpened.current;
     pairEditOpened.current = null;
     if (opened && heldDrafts.current.has(opened)) {
-      setTypedIntent(null);
+      setIntent(null);
       bumpGeneration();
       setEditBaseBranch(savedBranchDraft());
       publishBranchChange();
       return;
     }
+    // Restoring is not typing: it records no intent and ends a live one.
     if (shownPairDraft)
-      changeRepositoryDraft({ remoteId: shownPairDraft.remoteId, branch: openedWith }, true);
+      changeRepositoryDraft({ remoteId: shownPairDraft.remoteId, branch: openedWith }, false);
   };
   /**
    * Several remotes, Enter (`explicit`) or leaving the group: the draft saves,
@@ -2076,7 +2110,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const cancelRepositoryEdit = () => {
     const opened = pairEditOpened.current;
     pairEditOpened.current = null;
-    setTypedIntent(null);
+    setIntent(null);
     bumpGeneration();
     const reopened =
       opened && !retiredDrafts.current.has(opened) && !heldDrafts.current.has(opened);
@@ -2332,6 +2366,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // With remotes, Go follows the selected remote's readiness instead of the
   // project's scalar connection.
   const connectionHoldsStart = !converted && connectionBlocksStart;
+  // A confirmed setup at another card revision than the one the intent's
+  // save was acknowledged at ends the intent: the card changed since.
+  const confirmedSeq = repository.current ? repository.data?.cardChangeSeq : undefined;
+  useEffect(() => {
+    const intent = typedIntentRef.current;
+    if (confirmedSeq === undefined || intent?.writtenSeq == null) return;
+    if (confirmedSeq !== intent.writtenSeq) setIntent(null);
+  });
   const activeIntent =
     typedIntent &&
     shownPair &&

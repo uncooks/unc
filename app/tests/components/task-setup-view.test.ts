@@ -581,7 +581,7 @@ beforeEach(() => {
         task = { ...task, deliveryCode: "not_required", baseBranch: null };
       if (input.baseBranch !== undefined) task = { ...task, baseBranch: input.baseBranch || null };
       if (input.brief !== undefined) task = { ...task, brief: input.brief };
-      return Promise.resolve();
+      return Promise.resolve({ repositoryPairRevision: null });
     },
   );
   fakes.setWorkflowId.mockImplementation(({ workflowId }: { workflowId: string }) => {
@@ -1803,6 +1803,7 @@ describe("repository pair in a project with remotes", () => {
         if (!remote) return Promise.reject(rpcError("BAD_REQUEST"));
         const typed = input.baseBranch?.trim() ?? "";
         const baseBranch = typed === "" ? remote.defaultBranch : typed;
+        const pairChanged = remote.id !== server.remoteId || baseBranch !== server.baseBranch;
         repo.server = {
           ...server,
           cardChangeSeq: server.cardChangeSeq + 1,
@@ -1810,7 +1811,9 @@ describe("repository pair in a project with remotes", () => {
           baseBranch,
         };
         task = { ...task, baseBranch };
-        return Promise.resolve();
+        return Promise.resolve({
+          repositoryPairRevision: pairChanged ? server.cardChangeSeq + 1 : null,
+        });
       },
     );
     fakes.setTaskKind.mockImplementation(
@@ -2319,6 +2322,43 @@ describe("repository pair in a project with remotes", () => {
     expect(fresh.message()).toBe('Branch "goal/new" does not exist on another.');
     expect(fresh.goDisabled()).toBe(true);
   });
+
+  it.each([
+    ["Escape after typing another branch", "escape"],
+    ["retyping the saved branch", "retype"],
+  ] as const)(
+    "records no typed intent for a goal's saved missing branch on %s",
+    async (_case, edit) => {
+      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "goal/saved" };
+      serveRepository({ ...convertedSetup, baseBranch: "goal/saved", remotes: [originRemote] });
+      const ui = pairUi();
+      await ui.settle();
+      const intent = () =>
+        jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(ui.find(() => true)).some(
+          ({ props }) => props["data-goal-base-intent"] === "typed",
+        );
+      const { pair } = ui.branch() as ElementProps & {
+        pair?: { onOpen: () => void; onCancel: (openedWith: string) => void };
+      };
+      if (!pair) throw new Error("Expected the one remote's branch editor");
+      expect(ui.message()).toBe('Branch "goal/saved" does not exist on origin.');
+      expect(intent()).toBe(false);
+      pair.onOpen();
+      if (edit === "escape") {
+        ui.branch().onChange?.("goal/other");
+        await ui.advance();
+        (ui.branch() as { pair: typeof pair }).pair.onCancel("goal/saved");
+      } else {
+        ui.branch().onChange?.("goal/save");
+        await ui.advance();
+        ui.branch().onChange?.("goal/saved");
+      }
+      await ui.settle();
+      expect(ui.branch()).toMatchObject({ value: "goal/saved" });
+      expect(intent()).toBe(false);
+      expect(fakes.update).not.toHaveBeenCalled();
+    },
+  );
 
   it("shows a pin with no remote left disabled, and starts no read", async () => {
     serveRepository({ ...convertedSetup, remoteId: "r-gone", baseBranch: "legacy", remotes: [] });

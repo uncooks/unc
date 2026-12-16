@@ -176,9 +176,10 @@ import { getExternalDocumentUrlPolicy } from "@/server/routing/document-url-poli
 import { findingViews, type FindingView } from "@/server/engine/findings";
 import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
 import {
-  commitSetupTaskEdit,
+  commitSetupTaskEditReport,
   SetupTaskMutationRejectedError,
 } from "@/server/task-state/setup-owner-mutation";
+import { captureTaskCardVersion } from "@/server/task-state/card-cursor";
 
 const taskDeliverableSchema = z.enum(taskDeliverableEnum);
 const taskSlugSchema = slugFieldSchema(31);
@@ -1285,85 +1286,109 @@ const taskCrudRouter = router({
       // to them once the response is in.
       const marked: { seenSeq: number | null } = { seenSeq: null };
       try {
-        const updated = await commitSetupTaskEdit(
-          ctx.db,
-          {
-            ...input,
-            requireSetup: input.documentRefs !== undefined ? true : undefined,
-            projectSupportsDeliverable: (deliverable) =>
-              supportsTaskDeliverable(project, deliverable),
-          },
-          {
-            rootPrelock: async (tx) => {
-              // Read-only: the task lock follows, and a text changed since
-              // fails the revoke guard instead of locking late.
-              const [current] =
-                input.brief !== undefined || input.content !== undefined
-                  ? await tx
-                      .select({ brief: tasks.brief, content: tasks.content })
-                      .from(tasks)
-                      .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
-                      .limit(1)
-                  : [];
-              preparedRefs.set(
-                tx,
-                await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
-                  kind: "direct_human_message",
+        // The card revision the edit stamped, which a client that changed the
+        // pair may later present as the revision it saw its own write at.
+        const {
+          value: { task: updated, pairChanged },
+          version,
+        } = await captureTaskCardVersion(input.taskId, () =>
+          commitSetupTaskEditReport(
+            ctx.db,
+            {
+              ...input,
+              requireSetup: input.documentRefs !== undefined ? true : undefined,
+              projectSupportsDeliverable: (deliverable) =>
+                supportsTaskDeliverable(project, deliverable),
+            },
+            {
+              rootPrelock: async (tx) => {
+                // Read-only: the task lock follows, and a text changed since
+                // fails the revoke guard instead of locking late.
+                const [current] =
+                  input.brief !== undefined || input.content !== undefined
+                    ? await tx
+                        .select({ brief: tasks.brief, content: tasks.content })
+                        .from(tasks)
+                        .where(
+                          and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)),
+                        )
+                        .limit(1)
+                    : [];
+                preparedRefs.set(
+                  tx,
+                  await prepareNormalDirectHumanDocumentRefsInTransaction(tx, {
+                    kind: "direct_human_message",
+                    taskId: input.taskId,
+                    userId: ctx.session.user.id,
+                    normalizedText: normalizeMarkdown(
+                      [input.brief, input.content]
+                        .filter((value) => value !== undefined)
+                        .join("\n"),
+                    ),
+                    selectedDocumentRefs: input.documentRefs,
+                    urlPolicy,
+                    unresolvable: "throw",
+                    ...(current ? { revocableText: setupAuthorText(current) } : {}),
+                  }),
+                );
+                if (
+                  input.deliverable !== undefined &&
+                  (await taskRepositoryMode(tx, input.projectId)) === "legacy"
+                ) {
+                  const notReady = await codeDeliverableNotReady(tx, project, input.deliverable);
+                  if (notReady)
+                    throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
+                }
+              },
+              beforeCommit: async (tx, finalTask, previousTask) => {
+                if (finalTask.remoteId !== previousTask.remoteId)
+                  await assertTaskSetupRepositoryReady(tx, finalTask);
+                await recordHumanTaskAction(tx, {
                   taskId: input.taskId,
                   userId: ctx.session.user.id,
-                  normalizedText: normalizeMarkdown(
-                    [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
-                  ),
-                  selectedDocumentRefs: input.documentRefs,
-                  urlPolicy,
-                  unresolvable: "throw",
-                  ...(current ? { revocableText: setupAuthorText(current) } : {}),
-                }),
-              );
-              if (
-                input.deliverable !== undefined &&
-                (await taskRepositoryMode(tx, input.projectId)) === "legacy"
-              ) {
-                const notReady = await codeDeliverableNotReady(tx, project, input.deliverable);
-                if (notReady)
-                  throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-              }
-            },
-            beforeCommit: async (tx, finalTask, previousTask) => {
-              if (finalTask.remoteId !== previousTask.remoteId)
-                await assertTaskSetupRepositoryReady(tx, finalTask);
-              await recordHumanTaskAction(tx, {
-                taskId: input.taskId,
-                userId: ctx.session.user.id,
-              });
+                });
 
-              if (input.baseBranch !== undefined && previousTask.codeTarget !== null)
-                throw new TRPCError({
-                  code: "PRECONDITION_FAILED",
-                  message: `Task ${String(previousTask.number)} follows PR branch ${previousTask.codeTarget.branch}, so its base branch stays ${previousTask.codeTarget.baseBranch}`,
+                if (input.baseBranch !== undefined && previousTask.codeTarget !== null)
+                  throw new TRPCError({
+                    code: "PRECONDITION_FAILED",
+                    message: `Task ${String(previousTask.number)} follows PR branch ${previousTask.codeTarget.branch}, so its base branch stays ${previousTask.codeTarget.baseBranch}`,
+                  });
+                if (finalTask.textSeq > previousTask.textSeq) {
+                  await markTaskSeen(tx, {
+                    userId: ctx.session.user.id,
+                    taskId: finalTask.id,
+                    seq: finalTask.textSeq,
+                    textSeq: finalTask.textSeq,
+                  });
+                  marked.seenSeq = finalTask.textSeq;
+                }
+                const nextText = setupAuthorText(finalTask);
+                await associateWireframeReferencesInTransaction(tx, {
+                  kind: "author_controlled_wireframe_text",
+                  markdown: nextText,
+                  taskId: input.taskId,
+                  actor: { kind: "human", userId: ctx.session.user.id },
                 });
-              if (finalTask.textSeq > previousTask.textSeq) {
-                await markTaskSeen(tx, {
-                  userId: ctx.session.user.id,
-                  taskId: finalTask.id,
-                  seq: finalTask.textSeq,
-                  textSeq: finalTask.textSeq,
-                });
-                marked.seenSeq = finalTask.textSeq;
-              }
-              const nextText = setupAuthorText(finalTask);
-              await associateWireframeReferencesInTransaction(tx, {
-                kind: "author_controlled_wireframe_text",
-                markdown: nextText,
-                taskId: input.taskId,
-                actor: { kind: "human", userId: ctx.session.user.id },
-              });
-              const normalizedText = normalizeMarkdown(
-                [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
-              );
-              const editsText = input.brief !== undefined || input.content !== undefined;
-              if (!editsText) {
-                attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+                const normalizedText = normalizeMarkdown(
+                  [input.brief, input.content].filter((value) => value !== undefined).join("\n"),
+                );
+                const editsText = input.brief !== undefined || input.content !== undefined;
+                if (!editsText) {
+                  attachmentNotices = await attachDirectHumanDocumentRefsInTransaction(tx, {
+                    prepared: preparedRefs.get(tx),
+                    emitted,
+                    kind: "direct_human_message",
+                    normalizedText,
+                    selectedDocumentRefs: input.documentRefs,
+                    urlPolicy,
+                    userId: ctx.session.user.id,
+                    taskId: input.taskId,
+                  });
+                  return;
+                }
+                // Removing a pill from brief/content detaches what it referenced.
+                const previousText = setupAuthorText(previousTask);
+                attachmentNotices = await reconcileDirectHumanDocumentRefsInTransaction(tx, {
                   prepared: preparedRefs.get(tx),
                   emitted,
                   kind: "direct_human_message",
@@ -1372,42 +1397,33 @@ const taskCrudRouter = router({
                   urlPolicy,
                   userId: ctx.session.user.id,
                   taskId: input.taskId,
+                  previousText,
+                  nextText,
                 });
-                return;
-              }
-              // Removing a pill from brief/content detaches what it referenced.
-              const previousText = setupAuthorText(previousTask);
-              attachmentNotices = await reconcileDirectHumanDocumentRefsInTransaction(tx, {
-                prepared: preparedRefs.get(tx),
-                emitted,
-                kind: "direct_human_message",
-                normalizedText,
-                selectedDocumentRefs: input.documentRefs,
-                urlPolicy,
-                userId: ctx.session.user.id,
-                taskId: input.taskId,
-                previousText,
-                nextText,
-              });
-              await detachRemovedWireframeReferencesInTransaction(tx, {
-                taskId: input.taskId,
-                previousMarkdown: previousText,
-                nextMarkdown: nextText,
-              });
-              await reconcileSetupTaskUploadsInTransaction(tx, {
-                projectId: finalTask.projectId,
-                taskId: input.taskId,
-                previousMarkdown: previousText,
-                nextMarkdown: nextText,
-                ownedUploadIds: input.uploadIds,
-              });
+                await detachRemovedWireframeReferencesInTransaction(tx, {
+                  taskId: input.taskId,
+                  previousMarkdown: previousText,
+                  nextMarkdown: nextText,
+                });
+                await reconcileSetupTaskUploadsInTransaction(tx, {
+                  projectId: finalTask.projectId,
+                  taskId: input.taskId,
+                  previousMarkdown: previousText,
+                  nextMarkdown: nextText,
+                  ownedUploadIds: input.uploadIds,
+                });
+              },
             },
-          },
+          ),
         );
         await emitted.publish(ctx.db);
         await dispatchDocumentAttachmentNotices(ctx.db, attachmentNotices);
         await requestArmedChildStart(ctx.db, updated);
-        return { ...taskMutationResponse(updated), seenSeq: marked.seenSeq };
+        return {
+          ...taskMutationResponse(updated),
+          seenSeq: marked.seenSeq,
+          repositoryPairRevision: pairChanged ? version : null,
+        };
       } catch (error) {
         if (error instanceof NormalWorkPreparationChangedError)
           throw new TRPCError({

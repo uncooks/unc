@@ -275,10 +275,18 @@ export function repositoryFileUrl(
  * the selected remote, the branch, and the default the branch would be cut
  * from. A saved branch read back later is never intent.
  */
+/**
+ * A branch the user typed, other than the selected remote's default and the
+ * saved pair. Each typing intent has its own `id`, carried by the drafts and
+ * saves made while it was live. `writtenSeq` is the card revision a save made
+ * while it was live changed the pair at, once acknowledged; null until then.
+ */
 export interface TypedBaseIntent {
+  id: number;
   remoteId: string;
   branch: string;
   sourceDefault: string;
+  writtenSeq: number | null;
 }
 
 /**

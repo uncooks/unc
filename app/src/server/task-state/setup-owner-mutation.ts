@@ -190,6 +190,15 @@ export async function commitSetupTaskEdit(
   input: SetupTaskEditInput,
   hooks: SetupTaskMutationHooks = {},
 ): Promise<TaskRow> {
+  return (await commitSetupTaskEditReport(db, input, hooks)).task;
+}
+
+/** `commitSetupTaskEdit`, also reporting whether the edit changed the task's remote or branch. */
+export async function commitSetupTaskEditReport(
+  db: AppDb,
+  input: SetupTaskEditInput,
+  hooks: SetupTaskMutationHooks = {},
+): Promise<{ task: TaskRow; pairChanged: boolean }> {
   const editsRepository =
     input.baseBranch !== undefined ||
     input.remoteId !== undefined ||
@@ -317,13 +326,18 @@ export async function commitSetupTaskEdit(
         if (Object.keys(patch).length === 0) {
           await saveProvision(task);
           await hooks.beforeCommit?.(ownerTx, task, task);
-          return { value: { task, changed: false }, sources: [] };
+          return { value: { task, changed: false, pairChanged: false }, sources: [] };
         }
         const updated = await writeExactTaskPatch(ownerTx, task, patch);
         await saveProvision(updated);
         await hooks.beforeCommit?.(ownerTx, updated, task);
         return {
-          value: { task: updated, changed: true },
+          value: {
+            task: updated,
+            changed: true,
+            pairChanged:
+              updated.remoteId !== task.remoteId || updated.baseBranch !== task.baseBranch,
+          },
           sources: ["tasks"],
         };
       });
@@ -338,5 +352,5 @@ export async function commitSetupTaskEdit(
       settlement,
     });
   }
-  return settlement.value.task;
+  return { task: settlement.value.task, pairChanged: settlement.value.pairChanged };
 }
