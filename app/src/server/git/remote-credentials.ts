@@ -217,12 +217,17 @@ export async function createRemoteProvider(
   return provider(db, anchor);
 }
 
+export interface SelectedBranchProvider {
+  anchor: RemoteAnchor;
+  provider: Pick<RuntimeGitProvider, "branchRules" | "checkBranch" | "pushBranch">;
+}
+
 /** Exact selected remote only. Mutation remains guarded by its recipe and live effect lease. */
 export async function createSelectedBranchProvider(
   db: AppDb,
   selected: PinnedExecutionRepository,
   recipe?: BaseBranchProvisionPayload,
-): Promise<Pick<RuntimeGitProvider, "branchRules" | "checkBranch" | "pushBranch">> {
+): Promise<SelectedBranchProvider> {
   const { anchor } = await requireRemoteSelection(db, selected.ref);
   if (
     anchor.repoUrl !== selected.savedUrl ||
@@ -230,11 +235,14 @@ export async function createSelectedBranchProvider(
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
   )
     throw new CoverageChangedError();
-  return provider(db, anchor, undefined, {
-    kind: "execution",
-    taskId: selected.taskWitness?.id,
-    recipe,
-  });
+  return {
+    anchor,
+    provider: provider(db, anchor, undefined, {
+      kind: "execution",
+      taskId: selected.taskWitness?.id,
+      recipe,
+    }),
+  };
 }
 
 /** @public Transient, not a write to the project/branch cache. */

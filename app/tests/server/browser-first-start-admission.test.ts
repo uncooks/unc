@@ -387,7 +387,7 @@ describe("first-start durable admission", () => {
       await destroyTestDatabase(pglite);
     }
   });
-  it("saves and starts an unsigned release despite a signed default, but blocks the known signed base after Administration read is lost", async () => {
+  it("persists writable custom-base policy across App replacements and keeps it separate from a signed default", async () => {
     const { db, pglite } = await createTestDatabase();
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const rules = vi
@@ -439,16 +439,6 @@ describe("first-start durable admission", () => {
       expect(
         await db.select().from(remoteBranchRules).where(eq(remoteBranchRules.remoteId, remote.id)),
       ).toMatchObject([{ branch: "main", forgeRepoId: "19", requiresSignedCommits: true }]);
-      rules.mockClear();
-      await db
-        .update(accountIntegrations)
-        .set({ disabledAt: new Date(), disabledReason: "revoked" })
-        .where(eq(accountIntegrations.id, oldWinner));
-      const winner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
-        externalId: "2020",
-      });
-      expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe(winner);
-      rules.mockRejectedValue(new GithubAppAdministrationReadRequiredError());
 
       const caller = taskRouter.createCaller({
         db,
@@ -492,23 +482,58 @@ describe("first-start durable admission", () => {
         return task;
       }
       const main = await save("main", 2);
-      const release = await save("release", 3);
-      await expect(
+      const release = await save("release/v2", 3);
+      const sameBase = await save("release/v2", 4);
+      const start = (task: typeof tasks.$inferSelect) =>
         executeCanonicalFirstStart(db, {
-          task: main,
+          task,
           ingress: "browser",
           runtimeId: input.runtimeId,
           coordinatorRoleId: s.coordinatorRoleId,
           spawnConfig: input.spawnConfig,
           autoResumeOnQuota: false,
           action: { commandId: ulid() },
-        }),
-      ).rejects.toThrow('Branch "main" requires signed commits');
+        });
+      const readReleaseRules = () =>
+        db
+          .select()
+          .from(remoteBranchRules)
+          .where(
+            and(
+              eq(remoteBranchRules.remoteId, remote.id),
+              eq(remoteBranchRules.branch, "release/v2"),
+            ),
+          );
+      expect(await readReleaseRules()).toEqual([]);
+      rules.mockResolvedValueOnce({ requiresSignedCommits: true });
+      await expect(start(release)).rejects.toThrow('Branch "release/v2" requires signed commits');
+
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "revoked" })
+        .where(eq(accountIntegrations.id, oldWinner));
+      const winner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
+        externalId: "2020",
+      });
+      expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe(winner);
+      rules.mockRejectedValue(new GithubAppAdministrationReadRequiredError());
+
+      await expect(start(main)).rejects.toThrow('Branch "main" requires signed commits');
+      await expect(start(release)).rejects.toThrow('Branch "release/v2" requires signed commits');
+      expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: true }]);
       expect(check).not.toHaveBeenCalled();
-      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, main.id))).toEqual(
+      expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id))).toEqual(
         [],
       );
 
+      rules.mockResolvedValueOnce({ requiresSignedCommits: false });
+      await expect(deferredPostCommitWork.run([], () => start(sameBase))).resolves.toMatchObject({
+        spawned: true,
+        replayed: false,
+      });
+      expect(await readReleaseRules()).toMatchObject([
+        { requiresSignedCommits: false, readError: null },
+      ]);
       await updateTaskPolicy(db, release.id, {
         runtimeId: input.runtimeId,
         autoStartRequestedAt: new Date(),
@@ -516,8 +541,8 @@ describe("first-start durable admission", () => {
       await expect(
         deferredPostCommitWork.run([], () => startRoutedTask(db, release.id)),
       ).resolves.toBe("started");
-      expect(rules.mock.calls).toEqual([["main"], ["release"]]);
-      expect(check).toHaveBeenCalledExactlyOnceWith("release");
+      expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: false }]);
+      expect(check.mock.calls).toEqual([["release/v2"], ["release/v2"]]);
       const effects = await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id));
       expect(effects.map((effect) => effect.effectKind)).toEqual(["runtime_spawn"]);
     } finally {

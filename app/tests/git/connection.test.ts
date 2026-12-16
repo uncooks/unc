@@ -1474,6 +1474,39 @@ describe("remote signed-commit readiness", () => {
     ]);
   });
 
+  it("keeps a confirmed unsigned default while projecting and clearing Administration-read warnings", async () => {
+    vi.spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockResolvedValueOnce({ requiresSignedCommits: false })
+      .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
+      .mockResolvedValueOnce({ requiresSignedCommits: false });
+
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      {
+        branch: "main",
+        requiresSignedCommits: false,
+        readError: GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
+      },
+    ]);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      {
+        branchRules: false,
+        ready: true,
+        warnings: [
+          { code: "branch_rules_unchecked", message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE },
+        ],
+      },
+    ]);
+    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      { branch: "main", requiresSignedCommits: false, readError: null },
+    ]);
+    expect(await remoteConnections(db, [first])).toMatchObject([
+      { branchRules: false, ready: true, warnings: [] },
+    ]);
+  });
+
   it("keeps a confirmed remote signing requirement until a definitive refresh clears it", async () => {
     vi.spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockResolvedValueOnce({ requiresSignedCommits: true })

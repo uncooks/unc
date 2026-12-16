@@ -469,16 +469,17 @@ export async function remoteConnections(
           },
         ]
       : r.view.problems;
+    const missingAdministrationRead =
+      r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED;
     const warnings =
-      rules?.requiresSignedCommits === null
+      rules?.requiresSignedCommits === null || missingAdministrationRead
         ? [
             ...r.view.warnings,
             {
               code: BRANCH_RULES_UNCHECKED,
-              message:
-                r.defaultRules?.readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED
-                  ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
-                  : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
+              message: missingAdministrationRead
+                ? GITHUB_APP_ADMINISTRATION_READ_MESSAGE
+                : `Couldn't read branch rules for ${t.defaultBranch ?? ""}${BRANCH_RULES_UNCHECKED_SUFFIX}`,
             },
           ]
         : r.view.warnings;

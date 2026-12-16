@@ -18,10 +18,9 @@ import {
   type RemoteRef,
 } from "./remote-connection";
 import type { RuntimeGitProvider } from "./provider";
-import { createRemoteProvider } from "./remote-credentials";
+import { createRemoteProvider, type SelectedBranchProvider } from "./remote-credentials";
 import type { RemoteHookTarget } from "./remote-hook-contracts";
 import { RuntimeRequiredError } from "./runtime-required";
-import type { PinnedExecutionRepository } from "./task-repository";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 interface RemoteBranchTarget extends Pick<RemoteHookTarget, "forgeRepoId"> {
@@ -87,34 +86,24 @@ async function readObservedSigningRule(
   return existing?.required ?? null;
 }
 
-/** Signing evidence can block, but cannot authorize a checkout or stand in for branch lookup. */
-export async function assertSelectedRemoteBranchRules(
+async function settleSigningObservation(
   db: AppDb,
-  selected: PinnedExecutionRepository,
+  anchor: RemoteAnchor,
   branch: string,
-  provider: Pick<RuntimeGitProvider, "branchRules">,
-): Promise<void> {
-  const { required } = await observeSigningRule(provider, branch);
-  const effective =
-    required ??
-    (await readObservedSigningRule(db, selected.ref, selected.verifiedOwner.repositoryId, branch));
-  if (effective) throw new GitProviderError(signedCommitsBaseMessage(branch));
-}
-
-async function refresh(
-  db: AppDb,
-  ref: RemoteRef,
-  { forgeRepoId, anchor }: RemoteBranchTarget,
-  branch: string,
+  read: () => ReturnType<typeof observeSigningRule>,
+  options?: { branchIndependent?: true },
 ): Promise<boolean | null> {
+  assertRuntimeIoOutsideTransaction("ProviderOp");
+  const { projectId, remoteId, forgeRepoId } = anchor;
+  if (!projectId || !remoteId || !forgeRepoId) throw new CoverageChangedError();
   const [reservation] = await db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, ref.accountId);
-    await finishRemoteFence(tx, anchor);
+    await lockRemoteCoverage(tx, anchor.accountId);
+    await finishRemoteFence(tx, anchor, undefined, "read", options);
     return tx
       .insert(remoteBranchRules)
       .values({
-        projectId: ref.projectId,
-        remoteId: ref.remoteId,
+        projectId,
+        remoteId,
         forgeRepoId,
         branch,
         checkedAt: sql`date_trunc('milliseconds', clock_timestamp())`,
@@ -135,21 +124,20 @@ async function refresh(
   if (!reservation) throw new CoverageChangedError();
 
   // Provider I/O is outside the reservation and settlement transactions.
-  const provider = await createRemoteProvider(db, ref, anchor);
-  const { required, readError } = await observeSigningRule(provider, branch);
-  // An unreadable observation cannot clear an exact, previously confirmed requirement.
-  const effective = required ?? (reservation.requiresSignedCommits === true ? true : null);
+  const { required, readError } = await read();
+  // Unknown policy does not replace a definitive fact for this exact branch.
+  const effective = required ?? reservation.requiresSignedCommits;
 
   return db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, ref.accountId);
-    await finishRemoteFence(tx, anchor);
+    await lockRemoteCoverage(tx, anchor.accountId);
+    await finishRemoteFence(tx, anchor, undefined, "read", options);
     const [applied] = await tx
       .update(remoteBranchRules)
       .set({ requiresSignedCommits: effective, readError })
       .where(
         and(
-          eq(remoteBranchRules.projectId, ref.projectId),
-          eq(remoteBranchRules.remoteId, ref.remoteId),
+          eq(remoteBranchRules.projectId, projectId),
+          eq(remoteBranchRules.remoteId, remoteId),
           eq(remoteBranchRules.forgeRepoId, forgeRepoId),
           eq(remoteBranchRules.branch, branch),
           eq(remoteBranchRules.checkedAt, reservation.checkedAt),
@@ -159,6 +147,29 @@ async function refresh(
     // Only the owner of the current reservation can commit its response.
     if (!applied) throw new CoverageChangedError();
     return applied.required;
+  });
+}
+
+/** Signing evidence can block, but cannot authorize a checkout or stand in for branch lookup. */
+export async function assertSelectedRemoteBranchRules(
+  db: AppDb,
+  { anchor, provider }: SelectedBranchProvider,
+  branch: string,
+): Promise<void> {
+  const required = await settleSigningObservation(
+    db,
+    anchor,
+    branch,
+    () => observeSigningRule(provider, branch),
+    { branchIndependent: true },
+  );
+  if (required) throw new GitProviderError(signedCommitsBaseMessage(branch));
+}
+
+function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {
+  return settleSigningObservation(db, anchor, branch, async () => {
+    const provider = await createRemoteProvider(db, ref, anchor);
+    return observeSigningRule(provider, branch);
   });
 }
 

@@ -5243,14 +5243,14 @@ it("binds the selected branch provider to the repository ID and fences mutation 
     );
     const recipe = must(await readSelectedBaseProvisionIntent(db, row, selected), "frozen recipe");
     await reconnectWith(FALLBACK, [...REPOSITORY_BOUND_PROVISION_CAPABILITIES]);
-    const readOnly = await createSelectedBranchProvider(db, selected);
+    const { provider: readOnly } = await createSelectedBranchProvider(db, selected);
     await expect(readOnly.checkBranch("topic")).resolves.toEqual({ exists: true });
     expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[0]).toBe(FALLBACK);
     expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
       repoUrl,
       op: { type: "checkBranch", expectedRepositoryId: "19" },
     });
-    const git = await createSelectedBranchProvider(db, selected, recipe);
+    const { provider: git } = await createSelectedBranchProvider(db, selected, recipe);
     await reconnectWith(PIN, [REPOSITORY_BOUND_BRANCHES_CAPABILITY]);
     await db
       .update(projectGitRemotes)

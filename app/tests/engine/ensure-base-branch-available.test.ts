@@ -1,5 +1,11 @@
 import { and, eq } from "drizzle-orm";
-import { events, projectGitRemotes, remoteBranchRules, tasks } from "@/server/db/schema";
+import {
+  accountIntegrations,
+  events,
+  projectGitRemotes,
+  remoteBranchRules,
+  tasks,
+} from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
@@ -30,6 +36,8 @@ import { projects } from "@/server/db/schema";
  * this test never dispatches a provider operation.
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 
@@ -82,14 +90,6 @@ beforeEach(async () => {
     gitProvider: project.gitProvider,
   });
   await seedProjectGitToken(db, { accountId: project.accountId, projectId: project.id });
-  const remoteCredentials = await import("@/server/git/remote-credentials");
-  vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementation(() =>
-    Promise.resolve({
-      branchRules: mockRules,
-      checkBranch: mockCheckBranch,
-      pushBranch: mockPushBranch,
-    }),
-  );
   mockRules.mockReset();
   mockRules.mockResolvedValue({ requiresSignedCommits: null });
   mockCheckBranch.mockReset();
@@ -163,28 +163,102 @@ describe("ensureBaseBranchAvailable", () => {
 });
 
 describe("pinned base branch policy", () => {
-  const selected: PinnedExecutionRepository = {
-    kind: "pinned",
-    ref: { accountId: "account", projectId: "project", remoteId: "repository-b" },
-    remoteName: "secondary",
-    savedUrl: "https://github.com/o/b",
-    repoUrl: "https://github.com/o/b",
-    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "19" },
-    baseBranch: "topic",
-    remoteDefaultBranch: "renamed-default",
-    taskWitness: { id: "goal", codeTarget: null, deliveryCode: "required" },
-  };
-  const recipe = {
-    projectId: selected.ref.projectId,
-    repoUrl: selected.savedUrl,
-    branch: selected.baseBranch,
-    defaultBranch: "frozen-source",
+  let selected: PinnedExecutionRepository;
+  let siblingId: string;
+  let recipe: {
+    projectId: string;
+    repoUrl: string;
+    branch: string;
+    defaultBranch: string;
     bound: {
-      remoteId: selected.ref.remoteId,
-      repositoryOwner: selected.verifiedOwner,
-      intentEventId: "goal-grant-event",
-    },
+      remoteId: string;
+      repositoryOwner: PinnedExecutionRepository["verifiedOwner"];
+      intentEventId: string;
+    };
   };
+
+  beforeEach(async () => {
+    const [remote, sibling] = await db.transaction(async (tx) => {
+      const owner = {
+        accountId: project.accountId,
+        projectId: project.id,
+        state: "attached",
+        gitProvider: "github",
+        origin: "https://github.com",
+        defaultBranch: "main",
+      } as const;
+      const remote = await insertProjectRemote(tx, {
+        ...owner,
+        name: "target",
+        repoUrl: "https://github.com/o/b",
+        forgeRepoId: "19",
+      });
+      const sibling = await insertProjectRemote(tx, {
+        ...owner,
+        name: "sibling",
+        repoUrl: "https://github.com/o/elsewhere",
+        forgeRepoId: "20",
+      });
+      return [remote, sibling] as const;
+    });
+    siblingId = sibling.id;
+    await db.insert(accountIntegrations).values({
+      id: "test-branch-app",
+      accountId: project.accountId,
+      provider: "github_app",
+      externalId: "42",
+      displayName: "Branch App",
+      accessMode: "all_projects",
+      coverage: [{ repoId: "19", fullName: "o/b", key: "o/b" }],
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "all",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+        },
+      },
+    });
+    selected = {
+      kind: "pinned",
+      ref: { accountId: project.accountId, projectId: project.id, remoteId: remote.id },
+      remoteName: "secondary",
+      savedUrl: "https://github.com/o/b",
+      repoUrl: "https://github.com/o/b",
+      verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "19" },
+      baseBranch: "topic",
+      remoteDefaultBranch: "renamed-default",
+      taskWitness: { id: "goal", codeTarget: null, deliveryCode: "required" },
+    };
+    recipe = {
+      projectId: selected.ref.projectId,
+      repoUrl: selected.savedUrl,
+      branch: selected.baseBranch,
+      defaultBranch: "frozen-source",
+      bound: {
+        remoteId: selected.ref.remoteId,
+        repositoryOwner: selected.verifiedOwner,
+        intentEventId: "goal-grant-event",
+      },
+    };
+    const remoteCredentials = await import("@/server/git/remote-credentials");
+    vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementation(
+      async (db, { ref }) => ({
+        anchor: (await requireRemoteSelection(db, ref)).anchor,
+        provider: {
+          branchRules: mockRules,
+          checkBranch: mockCheckBranch,
+          pushBranch: mockPushBranch,
+        },
+      }),
+    );
+  });
 
   it("uses the requested branch's live rules; unknown is advisory and signing requirements block", async () => {
     mockCheckBranch.mockResolvedValue({ exists: false });
@@ -200,79 +274,95 @@ describe("pinned base branch policy", () => {
     expect(mockPushBranch).not.toHaveBeenCalled();
   });
 
-  it("uses only the exact cached signing requirement for provision and an amended base", async () => {
-    const [remote, sibling] = await db.transaction(async (tx) => {
-      const owner = {
-        accountId: project.accountId,
-        projectId: project.id,
-        state: "attached",
-        gitProvider: "github",
-        origin: "https://github.com",
-        defaultBranch: "main",
-      } as const;
-      const remote = await insertProjectRemote(tx, {
-        ...owner,
-        name: "target",
-        repoUrl: selected.savedUrl,
-        forgeRepoId: "19",
-      });
-      const sibling = await insertProjectRemote(tx, {
-        ...owner,
-        name: "sibling",
-        repoUrl: "https://github.com/o/elsewhere",
-        forgeRepoId: "20",
-      });
-      return [remote, sibling] as const;
-    });
-    const target = {
-      ...selected,
-      ref: { accountId: project.accountId, projectId: project.id, remoteId: remote.id },
-    };
-    const provision = {
-      ...recipe,
+  it("settles both signing facts on the exact branch and keeps them through unknown reads", async () => {
+    const branch = "release/v2";
+    const target = { ...selected, baseBranch: branch };
+    const provision = { ...recipe, branch };
+    await db.insert(remoteBranchRules).values({
       projectId: project.id,
-      bound: { ...recipe.bound, remoteId: remote.id },
-    };
-    await db.insert(remoteBranchRules).values(
-      (
-        [
-          [remote.id, "19"],
-          [sibling.id, "20"],
-        ] as const
-      ).map(([remoteId, forgeRepoId]) => ({
-        projectId: project.id,
-        remoteId,
-        forgeRepoId,
-        branch: "topic",
-        requiresSignedCommits: true,
-        checkedAt: new Date(),
-      })),
-    );
+      remoteId: siblingId,
+      forgeRepoId: "20",
+      branch,
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    const observations = () =>
+      db.select().from(remoteBranchRules).where(eq(remoteBranchRules.branch, branch));
+
+    expect(await observations()).toMatchObject([{ remoteId: siblingId }]);
+    mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(checkSelectedBaseBranch(db, target)).rejects.toThrow("requires signed commits");
     mockRules.mockRejectedValueOnce(new RuntimeRequiredError());
     await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).rejects.toThrow(
-      'Branch "topic" requires signed commits',
+      'Branch "release/v2" requires signed commits',
+    );
+    expect(await observations()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ remoteId: selected.ref.remoteId, requiresSignedCommits: true }),
+      ]),
     );
     expect(mockCheckBranch).not.toHaveBeenCalled();
-    expect(mockPushBranch).not.toHaveBeenCalled();
 
     mockCheckBranch.mockResolvedValue({ exists: true });
-    mockRules.mockRejectedValueOnce(
-      new GitProviderError("temporarily unavailable", 503, "transient"),
-    );
-    await expect(checkSelectedBaseBranch(db, target, { branch: "amended" })).resolves.toEqual({
+    mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
+    await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).resolves.toBeUndefined();
+    await expect(checkSelectedBaseBranch(db, selected, { branch })).resolves.toEqual({
       exists: true,
     });
-    expect(mockCheckBranch).toHaveBeenLastCalledWith("amended");
-    mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
-    await expect(checkSelectedBaseBranch(db, target)).resolves.toEqual({ exists: true });
-
-    await db
-      .update(remoteBranchRules)
-      .set({ forgeRepoId: "21" })
-      .where(eq(remoteBranchRules.remoteId, remote.id));
-    await expect(checkSelectedBaseBranch(db, target)).resolves.toEqual({ exists: true });
-    expect(mockCheckBranch.mock.calls).toEqual([["amended"], ["topic"], ["topic"]]);
+    expect(await observations()).toMatchObject(
+      expect.arrayContaining([
+        expect.objectContaining({ remoteId: siblingId, requiresSignedCommits: true }),
+        expect.objectContaining({
+          remoteId: selected.ref.remoteId,
+          forgeRepoId: "19",
+          requiresSignedCommits: false,
+        }),
+      ]),
+    );
+    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch]]);
     expect(mockPushBranch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale writable observation superseded by a newer reservation", async () => {
+    const started = Promise.withResolvers<boolean>();
+    const resumed = Promise.withResolvers<{ requiresSignedCommits: boolean }>();
+    mockRules
+      .mockImplementationOnce(() => {
+        started.resolve(true);
+        return resumed.promise;
+      })
+      .mockResolvedValueOnce({ requiresSignedCommits: true });
+    const stale = checkSelectedBaseBranch(db, selected);
+    const rejected = expect(stale).rejects.toThrow(CoverageChangedError);
+    try {
+      await started.promise;
+      await expect(checkSelectedBaseBranch(db, selected)).rejects.toThrow(
+        "requires signed commits",
+      );
+    } finally {
+      resumed.resolve({ requiresSignedCommits: false });
+      await rejected;
+    }
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      { branch: "topic", requiresSignedCommits: true },
+    ]);
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+  });
+
+  it("settles the explicit branch despite a concurrent remote default change", async () => {
+    mockCheckBranch.mockResolvedValue({ exists: true });
+    mockRules.mockImplementationOnce(async () => {
+      await db
+        .update(projectGitRemotes)
+        .set({ defaultBranch: "new-default" })
+        .where(eq(projectGitRemotes.id, selected.ref.remoteId));
+      return { requiresSignedCommits: false };
+    });
+    await expect(checkSelectedBaseBranch(db, selected)).resolves.toEqual({ exists: true });
+    expect(mockCheckBranch).toHaveBeenCalledExactlyOnceWith("topic");
+    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+      { branch: "topic", requiresSignedCommits: false },
+    ]);
   });
 
   it("does not treat a repository-binding or credential refusal as unknown signing rules", async () => {
