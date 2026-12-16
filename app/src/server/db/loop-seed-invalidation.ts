@@ -1,3 +1,6 @@
+import { GITHUB_APP_CAPABILITY_TTL_MS } from "@/server/git/github-app/capabilities";
+import { SECRET_NAMES } from "@/server/kbs/secret-names";
+
 /** Only these installation values participate in a target's seed outcome. */
 export const LOOP_SEED_INSTALLATION_INPUTS = {
   github_app: {
@@ -105,24 +108,35 @@ RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
   SELECT array_to_json(ARRAY['forge-repository-default-v1', logical_key, origin, repository_id])::text;
 $$;
 
--- The legacy ID uses milliseconds to find the migrated integration. This is
--- an invalidation hint only; the publisher still verifies the exact account slot.
-CREATE OR REPLACE FUNCTION unc_forge_seed_matches_integration(r project_git_remotes, i jsonb)
+-- Coverage is an invalidation hint, not an authority check. A competing
+-- credential can change the winner even when its key isn't saved on the remote.
+CREATE OR REPLACE FUNCTION unc_forge_seed_coverage(r project_git_remotes, i jsonb)
+RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT jsonb_agg(DISTINCT value - 'verifiedAt' ORDER BY value - 'verifiedAt')
+  FROM (SELECT regexp_replace(regexp_replace(lower(r.repo_url), '^https?://[^/]+/', ''), '(\.git)?/*$', '')
+    AS repository_path) path
+  CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(i->'coverage') = 'array'
+    THEN i->'coverage' ELSE '[]'::jsonb END)
+  WHERE i->>'account_id' = r.account_id AND CASE i->>'provider'
+    WHEN 'github_app' THEN r.git_provider = 'github' AND r.origin = 'https://github.com'
+      AND value->>'repoId' = r.forge_repo_id AND value->>'key' = path.repository_path
+      AND lower(value->>'fullName') = path.repository_path
+    WHEN 'gitlab_bot' THEN r.git_provider = 'gitlab' AND i#>>'{config,host}' = split_part(r.origin, '://', 2)
+      AND jsonb_typeof(value->'accessLevel') = 'number' AND value->'accessLevel' >= '30'::jsonb
+      AND ((value->>'kind' = 'project' AND value->>'path' = path.repository_path
+        AND value->>'projectId' = r.forge_repo_id)
+        OR (value->>'kind' = 'group' AND starts_with(path.repository_path, (value->>'path') || '/')))
+    WHEN 'git_pat' THEN i#>>'{config,provider}' = r.git_provider AND i#>>'{config,origin}' = r.origin
+      AND value->>'forgeRepoId' = r.forge_repo_id AND value->>'repoUrlKey' = r.repo_url_key
+    ELSE false END;
+$$;
+
+CREATE OR REPLACE FUNCTION unc_forge_seed_project_granted(r project_git_remotes, i jsonb)
 RETURNS boolean LANGUAGE sql STABLE AS $$
-  SELECT i->>'account_id' = r.account_id AND (
-    r.forge_automation->>'connectionKey' = (i->>'provider') || ':' || (i->>'id')
-    OR (
-      i->>'provider' = 'git_pat'
-      AND r.forge_automation->>'connectionKey' = 'pat:' || r.project_id
-      AND r.id = encode(sha256(convert_to(array_to_json(
-        ARRAY['legacy-origin-v1', r.account_id, r.project_id])::text, 'UTF8')), 'hex')
-      AND i#>>'{config,verifiedSecret,id}' IS NOT NULL
-      AND i#>>'{config,verifiedSecret,updatedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{15}Z$'
-      AND i->>'id' = encode(sha256(convert_to(array_to_json(
-        ARRAY['legacy-pat-v1', r.account_id, r.project_id, r.id,
-          i#>>'{config,verifiedSecret,id}',
-          left(i#>>'{config,verifiedSecret,updatedAt}', 23) || 'Z'])::text, 'UTF8')), 'hex')
-    )
+  SELECT i->>'access_mode' = 'all_projects' OR EXISTS (
+    SELECT 1 FROM account_integration_projects g
+    WHERE g.account_id = r.account_id AND g.project_id = r.project_id
+      AND g.account_integration_id = i->>'id'
   );
 $$;
 
@@ -134,7 +148,8 @@ CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seeds(scope jsonb) RETURNS void
     SELECT r.forge_automation->>'connectionKey' AS logical_key,
       unc_forge_seed_storage_key(r.forge_automation->>'connectionKey', r.id) AS storage_key
   ) k
-  WHERE r.state = 'attached'
+  WHERE current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
+    AND r.state = 'attached'
     AND r.forge_automation->>'provider' = r.git_provider
     AND r.forge_automation->>'repositoryId' = r.forge_repo_id
     AND r.forge_automation->>'host' = split_part(r.origin, '://', 2)
@@ -143,8 +158,9 @@ CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seeds(scope jsonb) RETURNS void
     AND (NOT scope ? 'accountId' OR scope->>'accountId' = r.account_id)
     AND (NOT scope ? 'projectId' OR scope->>'projectId' = r.project_id)
     AND (NOT scope ? 'provider' OR scope->>'provider' = r.git_provider)
-    AND (NOT scope ? 'connectionKey' OR scope->>'connectionKey' = k.logical_key
-      OR scope->>'connectionKey' = unc_forge_repository_default_key(k.logical_key, r.origin, r.forge_repo_id))
+    AND (NOT scope ? 'connectionKey' OR scope->>'connectionKey' = k.logical_key)
+    AND (NOT scope ? 'defaultKey'
+      OR scope->>'defaultKey' = unc_forge_repository_default_key(k.logical_key, r.origin, r.forge_repo_id))
     AND (NOT scope ? 'repositoryHost' OR scope->>'repositoryHost' = split_part(r.origin, '://', 2))
     AND (NOT scope ? 'repositoryId' OR scope->>'repositoryId' = r.forge_repo_id)
     AND (NOT scope ? 'workflowId' OR scope->>'workflowId' IN
@@ -154,7 +170,11 @@ CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seeds(scope jsonb) RETURNS void
     AND (NOT scope ? 'installationId' OR EXISTS (
       SELECT 1 FROM account_integrations i
       WHERE i.account_id = r.account_id AND i.id = scope->>'installationId'
-        AND unc_forge_seed_matches_integration(r, to_jsonb(i))
+        AND unc_forge_seed_coverage(r, to_jsonb(i)) IS NOT NULL
+        AND (NOT scope ? 'installationProvider' OR i.provider::text = scope->>'installationProvider')
+        -- Grant removal sees the OLD grant identity, not a row still in the table.
+        AND (CASE WHEN scope->>'grantChanged' = 'true' THEN i.access_mode <> 'all_projects'
+          ELSE unc_forge_seed_project_granted(r, to_jsonb(i)) END)
     ))
     AND jsonb_build_array(r.project_id, r.git_provider, k.storage_key)::text
       <> coalesce(current_setting('unc.loop_seed_target', true), '')
@@ -163,49 +183,57 @@ $$;
 
 CREATE OR REPLACE FUNCTION unc_forge_remote_seed_installation_semantics(r project_git_remotes, i jsonb)
 RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT CASE WHEN unc_forge_seed_matches_integration(r, i) THEN
-    jsonb_build_array(
-      i->'id', i->'access_mode', i->>'disabled_at' IS NOT NULL,
+  SELECT CASE WHEN matched.coverage IS NOT NULL AND unc_forge_seed_project_granted(r, i)
+    THEN jsonb_build_array(
+      i->'id', i->'provider', i->'external_id', i->>'disabled_at' IS NOT NULL,
       i->>'teardown_pending_at' IS NOT NULL, i->>'health_error' IS NOT NULL,
+      matched.coverage,
       CASE i->>'provider'
-        WHEN 'git_pat' THEN jsonb_build_array(
-          i#>'{config,provider}', i#>'{config,origin}', i#>'{config,expiresAt}',
-          i#>'{config,verifiedSecret}', (
-            SELECT coalesce(jsonb_agg(DISTINCT value - 'verifiedAt' ORDER BY value - 'verifiedAt'), '[]'::jsonb)
-            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(i->'coverage') = 'array'
-              THEN i->'coverage' ELSE '[]'::jsonb END)
-            WHERE value->>'forgeRepoId' = r.forge_repo_id
-          ))
+        WHEN 'git_pat' THEN jsonb_build_array(i#>'{config,expiresAt}', i#>'{config,verifiedSecret}')
         WHEN 'gitlab_bot' THEN jsonb_build_array(
-          unc_loop_seed_installation_semantics('gitlab_bot', i, r.forge_repo_id, r.repo_url),
-          i#>'{config,writeEvidence}', (
-            SELECT coalesce(jsonb_agg(DISTINCT value ORDER BY value), '[]'::jsonb)
-            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(i->'coverage') = 'array'
-              THEN i->'coverage' ELSE '[]'::jsonb END)
-            WHERE (value->>'kind' = 'project' AND value->>'path' = path.repository_path)
-              OR (value->>'kind' = 'group' AND starts_with(path.repository_path, (value->>'path') || '/'))
-          ))
-        ELSE unc_loop_seed_installation_semantics(i->>'provider', i, r.forge_repo_id, r.repo_url)
+          i#>'{config,botUserId}', i#>'{config,tokenExpiresAt}', i#>'{config,writeEvidence}')
+        WHEN 'github_app' THEN jsonb_build_array(
+          unc_loop_seed_installation_semantics('github_app',
+            jsonb_set(i, '{coverage}', matched.coverage), r.forge_repo_id, r.repo_url),
+          i#>'{config,capabilities,permissions,workflows}',
+          CASE WHEN pg_input_is_valid(checked_at.value, 'timestamptz')
+            THEN statement_timestamp() - checked_at.value::timestamptz BETWEEN interval '0 seconds'
+              AND ${GITHUB_APP_CAPABILITY_TTL_MS} * interval '1 millisecond'
+            ELSE false END)
       END
     ) END
-  FROM (SELECT regexp_replace(regexp_replace(lower(r.repo_url), '^https?://[^/]+/', ''), '(\.git)?/*$', '')
-    AS repository_path) path;
+  FROM (SELECT unc_forge_seed_coverage(r, i) AS coverage) matched,
+    (SELECT coalesce(i#>>'{config,capabilities,permissionsCheckedAt}',
+      i#>>'{config,capabilities,checkedAt}') AS value) checked_at;
 $$;
+
+CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seed_installation(before_row jsonb, after_row jsonb) RETURNS void AS $$
+DECLARE target record;
+BEGIN
+  IF current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
+    AND ('github_app' IN (before_row->>'provider', after_row->>'provider')
+      OR 'gitlab_bot' IN (before_row->>'provider', after_row->>'provider')
+      OR 'git_pat' IN (before_row->>'provider', after_row->>'provider')) THEN
+    FOR target IN
+      SELECT r.id
+      FROM project_git_remotes r
+      WHERE r.account_id IN (before_row->>'account_id', after_row->>'account_id')
+        AND r.state = 'attached' AND r.forge_automation IS NOT NULL
+        AND unc_forge_remote_seed_installation_semantics(r, before_row)
+          IS DISTINCT FROM unc_forge_remote_seed_installation_semantics(r, after_row)
+    LOOP
+      PERFORM unc_dirty_remote_loop_seeds(jsonb_build_object('remoteId', target.id));
+    END LOOP;
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION unc_dirty_loop_seed_installation(before_row jsonb, after_row jsonb) RETURNS void AS $$
 DECLARE target record;
 BEGIN
-  -- Only activated remotes on this credential and with changed repository semantics get work.
-  FOR target IN
-    SELECT r.id
-    FROM project_git_remotes r
-    WHERE r.account_id IN (before_row->>'account_id', after_row->>'account_id')
-      AND r.state = 'attached' AND r.forge_automation IS NOT NULL
-      AND unc_forge_remote_seed_installation_semantics(r, before_row)
-        IS DISTINCT FROM unc_forge_remote_seed_installation_semantics(r, after_row)
-  LOOP
-    PERFORM unc_dirty_remote_loop_seeds(jsonb_build_object('remoteId', target.id));
-  END LOOP;
+  IF after_row IS NOT NULL THEN
+    PERFORM unc_dirty_remote_loop_seed_installation(before_row, after_row);
+  END IF;
   -- Normalize the entire installation once: unchanged refreshes never visit targets.
   IF before_row->>'provider' IS NOT DISTINCT FROM after_row->>'provider'
     AND unc_loop_seed_installation_semantics(after_row->>'provider', before_row, NULL, NULL)
@@ -296,6 +324,11 @@ BEGIN
   END IF;
   IF NOT changed THEN RETURN NULL; END IF;
   IF TG_TABLE_NAME = 'account_integrations' THEN
+    IF TG_WHEN = 'BEFORE' THEN
+      -- Read the project allowlist before DELETE cascades it away.
+      PERFORM unc_dirty_remote_loop_seed_installation(before_row, NULL);
+      RETURN OLD;
+    END IF;
     PERFORM unc_dirty_loop_seed_installation(before_row, after_row);
     RETURN NULL;
   END IF;
@@ -308,18 +341,33 @@ BEGIN
         scope := jsonb_build_object('projectId', input_row->>'id', 'provider',
           coalesce(input_row->'forge_automation'->>'provider', input_row->>'git_provider'), 'seedLane', 'scalar');
       WHEN 'project_integrations', 'account_integration_projects' THEN
-        scope := jsonb_build_object('projectId', input_row->>'project_id', 'installationId', input_row->>'account_integration_id');
-      WHEN 'slack_installation_secrets' THEN scope := jsonb_build_object('installationId', input_row->>'account_integration_id');
+        scope := jsonb_build_object('projectId', input_row->>'project_id',
+          'installationId', input_row->>'account_integration_id', 'seedLane', 'scalar');
+        IF TG_TABLE_NAME = 'account_integration_projects' THEN
+          PERFORM unc_dirty_remote_loop_seeds(scope || jsonb_build_object(
+            'accountId', input_row->>'account_id', 'grantChanged', true));
+        END IF;
+      WHEN 'slack_installation_secrets' THEN
+        scope := jsonb_build_object('installationId', input_row->>'account_integration_id', 'seedLane', 'scalar');
       WHEN 'integration_connection_defaults' THEN
-        scope := jsonb_build_object('accountId', input_row->>'account_id', 'provider', input_row->>'provider', 'connectionKey', input_row->>'connection_key');
+        scope := jsonb_build_object('accountId', input_row->>'account_id', 'provider', input_row->>'provider');
+        PERFORM unc_dirty_remote_loop_seeds(scope || jsonb_build_object('defaultKey', input_row->>'connection_key'));
+        scope := scope || jsonb_build_object('connectionKey', input_row->>'connection_key', 'seedLane', 'scalar');
       WHEN 'workflows' THEN scope := jsonb_build_object('workflowId', input_row->>'id');
       WHEN 'runtimes' THEN scope := jsonb_build_object('runtimeId', input_row->>'id');
       WHEN 'members' THEN scope := jsonb_build_object('accountId', input_row->>'organization_id', 'userId', input_row->>'user_id');
       WHEN 'secrets' THEN
         IF input_row->>'scope' = 'project' AND input_row->>'name' = 'git_token' THEN
-          scope := jsonb_build_object('projectId', input_row->>'scope_id', 'connectionKey', 'pat:' || (input_row->>'scope_id'));
+          scope := jsonb_build_object('projectId', input_row->>'scope_id',
+            'connectionKey', 'pat:' || (input_row->>'scope_id'), 'seedLane', 'scalar');
         ELSIF input_row->>'scope' = 'account' THEN
-          scope := jsonb_build_object('installationId', input_row->>'scope_id');
+          scope := jsonb_build_object('installationId', input_row->>'scope_id', 'seedLane', 'scalar');
+          IF input_row->>'bind_purpose' = 'git-token' AND input_row->>'bind_label' = ''
+            AND input_row->>'name' IN ('${SECRET_NAMES.gitPatToken}', '${SECRET_NAMES.gitlabBotToken}') THEN
+            PERFORM unc_dirty_remote_loop_seeds(scope || jsonb_build_object(
+              'accountId', input_row->>'account_id', 'installationProvider',
+              CASE input_row->>'name' WHEN '${SECRET_NAMES.gitPatToken}' THEN 'git_pat' ELSE 'gitlab_bot' END));
+          END IF;
         ELSE CONTINUE; END IF;
       WHEN 'project_subscriptions' THEN
         scope := jsonb_build_object('projectId', input_row->>'project_id', 'provider', input_row->>'provider',
@@ -340,6 +388,10 @@ BEGIN
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS unc_loop_seed_installation_deleting ON account_integrations;
+CREATE TRIGGER unc_loop_seed_installation_deleting BEFORE DELETE ON account_integrations
+FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed();
 ` +
   [
     [
@@ -349,13 +401,13 @@ $$ LANGUAGE plpgsql;
     ["projects", "repo_url,git_provider,forge_repo_id,forge_automation"],
     [
       "account_integrations",
-      "account_id,provider,external_id,config,coverage,access_mode,disabled_at,health_error,teardown_pending_at",
+      "id,account_id,provider,external_id,config,coverage,access_mode,disabled_at,health_error,teardown_pending_at",
     ],
     [
       "project_integrations",
       "account_integration_id,project_id,runtime_id,workflow_id,created_by,disabled_at",
     ],
-    ["account_integration_projects", "account_integration_id,project_id"],
+    ["account_integration_projects", "account_id,account_integration_id,project_id"],
     [
       "slack_installation_secrets",
       "bot_token_fingerprint,signing_secret_ciphertext,bot_user_id,default_project_id",
@@ -367,7 +419,10 @@ $$ LANGUAGE plpgsql;
     ],
     ["runtimes", "name,account_id,assignee_user_id"],
     ["members", "organization_id,user_id,role"],
-    ["secrets", "scope,scope_id,name,kid,ciphertext,updated_at"],
+    [
+      "secrets",
+      "id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label,updated_at",
+    ],
     [
       "project_loops",
       "name,enabled,priority,system_key,seed_version,seed_definition_hash,seed_enabled_override,deleted_at,current_revision_id",
@@ -378,7 +433,7 @@ $$ LANGUAGE plpgsql;
     ],
     [
       "project_subscriptions",
-      "project_id,provider,connection_key,authority_config,event_types,filter,conditions,enabled,deleted_at",
+      "loop_id,project_id,provider,connection_key,authority_kind,authority_config,event_types,subtype,filter,routing_key,conditions,enabled",
     ],
   ]
     .map(
