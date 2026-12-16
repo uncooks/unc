@@ -409,6 +409,7 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
             detail={artifactDetail}
             tier={artifactTier}
             testId="transcript-historical-branch"
+            data={{ "data-event-id": ev.id }}
           />
         );
       }
@@ -776,7 +777,7 @@ function HistoricalBranchTranscriptRow({
       tier="outcome"
       onClick={branch.open ?? undefined}
       testId="transcript-historical-branch"
-      data={branch.pending ? { "aria-busy": "true" } : undefined}
+      data={{ "data-event-id": eventId, "aria-busy": branch.pending ? "true" : undefined }}
     />
   );
 }

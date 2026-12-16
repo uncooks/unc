@@ -1,0 +1,808 @@
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Locator,
+  type Page,
+  type Route,
+  type WebSocketRoute,
+} from "@playwright/test";
+import superjson from "superjson";
+import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
+import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
+import { waitForDurableTask } from "./helpers/cache-first";
+import { loginViaApi, signInThroughForm } from "./helpers/login";
+import { sealForAccount } from "./helpers/sealed-secrets";
+import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { suppressToastPointerEvents } from "./helpers/toasts";
+import { createTrpcClient } from "./helpers/trpc-client";
+
+/**
+ * Historical branch rows open only after a fresh server check of the
+ * repository the branch was pushed to.
+ *
+ * Evidence sources, named in every test title:
+ * - [real router]: the browser's own request reaches
+ *   `task.resolveHistoricalBranchLink`, which answers from the database. This
+ *   lane has no forge proof, so the real router always denies here.
+ * - [simulated reply]: the same request is held by `page.route` and the test
+ *   fulfills it. It stands in for a verified forge proof; the destination is a
+ *   stand-in forge host served by `context.route`.
+ * - [simulated close] / [simulated access signal]: a socket close or a
+ *   `projectListChanged` publish with no real access change behind it.
+ *
+ * Repository evidence (task pinned to remote A, a succeeded push request with
+ * its `branch-pushed` artifact, and the transcript event in its v35, SSH or
+ * legacy shape) and the repository transitions come from the e2e-only
+ * `e2e.historicalBranchFixture`. Each test owns its project and task.
+ */
+
+const BRANCH = "fix/retry+metrics";
+const A = { repoUrl: "https://github.com/acme/api", forgeRepoId: "101" };
+const SIBLING = { repoUrl: "https://github.com/acme/api-next", forgeRepoId: "202" };
+/** What a stored v35 event carries: A's branch link as it was at push time. */
+const STALE_URL = "https://github.com/acme/api/tree/fix/retry%2Bmetrics";
+const FORGE = "https://forge.e2e.test";
+const VERIFIED_URL = `${FORGE}/acme/api/tree/fix/retry%2Bmetrics`;
+const RESOLVER = "task.resolveHistoricalBranchLink";
+const DENIED = "Couldn't verify this branch";
+const MOBILE = { width: 390, height: 844 };
+
+type Client = ReturnType<typeof createTrpcClient>;
+type PushEvent = "none" | "v35" | "ssh" | "legacy";
+interface Seed {
+  email: string;
+  password: string;
+  organizationId: string;
+}
+
+function baseURL(): string {
+  const base = test.info().project.use.baseURL;
+  if (!base) throw new Error("Playwright baseURL is not set");
+  return base;
+}
+
+function uniqueSuffix(): string {
+  return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
+}
+
+async function seedUser(request: Parameters<typeof seedAuthUserAndOrg>[0], label: string) {
+  const unique = `${label}${uniqueSuffix()}`;
+  return seedAuthUserAndOrg(request, {
+    email: `pw-histbranch-${unique}@example.com`,
+    password: "password12345",
+    handle: `pwhistbranch-${unique}`,
+    organizationHandle: `histbranch-org-${unique}`,
+  });
+}
+
+interface Scenario {
+  client: Client;
+  projectId: string;
+  workflowId: string;
+  taskId: string;
+  remoteId: string;
+  runtime: FakeRuntime;
+  push: (event: PushEvent, shaChar: string) => Promise<{ artifactId: string; eventId: string }>;
+  fixture: Client["e2e"]["historicalBranchFixture"]["mutate"];
+}
+
+/** A fresh project and task, pinned to A, with a working coordinator. */
+async function scenario(page: Page, seed: Seed): Promise<Scenario> {
+  await loginViaApi(page, seed);
+  const origin = baseURL();
+  const cookieHeader = (await page.context().cookies())
+    .map((cookie) => `${cookie.name}=${cookie.value}`)
+    .join("; ");
+  const client = createTrpcClient(origin, cookieHeader);
+  const unique = uniqueSuffix();
+  const project = await client.project.createForAccount.mutate({
+    accountId: seed.organizationId,
+    slug: `histbranch-${unique}`,
+    repoUrl: "https://github.com/torvalds/linux",
+    defaultBranch: "master",
+    gitProvider: "github",
+    gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+  });
+  if (!project) throw new Error("Failed to create project");
+  const role = await client.role.create.mutate({
+    projectId: project.id,
+    name: "Coordinator",
+    description: "Task coordinator",
+    systemPrompt: "You coordinate tasks",
+    agent: { type: "claude", model: "claude" },
+  });
+  if (!role) throw new Error("Failed to create coordinator role");
+  const workflow = await client.workflow.create.mutate({
+    projectId: project.id,
+    name: "Default",
+    coordinatorRoleId: role.id,
+    roleIds: [],
+  });
+  if (!workflow) throw new Error("Failed to create workflow");
+  const task = await client.task.create.mutate({
+    projectId: project.id,
+    workflowId: workflow.id,
+    slug: `task-histbranch-${unique}`,
+    title: "Historical branch links",
+    content: "Pushed branches from this task's history.",
+    requirePlanApproval: false,
+  });
+  await client.e2e.setTaskStatePreset.mutate({
+    projectId: project.id,
+    taskId: task.id,
+    preset: "executing",
+  });
+  const runtime = await connectFakeRuntime(client, origin, { ackCommands: true });
+  const incarnation = crypto.randomUUID();
+  const agent = await client.e2e.injectAgent.mutate({
+    projectId: project.id,
+    taskId: task.id,
+    roleId: role.id,
+    wireName: "coordinator",
+    state: "working",
+    runtimeId: runtime.runtimeId,
+    pid: 4242,
+    turnIncarnationId: incarnation,
+    seedLifecycle: true,
+  });
+  runtime.rememberAgentIdentity(String(agent.agentId), {
+    executionGeneration: 0,
+    spawnIncarnationId: incarnation,
+    turnEpoch: 0,
+  });
+  const fixture = (input: Parameters<Scenario["fixture"]>[0]) =>
+    client.e2e.historicalBranchFixture.mutate(input);
+  const pinned = await fixture({
+    kind: "pin",
+    projectId: project.id,
+    taskId: task.id,
+    repoUrl: A.repoUrl,
+    gitProvider: "github",
+    forgeRepoId: A.forgeRepoId,
+  });
+  const remoteId = "remoteId" in pinned ? pinned.remoteId : undefined;
+  if (!remoteId) throw new Error("pin returned no remote");
+  return {
+    client,
+    projectId: project.id,
+    workflowId: workflow.id,
+    taskId: task.id,
+    remoteId,
+    runtime,
+    fixture,
+    push: async (event, shaChar) => {
+      const pushed = await fixture({
+        kind: "push",
+        projectId: project.id,
+        taskId: task.id,
+        branch: BRANCH,
+        sha: shaChar.repeat(40),
+        origin: event === "ssh" ? "ssh" : "manual",
+        event,
+      });
+      const artifactId = "artifactId" in pushed ? pushed.artifactId : undefined;
+      if (!artifactId) throw new Error("push returned no artifact");
+      return { artifactId, eventId: ("eventId" in pushed ? pushed.eventId : null) ?? "" };
+    },
+  };
+}
+
+/** Every request to the resolver, as the browser sent it. */
+function captureResolver(page: Page) {
+  const calls: { path: string; batched: boolean; method: string; body: object | null }[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith("/api/trpc/")) return;
+    const path = decodeURIComponent(url.pathname.slice("/api/trpc/".length));
+    if (!path.split(",").includes(RESOLVER)) return;
+    calls.push({
+      path,
+      batched: url.searchParams.has("batch"),
+      method: request.method(),
+      body: request.postDataJSON() as object | null,
+    });
+  });
+  return calls;
+}
+
+/** The stand-in forge, plus any request toward A's real host (there must be none). */
+async function forgeRoutes(context: BrowserContext) {
+  const hits: { url: string; referer: string | undefined }[] = [];
+  const stale: string[] = [];
+  await context.route(`${FORGE}/**`, async (route) => {
+    hits.push({ url: route.request().url(), referer: route.request().headers().referer });
+    await route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><title>forge</title><p>branch</p>",
+    });
+  });
+  await context.route("https://github.com/**", async (route) => {
+    stale.push(route.request().url());
+    await route.abort();
+  });
+  return { hits, stale };
+}
+
+/** [simulated reply] Holds every resolver request until the test answers it. */
+async function holdResolver(page: Page) {
+  const held: Route[] = [];
+  let taken = 0;
+  await page.route(`**/api/trpc/${RESOLVER}**`, (route) => {
+    held.push(route);
+  });
+  return {
+    held,
+    next: async (): Promise<Route> => {
+      await expect.poll(() => held.length, { timeout: 15_000 }).toBeGreaterThan(taken);
+      const route = held[taken];
+      taken += 1;
+      if (!route) throw new Error("no held resolver request");
+      return route;
+    },
+    answer: (route: Route, url: string) =>
+      route
+        .fulfill({ json: { result: { data: superjson.serialize(url) } } })
+        .catch(() => undefined),
+    refuse: (route: Route) =>
+      route
+        .fulfill({
+          status: 403,
+          json: {
+            error: superjson.serialize({
+              message: "Access withdrawn",
+              code: -32003,
+              data: { code: "FORBIDDEN", httpStatus: 403, path: RESOLVER },
+            }),
+          },
+        })
+        .catch(() => undefined),
+  };
+}
+
+/** Pages the app opened: each reserved branch tab. */
+function trackTabs(context: BrowserContext) {
+  const tabs: Page[] = [];
+  context.on("page", (tab) => {
+    tabs.push(tab);
+  });
+  return tabs;
+}
+
+async function openTask(page: Page, taskId: string, mobile: boolean) {
+  await page.goto(`${baseURL()}/api/go/task/${taskId}`);
+  await suppressToastPointerEvents(page);
+  if (mobile) await expect(page.getByRole("button", { name: "Open task panel" })).toBeVisible();
+}
+
+const sidebarBranch = (page: Page) => page.getByTestId("sidebar-historical-branch");
+const transcriptBranch = (page: Page, eventId: string) =>
+  page.locator(`[data-testid="transcript-historical-branch"][data-event-id="${eventId}"]`);
+
+async function showSidebar(page: Page, mobile: boolean) {
+  if (mobile) await page.getByRole("button", { name: "Open task panel", exact: true }).click();
+  await expect(sidebarBranch(page)).toBeVisible();
+}
+
+async function activate(row: Locator, mobile: boolean) {
+  if (mobile) await row.tap();
+  else await row.click();
+}
+
+/** No branch anchor anywhere, and no stored branch URL left in the document. */
+async function expectNoBranchLink(page: Page) {
+  await expect(page.locator('a[href*="/tree/"]')).toHaveCount(0);
+  expect(await page.content()).not.toContain(STALE_URL);
+}
+
+/** Click, see the reserved tab, then the real router's denial close it. */
+async function expectDenied(
+  page: Page,
+  tabs: Page[],
+  open: () => Promise<void>,
+  calls: ReturnType<typeof captureResolver>,
+) {
+  const before = { tabs: tabs.length, calls: calls.length };
+  await open();
+  await expect.poll(() => calls.length).toBe(before.calls + 1);
+  await expect.poll(() => tabs.length).toBe(before.tabs + 1);
+  const tab = tabs[before.tabs];
+  await expect.poll(() => tab?.isClosed()).toBe(true);
+  await expect(page.getByText(DENIED).first()).toBeVisible();
+  const call = calls[before.calls];
+  expect(call?.method).toBe("POST");
+  expect(call?.batched).toBe(false);
+  expect(call?.path).toBe(RESOLVER);
+}
+
+/** [simulated reply] Click, hold the reply, release a verified URL, land once on the forge. */
+async function expectVerifiedOpen(
+  page: Page,
+  hold: Awaited<ReturnType<typeof holdResolver>>,
+  forge: Awaited<ReturnType<typeof forgeRoutes>>,
+  row: Locator,
+  input: object,
+  mobile: boolean,
+) {
+  const hitsBefore = forge.hits.length;
+  const opened = page.context().waitForEvent("page");
+  await activate(row, mobile);
+  const tab = await opened;
+  const route = await hold.next();
+  expect(route.request().method()).toBe("POST");
+  expect(new URL(route.request().url()).pathname).toBe(`/api/trpc/${RESOLVER}`);
+  expect(route.request().postDataJSON()).toEqual(superjson.serialize(input));
+  // The reply is still out: the row is busy and the tab is the blank reserve.
+  await expect(row).toHaveAttribute("aria-busy", "true");
+  expect(tab.url()).toBe("about:blank");
+  expect(forge.hits).toHaveLength(hitsBefore);
+  await hold.answer(route, VERIFIED_URL);
+  await tab.waitForURL(VERIFIED_URL);
+  await expect(row).not.toHaveAttribute("aria-busy", "true");
+  expect(forge.hits.slice(hitsBefore)).toEqual([{ url: VERIFIED_URL, referer: undefined }]);
+  expect(await tab.evaluate(() => [window.opener === null, document.referrer])).toEqual([true, ""]);
+  await tab.close();
+}
+
+/** Held reply → `invalidate` → reserved tab closed, reply dropped, no toast. */
+async function expectHeldReplyDropped(
+  page: Page,
+  hold: Awaited<ReturnType<typeof holdResolver>>,
+  forge: Awaited<ReturnType<typeof forgeRoutes>>,
+  row: Locator,
+  invalidate: () => Promise<void>,
+) {
+  const opened = page.context().waitForEvent("page");
+  await row.click();
+  const tab = await opened;
+  const route = await hold.next();
+  await invalidate();
+  await expect.poll(() => tab.isClosed()).toBe(true);
+  await hold.answer(route, VERIFIED_URL);
+  expect(forge.hits).toEqual([]);
+  await expect(page.getByText(DENIED)).toHaveCount(0);
+}
+
+for (const mobile of [false, true]) {
+  test.describe(`historical branch links — ${mobile ? "mobile" : "desktop"}`, () => {
+    if (mobile) test.use({ viewport: MOBILE, isMobile: true, hasTouch: true });
+    let seed: Seed;
+    test.beforeAll(async ({ request }) => {
+      seed = await seedUser(request, mobile ? "m" : "d");
+    });
+
+    test("[simulated reply] a delayed verified reply opens the sidebar, stored v35 and live SSH rows exactly once each", async ({
+      page,
+    }) => {
+      const s = await scenario(page, seed);
+      // The project has moved on: a sibling is the default and the current
+      // repository, while the task stays pinned to A.
+      await s.fixture({ kind: "sibling-default", projectId: s.projectId, ...SIBLING });
+      await s.fixture({ kind: "scalar", projectId: s.projectId, ...SIBLING });
+      const sidebar = await s.push("none", "a");
+      const v35 = await s.push("v35", "b");
+      const forge = await forgeRoutes(page.context());
+      const hold = await holdResolver(page);
+      await openTask(page, s.taskId, mobile);
+      await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
+      // Caught up: an SSH push now arrives live.
+      const ssh = await s.push("ssh", "c");
+      await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
+      expect(hold.held).toHaveLength(0);
+      await expectNoBranchLink(page);
+
+      await expectVerifiedOpen(
+        page,
+        hold,
+        forge,
+        transcriptBranch(page, v35.eventId),
+        { taskId: s.taskId, eventId: v35.eventId },
+        mobile,
+      );
+      await expectVerifiedOpen(
+        page,
+        hold,
+        forge,
+        transcriptBranch(page, ssh.eventId),
+        { taskId: s.taskId, eventId: ssh.eventId },
+        mobile,
+      );
+      await showSidebar(page, mobile);
+      // The sidebar shows the newest pushed branch.
+      await expectVerifiedOpen(
+        page,
+        hold,
+        forge,
+        sidebarBranch(page),
+        { taskId: s.taskId, artifactId: ssh.artifactId },
+        mobile,
+      );
+      expect(sidebar.artifactId).not.toBe(ssh.artifactId);
+      expect(forge.hits).toHaveLength(3);
+      expect(forge.stale).toEqual([]);
+      await expectNoBranchLink(page);
+      await page.screenshot({
+        path: test.info().outputPath(`verified-${mobile ? "mobile" : "desktop"}.png`),
+      });
+      await s.runtime.close();
+    });
+
+    test("[real router] after A is replaced at the same path, sidebar, v35 and SSH rows stay readable and every open is denied", async ({
+      page,
+    }) => {
+      const s = await scenario(page, seed);
+      await s.push("none", "a");
+      const v35 = await s.push("v35", "b");
+      const ssh = await s.push("ssh", "c");
+      await s.fixture({
+        kind: "replace",
+        projectId: s.projectId,
+        remoteId: s.remoteId,
+        forgeRepoId: "303",
+      });
+      await s.fixture({
+        kind: "scalar",
+        projectId: s.projectId,
+        repoUrl: A.repoUrl,
+        forgeRepoId: "303",
+      });
+      const forge = await forgeRoutes(page.context());
+      const tabs = trackTabs(page.context());
+      const calls = captureResolver(page);
+      await openTask(page, s.taskId, mobile);
+      for (const eventId of [v35.eventId, ssh.eventId]) {
+        const row = transcriptBranch(page, eventId);
+        await expect(row).toContainText(BRANCH);
+        await expectDenied(page, tabs, () => activate(row, mobile), calls);
+        expect(calls.at(-1)?.body).toEqual(superjson.serialize({ taskId: s.taskId, eventId }));
+      }
+      if (!mobile) {
+        const row = transcriptBranch(page, v35.eventId);
+        // A middle click on a button navigates nowhere and asks nothing.
+        const before = { tabs: tabs.length, calls: calls.length };
+        await row.click({ button: "middle" });
+        await expect(row).toBeVisible();
+        expect({ tabs: tabs.length, calls: calls.length }).toEqual(before);
+        // Modified clicks and the keyboard go through the same check.
+        await expectDenied(page, tabs, () => row.click({ modifiers: ["ControlOrMeta"] }), calls);
+        await expectDenied(
+          page,
+          tabs,
+          async () => {
+            await row.focus();
+            await page.keyboard.press("Enter");
+          },
+          calls,
+        );
+      }
+      await showSidebar(page, mobile);
+      await expect(sidebarBranch(page)).toContainText(BRANCH);
+      await expectDenied(page, tabs, () => activate(sidebarBranch(page), mobile), calls);
+      expect(calls.at(-1)?.body).toEqual(
+        superjson.serialize({ taskId: s.taskId, artifactId: ssh.artifactId }),
+      );
+      // Explicit retry: a fresh request, the same answer.
+      await expectDenied(page, tabs, () => activate(sidebarBranch(page), mobile), calls);
+      await expectNoBranchLink(page);
+      expect(forge).toEqual({ hits: [], stale: [] });
+      await page.screenshot({
+        path: test.info().outputPath(`denied-${mobile ? "mobile" : "desktop"}.png`),
+      });
+      await s.runtime.close();
+    });
+
+    test("[real router] a cached v35 row still holding A's stale URL renders without it and is denied", async ({
+      page,
+    }) => {
+      const s = await scenario(page, seed);
+      const v35 = await s.push("v35", "b");
+      const ssh = await s.push("ssh", "c");
+      await s.fixture({
+        kind: "replace",
+        projectId: s.projectId,
+        remoteId: s.remoteId,
+        forgeRepoId: "303",
+      });
+      const forge = await forgeRoutes(page.context());
+      await openTask(page, s.taskId, mobile);
+      await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
+      await waitForDurableTask(page, s.taskId);
+
+      // The journal row as a client that cached the v35 payload would hold it.
+      const rows = await readTaskEventRows(page);
+      const row = rows.find((r) => r.taskId === s.taskId && r.eventId === v35.eventId);
+      if (!row) throw new Error("v35 event not journaled");
+      const wire = superjson.parse<{ payload: Record<string, string> }>(row.value);
+      wire.payload.url = STALE_URL;
+      await writeClientCacheRows(page, "taskEvents", [
+        { ...row, value: superjson.stringify(wire) },
+      ]);
+      const readBack = (await readTaskEventRows(page)).find((r) => r.eventId === v35.eventId);
+      expect(readBack?.value).toContain(STALE_URL);
+
+      // Replay held: what renders is the cache.
+      const frames: { socket: WebSocketRoute; message: string | Buffer }[] = [];
+      let released = false;
+      await page.routeWebSocket(/\/ws\/ui(?:\?|$)/, (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((message) => {
+          server.send(message);
+        });
+        server.onMessage((message) => {
+          if (released) socket.send(message);
+          else frames.push({ socket, message });
+        });
+      });
+      const tabs = trackTabs(page.context());
+      const calls = captureResolver(page);
+      await page.reload();
+      await suppressToastPointerEvents(page);
+      const cached = transcriptBranch(page, v35.eventId);
+      await expect(cached).toBeVisible();
+      expect(released).toBe(false);
+      await expectNoBranchLink(page);
+      expect(calls).toEqual([]);
+      await expectDenied(page, tabs, () => activate(cached, mobile), calls);
+      expect(forge).toEqual({ hits: [], stale: [] });
+
+      released = true;
+      for (const { socket, message } of frames.splice(0)) socket.send(message);
+      await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
+      await expectNoBranchLink(page);
+      await expectDenied(
+        page,
+        tabs,
+        () => activate(transcriptBranch(page, v35.eventId), mobile),
+        calls,
+      );
+      await expectDenied(
+        page,
+        tabs,
+        () => activate(transcriptBranch(page, ssh.eventId), mobile),
+        calls,
+      );
+      await showSidebar(page, mobile);
+      await expectDenied(page, tabs, () => activate(sidebarBranch(page), mobile), calls);
+      await expectNoBranchLink(page);
+      expect(forge).toEqual({ hits: [], stale: [] });
+      await s.runtime.close();
+    });
+  });
+}
+
+test.describe("historical branch links — desktop lifecycle", () => {
+  let seed: Seed;
+  test.beforeAll(async ({ request }) => {
+    seed = await seedUser(request, "l");
+  });
+
+  test("[real router] nothing asks on load or reload; an open travels alone beside a same-tick Fetch; null denies; retry asks again", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    const pushed = await s.push("none", "a");
+    const posts: { path: string; batched: boolean }[] = [];
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (request.method() !== "POST" || !url.pathname.startsWith("/api/trpc/")) return;
+      posts.push({
+        path: decodeURIComponent(url.pathname.slice("/api/trpc/".length)),
+        batched: url.searchParams.has("batch"),
+      });
+    });
+    const calls = captureResolver(page);
+    const tabs = trackTabs(page.context());
+    await openTask(page, s.taskId, false);
+    await expect(sidebarBranch(page)).toBeVisible();
+    await page.reload();
+    await expect(sidebarBranch(page)).toBeVisible();
+    expect(calls).toEqual([]);
+
+    await page.getByRole("button", { name: "Git actions" }).click();
+    await expect(page.getByRole("menuitem", { name: "Fetch" })).toBeVisible();
+    const before = posts.length;
+    await page.evaluate(() => {
+      const fetchItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent.trim() === "Fetch",
+      );
+      const branch = document.querySelector<HTMLElement>(
+        '[data-testid="sidebar-historical-branch"]',
+      );
+      if (!fetchItem || !branch) throw new Error("controls missing");
+      fetchItem.click();
+      branch.click();
+    });
+    await expect.poll(() => posts.length - before).toBe(2);
+    expect([...posts.slice(before)].sort((x, y) => x.path.localeCompare(y.path))).toEqual([
+      { path: RESOLVER, batched: false },
+      { path: "task.gitFetch", batched: true },
+    ]);
+    expect(calls.at(-1)?.body).toEqual(
+      superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),
+    );
+    await expect.poll(() => tabs.at(-1)?.isClosed()).toBe(true);
+    await expect(page.getByText(DENIED).first()).toBeVisible();
+    await expect(sidebarBranch(page)).toContainText(BRANCH);
+    await expectDenied(page, tabs, () => sidebarBranch(page).click(), calls);
+    expect(calls).toHaveLength(2);
+    await s.runtime.close();
+  });
+
+  test("[simulated reply] a held reply is dropped after in-app navigation, reload, projectChanged and projectListChanged", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.push("none", "a");
+    const other = await s.client.task.create.mutate({
+      projectId: s.projectId,
+      workflowId: s.workflowId,
+      slug: `task-histbranch-other-${uniqueSuffix()}`,
+      title: "Another task",
+      content: "Elsewhere",
+      requirePlanApproval: false,
+    });
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await openTask(page, s.taskId, false);
+
+    // [real router transition] In-app navigation to another task.
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await page.getByTestId(`sidebar-task-link-${other.id}`).first().click();
+      await expect(sidebarBranch(page)).toHaveCount(0);
+    });
+    await page.getByTestId(`sidebar-task-link-${s.taskId}`).first().click();
+    await expect(sidebarBranch(page)).toBeVisible();
+
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await page.reload();
+    });
+    await suppressToastPointerEvents(page);
+    await expect(sidebarBranch(page)).toBeVisible();
+
+    // [real router transition] A real remote change publishes projectChanged.
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await s.fixture({ kind: "sibling-default", projectId: s.projectId, ...SIBLING });
+    });
+    // [simulated access signal]
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await s.fixture({ kind: "access-signal", projectId: s.projectId });
+    });
+    expect(forge).toEqual({ hits: [], stale: [] });
+    await s.runtime.close();
+  });
+
+  test("[simulated close] a held reply is dropped when the task socket closes with a policy violation", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.push("none", "a");
+    const sockets: WebSocketRoute[] = [];
+    await page.routeWebSocket(/\/ws\/ui(?:\?|$)/, (socket) => {
+      socket.connectToServer();
+      sockets.push(socket);
+    });
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await openTask(page, s.taskId, false);
+    await expect.poll(() => sockets.length).toBeGreaterThan(0);
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await sockets.at(-1)?.close({ code: 1008, reason: "Authorization revoked" });
+    });
+    await s.runtime.close();
+  });
+
+  test("[simulated reply] a withdrawn-access error closes the tab and says so", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.push("none", "a");
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await openTask(page, s.taskId, false);
+    const opened = page.context().waitForEvent("page");
+    await sidebarBranch(page).click();
+    const tab = await opened;
+    await hold.refuse(await hold.next());
+    await expect.poll(() => tab.isClosed()).toBe(true);
+    await expect(page.getByText(DENIED).first()).toBeVisible();
+    await expect(sidebarBranch(page)).toContainText(BRANCH);
+    expect(forge).toEqual({ hits: [], stale: [] });
+    await s.runtime.close();
+  });
+
+  test("[simulated reply] with the project's repository cleared, the retained branch stays and opens through the resolver", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    const pushed = await s.push("none", "a");
+    await s.fixture({ kind: "scalar", projectId: s.projectId, repoUrl: null, forgeRepoId: null });
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await openTask(page, s.taskId, false);
+    await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Git actions" })).toHaveCount(0);
+    await expectVerifiedOpen(
+      page,
+      hold,
+      forge,
+      sidebarBranch(page),
+      { taskId: s.taskId, artifactId: pushed.artifactId },
+      false,
+    );
+    await page.screenshot({ path: test.info().outputPath("retained-branch-desktop.png") });
+    await s.runtime.close();
+  });
+
+  test("[real router] auth loss closes a pending open before the sign-in page loads", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.push("none", "a");
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    await openTask(page, s.taskId, false);
+    let releaseLogin!: () => void;
+    const loginHeld = new Promise<void>((resolve) => {
+      releaseLogin = resolve;
+    });
+    let loginRequested = false;
+    await page.route(/\/login(?:\?|$)/, async (route) => {
+      loginRequested = true;
+      await loginHeld;
+      await route.continue().catch(() => undefined);
+    });
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await page.context().clearCookies();
+      // Any RPC now answers UNAUTHORIZED.
+      await page.getByRole("button", { name: "Git actions" }).click();
+      await page.getByRole("menuitem", { name: "Fetch" }).click();
+      await expect.poll(() => loginRequested).toBe(true);
+    });
+    releaseLogin();
+    await page.waitForURL(/\/login\?/);
+    await s.runtime.close();
+  });
+
+  test("[simulated reply] sign-out closes a pending open and refuses new ones until the next sign-in", async ({
+    page,
+  }) => {
+    const s = await scenario(page, seed);
+    await s.push("none", "a");
+    const forge = await forgeRoutes(page.context());
+    const hold = await holdResolver(page);
+    const tabs = trackTabs(page.context());
+    await openTask(page, s.taskId, false);
+    let releaseSignOut!: () => void;
+    const signOutHeld = new Promise<void>((resolve) => {
+      releaseSignOut = resolve;
+    });
+    await page.route("**/api/auth/sign-out", async (route) => {
+      await signOutHeld;
+      await route.continue().catch(() => undefined);
+    });
+
+    await expectHeldReplyDropped(page, hold, forge, sidebarBranch(page), async () => {
+      await page.getByTestId("sidebar-account-menu-trigger").click();
+      await page.getByTestId("sidebar-account-menu-sign-out").click();
+    });
+    // While sign-out is still in flight, a click opens nothing and asks nothing.
+    const before = { tabs: tabs.length, held: hold.held.length };
+    await sidebarBranch(page).dispatchEvent("click");
+    expect({ tabs: tabs.length, held: hold.held.length }).toEqual(before);
+
+    releaseSignOut();
+    await page.waitForURL(/\/login(?:\?|$)/);
+    // Back in without a reload: the next session opens branches again.
+    await signInThroughForm(page, seed);
+    await page.waitForURL("**/home");
+    await page.getByTestId(`sidebar-task-link-${s.taskId}`).first().click();
+    await expect(sidebarBranch(page)).toBeVisible();
+    const opened = page.context().waitForEvent("page");
+    await sidebarBranch(page).click();
+    const tab = await opened;
+    await hold.answer(await hold.next(), VERIFIED_URL);
+    await tab.waitForURL(VERIFIED_URL);
+    expect(forge.hits).toHaveLength(1);
+    await s.runtime.close();
+  });
+});
