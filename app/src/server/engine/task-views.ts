@@ -1,4 +1,8 @@
 import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
+import {
   FIRST_START_PROVISION_FAILURE,
   FIRST_START_PROVISION_UNVERIFIED,
 } from "@/lib/agent-error-copy";
@@ -1272,14 +1276,10 @@ export async function resolveChildWorkflowConfigs(
 ) {
   // A collab's children may also use goal workflows, but a goal child is Code,
   // so they are offered only where the project has a repository.
-  const [project] = options.includeGoal
-    ? await db
-        .select({ repoUrl: projects.repoUrl })
-        .from(projects)
-        .where(eq(projects.id, projectId))
-        .limit(1)
-    : [];
-  const includeGoal = project?.repoUrl != null;
+  const includeGoal =
+    options.includeGoal &&
+    (await projectRepositoryMetadata(db, [projectId], mountedMetadataMode)).get(projectId)
+      ?.hasRepository;
   const wfs = await db
     .select({
       id: workflows.id,

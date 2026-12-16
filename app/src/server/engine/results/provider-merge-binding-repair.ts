@@ -5,7 +5,8 @@ import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { reportPublicFailure } from "@/server/public-error";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, notExists, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, not, notExists, or, sql } from "drizzle-orm";
+import { pinnedArchiveReceiptSql } from "@/server/git/pinned-archive-provenance";
 import { alias } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
@@ -88,6 +89,12 @@ async function readRepairCandidate(db: AppDb, receiptId: string) {
           ),
         ),
         eq(providerEventReceipts.id, receiptId),
+        not(
+          pinnedArchiveReceiptSql(
+            sql`${providerEventReceipts.id}`,
+            sql`${providerEventReceipts.taskId}`,
+          ),
+        ),
         notExists(
           db
             .select({ id: repairReceipt.id })
@@ -357,7 +364,18 @@ async function repairPendingReceipt(
         )
         .for("update")
         .limit(1);
-      if (!effect) {
+      if (effect && !(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state))
+        return { changed: false, value: "live" as const };
+      // Recheck the claim's closed-owner policy under the receipt/task locks.
+      const [state] =
+        effect && closedTaskReceiptFenced(receipt)
+          ? await tx
+              .select({ phase: taskStates.phase })
+              .from(taskStates)
+              .where(eq(taskStates.taskId, taskId))
+              .limit(1)
+          : [];
+      if (!effect || state?.phase === "closed") {
         await tx
           .update(providerEventReceipts)
           .set({ resolution: "ignored", resolvedAt: new Date() })
@@ -365,9 +383,6 @@ async function repairPendingReceipt(
         return { changed: true, value: "settled" as const };
       }
       const settled = inArray(taskEffects.state, [...SETTLED_EFFECT_STATES]);
-      if (!(SETTLED_EFFECT_STATES as readonly string[]).includes(effect.state)) {
-        return { changed: false, value: "live" as const };
-      }
       // A given-up episode would refuse the rearm; the revival starts a fresh one.
       await tx
         .update(taskEffects)

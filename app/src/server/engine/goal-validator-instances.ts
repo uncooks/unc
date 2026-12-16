@@ -227,6 +227,7 @@ export async function prepareValidatorInstanceForRole(
     owner.projectId,
     role.id,
     owner.codeTarget ? "required" : owner.deliveryCode,
+    owner,
   );
   return { role: input.role, agentConfig, executionRepo: target.snapshot };
 }
@@ -381,6 +382,20 @@ export async function acquireValidatorInstance(
   // assignment brings it online.
   const [owner] = await tx.select().from(tasks).where(eq(tasks.id, input.ownerTaskId)).limit(1);
   if (!owner) throw new McpToolError("validator owner task not found");
+  const current = await resolveNewAgentExecutionTarget(
+    tx,
+    owner.projectId,
+    input.prepared.role.id,
+    owner.codeTarget ? "required" : owner.deliveryCode,
+    owner,
+  );
+  if (
+    !snapshotsMatch(current.snapshot, input.prepared.executionRepo) ||
+    (current.pinnedRepository &&
+      (input.prepared.executionRepo.kind !== "git" ||
+        input.prepared.executionRepo.defaultBranch !== current.pinnedRepository.baseBranch))
+  )
+    throw new ExecutionRepoUnavailableError("Validator execution repository changed");
   await assertForkConfigAvailable(tx, owner, input.prepared.agentConfig);
   const [last] = await tx
     .select({ value: max(agents.instanceIndex) })

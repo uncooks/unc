@@ -1,50 +1,59 @@
+import { must } from "../helpers/assert";
+import { RUNTIME_PROTOCOL_VERSION, type CommandAckMessage } from "@/server/runtime/protocol";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { seedProjectGitToken } from "../helpers/secrets";
-/**
- * Goals B5 (Step S) — `task.amendGoalBase`: post-start base-branch edit for a
- * GOAL task (not created-gated), which rewrites `tasks.baseBranch` and triggers
- * the shared rebase machinery (`requestGitRebase`).
- *  - Goal-only: rejects a regular task.
- *  - Requests a rebase against the proposed base while the persisted task still
- *    has its old base.
- *  - Persists the trimmed base after prefetch and durable input acceptance; failures retain
- *    the old value.
- *
- * `requestGitRebase` requires a connected repository host and a sent or queued
- * coordinator input. These tests mock it to isolate the base write and CAS.
- */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
-import { TRPCError } from "@trpc/server";
 import { ulid } from "ulid";
-import type { AppDb } from "@/server/db/client";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
+import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "@/server/engine/repo-fetch";
 
-// Mock echoes the effective base the real helper would resolve (task override
-// ?? project.defaultBranch) so the procedure's returned `baseBranch` is realistic.
-const { requestGitRebase } = vi.hoisted(() => ({
-  requestGitRebase: vi.fn(
-    (
-      _db: AppDb,
-      opts: {
-        task: { id: string; baseBranch: string | null };
-        proposedBaseBranch?: string | null;
-      },
-    ) => Promise.resolve({ baseBranch: opts.proposedBaseBranch ?? "main" }),
-  ),
+vi.mock("@/server/engine/repo-fetch", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/engine/repo-fetch")>()),
+  sendTaskFetchRepo: vi.fn(),
+  sendPinnedTaskFetchRepo: vi.fn(),
 }));
-vi.mock("@/server/trpc/routers/task-orchestration", async () => {
-  const actual = await vi.importActual<typeof import("@/server/trpc/routers/task-orchestration")>(
-    "@/server/trpc/routers/task-orchestration",
+vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/engine/runtime-pinning")>()),
+  checkSelectedBaseBranch: vi.fn(),
+}));
+vi.mock("@/server/runtime/connection", async (importOriginal) => {
+  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
+  return currentRuntimeConnectionMock(
+    await importOriginal<typeof import("@/server/runtime/connection")>(),
   );
-  return { ...actual, requestGitRebase };
 });
+vi.mock("@/server/engine/spawn-repair", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/engine/spawn-repair")>()),
+  dispatchQueuedInputAfterCommit: vi.fn(),
+}));
+
+const fetch = vi.mocked(sendTaskFetchRepo);
+const fetchPinned = vi.mocked(sendPinnedTaskFetchRepo);
+const ack: CommandAckMessage = {
+  v: RUNTIME_PROTOCOL_VERSION,
+  kind: "commandAck",
+  commandId: "test",
+  accepted: true,
+};
 
 import { getAuth } from "@/server/auth/auth";
-import { projects, roles, tasks, workflowRoles, workflows } from "@/server/db/schema";
+import {
+  agents,
+  events,
+  pendingAgentInputs,
+  projects,
+  roles,
+  tasks,
+  workflowRoles,
+  workflows,
+} from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
-import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -60,7 +69,7 @@ async function seedTask(
     baseBranch?: string | null;
     repoBacked?: boolean;
   },
-): Promise<{ projectId: string; taskId: string }> {
+): Promise<{ projectId: string; taskId: string; agentId: number }> {
   const projectId = ulid();
   await db.insert(projects).values(
     opts.repoBacked === false
@@ -72,6 +81,7 @@ async function seedTask(
           repoUrl: "https://github.com/o/r",
           defaultBranch: "main",
           gitProvider: "github",
+          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
         },
   );
   if (opts.repoBacked !== false)
@@ -122,7 +132,39 @@ async function seedTask(
   if (status !== "created") {
     await installLegacyTaskStatusPreset(db, taskId, status as "running");
   }
-  return { projectId, taskId };
+  const { runtimeId } = await createTestRuntime(db, { accountId: opts.accountId });
+  await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, taskId));
+  const [agent] = await db
+    .insert(agents)
+    .values({
+      taskId,
+      runtimeId,
+      roleId: coordRoleId,
+      wireName: "coordinator",
+      instanceIndex: 1,
+      agentConfig: { type: "claude", model: "sonnet" },
+      state: "unknown",
+      branchName: "goal",
+      worktreePath: "/retained/goal",
+      ...(opts.repoBacked === false
+        ? {}
+        : {
+            executionProjectId: projectId,
+            executionRepo: {
+              kind: "git",
+              projectId,
+              gitProvider: "github",
+              repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+              effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+              verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+              defaultBranch: "main",
+              readOnly: false,
+            },
+          }),
+    })
+    .returning();
+  if (!agent) throw new Error("Missing coordinator");
+  return { projectId, taskId, agentId: agent.id };
 }
 
 async function loadTask(db: TestDb, taskId: string) {
@@ -149,9 +191,30 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+async function expectQueuedSync(db: TestDb, taskId: string, branch: string) {
+  const inputs = await db
+    .select()
+    .from(pendingAgentInputs)
+    .where(eq(pendingAgentInputs.taskId, taskId));
+  const transcript = (await db.select().from(events).where(eq(events.taskId, taskId))).filter(
+    (event) => event.eventType === "UserChat",
+  );
+  expect(transcript).toHaveLength(1);
+  expect(inputs).toHaveLength(1);
+  expect(inputs[0]).toMatchObject({
+    kind: "git_sync_request",
+    triggeringEventId: transcript[0]?.id,
+    interruptAfterInput: true,
+  });
+  expect(inputs[0]?.payload).toContain(`origin/${branch}`);
+}
+
 describe("task.amendGoalBase", () => {
   beforeEach(() => {
-    requestGitRebase.mockClear();
+    vi.unstubAllEnvs();
+    fetch.mockReset().mockResolvedValue(ack);
+    fetchPinned.mockReset().mockResolvedValue(ack);
+    vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
   });
 
   it.each(["release", ""])(
@@ -180,7 +243,7 @@ describe("task.amendGoalBase", () => {
           code: "PRECONDITION_FAILED",
           message: `Branch "${baseBranch || "main"}" requires signed commits. unc cannot push to it.`,
         });
-        expect(requestGitRebase).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
         expect((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.baseBranch).toBe(
           "old-base",
         );
@@ -206,10 +269,12 @@ describe("task.amendGoalBase", () => {
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
 
-      requestGitRebase.mockImplementationOnce(async (_db, opts) => {
+      fetch.mockImplementationOnce(async () => {
         expect((await loadTask(db, taskId)).baseBranch).toBe("old-base");
-        expect(opts.proposedBaseBranch).toBe("feature-x");
-        return { baseBranch: "feature-x" };
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
+        ).toEqual([]);
+        return ack;
       });
 
       const res = await caller.task.amendGoalBase({
@@ -224,12 +289,8 @@ describe("task.amendGoalBase", () => {
       const row = await loadTask(db, taskId);
       expect(row.baseBranch).toBe("feature-x");
 
-      // Rebase machinery sees the original task plus the separate proposal.
-      expect(requestGitRebase).toHaveBeenCalledTimes(1);
-      const call = must(requestGitRebase.mock.calls[0], "rebase call");
-      expect(call[1].task.id).toBe(taskId);
-      expect(call[1].task.baseBranch).toBe("old-base");
-      expect(call[1].proposedBaseBranch).toBe("feature-x");
+      expect(fetch).toHaveBeenCalledOnce();
+      await expectQueuedSync(db, taskId, "feature-x");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -248,15 +309,11 @@ describe("task.amendGoalBase", () => {
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
-      const earlierDelivery = deferred<{ baseBranch: string }>();
+      const earlierAck = deferred<typeof ack>();
       const earlierStarted = deferred<true>();
-
-      requestGitRebase.mockImplementation(async (_db, opts) => {
-        if (opts.proposedBaseBranch === "earlier-base") {
-          earlierStarted.resolve(true);
-          return earlierDelivery.promise;
-        }
-        return { baseBranch: opts.proposedBaseBranch ?? "main" };
+      fetch.mockImplementationOnce(() => {
+        earlierStarted.resolve(true);
+        return earlierAck.promise;
       });
 
       const earlierRequest = caller.task.amendGoalBase({
@@ -264,7 +321,7 @@ describe("task.amendGoalBase", () => {
         taskId,
         baseBranch: "earlier-base",
       });
-      await earlierStarted.promise;
+      await Promise.race([earlierStarted.promise, earlierRequest]);
 
       const laterResult = await caller.task.amendGoalBase({
         projectId,
@@ -274,19 +331,11 @@ describe("task.amendGoalBase", () => {
       expect(laterResult.baseBranch).toBe("later-base");
       expect((await loadTask(db, taskId)).baseBranch).toBe("later-base");
 
-      earlierDelivery.resolve({ baseBranch: "earlier-base" });
-      await expect(earlierRequest).rejects.toMatchObject({
-        code: "CONFLICT",
-        message:
-          "Goal base branch changed while the rebase was requested: it is now later-base, not old-base; reload and retry",
-      });
+      earlierAck.resolve(ack);
+      await expect(earlierRequest).rejects.toMatchObject({ code: "CONFLICT" });
       expect((await loadTask(db, taskId)).baseBranch).toBe("later-base");
-
-      expect(requestGitRebase).toHaveBeenCalledTimes(2);
-      expect(requestGitRebase.mock.calls.map((call) => call[1].task.baseBranch)).toEqual([
-        "old-base",
-        "old-base",
-      ]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await expectQueuedSync(db, taskId, "later-base");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -306,49 +355,130 @@ describe("task.amendGoalBase", () => {
       const ctx = await createTRPCContext(headers);
       ctx.db = db;
       const caller = appRouter.createCaller(ctx);
-      requestGitRebase.mockRejectedValueOnce(
-        new TRPCError({ code: "PRECONDITION_FAILED", message: "repository required" }),
-      );
-
       await expect(
         caller.task.amendGoalBase({ projectId, taskId, baseBranch: "new-base" }),
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 
       expect((await loadTask(db, taskId)).baseBranch).toBe("keep-me");
-      expect(requestGitRebase).toHaveBeenCalledWith(
-        db,
-        expect.objectContaining({ proposedBaseBranch: "new-base" }),
-      );
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it.each([
-    ["fetch", "agb6@example.com", "agb6"],
-    ["delivery", "agb7@example.com", "agb7"],
-    ["input refusal", "agb8@example.com", "agb8"],
-  ])("retains the old base when runtime %s fails", async (stage, email, handle) => {
+  it.each(["fetch", "input refusal", "new generation"])(
+    "retains the old base on %s",
+    async (stage) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { headers, organizationId, userId } = await setup("agbf@example.com", "agbf");
+        const { projectId, taskId, agentId } = await seedTask(db, {
+          accountId: organizationId,
+          userId,
+          kind: "goal",
+          baseBranch: "keep-me",
+        });
+        const caller = appRouter.createCaller(await createTRPCContext(headers));
+        if (stage === "fetch") fetch.mockRejectedValueOnce(new Error("fetch failed"));
+        else if (stage === "new generation") {
+          fetch.mockImplementationOnce(async () => {
+            await db.update(agents).set({ executionGeneration: 1 }).where(eq(agents.id, agentId));
+            return ack;
+          });
+        } else {
+          await db
+            .update(agents)
+            .set({ stopReason: "retired", intentionalStopAt: new Date() })
+            .where(eq(agents.id, agentId));
+        }
+        const request = caller.task.amendGoalBase({ projectId, taskId, baseBranch: "new-base" });
+        if (stage === "new generation")
+          await expect(request).rejects.toMatchObject({ code: "CONFLICT" });
+        else
+          await expect(request).rejects.toThrow(
+            stage === "fetch" ? "fetch failed" : "Coordinator input refused",
+          );
+        expect((await loadTask(db, taskId)).baseBranch).toBe("keep-me");
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, taskId)),
+        ).toEqual([]);
+        expect(await db.select().from(events).where(eq(events.taskId, taskId))).not.toContainEqual(
+          expect.objectContaining({ eventType: "UserChat" }),
+        );
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("uses the selected repository's default and exact fetch despite a project default switch", async () => {
     const { db, pglite } = await createTestDatabase();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
-      const { headers, organizationId, userId } = await setup(email, handle);
-      const { projectId, taskId } = await seedTask(db, {
-        accountId: organizationId,
+      const {
+        headers,
+        organizationId: accountId,
+        userId,
+      } = await setup("agbp@example.com", "agbp");
+      const { projectId, taskId, agentId } = await seedTask(db, {
+        accountId,
         userId,
         kind: "goal",
-        baseBranch: "keep-me",
+        baseBranch: "same-name",
       });
+      const remote = await db.transaction(async (tx) => {
+        const scope = { projectId, accountId };
+        const pinned = await insertProjectRemote(tx, {
+          ...scope,
+          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+          state: "attached",
+          origin: "https://github.com",
+          gitProvider: "github",
+          defaultBranch: "pinned-main",
+        });
+        const other = await insertProjectRemote(tx, {
+          ...scope,
+          name: "replacement-default",
+          repoUrl: "https://github.com/o/elsewhere",
+          forgeRepoId: "7",
+          state: "attached",
+          origin: "https://github.com",
+          gitProvider: "github",
+          defaultBranch: "other-main",
+        });
+        await setDefaultProjectRemote(tx, { ...scope, id: other.id });
+        return pinned;
+      });
+      await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, taskId));
       const ctx = await createTRPCContext(headers);
-      ctx.db = db;
       const caller = appRouter.createCaller(ctx);
-      requestGitRebase.mockRejectedValueOnce(new Error(`${stage} failed`));
-
-      await expect(
-        caller.task.amendGoalBase({ projectId, taskId, baseBranch: "new-base" }),
-      ).rejects.toThrow(`${stage} failed`);
-
-      expect((await loadTask(db, taskId)).baseBranch).toBe("keep-me");
+      const input = { projectId, taskId, baseBranch: " ", requestId: crypto.randomUUID() };
+      await expect(caller.task.amendGoalBase(input)).resolves.toMatchObject({
+        baseBranch: "pinned-main",
+      });
+      await expect(caller.task.amendGoalBase(input)).resolves.toMatchObject({
+        baseBranch: "pinned-main",
+      });
+      expect((await loadTask(db, taskId)).baseBranch).toBe("pinned-main");
+      expect(fetch).not.toHaveBeenCalled();
+      expect(fetchPinned).toHaveBeenCalledOnce();
+      const [fetchDb, target, request, options] = must(fetchPinned.mock.calls[0], "pinned fetch");
+      expect(fetchDb).toBe(db);
+      expect(target).toMatchObject({ taskId });
+      expect(request).toMatchObject({
+        agentId: String(agentId),
+        repository: FIXTURE_GIT_ROUTE,
+        branch: "pinned-main",
+        selected: {
+          ref: { accountId, projectId, remoteId: remote.id },
+          baseBranch: "same-name",
+        },
+      });
+      expect(typeof options.lockOwners).toBe("function");
+      await expectQueuedSync(db, taskId, "pinned-main");
     } finally {
+      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -372,7 +502,7 @@ describe("task.amendGoalBase", () => {
 
       const row = await loadTask(db, taskId);
       expect(row.baseBranch).toBeNull();
-      expect(requestGitRebase).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -399,7 +529,7 @@ describe("task.amendGoalBase", () => {
       // No write, no rebase.
       const row = await loadTask(db, taskId);
       expect(row.baseBranch).toBe("keep-me");
-      expect(requestGitRebase).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -417,7 +547,7 @@ describe("task.amendGoalBase", () => {
       await expect(
         caller.task.amendGoalBase({ projectId, taskId: ulid(), baseBranch: "x" }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
-      expect(requestGitRebase).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }

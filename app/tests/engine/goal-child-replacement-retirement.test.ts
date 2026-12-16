@@ -327,7 +327,6 @@ describe("replacement goal-child retirement", () => {
           runtimeId: payload.runtimeId,
           executionGeneration: payload.executionGeneration,
           spawnIncarnationId: payload.spawnIncarnationId,
-          repoUrl: "https://github.com/o/r",
           purgeSessions: payload.purgeSessions,
           deleteAllUploads: payload.deleteAllUploads,
         }),

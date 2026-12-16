@@ -1,5 +1,13 @@
 import { and, eq, lte, sql } from "drizzle-orm";
-import { artifacts, gitPushRequests, projects, tasks } from "@/server/db/schema";
+import { normalizeBranchName } from "@/lib/git-ref";
+import {
+  artifacts,
+  events,
+  gitPushRequestOrigins,
+  gitPushRequests,
+  projects,
+  tasks,
+} from "@/server/db/schema";
 import { currentHistoricalRepositorySource } from "./remote-credentials";
 import {
   forgeSourceSchema,
@@ -58,65 +66,115 @@ export async function projectForgeSource(
 
 export { currentHistoricalRepositorySource };
 
-/** @public Caller has authorized the exact artifact. Event URLs cannot establish its historical route. */
+/** The event identifies the artifact, never its repository. */
 export async function currentHistoricalBranchArtifactSource(
   db: AppDb,
-  target: { accountId: string; projectId: string; taskId: string; artifactId: string },
+  target: {
+    accountId: string;
+    projectId: string;
+    taskId: string;
+    userId: string;
+    membershipId: string;
+  },
+  item: { artifactId: string } | { eventId: string },
 ) {
-  const [artifact] = await db
+  let artifactId: string;
+  let event: { agentId: number; title: string } | undefined;
+  if ("eventId" in item) {
+    const [row] = await db
+      .select({ agentId: events.agentId, payload: events.payload })
+      .from(events)
+      .where(
+        and(
+          eq(events.id, item.eventId),
+          eq(events.taskId, target.taskId),
+          eq(events.source, "system"),
+          eq(events.eventType, "ArtifactCreated"),
+        ),
+      );
+    if (
+      !row ||
+      row.agentId === null ||
+      row.payload.type !== "ArtifactCreated" ||
+      row.payload.artifactType !== "branch-pushed" ||
+      !row.payload.artifactId
+    )
+      return null;
+    artifactId = row.payload.artifactId;
+    event = { agentId: row.agentId, title: row.payload.title };
+  } else artifactId = item.artifactId;
+
+  // Count candidates before checking their source. A conflicting identity
+  // must not disappear behind a predicate that selects the preferred push.
+  const pushes = await db
     .select({
       agentId: artifacts.agentId,
+      title: artifacts.title,
       refData: artifacts.refData,
-      createdAt: artifacts.createdAt,
+      projectId: gitPushRequests.projectId,
+      origin: gitPushRequests.origin,
+      gitProvider: gitPushRequests.gitProvider,
+      repoId: gitPushRequests.forgeRepoId,
+      repoUrl: gitPushRequests.repoUrl,
+      branch: gitPushRequests.branch,
     })
     .from(artifacts)
     .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
     .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .innerJoin(
+      gitPushRequests,
+      and(
+        eq(gitPushRequests.taskId, artifacts.taskId),
+        eq(gitPushRequests.coordinatorAgentId, artifacts.agentId),
+        eq(gitPushRequests.state, "succeeded"),
+        lte(gitPushRequests.completedAt, artifacts.createdAt),
+        sql`${gitPushRequests.branch} = ${artifacts.refData}->>'branch'`,
+        sql`lower(${gitPushRequests.headSha}) = lower(${artifacts.refData}->>'sha')`,
+      ),
+    )
     .where(
       and(
         eq(projects.accountId, target.accountId),
         eq(projects.id, target.projectId),
         eq(tasks.id, target.taskId),
-        eq(artifacts.id, target.artifactId),
+        eq(artifacts.projectId, target.projectId),
+        eq(artifacts.id, artifactId),
         eq(artifacts.type, "branch-pushed"),
       ),
-    );
-  if (!artifact || artifact.agentId === null) return null;
-  const { branch, sha } = artifact.refData;
-  const source = forgeSourceSchema.safeParse(artifact.refData.repository);
-  if (!source.success || typeof branch !== "string" || typeof sha !== "string") return null;
-  const pushes = await db
-    .select({ repoUrl: gitPushRequests.repoUrl, origin: gitPushRequests.origin })
-    .from(gitPushRequests)
-    .where(
-      and(
-        eq(gitPushRequests.taskId, target.taskId),
-        eq(gitPushRequests.projectId, target.projectId),
-        eq(gitPushRequests.coordinatorAgentId, artifact.agentId),
-        eq(gitPushRequests.gitProvider, source.data.provider),
-        eq(gitPushRequests.forgeRepoId, source.data.forgeRepoId),
-        eq(gitPushRequests.branch, branch),
-        sql`lower(${gitPushRequests.headSha}) = ${sha.toLowerCase()}`,
-        eq(gitPushRequests.state, "succeeded"),
-        lte(gitPushRequests.completedAt, artifact.createdAt),
-      ),
     )
-    // A request from a different host cannot own this artifact. Do not select
-    // an arbitrary winner when more than one historical push could own it.
-    .then((rows) =>
-      rows.filter((row) => {
-        try {
-          return new URL(canonicalRepoUrl(row.repoUrl)).host === source.data.host;
-        } catch {
-          return false;
-        }
-      }),
-    );
+    .limit(2);
   const [push] = pushes;
-  if (pushes.length !== 1 || push?.origin !== "ssh") return null;
-  return currentHistoricalRepositorySource(db, target, {
-    gitProvider: source.data.provider,
-    repoId: source.data.forgeRepoId,
+  if (
+    !push ||
+    pushes.length !== 1 ||
+    push.projectId !== target.projectId ||
+    !gitPushRequestOrigins.includes(push.origin) ||
+    push.title !== push.branch ||
+    push.refData.branch !== push.branch ||
+    typeof push.refData.sha !== "string" ||
+    !/^[a-f0-9]{40}$/i.test(push.refData.sha) ||
+    (event && (event.agentId !== push.agentId || event.title !== push.title))
+  )
+    return null;
+  // A pushed PR head can be any valid Git branch. Never trim a historical ref.
+  const branch = normalizeBranchName(push.branch);
+  if (!branch.ok || branch.value !== push.branch) return null;
+  const source = forgeSourceSchema.safeParse(push.refData.repository);
+  if (
+    !source.success ||
+    source.data.provider !== push.gitProvider ||
+    source.data.forgeRepoId !== push.repoId
+  )
+    return null;
+  try {
+    if (new URL(canonicalRepoUrl(push.repoUrl)).host !== source.data.host) return null;
+  } catch {
+    return null;
+  }
+  const repo = await currentHistoricalRepositorySource(db, target, {
+    gitProvider: push.gitProvider,
+    repoId: push.repoId,
     repoUrl: push.repoUrl,
   });
+  return repo && { ...repo, branch: push.branch };
 }
