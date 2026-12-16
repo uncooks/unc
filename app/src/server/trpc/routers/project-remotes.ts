@@ -1,6 +1,6 @@
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
-import { eq } from "drizzle-orm";
-import { dbNow } from "@/server/db/sql-clock";
+import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
+import { lockRemoteSettings, stale } from "@/server/git/remote-settings-lock";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -38,12 +38,7 @@ import {
   probeRemote,
   recoverRemoteRepository,
 } from "@/server/git/remote-credentials";
-import {
-  remoteViews,
-  removalBlockers,
-  lockRemoteSettings,
-  stale,
-} from "@/server/git/remote-settings";
+import { remoteViews, removalBlockers } from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { lockOnboarding, writeOnboarding } from "@/server/onboarding/progress";
@@ -363,32 +358,17 @@ async function change(
   db: AppDb,
   userId: string,
   input: z.infer<typeof target>,
-  action: { kind: "branch"; branch: string } | { kind: "default" | "remove" | "preflight" },
+  action: { kind: "default" | "remove" | "preflight" },
 ) {
   const { accountId, projectId, remoteId, version } = input;
   const blockers = await db.transaction(async (tx) => {
-    const lock = async () => {
-      await lockRemoteActor(tx, accountId, userId);
-    };
-    if (action.kind === "branch") await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
-    else await lock();
+    await lockRemoteActor(tx, accountId, userId);
     const settings = await lockRemoteSettings(tx, input, version);
     const row = settings.rows.find((r) => r.id === remoteId);
     if (row?.state !== "attached") stale();
     const ref = { accountId, projectId, id: remoteId };
     if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
-    else if (action.kind === "branch") {
-      const branch = normalizeBranchName(action.branch);
-      if (!branch.ok || !branch.value)
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid default branch." });
-      // Release gate: a pinned branch-existence proof must precede this write.
-      await tx
-        .update(projectGitRemotes)
-        .set({ defaultBranch: branch.value, updatedAt: dbNow() })
-        .where(eq(projectGitRemotes.id, remoteId));
-      const [connection] = await remoteConnections(tx, [{ accountId, projectId, remoteId }]);
-      if (!connection?.ready) stale();
-    } else {
+    else {
       const reasons = await removalBlockers(tx, settings, row);
       if (action.kind === "preflight") return reasons;
       if (reasons.length)
@@ -443,9 +423,11 @@ export const projectRemotesRouter = router({
     .mutation(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "default" })),
   updateBranch: protectedProcedure
     .input(target.extend({ defaultBranch: id.max(256) }))
-    .mutation(({ ctx, input }) =>
-      change(ctx.db, ctx.session.user.id, input, { kind: "branch", branch: input.defaultBranch }),
-    ),
+    .mutation(async ({ ctx, input }) => {
+      if (await saveRemoteDefaultBranch(ctx.db, ctx.session.user.id, input))
+        await publishProjectChanged(ctx.db, input.projectId);
+      return { blockers: [] };
+    }),
   removalPreflight: protectedProcedure
     .input(target)
     .query(({ ctx, input }) => change(ctx.db, ctx.session.user.id, input, { kind: "preflight" })),

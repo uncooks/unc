@@ -1,3 +1,4 @@
+import { lockBranchTarget } from "./remote-settings-lock";
 import { historicalReadSchema, lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import {
   setupActorSchema,
@@ -426,7 +427,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
+      const additionalRequiredCapability = this.snapshot.setupActor?.branchEdit
+        ? "settings-branch-proof-v1"
+        : undefined;
       const runtime = await selectRuntimeForProviderOp(this.db, {
+        additionalRequiredCapability,
         ...this.snapshot,
         requiredCapability: repositoryHookCapability(op) ?? repositoryReadCapability(op),
       });
@@ -520,6 +525,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }),
             { policy: fence.policy },
           ),
+          additionalRequiredCapability,
         ).catch((error: Error) => {
           if (op.type === "verifyGitPatRepository") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
@@ -1750,6 +1756,11 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
 }
 
 function checkRemoteOperation(anchor: RemoteAnchor, op: ProviderOperation, actor?: SetupActor) {
+  if (
+    actor?.branchEdit &&
+    (actor.onboarding || actor.recovery || !anchor.remoteId || op.type !== "checkBranch")
+  )
+    throw new CoverageChangedError();
   if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))
     throw new CoverageChangedError();
   if (actor?.recovery && (!anchor.remoteId || !anchor.forgeRepoId || actor.onboarding))
@@ -1839,6 +1850,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)));
             if (!key || key.status === "retired" || key.retireRequestedAt)
               throw new CoverageChangedError();
+            if (setupActor?.branchEdit)
+              await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
             const now = await finishRemoteFence(
               tx,
               anchor,
@@ -1848,6 +1861,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               "read",
               setupActor?.recovery?.version,
             );
+            if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
+              throw new CoverageChangedError();
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");

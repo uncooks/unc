@@ -9749,3 +9749,83 @@ async fn bound_gitlab_branch_check_requires_branch_specific_absence() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn bound_branch_check_requires_matching_branch_and_commit() {
+    for (provider, metadata, base, key) in [
+        (
+            GitProviderKind::Github,
+            "/repos/o/r",
+            "/repositories/17/branches/",
+            "sha",
+        ),
+        (
+            GitProviderKind::Gitlab,
+            "/api/v4/projects/g%2Fp",
+            "/api/v4/projects/17/repository/branches/",
+            "id",
+        ),
+    ] {
+        let (t, server) = fake(provider, move |event| {
+            if event.uri == metadata {
+                return response(200, json!({"id":17}));
+            }
+            match event.uri.strip_prefix(base).unwrap() {
+                "login" => raw(200, "<html>login</html>"),
+                "other" => response(200, json!({"message":"ok"})),
+                "wrong" => response(200, json!({"name":"Wrong","commit":{(key):"a".repeat(40)}})),
+                "invalid" => response(200, json!({"name":"invalid","commit":{(key):"abc"}})),
+                "stable%2Fv2" => response(
+                    200,
+                    json!({"name":"stable/v2","commit":{(key):"a".repeat(40)}}),
+                ),
+                path => panic!("unexpected endpoint: {path}"),
+            }
+        })
+        .await;
+        for branch in ["login", "other", "wrong", "invalid", "stable/v2"] {
+            let op = json!({"type":"checkBranch","branch":branch,"expectedRepositoryId":"17"});
+            let result = match provider {
+                GitProviderKind::Github => gh(&t, op).await,
+                GitProviderKind::Gitlab => gl(&t, op).await,
+            };
+            if branch == "stable/v2" {
+                assert_eq!(result.unwrap(), json!({"exists":true}));
+            } else {
+                assert_eq!(result.unwrap_err().class, "invalid");
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_github_branch_check_requires_branch_list_access_on_404() {
+    for hidden in [false, true] {
+        let (t, server) = fake(GitProviderKind::Github, move |event| {
+            match event.uri.as_str() {
+                "/repos/o/r" => response(200, json!({"id":17})),
+                "/repositories/17/branches/missing" => {
+                    response(404, json!({"message":"Not Found"}))
+                }
+                "/repositories/17/branches?per_page=1" if hidden => {
+                    response(404, json!({"message":"Not Found"}))
+                }
+                "/repositories/17/branches?per_page=1" => response(200, json!([])),
+                path => panic!("unexpected endpoint: {path}"),
+            }
+        })
+        .await;
+        let result = gh(
+            &t,
+            json!({"type":"checkBranch","branch":"missing","expectedRepositoryId":"17"}),
+        )
+        .await;
+        if hidden {
+            assert_eq!(result.unwrap_err().class, "not_found");
+        } else {
+            assert_eq!(result.unwrap(), json!({"exists":false}));
+        }
+        server.abort();
+    }
+}

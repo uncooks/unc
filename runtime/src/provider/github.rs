@@ -382,9 +382,16 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 )
                 .await?;
             if response.status.as_u16() == 404 {
+                // Private repository access loss can also produce a 404.
+                if bound.is_some() {
+                    array(&t.get("/branches", &[("per_page", "1")]).await?)?;
+                }
                 return Ok(json!({"exists":false}));
             }
             response.check()?;
+            if bound.is_some() {
+                super::verify_branch(response, &branch, "sha")?;
+            }
             Ok(json!({"exists":true}))
         }
         PushBranch {
