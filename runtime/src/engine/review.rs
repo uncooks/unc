@@ -203,8 +203,17 @@ impl RuntimeEngine {
         store: &DurableSignalStore,
         key: &CleanupExecutionKey,
     ) -> Result<()> {
-        let Some(old) = store.review_proof(key.agent_id.0.clone()).await? else {
-            return Ok(());
+        let old = store.review_proof(key.agent_id.0.clone()).await?;
+        // A registered legacy checkout can also resume as an ordinary
+        // branch. Its installed handle, not a reservation or candidate cwd,
+        // corroborates the same handoff before the terminal ACK.
+        let legacy = if old.is_none() {
+            let Some(park) = store.legacy_review(key.agent_id.0.clone()).await? else {
+                return Ok(());
+            };
+            Some(park)
+        } else {
+            None
         };
         let Some(execution) = store.session_execution(key.agent_id.0.clone()).await? else {
             return Ok(());
@@ -234,7 +243,22 @@ impl RuntimeEngine {
             &live.root,
             true,
         )?;
-        if old.same_checkout(&current) && old != current {
+        let same = match old {
+            Some(old) => old.same_checkout(&current) && old != current,
+            None => {
+                live.marker.legacy
+                    && legacy.is_some_and(|park| {
+                        park.worktree.as_ref() == Some(&current.workspace)
+                            && park.bare_repo
+                                == Some(crate::ws_client::DurableRelativePath {
+                                    target_device: 0,
+                                    target_inode: 0,
+                                    ..current.bare.clone()
+                                })
+                    })
+            }
+        };
+        if same {
             store.record_review(current).await?;
         }
         Ok(())

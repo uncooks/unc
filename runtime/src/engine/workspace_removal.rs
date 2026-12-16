@@ -667,9 +667,8 @@ pub(super) fn unlink_with_checkpoint(
         // Keep the exact pre-unlink witness until proof retirement is durable.
         let rt = tokio::runtime::Handle::current();
         if let Some(journal) = roots.signals.as_ref().and_then(SignalSender::durable_store) {
-            if let Some(CheckoutEvidence::Review(ref saved)) = evidence {
-                rt.block_on(journal.retire_review(saved.clone()))?;
-            }
+            // Keep the exit available for its own retirement progress,
+            // even if this legacy witness also has an adopted review proof.
             if expected_bare.is_some_and(|b| b.target_inode == 0) {
                 let key = (
                     proof.agent_id.clone(),
@@ -680,7 +679,12 @@ pub(super) fn unlink_with_checkpoint(
                     exit.physical_cleanup_complete = true;
                     rt.block_on(journal.update_exited_agent(exit))?;
                 }
-            } else if let Some(CheckoutEvidence::Legacy(mut park)) = evidence {
+            }
+            if let Some(CheckoutEvidence::Review(saved)) = evidence {
+                rt.block_on(journal.retire_review(saved))?;
+            } else if let Some(CheckoutEvidence::Legacy(mut park)) =
+                evidence.filter(|_| expected_bare.is_none())
+            {
                 park.keep_worktree = false;
                 park.worktree_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;
                 rt.block_on(journal.update_exited_agent(park))?;

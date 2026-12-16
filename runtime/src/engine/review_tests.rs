@@ -57,6 +57,7 @@ enum Attempt {
     InterruptRetention,
     InterruptQualified,
     ReconcileLegacy,
+    AdoptedRetention,
     BranchStop,
     StopBeforeCreation,
     DiscardAfterVerification,
@@ -847,6 +848,7 @@ async fn review_legacy_exact_cleanup_and_replay() {
         Attempt::InterruptRetention,
         Attempt::InterruptQualified,
         Attempt::ReconcileLegacy,
+        Attempt::AdoptedRetention,
         Attempt::BranchStop,
     ] {
         Box::pin(legacy_review_transition(case)).await;
@@ -999,6 +1001,25 @@ async fn legacy_review_transition(transition: Attempt) {
                 | Attempt::BranchStop
         ) {
             Box::pin(legacy_cleanup(&r, transition, &binding, root.path())).await;
+            return;
+        }
+        if transition == Attempt::AdoptedRetention {
+            r.attempt(2, &r.second, Attempt::LaunchFailure).await;
+            let entry = tests::retained_inventory(&r.engine).await.pop().unwrap();
+            assert!(matches!(
+                entry,
+                crate::types::RetainedEntry::Workspace {
+                    execution_generation: Some(1),
+                    ..
+                }
+            ));
+            r.engine
+                .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
+                .await
+                .unwrap();
+            assert!(!r.path.exists());
+            Box::pin(r.assert_export(&r.engine)).await;
+            r.attempt(3, &r.second, Attempt::Review).await;
             return;
         }
         if transition == Attempt::LaunchFailure {
