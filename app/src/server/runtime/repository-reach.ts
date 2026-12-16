@@ -669,21 +669,27 @@ export function runtimeRepositoryDemandSql(
   )})`;
   // Each owner has its own readiness rules, but the frozen cleanup target
   // has one suppression policy and serving account regardless of ownership.
-  const cleanupRows = readyRowsSql("project_hook_cleanups", [
-    ...dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
-      (ready) =>
-        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.remote_id IS NULL AND project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
+  // Keep the ordinary policy common to both indexed scans. Deletion owns
+  // a separate readiness predicate and never depends on the ordinary deadline.
+  const cleanupRows = sql`(WITH ordinary AS NOT MATERIALIZED (
+    SELECT * FROM project_hook_cleanups WHERE ${ordinaryHookCleanupPredicateSql()}
+  ) ${sql.join(
+    dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
+      (ready) => sql`SELECT * FROM ordinary WHERE ${ready}`,
     ),
-    sql`${deletionHookCleanupReadySql(now)} AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
-      WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)`,
-  ]);
+    sql` UNION ALL `,
+  )}
+    UNION ALL SELECT * FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)}
+    AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
+      WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)
+    OFFSET 0) project_hook_cleanups`;
   const outboxArm = (dispatch: SQL, ...reconcile: SQL[]) => {
     const source = readyRowsSql("integration_outbox", [
-      sql`${forgeOutboxRowSql()} AND integration_outbox.status = 'pending' AND ${dispatch}`,
+      sql`${forgeOutboxRowSql()} AND status = 'pending' AND ${dispatch}`,
       ...reconcile.map(
         (range) => sql`${forgeOutboxRowSql()}
-        AND integration_outbox.status = 'unconfirmed'
-        AND integration_outbox.resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
+        AND status = 'unconfirmed'
+        AND resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
       ),
     ]);
     return sql`EXISTS (SELECT 1 FROM ${source}
@@ -773,15 +779,19 @@ export function runtimeRepositoryDemandSql(
     ${
       hooks === "external"
         ? sql.empty()
-        : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}
-      WHERE ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("project_hook_cleanups", "retry_first_failed_at", "id", now, "demand")}`}
+        : candidate
+          ? sql`OR ${rowArm("project_hook_reconciles", STANDARD_DUE, accounts.projectHookReconcile, null)}
+            OR ${rowArm("project_hook_cleanups", STANDARD_DUE, accounts.projectHookCleanup, null)}
+            OR EXISTS (SELECT 1 FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)})`
+          : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}
+      WHERE NOT ${repositoryWorkSuppressedSql("project_hook_cleanups", "retry_first_failed_at", "id", now, "demand")}
         AND ${serves(accounts.projectHookCleanup, null)})
     OR EXISTS (SELECT 1 FROM project_hook_reconciles
       JOIN projects reach_hp ON reach_hp.id = project_hook_reconciles.project_id
-      WHERE ${candidate ? sql`true` : dueRowEligibleSql("project_hook_reconciles", STANDARD_DUE.retryNotBefore, now)}
+      WHERE ${dueRowEligibleSql("project_hook_reconciles", STANDARD_DUE.retryNotBefore, now)}
         AND (${sql.join(dueRowRanges("project_hook_reconciles", STANDARD_DUE, clock), sql` OR `)})
         AND ${projectHookRestoreSql(mode)}
-        AND ${candidate ? sql`true` : secretExistsSql("project", sql`reach_hp.id`, SECRET_NAMES.gitToken)}
+        AND ${secretExistsSql("project", sql`reach_hp.id`, SECRET_NAMES.gitToken)}
         AND ${serves(accounts.projectHookReconcile, null)})`
     }
     OR EXISTS (SELECT 1 FROM (
@@ -813,22 +823,22 @@ export function runtimeRepositoryDemandSql(
     OR ${outboxArm(
       effectiveDueReadySql(
         {
-          due: sql`integration_outbox.due_at`,
-          claimToken: sql`integration_outbox.claim_token`,
-          retryNotBefore: sql`integration_outbox.retry_after`,
+          due: sql`due_at`,
+          claimToken: sql`claim_token`,
+          retryNotBefore: sql`retry_after`,
         },
         clock,
       ),
       effectiveDueReadySql(
         {
-          due: sql`integration_outbox.reconcile_due_at`,
-          claimToken: sql`integration_outbox.reconcile_claim_token`,
-          retryNotBefore: sql`integration_outbox.reconcile_retry_after`,
+          due: sql`reconcile_due_at`,
+          claimToken: sql`reconcile_claim_token`,
+          retryNotBefore: sql`reconcile_retry_after`,
         },
         clock,
       ),
-      sql`integration_outbox.reconcile_claim_expires_at IS NOT NULL
-      AND integration_outbox.reconcile_claim_expires_at <= ${clock}`,
+      sql`reconcile_claim_expires_at IS NOT NULL
+      AND reconcile_claim_expires_at <= ${clock}`,
     )}
   )`;
 }
