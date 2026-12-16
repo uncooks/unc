@@ -1,6 +1,6 @@
 import { forgeDueObservationSql } from "../forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { githubAppInstallationReconciles as reconciles, MILLISECOND_NOW } from "@/server/db/schema";
 import { mergeDueDemandSql } from "@/server/scheduler/due-work";
@@ -64,6 +64,43 @@ export async function lockInstallationReconcile(
     .limit(1)
     .for("update");
   return row ?? null;
+}
+
+/**
+ * Decide the transaction boundary without taking remote locks. Guard the lock
+ * inside the lateral query: a join filter alone can run after FOR UPDATE.
+ */
+export async function lockReconcileUnlessCandidates(
+  tx: Tx,
+  installationId: string,
+  candidates: SQL,
+): Promise<ReconcileState | null | "settle"> {
+  const {
+    rows: [row],
+  } = await tx.execute<{
+    settle: boolean;
+    generation: string | null;
+    reconciled_generation: string;
+    reconcile_seq: string;
+  }>(sql`
+    WITH probe AS MATERIALIZED (SELECT ${candidates} AS settle)
+    SELECT probe.settle, r.generation, r.reconciled_generation, r.reconcile_seq
+    FROM probe LEFT JOIN LATERAL (
+      SELECT generation, reconciled_generation, reconcile_seq
+      FROM ${reconciles}
+      WHERE NOT probe.settle AND installation_id = ${installationId}
+      FOR UPDATE
+    ) r ON true
+  `);
+  if (!row) throw new Error("Missing observation probe");
+  if (row.settle) return "settle";
+  return row.generation === null
+    ? null
+    : {
+        generation: Number(row.generation),
+        reconciledGeneration: Number(row.reconciled_generation),
+        reconcileSeq: Number(row.reconcile_seq),
+      };
 }
 
 /**

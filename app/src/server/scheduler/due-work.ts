@@ -1,3 +1,4 @@
+import type { Tx } from "@/server/task-state/tx";
 import { idleProbeScope, idleClaimProbe } from "./idle-claim-probe";
 import { AsyncResource } from "node:async_hooks";
 import { context, ROOT_CONTEXT } from "@opentelemetry/api";
@@ -883,6 +884,17 @@ export async function completeDueRow<T extends PgTable>(
   },
 ): Promise<boolean> {
   const run = async (tx: AppDbOrTx): Promise<boolean> => {
+    const offered: DueWorkOutcome =
+      options.outcome ??
+      (options.failed
+        ? { retryable: options.error ? publicErrorMessage(options.error) : "execution_failed" }
+        : { next: options.nextDueAt ?? null });
+    let replacement: DueWorkOutcome | null = null;
+    if (offered.fenceExternal) {
+      if ("$client" in tx) throw new Error("Expected completion transaction");
+      replacement = await offered.fenceExternal(tx);
+    }
+    const outcome = replacement ?? offered;
     const locked = await tx.execute<{
       attempts: number;
       first: string | null;
@@ -896,12 +908,21 @@ export async function completeDueRow<T extends PgTable>(
     const state = locked.rows[0];
     if (!state) return false;
     const now = await dueWorkTime(tx, options.now);
-    const outcome =
-      options.outcome ??
-      (options.failed
-        ? { retryable: options.error ? publicErrorMessage(options.error) : "execution_failed" }
-        : { next: options.nextDueAt ?? null });
     const failed = "retryable" in outcome;
+    if (failed && outcome.recheckAfterMs !== undefined) {
+      // Local refusal delays pending demand while preserving the owner's retry episode.
+      const gate = sql`greatest(${options.retryNotBeforeColumn}, ${new Date(now.getTime() + outcome.recheckAfterMs)}::timestamptz)`;
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Token-fenced recheck of pending scheduler work.
+      const released = await tx.execute(sql`UPDATE ${options.table} SET
+        ${sql.identifier(options.claimTokenColumn.name)} = NULL,
+        ${sql.identifier(options.claimUntilColumn.name)} = NULL,
+        ${sql.identifier(options.retryLastErrorColumn.name)} = ${outcome.retryable},
+        ${sql.identifier(options.retryNotBeforeColumn.name)} = ${gate},
+        ${sql.identifier(options.dueColumn.name)} = CASE WHEN ${options.dueColumn} IS NOT NULL THEN greatest(${options.dueColumn}, ${gate}) END
+        WHERE ${options.idColumn} = ${options.id} AND ${options.claimTokenColumn} = ${options.token}
+        RETURNING ${options.idColumn} AS id`);
+      return released.rows.length > 0;
+    }
     const cause =
       failed && outcome.external
         ? await recordExternalFailure(tx, outcome.external, {
@@ -1018,7 +1039,10 @@ export async function completeDueRow<T extends PgTable>(
   return "$client" in db ? externalMutationTransaction(db, run) : run(db);
 }
 
-export type DueWorkOutcome =
+export type DueWorkOutcome = {
+  /** Lock external authority before the owner. A replacement discards stale evidence. */
+  fenceExternal?: (tx: Tx) => Promise<DueWorkOutcome | null>;
+} & (
   | {
       next: Date | null;
       preserveRetry?: boolean;
@@ -1027,10 +1051,12 @@ export type DueWorkOutcome =
     }
   | {
       retryable: string;
+      recheckAfterMs?: number;
       error?: Error;
       external?: ExternalFailureReport;
       externalSuccesses?: ExternalAdmission[];
-    };
+    }
+);
 
 /** Adapts successful policy deadlines at the registration boundary. */
 export function dueWorkOutcome(value: DueWorkOutcome | Date | null | undefined): DueWorkOutcome {
