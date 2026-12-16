@@ -391,7 +391,7 @@ describe("historical branch e2e fixture evidence", () => {
       const fixture = e2eRouter.createCaller(ctx).historicalBranchFixture;
       const resolve = taskRouter.createCaller(ctx).resolveHistoricalBranchLink;
       const A = { repoUrl: "https://github.com/acme/api", forgeRepoId: "101" };
-      const { remoteId } = await fixture({
+      const { remoteId: pinnedId } = await fixture({
         kind: "pin",
         projectId: s.projectId,
         taskId: s.taskId,
@@ -399,8 +399,10 @@ describe("historical branch e2e fixture evidence", () => {
         gitProvider: "github",
         forgeRepoId: A.forgeRepoId,
       });
-      const push = (event: "none" | "v35" | "ssh" | "legacy", sha: string) =>
-        fixture({
+      if (pinnedId === undefined) throw new Error("pin fixture returned no remote");
+      const remoteId = pinnedId;
+      const push = async (event: "none" | "v35" | "ssh" | "legacy", sha: string) => {
+        const { artifactId, eventId } = await fixture({
           kind: "push",
           projectId: s.projectId,
           taskId: s.taskId,
@@ -409,6 +411,9 @@ describe("historical branch e2e fixture evidence", () => {
           origin: event === "ssh" ? "ssh" : "manual",
           event,
         });
+        if (artifactId === undefined) throw new Error("push fixture wrote no artifact");
+        return { artifactId, eventId: eventId ?? null };
+      };
       const sidebar = await push("none", "a");
       const v35 = await push("v35", "b");
       const ssh = await push("ssh", "c");

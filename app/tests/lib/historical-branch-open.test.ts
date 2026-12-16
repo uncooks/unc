@@ -131,12 +131,15 @@ function memoSlot<T>(factory: () => T, deps: readonly SlotValue[]): T {
 }
 
 /** Render, then run the commit's layout effects, as React does before any passive effect. */
-function commit(item: HistoricalBranchItem | null) {
+function render<T>(read: () => T): T {
   hooks.cursor = 0;
-  const result = useHistoricalBranchOpen(item, "p");
+  const result = read();
   for (const run of hooks.layout.splice(0)) run();
   return result;
 }
+
+const commit = (item: HistoricalBranchItem | null) =>
+  render(() => useHistoricalBranchOpen(item, "p"));
 
 function unmount() {
   for (const cleanup of hooks.cleanups.values()) cleanup();
@@ -232,7 +235,13 @@ describe("historical branch opens", () => {
     ["the owner cancels", () => undefined, true],
     ["the page is hidden for unload", () => pagehide.dispatchEvent(new Event("pagehide")), false],
     ["every open is cancelled", cancelAllHistoricalBranchOpens, false],
-    ["its project changes", () => cancelHistoricalBranchOpensForProject("p"), false],
+    [
+      "its project changes",
+      () => {
+        cancelHistoricalBranchOpensForProject("p");
+      },
+      false,
+    ],
     ["sign-out or auth loss closes opens", closeHistoricalBranchOpens, false],
   ])("drops a late reply when %s", async (_label, invalidate, viaHandle) => {
     const h = harness();
@@ -355,7 +364,7 @@ describe("useHistoricalBranchOpen", () => {
     expect(hooks.open).toHaveBeenCalledExactlyOnceWith("about:blank", "_blank");
     expect(tab.opener).toBeNull();
     expect(hooks.mutate).toHaveBeenCalledExactlyOnceWith(SIDEBAR, {
-      signal: expect.any(AbortSignal),
+      signal: expect.any(AbortSignal) as AbortSignal,
     });
     expect(commit(SIDEBAR).pending).toBe(true);
     reply.resolve(URL_A);
