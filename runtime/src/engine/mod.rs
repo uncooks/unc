@@ -21821,6 +21821,155 @@ esac
     }
 
     #[tokio::test]
+    async fn reconnect_removal_requires_independent_proof_for_each_checkout() {
+        let disk = tempfile::tempdir().unwrap();
+        let repos = disk.path().join("repos");
+        let claude = disk.path().join("claude");
+        let codex = disk.path().join("codex");
+        let agent = AgentId::new("749");
+        let generation = 4;
+        let incarnation = uuid::Uuid::new_v4();
+        let open_store = || {
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+        };
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
+            .await
+            .unwrap();
+        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+        let original = cwd.clone();
+        let bare = resolved.layout().bare_path();
+        let remove = |path: &std::path::Path, g| Command::RemoveWorktree {
+            repo_url: Some(url.clone()),
+            verified_owner: Some(owner.clone()),
+            worktree_path: path.to_str().unwrap().into(),
+            expected_agent_id: Some(agent.clone()),
+            expected_execution_generation: Some(g),
+            expected_spawn_incarnation_id: Some(incarnation),
+        };
+        let session_repo = crate::ws_client::SessionRepo {
+            endpoint_key: binding.endpoint_key().into(),
+            owner: binding.owner().clone(),
+        };
+        let retire = async |engine: &RuntimeEngine, generation, cwd: &std::path::Path, bare| {
+            engine
+                .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
+                .await
+                .unwrap();
+            engine
+                .record_session_cwd(
+                    &agent,
+                    "1",
+                    Some(generation),
+                    Some(incarnation),
+                    Some(session_repo.clone()),
+                    cwd,
+                )
+                .await
+                .unwrap();
+            let mut handle = fake_supervisor_handle_for_identity(
+                &agent,
+                Some(bare),
+                Some(cwd.to_owned()),
+                Some(generation),
+                Some(incarnation),
+            );
+            handle.repo_binding = Some(binding.clone());
+            handle.live_facts.set_session("sess-1", None);
+            engine.agents.write().await.insert(agent.clone(), handle);
+            engine
+                .retire_exact_agent(
+                    &agent,
+                    Some(generation),
+                    Some(incarnation),
+                    Signal::AgentExited {
+                        agent_id: agent.clone(),
+                        execution_generation: Some(generation),
+                        spawn_incarnation_id: Some(incarnation),
+                        exit_code: Some(0),
+                        signal: None,
+                        exit_reason: ExitReason::Clean,
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+        };
+        retire(&engine, generation, &cwd, bare.clone()).await;
+        engine
+            .handle_command(remove(&original, generation))
+            .await
+            .unwrap();
+        assert!(!original.exists());
+        drop(engine);
+
+        // Model the same repository on an independently adopted legacy layout.
+        // Keep the durable cleanup journal and the agent roots across reconnect.
+        let bucket = repo::normalize_repo_name(&url);
+        std::fs::rename(
+            repos.join(".unc-repo-stores"),
+            disk.path().join("old-index"),
+        )
+        .unwrap();
+        std::fs::rename(bare, repos.join(format!("{bucket}.git"))).unwrap();
+        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
+        engine
+            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
+            .await
+            .unwrap();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        roots
+            .repo_store
+            .record_legacy_offline(&bucket, &binding, &url)
+            .unwrap();
+        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
+        let cwd = resolved.layout().worktree_path(&agent.0).unwrap();
+        assert_ne!(cwd, original);
+        std::fs::create_dir_all(cwd.parent().unwrap()).unwrap();
+        worktree::worktree_add_branch(
+            &resolved.layout().bare_path(),
+            &cwd,
+            "live",
+            "HEAD",
+            false,
+            false,
+        )
+        .unwrap();
+        let generation = generation + 1;
+        retire(&engine, generation, &cwd, resolved.layout().bare_path()).await;
+        assert!(engine
+            .handle_command(remove(&cwd, generation - 2))
+            .await
+            .is_err());
+        assert!(cwd.exists());
+        engine
+            .handle_command(remove(&original, generation - 1))
+            .await
+            .unwrap();
+        assert!(cwd.exists());
+        engine
+            .handle_command(remove(&cwd, generation))
+            .await
+            .unwrap();
+        assert!(!cwd.exists());
+        engine
+            .handle_command(Command::PurgeAgentSession {
+                repo_url: Some(url),
+                verified_owner: Some(owner),
+                task_id: "1".into(),
+                expected_execution_generation: generation,
+                expected_spawn_incarnation_id: incarnation,
+                worktree_path: Some(cwd.to_str().unwrap().into()),
+                agent_id: agent,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn export_cleaned_git_checkout_requires_the_retained_session_address() {
         let disk = tempfile::tempdir().unwrap();
         let repos = disk.path().join("repos");

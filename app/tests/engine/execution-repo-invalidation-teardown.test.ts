@@ -1,3 +1,8 @@
+import { ulid } from "ulid";
+import { readInvalidatedSessionOwner } from "@/server/engine/agent-execution-repo";
+import { cleanupTaskWorktrees, purgeAgentSessionsEffect } from "@/server/engine/worktree-cleanup";
+import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
@@ -147,6 +152,8 @@ async function seedProjectWithOneAgent(db: Awaited<ReturnType<typeof createTestD
     kind: "git",
     projectId: task.projectId,
     repoUrl: "https://github.com/o/r",
+    effectiveRepoUrl: "https://github.com/o/r",
+    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "123" },
     defaultBranch: "main",
     gitProvider: "github",
     readOnly: false,
@@ -659,42 +666,221 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
     }
   });
 
-  it("retries teardown when the agent is PRESENT in the snapshot at the fenced generation", async () => {
+  it("uses G once for a shared path and resumes an interrupted exact removal on an empty snapshot", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
       await invalidateWhileDisconnected(db, projectId);
-
       registerStubRuntimeSocket(runtimeId);
-      // A supervisor that already observed the fenced generation (a spawn that
-      // raced invalidation and was compensated) still reports the process as
-      // alive. The reconcile must tear it down instead of reviving the row.
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type === "RemoveWorktree") {
+          await runSendBoundary(args);
+          throw new CommandAckLostError({
+            runtimeId,
+            commandId: String(args[4]),
+            commandType: command.type,
+            dispatchedAt: new Date(),
+            message: "disconnected",
+          });
+        }
+        return acceptRuntimeCommand(...args);
+      });
       await reconnectWithSnapshot(db, runtimeId, [
         {
           agentId: String(workerAgentId),
           executionGeneration: 1,
           spawnIncarnationId: SPAWN_INCARNATION_ID,
           state: "working",
-          pid: 4242,
-          worktreePath: "/w-live",
+          pid: 42,
+          worktreePath: "/w",
         },
       ]);
+      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree"]);
+      const [effect] = await db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.agentId, String(workerAgentId)));
+      expect(effect).toMatchObject({
+        state: "pending",
+        result: { invalidation: { stopAccepted: true } },
+      });
+      vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+      registerStubRuntimeSocket(runtimeId);
+      await reconnectWithSnapshot(db, runtimeId, []);
+      expect(sentCommandTypes()).toEqual([
+        "StopAgent",
+        "RemoveWorktree",
+        "StopAgent",
+        "RemoveWorktree",
+        "PurgeAgentSession",
+      ]);
+      for (const command of sentCommands())
+        expect(command).toMatchObject({
+          expectedExecutionGeneration: 1,
+          expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
+        });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls[1]?.[4]).toEqual(
+        vi.mocked(sendRuntimeCommand).mock.calls[3]?.[4],
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
-      expect(sentCommandTypes()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
-      const [, remove] = sentCommands();
-      // The durable effect keeps the path captured by the invalidation winner.
-      expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
-
+  it("does not credit empty projections for an expired dispatched lease with a live witness", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
+      await db
+        .update(agents)
+        .set({ worktreePath: "", sessionId: null })
+        .where(eq(agents.id, workerAgentId));
+      await invalidateWhileDisconnected(db, projectId);
+      const [effect] = await db
+        .update(taskEffects)
+        .set({
+          state: "leased",
+          leaseToken: ulid(),
+          leaseExpiresAt: new Date(0),
+          attemptState: "dispatched",
+          dispatchedAt: new Date(0),
+          result: {
+            invalidation: {
+              witness: { eventId: ulid(), executionGeneration: 1, worktreePath: "/live" },
+            },
+          },
+        })
+        .where(eq(taskEffects.agentId, String(workerAgentId)))
+        .returning();
+      if (!effect) throw new Error("Missing stop");
+      expect(
+        await sweepExpiredLeases(db, { reconciliationProvider: reconcileRuntimeEffectOwner }),
+      ).toMatchObject({ succeeded: 0, ambiguous: 1 });
       const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
-      expect(row).toMatchObject({
-        state: "errored",
-        errorType: "execution_repo_invalidated",
-        pid: null,
+      if (!row) throw new Error("Missing worker");
+      expect(await readInvalidatedSessionOwner(db, row)).toMatchObject({
+        settled: false,
+        owner: { runtimeId, worktreePath: "/live" },
       });
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["/w", "/w-live"])(
+    "retries teardown when the agent is PRESENT in the snapshot at the fenced generation (projection %s)",
+    async (projection) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { projectId, runtimeId, workerAgentId, coordinatorAgentId } =
+          await seedProjectWithOneAgent(db);
+        await invalidateWhileDisconnected(db, projectId);
+
+        registerStubRuntimeSocket(runtimeId);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+        if (!agent) throw new Error("missing worker");
+        const chain = await readInvalidatedSessionOwner(db, agent);
+        if (!chain) throw new Error("missing baseline");
+        const parentEffectId = ulid();
+        const cycle = chain.effect.originCycle;
+        const { runtimeId: host, ...session } = chain.owner;
+        await db.insert(taskEffects).values({
+          id: parentEffectId,
+          taskId: agent.taskId,
+          target: agent.taskId,
+          effectKind: "task_data_purge",
+          originCycle: cycle,
+          state: "succeeded",
+          payload: { sessionOwners: [chain.owner] },
+        });
+        const [child] = await db
+          .insert(taskEffects)
+          .values({
+            id: ulid(),
+            taskId: agent.taskId,
+            target: host,
+            effectKind: "agent_session_purge",
+            originCycle: cycle,
+            state: "leased",
+            leaseToken: ulid(),
+            leaseExpiresAt: new Date(Date.now() + 60000),
+            payload: { parentEffectId, cycle, runtimeId: host, sessions: [session] },
+          })
+          .returning();
+        if (!child) throw new Error("missing purge");
+        expect(await purgeAgentSessionsEffect(db, child)).toMatchObject({ outcome: "retryable" });
+        await db
+          .update(agents)
+          .set({ worktreePath: projection })
+          .where(eq(agents.id, workerAgentId));
+        // A supervisor that already observed the fenced generation (a spawn that
+        // raced invalidation and was compensated) still reports the process as
+        // alive. The reconcile must tear it down instead of reviving the row.
+        await reconnectWithSnapshot(db, runtimeId, [
+          {
+            agentId: String(workerAgentId),
+            executionGeneration: 1,
+            spawnIncarnationId: SPAWN_INCARNATION_ID,
+            state: "working",
+            pid: 4242,
+            worktreePath: "/w-live",
+          },
+        ]);
+
+        expect(sentCommandTypes()).toEqual([
+          "StopAgent",
+          "RemoveWorktree",
+          "RemoveWorktree",
+          "PurgeAgentSession",
+        ]);
+        const [stop, remove, live, purge] = sentCommands();
+        expect(stop).toMatchObject({
+          expectedExecutionGeneration: 1,
+          expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
+        });
+        expect(remove).toMatchObject({
+          expectedExecutionGeneration: 0,
+          expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
+        });
+        for (const command of [live, purge])
+          expect(command).toMatchObject({
+            worktreePath: "/w-live",
+            expectedExecutionGeneration: 1,
+            expectedSpawnIncarnationId: SPAWN_INCARNATION_ID,
+          });
+        // The durable effect keeps the path captured by the invalidation winner.
+        expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
+        expect(await purgeAgentSessionsEffect(db, child)).toMatchObject({ outcome: "succeeded" });
+        expect(sentCommands()).toHaveLength(4);
+        await db
+          .update(agents)
+          .set({
+            runtimeId: null,
+            worktreePath: "",
+            turnIncarnationId: null,
+            pid: null,
+            sessionId: null,
+          })
+          .where(eq(agents.id, coordinatorAgentId));
+        await cleanupTaskWorktrees(db, agent.taskId, null, { purgeSessions: true });
+        expect(sentCommands().at(-1)).toMatchObject({
+          type: "PurgeAgentSession",
+          worktreePath: "/w-live",
+          expectedExecutionGeneration: 1,
+        });
+
+        const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+        expect(row).toMatchObject({
+          state: "errored",
+          errorType: "execution_repo_invalidated",
+          pid: null,
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("tears the survivor down via the stale-incarnation branch when the snapshot reports the PRE-invalidation generation", async () => {
     const { db, pglite } = await createTestDatabase();

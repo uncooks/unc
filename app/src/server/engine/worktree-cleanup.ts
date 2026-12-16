@@ -265,6 +265,31 @@ export async function purgeTaskDataEffect(
     throw new Error("Session purge has an unresolved owning runtime");
 }
 
+async function invalidatedPurgeStatus(
+  db: ReturnType<typeof getDb> | Tx,
+  taskId: string,
+  runtimeId: string,
+  session: SessionPurgeAddress,
+) {
+  const [agent] = await db
+    .select()
+    .from(agents)
+    .where(
+      and(
+        eq(agents.taskId, taskId),
+        eq(agents.id, session.agentId),
+        eq(agents.errorType, EXECUTION_REPO_INVALIDATED),
+      ),
+    );
+  if (!agent) return "ordinary";
+  const chain = await readInvalidatedSessionOwner(db, agent);
+  return chain?.settled &&
+    chain.owner.runtimeId === runtimeId &&
+    chain.addresses.some((a) => samePurgeAddress(a, session))
+    ? "settled"
+    : "blocked";
+}
+
 const sessionPurgePolicy = defineDispatchPolicy(
   "session-purge",
   effectDispatchWitnessSchema.extend({ session: sessionPurgeAddressSchema }),
@@ -286,6 +311,11 @@ const sessionPurgePolicy = defineDispatchPolicy(
         .from(tasks)
         .where(eq(tasks.id, effect.taskId))
         .for(TASK_ROW_LOCK);
+      if (
+        (await invalidatedPurgeStatus(tx, effect.taskId, payload.runtimeId, args.session)) !==
+        "ordinary"
+      )
+        throw new CleanupAuthorityLostError();
       const applicable = await recheckEffectExecution(tx, effect);
       const lease = await lockActiveEffectLeaseForCommit(tx as Tx, {
         id: effect.id,
@@ -379,6 +409,12 @@ export async function purgeAgentSessionsEffect(
       40,
     );
     if (renewed.outcome === "lost_lease") return { outcome: "lost_lease" };
+    const status = await invalidatedPurgeStatus(db, effect.taskId, payload.runtimeId, session);
+    if (status === "settled") continue;
+    if (status === "blocked") {
+      refused.push(session.agentId);
+      continue;
+    }
     try {
       await sendRuntimeCommand(
         payload.runtimeId,
@@ -1353,7 +1389,12 @@ async function cleanupPermanentTaskOwners(
     try {
       if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
         const original = await readInvalidatedSessionOwner(db, agent);
-        if (!original?.settled || (frozenOwner && !samePurgeAddress(frozenOwner, original.owner)))
+        if (
+          !original?.settled ||
+          (frozenOwner &&
+            (frozenOwner.runtimeId !== original.owner.runtimeId ||
+              !original.addresses.some((a) => samePurgeAddress(frozenOwner, a))))
+        )
           throw new Error("Invalidated session cleanup is unresolved");
         const { runtimeId, ...address } = original.owner;
         const authority = authorityForRuntime(runtimeId);

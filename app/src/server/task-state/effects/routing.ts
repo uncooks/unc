@@ -118,7 +118,10 @@ import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capacity-error";
 import { reportPublicFailure, reportRuntimeDispatchFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
+import {
+  invalidationProgress,
+  type SpawnFailureMarker,
+} from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
 import {
@@ -1910,17 +1913,12 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     owner.turnIncarnationId === effect.spawnIncarnationId &&
     owner.errorType === "execution_repo_invalidated"
   ) {
-    const purgeSession =
-      "purgeSession" in invalidationCleanup && invalidationCleanup.purgeSession === true;
-    const cleanupConfirmed =
-      owner.worktreePath === "" && (!purgeSession || owner.sessionId === null);
-    return cleanupConfirmed
-      ? {
-          status: "confirmed_succeeded",
-          expected,
-          observed,
-          checkedAgainstPersistedOwner: true,
-        }
+    const [current] = await db
+      .select({ result: taskEffects.result })
+      .from(taskEffects)
+      .where(eq(taskEffects.id, effect.id));
+    return current && invalidationProgress(current)?.stopAccepted
+      ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
       : { status: "unavailable" };
   }
   if (

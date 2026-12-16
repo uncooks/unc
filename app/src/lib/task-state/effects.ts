@@ -916,7 +916,13 @@ export interface TaskEffectResultByKind {
         spawnIncarnationId: string;
         executionGeneration: number;
       }
-    | { conversationStopConfirmed: true };
+    | { conversationStopConfirmed: true }
+    | {
+        invalidation: {
+          witness?: { eventId: string; executionGeneration: number; worktreePath: string };
+          stopAccepted?: true;
+        };
+      };
   repository_mergeability_probe: {
     headSha: string;
     baseSha: string;
