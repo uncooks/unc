@@ -788,6 +788,7 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
     const resolved = readTaskChannelDestination(tx, projectId, proof).destination;
     revisions = resolved;
     if (remoteRoutingEvidence(inbox)) {
+      if (!resolved.coordinates) throw new OutboxError("destination_unauthorized");
       const connectionKey = kind.connectionKey(resolved.coordinates);
       if (!connectionKey) throw new OutboxError("destination_unauthorized");
       destination = {

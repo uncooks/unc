@@ -216,8 +216,9 @@ export async function resolveCodeOwnership(
       push.headSha,
   );
   const requireRemotePush =
-    input.remoteMode &&
-    (input.requireConfirmedPush || (input.pullRequestNumber && !input.headSha && !input.branch));
+    input.remoteMode === true &&
+    (input.requireConfirmedPush === true ||
+      (input.pullRequestNumber !== undefined && !input.headSha && !input.branch));
   const repositoryUrlsByTask = new Map<string, Set<string>>();
   for (const { push } of pushes) {
     if (push.forgeRepoId !== input.repoId) continue;
@@ -285,8 +286,9 @@ export async function resolveCodeOwnership(
       continue;
     }
     const staleEpoch =
-      ((latest.codeTargetEpoch !== null || (input.remoteMode && target)) &&
-        latest.codeTargetEpoch !== task.codeTargetEpoch) ||
+      (latest.codeTargetEpoch === null
+        ? input.remoteMode === true && target !== null
+        : latest.codeTargetEpoch !== task.codeTargetEpoch) ||
       (input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== task.codeTargetEpoch);
     const staleHead = liveHeadMismatch || Boolean(sha && latest.headSha?.toLowerCase() !== sha);
     candidates.set(task.id, {
