@@ -323,6 +323,9 @@ export async function readOriginalSubjectProjection(
       payload: stored.payload,
       attachments: stored.attachments,
       parentRootMarker: stored.parentRootMarker,
+      ...(remoteRoutingEvidence(original)
+        ? { subjectRevision: stored.subjectRevision, reopenAuthority: stored.reopenAuthority }
+        : {}),
     };
   const provisional = provisionalForgeSubject(original, subject);
   let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
@@ -553,7 +556,9 @@ export async function lockOriginalSubject(tx: Tx, inbox: InboxOccurrence, delive
       projection.inbox.reopenAuthority !== inbox.reopenAuthority ||
       !isDeepStrictEqual(content(projection.inbox), content(inbox)) ||
       !isDeepStrictEqual(projection.staged?.accessTarget, staged?.inbox.accessTarget) ||
-      !isDeepStrictEqual(projection.staged?.actor, staged?.inbox.actor)
+      !isDeepStrictEqual(projection.staged?.actor, staged?.inbox.actor) ||
+      projection.staged?.eventType !== staged?.inbox.eventType ||
+      (staged && !isDeepStrictEqual(projection.stagingAuthority, staged.stagingAuthority))
     )
       throw new RoutingRetry("subject_changed");
     const subjects = preparedOriginalSubjects.get(tx) ?? new Map<string, Subject>();

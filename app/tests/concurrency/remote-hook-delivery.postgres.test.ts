@@ -2510,6 +2510,95 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
     });
 
+    it.each(["before projection", "after projection"] as const)(
+      "routes the eligible original when a signed edit loses authority %s",
+      async (when) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const originalText = "@unc a implement the original checklist";
+        const editText = "@unc a implement the amended checklist";
+        const raw = comment(991, 990, originalText);
+        expect((await signedDirect(a, "revoked-edit-original", raw)).status).toBe(200);
+        const original = must((await deliveries())[0], "original attempt");
+        expect(original.createProjectId).toBe("a");
+        expect(
+          (
+            await signedDirect(b, "revoked-edit-mutation", {
+              ...raw,
+              action: "edited",
+              comment: {
+                id: 990,
+                body: editText,
+                updated_at: "2026-10-20T10:01:00.000Z",
+                user: actor,
+              },
+              changes: { body: { from: originalText } },
+            })
+          ).status,
+        ).toBe(200);
+        const mutation = must(
+          (await deliveries()).find(({ id }) => id !== original.id),
+          "edit",
+        );
+        expect(mutation.createProjectId).toBe("a");
+        await processStagedForgeDelivery(first.db, mutation.id);
+        expect((await deliveries()).find(({ id }) => id === mutation.id)).toMatchObject({
+          status: "settled",
+          decision: "followup",
+        });
+        expect(await first.db.select().from(integrationSubjects)).toMatchObject([
+          { taskId: null, winningContent: { text: expect.stringContaining("amended checklist") } },
+        ]);
+
+        if (when === "before projection") await disconnect(b.ref);
+        let applications = 0;
+        await processStagedForgeDelivery(second.db, original.id, {
+          beforeCreateApplication: async () => {
+            applications++;
+            if (when === "after projection" && applications === 1) await disconnect(b.ref);
+          },
+        });
+        expect((await deliveries()).find(({ id }) => id === original.id)).toMatchObject({
+          status: "settled",
+          decision: "created",
+          reason: null,
+        });
+        expect(applications).toBe(when === "after projection" ? 2 : 1);
+        const task = await assertCreated(a);
+        expect(task.content).toContain("original checklist");
+        expect([task.title, task.brief, task.content].join("\n")).not.toContain(
+          "amended checklist",
+        );
+        const [slot] = await first.db.select().from(integrationSubjects);
+        expect(slot).toMatchObject({
+          taskId: task.id,
+          canonicalDeliveryId: original.id,
+          winningContent: { text: expect.stringContaining("original checklist") },
+        });
+        expect(await aliases()).toMatchObject([
+          { taskId: task.id, actionResult: { version: 2, receiptId: original.receiptId } },
+        ]);
+
+        expect((await signedDirect(a, "revoked-edit-copy", raw)).status).toBe(200);
+        const copy = must(
+          (await deliveries()).find(({ id }) => id !== original.id && id !== mutation.id),
+          "semantic copy",
+        );
+        await processStagedForgeDelivery(first.db, copy.id);
+        expect((await deliveries()).find(({ id }) => id === copy.id)).toMatchObject({
+          status: "settled",
+          decision: "deduped",
+          reason: "forge_semantic_duplicate",
+        });
+        expect(await first.db.select({ id: tasks.id }).from(tasks)).toEqual([{ id: task.id }]);
+        expect(await aliases()).toHaveLength(1);
+        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      },
+    );
+
     function arbitrationKey(kind: "conversation" | "subject" | "occurrence", value: string) {
       return JSON.stringify(["forge-routing-v1", accountId, "github", origin, repoId, kind, value]);
     }

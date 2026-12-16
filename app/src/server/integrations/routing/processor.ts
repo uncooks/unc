@@ -907,15 +907,17 @@ async function processClaimedIntegrationDeliveryInternal(
           code: "unexpected_failure",
           reason: "delivery_failed",
         });
-      if (error instanceof StagedSenderIneligible && lane === "scalar" && attempt < 2) {
-        await discardStagedSubject(db, context);
+      if (error instanceof StagedSenderIneligible && attempt < 2) {
+        if (lane === "scalar") await discardStagedSubject(db, context);
+        else {
+          // Reproject from this attempt's frozen original and the current subject.
+          // Another eligible attempt may still use the staged mutation.
+          context.inbox = effectiveInbox(inbox, delivery);
+          contentPrepared = false;
+        }
         continue;
       }
-      if (
-        transient(error) &&
-        !(lane === "staged-forge" && error instanceof StagedSenderIneligible) &&
-        attempt < 2
-      ) {
+      if (transient(error) && attempt < 2) {
         if (error instanceof CodeOwnershipObservationChanged) {
           await resetPreparedOccurrence(db, delivery);
           contentPrepared = false;
