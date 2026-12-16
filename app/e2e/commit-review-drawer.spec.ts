@@ -1732,15 +1732,19 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
 
   test("a summary-only commit explains itself instead of claiming no changes", async ({ page }) => {
     const origin = projectBaseURL();
-    await page.setViewportSize({ width: 390, height: 844 });
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await gotoResolved(page, `${origin}/api/go/task/${taskId}`);
     await suppressToastPointerEvents(page);
 
-    await page.getByText("feat: e2e commit past the size cap", { exact: false }).first().click();
+    // From the sidebar's Git row: the comments earlier tests sent push this
+    // older commit out of the chat transcript's rendered window.
+    await page
+      .getByRole("button", { name: "Commit: feat: e2e commit past the size cap", exact: true })
+      .click();
     await expect(page.getByRole("button", { name: "Expand drawer" })).toBeVisible({
       timeout: 20_000,
     });
+    await page.setViewportSize({ width: 390, height: 844 });
     await enterReview(page);
 
     // The file list survived the cap, so the tree is real.
