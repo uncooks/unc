@@ -4825,7 +4825,12 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(3);
     });
 
-    it("held tag failure during account deletion does not starve another tag or pinned CI", async () => {
+    it("held tag failure during account deletion does not starve another tag or pinned CI", () =>
+      checkDeletionIsolation("drain"));
+    it("held tag restart leaves a deleting account's reservation intact and runs healthy work", () =>
+      checkDeletionIsolation("restart"));
+
+    async function checkDeletionIsolation(mode: "drain" | "restart") {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
@@ -4847,20 +4852,22 @@ describePostgres("remote webhook transport", () => {
       await app("departing", "42", owner);
       const a = await activate(row, "comment.created", { runtimeId: host.runtimeId });
       const tag = { ref: "refs/tags/v1", after: headSha };
-      expect(
-        (
-          await signedDirect(
-            a,
-            "first",
-            {
-              ...tag,
-              repository: { ...itemRepo, pushed_at: revisionTime },
-              sender: actor,
-            },
-            "push",
-          )
-        ).status,
-      ).toBe(200);
+      if (mode === "restart")
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+          firstBind: machine.consumer.firstBind,
+        });
+      const response = await signedDirect(
+        a,
+        "first",
+        { ...tag, repository: { ...itemRepo, pushed_at: revisionTime }, sender: actor },
+        "push",
+      );
+      if (mode === "restart") {
+        expect(response.status).not.toBe(200);
+        await first.query(
+          "update webhook_deliveries set next_attempt_at=to_timestamp(1) where delivery_id='first'",
+        );
+      } else expect(response.status).toBe(200);
       await first.db
         .update(accounts)
         .set({ deletionStartedAt: now() })
@@ -4893,9 +4900,28 @@ describePostgres("remote webhook transport", () => {
         ),
       ).toEqual([{ account_id: accountId }]);
 
-      await expect(machine.drain()).rejects.toMatchObject({
-        errors: [{ errors: [expect.any(AccountDeletionStartedError)] }],
-      });
+      if (mode === "restart") {
+        const journal = await receipt("first");
+        expect(journal.status).toBe("failed");
+        const reservation = () =>
+          first.query(
+            "select id,access_target from integration_inbox where account_id=$1 and event_type='github.tag.state'",
+            [owner],
+          );
+        const before = await reservation();
+        expect(before).toMatchObject([
+          {
+            id: journal.remoteRetry?.forgeRouting?.machine?.binding,
+            access_target: { frozen: { state: "reserved", completion: null } },
+          },
+        ]);
+        await machine.restart();
+        expect(await reservation()).toEqual(before);
+        expect(await receipt("first")).toEqual(journal);
+      } else
+        await expect(machine.drain()).rejects.toMatchObject({
+          errors: [{ errors: [expect.any(AccountDeletionStartedError)] }],
+        });
       expect(
         await first.query(
           "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
@@ -4909,7 +4935,7 @@ describePostgres("remote webhook transport", () => {
           "select account_id from forge_ci_head_states where inventory_status is not null",
         ),
       ).toEqual([{ account_id: accountId }]);
-    });
+    }
 
     it("held tag release revocation before proof settles without provider demand", async () => {
       const { b } = await gitlabReleaseOwner();

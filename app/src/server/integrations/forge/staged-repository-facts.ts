@@ -26,6 +26,7 @@ import {
 import { assertAccountDeletionAuthorityHeld } from "@/server/db/account-deletion-authority";
 import {
   assertRemoteCoverageHeld,
+  lockLiveRemoteCoverage,
   lockRemoteCoverage,
   type RemoteRef,
 } from "@/server/git/remote-connection";
@@ -696,7 +697,7 @@ export async function recoverMachineFacts(db: AppDb) {
   for (const row of rows)
     await db.transaction(async (tx) => {
       const ref = legacyFrozenSchema.parse(row.access.frozen).target;
-      await lockRemoteCoverage(tx, ref.accountId);
+      if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
       await lockForgeRemoteTargets(tx, [ref]);
       const [current] = await tx
         .select()

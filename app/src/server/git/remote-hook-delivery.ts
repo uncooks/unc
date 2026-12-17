@@ -20,13 +20,12 @@ import {
   webhookInstallationTargets as targets,
 } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
-import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { legacyOriginId } from "./legacy-authority";
 import {
-  lockRemoteCoverage,
+  lockLiveRemoteCoverage,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -107,18 +106,6 @@ async function lockRemoteOwner(tx: Tx, ref: RemoteRef) {
   if (!project) return null;
   const [remote] = await tx.select().from(projectGitRemotes).where(owner(ref)).for("update");
   return remote ? { remote, projectDeleting: project.deletion !== null } : null;
-}
-
-async function lockCoverage(tx: Tx, accountId: string) {
-  const [account] = await tx
-    .select({ id: accounts.id })
-    .from(accounts)
-    .where(eq(accounts.id, accountId));
-  if (!account) return false;
-  const authority = await lockAccountDeletionAuthority(tx, accountId, "update");
-  if (authority.deletionStartedAt) return false;
-  await lockRemoteCoverage(tx, accountId);
-  return true;
 }
 
 function wireId(value: JsonValue | undefined) {
@@ -312,7 +299,7 @@ async function claimDirect(
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { target } = input;
-    const liveAccount = await lockCoverage(tx, target.accountId);
+    const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId);
     // Deletion cancels journal ownership explicitly; no new work takes its place.
     if (!liveAccount) return { outcome: "rejected" };
     const locked = await lockRemoteOwner(tx, target);
@@ -414,7 +401,7 @@ async function runDirect(
   const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
   try {
     return await db.transaction(async (tx) => {
-      if (!(await lockCoverage(tx, claimedInput.target.accountId))) return "in_progress";
+      if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return "in_progress";
       const owner = await lockRemoteOwner(tx, claimedInput.target);
       if (!owner || owner.projectDeleting) return "in_progress";
       const now = await receiptClock(tx, at);
@@ -450,7 +437,7 @@ async function runDirect(
     });
   } catch (error) {
     await db.transaction(async (tx) => {
-      if (!(await lockCoverage(tx, claimedInput.target.accountId))) return;
+      if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return;
       const owner = await lockRemoteOwner(tx, claimedInput.target);
       if (owner?.remote.state === "attached" && !owner.projectDeleting) await fail(tx, claim, at);
     });
@@ -535,7 +522,7 @@ async function claimFanout(
 
     const rows: (typeof targets.$inferInsert)[] = [];
     const bindings: RemoteHookAdmittedDelivery[] = [];
-    if (accountId && (await lockCoverage(tx, accountId))) {
+    if (accountId && (await lockLiveRemoteCoverage(tx, accountId))) {
       const ordered = [...byRemote.values()].sort(
         (a, b) =>
           a.target.projectId.localeCompare(b.target.projectId) ||
@@ -691,7 +678,7 @@ async function runFanout(
     const target = remoteHookTargetSchema.parse(item.target);
     try {
       await db.transaction(async (tx) => {
-        if (!(await lockCoverage(tx, target.accountId))) return;
+        if (!(await lockLiveRemoteCoverage(tx, target.accountId))) return;
         const owner = await lockRemoteOwner(tx, target);
         if (!owner || owner.projectDeleting) return;
         const now = await receiptClock(tx, at);
@@ -729,7 +716,7 @@ async function runFanout(
     } catch (error) {
       failure ??= error instanceof Error ? error : new Error("Remote target admission failed");
       await db.transaction(async (tx) => {
-        if (!(await lockCoverage(tx, target.accountId))) return;
+        if (!(await lockLiveRemoteCoverage(tx, target.accountId))) return;
         const owner = await lockRemoteOwner(tx, target);
         if (owner?.remote.state !== "attached" || owner.projectDeleting) return;
         const now = await receiptClock(tx, at);

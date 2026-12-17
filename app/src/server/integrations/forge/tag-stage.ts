@@ -2,7 +2,7 @@ import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-
 import { FIRST_RECEIPT, firstRelease } from "./tag-receipt";
 import { legacyObservation, scalarAmbiguity } from "./tag-history";
 import type { AppDb } from "@/server/db/client";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { and, eq, sql } from "drizzle-orm";
@@ -334,7 +334,7 @@ export async function recoverTagReservations(db: AppDb) {
     .from(inbox)
     .where(reserved)) {
     await db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, row.account);
+      if (!(await lockLiveRemoteCoverage(tx, row.account))) return;
       const [orphan] = await tx
         .select()
         .from(inbox)

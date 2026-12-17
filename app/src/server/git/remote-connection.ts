@@ -713,6 +713,16 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
   if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
 }
 
+/** Delivery and replay leave pending work to deletion once the account fence closes. */
+export async function lockLiveRemoteCoverage(tx: Tx, accountId: string) {
+  const { rows } = await tx.execute(
+    sql`select id from accounts where id=${accountId} and deletion_started_at is null for update`,
+  );
+  if (!rows.length) return false;
+  await lockRemoteCoverage(tx, accountId);
+  return true;
+}
+
 export async function lockRemoteCoverage(
   tx: Tx,
   accountId: string,
