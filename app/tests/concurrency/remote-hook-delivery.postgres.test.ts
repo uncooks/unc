@@ -5173,9 +5173,12 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "restart");
       },
     );
-    it.each(["ready", "revoked"] as const)("drains the staged FIFO head once: %s", async (mode) => {
-      await exerciseDrain("github", mode);
-    });
+    it.each(["ready", "revoked", "exhaustion"] as const)(
+      "drains the staged FIFO head once: %s",
+      async (mode) => {
+        await exerciseDrain("github", mode);
+      },
+    );
     it.each(["github", "gitlab"] as const)(
       "dispatches guarded staged inputs: %s",
       async (provider) => {
@@ -5365,6 +5368,7 @@ describePostgres("remote webhook transport", () => {
         | "uncertain"
         | "overlap"
         | "lease"
+        | "exhaustion"
         | "ready"
         | "revoked"
         | "restart"
@@ -7057,6 +7061,25 @@ describePostgres("remote webhook transport", () => {
       const entries = await rows();
       expect(entries, await reportDeliveries()).toHaveLength(2);
       expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
+      if (mode === "exhaustion") {
+        const { exerciseMailboxRecovery } = await import("../helpers/mailbox-recovery");
+        await exerciseMailboxRecovery(
+          env,
+          second,
+          "staged",
+          must(entries[0], "head").deliveryId,
+          must(entries[1], "successor").deliveryId,
+        );
+        expect(
+          (
+            await first.db
+              .select()
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.kind, "integration_delivery"))
+          ).map((p) => p.integrationDeliveryId),
+        ).toEqual([entries[1]?.deliveryId]);
+        return;
+      }
       expect(await createIntegrationMailboxJob(first.db).claim(first.db, { limit: 2 })).toEqual([]);
       if (mode === "restart" || correction) {
         if (!correction) {

@@ -3458,62 +3458,58 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   it("resumes the exhausted mailbox after a full page of remote and machine entries", async () => {
     const f = await runningOwner();
     const { createIntegrationMailboxJob } = await import("@/server/integrations/routing/mailbox");
-    const a = await seed.db.transaction((tx) => admitPreparedInboxOccurrence(tx, f.occurrence()));
-    if (!a.deliveryId) throw new Error("Missing delivery");
+    const { exerciseMailboxRecovery } = await import("../helpers/mailbox-recovery");
     const poll = () => createIntegrationMailboxJob(first.db).claim(first.db, { limit: 1 });
-    const begins = () => firstQueries.filter((q) => /^begin/i.test(q)).length;
     firstQueries.length = 0;
     expect(await poll()).toEqual([]);
-    const idleTransactions = begins();
-    const idleReads = firstQueries.length;
-    await seed.query(
-      `WITH copies AS (
-        INSERT INTO integration_inbox(account_id,provider,connection_key,occurrence_id,
-          payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-        SELECT i.account_id,i.provider,i.connection_key,'expired-mail-'||n,
-          i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,i.payload,
-          jsonb_build_object('frozen',jsonb_build_object('mode',
-            CASE WHEN n=1 THEN 'pinned_machine' ELSE 'remote_ingress' END)), i.received_at
-        FROM integration_inbox i JOIN integration_inbox_deliveries d ON d.inbox_id=i.id
-        CROSS JOIN generate_series(1,32)n WHERE d.id=$1 RETURNING id,account_id
-      ), deliveries AS (
-        INSERT INTO integration_inbox_deliveries(inbox_id,account_id,status)
-        SELECT id,account_id,'settled' FROM copies RETURNING id
-      )
-      INSERT INTO task_input_mailbox(task_id,delivery_id,payload,sender,retry_gave_up_at)
-      SELECT $2,id,'other','{}',now() FROM deliveries`,
-      [a.deliveryId, f.taskId],
-    );
-    try {
-      // The scalar queue also owns the case where payload retention has removed the delivery.
-      const orphan = randomUUID();
+    const idle = {
+      transactions: firstQueries.filter((q) => /^begin/i.test(q)).length,
+      statements: firstQueries.length,
+    };
+    const head = await admitOwner(f);
+    const next = await admitOwner(f);
+    for (const entry of [head, next]) {
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({
+          taskId: f.taskId,
+          destinationProjectId: f.projectId,
+          status: "settled",
+          decision: "followup",
+          settledAt: new Date(),
+          dueAt: null,
+        })
+        .where(eq(integrationInboxDeliveries.id, entry.deliveryId));
+      await seed.db
+        .update(integrationReceipts)
+        .set({ taskId: f.taskId, decision: "followup" })
+        .where(eq(integrationReceipts.id, entry.receiptId));
       await seed.db.insert(taskInputMailbox).values({
         taskId: f.taskId,
-        deliveryId: orphan,
+        deliveryId: entry.deliveryId,
         payload: "scalar",
         sender: { userId: f.userId },
-        retryGaveUpAt: new Date(),
+        dueAt: new Date(0),
       });
-      const drained = () =>
-        seed.query(
-          "SELECT delivery_id FROM task_input_mailbox WHERE task_id=$1 AND drained_at IS NOT NULL",
-          [f.taskId],
-        );
-      firstQueries.length = 0;
-      expect(await poll()).toEqual([]);
-      // The unowned page costs no settlement transactions or per-row origin reads.
-      expect(begins()).toBe(idleTransactions);
-      expect(firstQueries).toHaveLength(idleReads);
-      expect(await drained()).toEqual([]);
-      expect(await poll()).toEqual([]);
-      expect(await drained()).toEqual([{ delivery_id: orphan }]);
-    } finally {
-      await seed.db.delete(taskInputMailbox).where(eq(taskInputMailbox.taskId, f.taskId));
-      await seed.query(
-        "DELETE FROM integration_inbox WHERE account_id=$1 AND occurrence_id LIKE 'expired-mail-%'",
-        [f.accountId],
-      );
     }
+    await exerciseMailboxRecovery(env, first, "scalar", head.deliveryId, next.deliveryId, idle);
+
+    // Missing payload after retention remains scalar cleanup.
+    const orphan = randomUUID();
+    await seed.db.insert(taskInputMailbox).values({
+      taskId: f.taskId,
+      deliveryId: orphan,
+      payload: "scalar",
+      sender: { userId: f.userId },
+      retryGaveUpAt: new Date(),
+    });
+    expect(await poll()).toEqual([]);
+    expect(
+      await seed.query(
+        "select id from task_input_mailbox where delivery_id=$1 and drained_at is not null",
+        [orphan],
+      ),
+    ).toHaveLength(1);
   });
 
   it.each(["drain", "exhaustion"] as const)(
