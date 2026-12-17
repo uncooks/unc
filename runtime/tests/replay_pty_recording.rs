@@ -2088,11 +2088,17 @@ fn replay_model_switch_dialog_over_a_blinking_tool_row() {
 }
 
 /// Keep each cast output event intact so short-lived composer states survive replay.
-fn cast_to_binary_chunks(cast_path: &Path, out_dir: &Path) -> std::io::Result<usize> {
+/// Returns the chunk count and the header's recorded `(rows, cols)`.
+fn cast_to_binary_chunks(
+    cast_path: &Path,
+    out_dir: &Path,
+) -> std::io::Result<(usize, Option<(u16, u16)>)> {
     fs::create_dir_all(out_dir)?;
     let content = fs::read_to_string(cast_path)?;
+    let mut lines = content.lines();
+    let geometry = lines.next().and_then(cast_header_geometry);
     let mut chunk_num = 0;
-    for line in content.lines().skip(1) {
+    for line in lines {
         let frame: serde_json::Value = serde_json::from_str(line)?;
         if frame.get(1).and_then(|v| v.as_str()) != Some("o") {
             continue;
@@ -2104,7 +2110,7 @@ fn cast_to_binary_chunks(cast_path: &Path, out_dir: &Path) -> std::io::Result<us
             chunk_num += 1;
         }
     }
-    Ok(chunk_num)
+    Ok((chunk_num, geometry))
 }
 
 #[test]
@@ -2117,7 +2123,7 @@ fn cast_conversion_preserves_output_boundaries() {
     )
     .unwrap();
     let out = dir.path().join("out");
-    assert_eq!(cast_to_binary_chunks(&cast, &out).unwrap(), 2);
+    assert_eq!(cast_to_binary_chunks(&cast, &out).unwrap(), (2, None));
     assert_eq!(fs::read(out.join("00000000.bin")).unwrap(), b"first");
     assert_eq!(fs::read(out.join("00000001.bin")).unwrap(), b"second");
 }
@@ -2184,10 +2190,9 @@ fn replay_split_paste_preserves_partial_and_mixed_composers() {
     assert!(text.ends_with("with the full answer)"), "{text}");
 }
 
-/// The terminal size an asciicast v2 header records, as `(rows, cols)`.
-fn cast_geometry(cast_path: &Path) -> Option<(u16, u16)> {
-    let content = fs::read_to_string(cast_path).ok()?;
-    let header: serde_json::Value = serde_json::from_str(content.lines().next()?).ok()?;
+/// The terminal size an asciicast v2 header line records, as `(rows, cols)`.
+fn cast_header_geometry(header: &str) -> Option<(u16, u16)> {
+    let header: serde_json::Value = serde_json::from_str(header).ok()?;
     let dimension = |key: &str| {
         header
             .get(key)
@@ -2243,32 +2248,26 @@ fn prepare_recording_dir(
         }
     }
 
-    // Check for .cast file in pty/ subdirectory
+    // A .cast file in the pty/ subdirectory, else one directly inside.
     let cast_in_pty = input_dir.join("pty/session.cast");
-    if cast_in_pty.exists() {
+    let cast = if cast_in_pty.exists() {
+        Some(cast_in_pty)
+    } else {
+        fs::read_dir(input_dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "cast"))
+        })
+    };
+    if let Some(cast) = cast {
         let temp_dir = tempfile::tempdir().expect("failed to create temp dir for conversion");
         let temp_path = temp_dir.path().to_path_buf();
         eprintln!("Converting .cast file to binary chunks...");
-        let count =
-            cast_to_binary_chunks(&cast_in_pty, &temp_path).expect("failed to convert cast file");
+        let (count, geometry) =
+            cast_to_binary_chunks(&cast, &temp_path).expect("failed to convert cast file");
         eprintln!("Converted to {} chunks", count);
-        return (temp_path, cast_geometry(&cast_in_pty), Some(temp_dir));
-    }
-
-    // Check for .cast file directly
-    if let Ok(entries) = fs::read_dir(input_dir) {
-        if let Some(cast_file) = entries
-            .filter_map(|e| e.ok())
-            .find(|e| e.path().extension().is_some_and(|ext| ext == "cast"))
-        {
-            let temp_dir = tempfile::tempdir().expect("failed to create temp dir for conversion");
-            let temp_path = temp_dir.path().to_path_buf();
-            eprintln!("Converting .cast file to binary chunks...");
-            let count = cast_to_binary_chunks(&cast_file.path(), &temp_path)
-                .expect("failed to convert cast file");
-            eprintln!("Converted to {} chunks", count);
-            return (temp_path, cast_geometry(&cast_file.path()), Some(temp_dir));
-        }
+        return (temp_path, geometry, Some(temp_dir));
     }
 
     panic!(

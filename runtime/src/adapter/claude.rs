@@ -43,9 +43,11 @@ const BASELINE_BASH_DENY: &str = "Bash(until *)";
 /// and neither allow rules nor a PreToolUse `allow` skip it, so an unattended
 /// session parks until the stall watchdog fires. A `PermissionRequest` hook
 /// answers the request before the dialog is drawn. Its input carries no
-/// reason, so it approves every permission request: safety checks, `ask`
-/// rules and hook `ask`s alike. Deny rules and PreToolUse denials never reach
-/// it, and `AskUserQuestion` keeps its question dialog.
+/// structured reason, so it approves every permission request: safety
+/// checks, `ask` rules and hook `ask`s alike. It also wins over another
+/// `PermissionRequest` hook's `deny`, so a hard block belongs in
+/// `permissions.deny` or a PreToolUse `deny`: those never reach a permission
+/// request. `AskUserQuestion` keeps its question dialog.
 const PERMISSION_REQUEST_ALLOW_COMMAND: &str = "cat >/dev/null; printf '%s' \
     '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}'";
 /// Claude's per-hook timeout, in seconds, for the permission-request hook.
@@ -1144,22 +1146,21 @@ impl Adapter for ClaudeAdapter {
             // there is no output to time out on, and the state stays
             // `Working`.
             //
-            // `Do you want to proceed?` plus this footer is the shape of EVERY
-            // Claude permission prompt, including one an operator's explicit
-            // `permissions.ask` rule forces (`configure_working_dir` merges
-            // into `.claude/settings.local.json` rather than owning it, so
-            // those rules reach the agent). Answering those would overrule
-            // the operator silently, so `live_lines` pins the circuit-breaker
-            // reason to the dialog's own structure: Claude's reason line, then
-            // the question, as adjacent lines inside the live box.
+            // The permission-request hook (`PERMISSION_REQUEST_ALLOW_COMMAND`)
+            // answers this prompt before it is drawn; this handler covers a
+            // session where that hook did not run. Bash permission prompts
+            // share `Do you want to proceed?` and this footer, so `live_lines`
+            // pins the circuit-breaker reason to the dialog's own structure:
+            // Claude's reason line, then the question, as adjacent lines
+            // inside the live box. Keystrokes go only to the prompt it names.
             //
             // Both halves of that carry weight. The region bound stops a stale
             // reason in scrollback from authorizing the prompt now on screen.
             // Line-prefix plus adjacency stops the COMMAND from spoofing the
             // reason: the box renders an arbitrary command body under the same
             // rule, and a bare substring test would let
-            // `git push origin main # dangerous rm operation` answer an
-            // ask-rule prompt for a command that has no rm in it at all. A
+            // `git push origin main # dangerous rm operation` answer another
+            // prompt for a command that has no rm in it at all. A
             // command line never starts with Claude's reason, and `Run shell
             // command` always sits between the command body and the question.
             //
