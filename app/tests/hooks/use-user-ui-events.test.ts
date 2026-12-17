@@ -3,7 +3,13 @@ import superjson from "superjson";
 import type { EffectCallback } from "react";
 import type { WsChannelOptions } from "@/lib/ws-channel";
 import type { UserSignal } from "@/lib/user-event-wire";
-import { onlineManager, QueryClient, QueryObserver, type QueryKey } from "@tanstack/react-query";
+import {
+  hashKey,
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { createTRPCQueryUtils, getQueryKey } from "@trpc/react-query";
 import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
@@ -18,6 +24,7 @@ import {
 import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
+import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -355,6 +362,7 @@ describe("connection edge during visibility catch-up", () => {
     // client is part of the provider's bound utils.
     mocks.utils.mockReturnValue({
       ...utils,
+      invalidate: utils.invalidate,
       task: utils.task,
       project: utils.project,
       user: utils.user,
@@ -1078,6 +1086,50 @@ describe("connection edge during visibility catch-up", () => {
     await done;
     for (const key of reads) expect(queryClient.getQueryData(key)).toBeUndefined();
     expect(queryClient.getQueryData(kept)).toEqual({ cached: true });
+  });
+
+  it("on reconnect, lets the open picker's one warm-tree recovery finish", async () => {
+    const f = providerHarness();
+    f.visible();
+    await settle();
+    const { queryClient } = f;
+    const queryKey = getQueryKey(
+      trpc.project.listRepoFiles,
+      {
+        projectId: scope.projectId,
+        ref: "main",
+        scope: { taskId: scope.taskId, remoteId: "origin", expectedCardChangeSeq: 5 },
+      },
+      "query",
+    );
+    const hash = hashKey(queryKey);
+    queryClient.setQueryData(queryKey, { files: ["old"] });
+    const budget = new RepositoryTreeBudget(queryClient);
+    cleanups.push(budget.observe());
+    budget.sync(hash, true);
+    const fresh = Promise.withResolvers<{ files: string[] }>();
+    const aborted = vi.fn();
+    const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener("abort", aborted);
+      return fresh.promise;
+    });
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: read,
+      staleTime: Infinity,
+      ...budget.queryOptions(hash, true),
+    });
+    cleanups.push(observer.subscribe(() => undefined));
+    expect(read).not.toHaveBeenCalled();
+    must(mocks.options, "user socket").onOpen?.(false);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    expect(queryClient.getQueryData(queryKey)).toBeUndefined();
+    fresh.resolve({ files: ["fresh"] });
+    await settle();
+    expect(aborted).not.toHaveBeenCalled();
+    expect(queryClient.getQueryData(queryKey)).toEqual({ files: ["fresh"] });
+    expect(budget.mayRead(hash)).toBe(false);
   });
 
   it("refreshes open runtime-name readers on runtimeChanged", async () => {

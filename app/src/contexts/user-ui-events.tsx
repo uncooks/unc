@@ -183,6 +183,13 @@ const REPOSITORY_READ_PATHS = new Set([
   "project.listRepoFiles",
 ]);
 
+function repositoryReadPath(queryKey: QueryKey): string | null {
+  const head = queryKey[0];
+  if (!Array.isArray(head)) return null;
+  const path = head.join(".");
+  return REPOSITORY_READ_PATHS.has(path) ? path : null;
+}
+
 /**
  * Reconnect catch-up for repository reads: a missed project or access change
  * may have retired a remote or revoked access, so every answer read before
@@ -210,10 +217,8 @@ export async function resetRepositoryReads(
 ) {
   const filters = {
     predicate: (query: { queryKey: QueryKey }) => {
-      const head = query.queryKey[0];
-      if (!Array.isArray(head)) return false;
-      const path = (head as string[]).join(".");
-      if (!REPOSITORY_READ_PATHS.has(path)) return false;
+      const path = repositoryReadPath(query.queryKey);
+      if (!path) return false;
       const input = (
         query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
       )?.input;
@@ -1234,7 +1239,9 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // On `/ws/user` reconnect, reconcile state missed while disconnected.
-  // `/ws/user` has no `?after=` replay, so catch-up splits three ways:
+  // `/ws/user` has no `?after=` replay, so catch-up splits four ways:
+  // - repository reads reset once: a broad refetch between cancellation and
+  //   reset can spend the open file picker's only recovery on a canceled read;
   // - `task.list` (every task in every open project) takes precise
   //   per-project cursor pages + a membership-aware merge for the projects on
   //   screen (`reconcileTaskLists`);
@@ -1253,7 +1260,9 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) =>
-            !isTaskListQuery(query.queryKey) && !isProjectMembershipGatedQuery(query.queryKey),
+            !isTaskListQuery(query.queryKey) &&
+            !isProjectMembershipGatedQuery(query.queryKey) &&
+            !repositoryReadPath(query.queryKey),
         }),
       ),
       observeClientWork(refreshProjectMembershipThenDoneReads(queryClient)),
