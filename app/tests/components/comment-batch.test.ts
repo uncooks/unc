@@ -5,6 +5,8 @@ import { CommentCard } from "@/components/comments/comment-card";
 import { CommentBar } from "@/components/comments/comment-bar";
 import { CommentNavigator, commentCountLabel } from "@/components/comments/comment-navigator";
 import { pressDismisses } from "@/components/comments/use-outside-press";
+import { CommandDraftStore } from "@/lib/command-drafts";
+import { useTrayNote } from "@/components/comments/use-tray-note";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
 import {
   createCommentCommitLifecycle,
@@ -102,6 +104,38 @@ describe("shared comment surface", () => {
     expect(html.indexOf(">Approve<")).toBeLessThan(html.indexOf(">Note<"));
     expect(html.indexOf(">Note<")).toBeLessThan(html.indexOf(">Comment<"));
     expect(html.indexOf(">Comment<")).toBeLessThan(html.indexOf(">Validate<"));
+  });
+  it("renders a tray field, action and decision row in that order with an inline reason", () => {
+    function Tray() {
+      const note = useTrayNote({
+        owner: "tray-preview",
+        field: "note",
+        root: null,
+        layers: createCommentLayerScope(),
+        prose: null,
+        prepare: () => ({ kind: "submit", payload: "oversize" }),
+        limits: () => "Keep the comment shorter.",
+        submit: vi.fn(),
+        discardUploads: vi.fn(),
+      });
+      return createElement(CommentBar, {
+        verb: "request-changes",
+        surfaceNote: createElement(SurfaceNoteField, note.fieldProps),
+        hint: "Select text to comment.",
+        decisions: createElement("button", null, "Accept"),
+        action: { onClick: note.runPrimary },
+        disabledReason: note.disabledReason,
+      });
+    }
+    const html = renderToStaticMarkup(createElement(Tray));
+    expect(html).toContain("comment-bar--tray");
+    expect(html.indexOf("textarea")).toBeLessThan(html.indexOf("Request changes"));
+    expect(html.indexOf("Request changes")).toBeLessThan(html.indexOf(">Accept<"));
+    expect(html).toContain("Select text to comment.");
+    const reasonId = /class="comment-bar-reason" id="([^"]+)"/.exec(html)?.[1];
+    expect(reasonId).toBeTruthy();
+    expect(html).toContain(`aria-describedby="${reasonId}"`);
+    expect(html).toContain('disabled=""');
   });
   it("joins the host action to the list chevron, and renders nothing at zero", () => {
     const base = { onReveal: vi.fn(), onClear: vi.fn() };
@@ -355,6 +389,122 @@ describe("anchored comment popover", () => {
     expect(commentRevealDelta(anchor.last, { ...bounds, bottom: body.top - 12 })).toEqual({
       x: 0,
       y: 0,
+    });
+  });
+});
+
+describe("shared tray draft lifetime", () => {
+  const owner = "plan:one";
+  const field = "note";
+
+  function editor(initial = "") {
+    let value = initial;
+    return {
+      read: () => value,
+      refresh: (markdown: string) => {
+        value = markdown;
+      },
+    };
+  }
+
+  it("counts a batch after unmount and appends against the reopened live document", () => {
+    const store = new CommandDraftStore();
+    const runtime = store.trayNotes;
+    const chat = editor();
+    const unmount = runtime.mount(owner, field, chat);
+    chat.refresh("Text typed before closing");
+    const batch = runtime.captureNoteUpload(owner, field, chat, vi.fn());
+
+    unmount();
+    expect(runtime.isUploading(owner)).toBe(true);
+    expect(store.get(owner).note).toBe("Text typed before closing");
+
+    const reopened = editor();
+    runtime.mount(owner, field, reopened);
+    expect(batch.canInsert()).toBe(false);
+    reopened.refresh("Newer edits");
+    batch.append("[file]");
+    batch.finish();
+    expect(runtime.isUploading(owner)).toBe(false);
+    expect(reopened.read()).toBe("Newer edits [file]");
+    expect(store.get(owner).note).toBe("Newer edits [file]");
+  });
+
+  it("deletes old-generation uploads without touching the reopened draft or batch", () => {
+    const store = new CommandDraftStore();
+    const runtime = store.trayNotes;
+    const discard = vi.fn();
+    const adopt = vi.fn();
+    const closing = editor();
+    const unmount = runtime.mount(owner, field, closing);
+    closing.refresh("Old draft");
+    const batch = runtime.captureNoteUpload(owner, field, closing, discard);
+    store.discard(owner);
+    unmount();
+
+    const reopened = editor();
+    runtime.mount(owner, field, reopened);
+    expect(reopened.read()).toBe("");
+    const next = runtime.captureNoteUpload(owner, field, reopened, discard);
+    expect(batch.onUploaded(["late-file"], adopt)).toBe(false);
+    batch.append("[old file]");
+    batch.finish();
+    expect(discard).toHaveBeenCalledExactlyOnceWith(["late-file"]);
+    expect(adopt).not.toHaveBeenCalled();
+    expect(store.get(owner)).toEqual({});
+    expect(runtime.isUploading(owner)).toBe(true);
+    next.finish();
+    expect(runtime.isUploading(owner)).toBe(false);
+  });
+
+  it("flushes before transferring the lease and fences an old debounced emission", () => {
+    const store = new CommandDraftStore();
+    const runtime = store.trayNotes;
+    const chat = editor();
+    const unmount = runtime.mount(owner, field, chat);
+    const drawer = editor();
+    runtime.mount(owner, field, drawer);
+
+    chat.refresh("Chat keystrokes");
+    runtime.reportEmpty(owner, field, chat, false);
+    expect(runtime.isEmpty(owner, field)).toBe(false);
+    expect(store.get(owner)).toEqual({});
+    const oldEmission = runtime.captureChange(owner, field, chat);
+    expect(oldEmission).toBeDefined();
+    runtime.takeLease(owner, field, drawer);
+    expect(store.get(owner).note).toBe("Chat keystrokes");
+    expect(drawer.read()).toBe("Chat keystrokes");
+
+    drawer.refresh("Drawer keystrokes");
+    runtime.takeLease(owner, field, chat);
+    expect(chat.read()).toBe("Drawer keystrokes");
+    oldEmission?.("Chat keystrokes");
+    unmount();
+    expect(store.get(owner).note).toBe("Drawer keystrokes");
+  });
+
+  it("scopes capture and settlement, preserving even an edit still in the debounce", () => {
+    const store = new CommandDraftStore();
+    const runtime = store.trayNotes;
+    const chat = editor();
+    store.set(owner, "note", "Send me");
+    store.set(owner, "rejectFeedback", "Keep me");
+    runtime.mount(owner, field, chat);
+    const sent = store.capture(owner, "one", {}, ["note"]);
+    expect(sent.values).toEqual({ note: "Send me" });
+    chat.refresh("A newer note");
+    store.settle("one", sent);
+    expect(store.get(owner)).toEqual({ note: "A newer note", rejectFeedback: "Keep me" });
+
+    const next = store.capture(owner, "two", {}, ["note"]);
+    store.settle("two", next);
+    expect(store.get(owner)).toEqual({ rejectFeedback: "Keep me" });
+    expect(chat.read()).toBe("");
+    store.restore(next);
+    expect(store.get(owner)).toEqual({ note: "A newer note", rejectFeedback: "Keep me" });
+    expect(chat.read()).toBe("A newer note");
+    expect(store.capture(owner, "approve", { planRevision: 3 }, []).values).toEqual({
+      planRevision: 3,
     });
   });
 });

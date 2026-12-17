@@ -111,6 +111,7 @@ const readWhenEnabled =
   };
 vi.mock("@/components/providers", () => ({
   trpc: {
+    useUtils: () => ({}),
     memory: {
       searchAsAgent: {
         useQuery: (input: { projectId: string }) => {
@@ -156,6 +157,7 @@ vi.mock("@/components/ui/drawer", () => {
     createElement("div", null, children);
   return {
     Drawer: passthrough,
+    DrawerClose: passthrough,
     DrawerContent: passthrough,
     DrawerDescription: passthrough,
     DrawerHeader: passthrough,
@@ -724,6 +726,17 @@ describe("staged search hits open their staged content", () => {
       expect(shared).toContain("shared body");
       expect(shared).not.toContain("staged body");
       expect(previews.reads).toEqual([{ path: "getBySeq", input: { projectId: "p1", seq: 2 } }]);
+      // A memory ref names no project: another project's memory shows none.
+      expect(shared).not.toContain("memory://");
+
+      memoryLink.stack = actual.pushMemoryLinkTarget([], 2, { projectId: "p-route" });
+      expect(renderToStaticMarkup(createElement(MemoryLinkStack))).toContain("memory://2");
+      // A pending stage is not an applied memory, in the reader's project too.
+      memoryLink.stack = actual.pushMemoryLinkTarget([], 2, {
+        projectId: "p-route",
+        stageId: "stage-2",
+      });
+      expect(renderToStaticMarkup(createElement(MemoryLinkStack))).not.toContain("memory://");
     } finally {
       memoryLink.stack = [];
     }

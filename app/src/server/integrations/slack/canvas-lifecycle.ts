@@ -8,7 +8,7 @@ import {
   slackCanvasPublicationDocuments,
   slackCanvasPublishRequests,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
 } from "@/server/db/schema";
 import type { SyncDb } from "@/server/integrations/provider-sync-storage";
@@ -152,12 +152,13 @@ export async function discoverSlackCanvasMembershipWithdrawal(
   }
   const ids = [...taskIds];
   const attached = db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.accountId, input.accountId),
-        ids.length ? inArray(taskDocumentAttachments.taskId, ids) : sql`false`,
+        eq(taskAttachments.kind, "document"),
+        eq(taskAttachments.accountId, input.accountId),
+        ids.length ? inArray(taskAttachments.taskId, ids) : sql`false`,
       ),
     );
   const knownDocumentIds = [

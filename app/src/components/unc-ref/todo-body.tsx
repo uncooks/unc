@@ -4,8 +4,8 @@ import { useMemo } from "react";
 import { CheckCircle2, Circle } from "lucide-react";
 import { trpc } from "@/components/providers";
 import { MarkdownView } from "@/components/markdown-view";
-import { DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
-import { Badge } from "@/components/ui/badge";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SenderTag, buildAgentColorMap, unknownSenderColor } from "@/components/agent-tag";
 import {
@@ -13,7 +13,9 @@ import {
   UNC_REF_DRAWER_CONTENT_CLASS,
   useRefQueryState,
 } from "@/components/unc-ref-state";
+import { useProjectSlug } from "@/contexts/project-slugs";
 import { useUncLink } from "@/contexts/unc-link";
+import { formatTodoRef } from "@/lib/unc-ref";
 import { useNormalizedTaskSnapshot } from "@/hooks/use-task-entity-cache";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { cn } from "@/lib/utils";
@@ -81,20 +83,29 @@ export function TodoBody({
   const todo = snapshot?.todos.find((row) => row.seq === seq);
   const label = `Todo #${String(seq)}`;
 
+  const slug = useProjectSlug(projectId);
+  const taskNumber = snapshotQuery.data?.task.number;
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="todo"
+      kindLabel="Todo"
+      refValue={
+        todo && slug && taskNumber !== undefined ? formatTodoRef(slug, taskNumber, seq) : undefined
+      }
+      facts={
+        todo ? (
+          <>
+            <span className={cn("font-mono", kindBadgeClass(todo.kind))}>{todo.kind}</span>
+            <span>{todo.completed ? "Completed" : "Open"}</span>
+          </>
+        ) : undefined
+      }
+    />
+  );
+
   return (
-    <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-      <DrawerHeader>
-        <DrawerTitle className="flex items-center gap-2">
-          {label}
-          {todo && (
-            <Badge
-              className={cn("border font-mono text-[0.6rem] px-1 py-0", kindBadgeClass(todo.kind))}
-            >
-              {todo.kind}
-            </Badge>
-          )}
-        </DrawerTitle>
-      </DrawerHeader>
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
       {sliceState !== "ready" || !todo ? (
         <RefDrawerState
           state={sliceState === "ready" ? "missing" : sliceState}
@@ -103,7 +114,7 @@ export function TodoBody({
           onRetry={retry}
         />
       ) : (
-        <ScrollArea className="min-h-0 flex-1 px-4 pb-4">
+        <ScrollArea className="min-h-0 flex-1 px-4 py-4">
           <div className="flex flex-col gap-3 text-sm">
             <div className="flex items-center gap-2">
               {todo.completed ? (
@@ -223,6 +234,6 @@ export function TodoBody({
           </div>
         </ScrollArea>
       )}
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

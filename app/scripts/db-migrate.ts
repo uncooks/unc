@@ -10,6 +10,8 @@ import { Client } from "pg";
 import { assertAppSecretsKeyring, AppSecretError } from "../src/server/app-secrets";
 import { assertMasterKeyAvailable, KbsUnavailableError } from "../src/server/kbs/master-key";
 import { dbErrorSummary } from "../src/server/db/error";
+import { getUrlPolicy } from "../src/server/routing/url-policy";
+import { finalizeTaskAttachmentOrigins } from "./db-migrate-attachment-origins";
 
 const SCRIPT_CONNECT_TIMEOUT_MS = 10_000;
 const SCRIPT_KEEPALIVE_DELAY_MS = 10_000;
@@ -100,6 +102,15 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     await testLockBarrier();
     const db = drizzle({ client, relations: appRelations });
     await migrate(db, { migrationsFolder });
+    await finalizeTaskAttachmentOrigins(client, () => {
+      try {
+        return getUrlPolicy();
+      } catch {
+        throw new MigrationRunnerError(
+          "Attachment origin classification requires the app's UNC_PUBLIC_URL and UNC_ACCOUNT_SUBDOMAINS configuration",
+        );
+      }
+    });
     if (!options.migrationsFolder) {
       const isolated = await client.query<{ total: string }>(
         "SELECT count(*) AS total FROM integration_inbox_deliveries WHERE decision_state ? 'missingFallback'",

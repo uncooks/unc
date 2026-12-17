@@ -206,7 +206,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     const migrate = sql.raw(
       readFileSync(
         new URL(
-          "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+          "../../drizzle/migrations/20261217135312_pair_decision_fallbacks/migration.sql",
           import.meta.url,
         ),
         "utf8",
@@ -3356,7 +3356,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       await reopened;
       expect(
         await env.readCommitted(
-          "SELECT granted_by_user_id, granted_by_agent_id FROM task_document_attachments WHERE task_id = $1 AND document_id = $2",
+          "SELECT granted_by_user_id, granted_by_agent_id FROM task_attachments WHERE task_id = $1 AND document_id = $2",
           [f.taskId, doc.id],
         ),
       ).toEqual([{ granted_by_user_id: f.userId, granted_by_agent_id: null }]);

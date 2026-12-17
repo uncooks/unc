@@ -4,7 +4,6 @@ import {
 } from "./member-approval";
 import { CommandRecoveringError } from "@/server/task-state/command-refused-error";
 import type { TextMentionRoute } from "@/server/engine/chat-mentions";
-import { prepareHumanTextReferenceParticipantsInTransaction } from "@/server/engine/human-text-attachments";
 import { resultDocumentPublicationRefSchema } from "./document-publication-schema";
 import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 /**
@@ -77,7 +76,22 @@ async function lockMemberReview(
           publication: input.documentPublication,
         }
       : undefined;
-  const identity = { ...input, decision, publicationAdmission };
+  const identity = {
+    ...input,
+    decision,
+    publicationAdmission,
+    ...("authorControlledFeedback" in input &&
+    input.grantsDocuments &&
+    input.authorControlledFeedback !== undefined
+      ? {
+          humanFeedback: {
+            userId: input.actorUserId,
+            markdown: input.authorControlledFeedback,
+            externalBestEffort: input.externalBestEffort,
+          },
+        }
+      : {}),
+  };
   if (!resultReviewTransactionPrelocks(tx, identity)) {
     await prelockResultReviewTransaction(tx, await prepareResultReviewTransaction(tx, identity));
   }
@@ -293,6 +307,7 @@ export interface RequestResultChangesAsMemberInput {
   authorControlledFeedback?: string;
   /** Grant the documents `authorControlledFeedback` cites (browser callers). */
   grantsDocuments?: boolean;
+  externalBestEffort?: true;
   browserDelivery?: BrowserDiffCommentDelivery;
   /** Browser feedback routes agent mentions like task chat; validators only join. */
   mentionRoute?: TextMentionRoute;
@@ -311,37 +326,19 @@ export async function requestResultChangesAsMember(
   db: AppDb,
   input: RequestResultChangesAsMemberInput,
 ): Promise<ResultReviewCommandResult> {
-  await prevalidateMemberResultChanges(db, input);
+  if (!input.grantsDocuments) await prevalidateMemberResultChanges(db, input);
   const committed = await retryResultReviewPreparation(() =>
     withResultInputInvalidationDrain(db, () =>
-      withNotificationPublicationTransaction(db, async (tx) => {
-        if (input.grantsDocuments && input.authorControlledFeedback !== undefined) {
-          const recorded = await findMemberReviewCommand(tx, {
-            taskId: input.taskId,
-            resultId: input.resultId,
-            attemptId: input.attemptId,
-            actorUserId: input.actorUserId,
-            decision: "changes_requested",
-            commandId: input.commandId,
-            feedback: input.feedback,
-            browserDelivery: input.browserDelivery,
-          });
-          if (!recorded?.replay)
-            await prepareHumanTextReferenceParticipantsInTransaction(tx, {
-              userId: input.actorUserId,
-              taskId: input.taskId,
-              markdown: input.authorControlledFeedback,
-            });
-        }
-        return requestResultChangesAsMemberInTransaction(tx, input);
-      }),
+      withNotificationPublicationTransaction(db, (tx) =>
+        requestResultChangesAsMemberInTransaction(tx, input),
+      ),
     ),
   );
   await publishResultReviewPostcommit(db, committed.postcommit);
   return committed.outcome;
 }
 
-/** Caller must run prevalidateMemberResultChanges before its transaction. */
+/** External callers must contribute any prepared human feedback before authority locks. */
 export async function requestResultChangesAsMemberInTransaction(
   tx: Tx,
   input: RequestResultChangesAsMemberInput,
@@ -357,6 +354,7 @@ export async function requestResultChangesAsMemberInTransaction(
       feedback: input.feedback,
       authorControlledFeedback: input.authorControlledFeedback,
       grantsDocuments: input.grantsDocuments,
+      externalBestEffort: input.externalBestEffort,
       commandId: input.commandId,
       browserDelivery: input.browserDelivery,
       ...(input.mentionRoute ? { mentionRoute: input.mentionRoute } : {}),

@@ -127,7 +127,7 @@ export async function mcpCancelCollabDraft(
  * of this collab. Returns the draft's project, or null.
  */
 export async function collabDraftReadProject(
-  db: AppDb,
+  db: AppDb | Tx,
   session: ResolvedMcpSession,
   taskId: string,
 ): Promise<{ id: string; slug: string } | null> {

@@ -64,7 +64,7 @@ async function seedWireframes(
   const coordinatorRole = await client.role.create.mutate({
     projectId: project.id,
     name: "wireframe-reviewer",
-    description: "Receives wireframe review notes",
+    description: "Receives wireframe review comments",
     systemPrompt: "Review saved wireframes",
     agent: { type: "claude", model: "claude" },
   });
@@ -169,7 +169,7 @@ function captureNoteSends(page: Page): string[] {
   return bodies;
 }
 
-test("wireframe notes: Send closes the drawer and records the batch", async ({
+test("wireframe comments: Send closes the drawer and records the batch", async ({
   context,
   page,
   request,
@@ -183,7 +183,7 @@ test("wireframe notes: Send closes the drawer and records the batch", async ({
     .getByRole("textbox", { name: "General comment", exact: true })
     .fill("Keep the layout accessible.");
   await drawer.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(page.getByText("Wireframe notes sent", { exact: true })).toBeVisible();
+  await expect(page.getByText("Wireframe comments sent", { exact: true })).toBeVisible();
   await expect(drawer).toHaveCount(0);
   expect(sends).toHaveLength(1);
   expect(sends[0]).toContain("Move the primary action closer to the heading.");
@@ -235,7 +235,7 @@ test("wireframe general comment sends alone; history discards and Clear preserve
   );
 });
 
-test("wireframe notes: Mod-Enter saves and closes a note; on the viewer it sends, never past an open note", async ({
+test("wireframe comments: Mod-Enter saves and closes a note; on the viewer it sends, never past an open note", async ({
   context,
   page,
   request,
@@ -273,7 +273,7 @@ test("wireframe notes: Mod-Enter saves and closes a note; on the viewer it sends
   await expect(row.locator("strong", { hasText: "spacing" })).toHaveCount(1);
 });
 
-test("wireframe notes: a blank note sends nothing, and a failed send keeps the drawer and the note", async ({
+test("wireframe comments: a blank note sends nothing, and a failed send keeps the drawer and the note", async ({
   context,
   page,
   request,
@@ -318,7 +318,7 @@ test("wireframe notes: a blank note sends nothing, and a failed send keeps the d
   expect(commandId(sends[1])).toBe(commandId(sends[0]));
 });
 
-test("wireframe notes: scaled dots and rail track canvas scrolling and navigation", async ({
+test("wireframe comments: scaled dots and rail track canvas scrolling and navigation", async ({
   context,
   page,
   request,
@@ -437,7 +437,7 @@ test("wireframe notes: scaled dots and rail track canvas scrolling and navigatio
   await expect(drawer.locator("[data-comment-rail]")).toHaveCount(0);
 });
 
-test("wireframe notes: uploads survive Escape and stay gated until their reference lands", async ({
+test("wireframe comments: uploads survive Escape and stay gated until their reference lands", async ({
   context,
   page,
   request,
@@ -483,6 +483,66 @@ test("wireframe notes: uploads survive Escape and stay gated until their referen
     expect(sends).toHaveLength(1);
     expect(sends[0]).toContain("upload://");
     expect(sends[0]).toContain("wireframe-feedback.txt");
+  } finally {
+    release();
+  }
+});
+
+test("closing the wireframe discards its draft and deletes a late general-comment upload", async ({
+  context,
+  page,
+  request,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const { origin, projectId, client, task, second } = await seedWireframes(
+    context,
+    page,
+    request,
+    testInfo,
+  );
+  const { drawer, note } = await placeNote(page, origin, task.id, second.ref);
+  await note.press("Escape");
+  const field = drawer.getByRole("textbox", { name: "General comment", exact: true });
+  await field.fill("Discard this text.");
+  const uploadCount = async () =>
+    (await client.upload.list.query({ projectId, taskId: task.id })).length;
+  const before = await uploadCount();
+  let release: () => void = () => undefined;
+  let start: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/upload", async (route) => {
+    start();
+    await held;
+    await route.continue();
+  });
+  try {
+    const [picker] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      drawer.getByRole("button", { name: "Attach files", exact: true }).click(),
+    ]);
+    await picker.setFiles({
+      name: "discarded-wireframe-file.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("Delete this file after the drawer closes."),
+    });
+    await started;
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    await page.getByRole("link", { name: "Current revision", exact: true }).click();
+    await expect(field).toBeVisible();
+    await expect(field).not.toContainText("Discard this text.");
+    const deleted = page.waitForResponse(
+      (response) => response.ok() && response.url().includes("upload.delete"),
+    );
+    release();
+    await deleted;
+    await expect(field).not.toContainText("discarded-wireframe-file.txt");
+    await expect.poll(uploadCount).toBe(before);
   } finally {
     release();
   }

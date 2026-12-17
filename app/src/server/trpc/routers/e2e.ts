@@ -1994,7 +1994,7 @@ export const e2eRouter = router({
             targetAgentId: coordinator.id,
             kind: input.kind,
             payload: input.text,
-            dispatchGuard: { kind: "nudge", nudgeKind: input.kind, consultationOnly: true },
+            dispatchGuard: { kind: "nudge", nudgeKind: input.kind },
           },
           { emit: { kind: input.kind } },
         ),
@@ -7253,6 +7253,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ctx.db
           .select({
             id: integrationOutbox.id,
+            op: integrationOutbox.op,
             idempotencyKey: integrationOutbox.idempotencyKey,
             externalMessageId: integrationOutbox.providerMessageId,
             status: integrationOutbox.status,
@@ -7300,6 +7301,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           .map(({ id }) => ({ id })),
         outboundReservations: reservations.map((row) => ({
           id: row.id,
+          op: row.op,
           idempotencyKey: row.idempotencyKey,
           purpose: outboundPurpose(row.idempotencyKey),
           status:

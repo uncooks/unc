@@ -419,6 +419,8 @@ export async function exerciseQueuedCommand(options: {
   afterRefusal?: () => Promise<void>;
   /** Chat messages keep a refusal as a failed bubble; the exerciser discards it there. */
   refusedChatText?: string;
+  /** Retry a refusal with the same identity when the source payload has not changed. */
+  refusalReusesCommandId?: boolean;
   mergePending?: boolean;
   /** Per-surface label checks: `pending` runs with every pending assertion, `idle` after refusal and settlement. */
   labels?: { pending: () => Promise<void>; idle: () => Promise<void> };
@@ -484,7 +486,8 @@ export async function exerciseQueuedCommand(options: {
     await expect.poll(async () => (await commandRows(page)).length).toBe(1);
     const row = (await commandRows(page))[0];
     if (!row) throw new Error("No durable queued command");
-    expect(row.commandId).not.toBe(first);
+    if (options.refusalReusesCommandId) expect(row.commandId).toBe(first);
+    else expect(row.commandId).not.toBe(first);
     gate.release("abort");
     await expect.poll(async () => (await commandRows(page))[0]?.hadUnknownAttempt).toBe(true);
     await assertPending();

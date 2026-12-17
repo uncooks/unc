@@ -282,11 +282,18 @@ test("RES-07 A staged memory conflict sends the Result back", async ({ page }, i
             "compatibility policy",
           );
           await expect(drawer.getByRole("button", { name: "Resolve", exact: true })).toHaveCount(0);
+          // Applied in this project, the memory is named by its ref.
+          await expect(
+            drawer.locator('[data-slot="ref-header"]').getByRole("button", { name: "Copy ref" }),
+          ).toHaveAttribute("data-copy-ref", `memory://${String(memory.seq)}`);
           // Collapsed renders the memory as marked-up markdown; expanded is the line diff.
           const rendered = drawer.getByTestId("memory-diff-field-content").locator("[data-diff]");
           await expect(rendered.first()).toBeVisible();
+          const expand = drawer.locator('[data-slot="drawer-expand"]');
+          await expect(expand).toHaveText("");
           await drawer.getByRole("button", { name: "Expand drawer", exact: true }).click();
           await expect(drawer.locator(".diff-split")).toBeVisible();
+          await expect(expand).toHaveAccessibleName("Collapse drawer");
           await drawer.getByRole("button", { name: "Collapse drawer", exact: true }).click();
           await expect(rendered.first()).toBeVisible();
           await expect(drawer.locator(".diff-split")).toHaveCount(0);

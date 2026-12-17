@@ -1,4 +1,18 @@
-import { formatDocumentProposalRef, parseDocumentTaskRefSource, parseUncRef } from "@/lib/unc-ref";
+import { extractDirectHumanTaskRefs } from "@/lib/document-ref-ingress";
+import {
+  applyTaskRefAttachmentsInTransaction,
+  discoverTaskRefAttachmentsInTransaction,
+  prelockTaskRefAttachmentsInTransaction,
+  validateTaskRefAttachmentsInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import { expectProjectLockBeforeTaskLock } from "../helpers/postgres-lock-probes";
+import type { ScaffoldResult } from "../helpers/fixtures";
+import {
+  formatDocumentProposalRef,
+  formatTaskRef,
+  parseDocumentTaskRefSource,
+  parseUncRef,
+} from "@/lib/unc-ref";
 import { resolveAuthorizedExactDocumentSnapshot } from "@/server/engine/document-snapshots";
 import {
   preDeleteTaskRetentionResults,
@@ -10,7 +24,7 @@ import {
 } from "@/server/engine/goal-document-staging";
 import { ulid } from "ulid";
 import { eq, sql } from "drizzle-orm";
-import { tasks, documents, documentProposals } from "@/server/db/schema";
+import { tasks, documents, documentProposals, taskRetentionClaims } from "@/server/db/schema";
 import { goalPrivateDocumentProposalsSql } from "@/server/db/goal-document-provenance";
 import { goalDocumentPublicationAttribution } from "@/server/engine/results/goal-document-publication";
 import {
@@ -100,6 +114,113 @@ describePostgres("document attachment access update", () => {
     await env.destroy();
   });
 
+  const grantTaskRef = (db: AppDb, recipient: ScaffoldResult, source: ScaffoldResult) =>
+    db.transaction(async (tx) => {
+      const prepared = await discoverTaskRefAttachmentsInTransaction(tx, {
+        accountId: recipient.accountId,
+        projectId: recipient.projectId,
+        taskId: recipient.taskId,
+        actor: { kind: "human", userId: recipient.userId },
+        origin: "independent",
+        refs: extractDirectHumanTaskRefs({
+          kind: "direct_human_message",
+          normalizedText: formatTaskRef(source.projectSlug, source.taskNumber),
+          urlPolicy: null,
+        }),
+      });
+      await prelockTaskRefAttachmentsInTransaction(tx, prepared);
+      const admission = await validateTaskRefAttachmentsInTransaction(
+        tx,
+        prepared,
+        recipient.taskId,
+      );
+      await applyTaskRefAttachmentsInTransaction(tx, admission);
+    });
+
+  it("locks foreign projects before the shared owner batch for opposite-direction citations", async () => {
+    const recipient = await scaffoldTask(first.db, { withWorker: false });
+    const source = await scaffoldTask(first.db, {
+      accountId: recipient.accountId,
+      userId: recipient.userId,
+      withWorker: false,
+    });
+    const left = gateBeforeCommit(first);
+    const statements: string[] = [];
+    const right = await env.session("reverse citation", {
+      onQuery: (query) => {
+        statements.push(query);
+      },
+    });
+    const forward = grantTaskRef(left.db, recipient, source);
+    const forwardSettled = Promise.allSettled([forward]);
+    let reverse: Promise<void> | undefined;
+    try {
+      await Promise.race([left.bodyDone, forward]);
+      reverse = grantTaskRef(right.db, source, recipient);
+      const bothSettled = Promise.allSettled([forward, reverse]);
+      expect(await env.waitUntilBlocked(right, { operation: reverse })).toContain(first.pid);
+      expectProjectLockBeforeTaskLock(statements);
+      left.commit();
+      expect((await bothSettled).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+    } finally {
+      left.commit();
+      await forwardSettled;
+      if (reverse) await Promise.allSettled([reverse]);
+    }
+    const rows = await env.readCommitted<{ task_id: string; retention_source_task_id: string }>(
+      `select task_id, retention_source_task_id from task_attachments
+       where task_id in ($1, $2) and kind = 'task' order by task_id`,
+      [recipient.taskId, source.taskId],
+    );
+    expect(rows).toEqual(
+      [
+        { task_id: recipient.taskId, retention_source_task_id: source.taskId },
+        { task_id: source.taskId, retention_source_task_id: recipient.taskId },
+      ].sort((a, b) => a.task_id.localeCompare(b.task_id)),
+    );
+  });
+
+  it("rechecks the exact source's live retention claim after waiting for its task lock", async () => {
+    const recipient = await scaffoldTask(first.db, { withWorker: false });
+    const source = await scaffoldTask(first.db, {
+      accountId: recipient.accountId,
+      userId: recipient.userId,
+      withWorker: false,
+    });
+    const gate = gateBeforeCommit(first);
+    const enroll = gate.db.transaction(async (tx) => {
+      await tx
+        .update(tasks)
+        .set({
+          taskDataRetentionClaimToken: "test-citation-claim",
+          taskDataRetentionClaimUntil: sql`clock_timestamp() + interval '10 minutes'`,
+        })
+        .where(eq(tasks.id, source.taskId));
+      await tx
+        .insert(taskRetentionClaims)
+        .values({ taskId: source.taskId, token: "test-citation-claim" });
+    });
+    const enrolled = Promise.allSettled([enroll]);
+    let attaching: Promise<void> | undefined;
+    try {
+      await Promise.race([gate.bodyDone, enroll]);
+      attaching = grantTaskRef(second.db, recipient, source);
+      const check = expect(attaching).rejects.toThrow("endpoint is being retained");
+      expect(await env.waitUntilBlocked(second, { operation: attaching })).toContain(first.pid);
+      gate.commit();
+      await check;
+    } finally {
+      gate.commit();
+      await enrolled;
+      if (attaching) await Promise.allSettled([attaching]);
+    }
+    expect(
+      await env.readCommitted("select id from task_attachments where task_id = $1", [
+        recipient.taskId,
+      ]),
+    ).toEqual([]);
+  });
+
   async function fixture(): Promise<AttachmentFixture> {
     taskNumber += 1;
     const task = await scaffoldTask(first.db, {
@@ -139,7 +260,7 @@ describePostgres("document attachment access update", () => {
       revoked: boolean;
     }>(
       `select role, agent_access, consumed_revision_id, revoked_at is not null as revoked
-       from task_document_attachments where id = $1`,
+       from task_attachments where id = $1`,
       [attachmentId],
     );
   }

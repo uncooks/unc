@@ -1,3 +1,5 @@
+import { formatTaskRef } from "@/lib/unc-ref";
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { seedForgeItemReads } from "../helpers/forge-routing";
 import { seedManagerWorkflow, setProjectManagerRole } from "@/server/engine/manager-workflow";
 import { userNotifications } from "@/server/db/schema";
@@ -23,9 +25,10 @@ import {
   projects,
   runtimes,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskDormantEpisodeOwners,
   taskEffects,
+  taskRetentionClaims,
   tasks,
   taskStates,
   todos,
@@ -2108,8 +2111,8 @@ describe("sendCoordinatorInput", () => {
       expect(followupInput?.payload).toContain(current.resultRef);
       const [advancedAttachment] = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.id, grant.attachment.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.id, grant.attachment.id));
       expect(advancedAttachment?.consumedRevisionId).toBe(current.revision.id);
 
       const newer = await saveDocumentAsHuman(db, actor, {
@@ -3593,6 +3596,133 @@ it.each(["answer", "dismiss"] as const)(
   },
 );
 
+describe("composer task citations", () => {
+  it("refuses a library document citation while the chat task has a live group retention claim", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const leaseOwner = await scaffoldTask(db, {
+        accountId: s.accountId,
+        userId: s.userId,
+        withWorker: false,
+      });
+      const cited = await citableDocument(db, s);
+      const token = ulid();
+      await db
+        .update(tasks)
+        .set({
+          taskDataRetentionClaimToken: token,
+          taskDataRetentionClaimUntil: sql`clock_timestamp() + interval '10 minutes'`,
+        })
+        .where(eq(tasks.id, leaseOwner.taskId));
+      await db
+        .insert(taskRetentionClaims)
+        .values({ taskId: s.taskId, leaseOwnerTaskId: leaseOwner.taskId, token });
+
+      const input = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        commandId: ulid(),
+        text: `Read ${cited.wire}.`,
+      };
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      await expect(caller.sendCoordinatorInput(input)).rejects.toThrow("being retained");
+      expect(await attachedDocumentIds(db, s.taskId)).toEqual([]);
+      expect(
+        await db
+          .select({ id: events.id })
+          .from(events)
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat"))),
+      ).toEqual([]);
+
+      await db.delete(taskRetentionClaims).where(eq(taskRetentionClaims.taskId, s.taskId));
+      await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({ ok: true });
+      expect(await attachedDocumentIds(db, s.taskId)).toEqual([cited.id]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["coordinator", "worker", "people", "reopen"] as const)(
+    "pins only accessible authored refs for %s chat and does not backfill on replay",
+    async (surface) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s =
+          surface === "reopen"
+            ? await seedReadyClosedFollowup(db)
+            : await scaffoldTask(db, { withWorker: surface === "worker" });
+        const source = await scaffoldTask(db, {
+          accountId: s.accountId,
+          userId: s.userId,
+          withWorker: false,
+        });
+        const inert = await scaffoldTask(db, {
+          accountId: s.accountId,
+          userId: s.userId,
+          withWorker: false,
+        });
+        const outside = await scaffoldTask(db, { withWorker: false });
+        const futureNumber = inert.taskNumber + 100;
+        const mention =
+          surface === "worker"
+            ? "[@worker](agent://worker) "
+            : surface === "people"
+              ? `[Peer](${formatUserMentionLink(await createParticipationPeer(db, s.accountId))}) `
+              : "";
+        const input = {
+          commandId: ulid(),
+          projectId: s.projectId,
+          taskId: s.taskId,
+          text: [
+            `${mention}See ${formatTaskRef(source.projectSlug, source.taskNumber)}.`,
+            `Future: ${formatTaskRef(inert.projectSlug, futureNumber)}.`,
+            `In another account: ${formatTaskRef(outside.projectSlug, outside.taskNumber)}.`,
+            `In code: \`${formatTaskRef(inert.projectSlug, inert.taskNumber)}\`.`,
+            "",
+            `> Quoted: ${formatTaskRef(inert.projectSlug, inert.taskNumber)}`,
+          ].join("\n"),
+        };
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        const activePins = () =>
+          db
+            .select({
+              kind: taskAttachments.kind,
+              sourceProjectId: taskAttachments.sourceProjectId,
+              retentionSourceTaskId: taskAttachments.retentionSourceTaskId,
+              setup: taskAttachments.setup,
+              independent: taskAttachments.independent,
+            })
+            .from(taskAttachments)
+            .where(
+              and(eq(taskAttachments.taskId, s.taskId), activeTaskAttachmentSql(taskAttachments)),
+            );
+        const expected = [
+          {
+            kind: "task",
+            sourceProjectId: source.projectId,
+            retentionSourceTaskId: source.taskId,
+            setup: false,
+            independent: true,
+          },
+        ];
+        await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({ ok: true });
+        await flushBackgroundWork();
+        expect(await activePins()).toEqual(expected);
+        if (surface === "reopen") expect(await readTaskStatus(db, s.taskId)).toBe("running");
+
+        await db.update(tasks).set({ number: futureNumber }).where(eq(tasks.id, inert.taskId));
+        await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({
+          commandOutcome: { replayed: true },
+        });
+        expect(await activePins()).toEqual(expected);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+});
+
 describe("sendCoordinatorInput fold-in", () => {
   async function insertFollowUp(db: Db, s: Scaffold, relatedTaskId: string | null = s.taskId) {
     const id = ulid();
@@ -3695,6 +3825,8 @@ describe("sendCoordinatorInput fold-in", () => {
         withWorker: false,
       });
       const followUpId = await insertFollowUp(db, s);
+      const source = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
+      const text = `Fold it in with ${formatTaskRef(source.projectSlug, source.taskNumber)}.`;
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
       const commandId = ulid();
       vi.mocked(insertPendingAgentInput).mockRejectedValueOnce(new Error("admission failed"));
@@ -3703,7 +3835,7 @@ describe("sendCoordinatorInput fold-in", () => {
           commandId,
           projectId: s.projectId,
           taskId: s.taskId,
-          text: "Fold it in",
+          text,
           foldInTaskId: followUpId,
         }),
       ).rejects.toThrow("admission failed");
@@ -3715,18 +3847,25 @@ describe("sendCoordinatorInput fold-in", () => {
         [],
       );
 
+      const pins = () =>
+        db.select().from(taskAttachments).where(eq(taskAttachments.taskId, s.taskId));
+      expect(await pins()).toEqual([]);
+
       // Nothing was half-applied, so a fresh click goes through.
       await expect(
         caller.sendCoordinatorInput({
           commandId: ulid(),
           projectId: s.projectId,
           taskId: s.taskId,
-          text: "Fold it in",
+          text,
           foldInTaskId: followUpId,
         }),
       ).resolves.toMatchObject({ ok: true });
       expect(await phaseOf(db, followUpId)).toEqual({ phase: "closed", outcome: "abandoned" });
       expect(await userChats(db, s.taskId)).toHaveLength(1);
+      expect(await pins()).toEqual([
+        expect.objectContaining({ retentionSourceTaskId: source.taskId, independent: true }),
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }

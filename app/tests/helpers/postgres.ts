@@ -1,3 +1,4 @@
+import { TASK_RETENTION_GUARD_BOOTSTRAP_SQL } from "./task-retention-guard-bootstrap";
 import { AGENT_EXECUTION_STATUS_SQL } from "@/server/db/agent-execution-status";
 import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "@/server/db/task-effect-statistics";
 import {
@@ -121,6 +122,7 @@ export function appSchemaFingerprint(): string {
     .update(LOOP_SEED_INVALIDATION_SQL)
     .update(AGENT_EXECUTION_STATUS_SQL)
     .update(TASK_EFFECT_KIND_STATE_STATISTICS_SQL)
+    .update(TASK_RETENTION_GUARD_BOOTSTRAP_SQL)
     .digest("hex")
     .slice(0, 12);
 }
@@ -969,6 +971,7 @@ async function bootstrapAppSchema(connectionString: string): Promise<void> {
     await pool.query(LOOP_SEED_INVALIDATION_SQL);
     await pool.query(AGENT_EXECUTION_STATUS_SQL);
     await pool.query(TASK_EFFECT_KIND_STATE_STATISTICS_SQL);
+    await pool.query(TASK_RETENTION_GUARD_BOOTSTRAP_SQL);
   } finally {
     // MUST be closed before the caller uses this database as a CREATE DATABASE
     // template: Postgres refuses to copy a database that has live connections.

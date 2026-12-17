@@ -30,7 +30,7 @@ import {
   documents,
   tasks,
   documentRevisions,
-  taskDocumentAttachments,
+  taskAttachments,
   documentChangelog,
 } from "@/server/db/schema";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
@@ -328,10 +328,7 @@ describe("document-revision-schema", () => {
       });
       await db.delete(tasks).where(eq(tasks.id, s.taskId));
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.id, "attachment-1")),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.id, "attachment-1")),
       ).toHaveLength(0);
       expect(
         await db.select().from(documents).where(eq(documents.id, "revision-doc")),
@@ -354,7 +351,7 @@ describe("document-revision-schema", () => {
           agentAccess: "read",
           grantedByAgentId: other.coordinator.id,
         }),
-        "task_document_attachments_account_document_project_fkey",
+        "task_attachments_account_source_fkey",
       );
     });
   });
@@ -594,13 +591,13 @@ describe("goal document foundation", () => {
       expect(manifest).toMatchObject([{ proposalId, revisionId: null, ref: read.ref }]);
       const grants = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, "goal-doc"));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, "goal-doc"));
       expect(grants.every((grant) => grant.consumedRevisionId === "goal-base")).toBe(true);
       await db
-        .update(taskDocumentAttachments)
+        .update(taskAttachments)
         .set({ revokedAt: new Date(), revokedByUserId: s.userId })
-        .where(eq(taskDocumentAttachments.id, "goal-grant"));
+        .where(eq(taskAttachments.id, "goal-grant"));
       expect(
         await resolveEffectiveDocumentAttachment(db, { taskId: s.taskId, documentId: "goal-doc" }),
       ).toMatchObject({ agentAccess: "read", goal: null });

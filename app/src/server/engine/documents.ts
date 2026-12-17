@@ -1,3 +1,10 @@
+import {
+  activeDocumentTaskAttachmentSql,
+  activeObservationAttachmentSql,
+  documentAttachmentPinsSql,
+  type DocumentTaskAttachmentRow,
+  asDocumentTaskAttachment,
+} from "@/server/db/task-attachment-rows";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { hasManagerAuthority } from "@/lib/manager-authority";
 import { isManagerTask } from "@/lib/manager-task";
@@ -109,7 +116,7 @@ import {
   slackCanvasBindingState,
   projects,
   resultItems,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
   type DocumentChangelogAction,
@@ -488,19 +495,19 @@ async function loadTaskAttachment(
   db: AppDb | Tx,
   documentId: string,
   taskId: string,
-): Promise<typeof taskDocumentAttachments.$inferSelect | null> {
+): Promise<DocumentTaskAttachmentRow | null> {
   const [row] = await db
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.documentId, documentId),
-        eq(taskDocumentAttachments.taskId, taskId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.documentId, documentId),
+        eq(taskAttachments.taskId, taskId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1);
-  return row ?? null;
+  return row ? asDocumentTaskAttachment(row) : null;
 }
 
 async function loadLiveBinding(
@@ -850,12 +857,23 @@ export async function loadDocumentAuthorityProjections(
     .where(and(inArray(documentBindings.documentId, ids), documentBindingPinsDocumentSql()))
     .unionAll(
       db
-        .select({ pin: pinColumn("attachment"), documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
+        .select({ pin: pinColumn("attachment"), documentId: taskAttachments.documentId })
+        .from(taskAttachments)
         .where(
           and(
-            inArray(taskDocumentAttachments.documentId, ids),
-            isNull(taskDocumentAttachments.revokedAt),
+            inArray(taskAttachments.documentId, ids),
+            activeDocumentTaskAttachmentSql(taskAttachments),
+          ),
+        ),
+    )
+    .unionAll(
+      db
+        .select({ pin: pinColumn("attachment"), documentId: taskAttachments.observationDocumentId })
+        .from(taskAttachments)
+        .where(
+          and(
+            inArray(taskAttachments.observationDocumentId, ids),
+            activeObservationAttachmentSql(),
           ),
         ),
     )
@@ -1066,12 +1084,7 @@ export function notReleasedSql(): SQL {
  */
 export function documentUnpinnedSql(documentId: SQL | typeof documents.id): SQL {
   return sql`(
-    (
-      SELECT true FROM ${taskDocumentAttachments}
-      WHERE ${taskDocumentAttachments.documentId} = ${documentId}
-        AND ${taskDocumentAttachments.revokedAt} IS NULL
-      LIMIT 1
-    ) IS NULL
+    NOT ${documentAttachmentPinsSql(documentId)}
     AND (
       SELECT true FROM ${documentBindings}
       WHERE ${documentBindings.documentId} = ${documentId}
@@ -2365,13 +2378,13 @@ export async function mcpListDocuments(
     const currentTaskAttachment =
       taskScopeId === session.taskId
         ? sql`OR EXISTS (
-            SELECT 1 FROM ${taskDocumentAttachments} a
+            SELECT 1 FROM ${taskAttachments} a
             WHERE a.account_id = ${session.accountId}
               AND a.task_project_id = ${session.projectId}
               AND a.task_id = ${session.taskId}
-              AND a.document_project_id = ${documents.projectId}
+              AND a.source_project_id = ${documents.projectId}
               AND a.document_id = ${documents.id}
-              AND a.revoked_at IS NULL
+              AND a.revoked_at IS NULL AND NOT a.origin_pending AND a.kind = 'document'
           )`
         : sql``;
     conditions.push(
@@ -2750,7 +2763,7 @@ export async function mcpUpdateDocument(
   if (committed.attachmentAdvanced) {
     await publishDocumentTaskChanges(db, {
       taskIds: [session.taskId],
-      sources: ["task_document_attachments"],
+      sources: ["task_attachments"],
     });
   }
   await emitDocumentUpdated(db, session, result, { action: "updated" });
@@ -3491,7 +3504,7 @@ export async function attachDocumentAsHuman(
     role: TaskDocumentAttachmentRole;
     agentAccess: TaskDocumentAgentAccess;
   },
-): Promise<typeof taskDocumentAttachments.$inferSelect> {
+): Promise<DocumentTaskAttachmentRow> {
   return (await grantDocumentAttachmentAsHuman(db, human, input)).attachment;
 }
 
@@ -4226,13 +4239,8 @@ async function writeDocumentDelete(
     rationale,
   });
   await tx
-    .delete(taskDocumentAttachments)
-    .where(
-      and(
-        eq(taskDocumentAttachments.documentId, doc.id),
-        isNotNull(taskDocumentAttachments.revokedAt),
-      ),
-    );
+    .delete(taskAttachments)
+    .where(and(eq(taskAttachments.documentId, doc.id), isNotNull(taskAttachments.revokedAt)));
   await deleteDocumentProposalHistory(tx, doc.id);
   await tx.delete(documents).where(eq(documents.id, doc.id));
   return deleteVersion;

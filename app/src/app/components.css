@@ -2629,16 +2629,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: var(--text-14);
-  }
-  .comment-navigator-detail,
-  .comment-navigator-empty {
     color: var(--t2);
     font-size: var(--text-12);
-  }
-  .comment-navigator-empty {
-    padding: 8px;
-    margin: 0;
   }
   .comment-bar {
     display: flex;
@@ -2649,6 +2641,71 @@
     padding: 12px 16px;
     border-top: 1px solid var(--line);
     background: var(--content);
+  }
+  .comment-bar--tray {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    container-type: inline-size;
+  }
+  .comment-bar-row,
+  .comment-bar-decisions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .comment-bar-decisions {
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+  }
+  .comment-bar-decisions > :last-child {
+    margin-inline-start: auto;
+  }
+  @container (width < 360px) {
+    .comment-bar-decisions {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+  }
+  .comment-bar-hint,
+  .comment-bar-reason {
+    margin: 0;
+    font-size: var(--text-12);
+  }
+  .comment-bar-hint {
+    color: var(--t3);
+  }
+  .comment-bar-reason {
+    color: var(--tone-error);
+  }
+  .comment-bar--tray .comment-surface-note-field {
+    padding-block: 2px;
+  }
+  .comment-bar--tray textarea.comment-surface-note-input {
+    box-sizing: border-box;
+    min-height: 28px;
+    padding-block: 2px;
+  }
+  /* The prompt stays on the field's one line, cut short rather than wrapped.
+     The editor is the prompt's containing block, so it ends where typed text
+     would, before the paperclip. */
+  .comment-bar--tray .comment-surface-note-input .ProseMirror {
+    position: relative;
+  }
+  .comment-bar--tray textarea.comment-surface-note-input::placeholder,
+  .comment-bar--tray .comment-surface-note-input .ProseMirror[data-placeholder]::before {
+    overflow: hidden;
+    max-width: 100%;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .comment-navigator-anchor {
+    font-family: var(--font-mono);
+    color: var(--t3);
   }
   .comment-bar-note {
     min-width: 160px;
@@ -3085,6 +3142,180 @@ a.chat-child-transition:hover strong {
   text-decoration: underline;
 }
 
+/* ── Ref header ──────────────────────────────────────────────────────────
+   The header of every ref drawer and modal (`components/ref-header`): a 40px
+   strip naming the kind and holding the controls, then the identity block.
+
+   `.ref-header` is the size container and `.ref-header-grid` the grid inside
+   it, because a container query styles descendants only: the grid areas that
+   move the view controls cannot live on the container itself. The controls
+   render ONCE and move between areas — rendered twice, every test id and
+   select in them would exist twice.
+
+   Type sizes on the Title and Description primitives ride on utilities in the
+   component, since those primitives carry type utilities of their own. */
+@layer components {
+  .ref-header {
+    container: ref-header / inline-size;
+    position: relative;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .ref-header-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "kind view cluster"
+      "identity identity identity"
+      "below below below";
+  }
+  /* The strip's own rule, across all three of its cells. A header that is only
+     a strip has the header's border already. */
+  .ref-header-grid::before {
+    content: "";
+    grid-area: 1 / 1 / 2 / -1;
+    border-bottom: 1px solid var(--line);
+    pointer-events: none;
+  }
+  .ref-header-grid[data-identity="false"]::before {
+    display: none;
+  }
+  /* The kind label is what gives way: the cluster never wraps or shrinks. */
+  .ref-header-kind {
+    grid-area: kind;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 40px;
+    padding-left: 16px;
+    color: var(--t2);
+  }
+  .ref-header-view {
+    grid-area: view;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding-left: 8px;
+  }
+  /* A control that has nothing to offer right now (a scope switcher with one
+     scope) renders nothing; its slot must not keep its padding. */
+  .ref-header-view:empty {
+    display: none;
+  }
+  .ref-header-cluster {
+    grid-area: cluster;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 40px;
+    padding: 0 8px 0 6px;
+  }
+  .ref-header .ref-header-labelled {
+    flex-shrink: 0;
+  }
+  .ref-header-identity {
+    grid-area: identity;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 10px;
+    row-gap: 3px;
+    min-width: 0;
+    padding: 12px 16px;
+  }
+  /* With a lead, the title, ref line and description share the title's left
+     edge; the chain still spans the full width above them. */
+  .ref-header-identity > * {
+    grid-column: 2;
+    min-width: 0;
+  }
+  .ref-header-identity:not([data-lead]) > *,
+  .ref-header-identity > .ref-header-chain {
+    grid-column: 1 / -1;
+  }
+  /* A tree ends on the title row, indented under its ancestors; the lines
+     about the whole surface return to the left edge. */
+  .ref-header-identity:has(> .ref-header-chain) > :is(.ref-header-meta, .ref-header-description) {
+    grid-column: 1 / -1;
+  }
+  .ref-header-identity > .ref-header-lead {
+    grid-column: 1;
+    display: flex;
+    align-items: center;
+    align-self: center;
+  }
+  /* Badges wrap under the title instead of taking its width. */
+  .ref-header-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+  }
+  .ref-header-title {
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  .ref-header-title-slot {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .ref-header-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 8px;
+  }
+  .ref-header-description {
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
+  }
+  /* A header action's open tooltip stamps `data-popup-open` on it, and the
+     app-wide open-trigger tint would wash out a primary action's fill. */
+  .ref-header .btn-primary[data-popup-open] {
+    background: color-mix(in oklab, var(--primary) 80%, transparent);
+  }
+  /* Touch has no hover to reach Escape or a backdrop by; a mouse has both. */
+  .ref-header .ref-header-close-touch {
+    display: none;
+  }
+  @media (hover: none) {
+    .ref-header .ref-header-close-touch {
+      display: grid;
+    }
+  }
+
+  @container ref-header (width < 520px) {
+    .ref-header-view {
+      grid-area: below;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: -4px;
+      padding: 0 16px 12px;
+    }
+    .ref-header-grid[data-identity="false"] .ref-header-view {
+      margin-top: 0;
+      padding-top: 8px;
+    }
+    .ref-header-view [data-slot="select-trigger"] {
+      min-width: 0;
+      max-width: 100%;
+    }
+  }
+  /* Labelled actions keep the label as their tooltip and accessible name. */
+  @container ref-header (width < 360px) {
+    .ref-header .ref-header-labelled {
+      width: 28px;
+      padding: 0;
+    }
+    .ref-header .ref-header-label {
+      display: none;
+    }
+  }
+}
+
 /* ── Uncover topic drawer ────────────────────────────────────────────────
    The unc.sh topic page (internal `uncover/web/styles.css`, `renderTopic`)
    scaled to a drawer, so a topic reads the same here as on unc.sh. Colours
@@ -3098,29 +3329,13 @@ a.chat-child-transition:hover strong {
     --u-rank-high: #6d9f86;
     --u-accent: #7669ad;
     --u-accent-tint: #f1effb;
-    padding: 0 28px 32px;
+    /* The title, hub and board sit in the shared ref header above. */
+    padding: 20px 28px 32px;
     color: var(--t1);
   }
   .dark .uncover-page {
     --u-accent: #b6a7ea;
     --u-accent-tint: rgba(166, 146, 223, 0.17);
-  }
-  .uncover-page .u-title {
-    margin: 26px 0 18px;
-  }
-  .uncover-page .u-eyebrow {
-    margin: 0 0 6px;
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--t2);
-    overflow-wrap: anywhere;
-  }
-  /* Size and weight ride on the title's utilities, which replace `DrawerTitle`'s own. */
-  .uncover-page .u-heading {
-    margin: 0;
-    letter-spacing: -0.025em;
-    text-wrap: balance;
-    overflow-wrap: anywhere;
   }
   .uncover-page .u-head {
     background: var(--content);

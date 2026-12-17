@@ -1,5 +1,9 @@
 import { attachTestRemote } from "../helpers/postgres-task-state";
 import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+} from "@/server/db/task-attachment-rows";
+import {
   updateTaskPolicy,
   buildMcpSession,
   scaffoldTask,
@@ -23,7 +27,7 @@ import {
   resultItems,
   runtimes,
   taskStates,
-  taskDocumentAttachments,
+  taskAttachments,
   pollGuardrailEpisodes,
   memoryKinds,
   memoryStages,
@@ -129,7 +133,17 @@ import {
   type GoalChildEntry,
 } from "@/server/engine/goal-child-entry";
 import { beginParentAcquisition } from "@/server/task-state/entry-lock-order";
-import { closeFoldedFollowUpInTransaction } from "@/server/engine/fold-in";
+import {
+  assertFoldInTarget,
+  closeFoldedFollowUpInTransaction,
+  prelockFoldInParentInTransaction,
+} from "@/server/engine/fold-in";
+import { discoverDirectHumanTaskRefsInTransaction } from "@/server/engine/document-ref-ingress";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { cascadeGoalTerminal } from "@/server/engine/goal-terminal-cascade";
 import { insertCreatedDraft, scaffoldDevTaskHandoff } from "../helpers/dev-task";
@@ -1382,12 +1396,12 @@ describePostgres("project-then-tasks lock order", () => {
       caller(session).update({ projectId: host.projectId, taskId: host.taskId, content });
     const active = () =>
       seed.db
-        .select({ documentId: taskDocumentAttachments.documentId })
-        .from(taskDocumentAttachments)
+        .select({ documentId: taskAttachments.documentId })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.taskId, host.taskId),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, host.taskId),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
     await edit(seed, `See [Doc](${document.wire})`);
@@ -2271,7 +2285,8 @@ describePostgres("goal child lock order", () => {
           transactions: queries.filter((q) => /^begin\b/i.test(q)).length,
         }),
       );
-      expect(queries.length).toBe(browser ? 25 : 17);
+      // Plain dismissal prose requires no citation-target discovery or revalidation.
+      expect(queries.length).toBe(browser ? 23 : 17);
     });
   }
 
@@ -2638,7 +2653,7 @@ describePostgres("goal child lock order", () => {
       expect(await deadlockCount(env, [actor, holder, bindingHolder])).toBe(before);
       expect(
         await env.readCommitted(
-          "SELECT a.document_id, a.agent_access FROM task_document_attachments a JOIN tasks t ON t.id = a.task_id WHERE t.project_id=$1",
+          "SELECT a.document_id, a.agent_access FROM task_attachments a JOIN tasks t ON t.id = a.task_id WHERE t.project_id=$1",
           [destination.projectId],
         ),
       ).toEqual([{ document_id: cited.documentId, agent_access: "edit" }]);
@@ -3655,9 +3670,10 @@ describePostgres("goal child lock order", () => {
     actor: PostgresSession,
     goal: GoalFixture,
     source: typeof todos.$inferSelect,
+    citation?: string,
   ) {
     try {
-      await completeSource(kind, actor, goal, source);
+      await completeSource(kind, actor, goal, source, citation);
     } catch (error) {
       if (!(error instanceof BrowserQuestionActionConflictError))
         expect(error).toMatchObject({ message: "todo already completed" });
@@ -3675,6 +3691,7 @@ describePostgres("goal child lock order", () => {
     actor: PostgresSession,
     goal: GoalFixture,
     source: typeof todos.$inferSelect,
+    citation?: string,
   ) {
     const command = {
       commandId: `complete:${kind}:${source.id}`,
@@ -3698,7 +3715,7 @@ describePostgres("goal child lock order", () => {
                 todoId: source.id,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
-                message: "Dismissed directly",
+                message: citation ? `Dismissed directly; see ${citation}` : "Dismissed directly",
                 browserAction: { ...guard, command },
               })
             : answerQuestionAsUser(actor.db, {
@@ -3707,7 +3724,7 @@ describePostgres("goal child lock order", () => {
                 projectId: goal.fixture.projectId,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
-                answers: ["Direct answer"],
+                answers: [citation ? `Direct answer; see ${citation}` : "Direct answer"],
                 browserAction: { ...guard, command },
               }),
       );
@@ -3728,6 +3745,87 @@ describePostgres("goal child lock order", () => {
       caller: "system",
     });
   }
+
+  it("browser replies with reciprocal goal citations share an ordered parent task prefix", async () => {
+    const low = await createGoal("f0000000-0000-4000-8000-000000000101");
+    const high = await createGoal("f0000000-0000-4000-8000-000000000102", low.fixture);
+    const lowChild = await createQueuedChild(low);
+    const highChild = await createQueuedChild(high);
+    await prepareProducer("question", low, lowChild, true);
+    await prepareProducer("question", high, highChild, true);
+    const [lowQuestion] = await seeder.db.select().from(todos).where(eq(todos.taskId, lowChild.id));
+    const [highQuestion] = await seeder.db
+      .select()
+      .from(todos)
+      .where(eq(todos.taskId, highChild.id));
+    if (!lowQuestion || !highQuestion) throw new Error("source questions missing");
+
+    const holder = await caseSession("high goal state holder");
+    const lowActor = await caseSession("answer citing the high goal");
+    const highActor = await caseSession("dismissal citing the low goal");
+    const before = await deadlockCount(env, [lowActor, highActor]);
+    await holder.query("BEGIN");
+    await holder.query("SELECT task_id FROM task_states WHERE task_id=$1 FOR UPDATE", [
+      high.goalTaskId,
+    ]);
+    const observe = <T>(op: Promise<T>) =>
+      op.then(
+        (value) => ({ value }),
+        (error: Error) => ({ error }),
+      );
+    const first = observe(
+      completeSource(
+        "browser dismiss",
+        highActor,
+        high,
+        highQuestion,
+        formatTaskRef(low.session.projectSlug, low.session.taskNumber),
+      ),
+    );
+    let second: Promise<object> | undefined;
+    try {
+      expect(await env.waitUntilBlocked(highActor, { operation: first })).toEqual([holder.pid]);
+      second = observe(
+        completeSource(
+          "browser answer",
+          lowActor,
+          low,
+          lowQuestion,
+          formatTaskRef(high.session.projectSlug, high.session.taskNumber),
+        ),
+      );
+      expect(await env.waitUntilBlocked(lowActor, { operation: second })).toEqual([highActor.pid]);
+      for (const child of [lowChild, highChild]) await expectChildOwnerUnlocked(child.id);
+    } finally {
+      await holder.query("COMMIT");
+      await first;
+      await second;
+    }
+    expect(await first).not.toHaveProperty("error");
+    expect(await second).not.toHaveProperty("error");
+    expect(await deadlockCount(env, [lowActor, highActor])).toBe(before);
+    for (const [source, goalId] of [
+      [lowQuestion, high.goalTaskId],
+      [highQuestion, low.goalTaskId],
+    ] as const) {
+      expect(
+        await env.readCommitted("SELECT completed FROM todos WHERE id=$1", [source.id]),
+      ).toEqual([{ completed: true }]);
+      expect(
+        await seeder.db
+          .select({ source: taskAttachments.retentionSourceTaskId })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, source.taskId),
+              eq(taskAttachments.kind, "task"),
+              eq(taskAttachments.independent, true),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          ),
+      ).toEqual([{ source: goalId }]);
+    }
+  });
 
   it("transactional completion requires its pre-issued entry, not matching parent rows", async () => {
     const goal = await createGoal();
@@ -3839,6 +3937,9 @@ describePostgres("goal child lock order", () => {
         const producer = await prepareProducer("question", goal, child, true);
         const [source] = await seeder.db.select().from(todos).where(eq(todos.taskId, child.id));
         if (!source) throw new Error("source missing");
+        const citation = completion.startsWith("browser")
+          ? formatTaskRef(goal.session.projectSlug, goal.session.taskNumber)
+          : undefined;
         // Another source notice on the same child must survive exact-question settlement.
         await deliverOrQueueToAgent(seeder.db, {
           taskId: goal.goalTaskId,
@@ -3864,13 +3965,13 @@ describePostgres("goal child lock order", () => {
           );
         const first = mirrorFirst
           ? observe(mirrorChildQuestionToGoalie(mirror.db, source))
-          : observe(completeSource(completion, actor, goal, source));
+          : observe(completeSource(completion, actor, goal, source, citation));
         let second: Promise<object> | undefined;
         try {
           await env.waitUntilBlocked(mirrorFirst ? mirror : actor, { operation: first });
           await expectChildOwnerUnlocked(child.id);
           second = mirrorFirst
-            ? observe(completeSource(completion, actor, goal, source))
+            ? observe(completeSource(completion, actor, goal, source, citation))
             : observe(mirrorChildQuestionToGoalie(mirror.db, source));
           await env.waitUntilBlocked(mirrorFirst ? actor : mirror, { operation: second });
         } finally {
@@ -3894,9 +3995,24 @@ describePostgres("goal child lock order", () => {
           ),
         ).toEqual([{ ref_id: `goal:${child.id}:escalation` }]);
         await expectOneChildAnswer(source);
+        if (citation) {
+          expect(
+            await seeder.db
+              .select({ source: taskAttachments.retentionSourceTaskId })
+              .from(taskAttachments)
+              .where(
+                and(
+                  eq(taskAttachments.taskId, child.id),
+                  eq(taskAttachments.kind, "task"),
+                  eq(taskAttachments.independent, true),
+                  activeTaskAttachmentSql(taskAttachments),
+                ),
+              ),
+          ).toEqual([{ source: goal.goalTaskId }]);
+        }
         // Delayed captured producers cannot recreate the mirror or its notice.
         expect(await producer.emit()).toBe(false);
-        await replayCompletion(completion, actor, goal, source);
+        await replayCompletion(completion, actor, goal, source, citation);
         await expectOneChildAnswer(source);
         expect(
           await env.readCommitted(
@@ -4485,10 +4601,31 @@ describePostgres("goal child lock order", () => {
     } else if (kind === "fold-in") {
       close = async (actor) => {
         await actor.db.transaction(async (tx) => {
-          const result = await closeFoldedFollowUpInTransaction(tx, {
+          const input = {
+            projectId: goal.fixture.projectId,
             parentTaskId: goal.goalTaskId,
             followUpTaskId: child.id,
-            goalTaskId: goal.goalTaskId,
+          };
+          const target = await assertFoldInTarget(tx, input);
+          const prepared = await discoverDirectHumanTaskRefsInTransaction(tx, {
+            kind: "direct_human_message",
+            normalizedText: "Fold it in",
+            urlPolicy: null,
+            taskId: goal.goalTaskId,
+            userId: goal.fixture.userId,
+            host: { projectId: input.projectId, accountId: goal.fixture.accountId },
+            extraTaskIds: [child.id, ...target.validatorTaskIds],
+          });
+          const { refs } = prepared;
+          if (!refs) throw new Error("missing fold-in preparation");
+          await lockNormalWorkAccounts(tx, { accountIds: [goal.fixture.accountId] });
+          await lockTaskRefAttachmentAuthorityInTransaction(tx, refs);
+          await lockNormalWorkProjects(tx, prepared.projectIds);
+          await prelockFoldInParentInTransaction(tx, prepared.taskIds, child.id, target);
+          await lockTaskRefAttachmentOwnersInTransaction(tx, refs);
+          const result = await closeFoldedFollowUpInTransaction(tx, {
+            ...input,
+            target,
             commandId: `fold-close:${child.id}`,
           });
           expect(result.result?.applied).toBe(true);

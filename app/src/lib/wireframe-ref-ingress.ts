@@ -8,7 +8,8 @@ export interface AuthorControlledWireframeText {
    * quoted provider messages, transcript projections, or generated packets.
    */
   kind: "author_controlled_wireframe_text";
-  markdown: string;
+  /** One message, or separate Markdown fields in source order. */
+  markdown: string | readonly string[];
   /** Canonical refs supplied by a trusted picker outside the Markdown body. */
   selectedWireframeRefs?: readonly string[];
 }
@@ -180,6 +181,7 @@ export function extractWireframeReferences(
     const parsed = parseCandidate(value, "selected");
     if (parsed !== null) found.push(parsed);
   }
-  found.push(...markdownCandidates(input.markdown));
+  const fields = typeof input.markdown === "string" ? [input.markdown] : input.markdown;
+  for (const field of fields) found.push(...markdownCandidates(field));
   return found;
 }

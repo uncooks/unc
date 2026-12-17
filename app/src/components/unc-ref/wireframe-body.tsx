@@ -5,30 +5,31 @@ import {
   useEffect,
   useId,
   useMemo,
-  useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
   type RefObject,
 } from "react";
-import { Check, History, Pencil, RotateCcw, Send } from "lucide-react";
+import { Check, History, Pencil, RotateCcw } from "lucide-react";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import { SkeletonRows } from "@/components/ui/skeleton";
 import { toast } from "sonner";
-import { CopyableRef } from "@/components/copyable-ref";
 import { trpc } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import {
   CommentProseProvider,
   CommentUploadsProvider,
-  useCommentUploadGate,
   type CommentEditorHandle,
 } from "@/components/inline-comment";
 import { AnchorRail, RAIL_PIN_SIZE } from "@/components/comments/anchor-rail";
 import { AnchoredCommentPopover } from "@/components/comments/anchored-comment-popover";
 import { CommentBar } from "@/components/comments/comment-bar";
 import { SurfaceNoteField } from "@/components/comments/surface-note-field";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
+import { useTrayNote } from "@/components/comments/use-tray-note";
+import { WIREFRAME_COMMENT_LIMITS } from "@/lib/wireframe/comment-limits";
+import { formatWireframeCommentsMessage } from "@/server/engine/messages/delivery";
 import { CommentLayerProvider, useCommentLayerScope } from "@/components/comments/comment-layers";
-import { useCommentActionModEnter, useReviewRoot } from "@/hooks/use-review-root";
+import { useReviewRoot } from "@/hooks/use-review-root";
 import {
   toggleCommentPopover,
   type CommentPopoverState,
@@ -36,12 +37,6 @@ import {
 import { useWireframeCommentAnchors } from "@/components/wireframe/use-wireframe-comment-anchors";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useIsNarrow } from "@/hooks/use-mobile";
-import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
 import {
   RefDrawerState,
   UNC_REF_DRAWER_CONTENT_CLASS,
@@ -60,8 +55,7 @@ import {
 } from "@/lib/wireframe/notes";
 
 const HISTORY_PAGE_SIZE = 20;
-const NOTE_BODY_BYTES = 4096;
-const MAX_NOTES = 32;
+
 /** The viewer's `p-6` on each side. */
 const VIEWPORT_PADDING = 48;
 
@@ -89,14 +83,11 @@ export function WireframeBody({
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [notes, setNotes] = useState<PendingWireframeNote[]>([]);
-  const [feedback, setFeedback] = useState("");
-  const feedbackEditor = useRef<MilkdownComposerHandle | null>(null);
   const [feedbackGeneration, setFeedbackGeneration] = useState(0);
   const [clears, setClears] = useState(0);
   const [frame, setFrame] = useState<HTMLDivElement | null>(null);
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [active, setActive] = useState<CommentPopoverState | null>(null);
-  const uploadGate = useCommentUploadGate();
   const narrow = useIsNarrow();
   const keyboardInset = useKeyboardInset();
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -149,29 +140,15 @@ export function WireframeBody({
   const submitComments = trpc.wireframe.submitComments.useMutation();
   // The notes are this drawer's state, so their uploads belong to this instance.
   const instanceId = useId();
-  const uploadOwnership = useComposerUploadOwnership(`wireframe-notes:${wire}:${instanceId}`, {
+  const owner = `wireframe-notes:${wire}:${instanceId}`;
+  const uploadOwnership = useComposerUploadOwnership(owner, {
     storage: "page",
   });
-  const feedbackRef = useRef(feedback);
-  useEffect(() => {
-    feedbackRef.current = feedback;
-  }, [feedback]);
-  useEffect(
-    () =>
-      uploadOwnership?.holdText(() => feedbackEditor.current?.getMarkdown() ?? feedbackRef.current),
-    [uploadOwnership],
-  );
   // Clear only discards uploads no remaining editor holds; history navigation
   // resets both the notes and the general comment before this effect runs.
   useEffect(() => {
     if (clears > 0) void uploadOwnership?.discardAll();
   }, [clears, uploadOwnership]);
-  useEffect(
-    () => () => {
-      queueMicrotask(() => void uploadOwnership?.discardAll());
-    },
-    [uploadOwnership],
-  );
   const canAddNotes = Boolean(actingTaskId && revision.data);
   // Read the open editor directly: prose changes settle after a short debounce.
   const [noteHandles] = useState(() => new Map<string, RefObject<CommentEditorHandle | null>>());
@@ -192,7 +169,6 @@ export function WireframeBody({
     [notes, anchors],
   );
   const activeNote = notes.find((note) => note.id === active?.id);
-  const busy = submitComments.isPending || uploadGate.uploading;
   const prose = useMemo(
     () => ({
       projectId,
@@ -205,12 +181,67 @@ export function WireframeBody({
     [projectId, actingTaskId, uploadOwnership],
   );
   const filledNotes = notes.filter((note) => !isBlankMarkdown(note.body));
-  const hasFeedback = !isBlankMarkdown(feedback);
-  const noteCount = filledNotes.length + Number(hasFeedback);
-  const hasOversizeNote =
-    filledNotes.some((note) => noteBytes(note.body) > NOTE_BODY_BYTES) ||
-    (hasFeedback && noteBytes(feedback) > NOTE_BODY_BYTES);
-  const hasTooManyNotes = noteCount > MAX_NOTES;
+  const { root: reviewRoot, rootRef: reviewRootRef } = useReviewRoot();
+  const layers = useCommentLayerScope();
+  function prepareBatch(markdown: string, drafts = notes) {
+    const feedback = isBlankMarkdown(markdown) ? undefined : markdown.trim();
+    const comments = drafts.flatMap(({ elementId, offsetX, offsetY, body }) =>
+      isBlankMarkdown(body) ? [] : [{ elementId, offsetX, offsetY, body: body.trim() }],
+    );
+    return { comments, ...(feedback === undefined ? {} : { feedback }) };
+  }
+  type Batch = ReturnType<typeof prepareBatch>;
+  function limitReason({ comments, feedback }: Batch) {
+    if (comments.length + Number(feedback !== undefined) > WIREFRAME_COMMENT_LIMITS.comments)
+      return "A batch can contain at most 32 comments.";
+    if (
+      comments.some(({ body }) => noteBytes(body) > WIREFRAME_COMMENT_LIMITS.bodyBytes) ||
+      (feedback !== undefined && noteBytes(feedback) > WIREFRAME_COMMENT_LIMITS.bodyBytes)
+    )
+      return "Each comment must fit within 4,096 UTF-8 bytes.";
+    const source = revision.data;
+    if (source) {
+      const delivery = formatWireframeCommentsMessage({
+        ref: source.ref,
+        feedback,
+        comments: comments.map((comment) => ({
+          ...comment,
+          elementName: displayName(node(source.document.elements, comment.elementId)),
+        })),
+      });
+      if (new TextEncoder().encode(delivery).byteLength > WIREFRAME_COMMENT_LIMITS.payloadBytes)
+        return "Formatted comments must fit within 192 KiB.";
+    }
+    return null;
+  }
+  const note = useTrayNote<Batch>({
+    owner,
+    field: "feedback",
+    root: reviewRoot,
+    layers,
+    blocked: !canAddNotes || submitComments.isPending,
+    discardUploads: (ids) => {
+      void uploadOwnership?.discardUploaded(ids);
+    },
+    prepare: (markdown) => {
+      const payload = prepareBatch(markdown);
+      return payload.comments.length || payload.feedback !== undefined
+        ? { kind: "submit", payload }
+        : { kind: "empty" };
+    },
+    limits: limitReason,
+    submit: sendComments,
+  });
+  const { discard, readLive } = note;
+  const busy = submitComments.isPending || note.uploading;
+  useEffect(() => uploadOwnership?.holdText(readLive), [uploadOwnership, readLive]);
+  useEffect(
+    () => () => {
+      discard();
+      queueMicrotask(() => void uploadOwnership?.discardAll());
+    },
+    [discard, uploadOwnership],
+  );
 
   function noteHandle(id: string): RefObject<CommentEditorHandle | null> {
     let handle = noteHandles.get(id);
@@ -230,7 +261,7 @@ export function WireframeBody({
   }
 
   function openNote(id: string, toggle = false) {
-    if (submitComments.isPending || uploadGate.holdSwitch()) return;
+    if (submitComments.isPending || note.holdSwitch()) return;
     if (active?.id !== id) noteHandles.get(active?.id ?? "")?.current?.close();
     const anchor = anchors.get(id);
     if (!toggle && anchor && viewport) {
@@ -252,12 +283,12 @@ export function WireframeBody({
   }
 
   function navigateToRef(ref: string) {
-    if (busy || uploadGate.holdSwitch()) return;
+    if (busy || note.holdSwitch()) return;
     noteHandles.get(active?.id ?? "")?.current?.cancel();
     setActive(null);
     setViewRef(ref);
     setNotes([]);
-    setFeedback("");
+    discard();
     setFeedbackGeneration((generation) => generation + 1);
     setClears((count) => count + 1);
     noteHandles.clear();
@@ -266,17 +297,19 @@ export function WireframeBody({
   }
 
   function addNote(event: ReactMouseEvent<HTMLDivElement>) {
-    if (!canAddNotes || submitComments.isPending || !revision.data || uploadGate.holdSwitch())
-      return;
+    if (!canAddNotes || submitComments.isPending || !revision.data || note.holdSwitch()) return;
     const target =
       event.target instanceof Element
         ? event.target.closest<HTMLElement>("[data-wireframe-id]")
         : null;
     const elementId = target?.dataset.wireframeId;
     if (!target || !elementId) return;
-    const liveFeedback = feedbackEditor.current?.getMarkdown() ?? feedback;
-    if (notes.length + Number(!isBlankMarkdown(liveFeedback)) >= MAX_NOTES) {
-      toast.error("A batch can contain at most 32 notes");
+    const liveFeedback = readLive();
+    if (
+      notes.length + Number(!isBlankMarkdown(liveFeedback)) >=
+      WIREFRAME_COMMENT_LIMITS.comments
+    ) {
+      toast.error("A batch can contain at most 32 comments");
       return;
     }
     const element = node(revision.data.document.elements, elementId);
@@ -291,33 +324,20 @@ export function WireframeBody({
     setSubmitError(null);
   }
 
-  async function sendNotes(typedFeedback?: string) {
-    if (!actingTaskId || !revision.data || submitComments.isPending || uploadGate.uploading) {
-      return;
-    }
-    const typed = notes
-      .map((note) => ({
-        ...note,
-        body: noteHandles.get(note.id)?.current?.getBody() ?? note.body,
-      }))
-      .filter((note) => !isBlankMarkdown(note.body));
-    const liveFeedback = typedFeedback ?? feedbackEditor.current?.getMarkdown() ?? feedback;
-    const sentFeedback = isBlankMarkdown(liveFeedback) ? undefined : liveFeedback.trim();
-    const count = typed.length + Number(sentFeedback !== undefined);
-    if (
-      count === 0 ||
-      count > MAX_NOTES ||
-      typed.some((note) => noteBytes(note.body) > NOTE_BODY_BYTES) ||
-      (sentFeedback !== undefined && noteBytes(sentFeedback) > NOTE_BODY_BYTES)
-    )
-      return;
-    const comments = typed.map(({ elementId, offsetX, offsetY, body }) => ({
-      elementId,
-      offsetX,
-      offsetY,
-      body: body.trim(),
+  function sendFromButton() {
+    // A pointer press may close an anchored comment; include its live text.
+    const live = notes.map((comment) => ({
+      ...comment,
+      body: noteHandles.get(comment.id)?.current?.getBody() ?? comment.body,
     }));
-    const batch = { comments, ...(sentFeedback === undefined ? {} : { feedback: sentFeedback }) };
+    const batch = prepareBatch(note.flush(), live);
+    if ((batch.comments.length || batch.feedback !== undefined) && !limitReason(batch))
+      void sendComments(batch);
+  }
+
+  async function sendComments(batch: Batch) {
+    if (!actingTaskId || !revision.data || busy) return;
+    const { comments, feedback } = batch;
     const signature = JSON.stringify({ ref: revision.data.ref, ...batch });
     const attempt =
       submitAttempt?.signature === signature
@@ -340,10 +360,9 @@ export function WireframeBody({
       // A send carries every note, so nothing else holds an upload afterwards.
       await (uploadOwnership
         ? uploadOwnership.track(
-            [
-              ...comments.map((comment) => comment.body),
-              ...(sentFeedback ? [sentFeedback] : []),
-            ].join("\n\n"),
+            [...comments.map((comment) => comment.body), ...(feedback ? [feedback] : [])].join(
+              "\n\n",
+            ),
             send,
             () => "",
           )
@@ -352,98 +371,78 @@ export function WireframeBody({
       noteHandles.get(active?.id ?? "")?.current?.cancel();
       setActive(null);
       setNotes([]);
-      setFeedback("");
+      discard();
       noteHandles.clear();
       setSubmitError(null);
       await utils.task.snapshot.invalidate({ projectId, taskId: actingTaskId });
-      toast.success("Wireframe notes sent");
+      toast.success("Wireframe comments sent");
       onClose();
     } catch (error) {
-      const message = errorText(error, "Could not send wireframe notes");
+      const message = errorText(error, "Could not send wireframe comments");
       setSubmitError(message);
       toast.error(message);
     }
   }
 
-  const controls = (
-    <>
-      <Button
-        type="button"
-        size="sm"
-        variant={historyOpen ? "secondary" : "ghost"}
-        aria-pressed={historyOpen}
-        onClick={() => {
-          setHistoryOpen((open) => !open);
-        }}
-      >
-        <History className="size-3.5" />
-        History
-      </Button>
-      <Button
-        type="button"
-        size="sm"
-        disabled={!revision.data || !uncLink || busy}
-        onClick={() => {
-          if (!revision.data || !uncLink) return;
-          uncLink.editWireframe({
-            projectId,
-            ref: revision.data.ref,
-            wire,
-            sourceTaskId: actingTaskId,
-          });
-          onClose();
-        }}
-      >
-        <Pencil className="size-3.5" />
-        Edit
-      </Button>
-    </>
-  );
-
-  // Cmd/Ctrl+Enter on the viewer sends the notes once no note card, list or
-  // picker is open.
-  const { root: reviewRoot, rootRef: reviewRootRef } = useReviewRoot();
-  const layers = useCommentLayerScope();
-  const { runPrimary, onRootKeyDown } = useCommentActionModEnter(
-    reviewRoot,
-    layers.isOpen,
-    canAddNotes
-      ? {
-          run: (typed) => {
-            void sendNotes(typed);
-          },
-          blocked: submitComments.isPending || uploadGate.uploading,
-        }
-      : null,
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="wireframe"
+      kindLabel="Wireframe"
+      title={revision.data?.title ?? "Wireframe"}
+      refValue={revision.data?.ref ?? viewRef}
+      description={
+        revision.data?.rationale ? (
+          <span className="whitespace-pre-wrap">{revision.data.rationale}</span>
+        ) : undefined
+      }
+      viewControls={
+        <RefHeaderAction
+          label="History"
+          icon={<History className="size-3.5" aria-hidden="true" />}
+          labelled
+          pressed={historyOpen}
+          onClick={() => {
+            setHistoryOpen((open) => !open);
+          }}
+        />
+      }
+      actions={
+        <RefHeaderAction
+          label="Edit"
+          icon={<Pencil className="size-3.5" aria-hidden="true" />}
+          labelled
+          variant="primary"
+          disabled={!revision.data || !uncLink || busy}
+          onClick={() => {
+            if (!revision.data || !uncLink) return;
+            uncLink.editWireframe({
+              projectId,
+              ref: revision.data.ref,
+              wire,
+              sourceTaskId: actingTaskId,
+            });
+            onClose();
+          }}
+        />
+      }
+    />
   );
 
   return (
     <CommentProseProvider value={prose}>
-      <CommentUploadsProvider value={uploadGate.report}>
-        <DrawerContent
+      <CommentUploadsProvider beginBatch={note.beginBatch}>
+        <RefDrawerContent
           ref={setHost}
           className={cn(UNC_REF_DRAWER_CONTENT_CLASS, "lg:max-w-[70vw]")}
           data-testid="wireframe-drawer"
-          expandControls={controls}
+          header={header}
         >
-          <DrawerHeader className="border-b border-line pr-12 @2xl/drawer:pr-[22rem]">
-            <DrawerTitle className="truncate">{revision.data?.title ?? "Wireframe"}</DrawerTitle>
-            <DrawerDescription asChild>
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <CopyableRef value={revision.data?.ref ?? viewRef} className="text-11" />
-                {revision.data ? (
-                  <span className="text-12 break-words whitespace-pre-wrap text-t2">
-                    {revision.data.rationale}
-                  </span>
-                ) : null}
-              </div>
-            </DrawerDescription>
-          </DrawerHeader>
           <CommentLayerProvider value={layers}>
             <div
               ref={reviewRootRef}
               tabIndex={-1}
-              onKeyDown={onRootKeyDown}
+              onKeyDown={note.onRootKeyDown}
               className="flex min-h-0 flex-1 flex-col outline-none"
               data-testid="wireframe-review"
             >
@@ -645,7 +644,7 @@ export function WireframeBody({
                     card={{
                       body: activeNote?.body ?? "",
                       pending: submitComments.isPending,
-                      uploading: uploadGate.uploading,
+                      uploading: note.uploading,
                       onSave: (body) => {
                         if (!activeNote) return;
                         setNotes((current) =>
@@ -670,28 +669,20 @@ export function WireframeBody({
                     }}
                   />
                   <div data-testid="wireframe-note-composer">
-                    {hasOversizeNote ? (
-                      <p className="px-4 py-2 text-12 text-tone-error" role="alert">
-                        Note exceeds 4096 UTF-8 bytes.
-                      </p>
-                    ) : null}
-                    {hasTooManyNotes ? (
-                      <p className="px-4 py-2 text-12 text-tone-error" role="alert">
-                        A batch can contain at most 32 notes.
-                      </p>
-                    ) : null}
                     {submitError ? (
                       <p className="px-4 py-2 text-12 text-tone-error" role="alert">
                         {submitError}
                       </p>
                     ) : null}
                     <CommentBar
-                      emptyMessage="Click an element to place a note."
+                      verb="send"
+                      hint="Click an element to comment."
+                      disabledReason={note.disabledReason}
                       items={orderedNotes.map((note) => ({
                         id: note.id,
-                        label: displayName(node(revision.data.document.elements, note.elementId)),
-                        detail:
-                          note.body || `(${String(note.offsetX)}, ${String(note.offsetY)}) px`,
+                        label: note.body || "New comment",
+                        anchor: displayName(node(revision.data.document.elements, note.elementId)),
+                        detail: `(${String(note.offsetX)}, ${String(note.offsetY)}) px`,
                       }))}
                       onReveal={(id) => {
                         openNote(id);
@@ -706,28 +697,19 @@ export function WireframeBody({
                         setSubmitError(null);
                       }}
                       disabled={submitComments.isPending}
-                      uploading={uploadGate.uploading}
+                      uploading={note.uploading}
                       surfaceNote={
                         <SurfaceNoteField
                           key={feedbackGeneration}
-                          value={feedback}
-                          onChange={setFeedback}
-                          onBlur={setFeedback}
-                          composerRef={feedbackEditor}
-                          onSubmit={runPrimary}
+                          {...note.fieldProps}
                           disabled={submitComments.isPending}
                         />
                       }
                       action={{
-                        label: "Send",
                         count: filledNotes.length,
-                        size: "sm",
                         pending: submitComments.isPending,
-                        icon: <Send className="size-3.5" />,
-                        disabled: busy || noteCount === 0 || hasOversizeNote || hasTooManyNotes,
-                        onClick: () => {
-                          void sendNotes();
-                        },
+                        disabled: busy || (filledNotes.length === 0 && note.empty),
+                        onClick: sendFromButton,
                       }}
                     />
                   </div>
@@ -735,7 +717,7 @@ export function WireframeBody({
               ) : null}
             </div>
           </CommentLayerProvider>
-        </DrawerContent>
+        </RefDrawerContent>
       </CommentUploadsProvider>
     </CommentProseProvider>
   );

@@ -20,6 +20,8 @@ import { withRepoFetchThrottle } from "@/server/engine/repo-fetch-throttle";
 import { verifyFetchRepository } from "@/server/engine/repo-fetch";
 
 const FETCH_INTERVAL_MS = 55_000;
+/** A supervisor fetch is a hint: bounded, so it runs on the runtime's bounded-fetch lane and a busy repo refuses it at once. */
+export const REPO_FETCH_DUE_DEADLINE_MS = 15_000;
 type FetchHint = Extract<RuntimeSignal, { type: "RepoFetchDue" }>;
 
 async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHint, lock: boolean) {
@@ -106,7 +108,13 @@ export async function handleRepoFetchDue(
     await sendRepoRuntimeCommand(
       db,
       target.target,
-      fetchRepoCommand(hint.agentId, owner.repository, credential),
+      fetchRepoCommand(
+        hint.agentId,
+        owner.repository,
+        credential,
+        undefined,
+        Date.now() + REPO_FETCH_DUE_DEADLINE_MS,
+      ),
       {
         coverageFence: credential.coverageFence,
         lockOwners: repoFetchOwnerPolicy.bind({

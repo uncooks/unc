@@ -1,8 +1,9 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { sqlProfileFixture } from "./sql-profile/context";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import type { AppDb } from "@/server/db/client";
-import { documents, events, taskDocumentAttachments } from "@/server/db/schema";
+import { documents, events, taskAttachments } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { mcpAskChild } from "@/server/engine/ask-child";
@@ -31,12 +32,12 @@ export const attachedDocumentIds = sqlProfileFixture(
 
 async function attachedDocumentIdsImpl(db: AppDb, taskId: string): Promise<string[]> {
   const rows = await db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
-      and(eq(taskDocumentAttachments.taskId, taskId), isNull(taskDocumentAttachments.revokedAt)),
+      and(eq(taskAttachments.taskId, taskId), activeDocumentTaskAttachmentSql(taskAttachments)),
     );
-  return rows.map((row) => row.documentId);
+  return rows.flatMap((row) => (row.documentId === null ? [] : [row.documentId]));
 }
 
 /**
@@ -71,8 +72,13 @@ async function seedCollabCitedChildGrantImpl(db: AppDb) {
   });
   const [attachment] = await db
     .select()
-    .from(taskDocumentAttachments)
-    .where(eq(taskDocumentAttachments.taskId, f.child.taskId));
+    .from(taskAttachments)
+    .where(
+      and(
+        eq(taskAttachments.taskId, f.child.taskId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
+      ),
+    );
   if (attachment?.documentId !== document.id) throw new Error("propagated grant missing");
   return { ...f, document, attachment };
 }
@@ -84,8 +90,8 @@ export async function expectCollabCitedGrantSurvives(
 ): Promise<void> {
   const [attachment] = await db
     .select()
-    .from(taskDocumentAttachments)
-    .where(eq(taskDocumentAttachments.id, seeded.attachment.id));
+    .from(taskAttachments)
+    .where(eq(taskAttachments.id, seeded.attachment.id));
   expect(attachment).toMatchObject({ taskId: seeded.child.taskId, revokedAt: null });
   expect(
     await db

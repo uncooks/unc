@@ -10704,14 +10704,14 @@ describe("core human document ingress", () => {
     expect(result.decision).toBe("created");
     if (!result.taskId) throw new Error("created task missing");
     observed.expectCreated(result.taskId, [s.projectId]);
-    const { taskDocumentAttachments, taskCardChanges } = await import("@/server/db/schema");
+    const { taskAttachments, taskCardChanges } = await import("@/server/db/schema");
     expect(
       await db.select().from(taskCardChanges).where(eq(taskCardChanges.taskId, result.taskId)),
     ).toHaveLength(1);
     const grants = await db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.taskId, result.taskId));
+      .from(taskAttachments)
+      .where(eq(taskAttachments.taskId, result.taskId));
     expect(grants).toHaveLength(1);
     expect(grants[0]).toMatchObject({
       documentId: doc.id,
@@ -10734,10 +10734,7 @@ describe("core human document ingress", () => {
     expect(initial?.payload).toContain(`Read ${doc.wire}-1`);
     await processIntegrationDelivery(db, result.deliveryId ?? "");
     expect(
-      await db
-        .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, result.taskId)),
+      await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, result.taskId)),
     ).toHaveLength(1);
   });
   async function edit(doc: Awaited<ReturnType<typeof document>>) {
@@ -10798,12 +10795,9 @@ describe("core human document ingress", () => {
       input.payload = { taskId: s.taskId };
       const result = await admitAndProcessNow(input);
       expect(result).toMatchObject({ decision: "followup", taskId: s.taskId });
-      const { taskDocumentAttachments } = await import("@/server/db/schema");
+      const { taskAttachments } = await import("@/server/db/schema");
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, s.taskId)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, s.taskId)),
       ).toEqual([
         expect.objectContaining({ documentId: doc.id, consumedRevisionId: doc.revision.id }),
       ]);
@@ -10831,10 +10825,7 @@ describe("core human document ingress", () => {
       await drainTaskInputMailbox(s.taskId, db);
       expect(await db.select().from(pendingAgentInputs)).toEqual(before);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, s.taskId)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, s.taskId)),
       ).toHaveLength(1);
     },
   );
@@ -10986,12 +10977,12 @@ describe("core human document ingress", () => {
     );
     const result = await admitAndProcessNow(human(`Read ${doc.wire}`));
     expect(result.decision).toBe("created");
-    const { taskDocumentAttachments } = await import("@/server/db/schema");
+    const { taskAttachments } = await import("@/server/db/schema");
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, result.taskId ?? "")),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, result.taskId ?? "")),
     ).toEqual([]);
     await start(result.taskId ?? "");
     const [initial] = await db
@@ -11010,7 +11001,7 @@ describe("core human document ingress", () => {
   });
   it("keeps a follow-up with a visible note when the resolved document cannot be granted", async () => {
     const doc = await document();
-    const { taskDocumentAttachments } = await import("@/server/db/schema");
+    const { taskAttachments } = await import("@/server/db/schema");
     const grants = await import("@/server/engine/document-attachments");
     const { McpToolError } = await import("@/server/engine/delivery");
     const grant = vi
@@ -11032,7 +11023,7 @@ describe("core human document ingress", () => {
         "Document reference not attached: unavailable or not authorized.",
       );
       expect(pending?.documentManifest).toEqual([]);
-      expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+      expect(await db.select().from(taskAttachments)).toEqual([]);
     } finally {
       grant.mockRestore();
     }
@@ -11203,7 +11194,7 @@ describe("core human document ingress", () => {
       userId: s.userId,
       withWorker: false,
     });
-    const { projectLinks, taskDocumentAttachments } = await import("@/server/db/schema");
+    const { projectLinks, taskAttachments } = await import("@/server/db/schema");
     await db.insert(projectLinks).values({
       id: randomUUID(),
       accountId: s.accountId,
@@ -11226,14 +11217,20 @@ describe("core human document ingress", () => {
     expect(
       await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.taskId, result.taskId ?? "")),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, result.taskId ?? "")),
     ).toEqual([
       expect.objectContaining({
-        documentProjectId: linked.projectId,
+        kind: "document",
+        sourceProjectId: linked.projectId,
+        taskProjectId: s.projectId,
         documentId: doc.id,
         consumedRevisionId: doc.revision.id,
         grantedByUserId: s.userId,
+        independent: true,
+        setup: false,
+        originPending: false,
+        revokedAt: null,
       }),
     ]);
   });
@@ -11268,8 +11265,8 @@ describe("core human document ingress", () => {
         .where(eq(projectLoopRevisions.id, revisionId));
     const result = await admitAndProcessNow(input);
     expect(result.decision).toBe(mode === "bot" ? "ignored" : "created");
-    const { taskDocumentAttachments } = await import("@/server/db/schema");
-    expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+    const { taskAttachments } = await import("@/server/db/schema");
+    expect(await db.select().from(taskAttachments)).toEqual([]);
   });
 });
 

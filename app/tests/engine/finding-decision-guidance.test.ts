@@ -420,11 +420,11 @@ describe("finding decision message contracts", () => {
     );
   });
   it("keeps generic idle instructions from duplicating finding questions", () => {
-    expect(formatIncompleteTodosNudge(2, { isCoordinator: true })).toBe(
-      `You have 2 incomplete todo(s) and appear idle. Use list_todos to review them. Act on work you can do and complete resolved todos. Use ask_user for unrelated blockers.\n${copy.wait}`,
+    expect(formatIncompleteTodosNudge({ isCoordinator: true })).toBe(
+      `You have incomplete todos and appear idle. Use list_todos to review them. Act on work you can do and complete resolved todos. Use ask_user for unrelated blockers.\n${copy.wait}`,
     );
-    expect(formatIncompleteTodosNudge(1, { isValidator: true })).toBe(
-      "You have 1 incomplete todo(s) and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, raise_blocker.",
+    expect(formatIncompleteTodosNudge({ isValidator: true })).toBe(
+      "You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, raise_blocker.",
     );
     const text = formatGoalIdleNudge({ pct: 40, backlogLeftovers: 0 });
     expect(text).toBe(

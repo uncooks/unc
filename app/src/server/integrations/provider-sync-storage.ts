@@ -1,3 +1,4 @@
+import { observationAttachmentPinsBindingSql } from "@/server/db/task-attachment-rows";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import {
   canvasPhysicalReceiptSql,
@@ -82,7 +83,10 @@ export type ReceiptStepRow = typeof integrationActionReceiptSteps.$inferSelect;
 export async function lockDocumentBindingAuthorities(
   tx: SyncDb,
   bindingIds: readonly string[],
-  options: { sharedInstallationIds?: readonly string[] } = {},
+  options: {
+    sharedInstallationIds?: readonly string[];
+    updateInstallationIds?: readonly string[];
+  } = {},
 ): Promise<void> {
   const owners = bindingIds.length
     ? await tx
@@ -94,7 +98,10 @@ export async function lockDocumentBindingAuthorities(
         .where(inArray(documentBindings.id, [...bindingIds]))
     : [];
   const installationIds = [
-    ...new Set(owners.flatMap((row) => (row.installationId === null ? [] : [row.installationId]))),
+    ...new Set([
+      ...owners.flatMap((row) => (row.installationId === null ? [] : [row.installationId])),
+      ...(options.updateInstallationIds ?? []),
+    ]),
   ].sort();
   const projectBindingIds = [
     ...new Set(
@@ -412,6 +419,18 @@ export async function deleteUnstartedBinding(
   tx: Tx,
   input: Readonly<{ projectId: string; bindingId: string }>,
 ): Promise<boolean> {
+  // Admission locks the binding before the observation. Probe again after acquiring it.
+  const [binding] = await tx
+    .select({ id: documentBindings.id })
+    .from(documentBindings)
+    .where(
+      and(
+        eq(documentBindings.id, input.bindingId),
+        eq(documentBindings.projectId, input.projectId),
+      ),
+    )
+    .for("update");
+  if (!binding) return false;
   const [receipt] = await tx
     .select({ id: integrationActionReceipts.id })
     .from(integrationActionReceipts)
@@ -432,6 +451,7 @@ export async function deleteUnstartedBinding(
         eq(documentBindings.state, "provisioning"),
         isNull(documentBindings.integrationEntityId),
         isNull(documentBindings.currentObservationId),
+        sql`NOT ${observationAttachmentPinsBindingSql(input.bindingId)}`,
       ),
     )
     .returning();

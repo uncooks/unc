@@ -424,13 +424,17 @@ async function reminderPhaseDenied(
       !(await readReviewReminderOwner(db, row.taskId, row.targetAgentId, row.dispatchGuard.owner))
     )
       return true;
-    return (
-      !facts ||
-      !nudgePhaseAllows(row.dispatchGuard.nudgeKind, facts.phase, {
-        ...facts,
-        consultationOnly: row.dispatchGuard.consultationOnly,
-      })
-    );
+    // A todo reminder is moot once nothing open targets its recipient, e.g.
+    // replanning cancelled the coordinator's tracking todos after it queued.
+    if (row.dispatchGuard.nudgeKind === "incomplete_todos_nudge") {
+      const [open] = await db
+        .select({ id: todos.id })
+        .from(todos)
+        .where(and(eq(todos.targetAgentId, row.targetAgentId), eq(todos.completed, false)))
+        .limit(1);
+      if (!open) return true;
+    }
+    return !facts || !nudgePhaseAllows(row.dispatchGuard.nudgeKind, facts.phase, facts);
   }
   const listedBlockers = await staleBlockerListedIds(db, row);
   if (listedBlockers !== null) {
@@ -567,6 +571,8 @@ export interface DeliverOpts {
   refId?: string | null;
   /** When false, skip writing a SystemInput event row for this delivery. Defaults to true. */
   recordSystemInput?: boolean;
+  /** Stable transcript identity for receipt-backed input replay. */
+  systemInputDedupeKey?: string;
   /** Human-facing outcome of a newly admitted input, committed with it. */
   companionTranscriptEvent?: CompanionChildTransition;
   /**
@@ -893,6 +899,7 @@ async function deliverAdmittedInput(
         return {
           emit: {
             kind: inputKind,
+            ...(opts.systemInputDedupeKey ? { dedupeKey: opts.systemInputDedupeKey } : {}),
             ...(opts.sender ? { sender: opts.sender } : {}),
             ...(opts.todoSeq === undefined ? {} : { todoSeq: opts.todoSeq }),
             ...(opts.body === undefined ? {} : { body: opts.body }),

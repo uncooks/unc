@@ -25,6 +25,15 @@ import { replanningInstructionsSchema } from "@/lib/lifecycle-events";
 import { deriveTaskAvailableActions } from "@/lib/task-state/action-policy";
 
 describe("result-panel", () => {
+  it("captures only feedback when requesting changes, and no draft fields on acceptance", () => {
+    const source = readFileSync(path.resolve("src/hooks/use-result-review.ts"), "utf8");
+    const [accept, requestChanges] = source.split("const submitChanges =");
+    expect(accept).toMatch(/"reviewResult",[\s\S]*?\{ draftFields: \[\] \}/);
+    expect(requestChanges).toMatch(
+      /"submitReviewComments",[\s\S]*?feedback: trimmed,[\s\S]*?\{ draftFields: \["feedback"\] \}/,
+    );
+  });
+
   describe("publication recovery controls", () => {
     const failed: ResultPublicationView = {
       attemptId: "attempt",
@@ -612,17 +621,24 @@ describe("plan-approval-view", () => {
       expect(cancelHook).toMatch(
         /mutate\(\{ projectId, taskId, roundId, target, commandId: attemptRef\.current\.commandId \}\)/,
       );
-      expect(source).toMatch(
-        /approve\s*\.mutateAsync\(\{[^}]*validationRoundId: activeValidationRoundId/,
-      );
-      const rejectPayload = /reject\.mutateAsync\(\{([\s\S]*?)\n\s*\}\)/.exec(source)?.[1];
-      expect(rejectPayload).toContain("validationRoundId: activeValidationRoundId");
+      for (const [handler, kind, action] of [
+        ["const rejectPlan =", "rejectPlan", "rejectAction"],
+        ["const onApprove =", "approvePlan", "approveAction"],
+      ] as const) {
+        const submit = source.split(handler)[1]?.split("\n  };")[0] ?? "";
+        expect(submit).toContain("validationRoundId: activeValidationRoundId");
+        expect(submit).toContain(`action: ${action}`);
+        expect(submit).toContain(`kind: "${kind}"`);
+        expect(submit).toContain("input: { ...input, commandId }");
+      }
       expect(source).not.toContain("approveAndQueue");
       expect(source).not.toContain("generalQueues");
-      // Non-rejecting Comment moves no owner and binds to the exact plan instead of a round.
-      expect(source).toContain(
-        "comment.mutateAsync({ projectId, taskId, planId: plan.id, comments: payload, commandId })",
-      );
+      // Sending comments moves no owner and binds to the Plan rather than the round.
+      const send = source.split("submit: async ({ comments }) => {")[1]?.split("\n  });")[0] ?? "";
+      expect(send).toContain("const input = { projectId, taskId, planId: plan.id, comments }");
+      expect(send).toContain('kind: "commentOnPlan"');
+      expect(send).toContain("input: { ...input, commandId }");
+      expect(send).not.toContain("validationRoundId");
     });
 
     it("uses the post-cancellation gate for enablement and keeps outside refusals disabled", () => {
@@ -643,7 +659,7 @@ describe("plan-approval-view", () => {
       );
       expect(source).not.toMatch(/queues=\{/);
       expect(source).toMatch(
-        /disabled=\{\s*approveBlocked \|\|\s*sendingComments \|\|\s*cancelValidation\.isPending \|\|\s*planComments\.length > 0 \|\|\s*commentUploads\.uploading\s*\}/,
+        /disabled=\{\s*approveBlocked\s*\|\|\s*sending\s*\|\|\s*cancelValidation\.isPending\s*\|\|\s*anchors\.length > 0\s*\|\|\s*!note\.empty\s*\|\|\s*note\.uploading\s*\}/,
       );
     });
 
@@ -660,55 +676,56 @@ describe("plan-approval-view", () => {
       expect(source).not.toContain("readiness.actionsConfirmed");
       expect(source).not.toContain("outbox.onRefused");
       expect(source).not.toContain("commandOverlay.onSettled");
-      const command =
-        source
-          .split('useCommandMutation("rejectPlan",')[1]
-          ?.split('useCommandMutation("commentOnPlan",')[0] ?? "";
-      const submit =
-        source.split("const submitReject =")[1]?.split("const commentAction =")[0] ?? "";
+      const controller = readFileSync(path.resolve("src/lib/plan-approval-controller.ts"), "utf8");
+      const command = source.split("const rejectPlan =")[1]?.split("const dialogNote =")[0] ?? "";
+      const reject = source.split("const onReject =")[1]?.split("const onApprove =")[0] ?? "";
       const filled =
-        source.split("const filledComments =")[1]?.split("const sendComments =")[0] ?? "";
-      expect(command).toMatch(/onPersisted: \(\) => \{[^}]*rejectAttemptRef\.current = null/);
-      expect(command).not.toContain("onDecide");
+        source.split("function filledComments(")[1]?.split("function planCommentLimits(")[0] ?? "";
+
+      // Both hosts read the Plan's draft before creating the exact outbox payload.
+      expect(source).toContain("draftStore.planApproval(plan.id)");
+      expect(controller).toContain("this.owner = `plan:${planId}`");
+      expect(controller).toContain("this.store.get(this.owner).comments");
+      expect(filled).toMatch(/\.filter\(\(\{ body \}\) => !isBlankMarkdown\(body\)\)/);
+      expect(filled).toContain(".map(({ quote, body }) => ({ quote, body }))");
+      expect(reject).toContain("const comments = filledComments(controller.comments())");
+      expect(reject).toContain("const markdown = note.commit()");
+      expect(reject).toContain("const feedback = isBlankMarkdown(markdown) ? undefined : markdown");
+      expect(reject).toContain("if (!feedback && comments.length === 0)");
+      expect(reject).toContain("controller.setRejectHost(host)");
+      expect(source).toContain("const rejectOpen = rejectHost === host");
+      expect(controller).toContain('this.store.set(this.owner, "rejectDialog", host ?? "")');
+      expect(reject).toMatch(
+        /if \(bodyView !== "new" && comments.length\) \{\s*switchToNew\(\);\s*return;/,
+      );
+      expect(source).toContain(
+        'if (!draftStore.trayNotes.holdSwitch(controller.owner)) onBodyModeChange?.("new")',
+      );
+
+      expect(reject).toContain("if (rejectProcessBlocked || controller.isBlocked()) return");
+      expect(command).toContain("if (!rejectAction || rejectProcessBlocked) return");
+      expect(source).toContain(
+        "!canComment || rejectBlocked || sending || cancelValidation.isPending",
+      );
+      expect(controller).toContain("this.store.trayNotes.isUploading(this.owner)");
       expect(command).toContain("ownerRef: plan.id");
       expect(command).toContain('surface: "plan"');
-      // The outbox captures the owner-keyed draft; the reject payload must
-      // read that same draft before binding its action attempt.
-      expect(source).toContain(
-        'useCommandDraftState<PlanComment[]>(`plan:${plan.id}`, "comments", [])',
+      expect(command).toContain("...(feedback ? { feedback } : {})");
+      expect(command).toContain("...(comments.length ? { comments } : {})");
+      expect(command).toContain('[feedback, ...comments.map(({ body }) => body)].join("\\n\\n")');
+      expect(source).toContain("uploadOwnership.track(text, enqueue, controller.heldText)");
+      expect(command).toMatch(
+        /draftFields: dialog\s*\? \["comments", "rejectFeedback", "rejectDialog"\]\s*:\s*\["comments", "note"\]/,
       );
-      expect(filled).toContain("draftStore.get(`plan:${plan.id}`).comments");
-      expect(filled).toContain(".filter((c) => c.body.trim().length > 0)");
-      expect(filled).toContain(".map((c) => ({ quote: c.quote, body: c.body }))");
-      expect(submit).toContain("const payload = filledComments();");
-      // Serialised whitespace is blank feedback; a rejection needs feedback or a filled comment.
-      expect(submit).toContain('const feedback = isBlankMarkdown(typed) ? "" : typed.trim();');
-      expect(submit).toContain("if (!feedback && payload.length === 0) return;");
-      expect(submit).toContain("if (!readiness.canDecidePlan) return;");
-      const snapshotComments = submit.indexOf("rejectAttemptPayloadRef.current = payloadKey;");
-      expect(snapshotComments).toBeGreaterThanOrEqual(0);
-      expect(submit.indexOf("reject.mutateAsync(")).toBeGreaterThan(snapshotComments);
-      expect(submit).toContain(
-        'trackPlanSend([feedback, ...payload.map((c) => c.body)].join("\\n\\n")',
-      );
-      expect(submit).toContain(
-        "const payloadKey = JSON.stringify({ feedback, comments: payload })",
-      );
-      expect(submit).toContain(
-        "rejectAttemptPayloadRef.current === payloadKey ? rejectAttemptRef.current : null",
-      );
-      expect(submit).toMatch(
-        /reject\.mutateAsync\(\{\s*projectId,\s*taskId,\s*\.\.\.\(feedback \? \{ feedback \} : \{\}\),\s*\.\.\.\(payload\.length \? \{ comments: payload \} : \{\}\),\s*validationRoundId: activeValidationRoundId,\s*\.\.\.attempt,\s*\}\)/,
-      );
-      // The dialog's open state names its host in the shared plan draft.
-      expect(source).toContain(
-        'useCommandDraftState(\n    `plan:${plan.id}`,\n    "rejectDialog",',
-      );
-      expect(source).not.toContain("setRejectOpen");
-      expect(source).not.toContain("hasAnchoredComment");
-      expect(source).toMatch(
-        /onClick: \(\) => \{[^}]*if \(filledCommentCount === 0\) \{\s*setRejectDialog\(rejectHost\);\s*return;\s*\}[^}]*if \(bodyView !== "new"\) \{\s*if \(commentUploads.holdSwitch\(\)\) return;\s*onBodyModeChange\?\.\("new"\);\s*return;\s*\}\s*submitReject\(\);/,
-      );
+      expect(command).not.toContain("onDecide");
+
+      // Identity is retained for an identical payload and released on settlement.
+      expect(source).toContain("controller.run(kind, jsonPayload(payload)");
+      expect(source).toContain('await submitPlan(\n      "rejectPlan",\n      input,');
+      expect(controller).toContain("canonicalClientCommandPayload(payload)");
+      expect(controller).toContain("saved?.key === key ? saved.id : crypto.randomUUID()");
+      expect(controller).toMatch(/this.attempts.set\(kind, \{ key, id \}\);\s*await queue\(id\)/);
+      expect(controller).toContain("if (attempt.id === commandId) this.attempts.delete(kind)");
     });
 
     it("keeps cancellation accessible and exposes pending and error states", () => {

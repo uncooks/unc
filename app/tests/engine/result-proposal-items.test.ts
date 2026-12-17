@@ -25,7 +25,7 @@ import {
   slackResultCardProjections,
   resultAttempts,
   resultItems,
-  taskDocumentAttachments,
+  taskAttachments,
   taskEffects,
   taskResults,
   taskStates,
@@ -174,8 +174,8 @@ describe("Result document proposal items", () => {
             });
       const before = await db
         .select()
-        .from(taskDocumentAttachments)
-        .where(eq(taskDocumentAttachments.documentId, document.id));
+        .from(taskAttachments)
+        .where(eq(taskAttachments.documentId, document.id));
       const submit = (commandId: string) =>
         commitResultSubmission(db, {
           taskId: child.taskId,
@@ -196,10 +196,7 @@ describe("Result document proposal items", () => {
         }),
       ]);
       expect(
-        await db
-          .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+        await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual(before);
       await requestResultChanges(db, {
         taskId: child.taskId,
@@ -590,14 +587,14 @@ describe("Result document proposal items", () => {
     expect(proposal.result_ref).toContain(`unc://${source.projectSlug}/document/`);
 
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date("2026-09-17T01:00:00Z"), revokedByUserId: target.userId })
-      .where(eq(taskDocumentAttachments.id, attachment.id));
+      .where(eq(taskAttachments.id, attachment.id));
     await expect(collect()).rejects.toThrow("an active edit grant is required");
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: null, revokedByUserId: null })
-      .where(eq(taskDocumentAttachments.id, attachment.id));
+      .where(eq(taskAttachments.id, attachment.id));
 
     await db
       .update(documentProposals)

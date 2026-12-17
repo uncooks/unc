@@ -1,3 +1,4 @@
+import { wireframeParticipationSql } from "@/server/engine/wireframe-attachments";
 import { isPatHost } from "@/lib/manager-task";
 import { and, asc, eq } from "drizzle-orm";
 import { parseUncRef } from "@/lib/unc-ref";
@@ -7,7 +8,7 @@ import {
   runtimes,
   tasks,
   taskStates,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
 } from "@/server/db/schema";
@@ -54,11 +55,12 @@ export async function getWireframeCommentEligibility(
       ),
     )
     .innerJoin(
-      taskWireframeAttachments,
+      taskAttachments,
       and(
-        eq(taskWireframeAttachments.projectId, wireframes.projectId),
-        eq(taskWireframeAttachments.taskId, input.taskId),
-        eq(taskWireframeAttachments.wireframeId, wireframes.id),
+        eq(taskAttachments.taskProjectId, wireframes.projectId),
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.wireframeId, wireframes.id),
+        wireframeParticipationSql(),
       ),
     )
     .where(

@@ -6,7 +6,12 @@ import { getDb } from "@/server/db/client";
 import { ensureE2ePgliteBeforeDb } from "@/server/db/e2e-pglite";
 import { artifacts, members, tasks, projects } from "@/server/db/schema";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
-import { resolveArtifactBlob, verifyArtifactReadToken } from "@/server/engine/artifact-file";
+import {
+  authorizeArtifactAttachmentRead,
+  claimsScopedArtifactRead,
+  resolveArtifactBlob,
+  verifyArtifactReadToken,
+} from "@/server/engine/artifact-file";
 import { isStoredFileArtifact } from "@/lib/artifact-view";
 import { privateFileError, serveStoredFile } from "@/server/storage/serve";
 
@@ -27,7 +32,12 @@ export async function GET(req: Request, { params }: { params: Promise<{ artifact
 
     const db = getDb();
     let artifact: typeof artifacts.$inferSelect | undefined;
-    if (hasExactCapability) {
+    if (capability?.scope) {
+      if (!hasExactCapability) return privateFileError(404, "NOT_FOUND");
+      artifact = await authorizeArtifactAttachmentRead(db, artifactId, capability.scope);
+    } else if (tokenParam && claimsScopedArtifactRead(tokenParam)) {
+      return privateFileError(404, "NOT_FOUND");
+    } else if (hasExactCapability) {
       // Verify audience and exact subject binding before this row read. A token
       // for another artifact cannot become an existence probe.
       [artifact] = await db.select().from(artifacts).where(eq(artifacts.id, artifactId)).limit(1);

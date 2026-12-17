@@ -208,14 +208,52 @@ export function TaskRowTooltipContent({
   );
 }
 
+/** How much of a chain shows: the nearest `limit` ancestors until `expanded`. */
+export interface ChainBounds {
+  limit?: number;
+  expanded?: boolean;
+  /** Deepest indent step drawn; deeper lines keep its indent. */
+  maxIndentDepth?: number;
+}
+
+/**
+ * The ancestors a bounded chain shows, root first, each with the depth it is
+ * drawn at, and how many older ones the "N more" toggle stands in for. The
+ * toggle takes the root's place at depth 0, so the shown lines start below it.
+ */
+export function boundedChainLines<T>(
+  chain: readonly T[],
+  { limit, expanded = false, maxIndentDepth = Number.POSITIVE_INFINITY }: ChainBounds = {},
+): { lines: { line: T; depth: number }[]; hidden: number; current: number } {
+  const ordered = [...chain].reverse();
+  const hidden = limit !== undefined && !expanded ? Math.max(0, ordered.length - limit) : 0;
+  const offset = hidden > 0 ? 1 : 0;
+  const lines = ordered
+    .slice(hidden)
+    .map((line, index) => ({ line, depth: Math.min(index + offset, maxIndentDepth) }));
+  return {
+    lines,
+    hidden,
+    current: Math.min(ordered.length - hidden + offset, maxIndentDepth),
+  };
+}
+
 /**
  * Ancestor lines as links, root first. The caller renders the task itself
- * below them at depth `chain.length` (see `treeLineIndentPx`).
+ * below them at depth `boundedChainLines(...).current` (see `treeLineIndentPx`).
+ *
+ * With a `limit`, only the nearest ancestors show and an "N more" toggle
+ * reveals the rest; revealed, the chain scrolls inside a 10rem region so it
+ * never pushes the task off screen.
  */
 export function RelatedChainLinks({
   taskId,
   projectId,
   chain,
+  limit,
+  expanded = false,
+  onExpandedChange,
+  maxIndentDepth,
   className,
 }: {
   taskId: string;
@@ -224,17 +262,36 @@ export function RelatedChainLinks({
   /** Nearest first, as `useRelatedTaskChain` returns it. */
   chain: readonly RelatedChainLine[];
   className?: string;
-}) {
+  onExpandedChange?: (expanded: boolean) => void;
+} & ChainBounds) {
   const { taskPath } = useEntityUrls();
   const slugs = useProjectSlugs();
   if (chain.length === 0) return null;
+  const bounded = boundedChainLines(chain, { limit, expanded, maxIndentDepth });
+  const toggleable = limit !== undefined && chain.length > limit && onExpandedChange;
   return (
     <nav
       aria-label="Related tasks"
       data-testid={`related-task-chain-${taskId}`}
-      className={className ?? "flex min-w-0 flex-col items-start gap-0.5"}
+      className={cn(
+        className ?? "flex min-w-0 flex-col items-start gap-0.5",
+        toggleable && expanded && "max-h-40 overflow-y-auto",
+      )}
     >
-      {[...chain].reverse().map((line, depth) => {
+      {toggleable ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid={`related-task-chain-toggle-${taskId}`}
+          className="-ml-1 rounded py-px pr-1.5 pl-1 text-12 text-t3 hover:bg-bubble hover:text-t1"
+          onClick={() => {
+            onExpandedChange(!expanded);
+          }}
+        >
+          {expanded ? "Show fewer" : `${String(bounded.hidden)} more`}
+        </button>
+      ) : null}
+      {bounded.lines.map(({ line, depth }) => {
         const info = slugs.get(line.projectId);
         return (
           <TaskLink
@@ -263,39 +320,5 @@ export function RelatedChainLinks({
         );
       })}
     </nav>
-  );
-}
-
-/**
- * The related chain as links, root first, for the task drawer. `current` adds
- * the drawer's own task as the last, unlinked tree line. Renders nothing for a
- * task with no related ancestor.
- */
-export function RelatedTaskChain({
-  projectId,
-  task,
-  current,
-}: {
-  projectId: string;
-  task: Pick<TaskItem, "id" | "relatedTaskId">;
-  current?: Pick<RelatedChainLine, "number" | "title" | "briefExcerpt">;
-}) {
-  const chain = useRelatedTaskChain(projectId, task);
-  if (task.relatedTaskId == null || chain.length === 0) return null;
-  return (
-    <div className="flex min-w-0 flex-col items-start gap-0.5">
-      <RelatedChainLinks taskId={task.id} projectId={projectId} chain={chain} />
-      {current ? (
-        <span
-          data-testid={`related-task-chain-current-${task.id}`}
-          className="flex max-w-full min-w-0 items-baseline gap-1.5 py-px text-13 whitespace-nowrap text-t1"
-          style={{ paddingLeft: `${treeLineIndentPx(chain.length).toFixed(0)}px` }}
-        >
-          <TreeGlyph className="shrink-0 font-mono text-xs text-t3" />
-          <span className="shrink-0 font-mono text-xs text-t3">#{current.number}</span>
-          <span className="min-w-0 truncate">{lineLabel(current)}</span>
-        </span>
-      ) : null}
-    </div>
   );
 }

@@ -816,6 +816,10 @@ export const forgeE2eProcedures = {
           headSha: forgeCiHeadStates.headSha,
           generation: forgeCiHeadStates.generation,
           lastOutcome: forgeCiHeadStates.lastOutcome,
+          observedBranches: forgeCiHeadStates.observedBranches,
+          demandRevision: forgeCiHeadStates.demandRevision,
+          coveredDemandRevision: forgeCiHeadStates.coveredDemandRevision,
+          inventoryStatus: forgeCiHeadStates.inventoryStatus,
           retryLastError: forgeCiHeadStates.retryLastError,
           dueAt: forgeCiHeadStates.dueAt,
         })

@@ -538,7 +538,7 @@ describePostgres("Canvas sync request arming races", () => {
       [documentId],
     );
     const attachments = await env.readCommitted<{ id: string; revoked: boolean }>(
-      "SELECT id, revoked_at IS NOT NULL AS revoked FROM task_document_attachments WHERE document_id = $1 ORDER BY created_at, id",
+      "SELECT id, revoked_at IS NOT NULL AS revoked FROM task_attachments WHERE document_id = $1 ORDER BY created_at, id",
       [documentId],
     );
     const receipts = await env.readCommitted<{ operation: string; status: string }>(

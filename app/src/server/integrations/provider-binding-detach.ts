@@ -1,3 +1,4 @@
+import { observationAttachmentPinsBindingSql } from "@/server/db/task-attachment-rows";
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -171,7 +172,7 @@ export async function detachDocumentBindings(
     .select({
       id: documentBindings.id,
       origin: documentBindings.origin,
-      pins: sql<boolean>`${documentBindingPinsDocumentSql()}`,
+      pins: sql<boolean>`(${documentBindingPinsDocumentSql()} OR ${observationAttachmentPinsBindingSql(documentBindings.id)})`,
     })
     .from(documentBindings)
     .where(binds)

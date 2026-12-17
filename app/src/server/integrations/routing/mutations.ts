@@ -35,6 +35,8 @@ import { resetDecisionRuntimeInput, settleDecisionRuntimeInput } from "./decisio
 import {
   attachRoutingHumanDocumentRefs,
   prepareRoutingHumanDocumentRefParticipants,
+  lockRoutingHumanTaskRefAuthorities,
+  lockRoutingHumanTaskRefOwners,
 } from "./human-document-refs";
 import {
   emptyHumanTextAttachments,
@@ -92,6 +94,7 @@ import {
   destinationAuthorityIdentity,
   lockDestinationAccess,
   lockRoutingAuthorityFences,
+  withRoutingAuthorityPrefix,
   type RoutingAuthorityFence,
 } from "./access-fence";
 import {
@@ -832,6 +835,7 @@ export async function lockOriginalSubject(
   if (
     !slot ||
     slot.canonicalDeliveryId !== delivery.id ||
+    (inbox.provider === "slack" && slot.winningRevision !== inbox.subjectRevision) ||
     JSON.stringify(content(withWinningContent(inbox, slot))) !== JSON.stringify(content(inbox))
   )
     throw new RoutingRetry("subject_changed");
@@ -1307,6 +1311,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       await prepareRoutingHumanDocumentRefParticipants(tx, [
         {
           inbox,
+          delivery,
           taskId: owner.id,
           projectId: owner.projectId,
           machineUserId: owner.createdBy,
@@ -1340,15 +1345,18 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       }
       delivery.destinationProjectId = owner.projectId;
       const destination = { inbox, projectId: owner.projectId, stage: "mutation" };
-      await lockRoutingAuthorityFences(tx, [
-        {
-          identity: destinationAuthorityIdentity(destination),
-          acquire: async (prefix) => {
-            const access = await lockDestinationAccess(prefix, destination);
-            if ("refused" in access) throw new RoutingRefusal(access.refused);
+      await withRoutingAuthorityPrefix(tx, async () => {
+        await lockRoutingAuthorityFences(tx, [
+          {
+            identity: destinationAuthorityIdentity(destination),
+            acquire: async (prefix) => {
+              const access = await lockDestinationAccess(prefix, destination);
+              if ("refused" in access) throw new RoutingRefusal(access.refused);
+            },
           },
-        },
-      ]);
+        ]);
+        await lockRoutingHumanTaskRefAuthorities(tx);
+      });
       await lockDecision(tx);
       const actor = await authorizeRoutingActor(
         tx,
@@ -1359,6 +1367,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       );
       if ("refused" in actor) throw new RoutingRefusal("context_only");
       userId = actor.userId;
+      await lockRoutingHumanTaskRefOwners(tx);
       const [locked] = await tx
         .select()
         .from(tasks)
@@ -1623,7 +1632,7 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       ? { attachments: emptyHumanTextAttachments(), note: "" }
       : await attachRoutingHumanDocumentRefs(tx, {
           inbox,
-          deliveryId: context.delivery.id,
+          delivery: live,
           mode: "mutation",
           sourceChannelIds: [],
           taskId: owner.id,

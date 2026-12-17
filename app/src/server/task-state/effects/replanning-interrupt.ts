@@ -101,12 +101,7 @@ export async function armPendingInputInterruptAfterInput(
               payload: {
                 pendingInputId: row.id,
                 ...(row.dispatchGuard?.kind === "nudge"
-                  ? {
-                      nudgeKind: row.dispatchGuard.nudgeKind,
-                      ...(row.dispatchGuard.consultationOnly !== undefined
-                        ? { consultationOnly: row.dispatchGuard.consultationOnly }
-                        : {}),
-                    }
+                  ? { nudgeKind: row.dispatchGuard.nudgeKind }
                   : {}),
               },
               runtimeOwner: {
@@ -156,13 +151,7 @@ async function runInputInterruptFence(
         throw new TaskExecutionPausedBeforeDispatchError();
       if (payload?.nudgeKind) {
         const facts = await readNudgePhaseFacts(tx, effect.taskId);
-        if (
-          !facts ||
-          !nudgePhaseAllows(payload.nudgeKind, facts.phase, {
-            ...facts,
-            consultationOnly: payload.consultationOnly,
-          })
-        ) {
+        if (!facts || !nudgePhaseAllows(payload.nudgeKind, facts.phase, facts)) {
           throw new InputInterruptStaleError("Input interrupt nudge eligibility changed");
         }
       }

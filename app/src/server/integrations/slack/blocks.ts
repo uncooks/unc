@@ -296,6 +296,76 @@ export function decodeSlackEntities(value: string): string {
 }
 
 /**
+ * Reference candidates come from the sender's rich-text tree when present,
+ * never its fallback, files, attachments, or a displayed link label.
+ */
+export function slackAuthoredReferenceText(message: { text?: string; blocks?: JsonValue }): string {
+  let rich = false;
+  let nodes = 0;
+  let text = "";
+  const append = (value: string) => {
+    text += value.slice(0, MAX_TEXT_CHARS - text.length);
+  };
+  const walk = (node: JsonValue, depth: number) => {
+    if (depth > MAX_DEPTH || nodes++ >= MAX_NODES || text.length >= MAX_TEXT_CHARS) return;
+    if (!isJsonObject(node)) return;
+    const style = node.style !== undefined && isJsonObject(node.style) ? node.style : null;
+    if (
+      node.type === "rich_text_quote" ||
+      node.type === "rich_text_preformatted" ||
+      style?.code === true
+    ) {
+      append(" ");
+      return;
+    }
+    if (node.type === "text" && typeof node.text === "string") {
+      append(node.text);
+    } else if (node.type === "link" && typeof node.url === "string") {
+      append(/^(?:unc|https):\/\/[^\s<>|]+$/.test(node.url) ? ` <${node.url}> ` : " ");
+    } else if (
+      typeof node.type === "string" &&
+      (node.type === "rich_text" || node.type.startsWith("rich_text_")) &&
+      Array.isArray(node.elements)
+    ) {
+      for (const child of node.elements) {
+        if (nodes >= MAX_NODES || text.length >= MAX_TEXT_CHARS) break;
+        walk(child, depth + 1);
+      }
+      if (node.type === "rich_text_section") append("\n");
+    } else {
+      append(" ");
+    }
+  };
+  if (Array.isArray(message.blocks)) {
+    for (const block of message.blocks) {
+      if (!isJsonObject(block) || block.type !== "rich_text") continue;
+      rich = true;
+      walk(block, 0);
+      if (nodes >= MAX_NODES || text.length >= MAX_TEXT_CHARS) break;
+    }
+  }
+  if (!rich) {
+    const raw = message.text ?? "";
+    const bounded =
+      raw.length > MAX_TEXT_CHARS
+        ? raw.slice(0, MAX_TEXT_CHARS).replace(/<[^<>\n]*$|\S+$/, "")
+        : raw;
+    // Drop transport labels before decoding entities so escaped angle signs in
+    // a label cannot turn the tail of that label into prose.
+    text = decodeSlackEntities(
+      bounded.replace(/<([^<>\s|]+)\|[^<>]*>/g, (_, target: string) =>
+        /^(?:unc|https):\/\//.test(target) ? `<${target}>` : " ",
+      ),
+    );
+    const restOfMessageQuote = /^\s*>>>/m.exec(text);
+    if (restOfMessageQuote) text = text.slice(0, restOfMessageQuote.index);
+  } else if (text.length >= MAX_TEXT_CHARS || nodes >= MAX_NODES) {
+    text = text.slice(0, MAX_TEXT_CHARS - 1).replace(/<[^<>\n]*$|\S+$/, "");
+  }
+  return text.replace(CONTROL_CHARS, " ").replace(/\r\n?/g, "\n");
+}
+
+/**
  * Render an inbound message as text an agent can read: the sender's prose, then
  * any Slack message the sender shared into it.
  *
