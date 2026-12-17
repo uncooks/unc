@@ -1,5 +1,7 @@
 # Task repository execution cutover
 
+**Populated scalar database: stop here.** This manual procedure does not apply to automatic conversion. Keep ingress closed and project holds intact for the offline conversion owner.
+
 Keep `UNC_TASK_REPOSITORY_EXECUTION` unset throughout preparation. A pinned row, an attached remote, or a v36 peer is not release approval. Enable only after the release gates below are met on a matched deployment.
 
 ## Drain and fence

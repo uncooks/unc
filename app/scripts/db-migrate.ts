@@ -52,7 +52,6 @@ export function migrationFailureMessage(error: unknown): string {
 }
 
 export interface MigrationRunnerOptions {
-  afterGit?: (tx: import("../src/server/task-state/tx").Tx) => Promise<void>;
   databaseUrl?: string;
   migrationsFolder?: string;
 }
@@ -114,11 +113,7 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     if (!options.migrationsFolder) {
       const { migrateStoppedGit } = await import("../src/server/git/upgrade-convert");
       try {
-        const receipt = await db.transaction(async (tx) => {
-          const baseline = await migrateStoppedGit(tx);
-          await options.afterGit?.(tx);
-          return baseline;
-        });
+        const receipt = await db.transaction(migrateStoppedGit);
         if (receipt.converted)
           console.info(
             "Git conversion saved; ordinary ingress held. Start matched peers for automatic connection checks.",

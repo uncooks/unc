@@ -2,9 +2,9 @@
 
 These adapters are **unmounted**. Use only in an isolated database until the joint release. The aggregate, leases, provider failure ledger, scheduler and inbox are shared. Never run scalar and remote producers, polling, review, delivery, wake or expiry together.
 
-## Stopped handoff
+## Receipt ownership
 
-The conversion owner removes the stopped machine-transfer runner, release checks and archive replay fixtures together with the obsolete schema. They are not a live handoff protocol. Do not copy historical deliveries or require a release record to settle a verdict or delete completed recipients. Direct callback receipts use expireRemoteHookDeliveries. App installation receipts use ordinary installation expiry.
+Switch with zero unprocessed receipts. Settled history is inert. Native recipient grants and runtime verdicts govern delivery and cleanup. Direct callback receipts use expireRemoteHookDeliveries. App installation receipts use ordinary installation expiry.
 
 ## Exclusive scheduler
 

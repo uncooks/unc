@@ -5,7 +5,6 @@ import { isDeepStrictEqual } from "node:util";
 import { declareCiHandoffSettled } from "./ci-handoff";
 import {
   prepareForgeRemoteAuthority,
-  resolveRetainedForgeRemoteAuthority,
   isForgeRemoteActivated,
   readForgeRemote,
 } from "./remote-authority";
@@ -17,17 +16,12 @@ import {
   externalFailureCredentialEpochs as epochs,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
-  integrationReceipts,
   pendingAgentInputs,
   projects,
   tasks,
 } from "@/server/db/schema";
 import { lockRemoteCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
-import {
-  forgeFrozenAuthoritySchema,
-  forgeRemoteAuthoritySchema,
-  type ForgeRemoteAuthority,
-} from "./contracts";
+import { forgeRemoteAuthoritySchema, type ForgeRemoteAuthority } from "./contracts";
 import { MACHINE_MODE } from "./machine-inbox";
 export const recipientSchema = z.object({
   taskId: z.string(),
@@ -41,12 +35,10 @@ export const recipientSchema = z.object({
   grant: z.object({ authority: forgeRemoteAuthoritySchema, epoch: z.number().int() }).optional(),
   disposition: z.enum(["pending", "served", "stale"]),
   inputId: z.string().optional(),
-  mailboxId: z.string().optional(),
 });
 export const machineReceiptSchema = z.object({
   mode: z.literal(MACHINE_MODE),
   head: z.string(),
-  transfer: forgeFrozenAuthoritySchema.optional(),
   mr: z.number().optional(),
   logOwnerTaskId: z.string().nullable(),
   recipients: z.array(recipientSchema),
@@ -100,22 +92,6 @@ export async function saveMachineReceipt(
   const served = m.recipients.filter((r) => r.disposition === "served");
   const decision = served.length || d.decision === "followup" ? "followup" : "ignored";
   if (m.recipients.some((r) => r.disposition === "pending")) return;
-  if (m.transfer) {
-    if (!d.receiptId) throw Error("Missing transfer receipt");
-    const [receipt] = await tx
-      .update(integrationReceipts)
-      .set({ decision, taskId: served.length === 1 ? served[0]?.taskId : null })
-      .where(
-        and(
-          eq(integrationReceipts.id, d.receiptId),
-          eq(integrationReceipts.accountId, i.accountId),
-          eq(integrationReceipts.payloadHash, i.payloadHash),
-          eq(integrationReceipts.occurrenceId, i.occurrenceId),
-        ),
-      )
-      .returning();
-    if (!receipt) throw Error("Lost transfer receipt");
-  }
   await tx
     .update(work)
     .set({
@@ -145,13 +121,6 @@ async function receipt(tx: Tx, id: string) {
   if (!row) throw Error("Missing live machine receipt");
   return { ...row, m: machineReceiptSchema.parse(row.i.accessTarget.frozen) };
 }
-export async function closeMachineSlot(tx: Tx, id: string, task: string, slot: string) {
-  const { i, d, m } = await receipt(tx, id);
-  const r = m.recipients.find((r) => r.taskId === task && r.mailboxId === slot);
-  if (r?.inputId || r?.disposition !== "pending") throw Error("Missing live mailbox recipient");
-  r.disposition = "stale";
-  await saveMachineReceipt(tx, i, d, m);
-}
 export async function progressMachineInput(tx: Tx, row: Input, served: boolean) {
   const guard = machineGuard(row);
   if (!guard) return;
@@ -178,26 +147,18 @@ export async function freezeMachineGrant(tx: Tx, authority: ForgeRemoteAuthority
 
 /** Coverage and attachment locks held. A refresh can change broad revision counters
  * without changing the recipient's credential incarnation or repository grant. */
-export async function machineGrant(
-  tx: Tx,
-  accountId: string,
-  r: Recipient,
-  transfer: Receipt["transfer"],
-) {
+export async function machineGrant(tx: Tx, accountId: string, r: Recipient) {
   const ref = { accountId, projectId: r.projectId, remoteId: r.remoteId };
-  if (!transfer && !r.grant) return "stale";
-  const frozen = r.grant?.authority;
+  if (!r.grant) return "stale";
+  const frozen = r.grant.authority;
   const remote = await readForgeRemote(tx, ref);
   // Disconnect can supersede an activation while its App remains suspended.
-  if (
-    frozen &&
-    (!remote || remote.activationEpoch !== r.activation || !isForgeRemoteActivated(remote, frozen))
-  )
+  if (!remote || remote.activationEpoch !== r.activation || !isForgeRemoteActivated(remote, frozen))
     return "stale";
-  if (frozen && r.grant && (await credentialEpoch(tx, frozen)) !== r.grant.epoch) return "stale";
+  if ((await credentialEpoch(tx, frozen)) !== r.grant.epoch) return "stale";
   // Coverage locks keep the original integration stable. A 404 disables the
   // row without rotating its epoch; only a new bind can revive it.
-  if (frozen?.anchor.kind === "github_app") {
+  if (frozen.anchor.kind === "github_app") {
     const [app] = await tx
       .select({
         disabledReason: accountIntegrations.disabledReason,
@@ -219,11 +180,9 @@ export async function machineGrant(
     )
       return "paused";
   }
-  const live = transfer
-    ? await resolveRetainedForgeRemoteAuthority(tx, ref, transfer)
-    : await prepareForgeRemoteAuthority(tx, ref);
+  const live = await prepareForgeRemoteAuthority(tx, ref);
   if (!live) {
-    if (frozen && frozen.anchor.kind !== "github_app") {
+    if (frozen.anchor.kind !== "github_app") {
       const [original] = await tx
         .select({ id: accountIntegrations.id })
         .from(accountIntegrations)
@@ -238,17 +197,15 @@ export async function machineGrant(
     return "unavailable";
   }
   if (live.activationEpoch !== r.activation) return "stale";
-  if (frozen) {
-    const { defaultBranch, lifecycleRevision, accessRevision } = live.anchor;
-    if (
-      !isDeepStrictEqual(live, {
-        ...frozen,
-        anchor: { ...frozen.anchor, defaultBranch, lifecycleRevision, accessRevision },
-      })
-    )
-      return "stale";
-  }
-  return remote && isForgeRemoteActivated(remote, live) ? "live" : "unavailable";
+  const { defaultBranch, lifecycleRevision, accessRevision } = live.anchor;
+  if (
+    !isDeepStrictEqual(live, {
+      ...frozen,
+      anchor: { ...frozen.anchor, defaultBranch, lifecycleRevision, accessRevision },
+    })
+  )
+    return "stale";
+  return isForgeRemoteActivated(remote, live) ? "live" : "unavailable";
 }
 
 export async function machineAdmission(tx: Tx, row: Input) {
@@ -295,7 +252,7 @@ export async function machineAdmission(tx: Tx, row: Input) {
       current.remoteId !== r.remoteId
     )
       return false;
-    const grant = await machineGrant(writer, accountId, current, m.transfer);
+    const grant = await machineGrant(writer, accountId, current);
     // A false dispatch verdict retires the input. Preserve it across reversible outages.
     if (grant === "paused") throw new RoutingRetry("installation_temporarily_unavailable");
     return grant === "live";
