@@ -2436,10 +2436,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     pairVerdict.exists === false;
   // Create consents for the written typed intent once its own Typed check
   // observed a missing branch with no signing policy; see
-  // `goalBaseProvisionCandidate`.
+  // `goalBaseProvisionCandidate`. Consent is a settings write.
   const ledgerNow = repositoryAccessLedger(queryClient);
   const createCandidate =
-    converted && checkInput && writtenIntent && !signingVeto
+    converted && checkInput && writtenIntent && !signingVeto && readiness.canEditSettings
       ? goalBaseProvisionCandidate({
           setup: converted,
           written: writtenIntent,
@@ -2464,7 +2464,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const createBaseBranch = async () => {
     const intent = typedIntentRef.current;
     const setup = repository.readCached();
-    if (creatingBase || intent === null || setup === undefined || repository.isHeld()) return;
+    if (
+      !readiness.canEditSettings ||
+      creatingBase ||
+      intent === null ||
+      setup === undefined ||
+      repository.isHeld()
+    )
+      return;
     const pair = savedRepositoryPair(setup);
     const written = writtenTypedIntent({
       setup,
