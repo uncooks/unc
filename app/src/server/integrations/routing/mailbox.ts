@@ -46,7 +46,7 @@ import {
 } from "./source-channel";
 import { isDeepStrictEqual } from "node:util";
 import { inheritPrivateAccessPreparation } from "./private-access";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   pendingAgentInputs,
@@ -864,12 +864,13 @@ async function drainClaim(
 
 // Page before checking ownership so a sparse lane never walks the other lane's backlog.
 const mailboxPageSize = 32;
+type MailboxCursor = { sequence: number; id: string };
 const mailboxCursors = {
-  scalar: new WeakMap<AppDb, number>(),
-  "staged-forge": new WeakMap<AppDb, number>(),
+  scalar: new WeakMap<AppDb, MailboxCursor>(),
+  "staged-forge": new WeakMap<AppDb, MailboxCursor>(),
 };
 
-function exhaustedMailboxCandidates(db: AppDb, after?: number) {
+function exhaustedMailboxCandidates(db: AppDb, after?: MailboxCursor) {
   return db
     .select({
       id: taskInputMailbox.id,
@@ -885,10 +886,12 @@ function exhaustedMailboxCandidates(db: AppDb, after?: number) {
       and(
         isNull(taskInputMailbox.drainedAt),
         isNotNull(taskInputMailbox.retryGaveUpAt),
-        after !== undefined ? gt(taskInputMailbox.sequence, after) : undefined,
+        after
+          ? sql`(${taskInputMailbox.sequence}, ${taskInputMailbox.id}) > (${after.sequence}, ${after.id})`
+          : undefined,
       ),
     )
-    .orderBy(asc(taskInputMailbox.sequence))
+    .orderBy(asc(taskInputMailbox.sequence), asc(taskInputMailbox.id))
     .limit(mailboxPageSize);
 }
 
@@ -897,7 +900,8 @@ async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): 
   const cursors = mailboxCursors[lane];
   const entries = await exhaustedMailboxCandidates(db, cursors.get(db));
   const last = entries.at(-1);
-  if (last && entries.length === mailboxPageSize) cursors.set(db, last.sequence);
+  if (last && entries.length === mailboxPageSize)
+    cursors.set(db, { sequence: last.sequence, id: last.id });
   else cursors.delete(db);
   for (const entry of entries) {
     if (entry.lane !== lane) continue;

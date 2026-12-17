@@ -13135,7 +13135,7 @@ export const taskInputMailbox = pgTable(
       .on(t.taskId, t.sequence)
       .where(sql`${t.drainedAt} IS NULL`),
     index("task_input_mailbox_exhausted_idx")
-      .on(t.sequence)
+      .on(t.sequence, t.id)
       .where(sql`${t.drainedAt} IS NULL AND ${t.retryGaveUpAt} IS NOT NULL`),
     index("task_input_mailbox_due_idx")
       .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)

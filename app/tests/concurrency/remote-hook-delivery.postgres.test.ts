@@ -7069,6 +7069,7 @@ describePostgres("remote webhook transport", () => {
           "staged",
           must(entries[0], "head").deliveryId,
           must(entries[1], "successor").deliveryId,
+          agentId,
         );
         expect(
           (

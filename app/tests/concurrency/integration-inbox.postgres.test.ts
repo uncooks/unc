@@ -3492,7 +3492,15 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         dueAt: new Date(0),
       });
     }
-    await exerciseMailboxRecovery(env, first, "scalar", head.deliveryId, next.deliveryId, idle);
+    await exerciseMailboxRecovery(
+      env,
+      first,
+      "scalar",
+      head.deliveryId,
+      next.deliveryId,
+      f.coordinator.id,
+      idle,
+    );
 
     // Missing payload after retention remains scalar cleanup.
     const orphan = randomUUID();
