@@ -293,19 +293,32 @@ async function originalGrantsAvailable(tx: Tx, c: NonNullable<ReturnType<typeof 
 }
 
 const readGate = sql`greatest(${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil},${journal.reconcileRetryAfter},${journal.reconcileDueAt})`;
-const available = sql`(${readGate}>clock_timestamp()) is not true`;
+// Keep local cancellation and provider demand in the same bounded queue.
+// Only an exact checkpoint is a reason to poll; other evidence still blocks
+// the cascade. Claim and socket checks remain authoritative.
+const cpJson = journal.providerCheckpoint;
+const windowMs = sql`${cpJson}->>'reconcileAfter'`;
+const readCheckpoint = sql`(${cpJson}->>'opId'=${journal.id}::text
+ and ${cpJson}->>'resendCount'=${journal.resendCount}::text
+ and ${cpJson}->>'marker'='<!-- unc:outbox:'||${journal.id}::text||' -->'
+ and ${cpJson}->>'commentId' is null and ${cpJson}->>'authorId' is not null
+ and ${cpJson}->'coordinates'=${journal.destination}->'coordinates'
+ and ${windowMs} ~ '^[0-9]{1,14}$')`;
+const preflight = sql`${cpJson}=jsonb_build_object('stage','reply_preflight','opId',${journal.id},
+ 'resendCount',${journal.resendCount},'claimToken',${journal.claimToken})`;
+const replyWork = sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote'
+ and ${journal.op}='post' and ${journal.actor}->>'kind'='agent'
+ and ${journal.subjectKind}='task_channel' and ${journal.taskId} is not null and ${journal.channelId} is not null
+ and ((${journal.status} in ('pending','failed') and (${cpJson} is null or ${preflight} or ${readCheckpoint}))
+ or (${journal.status}='sending' and ${preflight})
+ or (${journal.status} in ('sending','unconfirmed') and ${readCheckpoint}))`;
+const nextWork = sql`greatest(${readGate},case when ${journal.status} in ('sending','unconfirmed')
+ and ${windowMs} ~ '^[0-9]{1,14}$' then to_timestamp((${windowMs})::double precision / 1000) end)`;
 export async function claimReplies(tx: Tx, { target, requestId }: Claim) {
   const rows = await tx
     .select()
     .from(journal)
-    .where(
-      and(
-        owned(target),
-        available,
-        inArray(journal.status, ["pending", "sending", "unconfirmed", "failed"]),
-        sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote' and ${journal.op}='post' and ${journal.actor}->>'kind'='agent'`,
-      ),
-    )
+    .where(and(owned(target), replyWork, sql`(${nextWork}>clock_timestamp()) is not true`))
     .orderBy(journal.updatedAt, journal.id)
     .limit(32)
     .for("update", { noWait: true });
@@ -445,23 +458,11 @@ export async function settleReplies(
       })
       .where(eq(journal.id, row.id));
   }
-  // Keep the earliest future read on the parent even when a different
-  // cleanup parks. A deadline only schedules a pass; claim rechecks proof.
-  const window = sql`${journal.providerCheckpoint}->>'reconcileAfter'`;
-  const nextRead = sql`greatest(${readGate},case when ${window} ~ '^[0-9]{1,14}$'
-    then to_timestamp((${window})::double precision / 1000) end)`;
+  // An unleased fifth lookup or 33rd cancellation outranks a parked hook.
   const [wake] = await tx
-    .select({ at: sql<string | null>`min(${nextRead})` })
+    .select({ at: sql<string | null>`min(greatest(${nextWork},statement_timestamp()))` })
     .from(journal)
-    .where(
-      and(
-        owned(claim.target),
-        inArray(journal.status, ["sending", "unconfirmed"]),
-        sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote' and ${journal.op}='post'
-    and ${journal.actor}->>'kind'='agent' and ${journal.providerCheckpoint}->>'opId'=${journal.id}::text
-    and ${nextRead}>statement_timestamp()`,
-      ),
-    );
+    .where(and(owned(claim.target), replyWork));
   if (wake?.at)
     await tx
       .update(requests)

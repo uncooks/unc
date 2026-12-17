@@ -1458,7 +1458,7 @@ const invalidatedPurgePolicy = defineDispatchPolicy(
       )
         throw new CleanupAuthorityLostError();
       if (
-        input.cleanupScope?.deletion &&
+        input.cleanupScope.deletion &&
         !(await deletionLeaseLive(tx, input.cleanupScope.deletion))
       )
         throw new CleanupAuthorityLostError();

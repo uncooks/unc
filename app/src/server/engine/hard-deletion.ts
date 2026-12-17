@@ -154,7 +154,7 @@ const REQUEST_RECOVERY_MS = 5 * 60_000;
 const COMPLETION_LEASE_MS = 300_000;
 
 type Disposition =
-  | { kind: "deferred"; message: string; notBefore?: Date | null }
+  | { kind: "deferred"; message: string; notBefore?: Date | null; preferChildDeadline?: boolean }
   | { kind: "blocked"; reason: HardDeletionBlockedReason; message: string };
 
 /**
@@ -165,6 +165,8 @@ export function classifyHardDeletionError(error: Error, fenced = false): Disposi
   if (fenced && describeDbError(error)?.code === "55P03")
     return { kind: "deferred", message: "Deletion is waiting for a database lock" };
   const message = publicErrorMessage(error);
+  if (fenced && error instanceof HardDeleteCleanupPending)
+    return { kind: "deferred", message, preferChildDeadline: true };
   if (error instanceof HookTeardownPending)
     return { kind: "deferred", message, notBefore: error.notBefore };
   if (
@@ -328,7 +330,7 @@ async function markRequest(
   id: string,
   disposition: Disposition,
   claim?: { token: string; target: HardDeletionTarget },
-): Promise<void> {
+) {
   const token = claim?.token;
   const release = token ? { claimToken: null, claimUntil: null } : {};
   // Each child enforces its own retry gate. A parked hook must not move
@@ -349,7 +351,12 @@ async function markRequest(
               ...(next
                 ? { dueAt: next, retryNotBefore: next }
                 : {
-                    dueAt: sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
+                    dueAt: disposition.preferChildDeadline
+                      ? sql`coalesce(${hardDeletionRequests.dueAt},clock_timestamp()+interval '1 second')`
+                      : sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
+                    ...(disposition.preferChildDeadline
+                      ? { retryNotBefore: sql`${hardDeletionRequests.dueAt}` }
+                      : {}),
                   }),
               retryLastError: disposition.message,
               updatedAt: sql`clock_timestamp()`,
@@ -373,12 +380,13 @@ async function markRequest(
               )
             : undefined,
         ),
-      );
+      )
+      .returning({ id: hardDeletionRequests.id });
   if (!claim) {
     await settle(db);
-    return;
+    return true;
   }
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     // Order against takeover before taking the request lock. A statement
     // snapshot alone can predate a concurrent account acceptance.
     const [account] = await tx
@@ -386,8 +394,9 @@ async function markRequest(
       .from(accounts)
       .where(eq(accounts.id, claim.target.accountId))
       .for("share");
-    if (!account || (claim.target.kind === "project" ? account.clock : !account.clock)) return;
-    await settle(tx);
+    if (!account || (claim.target.kind === "project" ? account.clock : !account.clock))
+      return false;
+    return (await settle(tx)).length > 0;
   });
 }
 
@@ -458,7 +467,7 @@ export async function deleteOrAcceptHardDeletion(
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
     const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
-    await markRequest(
+    const applied = await markRequest(
       db,
       requestId(input.target),
       disposition,
@@ -467,7 +476,7 @@ export async function deleteOrAcceptHardDeletion(
         : undefined,
     );
     await publishDeletionListChanged(db, input.target);
-    if (disposition.kind === "deferred") return { status: "deleting" };
+    if (!applied || disposition.kind === "deferred") return { status: "deleting" };
     if (disposition.reason !== "failed")
       return { status: "blocked", reason: disposition.reason, ownerForceAvailable: true };
     throw error;

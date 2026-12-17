@@ -1,3 +1,5 @@
+import { checkpoint as replyCheckpoint } from "@/server/integrations/forge/reply-fence";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { settleGitPush } from "@/server/engine/git-push-requests";
@@ -831,6 +833,7 @@ describePostgres("remote webhook transport", () => {
     let pauseMarker: ((ack: () => void) => void) | undefined;
     let pausePost: ((ack: () => void) => void) | undefined;
     let acknowledgePost = false;
+    let nextComment: number | undefined;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
     let disconnectRuntime: () => Promise<void>;
@@ -845,6 +848,7 @@ describePostgres("remote webhook transport", () => {
       operations = [];
       pauseIdentity = undefined;
       acknowledgePost = false;
+      nextComment = undefined;
       markerResult = "found";
       runtimeCommands = [];
       inputFrames = [];
@@ -985,7 +989,7 @@ describePostgres("remote webhook transport", () => {
                         : {
                             status: "found",
                             comment: {
-                              commentId: "851",
+                              commentId: nextComment === undefined ? "851" : String(nextComment++),
                               url: command.repoUrl + "/issues/65#issuecomment-851",
                               authorId: markerResult === "wrong" ? "19" : "81",
                             },
@@ -3600,6 +3604,9 @@ describePostgres("remote webhook transport", () => {
     for (const mode of [
       "deleteReply",
       "deleteReplyParked",
+      "revokedGrant",
+      "replyBacklog",
+      "localBacklog",
       "lateReply",
       "lateUnsent",
       "lateMismatch",
@@ -3739,6 +3746,9 @@ describePostgres("remote webhook transport", () => {
         | "reply"
         | "deleteReply"
         | "deleteReplyParked"
+        | "revokedGrant"
+        | "replyBacklog"
+        | "localBacklog"
         | "lateReply"
         | "lateUnsent"
         | "lateMismatch"
@@ -3764,6 +3774,9 @@ describePostgres("remote webhook transport", () => {
       const replying =
         mode === "deleteReply" ||
         mode === "deleteReplyParked" ||
+        mode === "revokedGrant" ||
+        mode === "replyBacklog" ||
+        mode === "localBacklog" ||
         mode === "lateReply" ||
         mode === "lateUnsent" ||
         mode === "lateMismatch" ||
@@ -4276,6 +4289,162 @@ describePostgres("remote webhook transport", () => {
           await holds(true);
           if (result !== "wrong") await admin.checkIfSent(ref);
         }
+        if (mode === "revokedGrant") {
+          const change = async (projectIds: string[]) => {
+            const integration = must(
+              (
+                await first.db
+                  .select()
+                  .from(accountIntegrations)
+                  .where(
+                    eq(
+                      accountIntegrations.provider,
+                      provider === "github" ? "github_app" : "git_pat",
+                    ),
+                  )
+              )[0],
+              "original grant",
+            );
+            const { id, accessRevision, lifecycleRevision } = integration;
+            if (provider === "github") {
+              const { directoryRouter } = await import("@/server/trpc/routers/directory");
+              return directoryRouter.createCaller(browserContext()).setIntegrationAccess({
+                accountIntegrationId: id,
+                accessRevision,
+                mode: "selected_projects",
+                projects: projectIds.map((projectId) => ({
+                  projectId,
+                  runtimeId: null,
+                  workflowId: null,
+                })),
+              });
+            }
+            const { accountGitPatRouter } = await import("@/server/trpc/routers/account-git-pat");
+            return accountGitPatRouter.createCaller(browserContext()).setAccess({
+              accountId,
+              integrationId: id,
+              accessRevision,
+              lifecycleRevision,
+              access: { mode: "selected_projects", projectIds },
+            });
+          };
+          await change(["b"]);
+          await detachHook("ra");
+          await detachHook("rb");
+          await detachHook("rc");
+          markerResult = "found";
+          const frames = operations.length;
+          expect(await remove()).toEqual({ status: "deleting" });
+          const account = createRemoteAutomation(first.db).deletion.procedures.account.createCaller(
+            browserContext(),
+          );
+          expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
+          await expect(change(["a", "b"])).rejects.toThrow();
+          const restart = createRemoteAutomation(second.db);
+          await first.query(
+            "update integration_outbox set reconcile_retry_after=null,provider_dispatch_lease_until=null",
+          );
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
+          );
+          await first.query("update integration_outbox set reconcile_due_at=to_timestamp(1)");
+          expect(await restart.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          await first.query("update integration_outbox set reconcile_due_at=null");
+          expect(await restart.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          const worker = restart.jobs.deletion;
+          const item = must((await worker.claim(second.db, { limit: 1 }))[0], "account recovery");
+          expect(item.row.id).toBe(accountId);
+          await worker.complete(item, await worker.run(item));
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            reconcileDueAt: null,
+            reconcileRetryAfter: expect.any(Date) as Date,
+            resendCount: 0,
+            providerCheckpoint: { opId: op.id },
+          });
+          expect(operations).toHaveLength(frames);
+          expect(await first.db.$count(tasks, eq(tasks.id, task.id))).toBe(1);
+          return;
+        }
+        if (mode === "replyBacklog" || mode === "localBacklog") {
+          const local = mode === "localBacklog";
+          await interruptHook(row);
+          markerResult = "found";
+          nextComment = 900;
+          const source = await journal();
+          for (let index = 0; index < (local ? 33 : 4); index++) {
+            const id = randomUUID();
+            await first.db.insert(integrationOutbox).values({
+              ...source,
+              id,
+              idempotencyKey: id,
+              quotaCapKey: null,
+              status: local ? "pending" : "unconfirmed",
+              providerCheckpoint: local
+                ? null
+                : {
+                    ...must(replyCheckpoint(source), "checkpoint"),
+                    opId: id,
+                    marker: "<!-- unc:outbox:" + id + " -->",
+                  },
+              claimToken: null,
+              claimExpiresAt: null,
+              dueAt: local ? new Date(1) : null,
+              reconcileRetryAfter: null,
+              providerDispatchLeaseUntil: null,
+            });
+          }
+          if (local)
+            await first.query(
+              "update integration_outbox set reconcile_retry_after=now()+interval '10 minutes' where status='unconfirmed'",
+            );
+          const notices = await import("@/server/engine/user-signals");
+          using changed = vi.spyOn(notices, "publishProjectListChanged");
+          const api = createRemoteAutomation(second.db);
+          const project = api.deletion.procedures.project.createCaller({
+            ...browserContext(),
+            db: second.db,
+          });
+          const paused = Promise.withResolvers<() => void>();
+          if (!local)
+            pauseMarker = (ack) => {
+              pauseMarker = undefined;
+              paused.resolve(ack);
+            };
+          const deleting = project.deleteForAccount({ accountId, id: "a" });
+          if (!local) {
+            const ack = await Promise.race([
+              paused.promise,
+              deleting.then(() => {
+                throw Error("Read did not start");
+              }),
+            ]);
+            try {
+              expect(changed).toHaveBeenCalledWith(second.db, accountId);
+            } finally {
+              ack();
+            }
+          }
+          expect(await deleting).toEqual({ status: "deleting" });
+          const count = () =>
+            first.db.$count(
+              integrationOutbox,
+              eq(integrationOutbox.status, local ? "superseded" : "sent"),
+            );
+          expect(await count()).toBe(local ? 32 : 4);
+          expect(await api.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(!local);
+          const worker = createRemoteAutomation(first.db).jobs.deletion;
+          const item = must((await worker.claim(first.db, { limit: 1 }))[0], "remaining work");
+          await worker.complete(item, await worker.run(item));
+          expect(await count()).toBe(local ? 33 : 5);
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          expect(
+            await first.query(
+              "select id from hard_deletion_requests where due_at>clock_timestamp() and id='a'",
+            ),
+          ).toHaveLength(1);
+          return;
+        }
         if (mode === "deleteReply" || mode === "deleteReplyParked") {
           const parked = mode === "deleteReplyParked";
           if (parked) await interruptHook(row);
@@ -4293,6 +4462,12 @@ describePostgres("remote webhook transport", () => {
             browserContext(),
           );
           const manual = parked ? await hooks.deletionHookStatus(scope) : [];
+          if (!parked)
+            expect(
+              await second.query(
+                "select d.due_at=greatest(o.reconcile_retry_after,o.provider_dispatch_lease_until) and d.retry_not_before=d.due_at as backed_off from hard_deletion_requests d cross join integration_outbox o where d.id='a'",
+              ),
+            ).toEqual([{ backed_off: true }]);
           if (parked) {
             expect(manual).toMatchObject([
               { remoteId: "ra", block: { code: "cleanup_unconfirmed" } },
@@ -4333,31 +4508,7 @@ describePostgres("remote webhook transport", () => {
             "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
           );
           await first.query("update runtimes set status='idle' where id=$1", [runtimeId]);
-          const grants = await first.db
-            .delete(accountIntegrationProjects)
-            .where(eq(accountIntegrationProjects.projectId, "a"))
-            .returning();
-          expect(grants).toHaveLength(1);
           const frames = operations.length;
-          await first.query("update integration_outbox set reconcile_due_at=to_timestamp(1)");
-          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
-          await first.query("update integration_outbox set reconcile_due_at=null");
-          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
-          expect(await remove()).toEqual({ status: "deleting" });
-          expect(operations).toHaveLength(frames);
-          expect(await journal()).toMatchObject({
-            status: "unconfirmed",
-            reconcileDueAt: null,
-            reconcileRetryAfter: expect.any(Date) as Date,
-            resendCount: 0,
-          });
-          await first.db.insert(accountIntegrationProjects).values(grants);
-          await first.query("update account_integrations set access_revision=access_revision+1");
-          await first.query("update integration_outbox set reconcile_retry_after=null");
-          await first.query(
-            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-          );
-
           // Even if the worker wins every due boundary, a recoverable read
           // remains available for the hosted poll to wake the sleeping sender.
           const incapable = await createTestRuntime(first.db, { accountId });
@@ -6425,13 +6576,15 @@ describePostgres("remote webhook transport", () => {
               : "StopAgent";
         const send = commands.sendRuntimeCommand;
         let tookOver = false;
-        using spy = vi.spyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
-          if (args[1].type === at && !tookOver) {
-            tookOver = true;
-            expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
-          }
-          return send(...args);
-        });
+        using spy = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+          async (...args) => {
+            if (args[1].type === at && !tookOver) {
+              tookOver = true;
+              expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
+            }
+            return send(...args);
+          },
+        );
         expect(await remove()).toEqual({ status: "deleting" });
         expect(tookOver).toBe(true);
         expect(spy).toHaveBeenCalled();
