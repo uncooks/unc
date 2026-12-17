@@ -22,8 +22,7 @@ import { usePageScope } from "@/contexts/page-scope";
 import { useCanonicalPathname, useTenantHost } from "@/contexts/tenant-host";
 import { hrefFor } from "@/lib/tenant-host";
 import { onLivePolicyClose } from "@/lib/auth-redirect";
-import { parseDocumentWireSegment } from "@/lib/entity-urls";
-import { MAX_TASK_NUMBER } from "@/lib/task-schemas";
+import { parseDocumentWireSegment, parseTaskRouteSegment } from "@/lib/entity-urls";
 
 /**
  * The app routes on human-readable slugs (`/<accountSlug>/<projectSlug>/<number>`),
@@ -92,15 +91,6 @@ const RouteEntitiesContext = createContext<RouteEntities>({
   retryTaskRoute: () => undefined,
 });
 
-function parseNumberParam(v: string | string[] | undefined): number | undefined {
-  if (typeof v !== "string" || !/^[0-9]+$/.test(v)) return undefined;
-  const n = Number(v);
-  // Bounded like `parseTaskNumber`: `tasks.number` is a Postgres `integer`, and
-  // forwarding a larger value to `project.resolveRoute` makes the lookup raise
-  // server-side instead of simply resolving no task.
-  return Number.isSafeInteger(n) && n > 0 && n <= MAX_TASK_NUMBER ? n : undefined;
-}
-
 /** Which dynamic segments the mounted router tree renders. */
 export interface MountedRouteShape {
   accountSlug: boolean;
@@ -151,7 +141,8 @@ export function routeSegmentsFromPath(pathname: string, mounted: MountedRouteSha
     accountSlug,
     projectSlug,
     onTaskRoute,
-    taskNumber: onTaskRoute ? parseNumberParam(segments[3]) : undefined,
+    taskNumber:
+      onTaskRoute && segments[3] ? (parseTaskRouteSegment(segments[3]) ?? undefined) : undefined,
     onDocumentRoute,
     // Same parser the `documents/[documentWire]` route page uses, so the
     // context and the route agree on what a document segment is.

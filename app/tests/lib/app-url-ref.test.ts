@@ -576,6 +576,8 @@ describe("entity-urls", () => {
         "/acme/web",
         "/acme/web/",
         "/acme/web/42",
+        // The task route resolves a zero-padded number.
+        "/acme/web/042",
         "/acme/web/documents/new",
         "/acme/web/documents/doc_7",
         "/acme/web/documents/doc_7/revisions/revision_01J8ZK7Q4N3M2V5X6Y7Z8A9B0C",
@@ -597,6 +599,8 @@ describe("entity-urls", () => {
         "/acme/web/settings",
         "/acme/web/documents/foo",
         "/acme/web/0",
+        "/acme/web/000",
+        "/acme/web/2147483648",
         // An encoded separator does not split a segment into two slugs.
         "/acme%2Fweb/x",
         "/%E0%A4%A/x",
@@ -662,9 +666,9 @@ describe("entity-urls", () => {
           .filter((segment) => !/^\(.*\)$/.test(segment))
           .map((segment) =>
             segment.startsWith("[[...") || segment.startsWith("[...")
-              ? "a/b"
+              ? "x.test/y.test"
               : segment.startsWith("[")
-                ? "x1"
+                ? "x.test"
                 : segment,
           )
           .join("/")}`;

@@ -18,6 +18,7 @@
  * Project, organization, and account settings open as a client-state modal
  * (see `contexts/settings-modal`), so they need no URL builders.
  */
+import { parseStoredSeq } from "@/lib/pg-limits";
 import { isUncRefNumberSegment } from "@/lib/unc-ref";
 import { hrefFor, type TenantHost } from "@/lib/tenant-host";
 
@@ -179,6 +180,15 @@ export function parseTaskNumber(segment: string): number | null {
   return isUncRefNumberSegment(segment) ? Number(segment) : null;
 }
 
+/**
+ * The task segment as the `[taskNumber]` route resolves it: any run of digits
+ * within the task-number range, zero padding included, so `/acme/web/042` shows
+ * task 42. Links and refs stay canonical through {@link parseTaskNumber}.
+ */
+export function parseTaskRouteSegment(segment: string): number | null {
+  return /^[0-9]+$/.test(segment) ? parseStoredSeq(segment) : null;
+}
+
 /** An exact canonical `doc_<positive integer>` segment. Same bound, same reason. */
 export function parseDocumentWireSegment(segment: string): number | null {
   const match = /^doc_([0-9]+)$/.exec(segment);
@@ -196,10 +206,10 @@ export function parseDocumentWireSegment(segment: string): number | null {
  * unicode homoglyph fails to parse instead of reaching a database query.
  *
  * Numbers go through {@link parseTaskNumber} / {@link parseDocumentWireSegment},
- * which are the SAME functions the `/[accountSlug]/[projectSlug]/[taskNumber]`
- * and `documents/[documentWire]` route pages parse with. An inverse that
- * disagreed with the route it inverts would be a bug either way round: refusing
- * a link the app serves, or accepting one it does not.
+ * so only canonical spellings name an entity. The `documents/[documentWire]`
+ * pages parse with the same function; the `[taskNumber]` route also resolves a
+ * zero-padded number ({@link parseTaskRouteSegment}), which is served but never
+ * produced as a link.
  */
 export function parseEntityPath(pathname: string): ParsedEntityPath | null {
   const raw = trimmedSegments(pathname);
@@ -324,6 +334,9 @@ export function isUnknownPagePath(pathname: string): boolean {
   const [accountSlug = "", projectSlug = "", third, fourth] = decoded;
   if (!PATH_SEGMENT.test(accountSlug) || !PATH_SEGMENT.test(projectSlug)) return true;
   if (decoded.length === 2) return false;
+  if (decoded.length === 3 && third !== undefined && parseTaskRouteSegment(third) !== null) {
+    return false;
+  }
   if (decoded.length === 4 && third === "documents" && fourth === "new") return false;
   return parseEntitySegments(decoded) === null;
 }

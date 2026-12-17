@@ -296,6 +296,12 @@ test.describe("Task route navigation", () => {
       await page.goto(junk);
       await expect(page).toHaveURL(/\/home$/, { timeout: 20_000 });
     }
+    // A zero-padded number still names a task, on a full load too.
+    const padded = alpha.path.replace(/\/(\d+)$/, "/0$1");
+    expect(padded).not.toBe(alpha.path);
+    await page.goto(padded);
+    await expect(page).toHaveURL(new RegExp(`${padded}$`));
+    await expect(main(page).getByText(alpha.content)).toBeVisible();
 
     await page.goto(alpha.path);
     await expectTask(page, alpha);
