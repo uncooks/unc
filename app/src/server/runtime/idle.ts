@@ -67,7 +67,7 @@ function pollScreenSql(mode: "wake" | "quiet", runtimeId: string | SQL, now?: Da
       quiet
         ? sql`WHEN ${runtimeReservationCandidateSql(runtimeId)}
       OR EXISTS (SELECT 1 FROM task_effects WHERE state = 'leased') THEN NULL
-      WHEN ${runtimeRepositoryInFlightSql(runtimeId, now)} THEN false`
+      WHEN ${runtimeRepositoryInFlightSql(runtimeId, now, "scalar", "none-leased")} THEN false`
         : sql``
     }
     ELSE ${quiet ? sql`true` : sql`false`} END AS decision

@@ -25,7 +25,8 @@ export function routingDeliveryLaneSql(lane: RoutingDeliveryLane) {
   )`;
   return lane === "staged-forge"
     ? staged
-    : sql`NOT ${staged} AND NOT EXISTS (SELECT 1 FROM integration_inbox i WHERE i.id=integration_inbox_deliveries.inbox_id AND i.access_target#>>'{frozen,mode}'='pinned_machine')`;
+    : sql`(SELECT i.access_target#>>'{frozen,mode}' IN ('remote_ingress','pinned_machine')
+        FROM integration_inbox i WHERE i.id=integration_inbox_deliveries.inbox_id) IS NOT TRUE`;
 }
 
 export function scalarMailboxSql(deliveryId: SQL = sql`task_input_mailbox.delivery_id`) {

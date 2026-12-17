@@ -1,3 +1,4 @@
+import { replacementOpen } from "../routing/decision-group-state";
 import { escapeSlackEntities } from "./entities";
 import { asc, eq, or } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
@@ -63,6 +64,11 @@ async function readChooserMessageWitness(
     ts: ts ?? (initial?.status === "sent" ? initial.providerMessageId : null),
   };
 }
+class StaleChooserRender extends Error {}
+const closedChooser = {
+  text: "This chooser is closed. Send a new message to start again.",
+  blocks: [],
+};
 async function chooserRender(
   db: AppDb,
   row: NonNullable<Awaited<ReturnType<typeof readSlackDmProjection>>>,
@@ -78,7 +84,9 @@ async function chooserRender(
     !inbox ||
     phase !== "awaiting" ||
     !root.decisionExpiresAt ||
-    root.decisionExpiresAt <= (await dueWorkTime(db))
+    (root.decisionState?.replacementCutoff
+      ? !(await replacementOpen(db, root, true))
+      : root.decisionExpiresAt <= (await dueWorkTime(db)))
   ) {
     const members =
       phase === "active"
@@ -175,7 +183,12 @@ async function chooserRender(
         },
       ],
     });
-  return { text, blocks };
+  if (
+    root.decisionState?.replacementCutoff &&
+    (root.decisionGeneration !== row.generation || !(await replacementOpen(db, root, true)))
+  )
+    return closedChooser;
+  return { text, blocks, replacement: root.decisionState?.replacementCutoff ? root : null };
 }
 export async function dispatchSlackDmChooserOutbox(input: {
   client: SlackClient;
@@ -200,31 +213,56 @@ export async function dispatchSlackDmChooserOutbox(input: {
         ] as JsonValue[],
       }
     : await chooserRender(ctx.db, row);
-  const message = {
-    channel: coordinates.channel,
-    ...content,
-    metadata: {
-      event_type: "unc_outbox",
-      event_payload: { marker },
-    },
-    maxRetries: 0,
-  };
-  if (payload.op === "update") {
-    if (!ts) return { not_sent: true, retryable: true };
-    await client.chatUpdate({ ...message, ts }, { signal: ctx.signal });
-    return {
-      sent: true,
-      providerMessageId: ts,
-      receipt: slackOutboxReceipt(coordinates, ts),
+  const root = "replacement" in content ? content.replacement : null;
+  const write = async (
+    body: { text: string; blocks: JsonValue[] },
+    attempt: import("./client").SlackAttemptOptions,
+  ): Promise<DispatchOutcome> => {
+    const message = {
+      channel: coordinates.channel,
+      text: body.text,
+      blocks: body.blocks,
+      metadata: {
+        event_type: "unc_outbox",
+        event_payload: { marker },
+      },
+      maxRetries: 0,
     };
+    if (payload.op === "update") {
+      if (!ts) return { not_sent: true, retryable: true };
+      await client.chatUpdate({ ...message, ts }, attempt);
+      return {
+        sent: true,
+        providerMessageId: ts,
+        receipt: slackOutboxReceipt(coordinates, ts),
+      };
+    }
+    const sent = await client.chatPostMessage(
+      { ...message, ...(coordinates.thread_ts ? { thread_ts: coordinates.thread_ts } : {}) },
+      attempt,
+    );
+    return sent.ts
+      ? {
+          sent: true,
+          providerMessageId: sent.ts,
+          receipt: slackOutboxReceipt(coordinates, sent.ts),
+        }
+      : { ambiguous: true };
+  };
+  if (!root) return write(content, { signal: ctx.signal });
+  try {
+    return await write(content, {
+      signal: ctx.signal,
+      checkWrite: async (tx, deliveryId) => {
+        if (deliveryId !== root.id || !(await replacementOpen(tx, root, true)))
+          throw new StaleChooserRender();
+      },
+    });
+  } catch (error) {
+    // Only the pre-send fence can request a second render. Never replay ambiguous I/O.
+    if (!(error instanceof StaleChooserRender)) throw error;
+    return write(closedChooser, { signal: ctx.signal });
   }
-  const sent = await client.chatPostMessage(
-    { ...message, ...(coordinates.thread_ts ? { thread_ts: coordinates.thread_ts } : {}) },
-    { signal: ctx.signal },
-  );
-  return sent.ts
-    ? { sent: true, providerMessageId: sent.ts, receipt: slackOutboxReceipt(coordinates, sent.ts) }
-    : { ambiguous: true };
 }
 export async function reconcileSlackDmChooserOutbox(input: {
   db: AppDb;

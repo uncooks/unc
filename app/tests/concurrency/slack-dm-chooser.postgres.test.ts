@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { preserveDecisionSurvivors } from "@/server/integrations/routing/project-deletion";
 import * as connection from "@/server/runtime/connection";
 import * as delivery from "@/server/engine/delivery";
 import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
@@ -7,9 +9,9 @@ import {
   wireEnvelopeOf,
 } from "../helpers/runtime-command-mocks";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterAll, beforeAll, expect, it, vi } from "vitest";
-import { jsonStringField, type JsonObject } from "@/lib/json-value";
+import { isJsonObject, jsonStringField, type JsonObject } from "@/lib/json-value";
 import {
   members,
   users,
@@ -34,6 +36,7 @@ import {
   processDecisionGroup,
 } from "@/server/integrations/routing/decision-groups";
 import { lockDecisionGroup } from "@/server/integrations/routing/decision-lock";
+import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
 import { closeTaskChannel } from "@/server/integrations/outbound/channels";
 import { handleSlackInteractivityRequest } from "@/server/integrations/slack/ingress";
 import { parseSlackCapabilityValue } from "@/server/integrations/slack/press-normalize";
@@ -41,6 +44,7 @@ import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers"
 import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import {
+  instrumentPostgresPool,
   createPostgresTestEnv,
   describePostgres,
   barrier,
@@ -56,6 +60,7 @@ import {
   SLACK_CORE,
 } from "../helpers/slack-core";
 import { seedExternalIdentity } from "../helpers/slack";
+import { SlackApiError } from "@/server/integrations/slack/client";
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { OutboxError } from "@/server/integrations/outbound/errors";
@@ -106,9 +111,17 @@ describePostgres("core DM decision protocol", () => {
     const channel = `D${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const otherChannel = `${channel}B`;
     const messages: Record<string, JsonObject[]> = {};
+    let rejectRefresh = false;
     const f = await createSlackCoreHarness(seed.db, {
       mapped,
       fake: {
+        onUpdate(args) {
+          if (rejectRefresh && isJsonObject(args) && args.channel === channel) {
+            rejectRefresh = false;
+            return Promise.reject(new SlackApiError("chat.update", "invalid_blocks"));
+          }
+          return Promise.resolve();
+        },
         replies: messages,
         members: {
           [channel]: [SLACK_CORE.botUserId, SLACK_CORE.humanUserId],
@@ -226,7 +239,7 @@ describePostgres("core DM decision protocol", () => {
       if (!row?.decisionKey) throw new Error("missing reserved group");
       return row;
     }
-    async function token(kind: "new" | "existing") {
+    async function token(kind: "new" | "existing", rootId?: string) {
       await f.outboxPass();
       const [projection] = await seed.db
         .select()
@@ -234,6 +247,7 @@ describePostgres("core DM decision protocol", () => {
         .where(
           and(
             eq(slackDmChooserProjections.installationId, f.installation.id),
+            rootId ? eq(slackDmChooserProjections.rootDeliveryId, rootId) : undefined,
             sql`${slackDmChooserProjections.createOpId} IS NOT NULL`,
           ),
         );
@@ -311,10 +325,14 @@ describePostgres("core DM decision protocol", () => {
     return {
       ...f,
       assertPreStart,
+      resumeTask: (id: string) => f.startTask(id, undefined, { reportSpawned: true }),
       startTask,
       channel,
       otherChannel,
       messages,
+      rejectNextRefresh() {
+        rejectRefresh = true;
+      },
       admit,
       send,
       expireBurst,
@@ -394,7 +412,7 @@ describePostgres("core DM decision protocol", () => {
       .set({ decisionClaimToken: randomUUID(), decisionClaimUntil: new Date(Date.now() + 60_000) })
       .where(eq(integrationInboxDeliveries.id, rootId));
     try {
-      await f.press(left.db, await f.token(kind));
+      await f.press(left.db, await f.token(kind, rootId));
       expect((await row(rootId)).decisionState?.phase).toBe("selected");
     } finally {
       await seed.db
@@ -1975,6 +1993,28 @@ describePostgres("core DM decision protocol", () => {
     }
   });
 
+  async function retireBurst(taskId: string, retirement: "claim-retired" | "channel-closed") {
+    const [claim] = await seed.db
+      .select()
+      .from(taskSubscriptions)
+      .where(
+        and(eq(taskSubscriptions.taskId, taskId), eq(taskSubscriptions.keyScope, "decision-group")),
+      );
+    if (!claim?.channelId) throw new Error("missing bounded continuation");
+    const channelId = claim.channelId;
+    await right.db.transaction(async (tx) => {
+      if (retirement === "channel-closed") {
+        await closeTaskChannel(tx, channelId, "channel_archived");
+        return;
+      }
+      await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+      const { lockTaskRoutingKeys } = await import("@/server/integrations/routing/claim-lifecycle");
+      const { releaseRoutingClaim } = await import("@/server/integrations/routing/claims");
+      await lockTaskRoutingKeys(tx, taskId);
+      await releaseRoutingClaim(tx, claim.id, "hard_expired");
+    });
+  }
+
   it.each(["claim-retired", "channel-closed"] as const)(
     "a burst waiting for its quote cannot bypass a %s continuation",
     async (retirement) => {
@@ -1985,29 +2025,7 @@ describePostgres("core DM decision protocol", () => {
         const second = await f.send("Burst admitted before continuation retirement");
         expect((await row(first.id)).activationGate).not.toBeNull();
         expect((await row(second.id)).status).not.toBe("settled");
-        const [claim] = await seed.db
-          .select()
-          .from(taskSubscriptions)
-          .where(
-            and(
-              eq(taskSubscriptions.taskId, taskId),
-              eq(taskSubscriptions.keyScope, "decision-group"),
-            ),
-          );
-        if (!claim?.channelId) throw new Error("missing bounded continuation");
-        const channelId = claim.channelId;
-        await right.db.transaction(async (tx) => {
-          if (retirement === "channel-closed") {
-            await closeTaskChannel(tx, channelId, "channel_archived");
-            return;
-          }
-          await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
-          const { lockTaskRoutingKeys } =
-            await import("@/server/integrations/routing/claim-lifecycle");
-          const { releaseRoutingClaim } = await import("@/server/integrations/routing/claims");
-          await lockTaskRoutingKeys(tx, taskId);
-          await releaseRoutingClaim(tx, claim.id, "hard_expired");
-        });
+        await retireBurst(taskId, retirement);
         await f.outboxPass();
         await processDecisionGroup(left.db, first.id);
         expect((await row(second.id)).decision).toBe("refused");
@@ -2016,6 +2034,1662 @@ describePostgres("core DM decision protocol", () => {
           await seed.db.select().from(taskInputMailbox).where(eq(taskInputMailbox.taskId, taskId)),
         ).toHaveLength(0);
         expect(await f.createdTasks()).toHaveLength(1);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it.each(["selected", "awaiting"] as const)(
+    "restores a %s chooser across an anchor and interior cascade without renewing the deadline",
+    async (phase) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, first, second } = await readyGroup(f);
+        const old = await f.token("new");
+        // Preserve the inherited positions of a conversation transferred at 4.
+        await seed.db.update(d).set({ decisionSequence: 5 }).where(eq(d.id, second.id));
+        const before = await row(root.id);
+        if (!before.decisionState) throw new Error("Missing original decision");
+        await seed.db
+          .update(d)
+          .set({
+            decisionSequence: 4,
+            decisionState: {
+              ...before.decisionState,
+              drainedThrough: 3,
+              runtimeThrough: 3,
+              fallbackThrough: 3,
+              nextSequence: 6,
+            },
+          })
+          .where(eq(d.id, first.id));
+        const six = await f.send("Removed interior message");
+        const seven = await f.send("Surviving later message");
+        if (phase === "selected") await selectWithoutActivation(f, root.id, "new");
+        const anchor = await row(root.id);
+        expect(anchor.decisionState?.drainedThrough).toBe(3);
+        expect(anchor.decisionState?.phase).toBe(phase);
+        const removing = [anchor, await row(six.id)];
+        const cascade = async (rollback: boolean) =>
+          left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, removing);
+            if (rollback) throw new Error("abort promotion");
+            await tx.delete(d).where(
+              inArray(
+                d.id,
+                removing.map((row) => row.id),
+              ),
+            );
+          });
+        await keeper.query(`
+          CREATE FUNCTION fail_install() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'installation interrupted'; END $$;
+          CREATE TRIGGER fail_install BEFORE UPDATE ON integration_inbox_deliveries
+          FOR EACH ROW WHEN (NEW.id='${second.id}' AND NEW.decision_reserved)
+          EXECUTE FUNCTION fail_install();
+        `);
+        try {
+          await expect(cascade(false)).rejects.toThrow();
+          expect(await f.root()).toEqual(anchor);
+          expect((await row(second.id)).decisionGroupId).toBe(root.id);
+        } finally {
+          await keeper.query(
+            "DROP TRIGGER fail_install ON integration_inbox_deliveries; DROP FUNCTION fail_install()",
+          );
+        }
+        await expect(cascade(true)).rejects.toThrow("abort promotion");
+        expect((await f.root()).id).toBe(root.id);
+        await cascade(false);
+        const promoted = await f.root();
+        expect(promoted.id).toBe(second.id);
+        expect(promoted.decisionState).toMatchObject({
+          phase: "failed",
+          drainedThrough: 4,
+          expiredSequences: [6],
+          replacementCutoff: true,
+        });
+        await left.end();
+        left = await env.session("replan-after-removal");
+        f.restartIngress();
+        await processDecisionGroup(left.db, promoted.id);
+        expect((await f.root()).decisionState?.phase).toBe("awaiting");
+        const control = await f.token("new");
+        expect(control).not.toBe(old);
+        await f.press(left.db, old);
+        expect((await f.root()).decisionState?.phase).toBe("awaiting");
+        const joined = await f.send("A timely join cannot extend this chooser");
+        expect((await row(joined.id)).decisionExpiresAt).toEqual(anchor.decisionExpiresAt);
+        expect((await f.root()).decisionExpiresAt).toEqual(anchor.decisionExpiresAt);
+        await f.press(left.db, control);
+        for (let pass = 0; pass < 3; pass++) {
+          await f.outboxPass();
+          await processDecisionGroup(left.db, promoted.id);
+        }
+        const sent = await row(second.id);
+        expect(sent.decision).toBe("created");
+        expect(sent.decisionState?.drainedThrough).toBe(8);
+        expect((await row(seven.id)).taskId).toBe(sent.taskId);
+        expect((await row(joined.id)).taskId).toBe(sent.taskId);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it("keeps live siblings between compact member-only deletion runs", async () => {
+    const f = await fixture();
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, root } = await readyGroup(f);
+      const third = await f.send("Adjacent removal");
+      const fourth = await f.send("Live after the gap");
+      const fifth = await f.send("Trailing removal");
+      await selectWithoutActivation(f, root.id, "new");
+      const removed = await Promise.all([second, third, fifth].map((item) => row(item.id)));
+      await left.db.transaction(async (tx) => {
+        await preserveDecisionSurvivors(tx, removed);
+        await tx.delete(d).where(
+          inArray(
+            d.id,
+            removed.map((item) => item.id),
+          ),
+        );
+      });
+      expect((await row(first.id)).decisionState).toMatchObject({
+        expiredSequences: [[2, 3], 5],
+        nextSequence: 6,
+        drainedThrough: 0,
+      });
+      await left.end();
+      left = await env.session("member-deletion");
+      f.restartIngress();
+      for (let i = 0; i < 3; i++) {
+        await f.outboxPass();
+        await processDecisionGroup(left.db, first.id);
+      }
+      const sent = await row(first.id);
+      expect(sent.decision).toBe("created");
+      expect(sent.decisionState).toMatchObject({ drainedThrough: 5, expiredSequences: [] });
+      expect(await row(fourth.id)).toMatchObject({
+        taskId: sent.taskId,
+        decision: "followup",
+        decisionSequence: 4,
+      });
+      const next = await f.send("First new message after deletion");
+      for (let pass = 0; pass < 3; pass++) {
+        await f.outboxPass();
+        await processDecisionGroup(left.db, first.id);
+      }
+      expect(await row(next.id)).toMatchObject({ decisionSequence: 6, taskId: sent.taskId });
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it.each([2, 256])(
+    "proves delegated completion across %i deleted interior and trailing positions",
+    async (gap) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { first, second, root } = await readyGroup(f);
+        const third = await f.send("Fresh anchor after delegation");
+        const fourth = await f.send("After missing messages");
+        await selectWithoutActivation(f, root.id, "existing");
+        const outcome = (await row(root.id)).decisionState?.outcome;
+        if (outcome?.kind !== "existing") throw new Error("Missing owner");
+        await right.db.transaction((tx) =>
+          closeTaskChannel(tx, outcome.channelId, "channel_archived"),
+        );
+        const last = 4 + gap;
+        const end = last + gap;
+        await seed.db.update(d).set({ decisionSequence: last }).where(eq(d.id, fourth.id));
+        await seed.db
+          .update(d)
+          .set({
+            decisionState: sql`jsonb_set(decision_state,'{nextSequence}',to_jsonb(${end + 1}::int))`,
+          })
+          .where(eq(d.id, root.id));
+        const poll = async () => {
+          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 60_000),
+          });
+          await flushBackgroundWork();
+        };
+        const restart = async () => {
+          await left.end();
+          left = await env.session("delegated-restart");
+          f.restartIngress();
+        };
+        const fail = async (id: string) => {
+          await seed.db
+            .update(d)
+            .set({ decisionRetryGaveUpAt: new Date(), decisionDueAt: null })
+            .where(eq(d.id, id));
+          await poll();
+          expect(await row(id)).toMatchObject({
+            decision: "refused",
+            reason: "decision_retry_exhausted",
+            decisionState: { phase: "failed" },
+          });
+        };
+        await fail(first.id);
+        await restart();
+        for (let i = 0; i < 5 && (await f.root()).id === first.id; i++) await poll();
+        const child = await f.root();
+        expect(child.id).toBe(second.id);
+        expect(child.decisionState).toMatchObject({
+          nextSequence: end + 1,
+          expiredSequences: [
+            [4, last - 1],
+            [last + 1, end],
+          ],
+        });
+        expect(JSON.stringify(child.decisionState).length).toBeLessThan(1500);
+        expect((await row(first.id)).decisionDueAt).not.toBeNull();
+        await fail(child.id);
+        await restart();
+        for (let i = 0; i < 5 && (await f.root()).id === second.id; i++) await poll();
+        expect((await f.root()).id).toBe(third.id);
+        for (const id of [first.id, second.id]) {
+          const parent = await row(id);
+          expect(parent.decisionState?.fallbackThrough).toBeLessThan(end);
+          expect(parent.decisionDueAt).not.toBeNull();
+        }
+        await restart();
+        for (let i = 0; i < 6; i++) {
+          await f.outboxPass();
+          await poll();
+        }
+        const active = await row(third.id);
+        expect(active.decision).toBe("created");
+        expect(active.decisionState).toMatchObject({ drainedThrough: end, expiredSequences: [] });
+        expect(await row(fourth.id)).toMatchObject({ taskId: active.taskId, decision: "followup" });
+        for (const id of [first.id, second.id])
+          expect(await row(id)).toMatchObject({
+            decisionReserved: false,
+            decisionDueAt: null,
+            decisionClaimToken: null,
+            decisionState: { fallbackThrough: end },
+          });
+        expect(await f.createdTasks()).toHaveLength(2);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  async function retainedHistory(
+    live: Awaited<ReturnType<typeof row>>,
+    taskId: string,
+    end: number,
+    skip: number,
+  ) {
+    await seed.db.execute(sql`
+        WITH history AS (
+          INSERT INTO integration_inbox
+            (account_id,provider,connection_key,occurrence_id,payload_hash,task_id,event_class,event_type,subject_key,actor,envelope,payload,access_target,received_at)
+          SELECT account_id,provider,connection_key,occurrence_id||'-retained-'||n,payload_hash,task_id,event_class,event_type,n::text,actor,envelope,payload,access_target,received_at
+          FROM integration_inbox,generate_series(2,${end}::int) n
+          WHERE id=${live.inboxId} AND n NOT IN (${skip},${skip + 1})
+          RETURNING id,account_id,subject_key
+        )
+        INSERT INTO integration_inbox_deliveries
+          (inbox_id,account_id,subject_key,decision_group_id,decision_key,decision_generation,decision_sequence,decision_runtime_settled_at,task_id,status,decision,settled_at)
+        SELECT id,account_id,subject_key,${live.id},${live.decisionKey},${live.decisionGeneration},subject_key::int,now(),${taskId},'settled','followup',now()
+        FROM history`);
+  }
+  it("continues paged runtime proof after parking an exhausted missing fallback", async () => {
+    const f = await fixture();
+    try {
+      const { first, second, taskId } = await selectedExisting(f);
+      const agent = await f.startTask(taskId);
+      await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
+      await drainTaskInputMailbox(taskId, seed.db);
+      const dispatch = async () => {
+        await dispatchPendingInputsForAgent(left.db, agent.id);
+        await flushBackgroundWork();
+      };
+      await dispatch();
+      const [input] = await seed.db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.integrationDeliveryId, first.id));
+      if (!input?.sentSpawnIncarnationId) throw new Error("Missing first send");
+      const live = await row(first.id);
+      if (!live.decisionState) throw new Error("Missing group");
+      const missing = randomUUID();
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({ decisionSequence: 194 })
+        .where(eq(integrationInboxDeliveries.id, second.id));
+      await retainedHistory(live, taskId, 193, 194);
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({
+          decisionState: {
+            ...live.decisionState,
+            phase: "failed",
+            nextSequence: 196,
+            drainedThrough: 194,
+            runtimeThrough: 194,
+            fallbackThrough: 194,
+            fallbackRootId: missing,
+          },
+          decisionReserved: false,
+          decisionRetryGaveUpAt: new Date(),
+          decisionRetryAttempts: 8,
+          decisionDueAt: new Date(),
+        })
+        .where(eq(integrationInboxDeliveries.id, first.id));
+      await seed.db.execute(pairLegacyFallbacks);
+      const { unclaimPendingInputsForIncarnation } =
+        await import("@/server/engine/pending-input-outbox");
+      const incarnation = input.sentSpawnIncarnationId;
+      await right.db.transaction((tx) =>
+        unclaimPendingInputsForIncarnation(tx, agent.id, incarnation),
+      );
+      const sent = runtimeInputs.length;
+      await dispatch();
+      expect((await row(first.id)).decisionState?.runtimeThrough).toBe(64);
+      await left.end();
+      left = await env.session("parked-runtime-restart");
+      const poll = async () => {
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db));
+        await flushBackgroundWork();
+      };
+      await poll();
+      expect((await row(first.id)).decisionState?.runtimeThrough).toBe(128);
+      await dispatch();
+      expect((await row(second.id)).decisionRuntimeSettledAt).toBeNull();
+      await poll();
+      await dispatch();
+      expect((await row(second.id)).decisionRuntimeSettledAt).not.toBeNull();
+      await poll();
+      await poll();
+      await dispatch();
+      expect(await row(first.id)).toMatchObject({
+        decisionState: { missingFallback: missing, fallbackThrough: 194, runtimeThrough: 194 },
+        decisionDueAt: null,
+        decisionRetryGaveUpAt: expect.any(Date) as Date,
+        decisionRetryAttempts: 8,
+      });
+      expect(
+        runtimeInputs.slice(sent).filter((text) => text.includes("Second staged member")),
+      ).toHaveLength(1);
+    } finally {
+      f.dispose();
+    }
+  });
+  it("bounds exhausted recovery and fresh successor drain across retained histories", async () => {
+    const baseline = new Map<string, number[]>();
+    const mutations = await import("@/server/integrations/routing/mutations");
+    for (const count of [4, 1024]) {
+      const projections = vi.spyOn(mutations, "readOriginalSubjectProjection");
+      async function buffers() {
+        for (const connection of [seed, left])
+          await connection.query("SELECT pg_stat_force_next_flush()");
+        const [stats] = await right.query<{ n: string }>(
+          `select sum(coalesce(heap_blks_hit,0)+coalesce(heap_blks_read,0)+coalesce(idx_blks_hit,0)+coalesce(idx_blks_read,0)+coalesce(toast_blks_hit,0)+coalesce(toast_blks_read,0))::text n from pg_statio_user_tables where relname in ('integration_inbox','integration_inbox_deliveries')`,
+        );
+        return Number(stats?.n);
+      }
+      async function measure<T>(phase: string, run: () => Promise<T>) {
+        await flushBackgroundWork();
+        const before = await buffers();
+        const recorders = [seed, left].map((session) => instrumentPostgresPool(session.db.$client));
+        projections.mockClear();
+        try {
+          for (const meter of recorders) meter.start();
+          const result = await run();
+          await flushBackgroundWork();
+          for (const meter of recorders) meter.stop();
+          const queries = recorders.flatMap((m) => m.queries);
+          const work = [
+            queries.length,
+            recorders.flatMap((m) => m.checkouts).length,
+            projections.mock.calls.length,
+            queries
+              .filter((q) => /select [\s\S]*integration_inbox_deliveries/i.test(q.sql))
+              .reduce((sum, q) => sum + (q.rowCount ?? 0), 0),
+            (await buffers()) - before,
+          ];
+          if (count === 4) {
+            const prior = baseline.get(phase);
+            baseline.set(
+              phase,
+              work.map((n, i) => Math.max(n, prior?.[i] ?? 0)),
+            );
+          } else {
+            const small = baseline.get(phase);
+            if (!small) throw new Error("Unmeasured phase " + phase);
+            // Row allowance covers two 64-row evidence pages. The block margin covers index-depth variation.
+            const [statements, checkouts, projected, rows, blocks] = small;
+            const limits = [
+              (statements ?? 0) + 16,
+              (checkouts ?? 0) + 5,
+              (projected ?? 0) + 1,
+              (rows ?? 0) + 128,
+              (blocks ?? 0) * 1.25 + 512,
+            ];
+            work.forEach((value, i) => {
+              expect(value, phase + " " + JSON.stringify({ small, work })).toBeLessThanOrEqual(
+                limits[i] ?? 0,
+              );
+            });
+          }
+          return result;
+        } finally {
+          for (const meter of recorders) meter.restore();
+        }
+      }
+      const f = await fixture(true, { preStart: true });
+      const d = integrationInboxDeliveries;
+      const release = barrier();
+      let holder: Promise<void> | undefined;
+      try {
+        const { first, second, root } = await readyGroup(f);
+        const third = await f.send("Last owner-bound handoff");
+        await f.press(left.db, await f.token("existing"));
+        await f.outboxPass();
+        await processDecisionGroup(left.db, root.id);
+        const live = await row(first.id);
+        const taskId = live.taskId;
+        if (!taskId || !live.decisionState) throw new Error("Missing activated group");
+        await seed.db
+          .update(taskInputMailbox)
+          .set({ drainedAt: new Date(), dueAt: null })
+          .where(eq(taskInputMailbox.deliveryId, first.id));
+        const waiting = await f.admit("Fresh message waiting on rearmed members");
+        const [preparing] = await seed.db
+          .update(d)
+          .set({ claimToken: randomUUID(), claimUntil: new Date(Date.now() + 60000) })
+          .where(eq(d.id, waiting.id))
+          .returning();
+        if (!preparing) throw new Error("Missing fresh member");
+        const [source] = await seed.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, preparing.inboxId));
+        if (!source) throw new Error("Missing fresh source");
+        const { prepareOccurrence } =
+          await import("@/server/integrations/routing/occurrence-preparation");
+        const inbox = await prepareOccurrence(seed.db, source, preparing);
+        await mutations.prepareOriginalSubject(seed.db, {
+          inbox,
+          delivery: preparing,
+          witness: null,
+        });
+        const end = 2 * count + 3;
+        await seed.db
+          .update(d)
+          .set({ decisionSequence: count + 3 })
+          .where(eq(d.id, third.id));
+        await seed.db
+          .update(d)
+          .set({ decisionSequence: count + 2 })
+          .where(eq(d.id, second.id));
+        await retainedHistory(live, taskId, end, count + 2);
+        await seed.query("VACUUM ANALYZE integration_inbox");
+        await seed.query("VACUUM ANALYZE integration_inbox_deliveries");
+        await seed.db
+          .update(d)
+          .set({
+            decisionReserved: true,
+            decisionRuntimeSettledAt: new Date(),
+            decisionState: {
+              ...live.decisionState,
+              nextSequence: end + 2,
+              drainedThrough: end,
+              runtimeThrough: count + 1,
+            },
+          })
+          .where(eq(d.id, first.id));
+        await seed.db
+          .update(d)
+          .set({
+            claimToken: null,
+            claimUntil: null,
+            decisionKey: live.decisionKey,
+            decisionGroupId: first.id,
+            decisionSequence: end + 1,
+            decisionGeneration: live.decisionGeneration,
+            decisionExpiresAt: live.decisionExpiresAt,
+            status: "awaiting_decision",
+            decision: "awaiting_decision",
+            dueAt: null,
+          })
+          .where(eq(d.id, waiting.id));
+        const { rearmIntegrationInputsOnTerminal } =
+          await import("@/server/integrations/routing/claim-lifecycle");
+        await left.db.transaction(async (tx) => {
+          await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+          await rearmIntegrationInputsOnTerminal(tx, taskId);
+        });
+        for (const id of [second.id, third.id])
+          expect((await row(id)).inputRearmedAt).not.toBeNull();
+        const entered = barrier();
+        holder = keeper.db.transaction(async (tx) => {
+          await tx
+            .select()
+            .from(d)
+            .where(and(eq(d.decisionGroupId, first.id), eq(d.decisionSequence, 2)))
+            .for("update");
+          entered.release();
+          await release.wait;
+        });
+        await entered.wait;
+        await seed.db
+          .update(d)
+          .set({ decisionDueAt: null, decisionRetryGaveUpAt: new Date() })
+          .where(eq(d.id, first.id));
+        const poll = (phase = "decision") =>
+          measure(phase, async () => {
+            await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+              now: new Date(Date.now() + 60_000),
+            });
+            await flushBackgroundWork();
+          });
+        await poll("exhaustion");
+        expect(await row(second.id)).toMatchObject({
+          status: "settled",
+          decision: "refused",
+          reason: "decision_retry_exhausted",
+        });
+        const { integrationReceipts } = await import("@/server/db/schema");
+        const receipt = (await row(second.id)).receiptId;
+        if (!receipt) throw new Error("Missing refusal receipt");
+        expect(
+          await seed.db
+            .select()
+            .from(integrationReceipts)
+            .where(eq(integrationReceipts.id, receipt)),
+        ).toMatchObject([{ decision: "refused", reason: "decision_retry_exhausted" }]);
+        expect((await f.root()).id).toBe(first.id);
+        expect((await row(first.id)).decisionDueAt).not.toBeNull();
+        expect((await row(third.id)).inputRearmedAt).not.toBeNull();
+        expect((await row(waiting.id)).taskId).toBeNull();
+        await left.end();
+        left = await env.session("retained-rearm-restart");
+        await measure("handoff", () => processIntegrationDelivery(left.db, third.id));
+        expect(await row(third.id)).toMatchObject({
+          taskId,
+          status: "settled",
+          decision: "followup",
+        });
+        for (let i = 0; i < 3 && (await f.root()).id === first.id; i++) await poll("transfer");
+        expect((await f.root()).id).toBe(waiting.id);
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionState: { fallbackRootId: waiting.id },
+        });
+        expect((await row(third.id)).decisionRuntimeSettledAt).toBeNull();
+        const sent = runtimeInputs.length;
+        await measure("old start", async () => {
+          const agent = await f.startTask(taskId);
+          await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
+          await drainTaskInputMailbox(taskId, seed.db);
+          await dispatchPendingInputsForAgent(left.db, agent.id);
+          await flushBackgroundWork();
+        });
+        expect((await row(third.id)).decisionRuntimeSettledAt).not.toBeNull();
+        expect(
+          runtimeInputs.slice(sent).filter((text) => text.includes("Last owner-bound handoff")),
+        ).toHaveLength(1);
+        await left.end();
+        left = await env.session("retained-after-transfer");
+        f.restartIngress();
+        await f.expireBurst();
+        const sibling = await measure("join", () => f.send("Ordered fresh sibling"));
+        const control = await measure("chooser", () => f.token("new", waiting.id));
+        await measure("press", () => f.press(left.db, control));
+        for (let i = 0; i < 4; i++) {
+          await measure("choice outbox", () => f.outboxPass());
+          await poll();
+        }
+        const fresh = await row(waiting.id);
+        const freshId = fresh.taskId;
+        if (!freshId || freshId === taskId) throw new Error("Missing distinct successor task");
+        expect(fresh).toMatchObject({
+          decision: "created",
+          decisionState: { drainedThrough: end + 2 },
+        });
+        const freshAgent = await measure("fresh start", () => f.resumeTask(freshId));
+        const dispatch = async () => {
+          await seed.db.transaction((tx) => armTaskInputMailbox(tx, freshId));
+          await drainTaskInputMailbox(freshId, seed.db);
+          await dispatchPendingInputsForAgent(left.db, freshAgent.id);
+        };
+        await measure("fresh dispatch", dispatch);
+        expect((await row(waiting.id)).decisionRuntimeSettledAt).not.toBeNull();
+        expect(await row(sibling.id)).toMatchObject({
+          taskId: freshId,
+          decisionSequence: end + 2,
+          decisionRuntimeSettledAt: expect.any(Date) as Date,
+        });
+        const next = await measure("new intake", () => f.send("New after inherited boundary"));
+        for (let i = 0; i < 4; i++) {
+          await measure("new outbox", () => f.outboxPass());
+          await poll();
+        }
+        await measure("new dispatch", dispatch);
+        expect(await row(next.id)).toMatchObject({
+          decision: "followup",
+          taskId: freshId,
+          decisionGroupId: waiting.id,
+          decisionSequence: end + 3,
+          decisionRuntimeSettledAt: expect.any(Date) as Date,
+        });
+        for (let i = 0; i < 24 && (await row(first.id)).decisionDueAt; i++) await poll();
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionClaimToken: null,
+          decisionDueAt: null,
+          decisionState: { fallbackThrough: end + 1 },
+        });
+        await measure("replay", async () => {
+          await processIntegrationDelivery(left.db, next.id);
+          await dispatch();
+          await f.outboxPass();
+        });
+        await poll();
+        expect((await row(waiting.id)).decisionState?.runtimeThrough).toBe(end + 3);
+        expect(
+          runtimeInputs
+            .slice(sent)
+            .flatMap((text) =>
+              ["Ordered fresh sibling", "New after inherited boundary"].filter((value) =>
+                text.includes(value),
+              ),
+            ),
+        ).toEqual(["Ordered fresh sibling", "New after inherited boundary"]);
+      } finally {
+        release.release();
+        await holder;
+        projections.mockRestore();
+        f.dispose();
+      }
+    }
+  }, 60000);
+
+  const pairLegacyFallbacks = sql.raw(
+    readFileSync(
+      new URL(
+        "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+
+  it.each(["parent", "child", "covered", "exhausted", "rearmed"] as const)(
+    "migrates a parked legacy chain and releases both anchors (%s first)",
+    async (mode) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, second } = await readyGroup(f);
+        const state = root.decisionState;
+        if (!state) throw new Error("Missing state");
+        const covered = mode === "covered" || mode === "rearmed";
+        const missing = randomUUID();
+        const retry = {
+          decisionRetryAttempts: 2,
+          decisionRetryGaveUpAt:
+            mode === "exhausted" || mode === "rearmed" ? new Date(Date.now() - 1000) : null,
+          decisionRetryLastError: "decision_deferred",
+          decisionRetryNotBefore: new Date(Date.now() - 10000),
+          decisionRetryFirstFailedAt: new Date(Date.now() - 20000),
+        };
+        const failed = {
+          status: "settled" as const,
+          settledAt: new Date(),
+          decision: "refused" as const,
+          decisionReserved: false,
+          decisionDueAt: new Date(Date.now() - 10000),
+        };
+        await seed.db.transaction(async (tx) => {
+          await tx
+            .update(d)
+            .set({
+              ...failed,
+              decisionState: {
+                ...state,
+                phase: "failed",
+                drainedThrough: 1,
+                runtimeThrough: 1,
+                fallbackThrough: 1,
+                nextSequence: covered ? 11 : 12,
+                fallbackRootId: second.id,
+              },
+            })
+            .where(eq(d.id, root.id));
+          await tx
+            .update(d)
+            .set({
+              ...failed,
+              ...retry,
+              decisionGroupId: null,
+              decisionKey: root.decisionKey,
+              decisionGeneration: root.decisionGeneration + 1,
+              decisionState: {
+                ...state,
+                phase: "failed",
+                failure: "legacy_failure",
+                drainedThrough: 2,
+                runtimeThrough: 2,
+                fallbackThrough: 10,
+                nextSequence: 12,
+                fallbackRootId: missing,
+              },
+            })
+            .where(eq(d.id, second.id));
+        });
+        await expect(
+          left.db.transaction(async (tx) => {
+            await tx.execute(pairLegacyFallbacks);
+            throw new Error("abort pairing");
+          }),
+        ).rejects.toThrow("abort pairing");
+        expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
+        await left.db.execute(pairLegacyFallbacks);
+        await left.db.execute(pairLegacyFallbacks);
+        await left.end();
+        left = await env.session("legacy-cleanup");
+        f.restartIngress();
+        expect((await row(root.id)).decisionState).toMatchObject({
+          fallbackRootId: second.id,
+          fallbackGeneration: root.decisionGeneration + 1,
+        });
+        expect(await row(second.id)).toMatchObject({
+          ...retry,
+          decisionState: { fallbackParent: { id: root.id }, missingFallback: missing },
+        });
+        const remove = async (id: string) => {
+          const anchor = await row(id);
+          if (id === second.id) {
+            const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
+            await seed.query(
+              "UPDATE integration_inbox SET created_at=now()-interval '25 hours' WHERE id=$1",
+              [anchor.inboxId],
+            );
+            await runTasklessExpiry(left.db, { now: new Date(), tables: ["integration_inbox"] });
+            expect(await seed.db.select({ id: d.id }).from(d).where(eq(d.id, id))).toHaveLength(0);
+            return;
+          }
+          await left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, [anchor]);
+            await tx.delete(d).where(eq(d.id, id));
+          });
+        };
+        const poll = async () =>
+          (await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db))).filter(
+            (r) => r.id === root.id || r.id === second.id,
+          );
+        if (mode === "parent") {
+          await remove(root.id);
+          expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
+        }
+        if (mode === "rearmed") {
+          await seed.db
+            .update(d)
+            .set({
+              status: "pending",
+              decision: null,
+              settledAt: null,
+              inputRearmedAt: new Date(),
+              dueAt: new Date(),
+            })
+            .where(eq(d.id, second.id));
+          expect((await poll()).map((r) => r.id)).toContain(root.id);
+          expect(await row(second.id)).toMatchObject({
+            status: "settled",
+            decision: "refused",
+            reason: "decision_retry_exhausted",
+            inputRearmedAt: null,
+            decisionReserved: false,
+            decisionDueAt: null,
+            decisionState: { missingFallback: missing, drainedThrough: 2, fallbackThrough: 10 },
+          });
+          expect(await row(root.id)).toMatchObject({
+            decisionState: { fallbackThrough: 10 },
+            decisionDueAt: null,
+          });
+        } else {
+          const claims = await poll();
+          if (mode === "exhausted") expect(claims).toHaveLength(0);
+          else expect(claims.map((r) => r.id)).toContain(second.id);
+          expect(await row(second.id)).toMatchObject({
+            ...retry,
+            decisionDueAt: null,
+            decisionClaimToken: null,
+            decisionState: { missingFallback: missing, failure: "legacy_failure" },
+          });
+        }
+        expect(await poll()).toHaveLength(0);
+        await remove(second.id);
+        if (mode !== "parent") {
+          await poll();
+          const parent = await row(root.id);
+          expect(parent.decisionState?.fallbackThrough).toBe(10);
+          expect(parent.decisionState?.missingFallback).toBe(covered ? undefined : missing);
+          expect(parent.decisionDueAt).toBeNull();
+          await remove(root.id);
+        }
+        expect(await poll()).toHaveLength(0);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it("settles a pre-upgrade rearm and parks the incomplete ancestor behind its proven prefix", async () => {
+    const f = await fixture(true, { preStart: true });
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, taskId } = await selectedExisting(f);
+      const parent = await row(first.id);
+      const state = parent.decisionState;
+      if (!state) throw new Error("Missing activated group");
+      const missing = randomUUID();
+      const due = new Date(Date.now() - 10_000);
+      await seed.db.transaction(async (tx) => {
+        await tx
+          .update(taskInputMailbox)
+          .set({ drainedAt: new Date(), dueAt: null })
+          .where(eq(taskInputMailbox.deliveryId, first.id));
+        const failed = {
+          ...state,
+          phase: "failed" as const,
+          nextSequence: 12,
+          drainedThrough: 1,
+          runtimeThrough: 1,
+          fallbackThrough: 1,
+        };
+        await tx
+          .update(d)
+          .set({
+            decisionState: { ...failed, fallbackRootId: second.id },
+            decisionDueAt: due,
+          })
+          .where(eq(d.id, first.id));
+        await tx
+          .update(d)
+          .set({
+            decisionGroupId: null,
+            decisionGeneration: parent.decisionGeneration + 1,
+            decisionState: {
+              ...failed,
+              drainedThrough: 2,
+              fallbackThrough: 10,
+              fallbackRootId: missing,
+            },
+            decisionDueAt: due,
+          })
+          .where(eq(d.id, second.id));
+      });
+      const { rearmIntegrationInputsOnTerminal } =
+        await import("@/server/integrations/routing/claim-lifecycle");
+      await left.db.transaction(async (tx) => {
+        await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+        await rearmIntegrationInputsOnTerminal(tx, taskId);
+      });
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      await left.db.execute(pairLegacyFallbacks);
+      await left.db.execute(pairLegacyFallbacks);
+      await left.end();
+      left = await env.session("legacy-rearm");
+      f.restartIngress();
+      const parked = {
+        decisionDueAt: null,
+        decisionState: {
+          fallbackRootId: second.id,
+          fallbackGeneration: parent.decisionGeneration + 1,
+          missingFallback: missing,
+          fallbackThrough: 10,
+        },
+      };
+      expect(await row(second.id)).toMatchObject({
+        decisionDueAt: due,
+        status: "pending",
+        taskId,
+        decisionState: { fallbackParent: { id: first.id }, missingFallback: missing },
+      });
+      const poll = async () =>
+        (
+          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 5000),
+          })
+        )
+          .map((r) => r.id)
+          .filter((id) => id === first.id || id === second.id);
+      expect(await row(first.id)).toMatchObject(parked);
+      expect(await poll()).toEqual([second.id]);
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      await processIntegrationDelivery(left.db, second.id);
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "followup",
+        inputRearmedAt: null,
+        taskId,
+      });
+      expect(await poll()).toEqual([second.id]);
+      expect(await row(first.id)).toMatchObject(parked);
+      expect((await row(second.id)).decisionDueAt).toBeNull();
+      expect(await poll()).toEqual([]);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it("keeps a fresh chooser reserved while exhausting the oldest of two legacy rearms", async () => {
+    const f = await fixture(true, { preStart: true });
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, root } = await readyGroup(f);
+      await f.press(left.db, await f.token("existing"));
+      await f.outboxPass();
+      await processDecisionGroup(left.db, root.id);
+      const old = await row(first.id);
+      const taskId = old.taskId;
+      if (!old.decisionState || !taskId) throw new Error("Missing activated group");
+      expect(old.decisionReserved).toBe(false);
+      const missing = randomUUID();
+      await seed.db
+        .update(d)
+        .set({
+          decisionRetryAttempts: 2,
+          decisionRetryGaveUpAt: new Date(),
+          decisionDueAt: null,
+          decisionState: {
+            ...old.decisionState,
+            phase: "failed",
+            nextSequence: 12,
+            fallbackRootId: missing,
+            fallbackThrough: 10,
+          },
+        })
+        .where(eq(d.id, first.id));
+      await left.db.execute(pairLegacyFallbacks);
+      expect((await row(first.id)).decisionState?.missingFallback).toBe(missing);
+      await f.expireBurst();
+      const fresh = await f.send("New chooser after the old holder expires");
+      expect(await f.root()).toMatchObject({ id: fresh.id, decisionKey: old.decisionKey });
+      const { rearmIntegrationInputsOnTerminal } =
+        await import("@/server/integrations/routing/claim-lifecycle");
+      await left.db.transaction(async (tx) => {
+        await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+        await rearmIntegrationInputsOnTerminal(tx, taskId);
+      });
+      for (const id of [first.id, second.id]) expect((await row(id)).inputRearmedAt).not.toBeNull();
+      const claims = await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db));
+      expect(claims.map((r) => r.id)).toContain(first.id);
+      expect(await row(first.id)).toMatchObject({
+        status: "settled",
+        decision: "refused",
+        reason: "decision_retry_exhausted",
+        inputRearmedAt: null,
+        decisionReserved: false,
+        decisionRetryGaveUpAt: null,
+        decisionState: { missingFallback: missing, fallbackThrough: 10 },
+      });
+      expect((await row(first.id)).decisionDueAt).not.toBeNull();
+      expect(await row(second.id)).toMatchObject({
+        status: "pending",
+        taskId,
+        decisionGroupId: first.id,
+      });
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      expect(await f.root()).toMatchObject({ id: fresh.id, decisionState: { phase: "awaiting" } });
+      await processIntegrationDelivery(left.db, second.id);
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "followup",
+        taskId,
+      });
+      expect((await f.root()).id).toBe(fresh.id);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  async function promotedChooser(f: Awaited<ReturnType<typeof fixture>>) {
+    const { root, second } = await readyGroup(f);
+    const third = await f.send("Last original member");
+    await f.outboxPass();
+    await left.db.transaction(async (tx) => {
+      await preserveDecisionSurvivors(tx, [root]);
+      await tx.delete(integrationInboxDeliveries).where(eq(integrationInboxDeliveries.id, root.id));
+    });
+    await processDecisionGroup(left.db, second.id);
+    const live = await row(second.id);
+    if (!live.decisionExpiresAt || !live.decisionState?.replacementCutoff)
+      throw new Error("Missing cutoff");
+    const expire = await replacementClock(live.decisionExpiresAt);
+    await seed.query("SET search_path TO dm_cutoff,public,pg_catalog");
+    return {
+      head: second.id,
+      message: second.message,
+      tail: third.id,
+      cutoff: live.decisionExpiresAt,
+      expire,
+    };
+  }
+
+  async function clearClock() {
+    await left.query("RESET search_path");
+    await seed.query("RESET search_path");
+    await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+  }
+
+  it.each(["post", "update", "reconcile"])(
+    "closes a replacement at physical %s after the delivery lock",
+    async (mode) => {
+      const f = await fixture();
+      const chooser = await import("@/server/integrations/slack/dm-chooser");
+      const candidates = chooser.slackDmCandidates;
+      const spy = vi.spyOn(chooser, "slackDmCandidates");
+      try {
+        const { head, cutoff } = await promotedChooser(f);
+        if (mode !== "post") {
+          expect(await f.token("new", head)).toContain("unc.dm.v1.");
+          await f.send("Trigger replacement update");
+        }
+        const [op] = await seed.query<{ id: string }>(
+          `UPDATE integration_outbox SET attempts=7,
+        status=CASE WHEN $2 THEN 'unconfirmed' ELSE 'pending' END,
+        reconcile_due_at=CASE WHEN $2 THEN now() END
+        WHERE delivery_id=$1 AND status='pending' AND idempotency_key LIKE 'dm-chooser:%' RETURNING id`,
+          [head, mode === "reconcile"],
+        );
+        if (!op) throw new Error("No replacement write");
+        const before = f.client.calls.length;
+        await keeper.query("BEGIN");
+        spy.mockImplementationOnce(async (...args) => {
+          const result = await candidates(...args);
+          await keeper.query("SELECT FROM integration_inbox_deliveries WHERE id=$1 FOR UPDATE", [
+            head,
+          ]);
+          return result;
+        });
+        const operation = mode === "reconcile" ? f.reconcilePass() : f.outboxPass();
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(seed, { operation })).toContain(keeper.pid);
+          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+        } finally {
+          await keeper.query("COMMIT");
+          await operation;
+        }
+        const writes = f.client.calls
+          .slice(before)
+          .filter((c) => c.method === (mode === "post" ? "chat.postMessage" : "chat.update"));
+        expect(writes).toHaveLength(1);
+        expect(JSON.stringify(writes)).toContain("chooser is closed");
+        expect(JSON.stringify(writes)).not.toContain("unc.dm.v1.");
+        expect(
+          await seed.query("SELECT status FROM integration_outbox WHERE id=$1", [op.id]),
+        ).toEqual([{ status: "sent" }]);
+      } finally {
+        spy.mockRestore();
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
+
+  it.each(["ordinary", "exhausted", "outstanding", "unconfirmed"])(
+    "orders replacement expiry after a failed refresh (%s)",
+    async (mode) => {
+      const f = await fixture();
+      try {
+        const { head, expire, cutoff } = await promotedChooser(f);
+        const confirmed = mode !== "unconfirmed";
+        if (confirmed) expect(await f.token("new", head)).toContain("unc.dm.v1.");
+        await f.send("Refresh replacement");
+        const [projection] = await seed.db
+          .select()
+          .from(slackDmChooserProjections)
+          .where(eq(slackDmChooserProjections.rootDeliveryId, head));
+        if (!projection?.lastOpId || projection.lastOpId === projection.createOpId)
+          throw new Error("Missing refresh");
+        const refresh = projection.lastOpId;
+        const status = (id: string) =>
+          seed.query("SELECT status FROM integration_outbox WHERE id=$1", [id]);
+        const job = createIntegrationOutboxDispatchJob(seed.db);
+        const held =
+          mode === "outstanding" ? await job.claim(seed.db, { limit: 32, now: cutoff }) : [];
+        if (confirmed) {
+          expect(projection.createTs).toBeTruthy();
+          f.rejectNextRefresh();
+          if (mode === "outstanding") expect(held.map((op) => op.id)).toContain(refresh);
+          else {
+            await f.outboxPass();
+            expect(await status(refresh)).toEqual([{ status: "failed" }]);
+          }
+        } else {
+          expect(projection.createTs).toBeNull();
+          await seed.query(
+            "UPDATE integration_outbox SET status='unconfirmed',due_at=null WHERE id=$1",
+            [projection.createOpId],
+          );
+          await seed.query(
+            "UPDATE integration_outbox SET status='failed',due_at=null WHERE id=$1",
+            [refresh],
+          );
+        }
+        if (mode === "exhausted")
+          await seed.query(
+            "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
+            [head],
+          );
+        await expire();
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), { now: cutoff });
+        const [close] = await seed.query<{ id: string }>(
+          "SELECT id FROM integration_outbox WHERE delivery_id=$1 AND depends_on_op_id=$2 AND op='update'",
+          [head, refresh],
+        );
+        if (!close) throw new Error("Missing expiry update");
+        const writes = () =>
+          f.client.calls.filter(
+            (call) =>
+              call.method.startsWith("chat.") &&
+              isJsonObject(call.args) &&
+              call.args.channel === f.channel,
+          );
+        if (mode === "outstanding") {
+          const before = writes().length;
+          await f.outboxPass();
+          expect(writes()).toHaveLength(before);
+          expect(await status(close.id)).toEqual([{ status: "pending" }]);
+          for (const op of held) await job.complete(op, await job.run(op));
+          expect(await status(refresh)).toEqual([{ status: "failed" }]);
+        }
+        await left.end();
+        left = await env.session("refresh-restart");
+        const before = writes().length;
+        const drain = () =>
+          runSlackCoreJobPass(left.db, createIntegrationOutboxDispatchJob(left.db), {
+            now: new Date(cutoff.getTime() + 120_000),
+          });
+        await drain();
+        expect(await status(close.id)).toEqual([{ status: confirmed ? "sent" : "failed" }]);
+        expect((await drain()).filter((op) => op.deliveryId === head)).toEqual([]);
+        const terminal = writes().slice(before);
+        expect(terminal).toHaveLength(confirmed ? 1 : 0);
+        if (confirmed)
+          expect(terminal[0]).toMatchObject({
+            method: "chat.update",
+            args: {
+              ts: projection.createTs,
+              channel: projection.channelId,
+              metadata: { event_payload: { marker: projection.createMarker } },
+              blocks: [],
+              text: "This chooser is closed. Send a new message to start again.",
+            },
+          });
+      } finally {
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
+  it.each(["ordinary", "ordinary deleted", "exhausted", "exhausted deleted", "early"])(
+    "closes the posted replacement and expires only survivors (%s)",
+    async (mode) => {
+      const f = await fixture();
+      try {
+        const { head, message, tail, cutoff, expire } = await promotedChooser(f);
+        expect(await f.token("new", head)).toContain("unc.dm.v1.");
+        const deleted = mode.endsWith("deleted");
+        const withdrawal = { decision: "ignored", reason: "deleted_before_decision" };
+        const receipt = async () =>
+          seed.query("select decision,reason from integration_receipts where id=$1", [
+            (await row(head)).receiptId,
+          ]);
+        if (deleted) {
+          const mutation = await f.admit("", { subject: message, remove: true });
+          await processIntegrationDelivery(left.db, mutation.id);
+          expect(await row(head)).toMatchObject({ ...withdrawal, status: "awaiting_decision" });
+          expect(await receipt()).toEqual([withdrawal]);
+          await f.outboxPass();
+        }
+        const before = f.client.calls.length;
+        if (!mode.startsWith("ordinary"))
+          await seed.query(
+            "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
+            [head],
+          );
+        const poll = (now: Date) =>
+          runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), { now });
+        if (mode === "early") {
+          expect((await poll(new Date(cutoff.getTime() - 1))).map((r) => r.id)).toContain(head);
+          expect(await row(head)).toMatchObject({
+            status: "settled",
+            decisionReserved: true,
+            decisionDueAt: cutoff,
+            decisionRetryNotBefore: null,
+            decisionRetryAttempts: 0,
+            decisionClaimToken: null,
+          });
+          expect((await row(tail)).status).toBe("awaiting_decision");
+        }
+        await expire();
+        await left.end();
+        left = await env.session("replacement-expiry-restart");
+        await left.query("SET search_path TO dm_cutoff,public,pg_catalog");
+        await poll(cutoff);
+        expect(await row(head)).toMatchObject({
+          decisionReserved: false,
+          decisionDueAt: null,
+          decisionClaimToken: null,
+          status: "settled",
+          ...(deleted
+            ? withdrawal
+            : { reason: mode === "early" ? "decision_retry_exhausted" : "decision_expired" }),
+        });
+        expect(await row(tail)).toMatchObject({
+          status: "settled",
+          decision: "refused",
+          reason: "decision_expired",
+        });
+        if (deleted) expect(await receipt()).toEqual([withdrawal]);
+        for (let i = 0; i < 3; i++) await f.outboxPass();
+        const updates = f.client.calls.slice(before).filter((c) => c.method === "chat.update");
+        expect(JSON.stringify(updates)).toContain("chooser is closed");
+        expect(JSON.stringify(updates)).not.toContain("unc.dm.v1.");
+        const fresh = await f.send("Independent fresh arrival");
+        expect((await f.root()).id).toBe(fresh.id);
+        await poll(cutoff);
+        expect((await row(tail)).reason).toBe("decision_expired");
+      } finally {
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
+  async function replacementClock(cutoff: Date) {
+    await left.query(`
+      CREATE SCHEMA dm_cutoff;
+      CREATE SEQUENCE dm_cutoff.ms;
+      CREATE FUNCTION dm_cutoff.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
+        $$ SELECT to_timestamp(last_value/1000.0) FROM dm_cutoff.ms $$;
+      SET search_path TO dm_cutoff,public,pg_catalog;
+    `);
+    await seed.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime() - 1]);
+    return async () => {
+      await seed.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+      expect(
+        await seed.query("SELECT dm_cutoff.clock_timestamp()=$1::timestamptz as exact", [
+          cutoff.toISOString(),
+        ]),
+      ).toEqual([{ exact: true }]);
+    };
+  }
+
+  it.each(["render", "press"])(
+    "closes a replacement during blocked %s at the exact deadline",
+    async (mode) => {
+      const f = await fixture();
+      const chooser = await import("@/server/integrations/slack/dm-chooser");
+      const candidates = chooser.slackDmCandidates;
+      const spy = vi.spyOn(chooser, "slackDmCandidates");
+      try {
+        const { root, second } = await readyGroup(f);
+        await f.outboxPass();
+        await left.db.transaction(async (tx) => {
+          await preserveDecisionSurvivors(tx, [root]);
+          await tx
+            .delete(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, root.id));
+        });
+        await processDecisionGroup(left.db, second.id);
+        const cutoff = (await row(second.id)).decisionExpiresAt;
+        if (!cutoff) throw new Error("Missing replacement deadline");
+        const token = mode === "press" ? await f.token("new", second.id) : null;
+        await replacementClock(cutoff);
+        await seed.query("SET search_path TO dm_cutoff,public,pg_catalog");
+        const before = f.client.calls.length;
+        const key = requiredKey(await row(second.id));
+        if (token)
+          await keeper.query("SELECT pg_advisory_lock(hashtextextended($1,1145524816))", [key]);
+        else {
+          await keeper.query("SELECT pg_advisory_lock(68126)");
+          spy.mockImplementationOnce(async (...args) => {
+            const result = await candidates(...args);
+            await args[0].execute(sql`SELECT pg_advisory_xact_lock(68126)`);
+            return result;
+          });
+        }
+        const operation = token ? f.press(left.db, token) : f.outboxPass();
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(token ? left : seed, { operation })).toContain(
+            keeper.pid,
+          );
+          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+        } finally {
+          await keeper.query("SELECT pg_advisory_unlock_all()");
+          await operation;
+        }
+        expect(await row(second.id)).toMatchObject({
+          decisionState: { phase: "awaiting", outcome: null },
+          decisionExpiresAt: cutoff,
+        });
+        const sent = JSON.stringify(f.client.calls.slice(before));
+        expect(sent).not.toContain("unc.dm.v1.");
+        if (!token) expect(sent).toContain("chooser is closed");
+      } finally {
+        spy.mockRestore();
+        await left.query("RESET search_path");
+        await seed.query("RESET search_path");
+        await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+        f.dispose();
+      }
+    },
+  );
+
+  for (const automatic of [true, false]) {
+    it.each(["timely", "equal", "past"] as const)(
+      "reserved replan " + (automatic ? "automatic" : "chooser") + " at %s cutoff",
+      async (timing) => {
+        const f = await fixture();
+        const d = integrationInboxDeliveries;
+        const mutations = await import("@/server/integrations/routing/mutations");
+        const original = mutations.lockOriginalDestination;
+        const lock = vi.spyOn(mutations, "lockOriginalDestination");
+        try {
+          const { root, second } = await readyGroup(f);
+          if (automatic) {
+            await selectWithoutActivation(f, root.id, "existing");
+            const outcome = (await row(root.id)).decisionState?.outcome;
+            if (outcome?.kind !== "existing") throw new Error("Missing existing choice");
+            await right.db.transaction((tx) =>
+              closeTaskChannel(tx, outcome.channelId, "channel_archived"),
+            );
+          }
+          await left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, [root]);
+            await tx.delete(d).where(eq(d.id, root.id));
+          });
+          const open = await f.root();
+          const cutoff = open.decisionExpiresAt;
+          if (!cutoff || !open.decisionState) throw new Error("Missing cutoff");
+          const expire = await replacementClock(cutoff);
+          await right.query("SET search_path TO dm_cutoff,public,pg_catalog");
+          const intake = await f.admit("Next conversation while replanning");
+          const receipt = (await row(intake.id)).receiptId;
+          expect(receipt).toBeTruthy();
+          const state = open.decisionState;
+          if (timing === "past")
+            await seed.db
+              .update(d)
+              .set({ decisionState: { ...state, policy: { ...state.policy, maxMessages: 1 } } })
+              .where(eq(d.id, second.id));
+          lock.mockImplementation(async (tx, input) => {
+            if (input.stage === "decision_fallback")
+              await tx.execute(sql`SELECT pg_advisory_xact_lock(68125)`);
+            return original(tx, input);
+          });
+          await keeper.query("SELECT pg_advisory_lock(68125)");
+          const replan = processDecisionGroup(left.db, second.id);
+          void Promise.allSettled([replan]);
+          try {
+            expect(await env.waitUntilBlocked(left, { operation: replan })).toContain(keeper.pid);
+            if (timing !== "timely") {
+              await expire();
+              if (timing === "past") await seed.query("SELECT nextval('dm_cutoff.ms')");
+              await processIntegrationDelivery(right.db, intake.id);
+              expect(await row(intake.id)).toMatchObject({
+                status: "pending",
+                decisionSequence: null,
+                taskId: null,
+                receiptId: receipt,
+              });
+              expect(await f.root()).toMatchObject({
+                decisionState: {
+                  phase: "failed",
+                  nextSequence: state.nextSequence,
+                  drainedThrough: state.drainedThrough,
+                },
+                decisionExpiresAt: cutoff,
+              });
+            }
+          } finally {
+            await keeper.query("SELECT pg_advisory_unlock(68125)");
+            await replan;
+          }
+          if (timing === "timely") {
+            if (!automatic) {
+              expect((await f.root()).decisionState?.phase).toBe("awaiting");
+              await selectWithoutActivation(f, second.id, "new");
+            }
+            expect((await row(second.id)).decisionState).toMatchObject({
+              phase: "selected",
+              outcome: { kind: "new" },
+            });
+            return;
+          }
+          expect(await row(second.id)).toMatchObject({
+            decision: "refused",
+            reason: "decision_expired",
+            decisionReserved: false,
+            decisionState: { outcome: null },
+          });
+          expect(
+            await seed.db
+              .select()
+              .from(slackDmChooserProjections)
+              .where(eq(slackDmChooserProjections.rootDeliveryId, second.id)),
+          ).toHaveLength(0);
+          await left.query("RESET search_path");
+          await f.inboxPass(new Date(Date.now() + 60000));
+          if ((await row(intake.id)).decisionState?.phase === "awaiting")
+            await selectWithoutActivation(f, intake.id, "new");
+          for (let i = 0; i < 3; i++) {
+            await f.outboxPass();
+            await processDecisionGroup(left.db, intake.id);
+          }
+          const sent = await row(intake.id);
+          expect(sent).toMatchObject({
+            decision: "created",
+            receiptId: receipt,
+            decisionSequence: 1,
+          });
+          await processIntegrationDelivery(left.db, intake.id);
+          expect((await row(intake.id)).taskId).toBe(sent.taskId);
+          expect(await f.createdTasks()).toHaveLength(2);
+        } finally {
+          lock.mockRestore();
+          await left.query("RESET search_path");
+          await right.query("RESET search_path");
+          await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+          f.dispose();
+        }
+      },
+    );
+  }
+
+  it("expires a promoted replan waiting at the group gate across its original cutoff", async () => {
+    const f = await fixture();
+    const d = integrationInboxDeliveries;
+    const release = barrier(),
+      held = barrier();
+    let holder: Promise<void> | undefined;
+    try {
+      const { root, second } = await readyGroup(f);
+      await left.db.transaction(async (tx) => {
+        await preserveDecisionSurvivors(tx, [root]);
+        await tx.delete(d).where(eq(d.id, root.id));
+      });
+      const open = await f.root();
+      if (!open.decisionExpiresAt) throw new Error("Missing cutoff");
+      const expire = await replacementClock(open.decisionExpiresAt);
+      holder = keeper.db.transaction(async (tx) => {
+        await lockDecisionGroup(tx, requiredKey(open));
+        held.release();
+        await release.wait;
+      });
+      await held.wait;
+      const replan = processDecisionGroup(left.db, second.id);
+      void Promise.allSettled([replan]);
+      try {
+        expect(await env.waitUntilBlocked(left, { operation: replan })).toContain(keeper.pid);
+        await expire();
+      } finally {
+        release.release();
+        await replan;
+      }
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "refused",
+        reason: "decision_expired",
+        decisionReserved: false,
+        decisionState: { outcome: null },
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(slackDmChooserProjections)
+          .where(eq(slackDmChooserProjections.rootDeliveryId, second.id)),
+      ).toHaveLength(0);
+      expect(await f.createdTasks()).toHaveLength(1);
+    } finally {
+      release.release();
+      await holder;
+      await left.query("RESET search_path");
+      await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+      f.dispose();
+    }
+  });
+
+  it.each(["join", "overflow"] as const)(
+    "rolls back a replacement %s crossing its original cutoff and routes the intake once",
+    async (mode) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, second } = await readyGroup(f);
+        await left.db.transaction(async (tx) => {
+          await preserveDecisionSurvivors(tx, [root]);
+          await tx.delete(d).where(eq(d.id, root.id));
+        });
+        await processDecisionGroup(left.db, second.id);
+        const token = await f.token("new");
+        const joined = await f.send("Before the inherited cutoff");
+        const open = await f.root();
+        const cutoff = open.decisionExpiresAt;
+        if (!cutoff || !open.decisionState) throw new Error("Missing open chooser");
+        expect(cutoff).toEqual(root.decisionExpiresAt);
+        expect(open.decisionDueAt).toEqual(cutoff);
+        expect((await row(joined.id)).decisionExpiresAt).toEqual(cutoff);
+        if (mode === "overflow")
+          await seed.db
+            .update(d)
+            .set({
+              decisionState: {
+                ...open.decisionState,
+                policy: { ...open.decisionState.policy, maxMessages: 2 },
+              },
+            })
+            .where(eq(d.id, open.id));
+        const intake = await f.admit("New conversation at cutoff");
+        const receipt = (await row(intake.id)).receiptId;
+        if (!receipt) throw new Error("Missing intake receipt");
+        const expire = await replacementClock(cutoff);
+        const gate = await installTriggerGate(
+          keeper,
+          mode === "overflow" ? "integration_receipts" : "integration_inbox_deliveries",
+          "UPDATE",
+          mode === "overflow"
+            ? `NEW.id='${receipt}' AND NEW.reason='decision_capacity_exceeded'`
+            : `NEW.id='${intake.id}' AND NEW.decision_sequence IS NOT NULL`,
+        );
+        await gate.close();
+        const operation = processIntegrationDelivery(left.db, intake.id);
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(left, { operation })).toContain(keeper.pid);
+          await expire();
+        } finally {
+          await gate.open();
+          await operation;
+          await gate.drop();
+        }
+        expect(await row(intake.id)).toMatchObject({
+          status: "pending",
+          decisionSequence: null,
+          taskId: null,
+          receiptId: receipt,
+        });
+        expect((await f.root()).decisionState?.nextSequence).toBe(open.decisionState.nextSequence);
+        await f.press(left.db, token);
+        expect((await f.root()).decisionState?.outcome).toBeNull();
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+          now: new Date(cutoff.getTime() + 1),
+        });
+        expect(await row(second.id)).toMatchObject({
+          decision: "refused",
+          reason: "decision_expired",
+          decisionReserved: false,
+        });
+        await left.query("RESET search_path");
+        await f.inboxPass(new Date(Date.now() + 60_000));
+        expect((await f.root()).id).toBe(intake.id);
+        const fresh = (await f.root()).id;
+        await selectWithoutActivation(f, fresh, "new");
+        for (let pass = 0; pass < 3; pass++) {
+          await f.outboxPass();
+          await processDecisionGroup(left.db, fresh);
+        }
+        const sent = await row(intake.id);
+        expect(sent).toMatchObject({
+          decision: "created",
+          receiptId: receipt,
+          decisionSequence: 1,
+        });
+        await processIntegrationDelivery(left.db, intake.id);
+        expect((await row(intake.id)).taskId).toBe(sent.taskId);
+        expect(await f.createdTasks()).toHaveLength(2);
+      } finally {
+        await left.query("RESET search_path");
+        await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+        f.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "terminal active burst failure transfers the fresh suffix after holder retirement (competing chooser: %s)",
+    async (competing) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const first = await f.send("Active burst");
+        const root = await row(first.id);
+        expect(root).toMatchObject({ decisionReserved: false, decisionState: { phase: "active" } });
+        const taskId = requiredId((await f.createdTasks())[0]);
+        await seed.db
+          .update(d)
+          .set({
+            decisionClaimToken: randomUUID(),
+            decisionClaimUntil: new Date(Date.now() + 60000),
+          })
+          .where(eq(d.id, first.id));
+        const failed = await f.send("First followup before holder retirement");
+        const next = await f.send("Fresh suffix before holder retirement");
+        for (const id of [failed.id, next.id])
+          expect(await row(id)).toMatchObject({
+            decisionGroupId: first.id,
+            status: "awaiting_decision",
+            taskId: null,
+          });
+        await retireBurst(taskId, "claim-retired");
+        const other = competing ? await f.send("Separate fresh chooser") : null;
+        if (other) expect((await f.root()).id).toBe(other.id);
+        await f.outboxPass();
+        await seed.db
+          .update(d)
+          .set({ decisionClaimToken: null, decisionClaimUntil: null })
+          .where(eq(d.id, first.id));
+        const poll = async () =>
+          runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 5000),
+          });
+        await poll();
+        expect(await row(failed.id)).toMatchObject({
+          decision: "refused",
+          reason: "burst_expired",
+        });
+        expect(await row(next.id)).toMatchObject({ status: "awaiting_decision", taskId: null });
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: !competing,
+          decisionState: { phase: "failed" },
+        });
+        if (other) {
+          await poll();
+          expect((await f.root()).id).toBe(other.id);
+          expect((await row(first.id)).decisionRetryAttempts).toBe(0);
+          await f.press(left.db, await f.token("existing", other.id));
+          await f.outboxPass();
+          await processDecisionGroup(left.db, other.id);
+          expect((await row(other.id)).decisionReserved).toBe(false);
+          await poll();
+        }
+        await poll();
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionRetryLastError: null,
+          decisionState: { fallbackRootId: next.id },
+        });
+        expect(await f.root()).toMatchObject({
+          id: next.id,
+          decisionGroupId: null,
+          decisionKey: root.decisionKey,
+          decisionSequence: 3,
+        });
       } finally {
         f.dispose();
       }

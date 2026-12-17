@@ -101,6 +101,13 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     const db = drizzle({ client, relations: appRelations });
     await migrate(db, { migrationsFolder });
     if (!options.migrationsFolder) {
+      const isolated = await client.query<{ total: string }>(
+        "SELECT count(*) AS total FROM integration_inbox_deliveries WHERE decision_state ? 'missingFallback'",
+      );
+      if (Number(isolated.rows[0]?.total))
+        console.warn(
+          `[git-upgrade] Incomplete routing fallback evidence: ${isolated.rows[0]?.total} isolated waits`,
+        );
       const { migrateStoppedGit } = await import("../src/server/git/upgrade-convert");
       try {
         const receipt = await db.transaction(async (tx) => {

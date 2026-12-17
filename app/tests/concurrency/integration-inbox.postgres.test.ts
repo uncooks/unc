@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { attachTestRemote, repositoryPreflight } from "../helpers/postgres-task-state";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -200,6 +201,68 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   let keeper: PostgresSession;
   const firstQueries: string[] = [];
   const secondQueries: string[] = [];
+
+  it("pairs exact legacy fallback edges and isolates only unproved waits on matched upgrade", async () => {
+    const migrate = sql.raw(
+      readFileSync(
+        new URL(
+          "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    await seed.db.transaction(async (tx) => {
+      await tx.execute(sql`CREATE TEMP TABLE integration_inbox_deliveries
+        (LIKE integration_inbox_deliveries INCLUDING DEFAULTS) ON COMMIT DROP`);
+      await tx.execute(sql`INSERT INTO integration_inbox_deliveries
+        (id, inbox_id, account_id, decision_key, decision_generation, decision_state,
+         decision_due_at, status, decision_retry_attempts)
+        SELECT md5(n::text)::uuid, gen_random_uuid(), 'account','conversation', n,
+          jsonb_build_object('phase','failed','fallbackRootId',md5((n+1)::text)::uuid,
+            'fallbackThrough', case when n=5 then 10 else 1 end,
+            'drainedThrough',1,'nextSequence',11,'expiredSequences',jsonb_build_array(2)),
+          now(), 'settled', case when n=3 then 1 else 0 end
+        FROM unnest(array[1,2,3,5]) n`);
+      const snapshot = () =>
+        tx.execute(sql`SELECT decision_state AS state, decision_due_at IS NULL AS quiet
+        FROM integration_inbox_deliveries ORDER BY decision_generation`);
+      await expect(
+        tx.transaction(async (nested) => {
+          await nested.execute(migrate);
+          throw new Error("interrupt");
+        }),
+      ).rejects.toThrow("interrupt");
+      expect((await snapshot()).rows[0]).toMatchObject({ quiet: false });
+      await tx.execute(migrate);
+      const rows = (await snapshot()).rows;
+      expect(rows).toMatchObject([
+        {
+          quiet: true,
+          state: { fallbackGeneration: 2, missingFallback: "a87ff679-a2f3-e71d-9181-a67b7542122c" },
+        },
+        {
+          quiet: true,
+          state: {
+            fallbackGeneration: 3,
+            fallbackParent: { generation: 1, boundary: 11 },
+            expiredSequences: [2],
+          },
+        },
+        {
+          quiet: false,
+          state: {
+            fallbackParent: { generation: 2 },
+            missingFallback: "a87ff679-a2f3-e71d-9181-a67b7542122c",
+          },
+        },
+        { quiet: true, state: { fallbackThrough: 10 } },
+      ]);
+      expect(rows[3]?.state).not.toHaveProperty("missingFallback");
+      await tx.execute(migrate);
+      expect((await snapshot()).rows).toEqual(rows);
+    });
+  });
 
   beforeAll(async () => {
     registerFixtureProvider();
@@ -9033,6 +9096,123 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         ),
       );
   }
+
+  it("wraps behind displaced keys under sustained prefix and tail arrivals after finite overload", async () => {
+    const { sweepExhaustion } = await import("@/server/integrations/routing/exhaustion");
+    const { taskId } = await reviewFixture("collab");
+    const initial = Array.from({ length: 80 }, (_, i) => 1000 + 2 * i);
+    const pending = new Set(initial);
+    const busy = initial.slice(16, 33);
+    const retained = busy[0],
+      overflow = busy.at(-1);
+    const unseen = 1039;
+    if (!retained || !overflow) throw new Error("Missing busy identities");
+    const disposed = new Map<number, number>();
+    let turn = 0;
+    const poll = async () => {
+      turn++;
+      const inspected: number[] = [];
+      await sweepExhaustion(first.db, {
+        name: "under-load",
+        size: 16,
+        lockMs: 100,
+        pages: [
+          (_db, limit, after) =>
+            Promise.resolve(
+              [...pending]
+                .filter((value) => value > Number(after?.id ?? 0))
+                .sort((a, b) => a - b)
+                .slice(0, limit)
+                .map((id) => ({ id: String(id) })),
+            ),
+        ],
+        settle: async (tx, id) => {
+          const value = Number(id);
+          inspected.push(value);
+          if (busy.includes(value)) {
+            await tx.execute(sql`SELECT id FROM tasks WHERE id=${taskId} FOR UPDATE NOWAIT`);
+          } else if (value !== unseen) return;
+          if (!pending.delete(value)) throw new Error("Duplicate settlement");
+          disposed.set(value, turn);
+        },
+      });
+      expect(inspected.length).toBeLessThanOrEqual(16);
+    };
+    await keeper.query("BEGIN");
+    try {
+      await keeper.query("SELECT FROM tasks WHERE id=$1 FOR UPDATE", [taskId]);
+      for (let i = 0; i < 3; i++) await poll();
+      expect(disposed.size).toBe(0);
+      // The forward cursor has passed the new key; the busy ring is full.
+      pending.add(unseen);
+      for (let n = 0; n < 64; n++) pending.add(n + 1);
+    } finally {
+      await keeper.query("ROLLBACK");
+    }
+    for (let i = 0; i < 30 && disposed.size < 18; i++) {
+      for (let n = 0; n < 3; n++) pending.add(100 + i * 3 + n);
+      for (let n = 0; n < 20; n++) pending.add(2000 + i * 20 + n);
+      await poll();
+    }
+    expect(disposed.get(retained)).toBeLessThanOrEqual(5);
+    expect(disposed.has(overflow)).toBe(true);
+    expect(disposed.has(unseen)).toBe(true);
+    expect(disposed.size).toBe(18);
+  });
+
+  it("retains sweep ownership through a detached precommit flush and retries its rolled-back victim", async () => {
+    const { sweepExhaustion } = await import("@/server/integrations/routing/exhaustion");
+    const { collectPrecommitPreparation } = await import("@/server/scheduler/dispatch-collection");
+    const { deliveryId } = await reviewFixture("collab");
+    const entered = barrier(),
+      release = barrier();
+    let attempts = 0;
+    const controller = new AbortController();
+    const poll = () =>
+      sweepExhaustion(first.db, {
+        name: "precommit-watchdog",
+        size: 16,
+        lockMs: 100,
+        signal: attempts === 0 ? controller.signal : undefined,
+        pages: [(_db, _limit, after) => Promise.resolve(after ? [] : [{ id: deliveryId }])],
+        settle: async (tx, id) => {
+          attempts++;
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({ retryLastError: "observed" })
+            .where(eq(integrationInboxDeliveries.id, id));
+          if (attempts === 1)
+            expect(
+              collectPrecommitPreparation(tx, "hold", async () => {
+                entered.release();
+                await release.wait;
+              }),
+            ).toBe(true);
+        },
+      });
+    const check = async () =>
+      (
+        await seed.db
+          .select({ error: integrationInboxDeliveries.retryLastError })
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, deliveryId))
+      )[0]?.error;
+    const running = poll();
+    try {
+      await Promise.race([entered.wait, running]);
+      expect(attempts).toBe(1);
+      controller.abort();
+      await poll();
+      expect(attempts).toBe(1);
+    } finally {
+      release.release();
+    }
+    await expect(running).rejects.toMatchObject({ name: "AbortError" });
+    expect(await check()).not.toBe("observed");
+    await poll();
+    expect(attempts).toBe(2);
+    expect(await check()).toBe("observed");
+  });
 
   it("an exhausted delivery with a busy recipient does not strand another sweep candidate", async () => {
     const held = await reviewFixture("collab");

@@ -126,6 +126,7 @@ import type { ScaffoldResult } from "./fixtures";
 import { seedAgentLifecycleProjection } from "./lifecycle";
 import { createPostgresTestEnv, instrumentPostgresPool, type PostgresTestEnv } from "./postgres";
 import { replicaTestNetwork } from "./replica";
+import { seedVerifiedGitAgents, FIXTURE_GIT_ROUTE } from "./verified-git-execution";
 import { createTestRuntime } from "./runtime-fixtures";
 import { formatTaskSessionClaimForTest } from "./session-claims";
 import { activeAgentsSignal, signalEnvelope, TEST_RUNTIME_INSTANCE_ID } from "./runtime-signal";
@@ -625,6 +626,8 @@ export interface McpToolResponse {
 }
 
 export interface SqlBudgetHarnessOptions {
+  /** Freeze the verified repository owner on the live task and its agents. */
+  verifiedGit?: boolean;
   label: string;
   /** Report line prefix (`<prefix> {row}`). */
   reportPrefix: string;
@@ -2286,10 +2289,11 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         }
         return;
       }
+      // Qualified Git cleanup keeps the tree until the separate removal command.
       if (
         peer.terminalStopOrder &&
         command.type === "StopAgent" &&
-        command.keepWorktree === false
+        command.reason === "task terminal"
       ) {
         const commandId = parsed.data.commandId;
         const record = (stage: string) => peer.terminalStopActions.push({ commandId, stage });
@@ -2455,6 +2459,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       ...(opts.liveWorker ? [must(scaffold.worker, "worker").id] : []),
       ...extra,
     ];
+    if (options.verifiedGit) await seedVerifiedGitAgents(db, scaffold, live, FIXTURE_GIT_ROUTE);
     for (const id of live) {
       await db
         .update(agents)

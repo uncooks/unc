@@ -1,3 +1,4 @@
+import { repositoryFactsSelection, projectHasRepositoryRows } from "./task-repository";
 import { withReadConnection } from "@/server/db/read-connection";
 import { resolveLinkedUserPushCredential } from "./linked-user";
 import { and, eq, sql } from "drizzle-orm";
@@ -293,15 +294,25 @@ async function issueSelected(
 export async function resolveOptionalGitCredential(
   db: AppDbOrTx,
   input: GitCredentialRequest,
+  refuseConvertedFetch?: () => never,
 ): Promise<ResolvedGitCredential | null> {
-  if (resolverForTests) return resolverForTests(db, input);
+  if (resolverForTests) {
+    if (refuseConvertedFetch && (await projectHasRepositoryRows(db, input.projectId)))
+      refuseConvertedFetch();
+    return resolverForTests(db, input);
+  }
   if (input.op === "fetch") {
     const prepared = await withReadConnection(db, async (reader) => {
       const [project] = await reader
-        .select(credentialProjectSelection())
+        .select({
+          ...credentialProjectSelection(),
+          ...(refuseConvertedFetch ? { hasRemotes: repositoryFactsSelection().hasRemotes } : {}),
+        })
         .from(projects)
         .where(eq(projects.id, input.projectId))
         .limit(1);
+      if (refuseConvertedFetch && (project?.upgradeHeld || project?.hasRemotes))
+        refuseConvertedFetch();
       if (project?.upgradeHeld) throw new RepoRequiredError(input.projectId);
       if (!project || !hasRepo(project))
         return { credential: await readProjectPat(reader, input.projectId, project) };
@@ -356,8 +367,9 @@ export async function resolveOptionalGitCredential(
 export async function resolveGitCredential(
   db: AppDbOrTx,
   input: GitCredentialRequest,
+  refuseConvertedFetch?: () => never,
 ): Promise<ResolvedGitCredential> {
-  const credential = await resolveOptionalGitCredential(db, input);
+  const credential = await resolveOptionalGitCredential(db, input, refuseConvertedFetch);
   if (credential) return credential;
   const [project] = await db
     .select({

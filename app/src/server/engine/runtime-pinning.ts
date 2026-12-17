@@ -712,6 +712,12 @@ export async function selectUnpinnedRuntimeCandidates(
           .orderBy(sharedFirstOrderSql("runtimes"), runtimes.id)
       ).filter(({ runtime }) => runtimeMatchesTaskOwner(runtime, createdBy));
   if (placementsById.length === 0) return [];
+  // Affinity can only reorder candidates, never admit an unreachable owner.
+  const only = placementsById[0];
+  if (only && placementsById.length === 1) {
+    opts.actorAdmission?.assertEligible(only.actorEligible === true);
+    return [only.runtime];
+  }
   const reachableById = placementsById.map(({ runtime }) => runtime);
   // Stable partition: every tier walk below inherits connected-before-asleep.
   const reachable = [
