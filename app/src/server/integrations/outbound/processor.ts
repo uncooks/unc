@@ -13,7 +13,10 @@ import { withDbRetry } from "@/server/db/retry";
 import { replyOwnersOpen, stagedOperation, outboundLaneSql } from "./forge-lane";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import { recordSlackDmChooserWitness } from "../slack/dm-chooser-witness";
+import {
+  canCloseAfterFailedSlackDmRefresh,
+  recordSlackDmChooserWitness,
+} from "../slack/dm-chooser-witness";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { outboxEnqueueObservationSql, outboxExternalSuppressedSql } from "./external-predicates";
 import {
@@ -958,9 +961,12 @@ async function prepareDispatch(
             .select()
             .from(integrationOutbox)
             .where(eq(integrationOutbox.id, op.dependsOnOpId));
+          const orderedAfterRefresh =
+            dependency?.status === "failed" &&
+            (await canCloseAfterFailedSlackDmRefresh(tx, op, dependency));
           if (
             !dependency ||
-            dependency.status === "failed" ||
+            (dependency.status === "failed" && !orderedAfterRefresh) ||
             dependency.resolution === "dismissed"
           ) {
             await tx
@@ -977,7 +983,7 @@ async function prepareDispatch(
             await recordBootstrapResultFailures(tx, op);
             return null;
           }
-          if (dependency.status !== "sent") {
+          if (dependency.status !== "sent" && !orderedAfterRefresh) {
             await defer(tx, op);
             return null;
           }

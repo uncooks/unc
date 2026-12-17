@@ -11,7 +11,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterAll, beforeAll, expect, it, vi } from "vitest";
-import { jsonStringField, type JsonObject } from "@/lib/json-value";
+import { isJsonObject, jsonStringField, type JsonObject } from "@/lib/json-value";
 import {
   members,
   users,
@@ -36,6 +36,7 @@ import {
   processDecisionGroup,
 } from "@/server/integrations/routing/decision-groups";
 import { lockDecisionGroup } from "@/server/integrations/routing/decision-lock";
+import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
 import { closeTaskChannel } from "@/server/integrations/outbound/channels";
 import { handleSlackInteractivityRequest } from "@/server/integrations/slack/ingress";
 import { parseSlackCapabilityValue } from "@/server/integrations/slack/press-normalize";
@@ -59,6 +60,7 @@ import {
   SLACK_CORE,
 } from "../helpers/slack-core";
 import { seedExternalIdentity } from "../helpers/slack";
+import { SlackApiError } from "@/server/integrations/slack/client";
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { OutboxError } from "@/server/integrations/outbound/errors";
@@ -109,9 +111,16 @@ describePostgres("core DM decision protocol", () => {
     const channel = `D${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const otherChannel = `${channel}B`;
     const messages: Record<string, JsonObject[]> = {};
+    let rejectRefresh = false;
     const f = await createSlackCoreHarness(seed.db, {
       mapped,
       fake: {
+        async onUpdate(args) {
+          if (rejectRefresh && isJsonObject(args) && args.channel === channel) {
+            rejectRefresh = false;
+            throw new SlackApiError("chat.update", "invalid_blocks");
+          }
+        },
         replies: messages,
         members: {
           [channel]: [SLACK_CORE.botUserId, SLACK_CORE.humanUserId],
@@ -320,6 +329,9 @@ describePostgres("core DM decision protocol", () => {
       channel,
       otherChannel,
       messages,
+      rejectNextRefresh() {
+        rejectRefresh = true;
+      },
       admit,
       send,
       expireBurst,
@@ -3087,6 +3099,102 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  it.each(["ordinary", "exhausted", "outstanding", "unconfirmed"])(
+    "orders replacement expiry after a failed refresh (%s)",
+    async (mode) => {
+      const f = await fixture();
+      try {
+        const { head, expire, cutoff } = await promotedChooser(f);
+        const confirmed = mode !== "unconfirmed";
+        if (confirmed) expect(await f.token("new", head)).toContain("unc.dm.v1.");
+        await f.send("Refresh replacement");
+        const [projection] = await seed.db
+          .select()
+          .from(slackDmChooserProjections)
+          .where(eq(slackDmChooserProjections.rootDeliveryId, head));
+        if (!projection?.lastOpId || projection.lastOpId === projection.createOpId)
+          throw new Error("Missing refresh");
+        const refresh = projection.lastOpId;
+        const status = (id: string) =>
+          seed.query("SELECT status FROM integration_outbox WHERE id=$1", [id]);
+        const job = createIntegrationOutboxDispatchJob(seed.db);
+        const held =
+          mode === "outstanding" ? await job.claim(seed.db, { limit: 32, now: cutoff }) : [];
+        if (confirmed) {
+          expect(projection.createTs).toBeTruthy();
+          f.rejectNextRefresh();
+          if (mode === "outstanding") expect(held.map((op) => op.id)).toContain(refresh);
+          else {
+            await f.outboxPass();
+            expect(await status(refresh)).toEqual([{ status: "failed" }]);
+          }
+        } else {
+          expect(projection.createTs).toBeNull();
+          await seed.query(
+            "UPDATE integration_outbox SET status='unconfirmed',due_at=null WHERE id=$1",
+            [projection.createOpId],
+          );
+          await seed.query(
+            "UPDATE integration_outbox SET status='failed',due_at=null WHERE id=$1",
+            [refresh],
+          );
+        }
+        if (mode === "exhausted")
+          await seed.query(
+            "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
+            [head],
+          );
+        await expire();
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), { now: cutoff });
+        const [close] = await seed.query<{ id: string }>(
+          "SELECT id FROM integration_outbox WHERE delivery_id=$1 AND depends_on_op_id=$2 AND op='update'",
+          [head, refresh],
+        );
+        if (!close) throw new Error("Missing expiry update");
+        const writes = () =>
+          f.client.calls.filter(
+            (call) =>
+              call.method.startsWith("chat.") &&
+              isJsonObject(call.args) &&
+              call.args.channel === f.channel,
+          );
+        if (mode === "outstanding") {
+          const before = writes().length;
+          await f.outboxPass();
+          expect(writes()).toHaveLength(before);
+          expect(await status(close.id)).toEqual([{ status: "pending" }]);
+          for (const op of held) await job.complete(op, await job.run(op));
+          expect(await status(refresh)).toEqual([{ status: "failed" }]);
+        }
+        await left.end();
+        left = await env.session("refresh-restart");
+        const before = writes().length;
+        const drain = () =>
+          runSlackCoreJobPass(left.db, createIntegrationOutboxDispatchJob(left.db), {
+            now: new Date(cutoff.getTime() + 120_000),
+          });
+        await drain();
+        expect(await status(close.id)).toEqual([{ status: confirmed ? "sent" : "failed" }]);
+        expect((await drain()).filter((op) => op.deliveryId === head)).toEqual([]);
+        const terminal = writes().slice(before);
+        expect(terminal).toHaveLength(confirmed ? 1 : 0);
+        if (confirmed)
+          expect(terminal[0]).toMatchObject({
+            method: "chat.update",
+            args: {
+              ts: projection.createTs,
+              channel: projection.channelId,
+              metadata: { event_payload: { marker: projection.createMarker } },
+              blocks: [],
+              text: expect.stringContaining("chooser is closed"),
+            },
+          });
+      } finally {
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
   it.each(["ordinary", "ordinary deleted", "exhausted", "exhausted deleted", "early"])(
     "closes the posted replacement and expires only survivors (%s)",
     async (mode) => {
