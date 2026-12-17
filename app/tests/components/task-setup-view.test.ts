@@ -2291,7 +2291,7 @@ describe("repository pair in a project with remotes", () => {
       serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
       const ui = pairUi();
       await ui.settle();
-      const release = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<undefined>();
       fakes.fetchSetup.mockImplementationOnce(async () => {
         await release.promise;
         return serveSetup();
@@ -2308,7 +2308,7 @@ describe("repository pair in a project with remotes", () => {
           ? { ...taskIdentity(), kind: "collab", workflowId: "C" }
           : taskIdentity(),
       };
-      release.resolve();
+      release.resolve(undefined);
       await ui.settle();
       if (competing) {
         expect(fakes.enqueue).not.toHaveBeenCalled();

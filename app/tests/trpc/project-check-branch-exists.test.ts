@@ -1035,7 +1035,7 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ok: true,
       value: { requiresSignedCommits: true, credentialRejected: true },
     });
-    const release = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<undefined>();
     const mixed = read(release.promise);
     const tree = { projectId, ref: pair.baseBranch, scope: input.scope };
     await expect(
@@ -1047,7 +1047,7 @@ describe("project.checkBranchExists scoped branch policy", () => {
       }),
     ).rejects.toThrow("Denied");
     expect(ledger.pair(key).state).toBe("denied");
-    release.resolve();
+    release.resolve(undefined);
     await expect(mixed).rejects.toMatchObject({
       data: { code: "BAD_REQUEST", signingVeto: true },
     });

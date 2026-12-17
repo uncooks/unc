@@ -362,7 +362,7 @@ describe("connection edge during visibility catch-up", () => {
     // client is part of the provider's bound utils.
     mocks.utils.mockReturnValue({
       ...utils,
-      invalidate: utils.invalidate,
+      invalidate: (...args: Parameters<typeof utils.invalidate>) => utils.invalidate(...args),
       task: utils.task,
       project: utils.project,
       user: utils.user,
