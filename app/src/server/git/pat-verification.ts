@@ -1,3 +1,4 @@
+import { maintenanceRead } from "../runtime/maintenance";
 import type { SetupActor } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
@@ -194,6 +195,7 @@ async function verifyRepository(
       ? decoded.data.value
       : ({ denied: "unverified" } as const);
   } catch (error) {
+    if (maintenanceRead()?.kind === "upgrade") throw error;
     return {
       denied:
         error instanceof Error && isRuntimeRequiredError(error)

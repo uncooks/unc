@@ -1,3 +1,4 @@
+import { gitPatConfigSchema, gitPatCoverageSchema } from "../db/json-types";
 import { bindingMatches, gitTransportTokenBinding } from "@/lib/sealed-secret";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AppDb } from "@/server/db/client";
@@ -20,6 +21,24 @@ import { legacyOriginId } from "./legacy-authority";
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const ids = z.array(z.string());
 const source = upgradeState.shape.source;
+const outcome = z.union([
+  z.strictObject({
+    status: z.literal("verified"),
+    deadline: z.number(),
+    pat: z
+      .strictObject({
+        gitProvider: gitPatConfigSchema.shape.provider,
+        origin: gitPatConfigSchema.shape.origin,
+        owner: gitPatConfigSchema.shape.owner,
+        expiresAt: gitPatConfigSchema.shape.expiresAt,
+        coverage: gitPatCoverageSchema,
+      })
+      .optional(),
+  }),
+  z.strictObject({ status: z.enum(["conflict", "denied"]) }),
+  z.strictObject({ status: z.literal("retry"), retryAfterMs: z.number().optional() }),
+]);
+export type ConnectionOutcome = z.infer<typeof outcome>;
 const owner = z.strictObject({
   id: z.string(),
   accountId: z.string(),
@@ -28,6 +47,15 @@ const owner = z.strictObject({
   custody: z.enum(["none", "hook", "move", "unresolved"]),
   current: source,
   moved: digest.nullable(),
+  lost: z.literal(true).optional(),
+  connection: z
+    .strictObject({
+      attempt: z.uuid(),
+      at: z.number(),
+      drain: z.number(),
+      reply: outcome.optional(),
+    })
+    .optional(),
 });
 const use = z.strictObject({
   route: z.string(),
@@ -308,6 +336,7 @@ export async function creditConnection(
     );
     o.moved = hash(observerKey(observer));
   }
+  delete o.lost;
   o.current = state.source;
   c.signing = null;
   await saveCheckpoint(tx, c);

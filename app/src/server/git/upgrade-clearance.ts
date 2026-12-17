@@ -137,6 +137,8 @@ async function evidence(tx: Tx, input?: BootInput) {
         o &&
         o.accountId === row.accountId &&
         o.id === row.id &&
+        !o.connection &&
+        !o.lost &&
         o.custody !== "unresolved" &&
         hash(o.current) === hash(state.source),
     );

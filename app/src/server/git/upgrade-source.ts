@@ -1,4 +1,4 @@
-import { checkpoint, observerKey, serializeUpgrade } from "./upgrade-checkpoint";
+import { type Clearance, checkpoint, observerKey, serializeUpgrade } from "./upgrade-checkpoint";
 import { observerInventory } from "./observer-inventory";
 import { isDeepStrictEqual } from "node:util";
 import { upgradeRun, type UpgradeScope } from "../runtime/maintenance";
@@ -200,7 +200,7 @@ export async function upgradeInput(tx: Tx, p: typeof projects.$inferSelect, move
 }
 export type UpgradeInput = NonNullable<Awaited<ReturnType<typeof upgradeInput>>>;
 
-export async function lockedAttempt(tx: Tx, scope: UpgradeScope, lateConflict = false) {
+export async function lockedAttempt(tx: Tx, scope: UpgradeScope) {
   await serializeUpgrade(tx);
   const [row] = await tx
     .select()
@@ -222,19 +222,30 @@ export async function lockedAttempt(tx: Tx, scope: UpgradeScope, lateConflict = 
     scope.source !== input.source.kind ||
     scope.forgeRepoId !== input.forgeRepoId ||
     !state.until ||
-    (!lateConflict && state.until <= (await observerClock(tx)))
+    state.until <= (await observerClock(tx))
   )
     throw new CoverageChangedError();
   const record = await checkpoint(tx, receipt);
   const owner = record.owners.find((o) => o.id === project.id);
-  if (!owner || !isDeepStrictEqual(owner.current, input.source) || !!owner.moved !== !!state.moved)
+  if (owner?.connection?.attempt !== scope.attempt || owner.connection.reply)
+    throw new CoverageChangedError();
+  await checkConnectionOwner(tx, owner, input, state);
+  return { input, state, project, receipt, until: state.until };
+}
+
+export async function checkConnectionOwner(
+  tx: Tx,
+  owner: Clearance["owners"][number],
+  input: UpgradeInput,
+  state: UpgradeState,
+) {
+  if (!isDeepStrictEqual(owner.current, input.source) || !!owner.moved !== !!state.moved)
     throw new CoverageChangedError();
   if (owner.moved) {
     const row = (await observerInventory(tx, true)).observers.find((a) => a.id === state.moved);
     if (!row || hashTaskStatePayload(observerKey(row)) !== owner.moved)
       throw new CoverageChangedError();
   }
-  return { input, state, project, receipt, until: state.until };
 }
 
 export async function assertUpgradeDispatch(

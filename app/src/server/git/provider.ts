@@ -664,7 +664,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               ? pinnedCapability
               : requiredCapabilities?.find((capability) => capability !== operationCapability)),
         ).catch(async (error: Error) => {
-          if (op.type === "verifyGitPatRepository") {
+          if (op.type === "verifyGitPatRepository" && maintenance?.kind !== "upgrade") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
               throw new RuntimeRequiredError();
             throw new GitProviderError("Git PAT verification did not complete", null, "transient");
