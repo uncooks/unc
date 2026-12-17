@@ -5,6 +5,7 @@ import {
   type Locator,
   type Page,
   type Route,
+  type WebSocket,
   type WebSocketRoute,
 } from "@playwright/test";
 import superjson from "superjson";
@@ -22,6 +23,7 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { parseUserSignalJson } from "../src/lib/user-event-wire";
 import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
 /**
@@ -631,7 +633,38 @@ for (const mobile of [false, true]) {
               .toBe(value);
           }
         };
+        // A rendered drawer can precede server-side user subscription. Only
+        // accept the authenticated snapshot of the current connection.
+        let current: WebSocket | undefined;
+        let subscribed = false;
+        page.on("websocket", (socket) => {
+          if (new URL(socket.url()).pathname !== "/ws/user") return;
+          current = socket;
+          subscribed = false;
+          socket.on("framereceived", ({ payload }) => {
+            const signal = parseUserSignalJson(String(payload));
+            if (
+              socket === current &&
+              signal?.type === "noticesChanged" &&
+              signal.accountId === owner.accountId
+            )
+              subscribed = true;
+          });
+        });
+        const waitForSubscription = () =>
+          expect
+            .poll(() => subscribed && !current?.isClosed(), { message: "user stream subscribed" })
+            .toBe(true);
+        const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
+        const reloadDrawer = async () => {
+          current = undefined;
+          subscribed = false;
+          await page.reload();
+          await suppressToastPointerEvents(page);
+          await activate(chat, mobile);
+        };
         const activateSha = async (expected: string | null) => {
+          await waitForSubscription();
           const index = calls.length;
           const before = probes.length;
           const count = hits.length;
@@ -669,7 +702,6 @@ for (const mobile of [false, true]) {
           await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(value);
           expect([calls.length, tabs.length, probes.length]).toEqual(before);
         };
-        const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
         const grant = async (projectIds: string[]) => {
           const target = { accountId: owner.accountId, integrationId };
           const { lifecycleRevision, accessRevision } =
@@ -698,6 +730,7 @@ for (const mobile of [false, true]) {
         expect(probes).toEqual([]);
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         const holdSuccess = async () => {
+          await waitForSubscription();
           const held = Promise.withResolvers<undefined>();
           const release = Promise.withResolvers<undefined>();
           await page.route(
@@ -863,15 +896,11 @@ for (const mobile of [false, true]) {
         await expect(action).toHaveText("aaaaaaa");
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         await grant([]);
-        await page.reload();
-        await suppressToastPointerEvents(page);
-        await activate(chat, mobile);
+        await reloadDrawer();
         await copy();
         expect(await activateSha(null)).toEqual([]);
         await grant([projectId]);
-        await page.reload();
-        await suppressToastPointerEvents(page);
-        await activate(chat, mobile);
+        await reloadDrawer();
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         // A temporary forge failure leaves the same drawer eligible to retry.
@@ -911,9 +940,7 @@ for (const mobile of [false, true]) {
           beforeConflict.map((n) => n + 1),
         );
         await s.fixture({ kind: "retire", projectId, remoteId });
-        await page.reload();
-        await suppressToastPointerEvents(page);
-        await activate(chat, mobile);
+        await reloadDrawer();
         await expectCopyOnly(sha);
         expect(tabs.every((t) => t.isClosed())).toBe(true);
         expect(hits).toEqual([destination, destination, destination, destination, destination]);
