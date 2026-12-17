@@ -1,3 +1,4 @@
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
@@ -27,38 +28,46 @@ export const externalFailureRouter = router({
         ctx.session.user.id,
         project.accountId,
       );
-      const pinned = taskRepositoryExecutionEnabled()
+      const summaries = async (db: AppDbOrTx, pinned?: string[]) => {
+        const rows = await db
+          .select()
+          .from(causes)
+          .where(
+            and(
+              eq(causes.accountId, project.accountId),
+              inArray(causes.system, ["github", "gitlab", "git"]),
+              or(
+                pinned?.length ? inArray(causes.id, pinned) : undefined,
+                and(
+                  pinned
+                    ? sql`not exists(select 1 from ${links} where ${links.causeId}=${causes.id} and ${links.workKind}='forge_ci_head_states')`
+                    : undefined,
+                  sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
+                ),
+              ),
+              isNotNull(causes.blockedAt),
+            ),
+          );
+        return rows.map(publicExternalFailure);
+      };
+      // Retry can atomically replace a blocked credential between eligibility
+      // and the public read. Both queries must see the same linked cause.
+      const failures = taskRepositoryExecutionEnabled()
         ? await ctx.db.transaction(
             async (tx) => {
               const { pinnedProjectCauses } =
                 await import("@/server/integrations/forge/ci-pinned-links");
-              return pinnedProjectCauses(tx, project.accountId, input.projectId);
+              return summaries(
+                tx,
+                await pinnedProjectCauses(tx, project.accountId, input.projectId),
+              );
             },
             { isolationLevel: "repeatable read", accessMode: "read only" },
           )
-        : [];
-      const rows = await ctx.db
-        .select()
-        .from(causes)
-        .where(
-          and(
-            eq(causes.accountId, project.accountId),
-            inArray(causes.system, ["github", "gitlab", "git"]),
-            or(
-              pinned.length ? inArray(causes.id, pinned) : undefined,
-              and(
-                taskRepositoryExecutionEnabled()
-                  ? sql`not exists(select 1 from ${links} where ${links.causeId}=${causes.id} and ${links.workKind}='forge_ci_head_states')`
-                  : undefined,
-                sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
-              ),
-            ),
-            isNotNull(causes.blockedAt),
-          ),
-        );
+        : await summaries(ctx.db);
       return {
         canRetry: ["admin", "owner"].includes(membership.role),
-        failures: rows.map(publicExternalFailure),
+        failures,
       };
     }),
   listForIntegration: protectedProcedure

@@ -6785,13 +6785,17 @@ describePostgres("account Git PAT authority races", () => {
     if (!cause?.blockedAt) throw Error("Expected blocked read");
     const { externalFailureRouter } = await import("@/server/trpc/routers/external-failure");
     const context = callerContext(f.db, actorUserId);
-    const api = externalFailureRouter.createCaller({
-      ...context,
-      session: {
-        ...context.session,
-        session: { ...context.session.session, activeOrganizationId: accountId },
-      },
-    });
+    const apiFor = (db: AppDb) =>
+      externalFailureRouter.createCaller({
+        ...context,
+        db,
+        session: {
+          ...context.session,
+          session: { ...context.session.session, activeOrganizationId: accountId },
+        },
+      });
+    const api = apiFor(f.db);
+    const status = () => apiFor(reader.db).listForProject({ projectId: f.projectId });
     const links = () =>
       writer.query(
         "select cause_id,unblock_pending_at from external_failure_blocked_work where work_id=$1",
@@ -6816,7 +6820,7 @@ describePostgres("account Git PAT authority races", () => {
       const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
       await runTasklessExpiry(f.db, { tables });
     };
-    return { f, cause, links, age, expire, api };
+    return { f, cause, links, age, expire, api, status };
   }
 
   it.each(["head", "task"])("pinned Retry stays visible under a held %s", async (kind) => {
@@ -6946,7 +6950,7 @@ describePostgres("account Git PAT authority races", () => {
   it.each(["busy", "missing", "advanced", "retried", "relinked"] as const)(
     "pinned Retry through registered expiry (%s)",
     async (mode) => {
-      const { f, cause, links, age, expire, api } = await blockedFixture(
+      const { f, cause, links, age, expire, api, status } = await blockedFixture(
         mode === "busy" || mode === "missing" || mode === "relinked",
       );
       const retry = () => api.retry({ causeId: cause.id });
@@ -6968,34 +6972,49 @@ describePostgres("account Git PAT authority races", () => {
       }
       if (mode === "relinked") {
         const { forgeAuthorityFailureKey } = await import("@/server/git/forge-retry");
-        await app("99");
-        await writer.query(
-          `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='99'`,
-        );
-        await writer.query(
-          "delete from account_integration_projects where account_integration_id=$1",
-          [f.baseline.integrationId],
-        );
-        const key = forgeAuthorityFailureKey(
-          (await f.read()).authority,
-          "forge_ci_read",
-          "readCommitChecks",
-        );
         const appId = randomUUID();
-        await f.db.insert(externalFailureCauses).values({
-          ...cause,
-          ...key,
-          id: appId,
-          credentialKey: "app:99",
-          integrationId: "99",
-          projectId: null,
-        });
-        await retry();
+        const lane = await import("@/server/integrations/forge/ci-pinned-links");
+        const eligible = lane.pinnedProjectCauses;
+        const relink = vi
+          .spyOn(lane, "pinnedProjectCauses")
+          .mockImplementationOnce(async (...args) => {
+            const ids = await eligible(...args);
+            expect(ids).toEqual([cause.id]);
+            await app("99");
+            await writer.query(
+              `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='99'`,
+            );
+            await writer.query(
+              "delete from account_integration_projects where account_integration_id=$1",
+              [f.baseline.integrationId],
+            );
+            const key = forgeAuthorityFailureKey(
+              (await f.read()).authority,
+              "forge_ci_read",
+              "readCommitChecks",
+            );
+            await f.db.insert(externalFailureCauses).values({
+              ...cause,
+              ...key,
+              id: appId,
+              credentialKey: "app:99",
+              integrationId: "99",
+              projectId: null,
+            });
+            await retry();
+            return ids;
+          });
+        try {
+          expect((await status()).failures).toMatchObject([{ id: cause.id }]);
+          expect(relink).toHaveBeenCalledOnce();
+        } finally {
+          relink.mockRestore();
+        }
         expect(await links()).toMatchObject([{ cause_id: appId }]);
         expect(f.sends).toEqual(["readCommitChecks"]);
         await age();
         await expire(["external_failure_blocked_work", "forge_ci_head_states"]);
-        expect((await api.listForProject({ projectId: f.projectId })).failures).toHaveLength(1);
+        expect((await status()).failures).toMatchObject([{ id: appId }]);
         expect((await api.listForProject({ projectId: OTHER_PROJECT })).failures).toHaveLength(0);
         await api.retry({ causeId: appId });
         vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
