@@ -445,6 +445,7 @@ interface BranchCheckInput {
     remoteId: string | null;
     draft?: { deliverable: "code" | "answer"; remoteId?: string; baseBranch?: string };
   };
+  policyEvidence?: "missing" | "recheck";
 }
 const originRemote = {
   id: "r-origin",
@@ -537,7 +538,17 @@ function checkAnswer(input: BranchCheckInput) {
   if (!readScope) return { exists: true };
   const remoteId = readScope.draft?.remoteId ?? readScope.remoteId ?? "";
   const baseBranch = readScope.draft?.baseBranch ?? input.branch;
-  return { exists: repo.branches.has(`${remoteId}:${baseBranch}`), remoteId, baseBranch };
+  const exists = repo.branches.has(`${remoteId}:${baseBranch}`);
+  // An existing branch's rule reads as none; a missing one's only through
+  // the policy evidence of a saved pair.
+  const observed = exists || (input.policyEvidence !== undefined && !readScope.draft);
+  return {
+    exists,
+    remoteId,
+    baseBranch,
+    requiresSignedCommits: observed ? false : null,
+    signingRuleObserved: observed,
+  };
 }
 
 beforeEach(() => {
@@ -2295,6 +2306,68 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.goDisabled()).toBe(false);
   });
 
+  it("offers Create for a written typed missing branch and consents at the intent's revision", async () => {
+    task = { ...task, kind: "goal", workflowId: "goal" };
+    serveRepository(convertedSetup);
+    const consent = fakes.update.getMockImplementation();
+    fakes.update.mockImplementation(
+      (input: { expectedCardChangeSeq?: number; goalBaseProvision?: object }) => {
+        if (!input.goalBaseProvision) return consent?.(input) as Promise<object>;
+        const server = repo.server;
+        if (input.expectedCardChangeSeq !== server.cardChangeSeq)
+          return Promise.reject(rpcError("CONFLICT"));
+        repo.server = {
+          ...server,
+          cardChangeSeq: server.cardChangeSeq + 1,
+          baseProvision: input.goalBaseProvision as RepositorySetup["baseProvision"],
+        };
+        return Promise.resolve({ repositoryPairRevision: null });
+      },
+    );
+    const ui = pairUi();
+    await ui.settle();
+    const create = () =>
+      jsxNodes<ElementProps & { onClick?: () => void }>(ui.find(() => true)).find(
+        ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
+      ) ?? null;
+    await ui.choose({ remoteId: "r-another", branch: "goal/x-y" });
+    // A draft is never consented for.
+    expect(create()).toBeNull();
+    await ui.commit();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("goal/x-y", 5, "r-another")]);
+    // The written intent's check asks the policy a missing branch would get.
+    expect(fakes.mountedCheck.mock.lastCall?.[0]).toMatchObject({
+      branch: "goal/x-y",
+      policyEvidence: "missing",
+    });
+    expect(ui.message()).toBe('Branch "goal/x-y" does not exist on another.');
+    expect(ui.goDisabled()).toBe(true);
+    const button = create();
+    expect(button?.props.children).toContain("trunk");
+    button?.props.onClick?.();
+    await ui.settle();
+    expect(fakes.update.mock.calls.at(-1)).toEqual([
+      {
+        ...scope,
+        expectedCardChangeSeq: 6,
+        goalBaseProvision: { remoteId: "r-another", branch: "goal/x-y", sourceRef: "trunk" },
+      },
+    ]);
+    // The setup reports the grant: the line says so, and Go reads the
+    // consented check and starts on a missing branch.
+    await ui.settle();
+    expect(create()).toBeNull();
+    expect(ui.message()).toBe("Will be created on another from trunk when the goal starts.");
+    expect(ui.goDisabled()).toBe(false);
+    ui.go();
+    await ui.settle();
+    expect(fakes.checkBranch.mock.lastCall?.[0]).toMatchObject({
+      branch: "goal/x-y",
+      policyEvidence: "missing",
+    });
+    expect(fakes.enqueue).toHaveBeenCalledOnce();
+  });
+
   it("blocks a goal's missing branch, keeping the typed intent until the pair changes", async () => {
     task = { ...task, kind: "goal", workflowId: "goal" };
     serveRepository(convertedSetup);
@@ -3035,7 +3108,13 @@ describe("repository pair in a project with remotes", () => {
 
   describe("access to the saved pair", () => {
     const live = { webUrl: "https://github.com/org/another", ref: "main" };
-    const answer = { exists: true, remoteId: "r-another", baseBranch: "main" };
+    const answer = {
+      exists: true,
+      remoteId: "r-another",
+      baseBranch: "main",
+      requiresSignedCommits: false,
+      signingRuleObserved: true,
+    };
     const listed = { files: [{ path: "README.md" }], remoteId: "r-another", baseBranch: "main" };
     const readScope = { taskId: scope.taskId, expectedCardChangeSeq: 5, remoteId: "r-another" };
     const checkInput = { projectId: scope.projectId, branch: "main", scope: readScope };
@@ -3429,14 +3508,24 @@ describe("repository pair in a project with remotes", () => {
         expect(ui.message()).toBe("Branch not checked");
         expect(ui.retry("check")).not.toBeNull();
         expect(ui.goDisabled()).toBe(false);
-        // A keyboard Retry: its line goes either way, so focus moves on.
+        // A keyboard Retry: a gone rule drops the line, so focus moves on; a
+        // rule still there keeps it, with Retry as a Recheck of the branch.
         if (current) fakes.checkBranch.mockRejectedValueOnce(policy());
         ui.focus.activeElement = retryButton;
         await ui.pressRetry("check");
         await ui.settle();
         expect(fakes.checkBranch).toHaveBeenCalledTimes(2);
-        expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(1);
-        expect(ui.retry("check")).toBeNull();
+        expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(current ? 0 : 1);
+        expect(ui.retry("check") !== null).toBe(current);
+        if (current) {
+          fakes.checkBranch.mockRejectedValueOnce(policy());
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(fakes.checkBranch.mock.lastCall?.[0]).toMatchObject({
+            branch: "main",
+            policyEvidence: "recheck",
+          });
+        }
         expect(ui.message()).toBe(current ? signedCommitsBaseMessage("main") : null);
         expect(ui.goDisabled()).toBe(current);
       },

@@ -21,11 +21,13 @@ import {
   type SetStateAction,
 } from "react";
 import { toast } from "sonner";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import {
   AlignLeft,
   Archive,
   Code2,
   FileText,
+  GitBranchPlus,
   MessageSquareText,
   Play,
   RotateCcw,
@@ -89,6 +91,8 @@ import {
 import {
   defaultRepositoryPair,
   goalBaseProvisionCandidate,
+  grantLineMessage,
+  grantMatches,
   missingBranchMessage,
   REPOSITORY_CHANGED,
   REPOSITORY_UNAVAILABLE,
@@ -96,7 +100,6 @@ import {
   repositoryAccessMessage,
   repositoryAccessProblem,
   repositoryCheckInput,
-  repositoryCheckRetryable,
   repositoryErrorCode,
   repositoryErrorOutcome,
   repositoryFileLinkTarget,
@@ -115,6 +118,7 @@ import {
   type RepositoryRemote,
   type RepositorySetup,
   type TypedBaseIntent,
+  writtenTypedIntent,
 } from "@/lib/task-repository-pair";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import type { AgentConfig } from "@/server/db/json-types";
@@ -129,6 +133,7 @@ import {
   repositoryAccessKey,
   repositoryAccessLedger,
   useRepositoryAccess,
+  useRepositoryPairVerdict,
   useRepositoryReadFreshness,
 } from "@/lib/repository-access-ledger";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
@@ -1603,9 +1608,24 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ? shownPair
       : null;
   const legacyCheck = repositoryMode === "legacy";
+  // A typed intent written at exactly this setup revision reads, with the
+  // branch, the policy a missing branch would get; every other read is
+  // ordinary, a goal's grant included.
+  const standaloneTask = !goalChild && task?.parentTaskId == null;
+  const writtenIntent =
+    converted && readablePair
+      ? writtenTypedIntent({
+          setup: converted,
+          kind: identityCtl.value.kind,
+          goalChild: !standaloneTask,
+          intent: typedIntent,
+          pair: readablePair,
+        })
+      : null;
+  const rowPolicyRead = writtenIntent ? ("missing" as const) : undefined;
   const pairCheckQuery = trpc.project.checkBranchExists.useQuery(
     converted && readablePair
-      ? repositoryCheckInput(projectId, taskId, converted, readablePair)
+      ? repositoryCheckInput(projectId, taskId, converted, readablePair, rowPolicyRead)
       : { projectId, branch: debouncedBaseBranch },
     // A repo-less project has no origin to check against and the procedure
     // refuses with PRECONDITION_FAILED — don't ask.
@@ -1632,10 +1652,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const readPairKey = readablePair ? pairKey(readablePair) : null;
   const checkInput =
     converted && readablePair
-      ? repositoryCheckInput(projectId, taskId, converted, readablePair)
+      ? repositoryCheckInput(projectId, taskId, converted, readablePair, rowPolicyRead)
       : null;
   const readAccessKey = readablePair ? repositoryAccessKey(projectId, taskId, readablePair) : null;
   const readAccess = useRepositoryAccess(readAccessKey);
+  // What every scoped check of the pair says (row, Retry and Go alike).
+  const pairVerdict = useRepositoryPairVerdict(readAccessKey);
   const accessDenied = readAccess.state === "denied";
   const accessDeniedMessage = accessDenied ? readAccess.message : null;
   // A check answer asked before the pair's latest refusal, or before the
@@ -1678,15 +1700,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // The input is the pair's: `readPairKey` and the card revision name it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recheck, readPairKey, checkUtils]);
-  const pairCheckMatches =
-    readablePair !== null &&
-    checkFreshness === "usable" &&
-    repositoryResponseMatches(baseBranchCheck, readablePair);
-  // A policy answer counts only while the ledger does, like `pairCheckMatches`.
-  const pairCheckError =
-    readablePair !== null && !checkConflict && (!checkPolicy || checkFreshness === "usable")
-      ? baseBranchCheckError
-      : null;
   // Only trust the result once the debounced value has caught up with the
   // current input — otherwise a stale "missing" from a prior keystroke would
   // flash while the user is still typing.
@@ -2257,46 +2270,61 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const baseBranchError = goalChild ? null : baseValidation.message;
   const baseBranchBlocksStart =
     legacyCheck && showCodeSetup && !goalChild && baseValidation.blocking;
-  // With remotes, a missing branch holds Go back for goals too: provisioning
-  // waits for explicit consent (see `goalBaseProvisionCandidate`). An
-  // unavailable or not ready remote blocks without a check.
-  const pairValidation =
+  // With remotes, the pair's verdict decides: a signing veto, or a missing
+  // branch without a matching grant, holds Go back, for goals too (creation
+  // waits for explicit consent). An unavailable or not ready remote blocks
+  // without a check.
+  const pairGranted = converted !== null && grantMatches(converted, readablePair);
+  const signingVeto = readablePair !== null && pairVerdict.signing === "veto";
+  const verdictMessage =
     converted && readablePair
-      ? baseBranchValidation({
-          branch: readablePair.baseBranch,
-          checkedBranch: pairCheckMatches || pairCheckError ? readablePair.baseBranch : "",
-          exists: pairCheckMatches ? baseBranchCheck?.exists : undefined,
-          error: pairCheckError,
-          remoteName: repositoryRemote(converted, readablePair.remoteId)?.name,
-          blockingCodes: ["BAD_REQUEST", "PRECONDITION_FAILED"],
-        })
-      : { message: null, blocking: false };
+      ? signingVeto
+        ? signedCommitsBaseMessage(readablePair.baseBranch)
+        : pairVerdict.exists === false
+          ? pairGranted
+            ? grantLineMessage(converted)
+            : missingBranchMessage(converted, readablePair)
+          : null
+      : null;
+  const verdictBlocks =
+    signingVeto ||
+    (pairVerdict.exists === false && !pairGranted) ||
+    (readablePair !== null && pairVerdict.failureBlocks);
+  // The latest check's recoverable failure follows the verdict's message.
+  const attemptFailure = readablePair !== null ? pairVerdict.failure : null;
   const showRepositoryRow = showCodeSetup && repositoryLayout !== "none";
   // A stale check says nothing; once nothing is reading it, the row says so
   // and offers Retry.
-  const checkNotChecked = checkStale && !checkFetching && !accessDenied;
+  const checkNotChecked =
+    checkStale &&
+    !checkFetching &&
+    !accessDenied &&
+    pairVerdict.exists === null &&
+    !signingVeto &&
+    attemptFailure === null;
+  const verdictLine =
+    verdictMessage !== null && attemptFailure !== null
+      ? `${verdictMessage} ${attemptFailure}`
+      : (verdictMessage ?? attemptFailure);
   const repositoryMessage =
     converted && showRepositoryRow
       ? repositoryProblem
         ? repositoryAccessMessage(repositoryProblem)
         : // A denial is newer than any check answer that still shows.
           (accessDeniedMessage ??
-          pairValidation.message ??
+          verdictLine ??
           repositoryNotice ??
           (checkNotChecked ? BRANCH_NOT_CHECKED : null))
       : null;
-  // Retry reads the branch check again: after a failed check, a refusal, or
-  // a check that is no verdict (an outdated policy answer included). A stale
-  // card revision reads the setup again on its own, and a current
-  // signed-commit policy would only answer the same.
+  // Retry reads the branch check again: after a failed check, a refusal, a
+  // signing veto (as a Recheck), or a check that is no verdict (an outdated
+  // answer included). A stale card revision reads the setup again on its own.
   const offerCheckRetry =
     converted !== null &&
     showRepositoryRow &&
     repositoryProblem === null &&
     checkInput !== null &&
-    ((pairCheckError != null && repositoryCheckRetryable(pairCheckError, checkInput.branch)) ||
-      accessDenied ||
-      checkNotChecked);
+    (attemptFailure !== null || signingVeto || accessDenied || checkNotChecked);
   // A pressed Retry keeps its line, with the message it had, until its read
   // settles.
   // A pressed check Retry belongs to the pair on screen: it keeps its line
@@ -2327,8 +2355,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   };
   const retryCheck = async () => {
     if (retryingNow.current || !checkInput || retryPairKey === null || readPairKey === null) return;
-    if (checkLine === null) return;
-    const input = checkInput;
+    if (checkLine === null || !converted || !readablePair) return;
+    // Only a newer clear lifts a signing veto: Retry rechecks the exact branch.
+    const input = signingVeto
+      ? repositoryCheckInput(projectId, taskId, converted, readablePair, "recheck")
+      : checkInput;
     retryingNow.current = true;
     setRetrying({ kind: "check", key: retryPairKey, message: checkLine });
     try {
@@ -2349,7 +2380,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     converted !== null &&
     showRepositoryRow &&
     !converted.local &&
-    (repositoryProblem !== null || pairValidation.blocking || accessDenied);
+    (repositoryProblem !== null || verdictBlocks || accessDenied);
   const branchBlocksStart = converted ? repositoryBlocksStart : baseBranchBlocksStart;
   // Locked targets, a goal child's inherited base, a pin with no remote left,
   // and a Type change being written keep the pair as it is. A setup that is
@@ -2381,13 +2412,91 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     typedIntent.branch === shownPair.baseBranch
       ? typedIntent
       : null;
-  const provisionCandidate = goalBaseProvisionCandidate({
-    kind: effectiveKind,
-    goalChild,
-    intent: activeIntent,
-    pair: readablePair,
-    exists: pairCheckMatches ? baseBranchCheck?.exists : undefined,
-  });
+  // A goal's typed branch the pair's checks report missing.
+  const typedMissing =
+    effectiveKind === "goal" &&
+    standaloneTask &&
+    activeIntent !== null &&
+    readablePair !== null &&
+    pairVerdict.exists === false;
+  // Create consents for the written typed intent once its own Typed check
+  // observed a missing branch with no signing policy; see
+  // `goalBaseProvisionCandidate`.
+  const ledgerNow = repositoryAccessLedger(queryClient);
+  const createCandidate =
+    converted && checkInput && writtenIntent && !signingVeto
+      ? goalBaseProvisionCandidate({
+          setup: converted,
+          written: writtenIntent,
+          confirmed: repository.confirmed,
+          held: pairHeld,
+          accessGranted: readAccess.state === "granted",
+          typedRead: {
+            usable: checkFreshness === "usable",
+            superseded: ledgerNow.superseded("checkBranchExists", checkInput),
+            evidence: ledgerNow.evidence("checkBranchExists", checkInput) ?? {},
+          },
+        })
+      : null;
+  const provisionGoalBase = trpc.task.update.useMutation();
+  const [creatingBase, setCreatingBase] = useState(false);
+  /**
+   * Consent to create the typed missing branch, rechecked from current
+   * evidence before sending: the setup unheld and still at the intent's
+   * revision and pair, the remote ready with the same default, the Typed
+   * check usable, not superseded and still missing.
+   */
+  const createBaseBranch = async () => {
+    const intent = typedIntentRef.current;
+    const setup = repository.readCached();
+    if (creatingBase || intent === null || setup === undefined || repository.isHeld()) return;
+    const pair = savedRepositoryPair(setup);
+    const written = writtenTypedIntent({
+      setup,
+      kind: identityCtl.value.kind,
+      goalChild: !standaloneTask,
+      intent,
+      pair,
+    });
+    if (written === null || pair === null || written.writtenSeq === null) return;
+    const input = repositoryCheckInput(projectId, taskId, setup, pair, "missing");
+    const ledger = repositoryAccessLedger(queryClient);
+    const accessKey = repositoryAccessKey(projectId, taskId, pair);
+    const candidate = goalBaseProvisionCandidate({
+      setup,
+      written,
+      confirmed: !repository.cardAhead(setup.cardChangeSeq),
+      held: false,
+      accessGranted: ledger.pair(accessKey).state === "granted",
+      typedRead: {
+        usable: ledger.read("checkBranchExists", input) === "usable",
+        superseded: ledger.superseded("checkBranchExists", input),
+        evidence: ledger.evidence("checkBranchExists", input) ?? {},
+      },
+    });
+    if (candidate === null || ledger.verdict(accessKey).signing === "veto") return;
+    setCreatingBase(true);
+    try {
+      await provisionGoalBase.mutateAsync({
+        projectId,
+        taskId,
+        expectedCardChangeSeq: written.writtenSeq,
+        goalBaseProvision: {
+          remoteId: written.remoteId,
+          branch: written.branch,
+          sourceRef: written.sourceDefault,
+        },
+      });
+    } catch (error) {
+      // A changed selection ends the intent: Create returns only after a new
+      // typed write.
+      if (error instanceof Error && repositoryErrorCode(error) === "CONFLICT") setIntent(null);
+      toast.error(error instanceof Error ? error.message : REPOSITORY_UNVERIFIED);
+    } finally {
+      setCreatingBase(false);
+      void utils.task.repositorySetup.invalidate({ projectId, taskId });
+    }
+  };
   // The setup editors search the readable pair's tree and open path-only file
   // references on the saved pair's remote, only while nothing about the pair
   // is pending. A project without remotes keeps the project repository; an
@@ -2664,7 +2773,16 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       toast.error(repositoryAccessMessage(problem));
       return "stop";
     }
-    const input = repositoryCheckInput(projectId, taskId, setup, pair);
+    // With a grant for the pair, Go's read also asks the policy the missing
+    // branch would get: the Consented read.
+    const granted = grantMatches(setup, pair);
+    const input = repositoryCheckInput(
+      projectId,
+      taskId,
+      setup,
+      pair,
+      granted ? "missing" : undefined,
+    );
     let outcome: Awaited<ReturnType<typeof utils.project.checkBranchExists.fetch>> | Error;
     try {
       outcome = await freshRead(
@@ -2695,9 +2813,30 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const ledger = repositoryAccessLedger(queryClient);
     const allowed = () => unchanged() && ledger.pair(accessKey).state !== "denied";
     // A branch answer counts only while the ledger does: asked after the
-    // pair's latest refusal, whatever granted access since.
-    const answered = () => ledger.read("checkBranchExists", input) === "usable";
-    const admitAnswer = { admit: () => allowed() && answered() };
+    // pair's latest refusal, whatever granted access since, and not answered
+    // otherwise by a newer check of the pair.
+    const answered = () =>
+      ledger.read("checkBranchExists", input) === "usable" &&
+      !ledger.superseded("checkBranchExists", input);
+    /**
+     * What the pair's verdict holds Go back with, if anything: a signing
+     * veto, or a missing branch unless the setup grants its creation and Go's
+     * own consented read answered.
+     */
+    const verdictStop = (ownAnswer: boolean): string | null => {
+      const verdict = ledger.verdict(accessKey);
+      if (verdict.signing === "veto") return signedCommitsBaseMessage(pair.baseBranch);
+      if (verdict.exists === false && !(granted && ownAnswer))
+        return missingBranchMessage(setup, pair);
+      return null;
+    };
+    const stopWith = (message: string): RepositoryGate => {
+      toast.error(message);
+      return "stop";
+    };
+    const admitAnswer = {
+      admit: () => allowed() && answered() && verdictStop(true) === null,
+    };
     /**
      * An answer a newer refusal outdated says nothing: the check is read
      * again, once per Go press; an answer outdated again stops it.
@@ -2716,11 +2855,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       const code = repositoryErrorCode(outcome);
       if (code === "CONFLICT") return "restart";
       if (code === "TIMEOUT") {
-        // A timeout cannot lift a refusal; otherwise it is advice, and the
-        // start checks again.
-        if (access.state !== "denied") return { admit: allowed };
-        toast.error(access.message ?? REPOSITORY_UNVERIFIED);
-        return "stop";
+        // A timeout cannot lift a refusal or the pair's verdict; otherwise it
+        // is advice, and the start checks again.
+        if (access.state === "denied") return stopWith(access.message ?? REPOSITORY_UNVERIFIED);
+        const stop = verdictStop(false);
+        if (stop !== null) return stopWith(stop);
+        return { admit: () => allowed() && verdictStop(false) === null };
       }
       // The signed-commit policy is the pair's answer: it blocks only while
       // it counts.
@@ -2735,12 +2875,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     if (!repositoryResponseMatches(outcome, pair)) return "restart";
     // A refusal arrived after Go asked, even one access has recovered from
-    // since: the check is asked again.
+    // since, or a newer check answered otherwise: the check is asked again.
     if (access.state === "denied" || !answered()) return readAgain();
-    if (!outcome.exists) {
-      toast.error(missingBranchMessage(setup, pair));
-      return "stop";
-    }
+    const stop = verdictStop(true);
+    if (stop !== null) return stopWith(stop);
     return admitAnswer;
   };
 
@@ -3366,7 +3504,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 <div
                   ref={baseRowRef}
                   className="flex min-w-0 max-w-full flex-col items-end gap-1"
-                  data-goal-base-intent={provisionCandidate ? "typed" : undefined}
+                  data-goal-base-intent={typedMissing ? "typed" : undefined}
                 >
                   {/* Controlled: every keystroke lands in `editBaseBranch`, so
                       the existence check runs live and `flushEdits` sees a
@@ -3380,7 +3518,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       value={shownPairDraft}
                       disabled={pairDisabled}
                       held={!pairDisabled && pairHeld}
-                      invalid={pairValidation.blocking}
+                      invalid={verdictBlocks}
                       asyncState={baseWrite.state}
                       boundary={noticesRef}
                       onOpen={openRepositoryEdit}
@@ -3409,7 +3547,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                           ? !readiness.canEditSettings || goalChild
                           : pairDisabled
                       }
-                      invalid={converted ? pairValidation.blocking : baseBranchBlocksStart}
+                      invalid={converted ? verdictBlocks : baseBranchBlocksStart}
                       wrap={converted !== null}
                       held={converted !== null && !pairDisabled && pairHeld}
                       asyncState={baseWrite.state}
@@ -3485,6 +3623,27 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         )}
                       >
                         <span data-testid="task-setup-base-branch-error">{checkLine}</span>
+                        {createCandidate !== null && heldCheckRetry === null && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            data-testid="task-setup-base-branch-create"
+                            aria-disabled={creatingBase || undefined}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                            }}
+                            onClick={() => {
+                              if (!creatingBase) void createBaseBranch();
+                            }}
+                          >
+                            <PendingIcon
+                              pending={creatingBase}
+                              icon={GitBranchPlus}
+                              className="size-3"
+                            />
+                            Create from {createCandidate.sourceDefault}
+                          </Button>
+                        )}
                         {checkLineRetry && (
                           <BaseBranchRetry
                             testId="task-setup-base-branch-retry"

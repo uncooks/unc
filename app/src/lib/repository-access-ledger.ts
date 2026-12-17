@@ -3,6 +3,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import {
   hashKey,
+  CancelledError,
   useQueryClient,
   type Query,
   type QueryCacheNotifyEvent,
@@ -15,8 +16,11 @@ import {
   subscribeRepositorySignal,
 } from "@/lib/repository-signal-generation";
 import {
+  branchCheckEvidence,
   repositoryDataOutcome,
+  repositoryErrorCode,
   repositoryErrorOutcome,
+  type BranchCheckEvidence,
   type RepositoryPair,
 } from "@/lib/task-repository-pair";
 
@@ -52,7 +56,36 @@ export type RepositoryReadFreshness = "usable" | "stale" | "refused" | "none";
 
 export type RepositoryReadProcedure = "checkBranchExists" | "listRepoFiles";
 
+/**
+ * What every scoped branch check of one pair says, whichever asked it (the
+ * row, Retry or Go). Each dimension follows the latest-asked check carrying
+ * it: `exists` expires with grants at a repository signal; `signing` is a
+ * veto (the signed-commit error) or a clear (an observed `false`), and only a
+ * newer clear lifts a veto. Like a grant, an answer asked before the pair's
+ * latest refusal says nothing. `attempt` is the latest-asked check: pending,
+ * answered or failed. `failure` is the latest failed check's error until a
+ * newer check answers: a recoverable one (a timeout), which changes no
+ * dimension, or a refusal, which also holds Go back when `failureBlocks`.
+ */
+export interface RepositoryPairVerdict {
+  exists: boolean | null;
+  signing: "veto" | "clear" | null;
+  attempt: "pending" | "answered" | "failed" | null;
+  failure: string | null;
+  failureBlocks: boolean;
+}
+
+/** Check refusals that hold Go back, whatever access says since. */
+const BLOCKING_CHECK_CODES = new Set(["BAD_REQUEST", "PRECONDITION_FAILED"]);
+
 const UNKNOWN: RepositoryAccess = { state: "unknown", message: null };
+const NO_VERDICT: RepositoryPairVerdict = {
+  exists: null,
+  signing: null,
+  attempt: null,
+  failure: null,
+  failureBlocks: false,
+};
 
 interface PairRecord {
   projectId: string;
@@ -61,6 +94,11 @@ interface PairRecord {
   /** The latest refusal: when it arrived, and what it said. */
   refusal: { at: number; message: string } | null;
   snapshot: RepositoryAccess;
+  existence: { ask: number; signal: number; exists: boolean } | null;
+  signing: { ask: number; value: "veto" | "clear" } | null;
+  attempt: { ask: number; status: "pending" | "answered" | "failed" } | null;
+  failure: { ask: number; message: string; blocks: boolean } | null;
+  verdict: RepositoryPairVerdict;
 }
 
 interface ReadRecord {
@@ -68,8 +106,12 @@ interface ReadRecord {
   projectId: string;
   branch: string;
   scopedPair: RepositoryPair;
+  /** Whether this is a branch check, whose answers feed the pair's verdict. */
+  check: boolean;
   ask: { seq: number; signal: number; auth: number } | null;
   outcome: { kind: "grant"; ask: number; signal: number } | { kind: "refusal"; at: number } | null;
+  /** What this read's latest answer said, and when it was asked. */
+  evidence: { ask: number; value: BranchCheckEvidence } | null;
 }
 
 /** One key per task pair: project, task, remote and branch. */
@@ -96,7 +138,7 @@ interface ScopedInput {
 /** The task pair a scoped read's key names, or null for an unscoped read. */
 function scopedRead(
   queryKey: QueryKey,
-): Pick<ReadRecord, "pair" | "projectId" | "branch" | "scopedPair"> | null {
+): Pick<ReadRecord, "pair" | "projectId" | "branch" | "scopedPair" | "check"> | null {
   const [path, rest] = queryKey;
   if (!Array.isArray(path) || path.length !== 2 || path[0] !== "project") return null;
   const procedure = path[1] as string;
@@ -120,7 +162,29 @@ function scopedRead(
     projectId,
     branch,
     scopedPair,
+    check: procedure === "checkBranchExists",
   };
+}
+
+function verdictOf(record: PairRecord): RepositoryPairVerdict {
+  const { existence, signing, refusal } = record;
+  return {
+    exists: existence && (!refusal || existence.ask > refusal.at) ? existence.exists : null,
+    signing: signing && (!refusal || signing.ask > refusal.at) ? signing.value : null,
+    attempt: record.attempt?.status ?? null,
+    failure: record.failure?.message ?? null,
+    failureBlocks: record.failure?.blocks ?? false,
+  };
+}
+
+function sameVerdict(a: RepositoryPairVerdict, b: RepositoryPairVerdict) {
+  return (
+    a.exists === b.exists &&
+    a.signing === b.signing &&
+    a.attempt === b.attempt &&
+    a.failure === b.failure &&
+    a.failureBlocks === b.failureBlocks
+  );
 }
 
 function accessOf(record: PairRecord): RepositoryAccess {
@@ -162,6 +226,39 @@ export class RepositoryAccessLedger {
     return this.pairs.get(key)?.snapshot ?? UNKNOWN;
   }
 
+  /** What every scoped branch check of the pair `key` names says, now; a stable snapshot. */
+  verdict(key: string): RepositoryPairVerdict {
+    return this.pairs.get(key)?.verdict ?? NO_VERDICT;
+  }
+
+  /** What the scoped read of `procedure` with `input` last answered about its pair. */
+  evidence(procedure: RepositoryReadProcedure, input: object): BranchCheckEvidence | null {
+    return this.reads.get(hashKey(readQueryKey(procedure, input)))?.evidence?.value ?? null;
+  }
+
+  /**
+   * Whether a newer-asked check of the same pair answered otherwise on a
+   * dimension this read's own answer carries.
+   */
+  superseded(procedure: RepositoryReadProcedure, input: object): boolean {
+    const read = this.reads.get(hashKey(readQueryKey(procedure, input)));
+    const evidence = read?.evidence;
+    if (!read || !evidence) return false;
+    const pair = this.pairs.get(read.pair);
+    if (!pair) return false;
+    const { exists, signing } = evidence.value;
+    return (
+      (exists !== undefined &&
+        pair.existence !== null &&
+        pair.existence.ask > evidence.ask &&
+        pair.existence.exists !== exists) ||
+      (signing !== undefined &&
+        pair.signing !== null &&
+        pair.signing.ask > evidence.ask &&
+        pair.signing.value !== signing)
+    );
+  }
+
   /** What the scoped read of `procedure` with `input` answered, now. */
   read(procedure: RepositoryReadProcedure, input: object): RepositoryReadFreshness {
     const record = this.reads.get(hashKey(readQueryKey(procedure, input)));
@@ -181,24 +278,73 @@ export class RepositoryAccessLedger {
   private record(key: string, projectId: string): PairRecord {
     let record = this.pairs.get(key);
     if (!record) {
-      record = { projectId, grant: null, refusal: null, snapshot: UNKNOWN };
+      record = {
+        projectId,
+        grant: null,
+        refusal: null,
+        snapshot: UNKNOWN,
+        existence: null,
+        signing: null,
+        attempt: null,
+        failure: null,
+        verdict: NO_VERDICT,
+      };
       this.pairs.set(key, record);
     }
     return record;
   }
 
-  /** Recompute a pair's snapshot; true when what it says changed. */
+  /** Recompute a pair's snapshots; true when what they say changed. */
   private settle(record: PairRecord): boolean {
+    const verdict = verdictOf(record);
+    const verdictChanged = !sameVerdict(verdict, record.verdict);
+    if (verdictChanged) record.verdict = verdict;
     const next = accessOf(record);
     if (next.state === record.snapshot.state && next.message === record.snapshot.message)
-      return false;
+      return verdictChanged;
     record.snapshot = next;
     return true;
   }
 
+  /** Feed one branch check's answer into its pair's verdict dimensions. */
+  private observeCheck(
+    pair: PairRecord,
+    read: ReadRecord,
+    asked: { seq: number; signal: number },
+    answer: { data: object | undefined } | { error: Error },
+  ) {
+    const ask = asked.seq;
+    const evidence = branchCheckEvidence(answer, read.scopedPair);
+    read.evidence = { ask, value: evidence };
+    const current = asked.signal === readRepositorySignal(read.projectId);
+    if (evidence.exists !== undefined && current && (!pair.existence || ask > pair.existence.ask))
+      pair.existence = { ask, signal: asked.signal, exists: evidence.exists };
+    if (evidence.signing !== undefined && (!pair.signing || ask > pair.signing.ask))
+      pair.signing = { ask, value: evidence.signing };
+    const error = "error" in answer ? answer.error : null;
+    const code = error ? repositoryErrorCode(error) : undefined;
+    // A policy is the signing dimension; a stale revision reads the setup
+    // again on its own.
+    const failed = error !== null && evidence.signing === undefined && code !== "CONFLICT";
+    if (failed) {
+      if (!pair.failure || ask > pair.failure.ask)
+        pair.failure = {
+          ask,
+          message: error.message,
+          blocks: code !== undefined && BLOCKING_CHECK_CODES.has(code),
+        };
+    } else if (pair.failure && ask > pair.failure.ask) pair.failure = null;
+    if (pair.attempt?.ask === ask) pair.attempt = { ask, status: failed ? "failed" : "answered" };
+  }
+
   private expireGrants() {
     for (const record of this.pairs.values()) {
-      if (!record.grant || record.grant.signal >= readRepositorySignal(record.projectId)) continue;
+      const signal = readRepositorySignal(record.projectId);
+      if (record.existence && record.existence.signal < signal) {
+        record.existence = null;
+        this.settle(record);
+      }
+      if (!record.grant || record.grant.signal >= signal) continue;
       // A refusal the grant had lifted stays lifted; one still standing stays.
       if (record.snapshot.state === "granted") record.refusal = null;
       record.grant = null;
@@ -227,12 +373,18 @@ export class RepositoryAccessLedger {
       this.reads.set(query.queryHash, {
         ...scoped,
         outcome: existing?.outcome ?? null,
+        evidence: existing?.evidence ?? null,
         ask: {
           seq: this.seq,
           signal: readRepositorySignal(scoped.projectId),
           auth: clientCacheGeneration(),
         },
       });
+      if (scoped.check) {
+        const pair = this.record(scoped.pair, scoped.projectId);
+        pair.attempt = { ask: this.seq, status: "pending" };
+        if (this.settle(pair)) this.notify();
+      }
       return;
     }
     const read = this.reads.get(query.queryHash);
@@ -240,15 +392,25 @@ export class RepositoryAccessLedger {
     // asked before a sign-out) says nothing.
     if (!read?.ask || read.ask.auth !== clientCacheGeneration()) return;
     const error = action.type === "error" ? (action.error as Error) : null;
+    // A canceled read was replaced or dropped: it answered nothing.
+    if (error instanceof CancelledError) return;
+    const pair = this.record(read.pair, read.projectId);
+    if (read.check)
+      this.observeCheck(
+        pair,
+        read,
+        read.ask,
+        error ? { error } : { data: answerData(query as Query) },
+      );
     const outcome = error
       ? repositoryErrorOutcome(error, read.branch)
       : repositoryDataOutcome(answerData(query as Query), read.scopedPair);
     if (outcome === null) {
       if (action.type === "success") read.outcome = null;
+      this.settle(pair);
       this.notify();
       return;
     }
-    const pair = this.record(read.pair, read.projectId);
     if (outcome === "grant") {
       read.outcome = { kind: "grant", ask: read.ask.seq, signal: read.ask.signal };
       const current = read.ask.signal === readRepositorySignal(read.projectId);
@@ -296,6 +458,16 @@ export function useRepositoryAccess(key: string | null): RepositoryAccess {
     useLedgerSubscribe(client),
     () => (key === null ? UNKNOWN : repositoryAccessLedger(client).pair(key)),
     () => UNKNOWN,
+  );
+}
+
+/** The verdict of the pair `key` names, re-rendering as the ledger changes. */
+export function useRepositoryPairVerdict(key: string | null): RepositoryPairVerdict {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    useLedgerSubscribe(client),
+    () => (key === null ? NO_VERDICT : repositoryAccessLedger(client).verdict(key)),
+    () => NO_VERDICT,
   );
 }
 

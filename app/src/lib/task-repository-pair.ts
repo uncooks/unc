@@ -154,14 +154,76 @@ export function repositoryReadScope(taskId: string, setup: RepositorySetup, pair
 
 export type RepositoryReadScope = ReturnType<typeof repositoryReadScope>;
 
+/**
+ * Which branch-policy read a saved pair's check asks for: `missing` reads the
+ * policy a missing branch would get (a written typed intent, or Go with a
+ * grant); `recheck` settles the exact branch's rule afresh (Retry on a
+ * signing veto).
+ */
+export type BranchPolicyRead = "missing" | "recheck";
+
 /** The branch check for `pair`: the name asserted and the scope it is read through. */
 export function repositoryCheckInput(
   projectId: string,
   taskId: string,
   setup: RepositorySetup,
   pair: RepositoryPair,
+  policyEvidence?: BranchPolicyRead,
 ) {
-  return { projectId, branch: pair.baseBranch, scope: repositoryReadScope(taskId, setup, pair) };
+  return {
+    projectId,
+    branch: pair.baseBranch,
+    scope: repositoryReadScope(taskId, setup, pair),
+    ...(policyEvidence ? { policyEvidence } : {}),
+  };
+}
+
+/**
+ * What one branch check says about its pair's existence and signing policy.
+ * A signing veto is the signed-commit error; a clear is an observed
+ * `requiresSignedCommits: false`. Anything else carries no dimension.
+ */
+export interface BranchCheckEvidence {
+  exists?: boolean;
+  signing?: "veto" | "clear";
+}
+
+export function branchCheckEvidence(
+  answer: { data: object | undefined } | { error: { message: string } },
+  pair: RepositoryPair,
+): BranchCheckEvidence {
+  if ("error" in answer)
+    return answer.error.message === signedCommitsBaseMessage(pair.baseBranch)
+      ? { signing: "veto" }
+      : {};
+  const { data } = answer;
+  if (!repositoryResponseMatches(data, pair) || !data || !("exists" in data)) return {};
+  const exists = data.exists === true;
+  const clear =
+    "signingRuleObserved" in data &&
+    data.signingRuleObserved === true &&
+    "requiresSignedCommits" in data &&
+    data.requiresSignedCommits === false;
+  return clear ? { exists, signing: "clear" } : { exists };
+}
+
+/** Whether the setup reports a creation grant for exactly `pair`. */
+export function grantMatches(setup: RepositorySetup, pair: RepositoryPair | null): boolean {
+  const grant = setup.baseProvision;
+  return (
+    grant !== null &&
+    pair !== null &&
+    grant.remoteId === pair.remoteId &&
+    grant.branch === pair.baseBranch
+  );
+}
+
+/** The line for a missing branch the goal's first start will create. */
+export function grantLineMessage(setup: RepositorySetup): string | null {
+  const grant = setup.baseProvision;
+  if (!grant) return null;
+  const remote = repositoryRemote(setup, grant.remoteId)?.name ?? "the remote";
+  return `Will be created on ${remote} from ${grant.sourceRef} when the goal starts.`;
 }
 
 /** The message for a branch the check reports missing on its remote. */
@@ -234,17 +296,6 @@ export function repositoryDataOutcome(
 }
 
 /**
- * Whether a failed branch check offers Retry: every failure but a stale card
- * revision, which reads the setup again on its own, and the signed-commit
- * policy, which a new read only repeats.
- */
-export function repositoryCheckRetryable(error: { message: string }, branch: string): boolean {
-  return (
-    repositoryErrorCode(error) !== "CONFLICT" && error.message !== signedCommitsBaseMessage(branch)
-  );
-}
-
-/**
  * Where a path-only file reference opens: the selected remote's browser
  * address at the pair's branch, through the provider-aware blob builder.
  * Null unless the pair is confirmed, the remote is ready and has an address,
@@ -271,11 +322,6 @@ export function repositoryFileUrl(
 }
 
 /**
- * A branch the user typed for a goal, kept apart from the draft that saved it:
- * the selected remote, the branch, and the default the branch would be cut
- * from. A saved branch read back later is never intent.
- */
-/**
  * A branch the user typed, other than the selected remote's default and the
  * saved pair. Each typing intent has its own `id`, carried by the drafts and
  * saves made while it was live. `writtenSeq` is the card revision a save made
@@ -290,26 +336,45 @@ export interface TypedBaseIntent {
 }
 
 /**
- * Where explicit consent to create a goal's missing base branch plugs in.
- *
- * A standalone goal whose user typed a branch other than the selected remote's
- * default, which the branch check reports missing. Until goal setup accepts a
- * create-if-missing consent (carrying the card revision, the branch, the
- * selected remote and the source default from this intent), such a branch
- * holds Go back like any other missing branch, and no create action is
- * offered.
+ * The typed intent whose write the row's check reads with `missing`: a
+ * standalone, editable goal's live intent, acknowledged at exactly the
+ * setup's revision, for the saved pair.
  */
-export function goalBaseProvisionCandidate(input: {
+export function writtenTypedIntent(input: {
+  setup: RepositorySetup;
   kind: string;
   goalChild: boolean;
   intent: TypedBaseIntent | null;
   pair: RepositoryPair | null;
-  exists: boolean | undefined;
 }): TypedBaseIntent | null {
-  const { intent } = input;
-  if (input.kind !== "goal" || input.goalChild || intent === null || input.exists !== false)
+  const { setup, intent, pair } = input;
+  if (input.kind !== "goal" || input.goalChild || setup.fixed || setup.local || intent === null)
     return null;
-  return samePair({ remoteId: intent.remoteId, baseBranch: intent.branch }, input.pair)
-    ? intent
-    : null;
+  if (intent.writtenSeq === null || intent.writtenSeq !== setup.cardChangeSeq) return null;
+  const typed = { remoteId: intent.remoteId, baseBranch: intent.branch };
+  return samePair(typed, pair) && samePair(typed, savedRepositoryPair(setup)) ? intent : null;
+}
+
+/**
+ * The written typed intent Create may consent for: the setup confirmed and
+ * unheld, access granted, the remote ready with its default still the
+ * intent's source, no grant yet, and the intent's own Typed check usable and
+ * not superseded, answering a missing branch with an observed clear policy.
+ */
+export function goalBaseProvisionCandidate(input: {
+  setup: RepositorySetup;
+  written: TypedBaseIntent | null;
+  confirmed: boolean;
+  held: boolean;
+  accessGranted: boolean;
+  typedRead: { usable: boolean; superseded: boolean; evidence: BranchCheckEvidence } | null;
+}): TypedBaseIntent | null {
+  const { setup, written } = input;
+  if (written === null || !input.confirmed || input.held || !input.accessGranted) return null;
+  if (setup.baseProvision !== null) return null;
+  const remote = repositoryRemote(setup, written.remoteId);
+  if (!remote?.ready || remote.defaultBranch !== written.sourceDefault) return null;
+  const read = input.typedRead;
+  if (!read?.usable || read.superseded) return null;
+  return read.evidence.exists === false && read.evidence.signing === "clear" ? written : null;
 }
