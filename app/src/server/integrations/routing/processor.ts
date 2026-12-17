@@ -16,6 +16,7 @@ import {
 } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { runInBackground } from "@/server/engine/background";
 import { describeDbError } from "@/server/db/error";
 import {
   lockFailureRecipientCandidates,
@@ -1328,8 +1329,13 @@ function createRoutingDeliveryJob(
           signal?.throwIfAborted();
         }
         const claimed = await claimDueRows(owner, claim, { limit, now });
-        // After the claim: its expired-lease completion can exhaust the retry budget.
-        await sweep(owner);
+        // Expired-lease completion can exhaust the retry budget. Never make
+        // committed leases wait for the sweep's separate watchdog or publication.
+        if (claimed.length)
+          runInBackground("routing exhausted sweep", () =>
+            routingWorkerBoundary(() => sweep(owner)),
+          );
+        else await sweep(owner);
         return claimed;
       }),
     run: (row) => routingWorkerBoundary(() => runIntegrationDeliveryAttempt(db, row, lane)),
@@ -1566,6 +1572,9 @@ async function settleExhaustedRoutingDelivery(
     // recipient is treated as a skipped victim.
     return await db.transaction(async (tx) => {
       await disableTransactionJit(tx);
+      // The sweep also writes receipts, parked inputs and events. Roll back
+      // this candidate on secondary lock contention and continue the page.
+      if (signal) await tx.execute(sql`SET LOCAL lock_timeout = '100ms'`);
       if (lane === "staged-forge") {
         const [loaded] = await tx
           .select({ inbox: integrationInbox })

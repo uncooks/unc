@@ -4644,7 +4644,7 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(agents)).toBe(0);
       expect(operations).toHaveLength(offline);
     });
-    it.each(["coverage", "canonical"] as const)(
+    it.each(["coverage", "canonical", "receipt"] as const)(
       "runs a healthy staged delivery while an exhausted %s lock is busy",
       async (lock) => {
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -4690,13 +4690,33 @@ describePostgres("remote webhook transport", () => {
         const { authority, routing } = forgeRoutingEvidenceSchema.parse(origin.accessTarget.frozen);
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
+        // Observe just this sweep; unrelated background work includes runtime ACKs.
+        const watchdog = await import("@/server/lib/tick-watchdog");
+        const watch = watchdog.runWithTickWatchdog;
+        let sweep: ReturnType<typeof watch> | undefined;
+        const releaseSweep = barrier();
+        const tick = vi.spyOn(watchdog, "runWithTickWatchdog").mockImplementation((options, fn) => {
+          if (options.name !== "routing exhausted sweep") return watch(options, fn);
+          // A slow sweep must not hold back the already committed healthy lease.
+          sweep = watch(options, async (signal) => {
+            if (lock === "receipt") await releaseSweep.wait;
+            return fn(signal);
+          });
+          return sweep;
+        });
         await second.query("begin");
         try {
           if (lock === "coverage")
             await second.query("select id from accounts where id=$1 for update", [
               authority.accountId,
             ]);
-          else {
+          else if (lock === "receipt") {
+            expect(
+              await second.query("select id from integration_receipts where id=$1 for update", [
+                must(busy.receiptId, "busy receipt"),
+              ]),
+            ).toHaveLength(1);
+          } else {
             const key = JSON.stringify([
               "forge-routing-v1",
               authority.accountId,
@@ -4711,15 +4731,22 @@ describePostgres("remote webhook transport", () => {
           const job = createStagedForgeDeliveryJob(first.db);
           const claimed = await job.claim(first.db, { limit: 2 });
           expect(claimed.map((d) => d.id)).toEqual([healthy.id]);
+          releaseSweep.release();
           const ready = must(claimed[0], "leased healthy delivery");
           await job.complete(ready, await job.run(ready));
           expect((await assertCreated(binding)).integrationProvenance?.forgeStart?.deliveryId).toBe(
             healthy.id,
           );
+          // Finish the post-lease sweep while the conflicting lock is still held.
+          expect(sweep).toBeDefined();
+          await sweep;
           expect((await deliveries()).find((d) => d.id === busy.id)).toMatchObject({
             status: "pending",
+            decision: null,
           });
         } finally {
+          releaseSweep.release();
+          tick.mockRestore();
           await second.query("rollback");
         }
         await createStagedForgeDeliveryJob(first.db).claim(first.db, { limit: 2 });
