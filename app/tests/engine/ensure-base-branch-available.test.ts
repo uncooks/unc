@@ -36,7 +36,6 @@ import { projects } from "@/server/db/schema";
  * this test never dispatches a provider operation.
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
@@ -397,7 +396,7 @@ describe("pinned base branch policy", () => {
     expect(mockCheckBranch).toHaveBeenCalledTimes(7);
   });
 
-  it("rejects a stale writable observation superseded by a newer reservation", async () => {
+  it("reads again when a newer reservation supersedes a clear, and refuses on its own signing read", async () => {
     const started = Promise.withResolvers<boolean>();
     const resumed = Promise.withResolvers<{ requiresSignedCommits: boolean }>();
     mockRules
@@ -405,9 +404,10 @@ describe("pinned base branch policy", () => {
         started.resolve(true);
         return resumed.promise;
       })
+      .mockResolvedValueOnce({ requiresSignedCommits: true })
       .mockResolvedValueOnce({ requiresSignedCommits: true });
     const stale = checkSelectedBaseBranch(db, selected);
-    const rejected = expect(stale).rejects.toThrow(CoverageChangedError);
+    const rejected = expect(stale).rejects.toThrow("requires signed commits");
     try {
       await started.promise;
       await expect(checkSelectedBaseBranch(db, selected)).rejects.toThrow(
@@ -417,6 +417,7 @@ describe("pinned base branch policy", () => {
       resumed.resolve({ requiresSignedCommits: false });
       await rejected;
     }
+    expect(mockRules).toHaveBeenCalledTimes(3);
     expect(await db.select().from(remoteBranchRules)).toMatchObject([
       { branch: "topic", requiresSignedCommits: true },
     ]);

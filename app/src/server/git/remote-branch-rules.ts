@@ -406,20 +406,32 @@ export async function settleSelectedMissingBranchPolicy(
   );
 }
 
-/** Signing evidence can block, but cannot authorize a checkout or stand in for branch lookup. */
+/**
+ * The pinned start's check of an existing selected branch: a fresh rule read
+ * settled by this caller alone, deciding from its own observation, else the
+ * stored rule. Still contended → a transient error, never lost access.
+ * Signing evidence can block, but cannot authorize a checkout or stand in for
+ * branch lookup.
+ */
 export async function assertSelectedRemoteBranchRules(
   db: AppDb,
   { anchor, provider }: SelectedBranchProvider,
   branch: string,
 ): Promise<void> {
-  const { requiresSignedCommits } = await settleSigningObservation(
+  const { observed, stored, contended } = await settleOnlineSigningObservation(
     db,
     anchor,
     branch,
     () => observeSigningRule(provider, branch),
     { branchIndependent: true },
   );
-  if (requiresSignedCommits) throw new GitProviderError(signedCommitsBaseMessage(branch));
+  if (contended)
+    throw new GitProviderError(
+      "The branch's signing policy could not be confirmed yet.",
+      503,
+      "transient",
+    );
+  if (observed ?? stored) throw new GitProviderError(signedCommitsBaseMessage(branch));
 }
 
 function refresh(
