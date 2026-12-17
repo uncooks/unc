@@ -57,6 +57,7 @@ async function readVisibleTask(
   id: string;
   projectId: string;
   kind: typeof tasks.$inferSelect.kind;
+  remoteId: string | null;
   cardChangeSeq: number;
   createdBy: string | null;
 }> {
@@ -65,6 +66,7 @@ async function readVisibleTask(
       id: tasks.id,
       projectId: tasks.projectId,
       kind: tasks.kind,
+      remoteId: tasks.remoteId,
       cardChangeSeq: tasks.cardChangeSeq,
       createdBy: tasks.createdBy,
     })
@@ -160,6 +162,7 @@ export const taskHeavySlicesRouter = router({
       withTaskSnapshot(ctx, input, async (tx, task) => {
         return {
           viewVersion: task.cardChangeSeq,
+          remoteId: task.remoteId,
           artifacts: await resolveArtifacts(tx, input.taskId, ctx.session.user.id),
           prEventStatuses: await resolvePrStatuses(tx, input.taskId),
         };

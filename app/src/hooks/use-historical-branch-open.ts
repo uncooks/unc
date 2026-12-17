@@ -45,7 +45,7 @@ export function useHistoricalBranchOpen(
       token.handle?.cancel();
       if (owner.current === token) owner.current = null;
     };
-  }, [key, viewerId]);
+  }, [key, viewerId, projectId]);
 
   if (!item) return { open: null, pending: false };
 
@@ -58,7 +58,9 @@ export function useHistoricalBranchOpen(
     const handle = startHistoricalBranchOpen(item, projectId, {
       reserve: () => window.open("about:blank", "_blank"),
       resolve: (input, signal) =>
-        utils.client.task.resolveHistoricalBranchLink.mutate(input, { signal }),
+        "sha" in input
+          ? utils.client.task.resolveHistoricalCommitLink.mutate(input, { signal })
+          : utils.client.task.resolveHistoricalBranchLink.mutate(input, { signal }),
       isCurrent: () => token.live && !isRealtimeShutdown(),
     });
     token.handle = handle;
@@ -66,8 +68,9 @@ export function useHistoricalBranchOpen(
     void handle.outcome.then((outcome) => {
       if (token.handle === handle) token.handle = null;
       setPendingHandle((current) => (current === handle ? null : current));
-      if (outcome === "denied") toast.error("Couldn't verify this branch");
-      else if (outcome === "blocked") toast.error("Couldn't open a new tab for this branch");
+      const kind = "sha" in item ? "commit" : "branch";
+      if (outcome === "denied") toast.error("Couldn't verify this " + kind);
+      else if (outcome === "blocked") toast.error("Couldn't open a new tab for this " + kind);
     });
   };
 

@@ -27,7 +27,8 @@ import {
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import { snapshotPatchUrl, SnapshotEmpty } from "@/components/diff-review/snapshot-presentation";
-import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
+import { useHistoricalBranchOpen } from "@/hooks/use-historical-branch-open";
+import { branchUrlFor } from "@/lib/git-urls";
 
 import { useCommandDraftStore } from "@/components/command-draft-provider";
 import { useCommandOutbox } from "@/components/command-outbox-provider";
@@ -216,7 +217,7 @@ function CommitDrawerEntryRenderer({
     ...(identity ? { sha: identity.sha } : {}),
   });
   const isLoading = artifactSlice.isLoading;
-  const links = useRepoLinks(entry.projectId);
+
   const isNarrow = useIsNarrow();
 
   // The comment draft lives HERE, not inside `DiffReview`.
@@ -314,15 +315,15 @@ function CommitDrawerEntryRenderer({
                 <>
                   <ShaRef
                     sha={commit.sha}
-                    links={links}
+                    entry={entry}
+                    remoteId={artifactSlice.data?.remoteId}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <ScopeFacts
                     scope={shownScope}
                     branch={shownBranch}
                     baseLabel={diff.data?.baseLabel ?? null}
-                    links={links}
-                    linkBranches={false}
+                    links={null}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <DiffQualityChips diff={entry.expanded ? diff : commitSnapshot} />
@@ -519,25 +520,18 @@ function ScopeFacts({
   branch,
   baseLabel,
   links,
-  linkBranches = true,
+
   withdrawn = false,
 }: {
   scope: DiffScope;
   branch: string;
   baseLabel: string | null;
   links: RepoLinks;
-  /**
-   * False for a commit: its branch and base are history, and the project's
-   * current repository may no longer be the one they were pushed to, so they
-   * read as text rather than link to whatever that repository holds today.
-   */
-  linkBranches?: boolean;
   /** The branch no longer carries this commit, so its sha links nowhere. */
   withdrawn?: boolean;
 }) {
-  const branchLinks = linkBranches ? links : null;
   // A scope drawer opened for an agent with no branch yet has nothing to name.
-  const branchRef = branch ? <BranchRef branch={branch} links={branchLinks} /> : null;
+  const branchRef = branch ? <BranchRef branch={branch} links={links} /> : null;
 
   if (scope === "uncommitted") {
     return (
@@ -550,7 +544,7 @@ function ScopeFacts({
   if (scope === "task") {
     return (
       <>
-        {baseLabel ? <BranchRef branch={baseLabel} links={branchLinks} /> : <span>base</span>}
+        {baseLabel ? <BranchRef branch={baseLabel} links={links} /> : <span>base</span>}
         <span aria-hidden>…</span>
         {branchRef ?? <span>this task</span>}
       </>
@@ -574,21 +568,28 @@ function ScopeFacts({
  */
 function ShaRef({
   sha,
-  links,
-  withdrawn = false,
+  entry,
+  remoteId,
+  withdrawn,
 }: {
   sha: string;
-  links: RepoLinks;
-  withdrawn?: boolean;
+  entry: CommitDrawerEntry;
+  remoteId: string | null | undefined;
+  withdrawn: boolean;
 }) {
+  const { projectId, taskId, artifactId } = entry;
+  const { open, pending } = useHistoricalBranchOpen(
+    remoteId && !withdrawn && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)
+      ? { projectId, taskId, remoteId, artifactId, sha }
+      : null,
+    projectId,
+  );
   return (
     <CopyableRef
       value={sha}
       display={sha.slice(0, 7)}
-      // A rewritten branch dropped this commit. The provider would answer
-      // 404, so the sha is plain text rather than a link that goes nowhere.
-      href={links && !withdrawn ? commitUrlFor(links.gitProvider, links.repoUrl, sha) : undefined}
-      linkProps={{ "data-testid": "commit-drawer-sha-link" }}
+      action={open ? { open, pending, testId: "commit-drawer-sha-link" } : undefined}
+      textProps={{ "data-testid": "commit-drawer-sha-text" }}
       copyLabel="Copy commit sha"
       className={withdrawn ? "shrink-0 line-through" : "shrink-0"}
     />

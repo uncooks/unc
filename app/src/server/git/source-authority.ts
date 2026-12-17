@@ -1,6 +1,8 @@
 import { and, eq, lte, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
 import {
+  agents,
+  taskEffects,
   artifacts,
   events,
   gitPushRequestOrigins,
@@ -15,7 +17,14 @@ import {
   type ForgeSourceObservation,
 } from "./source-authority-schema";
 export type { ForgeSource, ForgeSourceObservation } from "./source-authority-schema";
-import { canonicalRepoUrl } from "./repo-url";
+import {
+  executionGitRepository,
+  sameVerifiedGitRepository,
+  verifiedGitRepositorySchema,
+  savedGitRepoUrlSchema,
+} from "./verified-repository-owner";
+import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
+import { canonicalRepoUrl, effectiveGitRepoUrl } from "./repo-url";
 import { resolveProjectRepositoryId } from "./connection";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
@@ -177,4 +186,144 @@ export async function currentHistoricalBranchArtifactSource(
     repoUrl: push.repoUrl,
   });
   return repo && { ...repo, branch: push.branch };
+}
+
+/**
+ * CommitDetected and its new artifact share transaction time. Compare in SQL
+ * to preserve microseconds and never borrow a later observation on reconcile.
+ * An agent can change executions; an old incarnation needs its own launch.
+ */
+export async function historicalCommitEvidence(
+  db: AppDb,
+  item: { projectId: string; taskId: string; remoteId: string; artifactId: string; sha: string },
+) {
+  const rows = await db
+    .select({
+      ref: sql<{
+        sha: string;
+        branch: string;
+        rewriteRetired?: boolean;
+      }>`${artifacts.refData} - 'changedFiles'`,
+      eventId: events.id,
+      fact: events.payload,
+      agentId: agents.id,
+      generation: agents.executionGeneration,
+      runtime: agents.runtimeId,
+      incarnation: agents.turnIncarnationId,
+      snapshot: agents.executionRepo,
+      project: agents.executionProjectId,
+    })
+    .from(artifacts)
+    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+    .innerJoin(agents, and(eq(agents.taskId, tasks.id), eq(agents.id, artifacts.agentId)))
+    .innerJoin(
+      events,
+      and(
+        eq(events.taskId, tasks.id),
+        eq(events.agentId, agents.id),
+        eq(events.createdAt, artifacts.createdAt),
+        eq(events.lifecycleSubjectKind, "agent"),
+        eq(events.eventType, "CommitDetected"),
+        eq(events.source, "runtime"),
+        sql`${events.payload}->>'sha' = ${item.sha}`,
+      ),
+    )
+    .where(
+      and(
+        eq(tasks.id, item.taskId),
+        eq(tasks.projectId, item.projectId),
+        eq(tasks.remoteId, item.remoteId),
+        eq(artifacts.id, item.artifactId),
+        eq(artifacts.projectId, item.projectId),
+        eq(artifacts.type, "commit"),
+      ),
+    )
+    .limit(2);
+  const [row] = rows;
+  if (!row || rows.length !== 1 || row.ref.sha !== item.sha || row.ref.rewriteRetired) return null;
+  const parsed = agentLifecycleEventPayloadSchema.safeParse(row.fact);
+  if (!parsed.success || parsed.data.type !== "CommitDetected") return null;
+  const fact = parsed.data;
+  if (
+    fact.agentId !== row.agentId ||
+    fact.branch !== row.ref.branch ||
+    fact.streamObsoleteReason ||
+    !fact.spawnIncarnationId ||
+    fact.executionGeneration > row.generation
+  )
+    return null;
+
+  // Select only the main checkout identity, never credentials or linked repos.
+  const config = sql`${taskEffects.payload} #> '{launch,gitConfig}'`;
+  const launches = await db
+    .select({
+      id: taskEffects.id,
+      state: taskEffects.state,
+      frozen: sql<boolean>`${taskEffects.payload} ? 'launch'`,
+      repoUrl: sql<string>`${config} ->> 'repoUrl'`,
+      verifiedOwner: sql<
+        import("./verified-repository-owner").VerifiedRepositoryOwner | null
+      >`${config} -> 'verifiedOwner'`,
+      project: sql<string | null>`${config} ->> 'credentialProjectId'`,
+      worktree: sql<string>`${config} #>> '{worktree,type}'`,
+    })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.effectKind, "runtime_spawn"),
+        eq(taskEffects.taskId, item.taskId),
+        eq(taskEffects.agentId, String(row.agentId)),
+        eq(taskEffects.runtimeId, fact.runtimeId),
+        eq(taskEffects.executionGeneration, fact.executionGeneration),
+        eq(taskEffects.spawnIncarnationId, fact.spawnIncarnationId),
+      ),
+    )
+    .limit(2);
+  if (launches.length > 1) return null;
+  const [launch] = launches;
+  let repo = null;
+  if (launch?.frozen) {
+    const frozen = verifiedGitRepositorySchema.safeParse({
+      repoUrl: launch.repoUrl,
+      verifiedOwner: launch.verifiedOwner,
+    });
+    if (
+      !frozen.success ||
+      launch.worktree !== "Branch" ||
+      (launch.project !== null && launch.project !== item.projectId)
+    )
+      return null;
+    repo = frozen.data;
+  }
+  if (
+    row.generation === fact.executionGeneration &&
+    row.runtime === fact.runtimeId &&
+    row.incarnation === fact.spawnIncarnationId
+  ) {
+    const snapshot = row.snapshot;
+    const current = executionGitRepository(snapshot);
+    if (
+      !current ||
+      snapshot?.kind !== "git" ||
+      snapshot.readOnly ||
+      snapshot.projectId !== item.projectId ||
+      row.project !== item.projectId ||
+      !savedGitRepoUrlSchema.safeParse(snapshot.repoUrl).success ||
+      effectiveGitRepoUrl(snapshot.repoUrl) !== current.repoUrl ||
+      (repo && !sameVerifiedGitRepository(repo, current))
+    )
+      return null;
+    repo = current;
+  } else if (launch?.state !== "succeeded" || !repo) return null;
+  return {
+    eventId: row.eventId,
+    launchId: launch?.id,
+    generation: row.generation,
+    incarnation: row.incarnation,
+    frozen: {
+      repoUrl: repo.repoUrl,
+      gitProvider: repo.verifiedOwner.provider,
+      repoId: repo.verifiedOwner.repositoryId,
+    },
+  };
 }

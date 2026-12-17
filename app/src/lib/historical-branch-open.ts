@@ -1,10 +1,10 @@
 /**
- * Explicit opens of a historical pushed branch on its original repository.
+ * Explicit opens of a historical branch or commit on its original repository.
  *
  * History never carries a usable branch URL: a stored, cached or rebuilt one
  * can point at a repository that has since been replaced at the same path, or
  * at today's default instead of the one the branch was pushed to. Each open
- * therefore asks the server for fresh proof (`task.resolveHistoricalBranchLink`)
+ * therefore asks the server for fresh proof on each explicit click
  * and uses the answer once.
  *
  * The click reserves a blank tab synchronously, while the browser still counts
@@ -30,10 +30,13 @@ export const HISTORICAL_BRANCH_OPEN_DEADLINE_MS = 30_000;
 
 /** The task that owns the history plus the exact artifact or transcript event. */
 export type HistoricalBranchItem =
+  | { projectId: string; taskId: string; remoteId: string; artifactId: string; sha: string }
   | { taskId: string; artifactId: string }
   | { taskId: string; eventId: string };
 
 export function historicalBranchItemKey(item: HistoricalBranchItem): string {
+  if ("sha" in item)
+    return JSON.stringify([item.projectId, item.taskId, item.remoteId, item.artifactId, item.sha]);
   return "artifactId" in item
     ? `${item.taskId}:artifact:${item.artifactId}`
     : `${item.taskId}:event:${item.eventId}`;

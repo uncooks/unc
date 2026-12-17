@@ -13857,8 +13857,203 @@ describePostgres("account Git PAT authority races", () => {
       for (const item of items)
         expect(await api.resolveHistoricalBranchLink(item), JSON.stringify(item)).toBe(expected);
     }
-    return { api, ref, sidebar, taskId, branch, href, open, checkAll, push };
+    return { api, ref, sidebar, taskId, branch, href, open, checkAll, push, agentId };
   }
+
+  async function commitHistory() {
+    const { api, ref, taskId, agentId, branch } = await historicalBranch();
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    const spawnIncarnationId = randomUUID();
+    const artifactId = "commit-history";
+    const sha = "c".repeat(40);
+    const verifiedOwner = { provider: "github" as const, forgeOrigin: ORIGIN, repositoryId: "41" };
+    const snapshot = {
+      kind: "git" as const,
+      projectId: PROJECT,
+      repoUrl: REPO,
+      effectiveRepoUrl: REPO,
+      verifiedOwner,
+      gitProvider: "github" as const,
+      defaultBranch: "main",
+      readOnly: false,
+    };
+    await writer.db
+      .update(agents)
+      .set({
+        runtimeId,
+        turnIncarnationId: spawnIncarnationId,
+        executionRepo: snapshot,
+        executionProjectId: PROJECT,
+      })
+      .where(eq(agents.id, agentId));
+    await writer.db.transaction(async (tx) => {
+      await tx.insert(artifacts).values({
+        id: artifactId,
+        taskId,
+        agentId,
+        projectId: PROJECT,
+        type: "commit",
+        title: "history",
+        refData: { sha, branch, message: "history" },
+      });
+      await tx.insert(events).values([
+        {
+          id: "000000000000000000000000K1",
+          lifecycleSubjectKind: "agent",
+          lifecycleAgentId: agentId,
+          lifecycleTaskId: taskId,
+          taskId,
+          agentId,
+          eventType: "CommitDetected",
+          source: "runtime",
+          payload: {
+            type: "CommitDetected",
+            agentId,
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId,
+            sha,
+            branch,
+            message: "history",
+            changedFileCount: 0,
+          },
+        },
+        {
+          id: "000000000000000000000000K2",
+          taskId,
+          agentId,
+          eventType: "ArtifactCreated",
+          source: "system",
+          payload: {
+            type: "ArtifactCreated",
+            artifactType: "commit",
+            artifactId,
+            title: "history",
+            url: OTHER_REPO + "/commit/" + sha,
+          },
+        },
+      ]);
+    });
+    const input = { taskId, artifactId, projectId: PROJECT, remoteId: ref.remoteId, sha };
+    const open = () => api.resolveHistoricalCommitLink(input);
+    await create();
+    return {
+      api,
+      input,
+      agentId,
+      open,
+      href: REPO + "/commit/" + sha,
+      snapshot,
+      spawnIncarnationId,
+      runtimeId,
+      branch,
+    };
+  }
+
+  it("binds historical commit opens to the displayed SHA and exact retained launch", async () => {
+    const { api, input, agentId, open, href, snapshot, spawnIncarnationId, runtimeId, branch } =
+      await commitHistory();
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    const history = await api.loadPreviousSession({
+      projectId: PROJECT,
+      taskId: input.taskId,
+      beforeEventId: "zzz",
+      verbose: true,
+    });
+    const created = history.find((e) => e.id === "000000000000000000000000K2");
+    expect(created?.payload).toMatchObject({ title: "history" });
+    expect(created?.payload).not.toHaveProperty("url");
+    expect(await api.resolveHistoricalCommitLink({ ...input, sha: "d".repeat(40) })).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+    expect(await open()).toBe(href);
+    await writer.db
+      .update(agents)
+      .set({
+        executionGeneration: 1,
+        turnIncarnationId: randomUUID(),
+        executionRepo: {
+          ...snapshot,
+          verifiedOwner: { ...snapshot.verifiedOwner, repositoryId: "42" },
+        },
+      })
+      .where(eq(agents.id, agentId));
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+    await writer.db.insert(taskEffects).values({
+      id: "historical-launch",
+      effectKind: "runtime_spawn",
+      target: String(agentId),
+      originCycle: 1,
+      taskId: input.taskId,
+      agentId: String(agentId),
+      executionGeneration: 0,
+      spawnIncarnationId,
+      runtimeId,
+      state: "succeeded",
+      payload: {
+        requestId: "start",
+        launch: {
+          initialPrompt: "",
+          adapterType: "claude",
+          model: "sonnet",
+          jwtRole: "coordinator",
+          linkedRepos: [],
+          gitConfig: {
+            verifiedOwner: snapshot.verifiedOwner,
+            repoUrl: REPO,
+            worktree: { type: "Branch", branch, parentBranch: "main" },
+            authScheme: null,
+          },
+        },
+      },
+    });
+    expect(await open()).toBe(href);
+    exactSetupMismatch();
+    expect(await open()).toBeNull();
+    expect(await conflictRevision(input.remoteId)).toEqual(expect.any(String));
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it("rejects historical commit re-pointing during proof and refuses to borrow the original fact", async () => {
+    const { api, input, open } = await commitHistory();
+    const sha = "d".repeat(40);
+    nextProof = {
+      repoUrl: REPO,
+      resolve: async (proof) => {
+        await writer.query(
+          "UPDATE artifacts SET ref_data=jsonb_set(ref_data,'{sha}',to_jsonb($1::text)) WHERE id=$2",
+          [sha, input.artifactId],
+        );
+        return proof;
+      },
+    };
+    expect(await open()).toBeNull();
+    expect(nextProof).toBeUndefined();
+    expect(await open()).toBeNull();
+    expect(await api.resolveHistoricalCommitLink({ ...input, sha })).toBeNull();
+  });
+
+  it("rejects a revoked historical commit reader before send", async () => {
+    const { open } = await commitHistory();
+    const before = vi.fn(revokeReader);
+    const sent = interceptRemoteSend("direct", before);
+    expect(await open()).toBeNull();
+    expect(before).toHaveBeenCalledOnce();
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("rejects unpinned historical commits without a probe", async () => {
+    const { input, open } = await commitHistory();
+    await writer.db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, input.taskId));
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+  });
 
   it("resolves historical sidebar and both event forms lazily, never from defaults or journal URLs", async () => {
     const { api, ref, taskId, branch, checkAll } = await historicalBranch("fix/retry+metrics");

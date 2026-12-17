@@ -36,6 +36,7 @@ export function CopyableRef({
   value,
   display,
   href,
+  action,
   linkProps,
   textProps,
   copyLabel = "Copy ref",
@@ -44,6 +45,7 @@ export function CopyableRef({
   value: string;
   display?: string;
   href?: string;
+  action?: { open: () => void; pending: boolean; testId: string };
   linkProps?: Omit<ComponentProps<"a">, "href" | "children"> & { "data-testid"?: string };
   textProps?: Pick<ComponentProps<"span">, "title"> & { "data-testid"?: string };
   copyLabel?: string;
@@ -58,7 +60,18 @@ export function CopyableRef({
         className,
       )}
     >
-      {href ? (
+      {action ? (
+        <button
+          type="button"
+          className="inline-flex min-w-0 cursor-pointer items-center gap-1 transition-colors hover:text-t1"
+          data-testid={action.testId}
+          aria-busy={action.pending}
+          onClick={action.open}
+        >
+          <span className="min-w-0 truncate">{shown}</span>
+          <ExternalLink className="size-[1em] shrink-0" aria-hidden="true" />
+        </button>
+      ) : href ? (
         <a
           target="_blank"
           rel="noopener noreferrer"

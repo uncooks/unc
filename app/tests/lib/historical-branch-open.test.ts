@@ -93,7 +93,12 @@ vi.mock("@/contexts/viewer", () => ({ useViewer: () => ({ id: hooks.viewerId }) 
 vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
-      client: { task: { resolveHistoricalBranchLink: { mutate: hooks.mutate } } },
+      client: {
+        task: {
+          resolveHistoricalBranchLink: { mutate: hooks.mutate },
+          resolveHistoricalCommitLink: { mutate: hooks.mutate },
+        },
+      },
     }),
   },
 }));
@@ -506,6 +511,38 @@ describe("useHistoricalBranchOpen", () => {
   });
 
   afterEach(unmount);
+
+  it.each(["viewer", "pin", "sha", "withdrawn"])(
+    "cancels a held SHA reply on a %s change",
+    async (change) => {
+      const item = {
+        projectId: "p",
+        taskId: "a",
+        artifactId: "commit-a",
+        remoteId: "original",
+        sha: "a".repeat(40),
+      };
+      commit(item).open?.();
+      expect(hooks.mutate).toHaveBeenCalledExactlyOnceWith(item, {
+        signal: expect.any(AbortSignal) as AbortSignal,
+      });
+      if (change === "viewer") hooks.viewerId = "viewer-b";
+      commit(
+        change === "withdrawn"
+          ? null
+          : {
+              ...item,
+              remoteId: change === "pin" ? "other" : item.remoteId,
+              sha: change === "sha" ? "b".repeat(40) : item.sha,
+            },
+      );
+      expect(tab.closes).toBe(1);
+      reply.resolve(URL_A);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(clicks).toEqual([]);
+    },
+  );
 
   it("renders text, with no open, for a row without an exact item", () => {
     expect(commit(null)).toEqual({ open: null, pending: false });

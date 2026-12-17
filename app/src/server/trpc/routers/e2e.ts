@@ -5761,6 +5761,9 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       z.discriminatedUnion("kind", [
         z.strictObject({
           kind: z.literal("pin"),
+          execution: z
+            .strictObject({ agentId: z.number().int().positive(), branch: z.string().min(1) })
+            .optional(),
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           repoUrl: z.url(),
@@ -5856,6 +5859,31 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
                 })
               ).id;
             await tx.update(tasks).set({ remoteId: id }).where(eq(tasks.id, input.taskId));
+            if (input.execution) {
+              await tx
+                .update(agents)
+                .set({
+                  executionProjectId: project.id,
+                  branchName: input.execution.branch,
+                  executionRepo: {
+                    kind: "git",
+                    projectId: project.id,
+                    readOnly: false,
+                    gitProvider: input.gitProvider,
+                    defaultBranch: project.defaultBranch ?? "main",
+                    repoUrl: input.repoUrl,
+                    effectiveRepoUrl: input.repoUrl,
+                    verifiedOwner: {
+                      provider: input.gitProvider,
+                      forgeOrigin: coordinates.origin,
+                      repositoryId: input.forgeRepoId,
+                    },
+                  },
+                })
+                .where(
+                  and(eq(agents.taskId, input.taskId), eq(agents.id, input.execution.agentId)),
+                );
+            }
             return id;
           });
           return { remoteId };
@@ -6261,6 +6289,10 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           taskId: z.string().min(1),
           artifactId: z.string().min(1),
           withdrawn: z.boolean(),
+          sha: z
+            .string()
+            .regex(/^[a-f0-9]{40}$/)
+            .optional(),
         })
         .strict(),
     )
@@ -6284,9 +6316,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
             const updated = await ownerTx
               .update(artifacts)
               .set({
-                refData: input.withdrawn
-                  ? sql`${artifacts.refData} || '{"rewriteRetired": true}'::jsonb`
-                  : sql`${artifacts.refData} - 'rewriteRetired'`,
+                refData: input.sha
+                  ? sql`jsonb_set(${artifacts.refData},'{sha}',to_jsonb(${input.sha}::text))`
+                  : input.withdrawn
+                    ? sql`${artifacts.refData} || '{"rewriteRetired": true}'::jsonb`
+                    : sql`${artifacts.refData} - 'rewriteRetired'`,
               })
               .where(
                 and(

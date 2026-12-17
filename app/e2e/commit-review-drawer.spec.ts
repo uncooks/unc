@@ -441,17 +441,18 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByText("2 files ·", { exact: false })).toBeVisible();
     await expect(page.getByText("+13", { exact: false }).first()).toBeVisible();
 
-    // The identity lives in the drawer HEADER, once. The sha links out; the
+    // The identity lives in the drawer HEADER, once. The unpinned sha is text; the
     // branch is history, so it reads as text rather than linking to whatever
     // the project's current repository holds under that name today.
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(/7094b08/);
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveText(/7094b08/);
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
     await expect(page.getByTestId("commit-drawer-branch")).toContainText(
       "unc/commit-review-454/coordinator",
     );
     await expect(page.getByTestId("commit-drawer-branch-link")).toHaveCount(0);
     // The short sha is shown; the full one is what gets copied.
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-    await page.getByTestId("commit-drawer-sha-link").hover();
+    await page.getByTestId("commit-drawer-sha-text").hover();
     await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
     // The kind names the strip; the commit message is the title.
@@ -1828,7 +1829,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const branchBox = await branch.boundingBox();
     expect(branchBox).not.toBeNull();
     if (branchBox) expect(branchBox.width).toBeGreaterThan(60);
-    await expect(page.getByTestId("commit-drawer-sha-link")).toBeVisible();
+    await expect(page.getByTestId("commit-drawer-sha-text")).toBeVisible();
 
     // The control cluster is inside the drawer rather than clipped off its left
     // edge: overlaid in the corner it ran ~360px wide against a 370px drawer,
@@ -2170,12 +2171,12 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
 
     // The surviving sidebar row is the amended commit.
     await sidebarRow(newer).click();
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveText(
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveText(
       new RegExp(AMENDED_SHA.slice(0, 7)),
       { timeout: 20_000 },
     );
     await page.keyboard.press("Escape");
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
+    await expect(page.getByTestId("commit-drawer-sha-text")).toHaveCount(0);
     // The withdrawn chat row still opens its commit, marked as withdrawn.
     await chatRow(older).click();
     await expect(page.getByTestId("commit-drawer-withdrawn")).toBeVisible({ timeout: 20_000 });
@@ -2345,11 +2346,20 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect
       .poll(() => page.evaluate(() => navigator.clipboard.readText()))
       .toBe("unc/commit-review-454/coordinator");
-    // The sha keeps its link.
-    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveAttribute(
-      "href",
-      `${sibling.repoUrl}/commit/${SHA}`,
-    );
+    // A pin without producing execution evidence cannot open any destination.
+    await expect(content.locator('a[href*="/commit/"]')).toHaveCount(0);
+    const sha = page.getByTestId("commit-drawer-sha-link");
+    await expect(sha).toHaveText(SHA.slice(0, 7));
+    const reply = page.waitForResponse((r) => r.url().includes("task.resolveHistoricalCommitLink"));
+    const tab = page.context().waitForEvent("page");
+    await sha.click();
+    expect((await reply).status()).toBe(200);
+    expect(await (await reply).json()).toMatchObject({ result: { data: { json: null } } });
+    const reserved = await tab;
+    await expect.poll(() => reserved.isClosed()).toBe(true);
+    await sha.hover();
+    await content.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
 
     // Expanded to the task scope, the base ref is text too.
     await enterReview(page);

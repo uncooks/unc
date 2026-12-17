@@ -20,8 +20,13 @@ import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import { managerKindSql } from "@/lib/manager-task";
 import { not } from "drizzle-orm";
-import { branchUrlFor } from "@/lib/git-urls";
-import { currentHistoricalBranchArtifactSource } from "@/server/git/source-authority";
+import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
+import { isDeepStrictEqual } from "node:util";
+import {
+  currentHistoricalRepositorySource,
+  historicalCommitEvidence,
+  currentHistoricalBranchArtifactSource,
+} from "@/server/git/source-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
@@ -1843,6 +1848,47 @@ const taskCrudRouter = router({
     }),
 
   // POST only: current proof is for this explicit open, never a cacheable task field.
+  resolveHistoricalCommitLink: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        remoteId: z.string().min(1),
+        artifactId: z.string().min(1),
+        sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if ((ctx.requestCallCount ?? 1) !== 1) return null;
+      const userId = ctx.session.user.id;
+      const { taskId, projectId, remoteId, sha } = input;
+      const { accountId, task, membershipId } = await getTaskForUser(ctx.db, userId, taskId);
+      if (task.projectId !== projectId || task.remoteId !== remoteId) return null;
+      const evidence = await historicalCommitEvidence(ctx.db, input);
+      if (!evidence) return null;
+      const source = await currentHistoricalRepositorySource(
+        ctx.db,
+        { accountId, projectId, taskId, userId, membershipId },
+        evidence.frozen,
+      );
+      if (
+        !source ||
+        /\.git$/i.test(source.repoUrl) ||
+        !isDeepStrictEqual(evidence, await historicalCommitEvidence(ctx.db, input))
+      )
+        return null;
+      const current = await getTaskForUser(ctx.db, userId, taskId);
+      if (
+        current.accountId !== accountId ||
+        current.membershipId !== membershipId ||
+        current.task.projectId !== projectId ||
+        current.task.remoteId !== remoteId ||
+        current.task.cardChangeSeq !== task.cardChangeSeq
+      )
+        return null;
+      return commitUrlFor(source.gitProvider, source.repoUrl, sha);
+    }),
+
   resolveHistoricalBranchLink: protectedProcedure
     .input(
       z.union([
