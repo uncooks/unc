@@ -1076,32 +1076,30 @@ export const e2eRouter = router({
       return { defaultBranch };
     }),
 
-  /**
-   * Makes an attached remote the project's default through the production
-   * write the remote settings use, and tells the project's viewers.
-   */
+  // Exercise the settings procedures without exposing their staged router.
+  remoteSettingsVersion: protectedProcedure
+    .input(z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const { projectRemotesRouter } = await import("./project-remotes");
+      return (await projectRemotesRouter.createCaller(ctx).get(input)).version;
+    }),
+
   setDefaultRemote: protectedProcedure
     .input(
       z.strictObject({
         accountId: z.string().min(1),
         projectId: z.string().min(1),
         remoteId: z.string().min(1),
+        version: z.string().min(1),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       assertBehavioralE2eGate();
       await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      if (project.accountId !== input.accountId)
-        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-      await ctx.db.transaction((tx) =>
-        setDefaultProjectRemote(tx, {
-          accountId: input.accountId,
-          projectId: project.id,
-          id: input.remoteId,
-        }),
-      );
-      await publishProjectChanged(ctx.db, project.id);
+      const { projectRemotesRouter } = await import("./project-remotes");
+      await projectRemotesRouter.createCaller(ctx).setDefault(input);
       return { remoteId: input.remoteId };
     }),
 

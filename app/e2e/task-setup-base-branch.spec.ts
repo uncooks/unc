@@ -1542,11 +1542,12 @@ test.describe("task setup: base branch with several remotes", () => {
             .some((read) => read.remoteId === singleOriginId && read.baseBranch === "develop"),
         )
         .toBe(true);
-      // One remote is implied: the write names no remote.
+      // One remote needs no picker but is still explicit on the wire.
       const write = stub.order.find((entry) => entry.startsWith("task.update:"));
       expect(write).toBeDefined();
-      expect(JSON.parse(write?.slice("task.update:".length) ?? "{}")).not.toHaveProperty(
+      expect(JSON.parse(write?.slice("task.update:".length) ?? "{}")).toHaveProperty(
         "remoteId",
+        singleOriginId,
       );
 
       // No remote at all: today's row, today's unscoped reads.
@@ -3116,11 +3117,36 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       .toEqual([target.bRemoteId, TYPED]);
     return goalId;
   }
+  /** A grant line can render from earlier existence evidence. Wait for the
+   * ordinary check of the granted revision before changing provider answers. */
+  async function grantAndSettle(page: Page, branch: string) {
+    const reply = page.waitForResponse((response) => {
+      const url = decodeURIComponent(response.url());
+      return (
+        url.includes("project.checkBranchExists") &&
+        url.includes(`"branch":"${branch}"`) &&
+        !url.includes('"policyEvidence"') &&
+        !url.includes('"draft"')
+      );
+    });
+    await ui(page).create.click();
+    const response = await reply;
+    expect(response.ok()).toBe(true);
+    await response.finished();
+    await nextFrame(page);
+    const input = superjson.deserialize<StubInput>(
+      JSON.parse(new URL(response.url()).searchParams.get("input") ?? "{}") as Parameters<
+        typeof superjson.deserialize
+      >[0],
+    );
+    expect(input.scope?.expectedCardChangeSeq).toBeDefined();
+    return input.scope?.expectedCardChangeSeq;
+  }
   /** Consent through the page: Create, then the grant line from the saved setup. */
   async function consent(page: Page) {
     const view = ui(page);
     await expect(view.create).toHaveText("Create from develop");
-    await view.create.click();
+    await grantAndSettle(page, TYPED);
     await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
     await expect(view.create).toHaveCount(0);
   }
@@ -3233,9 +3259,10 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       "signing",
       "misc",
       "single",
+      "empty",
       "long",
     ]) {
-      const single = name === "single";
+      const single = name === "single" || name === "empty";
       const project = await client.project.createForAccount.mutate({
         accountId: seed.organizationId,
         slug: `policy-${name}-${unique}`,
@@ -3369,21 +3396,33 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await pill.click();
         await expect.poll(() => openedUrls(page)).toEqual([bReadme]);
         for (const remoteId of [target.bRemoteId, target.aRemoteId]) {
-          await client.e2e.setDefaultRemote.mutate({
-            accountId: seed.organizationId,
-            projectId,
-            remoteId,
+          const owner = { accountId: seed.organizationId, projectId };
+          const version = await client.e2e.remoteSettingsVersion.query(owner);
+          const refreshed = page.waitForResponse(async (response) => {
+            const index =
+              decodeURIComponent(new URL(response.url()).pathname)
+                .split("/api/trpc/")[1]
+                ?.split(",")
+                .indexOf("task.repositorySetup") ?? -1;
+            if (index < 0 || !response.ok()) return false;
+            const entry = ((await response.json()) as BatchEntry[])[index];
+            if (!entry || !("result" in entry)) return false;
+            const setup = superjson.deserialize<{
+              remoteId: string;
+              remotes: { id: string; isDefault: boolean }[];
+            }>(entry.result.data);
+            return (
+              setup.remoteId === target.bRemoteId &&
+              setup.remotes.some((r) => r.id === remoteId && r.isDefault)
+            );
           });
-          await expect
-            .poll(async () =>
-              (await client.task.repositorySetup.query({ projectId, taskId })).remotes
-                .filter((remote) => remote.isDefault)
-                .map((remote) => remote.name),
-            )
-            .toEqual([remoteId === target.bRemoteId ? "b" : "origin"]);
+          await client.e2e.setDefaultRemote.mutate({ ...owner, remoteId, version });
+          await refreshed;
+          await nextFrame(page);
           await expect(view.rest).toHaveText("b/develop");
+          const beforeOpen = await openedUrls(page);
           await pill.click();
-          await expect.poll(async () => (await openedUrls(page)).at(-1)).toBe(bReadme);
+          await expect.poll(() => openedUrls(page)).toEqual([...beforeOpen, bReadme]);
         }
         expect(await openedUrls(page)).toEqual([bReadme, bReadme, bReadme]);
         const settled = await client.task.repositorySetup.query({ projectId, taskId });
@@ -3743,7 +3782,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await readable(view.create.locator("[title]"));
         await shoot(page, info, `goal-base-wide-${slug}-create`, view.rest, view.line, view.create);
 
-        await view.create.click();
+        const expectedCardChangeSeq = await grantAndSettle(page, target);
         const grantLine = `Will be created from ${source} when the goal starts.`;
         await expect(view.line).toHaveText(grantLine);
         await expect(view.line).toHaveAttribute("title", grantLine);
@@ -3763,9 +3802,18 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await shoot(page, info, `goal-base-wide-${slug}-retry`, view.rest, view.line, view.retry);
         expect(gate.calls).toHaveLength(0);
         provider.refuse(B_ID, target, false);
-        await view.retry.click();
+        await view.retry.focus();
+        await page.keyboard.press("Enter");
         await expect(view.line).toHaveText(grantLine, { timeout: 20_000 });
         await beside(view.line);
+        await view.primary.click();
+        await expect.poll(() => gate.calls.length).toBe(1);
+        expect(gate.calls[0]?.input).toMatchObject({
+          projectId,
+          taskId: goalId,
+          expectedCardChangeSeq,
+        });
+        await refuseStart(page, gate);
       } finally {
         provider.refuse(B_ID, target, false);
         await gate.dispose();
@@ -3818,7 +3866,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       await fits(view.rest, view.line, view.create, label);
       await shoot(page, info, "goal-base-long-create-mobile", view.rest, view.line, view.create);
 
-      await view.create.click();
+      const expectedCardChangeSeq = await grantAndSettle(page, LONG_TARGET);
       const grantLine = `Will be created from ${LONG_SOURCE} when the goal starts.`;
       await expect(view.line).toHaveText(grantLine);
       await fits(view.rest, view.line);
@@ -3840,7 +3888,11 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       await fits(view.rest, view.line);
       await view.primary.click();
       await expect.poll(() => gate.calls.length).toBe(1);
-      expect(gate.calls[0]?.input).toMatchObject({ projectId, taskId: goalId });
+      expect(gate.calls[0]?.input).toMatchObject({
+        projectId,
+        taskId: goalId,
+        expectedCardChangeSeq,
+      });
       await refuseStart(page, gate);
     } finally {
       provider.refuse(B_ID, LONG_TARGET, false);
@@ -4005,6 +4057,57 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     }
   });
 
+  test("an open second editor observes consent without a reload", async ({ page }) => {
+    const client = await apiClient(page);
+    const target = fixture("misc");
+    provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+    const goalId = await typedGoal(page, client, target);
+    await expect(ui(page).create).toBeVisible();
+    const reader = await page.context().newPage();
+    try {
+      await openTask(reader, goalId);
+      await expect(ui(reader).line).toHaveText(missingLine, { timeout: 20000 });
+      await expect(ui(reader).primary).toBeDisabled();
+      await consent(page);
+      await expect(ui(reader).line).toHaveText(
+        "Will be created from develop when the goal starts.",
+        { timeout: 20000 },
+      );
+      await expect(ui(reader).primary).toBeEnabled();
+    } finally {
+      await reader.close();
+    }
+  });
+
+  test("after retirement of the last remote, Other cannot select Code", async ({ page }) => {
+    const client = await apiClient(page);
+    const target = fixture("empty");
+    const answer = await client.task.create.mutate({
+      projectId: target.projectId,
+      workflowId: target.workflowId,
+      slug: "answer-only",
+      title: "Other task",
+      content: "A question.",
+      requirePlanApproval: false,
+      deliverable: "answer",
+    });
+    await openTask(page, answer.id);
+    const code = page.getByTestId("task-setup-deliverable-code");
+    await expect(code).toBeEnabled({ timeout: 20000 });
+    // Seed retirement directly: the settings removal preflight deliberately
+    // blocks projects with outstanding hook work or live execution claims.
+    await client.e2e.historicalBranchFixture.mutate({
+      kind: "retire",
+      projectId: target.projectId,
+      remoteId: target.bRemoteId,
+    });
+    await expect(code).toBeDisabled({ timeout: 20000 });
+    expect(
+      (await client.task.repositorySetup.query({ projectId: target.projectId, taskId: answer.id }))
+        .remotes,
+    ).toEqual([]);
+  });
+
   test("one remote: the same consent through the branch field; a locked or scratch task offers none", async ({
     page,
   }) => {
@@ -4027,7 +4130,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       )
       .toBe(TYPED);
     await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
-    await view.create.click();
+    await grantAndSettle(page, TYPED);
     await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
 
     // A locked goal: the same typed missing branch, Create offered while the
