@@ -61,6 +61,8 @@ export interface ForgeCiDemand {
   observation?: boolean;
   terminal?: boolean;
   terminalPipelineId?: string;
+  /** A signed MR pipeline source or a frozen exact provider binding, not merely an IID. */
+  terminalMrPipeline?: boolean;
   /** Pipeline-level terminal hook: the read is due now instead of after the debounce. */
   settled?: boolean;
   branch?: string;
@@ -208,8 +210,13 @@ export async function mergeCiHeadDemand(
   if (authority.provider === "gitlab" && input.terminal) {
     const zero = witnesses.find((w) => w.prNumber === 0);
     const hints = current.terminalDemand ? (zero?.terminalHints ?? [{ id: null }]) : [];
-    const hint = { id: input.terminalPipelineId ?? null, mr: input.prNumber };
-    if (!hints.some((h) => h.id === hint.id && h.mr === hint.mr)) hints.push(hint);
+    const id = input.terminalPipelineId ?? null;
+    const mr = input.prNumber;
+    const bound =
+      lane === "pinned" && id && mr && input.terminalMrPipeline && input.signedRequestId;
+    const hint = hints.find((h) => h.id === id && h.mr === mr);
+    if (!hint) hints.push({ id, mr, ...(bound && { mrPipelineRequestId: bound }) });
+    else if (bound && !hint.mrPipelineRequestId) hint.mrPipelineRequestId = bound;
     if (zero) witnesses.splice(witnesses.indexOf(zero), 1);
     witnesses.push({
       ...(zero ?? { prNumber: 0, pipelineSha: null }),

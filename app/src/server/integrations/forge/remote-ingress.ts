@@ -539,7 +539,14 @@ async function stageFacts(
         target,
         source,
         occurrence,
-        reservation: reservation && { ...reservation, pipelineId },
+        reservation: reservation && {
+          ...reservation,
+          pipelineId,
+          mrPipeline:
+            target.provider === "gitlab" &&
+            input.event === "Pipeline Hook" &&
+            object(input.payload.object_attributes).source === "merge_request_event",
+        },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"
     )

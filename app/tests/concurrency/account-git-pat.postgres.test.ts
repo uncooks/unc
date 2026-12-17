@@ -3494,6 +3494,7 @@ describePostgres("account Git PAT authority races", () => {
   async function exactRefresh(
     f: Pick<Fixture, "db" | "projectId" | "read">,
     terminalPipelineId?: string,
+    { terminalMrPipeline = false, prNumber = 7, signedRequestId = "501" } = {},
   ) {
     const { mergeCiHeadDemand } = await import("@/server/integrations/forge/ci-demand");
     const { lockPinnedCiProjection } = await import("@/server/integrations/forge/ci-handoff");
@@ -3507,8 +3508,9 @@ describePostgres("account Git PAT authority races", () => {
           authority: row.authority,
           sha: row.headSha,
           projectIds: [f.projectId],
-          prNumber: 7,
-          signedRequestId: "501",
+          prNumber,
+          signedRequestId,
+          terminalMrPipeline,
           terminal: !!terminalPipelineId,
           terminalPipelineId,
           observation: true,
@@ -3598,10 +3600,19 @@ describePostgres("account Git PAT authority races", () => {
     return attempt;
   }
 
-  it.each(["failure", "success"] as const)(
-    "pinned CI holds exact review on a passing predecessor of signed terminal %s",
-    async (conclusion) => {
+  async function clearScalarProject(f: Fixture) {
+    await f.db
+      .update(projects)
+      .set({ repoUrl: null, gitProvider: null, defaultBranch: null, forgeRepoId: null })
+      .where(eq(projects.id, f.projectId));
+  }
+
+  it.each(["failure", "success", "skipped", "no-proof", "common-head"] as const)(
+    "pinned CI holds exact review through signed pipeline replacement: %s",
+    async (mode) => {
+      const conclusion = mode === "failure" ? "failure" : "success";
       const a = await pinnedFixture("gitlab");
+      if (mode === "skipped") await clearScalarProject(a);
       const attempt = await parkArtifactReview(a);
       const { pollRequest } = await import("@/server/integrations/forge/request-work");
       const { machineReviewReady } = await import("@/server/engine/review-readiness");
@@ -3619,27 +3630,44 @@ describePostgres("account Git PAT authority races", () => {
       expect(await attempt.ready()).toBe(true);
       expect(await ready()).toBe(true);
       const view = await watchCi(a);
-      await exactRefresh(a, "15");
+      await exactRefresh(a, "15", { terminalMrPipeline: mode !== "no-proof" });
       expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
-      b.replies.push(pipeline(14), pipeline(21));
-      const partial = await b.run();
-      expect(partial.terminalDemand).toBe(true);
-      expect(partial.prWitnesses.find((w) => w.prNumber === 7)).toMatchObject({
-        status: "unknown",
-        scope: { state: "outstanding" },
-      });
-      expect(partial.prWitnesses.find((w) => w.prNumber === 8)).toMatchObject({
-        pipelineId: "21",
-        status: "passed",
-      });
-      expect(await ready()).toBe(false);
       const future = new Date(Date.now() + 900000);
-      expect(await tickReview(a.db, a.taskId, future)).toHaveProperty("next");
-      expect(await notifications()).toHaveLength(0);
-      expect(await attempt.ready()).toBe(false);
-      expect((await view.fresh())?.reviewChecksPending).toBe(true);
-      expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
-      b.replies.push(pipeline(15, 15, conclusion), pipeline(21));
+      if (mode !== "skipped") {
+        const current =
+          mode === "common-head"
+            ? { ...pipeline(16), mrPipelineId: null }
+            : pipeline(mode === "no-proof" ? 16 : 14);
+        b.replies.push(
+          current,
+          mode === "common-head" ? withPush(pipeline(21), pipeline(16)) : pipeline(21),
+        );
+        const partial = await b.run();
+        expect(partial.terminalDemand).toBe(true);
+        expect(partial.prWitnesses.find((w) => w.prNumber === 7)).toMatchObject({
+          status: "unknown",
+          scope: { state: "outstanding" },
+        });
+        expect(partial.prWitnesses.find((w) => w.prNumber === 8)).toMatchObject({
+          pipelineId: "21",
+          status: "passed",
+        });
+        expect(await ready()).toBe(false);
+
+        expect(await tickReview(a.db, a.taskId, future)).toHaveProperty("next");
+        expect(await notifications()).toHaveLength(0);
+        expect(await attempt.ready()).toBe(false);
+        expect((await view.fresh())?.reviewChecksPending).toBe(true);
+        expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+
+        if (mode === "no-proof") await exactRefresh(a, "15", { terminalMrPipeline: true });
+        if (mode === "common-head") await exactRefresh(a, "16", { terminalMrPipeline: true });
+      } else {
+        expect(await ready()).toBe(false);
+        expect(await notifications()).toHaveLength(0);
+      }
+      const next = mode === "failure" || mode === "success" ? 15 : 16;
+      b.replies.push(pipeline(next, next, conclusion), pipeline(21));
       expect((await b.run()).terminalDemand).toBe(false);
       expect((await view.fresh())?.reviewChecksPending).toBe(false);
       expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(false);
@@ -3650,11 +3678,23 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it.each(["no-reader", "moved", "missing", "missing-commit", "held", "common"] as const)(
-    "pinned CI scopes a running refresh across %s",
-    async (mode) => {
+  const refreshVariants = [
+    "no-reader",
+    "moved",
+    "missing",
+    "missing-commit",
+    "held",
+    "common",
+    "remote-moved",
+    "remote-held",
+  ] as const;
+  it.each(refreshVariants)(
+    "pinned CI scopes a running refresh across shared-head siblings: %s",
+    async (variant) => {
+      const mode = variant.replace("remote-", "");
       const a = await pinnedFixture("gitlab");
       const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+      if (variant.startsWith("remote-")) await clearScalarProject(b);
       const attempt = await parkArtifactReview(b);
       b.replies.push(pipeline(11, 11, "failure"), { ...empty, mrPipelineId: null });
       await b.run();
@@ -7464,6 +7504,7 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "reached-empty"],
     ["github", "linked-result"],
     ["gitlab", "linked-result"],
+    ["gitlab", "linked-result-migrated"],
     ["github", "result-first"],
     ["gitlab", "result-first"],
     ["github", "pat-takeover"],
@@ -7587,7 +7628,7 @@ describePostgres("account Git PAT authority races", () => {
         repositoryIds,
         repositorySelection: "selected",
       });
-      if (scenario === "linked-result" || poll)
+      if (scenario.startsWith("linked-result") || poll)
         await writer.query("delete from runtimes where id<>$1", [runtimeId]);
       const socket = await env.session("publication socket");
       setTestDb(socket.db);
@@ -8285,7 +8326,8 @@ describePostgres("account Git PAT authority races", () => {
             mergeCommitSha: (status.number === 4 ? "e" : "d").repeat(40),
           });
         }
-        let machineRead = false,
+        let linkedPipeline: number | null = 13,
+          machineRead = false,
           tagOnly = false,
           withdrawn = false,
           red = false;
@@ -8317,7 +8359,7 @@ describePostgres("account Git PAT authority races", () => {
                 headRepository: { id: "41", fullPath: "team/subgroup/app" },
               });
             if (op.type === "readCommitChecks") {
-              if (gh) return ack(scenario === "linked-result" ? empty : inventory());
+              if (gh) return ack(scenario.startsWith("linked-result") ? empty : inventory());
               if (tagOnly) {
                 expect(op.retainedPipelineIds).toEqual(["88"]);
                 return ack({
@@ -8336,8 +8378,16 @@ describePostgres("account Git PAT authority races", () => {
                 pullRequestNumber: 3,
                 separatePipelines: true,
               });
+              if (linkedPipeline === null)
+                return ack({
+                  ...empty,
+                  mrPipelineId: null,
+                  commonPipelineIds: [],
+                  excludedTagPipelineIds: [],
+                });
+              const current = red ? 12 : linkedPipeline;
               const sample = withPush(
-                pipeline(red ? 12 : 13, red ? 12 : 13, red ? "failure" : "success"),
+                pipeline(current, current, red ? "failure" : "success"),
                 pipeline(9),
               );
               return ack({
@@ -8631,7 +8681,7 @@ describePostgres("account Git PAT authority races", () => {
           await restart();
           expect(await read()).toHaveLength(0);
           await coverage(true);
-          if (scenario === "linked-result") {
+          if (scenario.startsWith("linked-result")) {
             const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
             if (!task?.inboxDeliveryId) throw Error("Missing admission");
             await db.update(tasks).set({ inboxDeliveryId: null }).where(eq(tasks.id, taskId));
@@ -10450,7 +10500,7 @@ describePostgres("account Git PAT authority races", () => {
               return;
             }
             await restartProducer(source.headSha, true);
-            if (scenario === "linked-result") {
+            if (scenario.startsWith("linked-result")) {
               const { machineReviewReady } = await import("@/server/engine/review-readiness");
               const { ensureDeliverableReviewFixture } =
                 await import("../helpers/task-review-state");
@@ -10471,6 +10521,25 @@ describePostgres("account Git PAT authority races", () => {
                 );
               const ready = () =>
                 db.transaction((tx) => machineReviewReady(tx, taskId, new Date(0), future));
+              if (!gh)
+                await db
+                  .update(projects)
+                  .set(
+                    scenario === "linked-result-migrated"
+                      ? {
+                          repoUrl: GITLAB_SIBLING,
+                          gitProvider: "gitlab",
+                          defaultBranch: "main",
+                          forgeRepoId: "42",
+                        }
+                      : {
+                          repoUrl: null,
+                          gitProvider: null,
+                          defaultBranch: null,
+                          forgeRepoId: null,
+                        },
+                  )
+                  .where(eq(projects.id, projectId));
               await ensureDeliverableReviewFixture(db, taskId);
               await db.update(tasks).set({ reviewNotifyDueAt: null }).where(eq(tasks.id, taskId));
               red = !gh;
@@ -10501,34 +10570,70 @@ describePostgres("account Git PAT authority races", () => {
               );
               await machine().drain();
               expect(await ready()).toBe(gh);
-              if (gh) {
-                const [anchor] = await db
-                  .select({ at: resultAttemptPublications.createdAt })
-                  .from(resultAttemptPublications)
-                  .where(eq(resultAttemptPublications.taskId, taskId));
-                if (!anchor) throw Error("missing publication");
-                const { REVIEW_RELEASE_GRACE_MS } =
-                  await import("@/server/task-state/review-release-grace");
-                const [phase] = await db
-                  .select()
-                  .from(taskStates)
-                  .where(eq(taskStates.taskId, taskId));
-                if (!phase) throw Error("missing phase");
-                const dwell = new Date(
-                  Math.max(anchor.at.getTime(), phase.phaseChangedAt.getTime()) +
-                    REVIEW_RELEASE_GRACE_MS,
-                );
-                await db
-                  .update(tasks)
-                  .set({ reviewNotifyDueAt: anchor.at })
-                  .where(eq(tasks.id, taskId));
-                expect(await tick(new Date(dwell.getTime() - 1))).toEqual({ next: dwell });
+              const { observeCiView } = await import("../helpers/forge-state");
+              const view = await observeCiView(db, taskId, projectId, accountId, actorUserId);
+              const refreshLinked = async (id?: string) => {
+                const [head] = await db.select().from(forgeCiHeadStates);
+                if (!head) throw Error("missing head");
+                await exactRefresh({ db, projectId, read: () => Promise.resolve(head) }, id, {
+                  terminalMrPipeline: !!id,
+                  prNumber: 3,
+                  signedRequestId: "500",
+                });
+                expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+                expect(await ready()).toBe(false);
+              };
+              if (!gh) {
+                linkedPipeline = null;
+                await refreshLinked();
+                await machine().drain();
+                const fresh = await view.fresh();
+                expect(fresh?.ciReportDueBy).toBeTruthy();
+                expect(view.frames.at(-1)).toMatchObject({
+                  toVersion: fresh?.version,
+                  entity: { reviewChecksPending: false, ciReportDueBy: fresh?.ciReportDueBy },
+                });
+                linkedPipeline = 14;
               }
+              const [anchor] = await db
+                .select({ at: resultAttemptPublications.createdAt })
+                .from(resultAttemptPublications)
+                .where(eq(resultAttemptPublications.taskId, taskId));
+              if (!anchor) throw Error("missing publication");
+              const { REVIEW_RELEASE_GRACE_MS } =
+                await import("@/server/task-state/review-release-grace");
+              const [phase] = await db
+                .select()
+                .from(taskStates)
+                .where(eq(taskStates.taskId, taskId));
+              if (!phase) throw Error("missing phase");
+              const dwell = new Date(
+                Math.max(anchor.at.getTime(), phase.phaseChangedAt.getTime()) +
+                  REVIEW_RELEASE_GRACE_MS,
+              );
+              await db
+                .update(tasks)
+                .set({ reviewNotifyDueAt: anchor.at })
+                .where(eq(tasks.id, taskId));
+              expect(await tick(new Date(dwell.getTime() - 1))).toEqual({ next: dwell });
+              if (!gh) await refreshLinked();
               red = false;
               await machine().refresh();
               await machine().drain();
               expect(await ready()).toBe(true);
               expect(await pending()).toBe(false);
+              if (!gh) {
+                await refreshLinked("15");
+                linkedPipeline = 16;
+                await machine().drain();
+                expect(await ready()).toBe(true);
+                const settled = await view.fresh();
+                expect(view.frames.at(-1)?.toVersion).toBe(settled?.version);
+                const resident = { ...view.initial };
+                for (const frame of view.frames) Object.assign(resident, frame.entity);
+                expect(resident).toMatchObject({ reviewChecksPending: false, ciReportDueBy: null });
+                expect(settled).toMatchObject({ reviewChecksPending: false, ciReportDueBy: null });
+              }
               expect(
                 (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.reviewNotifyDueAt,
               ).not.toBeNull();
@@ -10609,7 +10714,6 @@ describePostgres("account Git PAT authority races", () => {
               ]);
               expect(await ready()).toBe(true);
               if (!gh) {
-                const { observeCiView } = await import("../helpers/forge-state");
                 const linked = await observeCiView(db, taskId, projectId, accountId, actorUserId);
                 const [head] = await db.select().from(forgeCiHeadStates);
                 if (!head) throw Error("missing head");

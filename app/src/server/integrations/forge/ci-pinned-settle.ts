@@ -544,7 +544,7 @@ export async function settlePinnedCi(
   }
   function resolveScopes(current: Claim["owners"]) {
     const held = holds(current);
-    const remaining = hints.filter(({ id, mr }) => {
+    const remaining = hints.filter(({ id, mr, mrPipelineRequestId }) => {
       if (mr && displaced?.has(mr)) return false;
       const affected = candidates?.filter((s) => !held.has(s.mr) && (!mr || s.mr === mr));
       if (!affected?.length || read.status !== "ok") return true;
@@ -552,6 +552,19 @@ export async function settlePinnedCi(
       if (!id) return !terminal || !!held.size || !!displaced?.size;
       return !affected.some((s) => {
         const inventory = s.exact;
+        // The signed MR pipeline may already have been replaced before the first
+        // read. Only a terminal, provider-bound successor on that same lane counts.
+        if (mrPipelineRequestId) {
+          const current = inventory.mrPipelineId;
+          return (
+            !!s.terminal &&
+            mr === s.mr &&
+            s.witness.coveredMrId === mrPipelineRequestId &&
+            !!current &&
+            !inventory.commonPipelineIds?.includes(current) &&
+            (current === id || (Number.isSafeInteger(Number(id)) && Number(current) > Number(id)))
+          );
+        }
         if (inventory.excludedTagPipelineIds?.includes(id)) return true;
         if (!s.terminal) return false;
         if (s.sample.items.some((i) => i.pipelineId === id)) return true;

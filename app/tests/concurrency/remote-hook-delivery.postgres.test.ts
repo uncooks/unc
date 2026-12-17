@@ -1363,6 +1363,7 @@ describePostgres("remote webhook transport", () => {
       ["Pipeline Hook", "resident-expired-after"],
       ["Pipeline Hook", "retained"],
       ["Pipeline Hook", "ci-only"],
+      ["Pipeline Hook", "skipped"],
       ["Pipeline Hook", "running"],
       ["Pipeline Hook", "common"],
       ["Pipeline Hook", "witnessed"],
@@ -1373,6 +1374,7 @@ describePostgres("remote webhook transport", () => {
       async (event, mode) => {
         const resident = [
           "ci-only",
+          "skipped",
           "running",
           "resident-expired-before",
           "resident-expired-after",
@@ -1468,7 +1470,8 @@ describePostgres("remote webhook transport", () => {
                 object_kind: "pipeline",
                 ...(mode === "common" ? {} : { merge_request: { iid: 12 } }),
                 object_attributes: {
-                  id: 99,
+                  id: mode === "skipped" ? 97 : 99,
+                  ...(mode === "skipped" && { source: "merge_request_event" }),
                   sha: synthetic,
                   status: mode === "running" ? "running" : "failed",
                   ref: headBranch,
@@ -1579,6 +1582,10 @@ describePostgres("remote webhook transport", () => {
           const ci = pinnedCiJob(first.db, writeMachineCi);
           const [head] = await first.query<{ id: string }>("select id from forge_ci_head_states");
           const claim = must(await ci.claim(must(head, "head").id), "claim");
+          if (mode === "skipped")
+            expect(claim.row.prWitnesses.find((w) => w.prNumber === 0)?.terminalHints).toEqual([
+              { id: "97", mr: 12, mrPipelineRequestId: "112" },
+            ]);
           holdChecks = { entered: barrier(), resume: barrier() };
           const run = ci.run(claim);
           try {

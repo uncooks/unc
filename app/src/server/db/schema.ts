@@ -11708,7 +11708,7 @@ export const forgeCiHeadStates = pgTable(
             state: "covered" | "outstanding" | "displaced";
           };
           retainedMrPipelineId?: string;
-          terminalHints?: { id: string | null; mr?: number }[];
+          terminalHints?: { id: string | null; mr?: number; mrPipelineRequestId?: string }[];
           pipelineId?: string | null;
           status?: "empty" | "passed" | "failed" | "cancelled" | "unknown" | "pending";
           episodeStart?: number;

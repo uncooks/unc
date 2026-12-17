@@ -61,6 +61,7 @@ const frozenSchema = z.strictObject({
       state: z.enum(["reserved", "admitted", "discarded"]),
       copies: z.array(z.uuid()),
       terminalPipelineId: z.string().optional(),
+      terminalMrPipeline: z.literal(true).optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -103,7 +104,12 @@ interface RepositoryFactInput {
   source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
   signedGitlabId?: string;
-  reservation?: { pipelineId?: string; binding: string; phase: "reserve" | "consume" };
+  reservation?: {
+    pipelineId?: string;
+    mrPipeline?: boolean;
+    binding: string;
+    phase: "reserve" | "consume";
+  };
 }
 
 function ownership(ref: RemoteRef) {
@@ -234,8 +240,10 @@ export async function stageForgeRepositoryFact(
       if (m.state === "admitted" || first.completion) return "duplicate";
       if (phase === "consume") {
         m.state = "admitted";
-        if (payload.ci?.terminal && reservation.pipelineId)
+        if (payload.ci?.terminal && reservation.pipelineId) {
           m.terminalPipelineId = reservation.pipelineId;
+          if (reservation.mrPipeline && payload.ci.mergeRequestIid) m.terminalMrPipeline = true;
+        }
       } else {
         m.state = "reserved";
         if (!m.copies.includes(binding)) m.copies.push(binding);
@@ -721,6 +729,7 @@ export async function recoverMachineFacts(db: AppDb) {
                 ...(terminal && {
                   terminal: true,
                   terminalPipelineId: m.terminalPipelineId,
+                  terminalMrPipeline: !!witnessedMr || (!!exactMr && m.terminalMrPipeline),
                 }),
                 observation: true,
                 settled: true,
