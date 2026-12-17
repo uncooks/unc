@@ -948,8 +948,7 @@ type SpawnCheckout = Arc<std::sync::Mutex<Option<CheckoutPin>>>;
 
 /// Publish an already pinned directory. Only Linux can give Git the
 /// descriptor itself rather than reopening a possibly replaced pathname.
-/// False means the protected stage cannot be renamed across mounts and
-/// the caller must use ordinary creation without a cleanup handoff.
+/// False means Git added across mounts without a cleanup handoff.
 #[cfg(target_os = "linux")]
 fn try_add_pinned_checkout(
     pin: &SpawnCheckout,
@@ -1017,6 +1016,20 @@ fn try_add_pinned_checkout(
             if error.kind() == std::io::ErrorKind::CrossesDevices
                 && roots.worktrees.directory_identity(relative)?.is_none()
             {
+                #[cfg(test)]
+                if let Some((SpawnPhase::FallbackAdd, gate)) = gate {
+                    gate.wait();
+                }
+                // The verified predecessor is already gone. Never run a
+                // stale-path reclaimer across the fallback handoff.
+                let path = roots.worktrees.descriptor_path().join(relative);
+                match path.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => return Err(review::mismatch()),
+                }
+                *pin.lock().unwrap() = None;
+                add(&path)?;
                 return Ok(false);
             }
             return Err(error.into());
@@ -1064,9 +1077,7 @@ fn try_add_pinned_checkout(
         Ok(true)
     })();
     staging.remove_empty_child_if_identity(stage, stage_identity)?;
-    if matches!(result, Ok(false)) {
-        *pin.lock().unwrap() = None;
-    } else if rolled_back {
+    if rolled_back {
         bucket.sync_directory()?;
         pin.lock().unwrap().as_mut().unwrap().workspace = None;
     }
@@ -1100,6 +1111,8 @@ enum SpawnPhase {
     Clone,
     Fetch,
     LinkedRepos,
+    #[cfg(all(test, target_os = "linux"))]
+    FallbackAdd,
     #[cfg(all(test, target_os = "linux"))]
     PublishCheckout,
     #[cfg(all(test, target_os = "linux"))]
@@ -2803,7 +2816,18 @@ impl RuntimeEngine {
                     // Retirement uses the verified checkout’s descriptor identity.
                     let identity = match &checkout {
                         Some(pin) => pin.workspace.as_ref().map(|w| w.identity()).transpose()?,
-                        None => root.directory_identity(relative)?,
+                        // A non-directory blocks creation, not terminal
+                        // publication. Keep the address with no unlink proof;
+                        // cleanup must still check the occupied path.
+                        None => match root.directory_identity(relative) {
+                            Err(error)
+                                if git_worktree
+                                    && error.kind() == std::io::ErrorKind::NotADirectory =>
+                            {
+                                None
+                            }
+                            result => result?,
+                        },
                     };
                     Self::durable_relative_path(root, relative, identity)
                 })
@@ -14624,6 +14648,7 @@ async fn perform_spawn_inner(
                 };
                 SpawnPhase::Worktree.set(&git_phase);
                 checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
+                let ordinary_add = !pin_fresh_add;
                 #[cfg(target_os = "linux")]
                 let mut pin_fresh_add = pin_fresh_add;
                 let created_git_worktree;
@@ -14650,7 +14675,7 @@ async fn perform_spawn_inner(
                                     |dest| worktree::add_detached_in_empty_dir(&bare_path, dest, &remote_ref),
                                 )?;
                             }
-                            if !pin_fresh_add {
+                            if ordinary_add {
                                 worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
                             }
                             #[cfg(test)]
@@ -14788,7 +14813,7 @@ async fn perform_spawn_inner(
                                         ),
                                     )?;
                                 }
-                                if !pin_fresh_add {
+                                if ordinary_add {
                                     worktree::worktree_add_branch_with_eviction_policy(
                                         &bare_path, &wt_path, &branch, &start_point,
                                         preserve_branch, local_start_point, true,
@@ -28212,6 +28237,8 @@ esac
     async fn cancelled_spawn_cross_mount_add_has_no_new_cleanup_authority() {
         for detached in [false, true] {
             interrupted_checkout(detached, CheckoutStop::CrossMount).await;
+            interrupted_checkout(detached, CheckoutStop::CrossMountRun).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackConflict).await;
         }
     }
 
@@ -28220,6 +28247,8 @@ esac
     async fn cancelled_spawn_exdev_conflicts_publish_failure_without_sampling_the_leaf() {
         interrupted_checkout(false, CheckoutStop::FileConflict).await;
         interrupted_checkout(true, CheckoutStop::SymlinkConflict).await;
+        interrupted_checkout(false, CheckoutStop::ExistingFile).await;
+        interrupted_checkout(true, CheckoutStop::ExistingSymlink).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -28231,6 +28260,10 @@ esac
     #[cfg(target_os = "linux")]
     enum CheckoutStop {
         CrossMount,
+        CrossMountRun,
+        FallbackConflict,
+        ExistingFile,
+        ExistingSymlink,
         FileConflict,
         SymlinkConflict,
         Unconfined,
@@ -28260,7 +28293,19 @@ esac
         let repos = tempfile::tempdir().unwrap();
         let disk = tempfile::tempdir().unwrap();
         let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
-        let cross_mount = matches!(stop_mode, CheckoutStop::CrossMount);
+        let cross_mount = matches!(
+            stop_mode,
+            CheckoutStop::CrossMount | CheckoutStop::CrossMountRun | CheckoutStop::FallbackConflict
+        );
+        let occupied = matches!(stop_mode, CheckoutStop::FallbackConflict);
+        let early = matches!(
+            stop_mode,
+            CheckoutStop::ExistingFile | CheckoutStop::ExistingSymlink
+        );
+        let symlink = matches!(
+            stop_mode,
+            CheckoutStop::SymlinkConflict | CheckoutStop::ExistingSymlink
+        );
         let conflict = matches!(
             stop_mode,
             CheckoutStop::FileConflict | CheckoutStop::SymlinkConflict
@@ -28332,7 +28377,9 @@ esac
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.spawn_phase_gate.lock().unwrap() = Some((
-            if conflict {
+            if occupied {
+                SpawnPhase::FallbackAdd
+            } else if conflict {
                 SpawnPhase::PublishCheckout
             } else if at_git {
                 SpawnPhase::GitAdd
@@ -28351,11 +28398,41 @@ esac
             *engine.retirement_metadata_gate.lock().unwrap() =
                 Some((agent.clone(), retire.clone()));
         }
+        if early {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(origin.path(), &path).unwrap();
+            } else {
+                std::fs::write(&path, "foreign").unwrap();
+            }
+        }
         let mut signals = engine.subscribe_signals();
         engine.handle_command(cmd).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+        if !early {
+            tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+                .await
+                .unwrap();
+        }
+        if matches!(stop_mode, CheckoutStop::CrossMountRun) {
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::AgentSpawned { agent_id, .. } => {
+                            assert_eq!(agent_id, agent);
+                            break;
+                        }
+                        Signal::SpawnFailed { .. } => panic!("cross-mount launch failed"),
+                        _ => {}
+                    }
+                }
+            })
             .await
             .unwrap();
+            assert!(path.join("file.txt").exists());
+            engine.stop_all_agents().await;
+            return;
+        }
         let command = |keep_worktree| Command::StopAgent {
             agent_id: agent.clone(),
             reason: None,
@@ -28371,9 +28448,11 @@ esac
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(incarnation),
         };
-        if failed_add || conflict {
-            let symlink = matches!(stop_mode, CheckoutStop::SymlinkConflict);
-            if symlink {
+        if failed_add || conflict || occupied || early {
+            if occupied {
+                std::fs::create_dir_all(path.join("nested")).unwrap();
+                std::fs::write(path.join("nested/foreign"), b"keep").unwrap();
+            } else if conflict && symlink {
                 std::os::unix::fs::symlink(origin.path(), &path).unwrap();
             } else if conflict {
                 std::fs::write(&path, "foreign").unwrap();
@@ -28398,10 +28477,25 @@ esac
                 .await
                 .unwrap()
                 .unwrap();
-            if conflict {
+            if conflict || occupied || early {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while engine.spawning.read().await.contains_key(&agent) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!engine.agents.read().await.contains_key(&agent));
                 assert_eq!(exit.worktree.unwrap().target_inode, 0);
                 assert!(!exit.physical_cleanup_complete);
-                if symlink {
+                engine
+                    .handle_command(command(false))
+                    .await
+                    .expect_err("blocked path cannot be acknowledged as cleaned");
+                if occupied {
+                    assert_eq!(std::fs::read(path.join("nested/foreign")).unwrap(), b"keep");
+                    assert!(!path.join(".git").exists());
+                } else if symlink {
                     assert_eq!(std::fs::read_link(&path).unwrap(), origin.path());
                 } else {
                     assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
