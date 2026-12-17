@@ -1,6 +1,7 @@
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { historicalCommitCandidates } from "@/server/git/source-authority";
 import { withDbRetry } from "@/server/db/retry";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { TRPCError } from "@trpc/server";
@@ -57,6 +58,7 @@ async function readVisibleTask(
   id: string;
   projectId: string;
   kind: typeof tasks.$inferSelect.kind;
+  remoteId: string | null;
   cardChangeSeq: number;
   createdBy: string | null;
 }> {
@@ -65,6 +67,7 @@ async function readVisibleTask(
       id: tasks.id,
       projectId: tasks.projectId,
       kind: tasks.kind,
+      remoteId: tasks.remoteId,
       cardChangeSeq: tasks.cardChangeSeq,
       createdBy: tasks.createdBy,
     })
@@ -160,6 +163,10 @@ export const taskHeavySlicesRouter = router({
       withTaskSnapshot(ctx, input, async (tx, task) => {
         return {
           viewVersion: task.cardChangeSeq,
+          remoteId: task.remoteId,
+          commitCandidates: task.remoteId
+            ? await historicalCommitCandidates(tx, { ...input, remoteId: task.remoteId })
+            : [],
           artifacts: await resolveArtifacts(tx, input.taskId, ctx.session.user.id),
           prEventStatuses: await resolvePrStatuses(tx, input.taskId),
         };

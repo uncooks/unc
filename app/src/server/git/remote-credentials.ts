@@ -1236,6 +1236,7 @@ export async function currentHistoricalRepositorySource(
     membershipId: string;
   },
   frozen: RepositoryObservation,
+  admitCommit?: (tx: Tx) => Promise<boolean>,
 ): Promise<RepositoryObservation | null> {
   try {
     const remote = await readTaskPinnedRepository(db, target);
@@ -1250,21 +1251,40 @@ export async function currentHistoricalRepositorySource(
       projectId: target.projectId,
       repoUrl: remote.repoUrl,
     };
-    const handle = await prepareRemoteProbe(db, request, {
-      history: {
-        taskId: target.taskId,
-        userId: target.userId,
-        membershipId: target.membershipId,
-        remoteId: remote.id,
-        frozen,
-      },
-    });
+    const history = {
+      taskId: target.taskId,
+      userId: target.userId,
+      membershipId: target.membershipId,
+      remoteId: remote.id,
+      frozen,
+    };
+    const handle = await prepareRemoteProbe(db, request, { history });
     const proof = proofs.get(handle);
     if (!proof) return null;
     return await db.transaction(async (tx) => {
-      await confirmRemoteProbe(tx, request, handle, undefined, { nonWaiting: true });
+      // Admit the displayed commit while the reader, pin and winning grant are
+      // still fenced. All provider I/O finishes before this transaction.
+      await confirmRemoteProbe(
+        tx,
+        request,
+        handle,
+        admitCommit
+          ? () =>
+              lockHistoricalRead(tx, proof.anchor, {
+                ...history,
+                appGeneration: proof.appGeneration,
+              })
+          : undefined,
+        { nonWaiting: true },
+      );
       const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
-      if (current?.id !== remote.id || (await wallClockMs(tx)) >= proof.deadline) return null;
+      if (
+        current?.id !== remote.id ||
+        (admitCommit && !(await admitCommit(tx))) ||
+        (await wallClockMs(tx)) >= proof.deadline ||
+        performance.now() - proof.started >= SETUP_PROOF_TTL_MS
+      )
+        return null;
       return historicalRepositoryCoordinates(current, frozen, proof.observation);
     });
   } catch {

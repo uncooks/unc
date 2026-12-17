@@ -8476,26 +8476,10 @@ async function handleRuntimeSignalCore(
                   "CommitDetected is missing exact process lifecycle identity",
                 );
               }
-              // Look up project to construct the commit URL
-              const projectRows = await db
-                .select({
-                  projectId: tasks.projectId,
-                  repoUrl: projects.repoUrl,
-                  gitProvider: projects.gitProvider,
-                })
-                .from(agents)
-                .innerJoin(tasks, eq(agents.taskId, tasks.id))
-                .innerJoin(projects, eq(tasks.projectId, projects.id))
-                .where(eq(agents.id, commitAgentId))
-                .limit(1);
-              const proj = projectRows[0];
-              let commitUrl: string | undefined;
-              if (proj?.repoUrl) {
-                const base = proj.repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
-                const sep = proj.gitProvider === "gitlab" ? "/-" : "";
-                commitUrl = `${base}${sep}/commit/${signal.sha}`;
-              }
-
+              const [proj] = await db
+                .select({ projectId: tasks.projectId })
+                .from(tasks)
+                .where(eq(tasks.id, tid));
               const commitArtifactId = ulid();
               const resultInvalidationPostcommit: import("@/server/engine/results/invalidation").FrozenResultInvalidationPostcommitCollector =
                 [];
@@ -8628,7 +8612,6 @@ async function handleRuntimeSignalCore(
                     title: signal.message,
                     subtitle: signal.branch,
                     artifactId: commitArtifactId,
-                    ...(commitUrl ? { url: commitUrl } : {}),
                   },
                 });
                 return { kind: "inserted", event, lifecycle, invalidation } as const;

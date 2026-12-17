@@ -430,8 +430,7 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
         );
       }
       // Commit artifacts open the shared diff drawer (same as right sidebar)
-      // when both an artifactId and a taskId are known. Falls back to the
-      // external commit URL for legacy events that pre-date `artifactId`.
+      // only with exact drawer identity. Cached commit URLs are not authority.
       const commitDispatchTarget =
         ev.artifactType === "commit" &&
         ev.artifactId != null &&
@@ -484,7 +483,7 @@ export const ChatTranscriptEventRow = memo(function ChatTranscriptEventRow({
           />
         );
       }
-      if (ev.url) {
+      if (ev.artifactType !== "commit" && ev.url) {
         return (
           <TranscriptMetaRow
             icon={artifactIcon}

@@ -1,3 +1,4 @@
+import { publishRepositoryGrantLoss } from "@/server/git/repository-grant-loss";
 import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { listProjectWakeBots } from "@/server/integrations/wake-bot-settings";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
@@ -1132,6 +1133,8 @@ export const directoryRouter = router({
           defaultProjectCleared: defaultLost,
         };
       });
+      if (isCoverageProvider(original.provider))
+        await publishRepositoryGrantLoss(ctx.db, result.stoppedProjectIds);
       await onMcpCredentialsChanged(ctx.db, input.accountIntegrationId);
       return result;
     }),
@@ -1650,7 +1653,7 @@ export const directoryRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await getAccountIntegrationForAdmin(ctx, input.accountIntegrationId);
+      const original = await getAccountIntegrationForAdmin(ctx, input.accountIntegrationId);
       const now = new Date();
       const result = await ctx.db.transaction(async (tx) => {
         const [integration] = await tx
@@ -1782,6 +1785,8 @@ export const directoryRouter = router({
           defaultProjectCleared,
         };
       });
+      if (isCoverageProvider(original.provider) && result.accessRevision !== input.accessRevision)
+        await publishRepositoryGrantLoss(ctx.db, [input.projectId]);
       await onMcpCredentialsChanged(ctx.db, input.accountIntegrationId);
       return result;
     }),

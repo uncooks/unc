@@ -1182,23 +1182,6 @@ export function taskSidebarGitSection(input: {
   return branch ? { kind: "retained-branch", branch } : null;
 }
 
-function artifactHref(
-  gitProvider: GitProvider,
-  repoUrl: string,
-  artifact: { type: ArtifactType; refData: ArtifactRefData; prUrl: string | null },
-): string | null {
-  if (artifact.type === "pr") return artifact.prUrl;
-  const base = repoWebBase(repoUrl);
-  const sep = gitProvider === "gitlab" ? "/-" : "";
-  const sha = artifact.refData.sha;
-  if (artifact.type === "commit" && typeof sha === "string") {
-    return `${base}${sep}/commit/${sha}`;
-  }
-  // A pushed branch never links from the current project: its repository may
-  // have been replaced or re-defaulted since. `HistoricalBranchRow` verifies it.
-  return null;
-}
-
 /**
  * Where the PR dot points: GitLab's page for the exact pipeline stored in
  * `ciRun`, GitHub's checks tab for the PR head commit. `null` when the stored
@@ -5202,8 +5185,8 @@ export function ArtifactRow({
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
   const href =
-    rowAction === "link" && gitProvider && repoUrl
-      ? artifactHref(gitProvider, repoUrl, artifact)
+    rowAction === "link" && gitProvider && repoUrl && artifact.type === "pr"
+      ? artifact.prUrl
       : null;
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.

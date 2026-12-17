@@ -1,3 +1,4 @@
+import * as userSignals from "@/server/engine/user-signals";
 import { randomUUID } from "node:crypto";
 import { users, workflows } from "@/server/db/schema";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -719,6 +720,39 @@ describe("directory writers on a GitLab bot", () => {
       (await db.select().from(projects).where(eq(projects.id, "p-two")))[0]?.forgeAutomation,
     ).toBeNull();
     expect(await caller.loop.list({ projectId: "p-two" })).toHaveLength(0);
+  });
+
+  it("signals only lost bot grants for account edits, project revoke and removal", async () => {
+    for (const id of ["one", "two", "three"]) await seedProject(id);
+    const { integrationId } = await create();
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    try {
+      const accountIntegrationId = integrationId;
+      const { accessRevision } = await caller.directory.setIntegrationAccess({
+        accountIntegrationId,
+        accessRevision: 0,
+        mode: "selected_projects",
+        projects: ["one", "two"].map((projectId) => ({
+          projectId,
+          runtimeId: null,
+          workflowId: null,
+        })),
+      });
+      const revoked = await caller.directory.revokeProjectAccess({
+        accountIntegrationId,
+        projectId: "one",
+        accessRevision,
+      });
+      await caller.directory.revokeProjectAccess({
+        accountIntegrationId,
+        projectId: "one",
+        accessRevision: revoked.accessRevision,
+      });
+      await caller.accountGitlabBot.remove({ integrationId });
+      expect(signal.mock.calls.map(([, id]) => id)).toEqual(["three", "one", "two"]);
+    } finally {
+      signal.mockRestore();
+    }
   });
 
   it("grant and revoke emit access_changed; disconnect is refused", async () => {

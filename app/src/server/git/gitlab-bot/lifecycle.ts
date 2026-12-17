@@ -1,3 +1,7 @@
+import {
+  grantedRepositoryProjects,
+  publishRepositoryGrantLoss,
+} from "@/server/git/repository-grant-loss";
 import { GitProviderError } from "@/server/git/errors";
 import type { ObserverHooks } from "../observer-scan";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
@@ -541,7 +545,7 @@ export async function refreshGitlabBot(
 
 /** Deletes the row, its token and writes `removed`, all under the row lock. */
 export async function removeGitlabBot(db: AppDb, integrationId: string): Promise<void> {
-  await db.transaction(async (tx) => {
+  const lost = await db.transaction(async (tx) => {
     const [row] = await tx
       .select({ id: accountIntegrations.id, provider: accountIntegrations.provider })
       .from(accountIntegrations)
@@ -549,6 +553,7 @@ export async function removeGitlabBot(db: AppDb, integrationId: string): Promise
       .limit(1)
       .for("update");
     if (row?.provider !== "gitlab_bot") throw new GitlabBotError("not_found");
+    const projectIds = await grantedRepositoryProjects(tx, integrationId);
     const [deleted] = await tx
       .delete(accountIntegrations)
       .where(eq(accountIntegrations.id, integrationId))
@@ -563,5 +568,7 @@ export async function removeGitlabBot(db: AppDb, integrationId: string): Promise
       lifecycleRevision: deleted.lifecycleRevision,
       accessRevision: deleted.accessRevision,
     });
+    return projectIds;
   });
+  await publishRepositoryGrantLoss(db, lost);
 }

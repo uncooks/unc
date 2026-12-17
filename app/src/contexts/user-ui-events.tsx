@@ -230,6 +230,15 @@ export async function resetRepositoryReads(
   await queryClient.resetQueries(filters);
 }
 
+// Invalidation alone leaves inactive requests alive. Cancel before the scoped
+// or broad refresh so a remount keeps cached rows but cannot join a stale read.
+function cancelArtifactReads(queryClient: QueryClient, projectId?: string) {
+  const scope = projectId === undefined ? undefined : { projectId };
+  return queryClient.cancelQueries({
+    queryKey: getQueryKey(trpc.task.artifactSlice, scope, "query"),
+  });
+}
+
 /**
  * Result views and the task document sidebar carry refs formatted with the
  * project's slug. After a slug change an already-loaded view would send
@@ -1206,6 +1215,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
+                cancelArtifactReads(queryClient, signal.projectId),
+                utils.task.artifactSlice.invalidate({ projectId: signal.projectId }),
               ]).then(() => undefined),
             ),
           );
@@ -1263,6 +1274,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     await Promise.allSettled([
       observeClientWork(catchUpRepositoryReads(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
+      // A missed retirement changes commit eligibility without a task update.
+      observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) =>

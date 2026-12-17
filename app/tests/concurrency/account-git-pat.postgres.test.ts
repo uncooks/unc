@@ -1,3 +1,11 @@
+import { accountGithubAppRouter } from "@/server/trpc/routers/account-github-app";
+import { registerUserSubscriber } from "@/server/ui/user-hub";
+import { parseUserSignalJson } from "@/lib/user-event-wire";
+import {
+  cancelHistoricalBranchOpensForProject,
+  setHistoricalCommitSocket,
+  startHistoricalBranchOpen,
+} from "@/lib/historical-branch-open";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import * as connection from "@/server/runtime/connection";
 import { socketOwnerTestReplicas } from "../helpers/replica";
@@ -15322,8 +15330,286 @@ describePostgres("account Git PAT authority races", () => {
       for (const item of items)
         expect(await api.resolveHistoricalBranchLink(item), JSON.stringify(item)).toBe(expected);
     }
-    return { api, ref, sidebar, taskId, branch, href, open, checkAll, push };
+    return { api, ref, sidebar, taskId, branch, href, open, checkAll, push, agentId };
   }
+
+  async function commitHistory(source: "pat" | "app" = "pat") {
+    const { api, ref, taskId, agentId, branch } = await historicalBranch();
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+    const spawnIncarnationId = randomUUID();
+    const artifactId = "commit-history";
+    const sha = "c".repeat(40);
+    const verifiedOwner = { provider: "github" as const, forgeOrigin: ORIGIN, repositoryId: "41" };
+    const snapshot = {
+      kind: "git" as const,
+      projectId: PROJECT,
+      repoUrl: REPO,
+      effectiveRepoUrl: REPO,
+      verifiedOwner,
+      gitProvider: "github" as const,
+      defaultBranch: "main",
+      readOnly: false,
+    };
+    await writer.db
+      .update(agents)
+      .set({
+        runtimeId,
+        turnIncarnationId: spawnIncarnationId,
+        executionRepo: snapshot,
+        executionProjectId: PROJECT,
+      })
+      .where(eq(agents.id, agentId));
+    await writer.db.transaction(async (tx) => {
+      await tx.insert(artifacts).values({
+        id: artifactId,
+        taskId,
+        agentId,
+        projectId: PROJECT,
+        type: "commit",
+        title: "history",
+        refData: { sha, branch, message: "history" },
+      });
+      await tx.insert(events).values([
+        {
+          id: "000000000000000000000000K1",
+          lifecycleSubjectKind: "agent",
+          lifecycleAgentId: agentId,
+          lifecycleTaskId: taskId,
+          taskId,
+          agentId,
+          eventType: "CommitDetected",
+          source: "runtime",
+          payload: {
+            type: "CommitDetected",
+            agentId,
+            runtimeId,
+            executionGeneration: 0,
+            spawnIncarnationId,
+            sha,
+            branch,
+            message: "history",
+            changedFileCount: 0,
+          },
+        },
+        {
+          id: "000000000000000000000000K2",
+          taskId,
+          agentId,
+          eventType: "ArtifactCreated",
+          source: "system",
+          payload: {
+            type: "ArtifactCreated",
+            artifactType: "commit",
+            artifactId,
+            title: "history",
+            url: OTHER_REPO + "/commit/" + sha,
+          },
+        },
+      ]);
+    });
+    await writer.db.update(tasks).set({ cardChangeSeq: 1 }).where(eq(tasks.id, taskId));
+    const input = { taskId, artifactId, projectId: PROJECT, remoteId: ref.remoteId, sha };
+    const open = () => api.resolveHistoricalCommitLink(input);
+    const { integrationId } = source === "app" ? await installHistoricalApp() : await create();
+    return {
+      api,
+      input,
+      agentId,
+      open,
+      integrationId,
+      href: REPO + "/commit/" + sha,
+      snapshot,
+      spawnIncarnationId,
+      runtimeId,
+      branch,
+    };
+  }
+
+  it("binds historical commit opens to the displayed SHA and exact retained launch", async () => {
+    const { api, input, agentId, open, href, snapshot, spawnIncarnationId, runtimeId, branch } =
+      await commitHistory();
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    const eligible = async () =>
+      (await api.artifactSlice({ projectId: PROJECT, taskId: input.taskId })).commitCandidates;
+    expect(await eligible()).toEqual([input.artifactId]);
+    const history = await api.loadPreviousSession({
+      projectId: PROJECT,
+      taskId: input.taskId,
+      beforeEventId: "zzz",
+      verbose: true,
+    });
+    const created = history.find((e) => e.id === "000000000000000000000000K2");
+    expect(created?.payload).toMatchObject({ title: "history" });
+    expect(created?.payload).not.toHaveProperty("url");
+    expect(await api.resolveHistoricalCommitLink({ ...input, sha: "d".repeat(40) })).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+    expect(await open()).toBe(href);
+    await writer.db
+      .update(agents)
+      .set({
+        executionGeneration: 1,
+        turnIncarnationId: randomUUID(),
+        executionRepo: {
+          ...snapshot,
+          verifiedOwner: { ...snapshot.verifiedOwner, repositoryId: "42" },
+        },
+      })
+      .where(eq(agents.id, agentId));
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(await eligible()).toEqual([]);
+    expect(sends).not.toHaveBeenCalled();
+    await writer.db.insert(taskEffects).values({
+      id: "historical-launch",
+      effectKind: "runtime_spawn",
+      target: String(agentId),
+      originCycle: 1,
+      taskId: input.taskId,
+      agentId: String(agentId),
+      executionGeneration: 0,
+      spawnIncarnationId,
+      runtimeId,
+      state: "succeeded",
+      payload: {
+        requestId: "start",
+        launch: {
+          initialPrompt: "",
+          adapterType: "claude",
+          model: "sonnet",
+          jwtRole: "coordinator",
+          linkedRepos: [],
+          gitConfig: {
+            verifiedOwner: snapshot.verifiedOwner,
+            repoUrl: REPO,
+            worktree: { type: "Branch", branch, parentBranch: "main" },
+            authScheme: null,
+          },
+        },
+      },
+    });
+    expect(await eligible()).toEqual([input.artifactId]);
+    expect(await open()).toBe(href);
+    exactSetupMismatch();
+    expect(await open()).toBeNull();
+    expect(await conflictRevision(input.remoteId)).toEqual(expect.any(String));
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it.each(["grant", "retirement", "conflict"] as const)(
+    "refuses historical commit on %s at final admission",
+    async (change) => {
+      const { open, input, integrationId } = await commitHistory();
+      const coverage = await import("@/server/git/remote-connection");
+      const lock = coverage.lockRemoteCoverage;
+      const mutate = vi.fn(async () => {
+        if (change === "grant")
+          await writer.query(
+            "DELETE FROM account_integration_projects WHERE account_integration_id=$1",
+            [integrationId],
+          );
+        else if (change === "retirement")
+          await writer.query(
+            "UPDATE project_git_remotes SET state='retired',is_default=false WHERE id=$1",
+            [input.remoteId],
+          );
+        else
+          await writer.query(
+            "UPDATE project_git_remotes SET repository_conflict_revision=$1 WHERE id=$2",
+            [randomUUID(), input.remoteId],
+          );
+      });
+      // The forge has given a valid answer. Change the DB as final confirmation
+      // starts, independently of dispatch, browser caches and notifications.
+      nextProof = {
+        repoUrl: REPO,
+        resolve: (proof) => {
+          vi.spyOn(coverage, "lockRemoteCoverage").mockImplementationOnce(async (...args) => {
+            await mutate();
+            return lock(...args);
+          });
+          return Promise.resolve(proof);
+        },
+      };
+      try {
+        expect(await open()).toBeNull();
+        expect(mutate).toHaveBeenCalledOnce();
+        await mutate.mock.results[0]?.value;
+      } finally {
+        vi.mocked(coverage.lockRemoteCoverage).mockRestore();
+      }
+    },
+  );
+
+  it("holds the grant, original pin and reader throughout final historical commit evidence", async () => {
+    const { open, href, input, integrationId } = await commitHistory();
+    const authority = await import("@/server/git/source-authority");
+    const read = authority.historicalCommitEvidence;
+    const verify = vi.fn(async () => {
+      for (const [table, column, id] of [
+        ["account_integration_projects", "account_integration_id", integrationId],
+        ["project_git_remotes", "id", input.remoteId],
+        ["members", "id", "pat-admin-membership"],
+        ["tasks", "id", input.taskId],
+      ] as const) {
+        await expect(
+          writer.query(`SELECT 1 FROM ${table} WHERE ${column}=$1 FOR UPDATE NOWAIT`, [id]),
+        ).rejects.toMatchObject({ code: "55P03" });
+      }
+    });
+    const check = vi
+      .spyOn(authority, "historicalCommitEvidence")
+      .mockImplementationOnce(read)
+      .mockImplementationOnce(async (...args) => {
+        await verify();
+        return read(...args);
+      });
+    try {
+      expect(await open()).toBe(href);
+      expect(verify).toHaveBeenCalledOnce();
+    } finally {
+      check.mockRestore();
+    }
+  });
+
+  it("rejects historical commit re-pointing during proof and refuses to borrow the original fact", async () => {
+    const { api, input, open } = await commitHistory();
+    const sha = "d".repeat(40);
+    nextProof = {
+      repoUrl: REPO,
+      resolve: async (proof) => {
+        await writer.query(
+          "UPDATE artifacts SET ref_data=jsonb_set(ref_data,'{sha}',to_jsonb($1::text)) WHERE id=$2",
+          [sha, input.artifactId],
+        );
+        return proof;
+      },
+    };
+    expect(await open()).toBeNull();
+    expect(nextProof).toBeUndefined();
+    expect(await open()).toBeNull();
+    expect(await api.resolveHistoricalCommitLink({ ...input, sha })).toBeNull();
+  });
+
+  it("rejects a revoked historical commit reader before send", async () => {
+    const { open } = await commitHistory();
+    const before = vi.fn(revokeReader);
+    const sent = interceptRemoteSend("direct", before);
+    expect(await open()).toBeNull();
+    expect(before).toHaveBeenCalledOnce();
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("rejects unpinned historical commits without a probe", async () => {
+    const { input, open } = await commitHistory();
+    await writer.db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, input.taskId));
+    const sends = vi.mocked(sendRuntimeCommand);
+    sends.mockClear();
+    expect(await open()).toBeNull();
+    expect(sends).not.toHaveBeenCalled();
+  });
 
   it("resolves historical sidebar and both event forms lazily, never from defaults or journal URLs", async () => {
     const { api, ref, taskId, branch, checkAll } = await historicalBranch("fix/retry+metrics");
@@ -15582,6 +15868,11 @@ describePostgres("account Git PAT authority races", () => {
 
   async function appHistory() {
     const history = await historicalBranch();
+    await installHistoricalApp();
+    return history;
+  }
+
+  async function installHistoricalApp() {
     await app("90");
     await writer.db
       .update(accountIntegrations)
@@ -15613,8 +15904,62 @@ describePostgres("account Git PAT authority races", () => {
         webhookSecretCiphertext: null,
       },
     });
-    return history;
+    return { integrationId: "90" };
   }
+
+  it("cancels a held historical commit success on removal of its only GitHub App grant", async () => {
+    const { open, input, href, integrationId } = await commitHistory("app");
+    const tab = {
+      opener: null,
+      closed: false,
+      document: { URL: "about:blank" } as Document,
+      close() {
+        this.closed = true;
+      },
+    };
+    const navigate = vi.fn();
+    const socket = {
+      readyState: 1 as const,
+      send(text: string) {
+        const signal = parseUserSignalJson(text);
+        if (signal?.type === "projectChanged")
+          cancelHistoricalBranchOpensForProject(signal.projectId);
+      },
+    };
+    const off = registerUserSubscriber(
+      { accountId, userId: actorUserId, membershipId: "pat-admin-membership" },
+      socket as import("ws").WebSocket,
+    );
+    const release = Promise.withResolvers<string>();
+    setHistoricalCommitSocket(socket);
+    try {
+      await withMintServer(
+        () => 200,
+        async () => {
+          const success = Promise.withResolvers<string | null>();
+          const pending = startHistoricalBranchOpen(input, PROJECT, {
+            reserve: () => tab,
+            resolve: async () => {
+              success.resolve(open());
+              return release.promise;
+            },
+            isCurrent: () => true,
+            navigate,
+          });
+          expect(await success.promise).toBe(href);
+          await accountGithubAppRouter.createCaller(apiContext()).remove({ integrationId });
+          expect(tab.closed).toBe(true);
+          release.resolve(href);
+          expect(await pending.outcome).toBe("stale");
+          expect(navigate).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      off();
+      setHistoricalCommitSocket(null);
+      release.resolve(href);
+    }
+  });
 
   // Keep the App signer, production DNS/body preparation, Undici and dispatch
   // guards. Substitute only fixture credentials and a local token endpoint.

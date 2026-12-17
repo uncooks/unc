@@ -20,6 +20,7 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { setHistoricalCommitSocket } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
   readyStateOf,
@@ -98,6 +99,8 @@ export function useUserUiEvents(
     let active = true;
     const sync = registerSyncSource("user");
     const report = (state: RealtimeConnectionState) => {
+      // A lost or replaced socket can miss repository and access changes.
+      if (state === "reconnecting") setHistoricalCommitSocket(null);
       setConnectionState(state);
       sync.report(state);
     };
@@ -186,14 +189,24 @@ export function useUserUiEvents(
         // fresh state so e.g. a pending ask_user question surfaces without a
         // manual page reload.
         if (!isInitial) {
+          setHistoricalCommitSocket(null);
           resync();
         }
         report(recoveryController.hasPending() ? "recovering" : "open");
       },
       onMessage: (raw) => {
-        routeUserSignalFrame(raw, dispatchVisible, recover, (result) => {
+        const route = routeUserSignalFrame(raw, dispatchVisible, recover, (result) => {
           journalHeads.onResult(result);
         });
+        // The channel fences frames by socket identity. Both frame types
+        // require registration in the authenticated user hub.
+        if (
+          active &&
+          isClientCacheGeneration(generation) &&
+          (route === "dispatched" || route === "journalHeads")
+        ) {
+          setHistoricalCommitSocket(channel?.socket() ?? null);
+        }
       },
       onDisconnect: (code) => {
         report("reconnecting");
@@ -261,6 +274,7 @@ export function useUserUiEvents(
 
     return () => {
       active = false;
+      setHistoricalCommitSocket(null);
       sync.dispose();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);

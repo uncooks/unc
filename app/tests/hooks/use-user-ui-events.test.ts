@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import superjson from "superjson";
 import type { EffectCallback } from "react";
 import type { WsChannelOptions } from "@/lib/ws-channel";
+import { WS_KEEPALIVE_FRAME } from "@/server/ws-heartbeat";
 import type { UserSignal } from "@/lib/user-event-wire";
 import {
   hashKey,
@@ -22,6 +23,7 @@ import {
   setDefaultRemote,
 } from "@/lib/project-remote-writes";
 import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
@@ -996,6 +998,155 @@ describe("connection edge during visibility catch-up", () => {
     coverage.release();
     await settle();
   });
+
+  it("refreshes mounted artifact slices only in the changed project without dropping cached rows", async () => {
+    const f = providerHarness();
+    const key = getQueryKey(trpc.task.artifactSlice, scope, "query");
+    const current = f.holdRead(key);
+    const other = f.holdRead(
+      getQueryKey(trpc.task.artifactSlice, { ...scope, projectId: "other-project" }, "query"),
+    );
+    const cached = { viewVersion: 3, artifacts: [{ id: "commit" }], commitCandidates: ["commit"] };
+    f.queryClient.setQueryData(key, cached);
+    f.visible();
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    expect(current.read).toHaveBeenCalledOnce();
+    expect(f.queryClient.getQueryData(key)).toEqual(cached);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(current.read).toHaveBeenCalledOnce();
+    expect(other.read).not.toHaveBeenCalled();
+    current.release();
+    await settle();
+    expect(f.queryClient.getQueryData(key)).toEqual({ viewVersion: 4 });
+  });
+
+  it("waits for subscription across initial connect, watchdog loss and replacement", async () => {
+    const f = providerHarness();
+    const socket = must(mocks.options, "user socket");
+    const reserve = vi.fn(() => ({
+      opener: null,
+      closed: false,
+      document: { URL: "about:blank" } as Document,
+      close: vi.fn(),
+    }));
+    const resolve = vi.fn(() =>
+      Promise.resolve("https://github.com/acme/api/commit/" + "a".repeat(40)),
+    );
+    const navigate = vi.fn();
+    const click = () =>
+      startHistoricalBranchOpen(
+        { ...scope, artifactId: "commit", remoteId: "a", sha: "a".repeat(40) },
+        scope.projectId,
+        { reserve, resolve, navigate, isCurrent: () => true },
+      ).outcome;
+    expect(await click()).toBe("stale");
+    f.send({ type: "runtimeChanged" });
+    expect(await click()).toBe("navigated");
+    socket.onDisconnect(null);
+    expect(await click()).toBe("stale");
+    socket.onConnecting?.(false);
+    socket.onOpen?.(false);
+    socket.onMessage(WS_KEEPALIVE_FRAME);
+    expect(await click()).toBe("stale");
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledOnce();
+    f.send({ type: "runtimeChanged" });
+    expect(await click()).toBe("navigated");
+    expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["projectChanged", "disconnect", "forced reconnect", "reconnect", "hidden reconnect"])(
+    "discards a successful commit reply across %s before the artifact read settles",
+    async (source) => {
+      const f = providerHarness();
+      const socket = must(mocks.options, "user socket");
+      f.send({ type: "runtimeChanged" });
+      if (source !== "hidden reconnect") f.visible();
+      await settle();
+      const slice = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
+      const sha = "a".repeat(40);
+      const reply = Promise.withResolvers<string>();
+      const navigate = vi.fn();
+      const tab = {
+        opener: null,
+        closed: false,
+        document: { URL: "about:blank" } as Document,
+        close() {
+          this.closed = true;
+        },
+      };
+      const open = startHistoricalBranchOpen(
+        { ...scope, artifactId: "commit", remoteId: "a", sha },
+        scope.projectId,
+        { reserve: () => tab, resolve: () => reply.promise, isCurrent: () => true, navigate },
+      );
+      try {
+        if (source === "projectChanged")
+          f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+        else if (source === "disconnect") socket.onDisconnect(1006);
+        else if (source === "forced reconnect") socket.onConnecting?.(false);
+        else socket.onOpen?.(false);
+        const closedImmediately = tab.closed;
+        reply.resolve("https://github.com/acme/api/commit/" + sha);
+        await expect(open.outcome).resolves.toBe("stale");
+        expect(closedImmediately).toBe(true);
+        expect(navigate).not.toHaveBeenCalled();
+        if (source === "projectChanged" || source === "reconnect")
+          expect(slice.read).toHaveBeenCalledOnce();
+        else expect(slice.read).not.toHaveBeenCalled();
+      } finally {
+        open.cancel();
+        slice.release();
+        await settle();
+      }
+    },
+  );
+
+  it.each(["projectChanged", "reconnect"])(
+    "prevents a remounted drawer from joining a warm artifact read from before retirement on %s",
+    async (source) => {
+      const f = providerHarness();
+      f.visible();
+      await settle();
+      const queryKey = getQueryKey(trpc.task.artifactSlice, scope, "query");
+      const cached = {
+        viewVersion: 3,
+        artifacts: [{ id: "commit" }],
+        commitCandidates: ["commit"],
+      };
+      const old = Promise.withResolvers<typeof cached>();
+      const fresh = Promise.withResolvers<typeof cached>();
+      const queryFn = vi.fn(() => fresh.promise).mockReturnValueOnce(old.promise);
+      const options = { queryKey, queryFn, refetchOnMount: "always" as const };
+      f.queryClient.setQueryData(queryKey, cached);
+      const first = new QueryObserver(f.queryClient, options);
+      const leave = first.subscribe(() => undefined);
+      expect(queryFn).toHaveBeenCalledOnce();
+      leave();
+      expect(f.queryClient.getQueryState(queryKey)?.fetchStatus).toBe("fetching");
+
+      if (source === "reconnect") must(mocks.options, "user socket").onOpen?.(false);
+      else f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+      const drawer = new QueryObserver(f.queryClient, options);
+      cleanups.push(drawer.subscribe(() => undefined));
+      old.resolve(cached);
+      await settle();
+      expect(drawer.getCurrentResult()).toMatchObject({
+        data: cached,
+        isFetchedAfterMount: false,
+        fetchStatus: "fetching",
+      });
+      expect(queryFn).toHaveBeenCalledTimes(2);
+      const retired = { ...cached, commitCandidates: [] };
+      fresh.resolve(retired);
+      await settle();
+      expect(drawer.getCurrentResult()).toMatchObject({
+        data: retired,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
+      });
+    },
+  );
 
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();

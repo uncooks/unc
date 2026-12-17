@@ -275,6 +275,38 @@ describe("account Git PAT administration", () => {
     };
   }
 
+  it("signals only projects losing PAT access after grant changes and removal", async () => {
+    await connect();
+    await seedProject(p1);
+    await seedProject(p2);
+    const api = caller.accountGitPat;
+    const { integrationId } = await api.create({
+      ...(await input()),
+      access: { mode: "all_projects" },
+    });
+    const signal = vi.spyOn(userSignals, "publishProjectChanged");
+    const select = async (...projectIds: string[]) =>
+      api.setAccess({
+        ...(await baseline(integrationId)),
+        access: { mode: "selected_projects", projectIds },
+      });
+    try {
+      await select(p1);
+      expect(signal.mock.calls.map(([, id]) => id)).toEqual([p2]);
+      signal.mockClear();
+      await select(p1);
+      await select(p1, p2);
+      expect(signal).not.toHaveBeenCalled();
+      await select(p2);
+      expect(signal.mock.calls.map(([, id]) => id)).toEqual([p1]);
+      signal.mockClear();
+      await api.remove(await baseline(integrationId));
+      expect(signal.mock.calls.map(([, id]) => id)).toEqual([p2]);
+    } finally {
+      signal.mockRestore();
+    }
+  });
+
   it("uses only All on ordinary create, rejects credential fields and projects safe pinned defaults", async () => {
     const api = projectRemotesRouter.createCaller(ctx);
     const target = { accountId, repoUrl: alpha };
