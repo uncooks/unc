@@ -40,6 +40,8 @@ import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 const mockCheckBranch = vi.fn<(branch: string) => Promise<{ exists: boolean }>>();
@@ -297,6 +299,9 @@ describe("pinned base branch policy", () => {
     expect(await observations()).toMatchObject([{ remoteId: siblingId }]);
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
     await expect(checkSelectedBaseBranch(db, target)).rejects.toThrow("requires signed commits");
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    // An existing branch keeps the retained veto through an unknown read.
+    mockCheckBranch.mockResolvedValue({ exists: true });
     mockRules.mockRejectedValueOnce(new RuntimeRequiredError());
     await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).rejects.toThrow(
       'Branch "release/v2" requires signed commits',
@@ -306,9 +311,7 @@ describe("pinned base branch policy", () => {
         expect.objectContaining({ remoteId: selected.ref.remoteId, requiresSignedCommits: true }),
       ]),
     );
-    expect(mockCheckBranch).not.toHaveBeenCalled();
 
-    mockCheckBranch.mockResolvedValue({ exists: true });
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
     await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).resolves.toBeUndefined();
     await expect(checkSelectedBaseBranch(db, selected, { branch })).resolves.toEqual({
@@ -324,8 +327,74 @@ describe("pinned base branch policy", () => {
         }),
       ]),
     );
-    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch]]);
+    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch], [branch]]);
+    expect(mockPolicyEvidence).not.toHaveBeenCalled();
     expect(mockPushBranch).not.toHaveBeenCalled();
+  });
+
+  it("creates a missing branch only after its own fresh, committed clear", async () => {
+    const rules = () =>
+      db
+        .select({ required: remoteBranchRules.requiresSignedCommits })
+        .from(remoteBranchRules)
+        .where(
+          and(
+            eq(remoteBranchRules.remoteId, selected.ref.remoteId),
+            eq(remoteBranchRules.branch, "topic"),
+          ),
+        );
+    await db.insert(remoteBranchRules).values({
+      projectId: project.id,
+      remoteId: selected.ref.remoteId,
+      forgeRepoId: "19",
+      branch: "topic",
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    mockCheckBranch.mockResolvedValue({ exists: false });
+    // Undecided evidence is retryable; the retained veto is neither used nor erased.
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toMatchObject({
+      errorClass: "transient",
+    });
+    expect(await rules()).toEqual([{ required: true }]);
+    // No runtime able to read the evidence waits for one.
+    mockPolicyEvidence.mockRejectedValueOnce(new RuntimeRequiredError());
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBeInstanceOf(
+      RuntimeRequiredError,
+    );
+    mockPolicyEvidence.mockRejectedValueOnce(
+      new CommandNotDispatchedError("old runtime", {
+        missingCapabilities: [GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY],
+      }),
+    );
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBeInstanceOf(
+      RuntimeRequiredError,
+    );
+    const unauthorized = new GitProviderError("token rejected", 401, "unauthorized");
+    mockPolicyEvidence.mockRejectedValueOnce(unauthorized);
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
+      unauthorized,
+    );
+    mockPolicyEvidence.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
+      'Branch "topic" requires signed commits',
+    );
+    mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
+      'Branch "topic" requires signed commits',
+    );
+    expect(mockPolicyEvidence).toHaveBeenCalledTimes(5);
+    expect(mockPushBranch).not.toHaveBeenCalled();
+    expect(await rules()).toEqual([{ required: true }]);
+
+    mockPolicyEvidence.mockResolvedValueOnce({ requiresSignedCommits: false });
+    await ensureSelectedBaseBranchAvailable(db, selected, recipe);
+    expect(await rules()).toEqual([{ required: false }]);
+    expect(mockPushBranch).toHaveBeenCalledExactlyOnceWith({
+      branchName: "topic",
+      baseShaOrRef: "refs/heads/frozen-source",
+    });
+    expect(mockCheckBranch).toHaveBeenCalledTimes(7);
   });
 
   it("rejects a stale writable observation superseded by a newer reservation", async () => {
@@ -375,14 +444,17 @@ describe("pinned base branch policy", () => {
     const unauthorized = new GitProviderError("token rejected", 401, "unauthorized");
     mockRules.mockRejectedValueOnce(mismatch).mockRejectedValueOnce(unauthorized);
     await expect(checkSelectedBaseBranch(db, selected)).rejects.toBe(mismatch);
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    mockCheckBranch.mockResolvedValue({ exists: true });
     await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
       unauthorized,
     );
-    expect(mockCheckBranch).not.toHaveBeenCalled();
+    expect(mockCheckBranch).toHaveBeenCalledOnce();
     expect(mockPushBranch).not.toHaveBeenCalled();
   });
 
   it("uses the frozen source and reconciles ambiguous creation by lookup without repeating the write", async () => {
+    mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
     mockCheckBranch
       .mockResolvedValueOnce({ exists: false })
       .mockResolvedValueOnce({ exists: true });
@@ -404,6 +476,7 @@ describe("pinned base branch policy", () => {
     "passes the frozen source %s as a literal branch, not a SHA or tag",
     async (sourceRef) => {
       mockCheckBranch.mockResolvedValue({ exists: false });
+      mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
       await ensureSelectedBaseBranchAvailable(db, selected, {
         ...recipe,
         defaultBranch: sourceRef,

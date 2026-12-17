@@ -60,6 +60,7 @@ async function projectContext(tx: Tx, userId: string, projectId: string) {
       state: remotes.state,
       isDefault: remotes.isDefault,
       repoUrl: remotes.repoUrl,
+      forgeRepoId: remotes.forgeRepoId,
       repositoryConflictRevision: remotes.repositoryConflictRevision,
     })
     .from(remotes)
@@ -264,6 +265,7 @@ export function editorRepository(
         kind: "remote" as const,
         owner: { accountId: project.accountId, projectId, remoteId: remote.id },
         repoUrl: remote.repoUrl,
+        forgeRepoId: remote.forgeRepoId,
         identity: { remoteId: remote.id, baseBranch },
       };
     },
