@@ -374,6 +374,7 @@ function nextWitnesses(
   displaced: ReadonlySet<number> | undefined,
   missing: boolean,
   remaining: NonNullable<Claim["row"]["prWitnesses"][number]["terminalHints"]>,
+  provenClock: (artifact: Pr, id: number) => boolean,
 ) {
   // Preserve episode identity through a hold, never the readiness of a stale sample.
   for (const w of row.prWitnesses) {
@@ -396,15 +397,9 @@ function nextWitnesses(
       const mr = a.prNumber;
       const retained = readCiRun(a.refData)?.pipelineId;
       if (!mr || retained === undefined || typeof a.refData.providerId !== "string") continue;
-      const prior = row.prWitnesses.find(
-        (w) => w.prNumber === mr && w.coveredMrId === a.refData.providerId,
-      );
-      if (
-        byMr.get(mr)?.mrPipelineId !== String(retained) &&
-        prior?.pipelineId !== String(retained) &&
-        prior?.retainedMrPipelineId !== String(retained)
-      )
-        continue;
+      // A jobless successor consumes the signed hint without advancing ciRun.
+      // Keep that clock's lane proof alongside the accepted successor.
+      if (byMr.get(mr)?.mrPipelineId !== String(retained) && !provenClock(a, retained)) continue;
       let w = witnesses.find((w) => w.prNumber === mr);
       if (!w) {
         w = {
@@ -502,6 +497,16 @@ export async function settlePinnedCi(
       (current === id || (Number.isSafeInteger(Number(id)) && Number(current) > Number(id)))
     );
   }
+  function provenMrClock(a: Pr, id: number, scopes: typeof candidates) {
+    const prior = row.prWitnesses.find(
+      (w) => w.prNumber === a.prNumber && w.coveredMrId === a.refData.providerId,
+    );
+    if (prior?.pipelineId === String(id) || prior?.retainedMrPipelineId === String(id)) return true;
+    const scope = scopes?.find(
+      (s) => s.mr === a.prNumber && s.witness.coveredMrId === a.refData.providerId,
+    );
+    return !!scope && hints.some((h) => h.id === String(id) && provesMrPipeline(scope, h));
+  }
   function holds(current: Claim["owners"]) {
     const held = new Set<number>();
     if (read.status !== "ok") return held;
@@ -527,20 +532,10 @@ export async function settlePinnedCi(
           commonProgress(a, sample) === undefined &&
           sample.mrPipelineId !== String(observed)
         ) {
-          const scope = candidates?.find(
-            (s) => s.mr === mr && s.witness.coveredMrId === a.refData.providerId,
-          );
-          const signed =
-            scope && hints.some((h) => h.id === String(observed) && provesMrPipeline(scope, h));
-          const prior = row.prWitnesses.find(
-            (w) => w.prNumber === mr && w.coveredMrId === a.refData.providerId,
-          );
           if (
             !sample.mrPipelineId ||
             Number(sample.mrPipelineId) <= observed ||
-            (!signed &&
-              prior?.pipelineId !== String(observed) &&
-              prior?.retainedMrPipelineId !== String(observed))
+            !provenMrClock(a, observed, candidates)
           )
             held.add(mr);
         }
@@ -738,6 +733,7 @@ export async function settlePinnedCi(
                   displaced,
                   missing,
                   remaining,
+                  (a, id) => provenMrClock(a, id, scopes ?? null),
                 ),
               }
             : {}),
