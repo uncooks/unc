@@ -20,6 +20,7 @@ import {
   releasePayload,
   samePossibleUpdate,
   tagRepoKey,
+  unboundTagKey,
   tagRevision,
   type TagRepository,
   type TagRevision,
@@ -59,10 +60,24 @@ export async function firstRelease(
   const exact = rows.find((row) => row.occurrenceId === r.key);
   const old = exact && decision.parse(exact.actionResult);
   if (!old && at === undefined) return;
-  const cut = checkpoint ?? (await intakeCut(tx, tagRepoKey(repo)));
+  const cut = checkpoint ?? (await intakeCut(tx, tagRepoKey(repo), unboundTagKey(repo)));
   type Decision = z.infer<typeof decision>;
-  function classify(d: Decision) {
+  function classify(d: Decision, provisional: boolean) {
     if (!d.pending || !cut) return;
+    if (provisional) {
+      // Source and gap history qualified at T; only the listener overlap
+      // remained open. A later reset can refuse settlement, never backdate
+      // a first-day original. Without a bridge, dismiss only this copy.
+      if (cut.serviceSince <= d.at - 86400000) {
+        d.pending = false;
+        return;
+      }
+      if (cut.since > d.at || cut.epoch !== d.epoch) {
+        d.pending = false;
+        d.skip = "ambiguous_copy";
+        return;
+      }
+    }
     if (d.epoch && d.epoch === cut.epoch) {
       if (cut.since <= d.at - 86400000) {
         d.pending = false;
@@ -84,7 +99,8 @@ export async function firstRelease(
       message: r.message,
       fields: r.fields,
     });
-  if (at !== undefined && at < actionResult.at) {
+  const earlier = at !== undefined && at < actionResult.at;
+  if (earlier) {
     actionResult.at = at;
     actionResult.pending = actionResult.skip !== "first_day";
   }
@@ -92,7 +108,7 @@ export async function firstRelease(
     actionResult.skip = "first_day";
     actionResult.pending = false;
   }
-  classify(actionResult);
+  classify(actionResult, !!old?.pending && !earlier);
   // A positive exact lookup can precede an earlier entry on a slower hook.
   // Re-evaluate the entire comparison set after the admission barrier.
   let waiting = false;
@@ -100,7 +116,7 @@ export async function firstRelease(
     if (row === exact) continue;
     const other = decision.parse(row.actionResult);
     if (!samePossibleUpdate(other, r)) continue;
-    classify(other);
+    classify(other, true);
     if (other.pending) waiting = true;
     if (other.skip === "first_day" && !actionResult.skip && !actionResult.pending)
       actionResult.skip = "ambiguous_copy";

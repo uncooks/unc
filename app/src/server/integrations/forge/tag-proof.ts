@@ -30,7 +30,7 @@ import { firstRelease } from "./tag-receipt";
 import { DAY, tagStageSchema, tagAccess, finishTag, type TagStage } from "./tag-stage";
 import { tagObservations } from "./tag-stage";
 import type { ForgeRoutingClientFactory } from "./client";
-import type { TagPayload } from "./tag-identity";
+import { unboundTagKey, type TagPayload } from "./tag-identity";
 
 // Completed legacy facts with no unique receipt remain replay refusals only.
 const transferred = z.object({
@@ -95,7 +95,7 @@ export async function sourceLive(db: AppDb | Tx, s: TagStage) {
 }
 
 async function covered(tx: Tx, s: TagStage, p: TagPayload) {
-  const cut = await intakeCut(tx, s.repo);
+  const cut = await intakeCut(tx, s.repo, unboundTagKey(s.target));
   if (!cut || cut.blocked) throw new RoutingDeferred("tag_admission_pending");
   const first = await firstRelease(tx, s.target, s.revision, undefined, cut);
   if (!first || first.skip || !first.epoch || first.epoch !== cut.epoch) return false;

@@ -15,6 +15,12 @@ export function tagRepoKey(repo: TagRepository) {
   return digest([repo.accountId, repo.provider, repo.origin, repo.forgeRepoId]);
 }
 
+// An authenticated installation push can identify the repository without
+// identifying any tenant. This digest is only a negative coverage fence.
+export function unboundTagKey(repo: Omit<TagRepository, "accountId">) {
+  return digest([repo.provider, repo.origin, repo.forgeRepoId]);
+}
+
 const hash = z.string().length(64);
 export const revisionSchema = z.strictObject({
   base: hash,

@@ -1,6 +1,11 @@
 import { mergeDirectRelease } from "@/server/integrations/forge/tag-receipt";
 import { journaled } from "./verified-intake";
-import { tagRepoKey, tagTransportId } from "@/server/integrations/forge/tag-identity";
+import { authenticatedWebhookRepository } from "./remote-webhook-receiver";
+import {
+  tagRepoKey,
+  tagTransportId,
+  unboundTagKey,
+} from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -593,7 +598,25 @@ async function claimFanout(
       typeof envelope.payload.ref === "string" &&
       envelope.payload.ref.startsWith("refs/tags/") &&
       rows.length === 0;
-    await journaled(tx, unobserved && parsed[0] ? tagRepoKey(parsed[0].target) : false);
+    // A locked installation with no candidates can already have resolved
+    // this slot in discovery. Otherwise the verified body is the only scope.
+    if (!unobserved) await journaled(tx);
+    else if (parsed[0]) await journaled(tx, tagRepoKey(parsed[0].target));
+    else {
+      const repository = authenticatedWebhookRepository("github", envelope.payload);
+      await journaled(
+        tx,
+        repository
+          ? {
+              unbound: unboundTagKey({
+                provider: "github",
+                origin: repository.origin,
+                forgeRepoId: repository.id,
+              }),
+            }
+          : true,
+      );
+    }
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }

@@ -1,5 +1,5 @@
 import { VerifiedListener } from "@/server/git/verified-intake";
-import { tagRepoKey } from "@/server/integrations/forge/tag-identity";
+import { tagRepoKey, unboundTagKey } from "@/server/integrations/forge/tag-identity";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { armForTest, claimRetention, RETENTION_NOW } from "../helpers/retention-due-work";
 import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
@@ -2289,6 +2289,9 @@ describePostgres("remote webhook transport", () => {
       "later",
       "join",
       "paused-push",
+      "unbound-before",
+      "unbound-after",
+      "unbound-other",
       "legacy-unproved",
       "legacy-exact",
     ] as const)("held tag release: %s history across peer handoff", async (mode) => {
@@ -2349,6 +2352,19 @@ describePostgres("remote webhook transport", () => {
           [p.id, q.id],
         );
       }
+      const unboundPush = async (other = false) => {
+        const repository = {
+          ...itemRepo,
+          id: other ? 101 : itemRepo.id,
+          pushed_at: new Date().toISOString(),
+        };
+        expect((await signedNative("unbound", { ...raw, repository }, 999, "push", p)).status).toBe(
+          404,
+        );
+        await first.query("delete from webhook_deliveries where delivery_id='unbound'");
+      };
+      if (mode === "unbound-before" || mode === "unbound-other")
+        await unboundPush(mode === "unbound-other");
       expect((await signedDirect(b, "release-a", release, "release", q)).status).toBe(200);
       if (paused || mode === "join") {
         try {
@@ -2376,7 +2392,7 @@ describePostgres("remote webhook transport", () => {
         expect(await deliveries()).toHaveLength(0);
         return;
       }
-      if (mode === "first-day") {
+      if (mode === "first-day" || mode === "unbound-before") {
         await coverDay(p, b);
         await first.query("delete from webhook_deliveries");
         await first.query("delete from integration_inbox where event_type='github.release.state'");
@@ -2417,6 +2433,21 @@ describePostgres("remote webhook transport", () => {
           ),
         ),
       ).toHaveLength(1);
+      if (mode === "unbound-after") {
+        await unboundPush();
+        // Sweep the anonymous marker. The original source still has to
+        // reject delivery even when the parent itself has also expired.
+        await first.query(
+          "update instance_settings set value=jsonb_set(value,array['intake','unbound',$1],'0') where key='git_release'",
+          [unboundTagKey(b.target)],
+        );
+        await p.checkpoint();
+        expect(
+          await first.query(
+            "select value#>'{intake,unbound}' markers from instance_settings where key='git_release'",
+          ),
+        ).toEqual([{ markers: {} }]);
+      }
       if (mode === "gap") await p.stop(true);
       if (mode === "later")
         expect(
@@ -2432,10 +2463,97 @@ describePostgres("remote webhook transport", () => {
         ).toBe(200);
       await q.run(() => processPending(second.db));
       const followups = (await deliveries()).filter((d) => d.decision === "followup");
-      const succeeds = mode !== "gap" && mode !== "later";
+      const succeeds = mode !== "gap" && mode !== "later" && mode !== "unbound-after";
       expect(followups, await reportDeliveries()).toHaveLength(succeeds ? 1 : 0);
       if (succeeds) expect(followups[0]?.taskId).toBe(taskId);
     });
+
+    it("held tag pins unbound gaps through the oldest open entry", async () => {
+      const { p, q } = await heldPeer();
+      const b = await remote("project", "b", "shared");
+      await coverDay(p, b);
+      const key = unboundTagKey(b.target);
+      const entered = barrier(),
+        resume = barrier();
+      const pending = q.enter(async () => {
+        entered.release();
+        await resume.wait;
+        return new Response(null, { status: 401 });
+      });
+      await entered.wait;
+      const marker = () =>
+        first.query<{ marker: string | null }>(
+          "select value#>>array['intake','unbound',$1] marker from instance_settings where key='git_release'",
+          [key],
+        );
+      try {
+        expect(
+          (
+            await signedNative(
+              "unbound",
+              { repository: itemRepo, ref: "refs/tags/v1", after: headSha, sender: actor },
+              999,
+              "push",
+              p,
+            )
+          ).status,
+        ).toBe(404);
+        expect((await marker())[0]?.marker).toBeTypeOf("string");
+        // Place the 24h horizon between entry and resolution without sleeping.
+        await first.query(
+          "update instance_settings set value=jsonb_set(jsonb_set(value,array['intake','peers',$3,'slots','0','at'],to_jsonb($2::bigint-60000)),array['intake','unbound',$1],to_jsonb($2::bigint-86400000-30000)) where key='git_release'",
+          [key, Date.now(), q.id],
+        );
+        await p.checkpoint();
+        expect((await marker())[0]?.marker).toBeTypeOf("string");
+      } finally {
+        resume.release();
+        await pending;
+      }
+      expect(await marker()).toEqual([{ marker: null }]);
+    });
+
+    it.each(["rollback", "lost response", "lost generation"] as const)(
+      "held tag registration failure: %s",
+      async (mode) => {
+        const { p, q } = await heldPeer();
+        const b = await remote("project", "b", "shared");
+        await coverDay(p, b);
+        const cut = () => second.db.transaction((tx) => q.cut(tx, tagRepoKey(b.target)));
+        const before = await cut();
+        const transact = first.db.transaction.bind(first.db);
+        const failure = new Error("registration connection dropped");
+        const fault = vi.spyOn(first.db, "transaction");
+        if (mode === "rollback") fault.mockRejectedValueOnce(failure);
+        else
+          fault.mockImplementationOnce(async (callback) => {
+            await transact(callback);
+            throw failure;
+          });
+        if (mode === "lost generation") fault.mockRejectedValueOnce(failure);
+        const handle = vi.fn(() => Promise.resolve(new Response()));
+        try {
+          await expect(p.enter(handle)).rejects.toThrow("registration connection dropped");
+        } finally {
+          fault.mockRestore();
+        }
+        expect(handle).not.toHaveBeenCalled();
+        if (mode === "lost generation") {
+          await expect(p.checkpoint()).rejects.toThrow("Lost verified intake");
+          expect((await cut()).blocked).toBe(true);
+          await q.lostPeer(p.id);
+        } else {
+          await p.checkpoint();
+          expect(
+            (await first.db.transaction((tx) => p.cut(tx, tagRepoKey(b.target)))).blocked,
+          ).toBe(false);
+          expect((await p.enter(handle)).status).toBe(200);
+        }
+        const after = await cut();
+        expect(after.since).toBeGreaterThan(before.since);
+        expect(after.blocked).toBe(false);
+      },
+    );
 
     it("held tag closes rejected stream slots on both receivers without resetting verified coverage", async () => {
       const { p, q } = await heldPeer();
@@ -2623,10 +2741,10 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    it.each(["late", "independent", "delayed"] as const)(
+    it.each(["late", "independent", "delayed", "reset"] as const)(
       "held tag GitLab skip compares only independently early receipts (%s B)",
       async (order) => {
-        const { p } = await heldPeer();
+        const { p, q: initial, id: clearance } = await heldPeer();
         const a = await remote("a", "ra", "shared", "gitlab"),
           b = await remote("b", "rb", "shared", "gitlab");
         for (const row of [a, b])
@@ -2700,8 +2818,32 @@ describePostgres("remote webhook transport", () => {
         await send(a, "early-a");
         await first.query("delete from webhook_deliveries");
         await first.query("delete from integration_inbox");
-        if (order === "late") await coverDay(p, a);
-        await send(b, "b");
+        if (order !== "independent") await coverDay(p, a);
+        if (order === "reset") {
+          await initial.stop();
+          const q = new VerifiedListener(second.db, clearance);
+          await q.start();
+          await first.query(
+            "update instance_settings set value=jsonb_set(value,array['intake','peers',$1,'through'],to_jsonb((value#>>array['intake','peers',$2,'start'])::bigint-1)) where key='git_release'",
+            [p.id, q.id],
+          );
+          expect((await signedDirect(b, "b", payload, "Release Hook", q)).status).toBe(200);
+          expect(
+            await first.query(
+              "select action_result->>'pending' pending from integration_receipts where connection_key='forge-first-release:v1' and action_result->>'skip' is null",
+            ),
+          ).toEqual([{ pending: "true" }]);
+          // B has no Connect and no proof worker to resolve the overlap.
+          await p.checkpoint();
+          await q.stop(true);
+          await send(b, "b");
+          expect(
+            await first.query(
+              "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' order by reason",
+            ),
+          ).toEqual([{ reason: "ambiguous_copy" }, { reason: "first_day" }]);
+          await coverDay(p, a);
+        } else await send(b, "b");
         if (order === "independent") await coverDay(p, a);
         await send(b, "b");
         await send(a, "new-a");
@@ -2710,10 +2852,12 @@ describePostgres("remote webhook transport", () => {
           "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' order by created_at,id",
         );
         expect(results.filter((x) => x.reason === "first_day")).toHaveLength(
-          order === "late" ? 1 : 2,
+          order === "independent" ? 2 : 1,
         );
         expect(results.filter((x) => x.reason === "ambiguous_copy")).toHaveLength(1);
-        expect(results.filter((x) => x.reason === null)).toHaveLength(order === "late" ? 2 : 1);
+        expect(results.filter((x) => x.reason === null)).toHaveLength(
+          order === "independent" ? 1 : 2,
+        );
       },
     );
 

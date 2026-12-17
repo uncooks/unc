@@ -8,7 +8,12 @@ import type { Tx } from "@/server/task-state/tx";
 import { releaseReceipt, type ReleaseReceipt } from "./upgrade-state";
 import { digest } from "./legacy-authority";
 
+type Loss = boolean | string | { unbound: string };
 type Intake = NonNullable<ReleaseReceipt["intake"]>;
+type Slot = Intake["peers"][string]["slots"][number];
+function sequence(slot: Slot) {
+  return typeof slot === "number" ? slot : slot.seq;
+}
 const current = new AsyncLocalStorage<{
   listener: VerifiedListener;
   seq?: number;
@@ -27,8 +32,18 @@ async function underCut<T>(tx: Tx, clearance: string, apply: (i: Intake, now: nu
   const release = releaseReceipt.parse(row?.value);
   if (release.clearance !== clearance) throw Error("Intake clearance changed");
   const now = (await dueWorkTime(tx)).getTime();
-  const i = release.intake ?? { version: 1, gap: now, peers: {}, sources: {} };
+  const i: Intake = release.intake ?? { version: 1, gap: now, peers: {}, sources: {} };
   const result = apply(i, now);
+  // A slow first receipt can straddle marker expiry. Keep the 24h window
+  // relative to the oldest unresolved server entry, not its later commit.
+  if (i.unbound) {
+    let oldest = now;
+    for (const peer of Object.values(i.peers))
+      for (const slot of peer.slots)
+        oldest = Math.min(oldest, typeof slot === "number" ? peer.start : slot.at);
+    for (const [repo, at] of Object.entries(i.unbound))
+      if (at <= oldest - 86400000) Reflect.deleteProperty(i.unbound, repo);
+  }
   await tx
     .update(instanceSettings)
     .set({ value: { ...release, intake: i } })
@@ -111,14 +126,33 @@ export class VerifiedListener {
     const time = new Date(this.origin + performance.now());
     const seq = ++this.sequence;
     this.pending.add(seq);
-    await this.db.transaction((tx) =>
-      underCut(tx, this.clearance, (i, now) => {
-        const peer = this.sample(i, now);
-        if (+time > now + 1 || +time < peer.start) i.gap = now;
-        peer.slots.push(seq);
-      }),
-    );
-    this.pending.delete(seq);
+    try {
+      await this.db.transaction((tx) =>
+        underCut(tx, this.clearance, (i, now) => {
+          const peer = this.sample(i, now);
+          if (+time > now + 1 || +time < peer.start) i.gap = now;
+          peer.slots.push({ seq, at: +time });
+        }),
+      );
+    } catch (error) {
+      // A failed commit response cannot tell us whether the slot exists.
+      // Keep local checkpoints behind it until the gap is durable.
+      try {
+        await this.db.transaction((tx) =>
+          underCut(tx, this.clearance, (i, now) => {
+            const peer = this.sample(i, now);
+            peer.slots = peer.slots.filter((s) => sequence(s) !== seq);
+            i.gap = now;
+          }),
+        );
+      } catch {
+        // Only a new generation or lostPeer can resume coverage.
+        this.ready = false;
+      }
+      throw error;
+    } finally {
+      this.pending.delete(seq);
+    }
     const entry = { listener: this, seq, authenticated: false, failedBody: false };
     let result: Response;
     try {
@@ -138,20 +172,24 @@ export class VerifiedListener {
     );
     return result;
   }
-  async resolve(tx: Tx, lost: boolean | string = false, seq = current.getStore()?.seq) {
+  async resolve(tx: Tx, lost: Loss = false, seq = current.getStore()?.seq) {
     if (seq === undefined) return;
     await underCut(tx, this.clearance, (i, now) => {
       const p = this.sample(i, now);
-      if (p.slots.includes(seq) && lost) {
+      if (p.slots.some((s) => sequence(s) === seq) && lost) {
         if (typeof lost === "string") {
           const source = i.sources[lost];
           if (source) source.start = now;
+        } else if (typeof lost === "object") {
+          (i.unbound ??= {})[lost.unbound] = now;
+          for (const source of Object.values(i.sources))
+            if (source.repository === lost.unbound) source.start = now;
         } else i.gap = now;
       }
-      p.slots = p.slots.filter((s) => s !== seq);
+      p.slots = p.slots.filter((s) => sequence(s) !== seq);
     });
   }
-  async cut(tx: Tx, repo: string) {
+  async cut(tx: Tx, repo: string, repository?: string) {
     return underCut(tx, this.clearance, (i, now) => {
       const p = this.sample(i, now);
       let start = p.start;
@@ -163,7 +201,12 @@ export class VerifiedListener {
             start = Math.min(start, other.start);
       }
       const source = i.sources[repo];
+      if (source && repository) {
+        source.repository = repository;
+        source.start = Math.max(source.start, i.unbound?.[repository] ?? 0);
+      }
       return {
+        serviceSince: start,
         since: Math.max(start, i.gap, source?.start ?? now),
         // An older generation can still attest across this join. Its start
         // alone can defer a decision, never establish positive coverage.
@@ -178,8 +221,8 @@ export class VerifiedListener {
     });
   }
 }
-export function intakeCut(tx: Tx, repo: string) {
-  return current.getStore()?.listener.cut(tx, repo);
+export function intakeCut(tx: Tx, repo: string, repository: string) {
+  return current.getStore()?.listener.cut(tx, repo, repository);
 }
 export function authenticatedTagEntry() {
   const entry = current.getStore();
@@ -189,7 +232,7 @@ export function failedIntakeBody() {
   const entry = current.getStore();
   if (entry?.seq) entry.failedBody = true;
 }
-export function journaled(tx: Tx, lost: boolean | string = false) {
+export function journaled(tx: Tx, lost: Loss = false) {
   return current.getStore()?.listener.resolve(tx, lost);
 }
 export function receiveAtEntry(

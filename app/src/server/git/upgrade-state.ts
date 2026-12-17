@@ -78,9 +78,19 @@ export const releaseReceipt = z.strictObject({
       gap: z.number(),
       peers: z.record(
         z.uuid(),
-        z.strictObject({ start: z.number(), through: z.number(), slots: z.array(z.number()) }),
+        z.strictObject({
+          start: z.number(),
+          through: z.number(),
+          slots: z.array(
+            z.union([z.number(), z.strictObject({ seq: z.number(), at: z.number() })]),
+          ),
+        }),
       ),
-      sources: z.record(hash, z.strictObject({ epoch: hash, start: z.number() })),
+      sources: z.record(
+        hash,
+        z.strictObject({ epoch: hash, start: z.number(), repository: hash.optional() }),
+      ),
+      unbound: z.record(hash, z.number()).optional(),
     })
     .optional(),
   ...receiptBinding,
