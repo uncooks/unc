@@ -136,6 +136,34 @@ function provisionalMutations(slot: Subject | undefined): ProvisionalMutation[] 
   );
 }
 
+/** Remove only the pre-original candidates belonging to this project. A different
+ * destination can still win the original on the same repository subject. */
+export function survivingForgeMutations(slot: Subject, projectId: string) {
+  const all = provisionalMutations(slot);
+  const others = slot.winningContent?.otherForgeMutations;
+  if (all.length !== 1 + (Array.isArray(others) ? others.length : 0)) return undefined;
+  const [head, ...rest] = all.filter(({ winningContent: content }) => {
+    const destination = forgeMutationDestinationSchema.parse(content.stagingAuthority);
+    const source = z
+      .object({
+        frozen: z.object({ authority: z.object({ anchor: z.object({ projectId: z.string() }) }) }),
+      })
+      .safeParse(content.stagedAccessTarget).data;
+    return (
+      destination.projectId !== projectId && source?.frozen.authority.anchor.projectId !== projectId
+    );
+  });
+  return head
+    ? {
+        ...head,
+        winningContent: {
+          ...head.winningContent,
+          ...(rest.length ? { otherForgeMutations: rest } : {}),
+        },
+      }
+    : null;
+}
+
 function sameMutationDestination(
   candidate: ProvisionalMutation,
   destination: ForgeMutationDestination,

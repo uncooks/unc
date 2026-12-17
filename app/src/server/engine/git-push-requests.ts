@@ -2245,13 +2245,17 @@ export async function settleGitPush(
         // GitPushFinished for this exact reservation can replace "no report".
         const lateReport =
           report !== undefined &&
-          candidate &&
-          (candidate.origin === "ssh" ||
-            (pinnedFence(candidate) &&
-              input.outcome.state === "succeeded" &&
-              fullGitShaSchema.safeParse(input.outcome.headSha).success)) &&
-          candidate.state === "failed" &&
-          candidate.failureCause === "runtime_no_report";
+          candidate?.state === "failed" &&
+          candidate.failureCause === "runtime_no_report" &&
+          (input.outcome.state === "failed" ||
+            candidate.origin === "ssh" ||
+            fullGitShaSchema.safeParse(input.outcome.headSha).success);
+        // Historical failures and scalar receipts settle only the child journal.
+        // They cannot retry credentials, modify a task or resume a displaced owner.
+        const evidenceOnly =
+          lateReport &&
+          (input.outcome.state === "failed" ||
+            (candidate.origin !== "ssh" && !pinnedFence(candidate)));
         if (report?.receiptReplay && !lateReport) {
           return { value: { settled: false, ownerEffectId: null }, sources: [] };
         }
@@ -2300,6 +2304,7 @@ export async function settleGitPush(
           candidate?.expectedRemoteHeadSha?.toLowerCase() ===
           currentTask?.codeTargetRemoteHeadSha?.toLowerCase();
         const outcome: typeof input.outcome =
+          !evidenceOnly &&
           input.outcome.state === "succeeded" &&
           !(candidate && pinnedFence(candidate)) &&
           candidate?.origin !== "ssh" &&
@@ -2352,6 +2357,7 @@ export async function settleGitPush(
         // The goal sequence counts failures. Check the owning sequence before changing state.
         const candidatePin = candidate && pinnedFence(candidate);
         const pinnedOwner =
+          !evidenceOnly &&
           candidate &&
           candidatePin &&
           currentLease &&
@@ -2368,7 +2374,7 @@ export async function settleGitPush(
                     ...candidatePin,
                     recoveredByPushId:
                       candidatePin.recoveredByPushId ??
-                      (lateReport && pinnedOwner ? undefined : null),
+                      (lateReport && (evidenceOnly || pinnedOwner) ? undefined : null),
                   },
                 }
               : {}),
@@ -2448,6 +2454,8 @@ export async function settleGitPush(
           )
           .returning();
         const settledPush = settled[0];
+        if (evidenceOnly)
+          return { value: { settled: !!settledPush, ownerEffectId: null }, sources: [] };
         if (
           settledPush?.state === "succeeded" &&
           report &&

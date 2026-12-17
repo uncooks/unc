@@ -24,6 +24,12 @@ import {
   confirmManualAgentReplacementStop,
   rejectManualAgentReplacementStop,
 } from "@/server/engine/manual-agent-replacement";
+import {
+  deletionLeaseLive,
+  workspaceDispatchAllowed,
+  invalidationOwnerSchema,
+  type InvalidationOwner,
+} from "@/server/engine/workspace-deletion";
 import { runEffectSweep } from "./dispatcher";
 import { confirmValidatorRecycleStop } from "./validator-recycle-confirmation";
 import { lockActiveEffectLeaseForCommit } from "./lease";
@@ -388,6 +394,7 @@ async function runStopBoundary(
   now?: Date,
   dispatch?: () => void,
   recordDispatch = true,
+  deletion?: InvalidationOwner,
 ): Promise<void> {
   const payload = runtimeStopPayloadSchema.parse(effect.payload);
   const runtimeId = effect.runtimeId;
@@ -409,6 +416,11 @@ async function runStopBoundary(
 
   await db.transaction(async (tx) => {
     await authority.assertHeld(tx);
+    if (
+      invalidationCleanup &&
+      !(await workspaceDispatchAllowed(tx, effect.taskId, agentId, deletion))
+    )
+      throw new CommandNotDispatchedError("Workspace deletion ownership changed");
     const [idleRuntime] = idleRest
       ? await tx
           .select({ timeoutSeconds: runtimes.agentIdleTimeoutSeconds })
@@ -555,6 +567,8 @@ async function runStopBoundary(
           .where(eq(taskEffects.id, effect.id));
       }
     }
+    if (deletion && "token" in deletion && !(await deletionLeaseLive(tx, deletion)))
+      throw new CommandNotDispatchedError("Deletion lease expired");
     dispatch?.();
   });
 }
@@ -563,6 +577,7 @@ const runtimeStopPolicy = defineDispatchPolicy(
   effectDispatchWitnessSchema.extend({
     now: z.date().optional(),
     cleanup: z.boolean().optional(),
+    deletion: invalidationOwnerSchema.optional(),
     liveEventId: z.string().optional(),
   }),
   async ({ db, authority }, args, dispatch) => {
@@ -580,6 +595,7 @@ const runtimeStopPolicy = defineDispatchPolicy(
           args.now,
           dispatch,
           args.cleanup !== true,
+          args.deletion,
         );
       },
       dispatch,
@@ -699,6 +715,7 @@ export async function handleRuntimeStopEffect(
       ...effectDispatchWitness(effect),
       now: context?.now,
       liveEventId: live?.eventId,
+      deletion: context?.workspaceDeletion,
     };
     const stopFence = runtimeStopPolicy.fence({ db, authority }, stopArgs);
     const localStopFence = Object.assign(
@@ -761,7 +778,8 @@ export async function handleRuntimeStopEffect(
             undefined,
             authority,
             live ? wireCommandId(effect.id, "live-stop") : wireCommandId(effect.id),
-            localStopBefore,
+            invalidationCleanup ? undefined : localStopBefore,
+            invalidationCleanup ? localStopFence : undefined,
           );
         }
       } catch (error) {
@@ -934,6 +952,8 @@ export async function handleRuntimeStopEffect(
             );
           }
         } catch (error) {
+          if (error instanceof CommandNotDispatchedError)
+            return { outcome: "waiting", reason: "Invalidation cleanup awaits dispatch authority" };
           if (error instanceof RuntimeStopLeaseLostError) return { outcome: "lost_lease" };
           if (
             error instanceof CommandAckRejectedError &&
@@ -1133,6 +1153,8 @@ export async function handleRuntimeStopEffect(
           },
         };
       if (error instanceof RuntimeStopLeaseLostError) return { outcome: "lost_lease" };
+      if (invalidationCleanup && error instanceof CommandNotDispatchedError)
+        return { outcome: "waiting", reason: "Invalidation awaits dispatch authority" };
       if (error instanceof TaskExecutionPausedBeforeDispatchError)
         return { outcome: "waiting", reason: "Task paused by user" };
       if (isTaskPauseStopPayload(effect.payload)) {

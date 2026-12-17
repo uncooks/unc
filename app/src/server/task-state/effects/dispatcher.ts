@@ -80,6 +80,7 @@ import { settlementSources, settleEffectOwnerMutation } from "./settlement";
 import { noteEffectWaiting } from "@/server/logging/effect-waiting";
 
 export interface RunEffectSweepDependencies {
+  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   claimedEffects?: readonly ClaimedTaskEffect[];
   lane?: ClaimEffectsOptions["lane"];
   runtimeId?: string;
@@ -443,6 +444,7 @@ export async function runEffectSweep(
           db,
           now,
           sendWitness: witness,
+          workspaceDeletion: deps.workspaceDeletion,
           recordEffectSnapshot(effect) {
             routedEffect = effect;
           },

@@ -23,6 +23,16 @@ export async function lockCanvasTasksInTransaction(
   }
 }
 
+export async function tryLockCanvasTasksInTransaction(tx: Tx, taskIds: readonly string[]) {
+  for (const id of [...new Set(taskIds)].sort()) {
+    const result = await tx.execute<{ held: boolean }>(
+      sql`select pg_try_advisory_xact_lock(hashtextextended(${id}::text, ${CANVAS_LOCK_NAMESPACE}::bigint)) held`,
+    );
+    if (!result.rows[0]?.held) return false;
+  }
+  return true;
+}
+
 /** Acquire a deterministic set of locks for bulk channel/binding transitions. */
 export async function withCanvasTaskLocks<T>(
   db: AppDb,

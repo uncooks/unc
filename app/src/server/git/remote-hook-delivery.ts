@@ -369,15 +369,17 @@ async function runDirect(
   consumer: RemoteHookConsumer,
   at?: Date,
 ): Promise<RemoteHookAdmissionOutcome> {
-  const input = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
+  const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
   try {
     return await db.transaction(async (tx) => {
-      if (!(await lockCoverage(tx, input.target.accountId))) return "in_progress";
-      const owner = await lockRemoteOwner(tx, input.target);
+      if (!(await lockCoverage(tx, claimedInput.target.accountId))) return "in_progress";
+      const owner = await lockRemoteOwner(tx, claimedInput.target);
       if (!owner || owner.projectDeleting) return "in_progress";
       const now = await receiptClock(tx, at);
       const row = await lockClaim(tx, claim, at);
       if (!row) return "in_progress";
+      // A destination can retire its routes while this worker waits on coverage.
+      const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
       if (exhausted(row, now)) {
         await finish(tx, row.id, "exhausted", now);
         return "rejected";
@@ -406,8 +408,8 @@ async function runDirect(
     });
   } catch (error) {
     await db.transaction(async (tx) => {
-      if (!(await lockCoverage(tx, input.target.accountId))) return;
-      const owner = await lockRemoteOwner(tx, input.target);
+      if (!(await lockCoverage(tx, claimedInput.target.accountId))) return;
+      const owner = await lockRemoteOwner(tx, claimedInput.target);
       if (owner?.remote.state === "attached" && !owner.projectDeleting) await fail(tx, claim, at);
     });
     throw error;
@@ -835,6 +837,64 @@ export async function hasPending(tx: Tx, ref: RemoteRef) {
     .where(pendingTarget(ref))
     .limit(1);
   return native !== undefined;
+}
+
+/** Destination cancellation owns routes, not the source envelope or its fact stage.
+ * Both replay paths read the locked snapshot before admitting any occurrence. */
+export async function cancelDestinationRoutes(tx: Tx, accountId: string, projectId: string) {
+  const routedToProject = (envelope: ReturnType<typeof sql>) => sql`exists (
+    select from jsonb_array_elements(${envelope}#>'{forgeRouting,occurrences}') occurrence
+    where coalesce(occurrence#>>'{routing,owner,projectId}', occurrence#>>'{routing,createProjectId}')=${projectId})`;
+  const trim = (snapshot: NonNullable<RemoteHookRetryEnvelope["forgeRouting"]>) => {
+    const occurrences = snapshot.occurrences.filter(
+      ({ routing }) => (routing.owner?.projectId ?? routing.createProjectId) !== projectId,
+    );
+    return occurrences.length === snapshot.occurrences.length ? null : { ...snapshot, occurrences };
+  };
+  const direct = await tx
+    .select()
+    .from(receipts)
+    .where(
+      and(
+        eq(receipts.scope, "remote"),
+        ne(receipts.status, "done"),
+        ne(receipts.projectId, projectId),
+        sql`${receipts.remoteRetry}#>>'{target,accountId}'=${accountId} and ${routedToProject(sql`${receipts.remoteRetry}`)}`,
+      ),
+    )
+    .orderBy(receipts.id)
+    .for("update", { noWait: true });
+  for (const row of direct) {
+    if (!row.remoteRetry?.forgeRouting) continue;
+    const forgeRouting = trim(row.remoteRetry.forgeRouting);
+    if (forgeRouting)
+      await tx
+        .update(receipts)
+        .set({ remoteRetry: { ...row.remoteRetry, forgeRouting } })
+        .where(eq(receipts.id, row.id));
+  }
+  const native = await tx
+    .select()
+    .from(targets)
+    .where(
+      and(
+        eq(targets.accountId, accountId),
+        ne(targets.projectId, projectId),
+        isNull(targets.outcome),
+        routedToProject(sql`${targets.source}`),
+      ),
+    )
+    .orderBy(targets.receiptId, targets.remoteId)
+    .for("update", { noWait: true });
+  for (const row of native) {
+    if (!row.source.forgeRouting) continue;
+    const forgeRouting = trim(row.source.forgeRouting);
+    if (forgeRouting)
+      await tx
+        .update(targets)
+        .set({ source: { ...row.source, forgeRouting } })
+        .where(and(eq(targets.receiptId, row.receiptId), eq(targets.remoteId, row.remoteId)));
+  }
 }
 
 /** Call with account deletion authority already held, before the owning project cascades. */
