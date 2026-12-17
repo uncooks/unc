@@ -8,6 +8,7 @@ import {
 } from "./owed-input";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import {
+  discoveryLaneSql,
   isMachineDelivery,
   isStagedForgeDelivery,
   routingDeliveryLaneSql,
@@ -870,7 +871,15 @@ const mailboxCursors = {
 
 function exhaustedMailboxCandidates(db: AppDb, after?: number) {
   return db
-    .select()
+    .select({
+      id: taskInputMailbox.id,
+      sequence: taskInputMailbox.sequence,
+      taskId: taskInputMailbox.taskId,
+      deliveryId: taskInputMailbox.deliveryId,
+      retryGaveUpAt: taskInputMailbox.retryGaveUpAt,
+      lane: discoveryLaneSql(sql`(SELECT d.inbox_id FROM integration_inbox_deliveries d
+        WHERE d.id = ${taskInputMailbox.deliveryId})`),
+    })
     .from(taskInputMailbox)
     .where(
       and(
@@ -891,6 +900,7 @@ async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): 
   if (last && entries.length === mailboxPageSize) cursors.set(db, last.sequence);
   else cursors.delete(db);
   for (const entry of entries) {
+    if (entry.lane !== lane) continue;
     const deliveryId = entry.deliveryId;
     await db.transaction(async (tx) => {
       const [origin] = await tx

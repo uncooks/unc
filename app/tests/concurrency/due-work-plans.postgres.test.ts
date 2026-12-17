@@ -29,6 +29,7 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 import {
   duePlanViolations,
+  expectBoundedScans,
   nodes,
   planRoot,
   type DuePlanRules,
@@ -1852,6 +1853,54 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       await observer.query("DELETE FROM integration_receipts WHERE account_id=$1", [
         fixture.accountId,
       ]);
+    }
+  }, 120_000);
+
+  it("bounds delivery discovery over 10,000 sequenced suppression witnesses with no or late matches", async () => {
+    if (!observer) throw new Error("missing plan observer");
+    const sweep = cases.find(({ key }) => key === "integration-inbox-delivery:exhausted");
+    if (!sweep) throw new Error("missing delivery sweep");
+    const { accountId } = await scaffoldTask(db, { withWorker: false });
+    await observer.query("BEGIN");
+    try {
+      await seedInboxBacklog(observer, accountId, "witness-prefix", 10_000 - BATCH);
+      await observer.query(
+        "UPDATE integration_inbox_deliveries SET decision_sequence=1 WHERE account_id=$1",
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_causes
+          (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+          VALUES ('witness-prefix',$1,'slack','integration:witness','slack:witness',
+            'slack_inbound_enrichment:conversations.replies',now())`,
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+          SELECT 'witness-prefix','integration_inbox_deliveries',id::text,now()
+          FROM integration_inbox_deliveries WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query(
+        "ANALYZE external_failure_blocked_work; ANALYZE integration_inbox_deliveries; ANALYZE integration_inbox",
+      );
+      for (const late of [false, true]) {
+        if (late)
+          await observer.query(
+            `UPDATE integration_inbox_deliveries SET decision_sequence=NULL WHERE id=(
+             SELECT id FROM integration_inbox_deliveries WHERE account_id=$1 ORDER BY id DESC LIMIT 1)`,
+            [accountId],
+          );
+        const page = await analyzeCase(sweep, true);
+        expect(page["Actual Rows"]).toBe(100);
+        expectBoundedScans(
+          page,
+          ["external_failure_blocked_work", "integration_inbox_deliveries", "integration_inbox"],
+          100,
+        );
+      }
+    } finally {
+      await observer.query("ROLLBACK");
     }
   }, 120_000);
 });

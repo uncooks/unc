@@ -3460,6 +3460,12 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     const { createIntegrationMailboxJob } = await import("@/server/integrations/routing/mailbox");
     const a = await seed.db.transaction((tx) => admitPreparedInboxOccurrence(tx, f.occurrence()));
     if (!a.deliveryId) throw new Error("Missing delivery");
+    const poll = () => createIntegrationMailboxJob(first.db).claim(first.db, { limit: 1 });
+    const begins = () => firstQueries.filter((q) => /^begin/i.test(q)).length;
+    firstQueries.length = 0;
+    expect(await poll()).toEqual([]);
+    const idleTransactions = begins();
+    const idleReads = firstQueries.length;
     await seed.query(
       `WITH copies AS (
         INSERT INTO integration_inbox(account_id,provider,connection_key,occurrence_id,
@@ -3488,13 +3494,16 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         sender: { userId: f.userId },
         retryGaveUpAt: new Date(),
       });
-      const poll = () => createIntegrationMailboxJob(first.db).claim(first.db, { limit: 1 });
       const drained = () =>
         seed.query(
           "SELECT delivery_id FROM task_input_mailbox WHERE task_id=$1 AND drained_at IS NOT NULL",
           [f.taskId],
         );
+      firstQueries.length = 0;
       expect(await poll()).toEqual([]);
+      // The unowned page costs no settlement transactions or per-row origin reads.
+      expect(begins()).toBe(idleTransactions);
+      expect(firstQueries).toHaveLength(idleReads);
       expect(await drained()).toEqual([]);
       expect(await poll()).toEqual([]);
       expect(await drained()).toEqual([{ delivery_id: orphan }]);
@@ -9147,6 +9156,53 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await settleExhaustedRoutingDeliveries(first.db);
     expect(await failureEvents(held.deliveryId)).toMatchObject([{ taskId: held.taskId }]);
     expect(await failureEvents(available.deliveryId)).toMatchObject([{ taskId: available.taskId }]);
+  });
+
+  it("advances past missing and sequenced suppression witnesses before settling a later delivery", async () => {
+    const f = await reviewFixture("collab");
+    await exhaust(f);
+    const { settleExhaustedRoutingDeliveries } =
+      await import("@/server/integrations/routing/processor");
+    const pager = await env.session("suppression witness pager");
+    const cause = randomUUID();
+    const prefix = "00000000-0000-0000-0000-000000000001";
+    await seed.query(
+      `INSERT INTO external_failure_causes
+        (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        VALUES ($1,$2,'slack','integration:witness','slack:witness',
+          'slack_inbound_enrichment:conversations.replies',now())`,
+      [cause, f.accountId],
+    );
+    try {
+      await seed.query(
+        `WITH copied AS (
+          INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+            payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+          SELECT $1,account_id,'slack','witness','decision-root','hash','fresh','test',
+            '{}','{}','{}','{}',now() FROM integration_inbox_deliveries WHERE id=$2
+          RETURNING id,account_id
+        ) INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,decision_sequence)
+          SELECT id,id,account_id,1 FROM copied`,
+        [prefix, f.deliveryId],
+      );
+      await seed.query(
+        `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+          SELECT $1,'integration_inbox_deliveries',work_id,now()
+          FROM (VALUES ($2::text), ('00000000-0000-0000-0000-000000000002')) links(work_id)`,
+        [cause, prefix],
+      );
+      await settleExhaustedRoutingDeliveries(pager.db, undefined, 2);
+      expect(await failureEvents(f.deliveryId)).toEqual([]);
+      await settleExhaustedRoutingDeliveries(pager.db, undefined, 2);
+      expect(await failureEvents(f.deliveryId)).toMatchObject([{ taskId: f.taskId }]);
+      expect(
+        await seed.query("SELECT status FROM integration_inbox_deliveries WHERE id=$1", [prefix]),
+      ).toEqual([{ status: "pending" }]);
+    } finally {
+      await seed.query("DELETE FROM external_failure_causes WHERE id=$1", [cause]);
+      await seed.query("DELETE FROM integration_inbox WHERE id=$1", [prefix]);
+      await pager.end();
+    }
   });
 
   it("a busy exhausted delivery does not hide a later one from the next bounded pass", async () => {

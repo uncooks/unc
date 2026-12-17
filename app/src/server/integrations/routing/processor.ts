@@ -154,7 +154,7 @@ import type { ConditionResult } from "./template-language/conditions";
 import { declareCiHandoffSettled } from "../forge/ci-handoff";
 import {
   isStagedForgeDelivery,
-  isMachineDelivery,
+  discoveryLaneSql,
   routingDeliveryLaneSql,
   type RoutingDeliveryLane,
 } from "./delivery-lane";
@@ -1205,13 +1205,9 @@ async function processIntegrationDeliveryInternal(
   }
   if (lane === "scalar") await settleExhaustedRoutingDeliveries(db);
   else {
-    const [exhausted] = await exhaustedRoutingDeliveryCandidates(
-      db,
-      undefined,
-      { limit: 1, id },
-      lane,
-    );
-    if (exhausted) await settleExhaustedRoutingDelivery(db, exhausted, lane);
+    const [candidate] = await exhaustedRoutingDeliveryCandidates(db, { limit: 1, id });
+    if (candidate?.row?.id && candidate.lane === lane)
+      await settleExhaustedRoutingDelivery(db, { ...candidate, row: candidate.row }, lane);
   }
 }
 export async function processIntegrationDelivery(db: AppDb, id: string): Promise<void> {
@@ -1300,8 +1296,7 @@ function createRoutingDeliveryJob(
       ...claim.planCases(),
       {
         key: `${name}:exhausted`,
-        build: (owner) =>
-          exhaustedRoutingDeliveryCandidates(owner, undefined, undefined, lane).getSQL(),
+        build: (owner) => exhaustedRoutingDeliveryCandidates(owner).getSQL(),
         ...exhaustedRoutingPlanRules,
       },
       {
@@ -1378,20 +1373,13 @@ function exhaustedRoutingProbe(after?: string) {
   return exhaustedRoutingDeliveryPage({ after, limit: 1 });
 }
 
-/** Merge the bounded eligible arms into one ID-ordered settlement page. */
-function exhaustedRoutingDeliveryPage(
-  page: { after?: string; limit: number; id?: string },
-  directLane?: RoutingDeliveryLane,
-) {
+/** Count raw witnesses against the page, including stale links and duplicate causes.
+ * Filtering delivery eligibility here can walk an entire outage's decision roots. */
+function exhaustedRoutingDeliveryPage(page: { after?: string; limit: number; id?: string }) {
   const { id, status, retryGaveUpAt, decisionSequence, claimToken, claimUntil } =
     integrationInboxDeliveries;
   const links = externalFailureBlockedWork;
-  // Both human lanes use the unsequenced worklist. Staged ingress cannot
-  // join decisions. A direct retry is a point lookup, not a discovery pass.
-  const direct =
-    page.id && directLane
-      ? sql`AND ${eq(id, page.id)} AND ${routingDeliveryLaneSql(directLane)}`
-      : sql``;
+  const direct = page.id ? sql`AND ${eq(id, page.id)}` : sql``;
   const open = sql`${openIntegrationDeliveryStatusSql(status)} AND ${decisionSequence} IS NULL ${direct}`;
   const exhausted = sql`${open} AND ${retryGaveUpAt} IS NOT NULL`;
   const expired = sql`${claimUntil} IS NOT NULL AND ${claimUntil} <= ${dbNow()}`;
@@ -1402,72 +1390,98 @@ function exhaustedRoutingDeliveryPage(
     (SELECT ${id} FROM ${integrationInboxDeliveries}
       WHERE ${exhausted} AND ${claimToken} IS NULL ${resume}
       ORDER BY ${id} LIMIT ${page.limit})
-    UNION
+    UNION ALL
     (SELECT ${id} FROM ${integrationInboxDeliveries}
       WHERE ${exhausted} AND ${expired} ${resume}
       ORDER BY ${id} LIMIT ${page.limit})
-    UNION
+    UNION ALL
     (SELECT witness.work_id::uuid AS id FROM (
-      SELECT DISTINCT ${links.workId} FROM ${links}
+      SELECT ${links.workId} FROM ${links}
       WHERE ${links.workKind} = 'integration_inbox_deliveries' ${resumeLink} ${sameLink}
-        AND EXISTS (SELECT 1 FROM ${integrationInboxDeliveries}
-          WHERE ${id} = ${links.workId}::uuid AND ${open}
-            AND ${retryGaveUpAt} IS NULL AND (${claimToken} IS NULL OR ${expired})
-          OFFSET 0)
       ORDER BY ${links.workId} LIMIT ${page.limit}
     ) AS witness)
-  ) AS eligible_page ORDER BY id LIMIT ${page.limit}`;
+  ) AS inspected_page ORDER BY id LIMIT ${page.limit}`;
 }
 
-/** Discover eligible deliveries, or recheck a discovered row after owner locks. */
+function openExhaustionOwner() {
+  const d = integrationInboxDeliveries;
+  return and(
+    openIntegrationDeliveryStatusSql(d.status),
+    isNull(d.decisionSequence),
+    or(isNull(d.claimToken), sql`${d.claimUntil} <= ${dbNow()}`),
+  );
+}
+
+/** Keep the inspected ID even when no eligible delivery survives the point probe. */
 export function exhaustedRoutingDeliveryCandidates(
   tx: AppDbOrTx,
-  discovered?: {
+  page: { after?: string; limit: number; id?: string } = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
+) {
+  const d = integrationInboxDeliveries;
+  const inspectedId = sql<string>`inspected.id`;
+  // Pin discovery to the worklist; a hash join could scan all delivery history.
+  const owner = tx
+    .select({
+      id: d.id,
+      retryAttempts: d.retryAttempts,
+      failureOwnerTaskId: d.failureOwnerTaskId,
+      receiptId: d.receiptId,
+      retryGaveUpAtExact: sql<string | null>`${d.retryGaveUpAt}::text`.as("gave_up"),
+      lane: discoveryLaneSql(sql`${d.inboxId}`).as("lane"),
+    })
+    .from(d)
+    .where(and(eq(d.id, inspectedId), openExhaustionOwner()))
+    .limit(1)
+    .as("owner");
+  return tx
+    .select({
+      inspectedId,
+      row: {
+        id: owner.id,
+        retryAttempts: owner.retryAttempts,
+        failureOwnerTaskId: owner.failureOwnerTaskId,
+        receiptId: owner.receiptId,
+      },
+      retryGaveUpAtExact: owner.retryGaveUpAtExact,
+      lane: owner.lane,
+    })
+    .from(sql`(WITH inspected AS MATERIALIZED (${exhaustedRoutingDeliveryPage(page)})
+      SELECT id FROM inspected) AS inspected`)
+    .leftJoinLateral(owner, sql`true`)
+    .orderBy(inspectedId);
+}
+
+function lockExhaustedDelivery(
+  tx: AppDbOrTx,
+  discovered: {
     row: Pick<InboxDelivery, "id" | "retryAttempts">;
     retryGaveUpAtExact: string | null;
   },
-  page: { after?: string; limit: number; id?: string } = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
-  lane: RoutingDeliveryLane = "scalar",
+  lane: RoutingDeliveryLane,
 ) {
-  const query = tx
+  const d = integrationInboxDeliveries;
+  return tx
     .select({
-      row: integrationInboxDeliveries,
-      // Preserve timestamp precision when comparing the discovery and locked snapshots.
-      retryGaveUpAtExact: sql<string | null>`${integrationInboxDeliveries.retryGaveUpAt}::text`,
+      row: d,
       inbox: integrationInbox,
       externalObservation: inboundFailureObservationSql(
-        sql`${integrationInboxDeliveries.id}`,
-        sql`${integrationInboxDeliveries.preparedOccurrence} IS NOT NULL`,
+        sql`${d.id}`,
+        sql`${d.preparedOccurrence} IS NOT NULL`,
       ),
     })
-    .from(integrationInboxDeliveries)
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .from(d)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, d.inboxId))
     .where(
       and(
-        discovered
-          ? and(
-              eq(integrationInboxDeliveries.id, discovered.row.id),
-              eq(integrationInboxDeliveries.retryAttempts, discovered.row.retryAttempts),
-              sql`${integrationInboxDeliveries.retryGaveUpAt} IS NOT DISTINCT FROM ${discovered.retryGaveUpAtExact}::timestamptz`,
-              openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status),
-              isNull(integrationInboxDeliveries.decisionSequence),
-              routingDeliveryLaneSql(lane),
-              or(
-                isNull(integrationInboxDeliveries.claimToken),
-                sql`${integrationInboxDeliveries.claimUntil} <= ${dbNow()}`,
-              ),
-              or(
-                isNotNull(integrationInboxDeliveries.retryGaveUpAt),
-                inboundDeliverySuppressedSql(),
-              ),
-            )
-          : // Materialize the bounded ID page before probing full rows.
-            sql`${integrationInboxDeliveries.id} = ANY(ARRAY(${exhaustedRoutingDeliveryPage(page, lane)}))`,
+        eq(d.id, discovered.row.id),
+        eq(d.retryAttempts, discovered.row.retryAttempts),
+        sql`${d.retryGaveUpAt} IS NOT DISTINCT FROM ${discovered.retryGaveUpAtExact}::timestamptz`,
+        openExhaustionOwner(),
+        routingDeliveryLaneSql(lane),
+        or(isNotNull(d.retryGaveUpAt), inboundDeliverySuppressedSql()),
       ),
-    );
-  return discovered
-    ? query.for("update", { of: integrationInboxDeliveries, skipLocked: true })
-    : query.orderBy(integrationInboxDeliveries.id).limit(page.limit);
+    )
+    .for("update", { of: d, skipLocked: true });
 }
 
 /** Rows inspected per sweep pass. */
@@ -1506,19 +1520,16 @@ async function settleRoutingLaneExhaustion(
     cursors.delete(db);
     return;
   }
-  const candidates = await withoutJit(db, (tx) =>
-    exhaustedRoutingDeliveryCandidates(tx, undefined, page, lane),
-  );
-  const last = candidates.at(-1)?.row.id;
+  const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
+  const last = candidates.at(-1)?.inspectedId;
   if (candidates.length < pageSize || !last) cursors.delete(db);
   else cursors.set(db, last);
-  for (const candidate of candidates) {
-    if (
-      isMachineDelivery(candidate.inbox) ||
-      isStagedForgeDelivery(candidate.inbox) !== (lane === "staged-forge")
-    )
-      continue;
-    await settleExhaustedRoutingDelivery(db, candidate, lane, signal);
+  let previous: string | undefined;
+  for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
+    if (inspectedId === previous) continue;
+    previous = inspectedId;
+    if (!row?.id || owner !== lane) continue;
+    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, signal);
   }
 }
 
@@ -1557,7 +1568,7 @@ async function settleExhaustedRoutingDelivery(
         ],
         { noWait: true },
       );
-      const [current] = await exhaustedRoutingDeliveryCandidates(tx, candidate, undefined, lane);
+      const [current] = await lockExhaustedDelivery(tx, candidate, lane);
       if (!current) return false;
       const { row, inbox, externalObservation } = current;
       if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
