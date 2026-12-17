@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import superjson from "superjson";
 import type { EffectCallback } from "react";
 import type { WsChannelOptions } from "@/lib/ws-channel";
+import { WS_KEEPALIVE_FRAME } from "@/server/ws-heartbeat";
 import type { UserSignal } from "@/lib/user-event-wire";
 import {
   hashKey,
@@ -1045,7 +1046,7 @@ describe("connection edge during visibility catch-up", () => {
     expect(await click()).toBe("stale");
     socket.onConnecting?.(false);
     socket.onOpen?.(false);
-    socket.onMessage("ping");
+    socket.onMessage(WS_KEEPALIVE_FRAME);
     expect(await click()).toBe("stale");
     expect(reserve).toHaveBeenCalledOnce();
     expect(resolve).toHaveBeenCalledOnce();
