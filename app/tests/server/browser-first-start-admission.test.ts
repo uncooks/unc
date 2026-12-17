@@ -1542,6 +1542,11 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
   };
 }
 
+function present<T>(value: T | null): T {
+  if (value === null) throw new Error("Missing fixture value");
+  return value;
+}
+
 function held<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
@@ -1554,14 +1559,13 @@ function held<T>() {
 
 const policyDeadline = () => new GitProviderError("Branch policy read timed out", null, "deadline");
 
-describe("goal base consent", () => {
+describe("goal base consent and branch policy", () => {
   it("records one grant for the saved pair with the execution flag unset, and the first start stays held", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       expect(process.env.UNC_TASK_REPOSITORY_EXECUTION).toBeUndefined();
       const p = await pinnedProject(db);
-      const b = p.b;
-      if (!b) throw new Error("Missing remote B");
+      const b = present(p.b);
       const goal = await p.create("goal", "feat/x-y");
       const before = await p.setup(goal);
       expect(before.baseProvision).toBeNull();
@@ -1654,8 +1658,8 @@ describe("goal base consent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
-      const { a, b } = p;
-      if (!b) throw new Error("Missing remote B");
+      const { a } = p;
+      const b = present(p.b);
       const goal = await p.create("goal", "feat/x-y");
       const { cardChangeSeq } = await p.setup(goal);
       for (const overrides of [
@@ -1739,8 +1743,7 @@ describe("goal base consent", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
-      const b = p.b;
-      if (!b) throw new Error("Missing remote B");
+      const b = present(p.b);
       const goal = await p.create("goal", "feat/x-y");
       await p.consent(goal);
       const grant = { remoteId: b.id, branch: "feat/x-y", sourceRef: "main" };
@@ -1796,8 +1799,7 @@ describe("goal base consent", () => {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
       vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
       const p = await pinnedProject(db);
-      const b = p.b;
-      if (!b) throw new Error("Missing remote B");
+      const b = present(p.b);
       const ref = { ...p.owned, remoteId: b.id };
       const capabilities = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES, "settings-branch-proof-v1"];
       await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, p.input.runtimeId));
@@ -1974,9 +1976,9 @@ describe("goal base consent", () => {
       // The existing branch needs no evidence: one lookup, no creation.
       existing.add("feat/present");
       ordinary.set("feat/present", false);
-      const present = await startConsented("feat/present");
-      await runEffectSweep(db, { effectIds: [present.provision.id] });
-      expect(await provisionRow(present.provision.id)).toMatchObject({ state: "succeeded" });
+      const existingBase = await startConsented("feat/present");
+      await runEffectSweep(db, { effectIds: [existingBase.provision.id] });
+      expect(await provisionRow(existingBase.provision.id)).toMatchObject({ state: "succeeded" });
       expect(lookup.mock.calls.filter(([branch]) => branch === "feat/present")).toHaveLength(1);
       expect(policy.mock.calls.filter(([branch]) => branch === "feat/present")).toEqual([]);
       expect(pushesOf("feat/present")).toEqual([]);
@@ -1999,6 +2001,128 @@ describe("goal base consent", () => {
       lookup.mockRestore();
       policy.mockRestore();
       push.mockRestore();
+      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.unstubAllEnvs();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("clears a retained signing veto only by a Recheck's own observation, which the real start then honours", async () => {
+    const { db, pglite } = await createTestDatabase();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    let ordinary: boolean | null | Error = null;
+    let evidence: () => Promise<{ requiresSignedCommits: boolean } | null> = () =>
+      Promise.resolve(null);
+    const rules = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchRules")
+      .mockImplementation((branch) => {
+        expect(branch).toBe("topic");
+        return ordinary instanceof Error
+          ? Promise.reject(ordinary)
+          : Promise.resolve({ requiresSignedCommits: ordinary });
+      });
+    const lookup = vi
+      .spyOn(RuntimeGitProvider.prototype, "checkBranch")
+      .mockResolvedValue({ exists: true });
+    const policy = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchPolicyEvidence")
+      .mockImplementation(() => evidence());
+    try {
+      if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
+      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      const p = await pinnedProject(db);
+      const b = present(p.b);
+      const ref = { ...p.owned, remoteId: b.id };
+      const signing = 'Branch "topic" requires signed commits';
+      const stored = async () =>
+        (
+          await db
+            .select({ requiresSignedCommits: remoteBranchRules.requiresSignedCommits })
+            .from(remoteBranchRules)
+            .where(and(eq(remoteBranchRules.remoteId, b.id), eq(remoteBranchRules.branch, "topic")))
+        )[0]?.requiresSignedCommits;
+      async function retain(value: boolean) {
+        ordinary = value;
+        await refreshRemoteBranchRules(db, ref, "topic");
+        expect(await stored()).toBe(value);
+        ordinary = null;
+      }
+      async function check(task: { id: string }, policyEvidence?: "recheck") {
+        const { cardChangeSeq } = await p.setup(task);
+        return p.projectApi.checkBranchExists({
+          projectId: p.s.projectId,
+          branch: "topic",
+          scope: { taskId: task.id, expectedCardChangeSeq: cardChangeSeq, remoteId: b.id },
+          ...(policyEvidence ? { policyEvidence } : {}),
+        });
+      }
+      // The start's own rule read is inconclusive: the retained rule decides.
+      async function start(task: { id: string }) {
+        ordinary = null;
+        const saved = await p.read(task.id);
+        return deferredPostCommitWork.run([], () =>
+          executeCanonicalFirstStart(db, p.startInput(saved)),
+        );
+      }
+      const cleared = { exists: true, requiresSignedCommits: false, signingRuleObserved: true };
+
+      // Retained true, the rule since removed.
+      await retain(true);
+      const recheckedByEvidence = await p.create("regular", "topic");
+      await expect(check(recheckedByEvidence)).rejects.toThrow(signing);
+      evidence = () => Promise.resolve({ requiresSignedCommits: false });
+      await expect(check(recheckedByEvidence, "recheck")).resolves.toMatchObject(cleared);
+      expect(policy).toHaveBeenCalledOnce();
+      expect(await stored()).toBe(false);
+      await expect(start(recheckedByEvidence)).resolves.toMatchObject({ spawned: true });
+
+      await retain(true);
+      const recheckedByRule = await p.create("regular", "topic");
+      ordinary = false;
+      await expect(check(recheckedByRule, "recheck")).resolves.toMatchObject(cleared);
+      expect(policy).toHaveBeenCalledOnce();
+      expect(await stored()).toBe(false);
+      await expect(start(recheckedByRule)).resolves.toMatchObject({ spawned: true });
+
+      await retain(true);
+      for (const undecided of [
+        () => Promise.resolve(null),
+        () => Promise.reject(policyDeadline()),
+      ]) {
+        const task = await p.create("regular", "topic");
+        evidence = undecided;
+        await expect(check(task, "recheck")).rejects.toThrow(signing);
+        expect(await stored()).toBe(true);
+        await expect(start(task)).rejects.toThrow(signing);
+        expect(await p.effectsOf(task)).toEqual([]);
+      }
+
+      // Retained false, a rule since added.
+      await retain(false);
+      const added = await p.create("regular", "topic");
+      ordinary = true;
+      await expect(check(added)).rejects.toThrow(signing);
+      expect(await stored()).toBe(false);
+      ordinary = policyDeadline();
+      evidence = () => Promise.reject(policyDeadline());
+      await expect(check(added, "recheck")).resolves.toEqual(
+        expect.objectContaining({
+          exists: true,
+          requiresSignedCommits: false,
+          signingRuleObserved: false,
+        }),
+      );
+      expect(await stored()).toBe(false);
+      ordinary = true;
+      await expect(check(added, "recheck")).rejects.toThrow(signing);
+      expect(await stored()).toBe(true);
+      await expect(start(added)).rejects.toThrow(signing);
+      expect(await p.effectsOf(added)).toEqual([]);
+      expect(lookup).toHaveBeenCalled();
+    } finally {
+      rules.mockRestore();
+      lookup.mockRestore();
+      policy.mockRestore();
       vi.mocked(checkSelectedBaseBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
