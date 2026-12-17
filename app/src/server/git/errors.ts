@@ -1,6 +1,9 @@
 import type { GitProvider } from "@/server/db/schema";
 import type { providerPublicFailureCodes } from "@/server/engine/chat-failure-copy";
-import { GITHUB_APP_ADMINISTRATION_READ_MESSAGE } from "@/lib/connection-label";
+import {
+  GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
+  signedCommitsBaseMessage,
+} from "@/lib/connection-label";
 type ProviderPublicCode = (typeof providerPublicFailureCodes)[number];
 
 interface WireProviderErrorOptions {
@@ -240,6 +243,12 @@ export class RepositoryIdentityPreparationError extends GitProviderError {
         : cause instanceof ProjectRepositoryMismatchError
           ? "mismatch"
           : "access";
+  }
+}
+
+export class SignedCommitsRequiredError extends GitProviderError {
+  constructor(branch: string) {
+    super(signedCommitsBaseMessage(branch));
   }
 }
 

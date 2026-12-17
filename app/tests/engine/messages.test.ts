@@ -42,6 +42,7 @@ import {
   formatBrowserGitSyncInstruction,
   formatCascadeReadyLine,
   formatCiFailureNotice,
+  formatCiFailureHeader,
   formatFollowupHeader,
   formatCollabChildQuestionNotice,
   formatCollabChildReviewNotice,
@@ -170,6 +171,20 @@ describe("direct work nudges", () => {
     );
     expect(formatBrowserGitSyncInstruction("merge", "release")).toBe(
       "merge local origin/release into this branch, resolve conflicts, verify.",
+    );
+    expect(formatBrowserGitSyncInstruction("merge", "unc/goal/release", true)).toBe(
+      "merge local refs/heads/unc/goal/release into this branch, resolve conflicts, verify.",
+    );
+    expect(formatBrowserGitSyncInstruction("rebase", "unc/goal/release", true)).toBe(
+      "rebase onto local refs/heads/unc/goal/release, linearize, combine on conflict, verify.",
+    );
+  });
+
+  it("uses the same deduplicated header without detailed CI logs", () => {
+    const failed = { headSha: "84ebf49cc", failedNames: ["build", "build", "test"] };
+    expect(formatCiFailureHeader(failed)).toBe("CI failed on 84ebf49cc: build, test");
+    expect(formatCiFailureHeader({ ...failed, cancelledNames: ["deploy", "deploy"] })).toBe(
+      "CI failed on 84ebf49cc: build, test\nCancelled: deploy",
     );
   });
 });

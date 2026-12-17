@@ -131,6 +131,7 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   decision_policy_missing: "unc couldn't find the routing settings for this group of messages.",
   scalar_predecessor: "unc is waiting for confirmation of an earlier delivery to this task.",
   mailbox_predecessor: "unc is waiting for the task to process an earlier queued message.",
+  decision_group_busy: "Another operation is updating this decision group. unc will retry.",
   decision_predecessor_pending: "unc is waiting for the earlier message to finish routing.",
   decision_loop_changed: "The selected loop changed before unc could apply the routing choice.",
   failed: "unc couldn't apply the routing choice.",
@@ -295,6 +296,8 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
     "The confirmation to publish expired. Open the latest control and try again.",
   canvas_source_ambiguous: "unc couldn't determine which Slack canvas to use.",
   stale_state_fact: "unc already has a newer state update from the provider.",
+  installation_temporarily_unavailable:
+    "The GitHub App installation is temporarily unavailable. unc will retry.",
   installation_disabled:
     "The Slack installation is disabled. Check the workspace integration settings.",
   installation_unhealthy:

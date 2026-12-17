@@ -959,6 +959,7 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
     ["/w-live", "leased"],
     ["/w-live", "legacy"],
     ["/w-live", "conflict"],
+    ["/w-live", "competing-stop"],
     ["/w-live", "missing"],
     ["/w", "fresh"],
     ["/w-live", "fresh"],
@@ -992,7 +993,7 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           },
         });
         const mixed = mode.startsWith("mixed");
-        const legacy = ["legacy", "conflict", "missing"].includes(mode);
+        const legacy = ["legacy", "conflict", "competing-stop", "missing"].includes(mode);
         const owner = legacy
           ? {
               agentId: workerAgentId,
@@ -1188,6 +1189,17 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
         expect(remove).toMatchObject({ type: "RemoveWorktree", worktreePath: "/w" });
         if (!waiting) throw new Error("Missing waiting child");
         const later = new Date(waiting.availableAt.getTime() + RETRY_GIVE_UP_MS + 1);
+        if (mode === "competing-stop") {
+          // The address and original stop agree; only this pre-closure incarnation differs.
+          await db.insert(taskEffects).values({
+            ...chain.effect,
+            id: ulid(),
+            createdAt: chain.effect.createdAt,
+            originKey: "test:competing-stop",
+            spawnIncarnationId: crypto.randomUUID(),
+            state: "succeeded",
+          });
+        }
         if (mode === "missing")
           await db.delete(taskEffects).where(eq(taskEffects.id, chain.effect.id));
         if (mode === "leased")
@@ -1201,7 +1213,7 @@ describe("ActiveAgents reconnect — when the deferred teardown is retried, and 
           expect(sentCommands()).toHaveLength(mode === "mixedFailure" ? 4 : 5);
           return;
         }
-        const blocked = mode === "conflict" || mode === "missing";
+        const blocked = mode === "conflict" || mode === "competing-stop" || mode === "missing";
         expect(settled?.state).toBe(blocked ? "dead" : "succeeded");
         expect(waiting).toMatchObject({ retryAttempts: 0, retryFirstFailedAt: null });
         expect(sentCommands()).toHaveLength(4);
