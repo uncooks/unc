@@ -1,1 +1,0 @@
-ALTER TABLE "instance_settings" DROP CONSTRAINT "instance_settings_key_check", ADD CONSTRAINT "instance_settings_key_check" CHECK ("key" IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade', 'git_machine', 'git_release'));

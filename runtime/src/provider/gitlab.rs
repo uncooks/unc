@@ -477,7 +477,7 @@ async fn held_listing(
         let rows = array(&data)?;
         if let Some(scan) = observations.as_deref_mut() {
             for row in rows {
-                scan.observe(t, row)?;
+                scan.observe(t, row, true)?;
                 // Missing classification is not evidence of indirect access.
                 if !row["permissions"]
                     .get("project_access")
@@ -571,7 +571,7 @@ async fn root_listing(
                 return Err(ProviderError::invalid(over_cap));
             }
             if let Some(scan) = observations.as_deref_mut() {
-                scan.observe(t, entry)?;
+                scan.observe(t, entry, false)?;
             }
             out.push(entry.clone());
         }
@@ -634,8 +634,8 @@ impl BotObservations {
         }
     }
 
-    fn observe(&mut self, t: &Transport, project: &Value) -> Result<()> {
-        let observation = match super::pat::direct_gitlab_observation(t, project) {
+    fn observe(&mut self, t: &Transport, project: &Value, strict: bool) -> Result<()> {
+        let observation = match super::pat::gitlab_observation(t, project, strict) {
             Ok(Some(observation)) => observation,
             Ok(None) => return Ok(()),
             Err(_) => {

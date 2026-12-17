@@ -9,7 +9,7 @@ import { readGitlabComOAuthCredentials } from "@/server/integrations/gitlab-inst
 import { loadGitlabInstance } from "@/server/integrations/gitlab-instance/storage";
 import { readPrivateForgeHosts } from "@/server/network/private-forge-host-settings";
 import type { PrivateForgeHosts } from "@/server/network/private-forge-hosts";
-import { fencedSend, publicFetch } from "@/server/network/public-fetch";
+import { fencedSend, publicFetch, type SendFence } from "@/server/network/public-fetch";
 import {
   forgeOAuthEndpoints,
   forgeOAuthRedirectUri,
@@ -178,6 +178,16 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
+export function fencedGithubAppFetch(input: string, init: RequestInit, sendFence: SendFence) {
+  if (process.env.UNC_FORGE_FAKE === "1")
+    return fencedSend(sendFence, () => {
+      const fake = forgeE2eAppFetch(input, init);
+      if (!fake) throw new Error("Missing GitHub App fixture");
+      return fake;
+    });
+  return publicFetch(input, init, { ...githubAppFetchOptions(input), sendFence });
+}
+
 export class InAppForgeTokenMinter implements ForgeTokenMinter {
   private readonly oauthClients = new WeakMap<ResolvedForgeOAuthClient, OAuthClientCredentials>();
   private client: {
@@ -217,17 +227,7 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     const client = new GithubAppClient(credentials, {
       ...this.deps,
       apiOrigin: this.deps.apiOrigin ?? new URL(forgeOAuthEndpoints("github").userUrl).origin,
-      fencedFetch: this.deps.fetch
-        ? undefined
-        : (input, init, sendFence) => {
-            if (process.env.UNC_FORGE_FAKE === "1")
-              return fencedSend(sendFence, () => {
-                const fake = forgeE2eAppFetch(input, init);
-                if (!fake) throw new Error("Missing GitHub App fixture");
-                return fake;
-              });
-            return publicFetch(input, init, { ...githubAppFetchOptions(input), sendFence });
-          },
+      fencedFetch: this.deps.fetch ? undefined : fencedGithubAppFetch,
       fetch:
         this.deps.fetch ??
         ((input, init) =>

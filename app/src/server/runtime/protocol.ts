@@ -1835,6 +1835,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ProviderOp"),
+      upgradeRead: z.literal(true).optional(),
       pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),

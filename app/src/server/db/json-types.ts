@@ -1612,6 +1612,7 @@ export const INSTANCE_SETTING_KEYS = [
   "unc_cloud",
   "private_forge_hosts",
   "git_upgrade",
+  "git_upgrade_clearance",
   "git_machine",
   "git_release",
 ] as const;
@@ -1620,6 +1621,7 @@ export type InstanceSettingValue =
   | import("../git/upgrade-state").MachineReceipt
   | import("../git/upgrade-state").ReleaseReceipt
   | import("../git/upgrade-state").UpgradeReceipt
+  | import("../git/upgrade-checkpoint").Clearance
   | GithubAppSettingValue
   | AuthConfigSettingValue
   | TelemetrySettingValue
