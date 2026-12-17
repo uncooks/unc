@@ -82,7 +82,11 @@ import {
   createIntegrationMailboxJob,
   createStagedForgeMailboxJob,
 } from "@/server/integrations/routing/mailbox";
-import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
+import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
+import {
+  deferredPostCommitWork,
+  type DeferredPostCommitWork,
+} from "@/server/task-state/effects/deferred-dispatch";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import {
@@ -95,6 +99,7 @@ import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
   PINNED_GITLAB_CI,
+  type ControlPlaneToRuntimeMessage,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
@@ -824,6 +829,12 @@ describePostgres("remote webhook transport", () => {
     let runtimeId: string;
     let closeRuntime: (() => Promise<void>) | undefined;
     let runtimeCommands: string[];
+    let launches:
+      | {
+          commandId: string;
+          command: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>;
+        }[]
+      | undefined;
     let holdChecks:
       | { entered: ReturnType<typeof barrier>; resume: ReturnType<typeof barrier> }
       | undefined;
@@ -853,6 +864,7 @@ describePostgres("remote webhook transport", () => {
       nextComment = undefined;
       markerResult = "found";
       runtimeCommands = [];
+      launches = undefined;
       inputFrames = [];
       await first.db.insert(users).values({
         id: userId,
@@ -920,11 +932,13 @@ describePostgres("remote webhook transport", () => {
           const { command, commandId } = frame.data;
           runtimeCommands.push(command.type);
           if (
+            (launches && command.type === "SpawnAgent") ||
             command.type === "SendInput" ||
             command.type === "StopAgent" ||
             command.type === "RemoveWorktree" ||
             command.type === "PurgeAgentSession"
           ) {
+            if (command.type === "SpawnAgent") launches?.push({ command, commandId });
             if (command.type === "SendInput") inputFrames.push(command.text);
             ws.send(
               JSON.stringify({
@@ -2122,11 +2136,11 @@ describePostgres("remote webhook transport", () => {
             : "awaiting_identity",
         ...(options.beforeArm ? { createProjectId: "b" } : { destinationProjectId: "b" }),
       });
-      async function poll() {
+      async function poll(id = held.id) {
         await first.query(
           "update integration_inbox_deliveries set due_at=now()-interval '1 second' where status='awaiting_identity'",
         );
-        await processStagedForgeDelivery(second.db, held.id);
+        await processStagedForgeDelivery(second.db, id);
       }
       const journal = async () =>
         must((await first.db.select().from(integrationOutbox))[0], "prompt");
@@ -2146,20 +2160,72 @@ describePostgres("remote webhook transport", () => {
 
     it.each(["github", "gitlab"] as const)("identity journey %s", async (provider) => {
       const h = await identityFixture(provider);
+      await h.dispatch();
       await h.elect("c");
       await remote("b", "other", "different", provider, "101");
       await first.db.transaction((tx) =>
         setDefaultProjectRemote(tx, { accountId, projectId: "b", id: "other" }),
       );
-      await h.dispatch();
-      await h.poll();
+      const copy = (id = "signed-copy") =>
+        provider === "github"
+          ? signedNative(id, comment(65, 872, "@unc implement held command"))
+          : h.send(872, "create", h.b, undefined, id);
+      expect((await copy()).status).toBe(200);
+      const competing = (await deliveries()).filter((d) => d.id !== h.held.id);
+      expect(competing.length).toBeGreaterThan(0);
       await h.link();
+      for (const d of competing) {
+        expect(d.createProjectId).toBe("c");
+        await processStagedForgeDelivery(first.db, d.id);
+      }
+      expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);
       await h.poll();
       await processPending(second.db);
       const task = await assertCreated(h.selected);
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-      await startRoutedTask(second.db, task.id);
+      launches = [];
+      const work: DeferredPostCommitWork[] = [];
+      expect(
+        await deferredPostCommitWork.run(work, () => startRoutedTask(second.db, task.id)),
+      ).toBe("started");
+      for (const job of work) await job.run(first.db);
+      const effects = await first.db
+        .select()
+        .from(taskEffects)
+        .where(and(eq(taskEffects.effectKind, "runtime_spawn"), eq(taskEffects.taskId, task.id)));
+      const effect = must(effects[0], "launch");
+      expect(effects).toHaveLength(1);
+      expect(
+        effect.ambiguityDetail,
+        JSON.stringify([runtimeCommands, effect.state, effect.lastError]),
+      ).toMatchObject({ kind: "spawn_ack_without_evidence" });
+      expect(launches).toMatchObject([
+        {
+          commandId: runtimeSpawnAttemptFromEffect(effect).commandId,
+          command: {
+            taskId: task.id,
+            projectSlug: "b",
+            gitConfig: {
+              repoUrl: h.b.target.repoUrl,
+              verifiedOwner: { repositoryId: "100" },
+              worktree: { parentBranch: "trunk-b" },
+            },
+          },
+        },
+      ]);
+      await disconnectRuntime();
+      await reconnect();
+      expect((await copy()).status).toBe(200);
+      expect((await copy("restart-copy")).status).toBe(200);
+      await processPending(first.db);
+      expect(
+        (await deliveries()).every((d) => d.status === "settled"),
+        await reportDeliveries(),
+      ).toBe(true);
+      expect(await startRoutedTask(first.db, task.id)).toBe("skipped");
+      expect(await first.db.$count(tasks)).toBe(1);
       expect(await first.db.$count(agents)).toBe(1);
+      expect(launches).toHaveLength(1);
       expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
     });
     async function identityBlockers(row: Remote) {
@@ -2503,6 +2569,15 @@ describePostgres("remote webhook transport", () => {
               })
             ).status,
           ).toBe(200);
+          const deletion = deletionPayload();
+          expect(
+            (
+              await signedNative("unverified-author", {
+                ...deletion,
+                comment: { ...deletion.comment, user: {} },
+              })
+            ).status,
+          ).toBe(200);
           expect((await h.send(873, "deleted")).status).toBe(200);
           await h.dispatch();
           return;
@@ -2533,6 +2608,26 @@ describePostgres("remote webhook transport", () => {
         expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
         expect((await h.journal()).status).toBe("superseded");
         expect(await first.query("select state from forge_identity_prompts")).toEqual([]);
+        if (timing === "inbox") {
+          expect((await h.send(873)).status).toBe(200);
+          await processPending();
+          acknowledgePost = true;
+          await runPrompt();
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          const sibling = must(
+            (await deliveries()).find((d) => d.status === "awaiting_identity"),
+            "sibling hold",
+          );
+          await h.link();
+          await h.poll(sibling.id);
+          await processPending();
+          const task = await assertCreated(h.selected);
+          expect((await deliveries()).find((d) => d.id === sibling.id)?.taskId).toBe(task.id);
+          expect(await first.db.$count(tasks)).toBe(1);
+          expect((await deliveries()).find((d) => d.id === h.held.id)?.reason).toBe(
+            "deleted_before_identity",
+          );
+        }
       },
     );
     it("identity journey fences GitHub deletion after the post checkpoint", async () => {
