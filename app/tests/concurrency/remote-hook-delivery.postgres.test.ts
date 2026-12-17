@@ -212,17 +212,18 @@ describePostgres("remote webhook transport", () => {
     repo: string,
     provider: "github" | "gitlab" = "github",
     repoId = "100",
+    ownerId = accountId,
   ) {
     await first.db
       .insert(projects)
-      .values({ id: projectId, accountId, slug: projectId })
+      .values({ id: projectId, accountId: ownerId, slug: projectId })
       .onConflictDoNothing();
     const origin = provider === "github" ? "https://github.com" : "https://gitlab.com";
     const repoUrl = `${origin}/org/${repo}`;
     const target: RemoteHookTarget = {
       projectId,
       remoteId,
-      accountId,
+      accountId: ownerId,
       repoUrl,
       origin,
       provider,
@@ -233,7 +234,7 @@ describePostgres("remote webhook transport", () => {
     await first.db.insert(projectGitRemotes).values({
       id: remoteId,
       projectId,
-      accountId,
+      accountId: ownerId,
       repoUrl,
       origin,
       gitProvider: provider,
@@ -285,10 +286,10 @@ describePostgres("remote webhook transport", () => {
     };
   }
 
-  async function app(id = "installation", externalId = "42") {
+  async function app(id = "installation", externalId = "42", ownerId = accountId) {
     await first.db.insert(accountIntegrations).values({
       id,
-      accountId,
+      accountId: ownerId,
       provider: "github_app",
       externalId,
       accessMode: "all_projects",
@@ -1224,9 +1225,9 @@ describePostgres("remote webhook transport", () => {
     async function activate(
       row: Remote,
       event: "comment.created" | "pr.updated" = "comment.created",
-      options: { reopen?: boolean; anyComment?: boolean } = {},
+      options: { reopen?: boolean; anyComment?: boolean; runtimeId?: string } = {},
     ) {
-      const { projectId, remoteId } = row.target;
+      const { accountId, projectId, remoteId } = row.target;
       const ref = { projectId, accountId, remoteId };
       const roleId = `${projectId}-coordinator`;
       const workflowId = `${projectId}-code`;
@@ -1274,7 +1275,7 @@ describePostgres("remote webhook transport", () => {
         })
         .where(eq(projectGitRemotes.id, remoteId));
       const choices = {
-        runtimeId,
+        runtimeId: options.runtimeId ?? runtimeId,
         implementWorkflowId: workflowId,
         converseWorkflowId,
         runAsUserId: userId,
@@ -1314,7 +1315,7 @@ describePostgres("remote webhook transport", () => {
               action: "create",
               runAsUserId: userId,
               workflowId,
-              runtimeId,
+              runtimeId: choices.runtimeId,
               runtimeRouting: "runtime",
               trigger: {
                 provider: frozen.provider,
@@ -4446,6 +4447,23 @@ describePostgres("remote webhook transport", () => {
       await write({ ...bound, originalBinding: { accountId, integrationId: "other" } });
       await write({ ...incoming });
       expect(await rows()).toEqual([]);
+      for (const state of ["disabled", "suspended", "teardown"]) {
+        await first.query(
+          `update account_integrations set
+            disabled_at=case when $1='disabled' then now() end,
+            disabled_reason=case when $1='disabled' then 'uninstalled'::account_integration_disabled_reason end,
+            coverage='[]',
+            config=config || jsonb_build_object('suspendedAt',case when $1='suspended' then now() end),
+            teardown_pending_at=case when $1='teardown' then now() end
+           where id='installation'`,
+          [state],
+        );
+        await write(bound);
+        expect(await rows(), state).toEqual([]);
+      }
+      await first.query(
+        "update account_integrations set teardown_pending_at=null where id='installation'",
+      );
       await write(bound);
       await write(bound);
       expect(await rows()).toEqual([{ reason: "first_day" }]);
@@ -4805,6 +4823,92 @@ describePostgres("remote webhook transport", () => {
         await reportDeliveries(),
       ).toHaveLength(3);
       expect(await aliases()).toHaveLength(3);
+    });
+
+    it("held tag failure during account deletion does not starve another tag or pinned CI", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+      const { AccountDeletionStartedError } =
+        await import("@/server/db/account-deletion-authority");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      consumer = machine.consumer;
+      const owner = "deleting";
+      await first.db.insert(accounts).values({ id: owner, slug: owner, createdAt: now() });
+      await first.db.insert(members).values({
+        id: "deleting-member",
+        organizationId: owner,
+        userId,
+        role: "owner",
+        createdAt: now(),
+      });
+      const host = await createTestRuntime(first.db, { accountId: owner });
+      const row = await remote("a", "ra", "shared", "github", repoId, owner);
+      await app("departing", "42", owner);
+      const a = await activate(row, "comment.created", { runtimeId: host.runtimeId });
+      const tag = { ref: "refs/tags/v1", after: headSha };
+      expect(
+        (
+          await signedDirect(
+            a,
+            "first",
+            {
+              ...tag,
+              repository: { ...itemRepo, pushed_at: revisionTime },
+              sender: actor,
+            },
+            "push",
+          )
+        ).status,
+      ).toBe(200);
+      await first.db
+        .update(accounts)
+        .set({ deletionStartedAt: now() })
+        .where(eq(accounts.id, owner));
+
+      const { b, taskId } = await gitlabReleaseOwner();
+      await reconcilePinnedCiDemand(first.db, taskId);
+      expect(
+        (
+          await signedDirect(
+            b,
+            "second",
+            {
+              ...tag,
+              project: { id: 100, web_url: b.target.repoUrl },
+              checkout_sha: headSha,
+            },
+            "Tag Push Hook",
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        await first.query(
+          "select account_id from integration_inbox where event_type like '%.tag.state' and access_target#>>'{frozen,completion}' is null order by received_at,id",
+        ),
+      ).toEqual([{ account_id: owner }, { account_id: accountId }]);
+      expect(
+        await first.query(
+          "update forge_ci_head_states set due_at=to_timestamp(1) where due_at is not null returning account_id",
+        ),
+      ).toEqual([{ account_id: accountId }]);
+
+      await expect(machine.drain()).rejects.toMatchObject({
+        errors: [{ errors: [expect.any(AccountDeletionStartedError)] }],
+      });
+      expect(
+        await first.query(
+          "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+        ),
+      ).toEqual([{ task_id: taskId }]);
+      expect(operations.filter(({ op }) => op.type === "readCommitChecks")).toContainEqual(
+        expect.objectContaining({ repoUrl: b.target.repoUrl }),
+      );
+      expect(
+        await first.query(
+          "select account_id from forge_ci_head_states where inventory_status is not null",
+        ),
+      ).toEqual([{ account_id: accountId }]);
     });
 
     it("held tag release revocation before proof settles without provider demand", async () => {

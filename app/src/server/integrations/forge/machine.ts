@@ -112,7 +112,6 @@ export function createForgeMachine(
       await ci.refresh(id);
   }
   async function drain() {
-    await tags.drain();
     // One bad provider read must not starve other owners or durable receipts.
     const failures: Error[] = [];
     const attempt = async (run: () => Promise<void>) => {
@@ -122,6 +121,7 @@ export function createForgeMachine(
         failures.push(error instanceof Error ? error : Error("Machine job failed"));
       }
     };
+    await attempt(() => tags.drain());
     for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id)) {
       await attempt(async () => {
         const claim = await ci.claim(id);

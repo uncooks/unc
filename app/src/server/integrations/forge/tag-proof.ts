@@ -353,10 +353,16 @@ export function tagJob(
         .from(inbox)
         .where(dueTags)
         .orderBy(inbox.receivedAt, inbox.id);
+      const failures: Error[] = [];
       for (const row of rows) {
-        const c = await claim(row.id);
-        if (c) await run(c);
+        try {
+          const c = await claim(row.id);
+          if (c) await run(c);
+        } catch (error) {
+          failures.push(error instanceof Error ? error : Error("Tag job failed"));
+        }
       }
+      if (failures.length) throw new AggregateError(failures, "Tag jobs failed");
     },
   };
 }

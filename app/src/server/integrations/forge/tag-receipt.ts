@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { id, object } from "./normalize";
 import type { JsonValue } from "@/lib/json-value";
 import { accountIntegrations, integrationReceipts as receipts } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { githubAppCoverageEligibleSql } from "@/server/git/connection-candidates";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { digest } from "@/server/git/legacy-authority";
 import {
@@ -239,7 +240,8 @@ export async function recordNativeReleaseReceipt(
       and(
         eq(accountIntegrations.id, integrationId),
         eq(accountIntegrations.accountId, accountId),
-        eq(accountIntegrations.provider, "github_app"),
+        githubAppCoverageEligibleSql(),
+        isNull(accountIntegrations.teardownPendingAt),
         eq(accountIntegrations.externalId, incoming.installationId),
       ),
     )
