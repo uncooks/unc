@@ -898,6 +898,58 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await mandatoryCauses()).toEqual(before);
   });
 
+  it.each(["clear", "record"])(
+    "rolls back optional getApp %s after signed inline expiry during the cause wait",
+    async (operation) => {
+      await storedInstallation();
+      github.setIntercept(({ path }) =>
+        path === "/app" ? new Response("{}", { status: 503 }) : undefined,
+      );
+      expect(await inline("seed-metadata")).toBe("done");
+      const cause = () =>
+        keeper.query(
+          "select * from external_failure_causes where work_kind='github_app_installation:getApp'",
+        );
+      const before = await cause();
+      expect(before).toMatchObject([{ failure_count: 1, http_status: 503 }]);
+      const expire = await inlineClock();
+      const message = lifecycle("added"),
+        headers = { id: "late-metadata", event: "installation" };
+      github.setIntercept(async ({ path }) => {
+        if (path !== "/app") return undefined;
+        await second.query("begin");
+        await second.query(
+          "select id from external_failure_causes where work_kind='github_app_installation:getApp' for update",
+        );
+        return operation === "clear" ? metadata() : new Response("{}", { status: 403 });
+      });
+      const receipt = () =>
+        keeper.query("select * from webhook_deliveries where delivery_id='late-metadata'");
+      const binding = await installationRow();
+      const running = deliver(first, message, headers, undefined, true);
+      let admitted;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+        admitted = await receipt();
+        expect(admitted).toMatchObject([{ status: "claimed" }]);
+        await expire();
+      } finally {
+        await second.query("rollback");
+      }
+      expect((await running).status).toBe(202);
+      expect(await receipt()).toEqual(admitted);
+      expect(await cause()).toEqual(before);
+      expect(await installationRow()).toEqual(binding);
+      await first.query("reset search_path");
+      await keeper.query(
+        "update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='late-metadata'",
+      );
+      github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+      expect((await deliver(first, message, headers, undefined, true)).status).toBe(200);
+      expect(await cause()).toMatchObject([{ failure_count: 0 }]);
+    },
+  );
+
   async function pinAppRoute() {
     const owner = { accountId: "gh-account", projectId: "gh-remote-project" };
     await db(keeper)

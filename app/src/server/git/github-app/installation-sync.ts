@@ -437,8 +437,13 @@ async function fetchState(
                   !(await lockLiveInstallationClaim(tx, String(installationId), input.jobToken))
                 )
                   throw new InstallationIssuerConflict();
-                if (input.receipt && !(await input.receipt.lock(tx)))
-                  throw new InstallationIssuerConflict();
+                const receipt = input.receipt;
+                if (!receipt) return;
+                const assertLive = async () => {
+                  if (!(await receipt.lock(tx))) throw new InstallationIssuerConflict();
+                };
+                await assertLive();
+                return assertLive;
               },
             },
           )
