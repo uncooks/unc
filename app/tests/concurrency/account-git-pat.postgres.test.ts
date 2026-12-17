@@ -4579,6 +4579,41 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each(["moved", "missing-commit"])(
+    "pinned CI retires a %s pointer after the last clock leaves an unsampled MR",
+    async (mode) => {
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+      b.replies.push(pipeline(14), pipeline(20));
+      const initial = await b.run();
+      expect(initial.prWitnesses.find((w) => w.prNumber === 7)).toMatchObject({
+        pipelineId: "14",
+        provenMrPipelineIds: ["14"],
+      });
+
+      await exactRefresh(a);
+      if (mode === "moved") b.hooks.movedMr = 7;
+      b.replies.push(mode === "moved" ? pipeline(21) : { status: "missing_commit" });
+      const invalid = await b.run();
+      expect(invalid.prWitnesses.find((w) => w.prNumber === 7)).toMatchObject({
+        status: "unknown",
+        pipelineId: null,
+        provenMrPipelineIds: ["14"],
+      });
+
+      await a.db.delete(artifacts).where(eq(artifacts.id, a.artifactId));
+      b.hooks.movedMr = undefined;
+      await exactRefresh(b, undefined, { prNumber: 8, signedRequestId: "502" });
+      b.mrReads.length = 0;
+      b.replies.push(pipeline(22));
+      const refreshed = await b.run();
+      expect(b.mrReads).toEqual([8]);
+      const withdrawn = refreshed.prWitnesses.find((w) => w.prNumber === 7);
+      expect(withdrawn).toMatchObject({ status: "unknown", pipelineId: null });
+      expect(withdrawn?.provenMrPipelineIds).toBeUndefined();
+    },
+  );
+
   it("pinned CI holds a moved MR without blocking its peer and resumes on return", async () => {
     const first = await pinnedFixture("gitlab");
     const a = await first.attempt();

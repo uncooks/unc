@@ -436,11 +436,11 @@ async function nextWitnesses(
     clocks.set(mr, ids);
   }
   for (const w of witnesses) {
+    // A live artifact may still prove this ID, but it cannot restore a displaced pointer.
+    if (missing || displaced?.has(w.prNumber)) w.pipelineId = null;
     if (!w.prNumber || !w.coveredMrId) continue;
     const ids = clocks.get(w.prNumber) ?? new Set<string>();
     if (
-      !missing &&
-      !displaced?.has(w.prNumber) &&
       w.pipelineId &&
       hasMrPipelineProof(w, w.pipelineId) &&
       !outsideMrLane(byMr.get(w.prNumber), w.pipelineId)
