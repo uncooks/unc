@@ -41,7 +41,7 @@ const fakes = vi.hoisted(() => ({
   amend: vi.fn<(input: object) => Promise<object>>(),
   sshPush: vi.fn<(input: object) => void>(),
   publicKey: vi.fn<(input: object) => Promise<object>>(),
-  seal: vi.fn<(bind: object) => void>(),
+  seal: vi.fn<(bind: object) => void | Promise<void>>(),
 }));
 /** The task the route names; the setup view is always mounted on `scope`. */
 const route = vi.hoisted(() => ({ projectId: "project", taskId: "task" }));
@@ -80,8 +80,13 @@ vi.mock("@/lib/kbs-account-key", async (original) => ({
 vi.mock("@/lib/sealed-secret", async (original) => ({
   ...(await original<typeof import("@/lib/sealed-secret")>()),
   sealSecret: (_publicKey: string, kid: string, _plaintext: string, bind: object) => {
-    fakes.seal(bind);
-    return Promise.resolve({ v: 2, bind, kid, enc: "enc", ct: "ct" });
+    return Promise.resolve(fakes.seal(bind)).then(() => ({
+      v: 2,
+      bind,
+      kid,
+      enc: "enc",
+      ct: "ct",
+    }));
   },
 }));
 vi.mock("@/contexts/sidebar-scope", () => ({ usePendingArchives: () => ({}) }));
@@ -338,8 +343,10 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, gcTime: Infinity } },
 });
 // As the app's providers do: every scoped read is seen from the first one.
+vi.stubGlobal("window", {});
 repositoryAccessLedger(queryClient);
 repositoryReadWitness(queryClient);
+vi.unstubAllGlobals();
 const setupKey = [["task", "repositorySetup"], { input: scope, type: "query" }];
 /**
  * A setup read through the query cache: it joins a read in flight, and a
@@ -4666,6 +4673,9 @@ describe("repository pair in a project with remotes", () => {
       const pushWithKey = async (key: string) => {
         await ssh.open();
         ssh.paste(key);
+        await pressPush();
+      };
+      const pressPush = async () => {
         const push = deepNodes(render()).find(
           ({ props }) =>
             props.onClick !== undefined &&
@@ -4681,6 +4691,7 @@ describe("repository pair in a project with remotes", () => {
         goal,
         popover,
         ssh,
+        pressPush,
         pushWithKey,
         unmount: () => {
           frame.unmount();
@@ -4973,6 +4984,55 @@ describe("repository pair in a project with remotes", () => {
       });
 
       const TEST_KEY = "test-only-key";
+
+      it.each(["double", "cancel", "navigate", "unmount", "held", "same host"] as const)(
+        "claims and fences a pending SSH seal: %s",
+        async (action) => {
+          task = { ...task, deliveryCode: "required" };
+          serveRepository(pinnedToB);
+          const held = Promise.withResolvers<void>();
+          if (action === "double")
+            fakes.publicKey.mockReturnValueOnce(held.promise.then(() => ({})));
+          else fakes.seal.mockReturnValueOnce(held.promise);
+          const ui = sidebarUi();
+          await ui.pushWithKey(TEST_KEY);
+          expect(fakes.publicKey).toHaveBeenCalledOnce();
+          switch (action) {
+            case "double":
+              await ui.pressPush();
+              break;
+            case "cancel":
+              ui.ssh.cancel();
+              await ui.ssh.open();
+              break;
+            case "navigate":
+              Object.assign(route, { taskId: "task-2" });
+              ui.render();
+              break;
+            case "unmount":
+              ui.unmount();
+              break;
+            case "held":
+              bumpRepositorySignal(scope.projectId);
+              break;
+            case "same host":
+              serveRepository({
+                ...pinnedToB,
+                remotes: [
+                  originRemote,
+                  { ...gitlabRemote, webUrl: "https://gitlab.com/group/other" },
+                ],
+              });
+              ui.render();
+              break;
+          }
+          held.resolve();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(fakes.publicKey).toHaveBeenCalledOnce();
+          expect(fakes.seal).toHaveBeenCalledOnce();
+          expect(fakes.sshPush).toHaveBeenCalledTimes(action === "double" ? 1 : 0);
+        },
+      );
 
       it("discards a pasted key when Back leaves the task it was opened for, and seals nothing for the next", async () => {
         task = { ...task, deliveryCode: "required" };

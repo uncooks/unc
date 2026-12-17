@@ -18,6 +18,7 @@ export function subscribeWhileAlive<T extends object>(
   subscribe: (listener: () => void) => () => void,
   listener: (owner: T) => void,
 ): () => void {
+  if (typeof window === "undefined") return () => {};
   const ref = new WeakRef(owner);
   const unsubscribe = subscribe(() => {
     const current = ref.deref();

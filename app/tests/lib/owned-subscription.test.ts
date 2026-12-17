@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 /**
  * A stand-in for the GC: `collect` drops an owner as the engine would, so a
@@ -56,6 +56,9 @@ function source() {
 }
 
 describe("subscribeWhileAlive", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {});
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.resetModules();
@@ -93,7 +96,18 @@ describe("subscribeWhileAlive", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("holds a server render's repository witness and ledger by their QueryClient's lifetime", async () => {
+  it("installs no per-request subscriptions on the server", async () => {
+    vi.stubGlobal("window", undefined);
+    const gc = stubCollector();
+    const { repositoryReadWitness } = await import("@/lib/repository-read-witness");
+    const { repositoryAccessLedger } = await import("@/lib/repository-access-ledger");
+    const client = new QueryClient();
+    repositoryReadWitness(client);
+    repositoryAccessLedger(client);
+    expect(gc.registrations).toHaveLength(0);
+  });
+
+  it("holds a browser render's repository witness and ledger by their QueryClient's lifetime", async () => {
     const gc = stubCollector();
     const { repositoryReadWitness } = await import("@/lib/repository-read-witness");
     const { repositoryAccessLedger } = await import("@/lib/repository-access-ledger");

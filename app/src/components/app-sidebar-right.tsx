@@ -39,6 +39,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1519,6 +1520,7 @@ function SubagentDrawerBody({ subagent }: { subagent: SubagentTranscriptEvent })
 
 /** The task and repository an SSH push dialog was opened for. */
 interface SshPushScope {
+  remoteId: string | null;
   projectId: string;
   taskId: string;
   /** The repository URL the key is sealed for. */
@@ -2085,14 +2087,47 @@ function TaskRightSidebar() {
     openedSshPush !== null &&
     (openedSshPush.scope.projectId !== projectId ||
       openedSshPush.scope.taskId !== taskId ||
-      (sshPushKnownBinding !== null && sshPushKnownBinding !== openedSshPush.scope.binding));
+      (repositoryMode !== "unknown" &&
+        (sshPushKnownBinding !== openedSshPush.scope.binding ||
+          (selectedRemote?.id ?? null) !== openedSshPush.scope.remoteId)));
   if (sshPushLeft) setSshPush(null);
   const sshPush = sshPushLeft ? null : openedSshPush;
-  // The dialog as last committed, for a seal that finishes later.
-  const sshPushRef = useRef(sshPush);
-  useEffect(() => {
-    sshPushRef.current = sshPush;
+  const sealing = useRef<SshPushScope | null>(null);
+  const closeSshPush = () => {
+    sealing.current = null;
+    setSshPush(null);
+  };
+  const sshCurrent = useRef<(() => boolean) | null>(null);
+  useLayoutEffect(() => {
+    const scope = sshPush?.scope;
+    sshCurrent.current = () => {
+      if (
+        !scope ||
+        sshPushBinding() !== scope.binding ||
+        !repository.confirmed ||
+        repository.isHeld()
+      )
+        return false;
+      const cached = repository.readCached();
+      return (
+        !!cached &&
+        (cached.legacy
+          ? scope.remoteId === null
+          : scope.remoteId !== null &&
+            cached.remoteId === scope.remoteId &&
+            cached.remotes.some((r) => r.id === scope.remoteId && r.webUrl === scope.binding))
+      );
+    };
+    return () => {
+      sshCurrent.current = null;
+    };
   });
+  useLayoutEffect(
+    () => () => {
+      sealing.current = null;
+    },
+    [sshPush?.scope],
+  );
 
   const utils = trpc.useUtils();
   const settingsScope = { projectId: projectId ?? "", taskId: taskId ?? "" };
@@ -3720,7 +3755,12 @@ function TaskRightSidebar() {
                       toast.error(REPOSITORY_UNVERIFIED);
                       return;
                     }
-                    const scope = { projectId, taskId, binding };
+                    const scope = {
+                      projectId,
+                      taskId,
+                      binding,
+                      remoteId: selectedRemote?.id ?? null,
+                    };
                     setTimeout(() => {
                       setSshPush({ scope, key: "" });
                     }, 0);
@@ -4146,7 +4186,7 @@ function TaskRightSidebar() {
       <Dialog
         open={sshPush !== null}
         onOpenChange={(open) => {
-          if (!open) setSshPush(null);
+          if (!open) closeSshPush();
         }}
       >
         <DialogContent className="sm:max-w-lg">
@@ -4177,7 +4217,7 @@ function TaskRightSidebar() {
             <Button
               variant="outline"
               onClick={() => {
-                setSshPush(null);
+                closeSshPush();
               }}
               disabled={gitPushSsh.isPending}
             >
@@ -4202,18 +4242,27 @@ function TaskRightSidebar() {
                   scope.projectId !== projectId ||
                   scope.taskId !== taskId
                 ) {
-                  setSshPush(null);
+                  closeSshPush();
                   return;
                 }
+                if (sealing.current || !projectRow || !sshCurrent.current?.()) return;
+                sealing.current = scope;
+                const signal = repository.readSignal();
+                setSshPush({ scope, key: "" });
                 void (async () => {
                   try {
-                    if (!projectRow) return;
                     const key = await getVerifiedSealingKey(
                       await utils.account.publicKey.fetch({
                         accountId: projectRow.accountId,
                       }),
                       { accountId: projectRow.accountId },
                     );
+                    if (
+                      sealing.current !== scope ||
+                      repository.readSignal() !== signal ||
+                      !sshCurrent.current?.()
+                    )
+                      return;
                     const envelope = await sealSecret(
                       key.publicKey,
                       key.kid,
@@ -4222,15 +4271,27 @@ function TaskRightSidebar() {
                     );
                     // The dialog may have closed or left its scope while the
                     // key was sealed: that envelope is dropped.
-                    if (sshPushRef.current?.scope !== scope) return;
+                    if (
+                      sealing.current !== scope ||
+                      repository.readSignal() !== signal ||
+                      !sshCurrent.current?.()
+                    )
+                      return;
+                    closeSshPush();
                     gitPushSsh.mutate({
                       projectId: scope.projectId,
                       taskId: scope.taskId,
                       requestId: crypto.randomUUID(),
                       sshPrivateKey: envelope,
+                      ...(scope.remoteId
+                        ? { expectedRoute: { remoteId: scope.remoteId, webUrl: scope.binding } }
+                        : {}),
                     });
                   } catch (error) {
-                    toast.error(errorText(error, "Could not seal SSH key"));
+                    if (sealing.current === scope)
+                      toast.error(errorText(error, "Could not seal SSH key"));
+                  } finally {
+                    if (sealing.current === scope) closeSshPush();
                   }
                 })();
               }}

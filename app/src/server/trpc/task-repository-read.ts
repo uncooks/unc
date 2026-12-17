@@ -162,7 +162,7 @@ export function repositorySetup(
  * provider proof use, without the clone suffix or any credentials. Null when
  * the stored URL no longer parses, so no link is built from it.
  */
-function remoteWebUrl(repoUrl: string): string | null {
+export function remoteWebUrl(repoUrl: string): string | null {
   try {
     const url = new URL(effectiveGitRepoUrl(repoUrl));
     url.username = "";
