@@ -1,5 +1,5 @@
 import { closeRuntimeSession } from "@/server/runtime/signals";
-import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
 import { appRouter } from "@/server/trpc/router";
 import * as appSync from "@/server/git/github-app/installation-sync";
@@ -4295,19 +4295,70 @@ describePostgres("project remote storage", () => {
       await verifyUpgradeConnections(db);
       await first.query(`update projects set git_upgrade=git_upgrade || jsonb_build_object(
         'status','checking','attempt',gen_random_uuid(),'until',1) where id='one'`);
-      const replica = await activationReplica({});
+      let now = await db.transaction(observerInventory.observerClock);
+      const clock = vi
+        .spyOn(observerInventory, "observerClock")
+        .mockImplementation(() => Promise.resolve(now));
+      const blocker = await env.session("pat-dispatch");
+      let refuse = true;
+      let busy = true;
+      const replica = await activationReplica(
+        {},
+        "lost PAT ACK",
+        undefined,
+        async (_, dispatch) => {
+          if (refuse) {
+            refuse = false;
+            throw new CommandNotDispatchedError("Socket unavailable before dispatch");
+          }
+          if (busy) {
+            busy = false;
+            return blocker.db.transaction(async (tx) => {
+              await tx.execute(sql`select id from projects where id='one' for update`);
+              await dispatch();
+            });
+          }
+          await dispatch();
+        },
+      );
       try {
-        await replica.scan(async () => {
-          await verifyUpgradeConnections(db);
-          return {};
-        });
-        expect(replica.ops).toEqual([
-          { type: "verifyGitPatRepository", expectedRepositoryId: "42", cutoverExpiry: true },
-        ]);
+        const scan = () =>
+          replica.scan(async () => {
+            await verifyUpgradeConnections(db);
+            return {};
+          });
+        const pending = async () =>
+          (await db.transaction((tx) => checkpoint(tx, receipt))).owners.find(
+            (o) => o.id === owner.projectId,
+          )?.connection;
+        for (let i = 0; i < 2; i++) {
+          await scan();
+          expect(replica.ops).toEqual([]);
+          expect(await pending()).toBeUndefined();
+        }
+        await scan();
+        const lost = await pending();
+        expect(lost?.reply).toBeUndefined();
+        expect(lost?.drain).toBe(now + 180000);
+        now += 179999;
+        await scan();
+        expect(replica.ops).toHaveLength(1);
+        expect(await pending()).toEqual(lost);
+        now++;
+        await scan();
+        expect(await pending()).toBeUndefined();
+        expect(replica.ops).toEqual(
+          Array(2).fill({
+            type: "verifyGitPatRepository",
+            expectedRepositoryId: "42",
+            cutoverExpiry: true,
+          }),
+        );
         expect(
           await first.query("select git_upgrade->>'status' status from projects where id='one'"),
         ).toEqual([{ status: "verified" }]);
       } finally {
+        clock.mockRestore();
         await replica.close();
       }
     } finally {
@@ -4613,6 +4664,7 @@ describePostgres("project remote storage", () => {
   async function activationReplica(
     transfer: object,
     failure?:
+      | "lost PAT ACK"
       | "dropped reply"
       | "disconnect after identity"
       | "group failure"
@@ -4678,7 +4730,12 @@ describePostgres("project remote storage", () => {
             accepted: false,
             error: "secret_unavailable",
           };
-        if (failure === "dropped reply" && command.op.type === "gitlabBotCoverage")
+        if (
+          (failure === "dropped reply" && command.op.type === "gitlabBotCoverage") ||
+          (failure === "lost PAT ACK" &&
+            command.op.type === "verifyGitPatRepository" &&
+            ops.length === 1)
+        )
           throw new CommandAckLostError({
             runtimeId,
             commandId,

@@ -1,3 +1,4 @@
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { Client, Pool } from "pg";
 import { setTimeout as delay } from "node:timers/promises";
 import { RuntimeRequiredError } from "./runtime-required";
@@ -409,7 +410,8 @@ async function journal(
     });
   for (let pause = 25; ; pause = Math.min(1000, pause * 2)) {
     try {
-      return await write();
+      await write();
+      return;
     } catch (error) {
       if (!terminal) throw error;
       await delay(pause);
@@ -464,6 +466,7 @@ async function readConnection(
       if ([401, 403, 404, 422].includes(status ?? 0)) return { status: "denied" };
       if (
         !probing ||
+        error instanceof UnsentDispatchContentionError ||
         (error instanceof RuntimeRequiredError && error.mutationUnsent) ||
         (error instanceof GitProviderError && !error.wireProvider && error.mutationUnsent)
       )
@@ -510,7 +513,7 @@ async function verifyOne(
         return;
       const at = await observerClock(tx);
       const owner = c.owners.find((o) => o.id === id);
-      requireEvidence(owner && owner.accountId === accountId, "missing owner", id);
+      requireEvidence(owner?.accountId === accountId, "missing owner", id);
       const pending = owner.connection;
       if (pending?.reply) {
         const current = await upgradeInput(tx, project, state.moved);
@@ -618,7 +621,10 @@ async function verifyOne(
     });
   const claim = await advance(false);
   if (!claim) return;
-  if (claim.settled) return report(id, claim.settled);
+  if (claim.settled) {
+    report(id, claim.settled);
+    return;
+  }
   const { input, scope, at } = claim;
   await withUpgradeRead(db, receipt, at + GIT_PAT_PROOF_TTL_MS, () =>
     readConnection(db, receipt, scope, input, start, at),

@@ -577,6 +577,226 @@ describePostgres("migration runner", () => {
     setTestDb(null);
   }
 
+  async function originalPat() {
+    await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+    const db = drizzle({ client: appPool, relations: appRelations });
+    const { id: accountId } = await seedAccount(db, { slug: "original" });
+    const repoUrl = "https://github.com/team/original";
+    const projectId = "original";
+    await db.insert(projects).values({
+      id: projectId,
+      slug: projectId,
+      accountId,
+      repoUrl,
+      gitProvider: "github",
+      forgeRepoId: "42",
+      defaultBranch: "main",
+    });
+    await seedProjectGitToken(db, { accountId, projectId });
+    await runMigrations({ databaseUrl });
+    const baseline = await checkUpgrade(db);
+    const start = await db.transaction(observerClock);
+    let at = start;
+    boot(baseline.run);
+    vi.spyOn(clock, "observerClock").mockImplementation(() => Promise.resolve(at));
+    const match = {
+      gitProvider: "github" as const,
+      repoId: "42",
+      repoUrl,
+      owner: { login: "owner", userId: "1", email: null },
+      expiresAt: null,
+      membershipExpiresAt: null,
+    };
+    const probe = vi
+      .spyOn(RuntimeGitProvider.prototype, "verifyGitPatRepository")
+      .mockResolvedValue(match);
+    const pool = new Pool({ connectionString: databaseUrl });
+    const replica = drizzle({ client: pool, relations: appRelations });
+    return {
+      db,
+      replica,
+      probe,
+      match,
+      start,
+      advance: (elapsed: number) => {
+        at = start + elapsed;
+      },
+      state: async () => (await replica.select({ s: projects.gitUpgrade }).from(projects))[0]?.s,
+      journal: () => replica.transaction((tx) => checkpoint(tx, baseline)),
+      custody: async () =>
+        (await client.query<{ scope: string }>("select scope from secrets")).rows,
+      close: async () => {
+        resetBoot();
+        await pool.end();
+      },
+    };
+  }
+
+  it.each([
+    "conflict",
+    "locked conflict",
+    "locked denial",
+    "locked match",
+    "expired match",
+    "settlement rollback",
+  ])(
+    "settles the saved PAT on restart: %s",
+    async (mode) => {
+      const { db, replica, probe, match, start, advance, state, journal, custody, close } =
+        await originalPat();
+      const conflict = mode.includes("conflict");
+      const denial = mode === "locked denial";
+      const rollback = mode === "settlement rollback";
+      const locked = mode !== "conflict" && !rollback;
+      const terminal = conflict || denial;
+      const status = conflict ? "conflict" : denial ? "denied" : "verified";
+      try {
+        if (rollback) {
+          const credit = capacity.creditConnection;
+          vi.spyOn(capacity, "creditConnection").mockImplementationOnce(async (...args) => {
+            await credit(...args);
+            throw new Error("interrupt PAT settlement");
+          });
+        }
+        probe.mockImplementationOnce(async () => {
+          if (locked) {
+            await client.query("begin");
+            await client.query("select id from projects where id='original' for update");
+          }
+          if (conflict) return { denied: "repository_identity_mismatch" as const };
+          if (denial) return { denied: "credential_rejected" as const };
+          return match;
+        });
+        try {
+          await mounted(db);
+          if (locked || rollback) {
+            expect((await journal()).owners[0]?.connection?.reply?.status).toBe(status);
+            expect((await state())?.status).toBe("checking");
+          }
+        } finally {
+          if (locked) await client.query("rollback");
+        }
+        expect(await custody()).toEqual([{ scope: "project" }]);
+        expect(await participant(replica)).toBeNull();
+        advance(terminal || mode === "expired match" ? 181000 : 10000);
+        await mounted(replica);
+        expect(probe).toHaveBeenCalledTimes(1);
+        if (mode === "expired match") {
+          expect(await custody()).toEqual([{ scope: "project" }]);
+          expect(await participant(replica)).toBeNull();
+        }
+        await mounted(db);
+        expect((await state())?.status).toBe(status);
+        expect(probe).toHaveBeenCalledTimes(mode === "expired match" ? 2 : 1);
+        if (terminal) {
+          expect(await custody()).toEqual([{ scope: "project" }]);
+          expect((await client.query("select * from account_integration_projects")).rows).toEqual(
+            [],
+          );
+          expect(await participant(db)).toBeNull();
+        } else {
+          expect(await custody()).toEqual([{ scope: "account" }]);
+          expect((await participant(db))?.until).toBe(
+            start + (mode === "expired match" ? 181000 : 0) + 120000,
+          );
+        }
+      } finally {
+        await close();
+      }
+    },
+    120000,
+  );
+
+  it.each(["pending ACK", "journal rollback", "writer disconnected", "total isolation"])(
+    "fences saved PAT takeover across %s",
+    async (mode) => {
+      const { db, replica, probe, advance, state, journal, custody, close } = await originalPat();
+      const isolated = mode === "total isolation";
+      const paused = Promise.withResolvers<boolean>();
+      const resume = Promise.withResolvers<boolean>();
+      let first = true;
+      const pause = async () => {
+        paused.resolve(true);
+        await resume.promise;
+      };
+      probe.mockImplementationOnce(async () => {
+        if (mode === "pending ACK") await pause();
+        return { denied: "repository_identity_mismatch" };
+      });
+      const save = capacity.saveCheckpoint;
+      vi.spyOn(capacity, "saveCheckpoint").mockImplementation(async (tx, c) => {
+        await save(tx, c);
+        if (
+          !first ||
+          mode === "pending ACK" ||
+          c.owners[0]?.connection?.reply?.status !== "conflict"
+        )
+          return;
+        first = false;
+        const serialize = capacity.serializeUpgrade;
+        vi.spyOn(capacity, "serializeUpgrade").mockImplementationOnce(async (tx) => {
+          await pause();
+          return serialize(tx);
+        });
+        if (mode !== "journal rollback") {
+          await tx.execute(sql`select pg_terminate_backend(pg_backend_pid())`);
+        }
+        throw new Error("rollback decoded mismatch");
+      });
+      const original = mounted(db);
+      try {
+        await Promise.race([
+          paused.promise,
+          original.then(() => {
+            throw new Error("missing retry barrier");
+          }),
+        ]);
+        const pending = (await journal()).owners[0]?.connection;
+        expect(pending?.attempt).toBeTruthy();
+        expect(pending?.reply).toBeUndefined();
+        if (isolated) {
+          const killed = await client.query<{ killed: boolean }>(
+            "select pg_terminate_backend(pid,5000) killed from pg_stat_activity where datname=current_database() and application_name=$1",
+            ["unc-git-read-" + String(pending?.attempt)],
+          );
+          expect(killed.rows).toEqual([{ killed: true }]);
+        }
+        advance(150000);
+        await mounted(replica);
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(await participant(replica)).toBeNull();
+        advance(181000);
+        if (isolated) probe.mockResolvedValueOnce({ denied: "transient" });
+        await mounted(replica);
+        expect(await custody()).toEqual([{ scope: "project" }]);
+        expect(await participant(replica)).toBeNull();
+        if (isolated) {
+          expect((await journal()).owners[0]?.lost).toBe(true);
+          await mounted(replica);
+          expect(await custody()).toEqual([{ scope: "account" }]);
+          expect((await state())?.status).toBe("verified");
+          expect((await journal()).owners[0]?.lost).toBeUndefined();
+        }
+        resume.resolve(true);
+        await original;
+        await mounted(replica);
+        expect((await state())?.status).toBe("conflict");
+        expect(await participant(replica)).toBeNull();
+        expect(probe).toHaveBeenCalledTimes(isolated ? 3 : 1);
+      } finally {
+        resume.resolve(true);
+        await original;
+        await close();
+      }
+      if (mode === "writer disconnected" || isolated) {
+        await expect(teardown()).rejects.toMatchObject({
+          errors: [{ errors: [{ message: "Connection terminated unexpectedly" }] }],
+        });
+      }
+    },
+    120000,
+  );
+
   async function patInventories(count: number) {
     await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
     const db = drizzle({ client: appPool, relations: appRelations });
@@ -1931,6 +2151,40 @@ describePostgres("migration runner", () => {
       expect((await client.query("select * from github_app_installation_reconciles")).rows).toEqual(
         [],
       );
+
+      await client.query(
+        "update projects set git_upgrade=jsonb_set(git_upgrade,'{until}','1') where id in ('bot','app')",
+      );
+      appRead.mockResolvedValueOnce({ denied: "repository_identity_mismatch" });
+      botRead.mockResolvedValueOnce({ denied: "repository_identity_mismatch" });
+      const commit = capacity.saveCheckpoint;
+      vi.spyOn(capacity, "saveCheckpoint").mockImplementation(async (tx, c) => {
+        await commit(tx, c);
+        const consumed = c.owners.some((o) => ["app", "bot"].includes(o.id) && !o.connection);
+        if (consumed) {
+          const { rows } = await tx.execute(
+            sql`select id from projects where id in ('app','bot') and git_upgrade->>'status'='checking'`,
+          );
+          if (rows.some((row) => c.owners.some((o) => o.id === row.id && !o.connection)))
+            throw new Error("interrupt native settlement");
+        }
+      });
+      await verifyUpgradeConnections(db);
+      const waiting = await db.transaction((tx) => checkpoint(tx, receipt));
+      expect(
+        waiting.owners.filter((o) => o.connection?.reply?.status === "conflict").map((o) => o.id),
+      ).toEqual(["app", "bot"]);
+      vi.mocked(capacity.saveCheckpoint).mockRestore();
+      await verifyUpgradeConnections(db);
+      expect((await readApp())?.status).toBe("conflict");
+      expect(
+        (await client.query("select git_upgrade->>'status' status from projects where id='bot'"))
+          .rows,
+      ).toEqual([{ status: "conflict" }]);
+      expect(botRead).toHaveBeenCalledTimes(2);
+      expect(appRead).toHaveBeenCalledTimes(5);
+      expect(await shared()).toEqual(before);
+      expect(await slots()).toEqual(fallback);
     } finally {
       vi.restoreAllMocks();
       setTestDb(null);
