@@ -2896,6 +2896,71 @@ describePostgres("account Git PAT authority races", () => {
     expect(await f.db.select().from(integrationInbox)).toHaveLength(1);
   });
 
+  it.each([
+    [true, false],
+    [false, false],
+    [true, true],
+    [false, true],
+  ] as const)(
+    "pinned CI releases committed green under a task lock (push only: %s, new demand: %s)",
+    async (pushOnly, renew) => {
+      const f = await pinnedFixture("github", { pushOnly });
+      const claim = await f.claim();
+      const response = await f.job.run(claim);
+      const green = await f.read();
+      expect(green).toMatchObject({
+        inventoryStatus: "passed",
+        coveredDemandRevision: green.demandRevision,
+        retryAttempts: 0,
+        claimToken: claim.row.claimToken,
+        dueAt: null,
+      });
+      if (!green.claimUntil) throw Error("missing green lease");
+      if (renew) expect(await f.demand()).toBe(true);
+      const before = await f.read();
+      if (renew) {
+        expect(before.demandRevision).toBeGreaterThan(green.demandRevision);
+        expect(before.dueAt).toBeInstanceOf(Date);
+      }
+      await holder.query("begin");
+      let failure;
+      try {
+        await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
+        failure = await f.job.complete(claim, response).catch(pgErrorInfo);
+      } finally {
+        await holder.query("rollback");
+      }
+      const released = await f.read();
+      const pastLease = new Date(
+        Math.max(green.claimUntil.getTime(), before.dueAt?.getTime() ?? 0) + 1,
+      );
+      const fresh = await f.job.claim(f.id, pastLease);
+      expect(await f.read()).toMatchObject({
+        inventoryStatus: "passed",
+        retryAttempts: 0,
+        retryLastError: null,
+        retryNotBefore: null,
+      });
+      expect(failure).toBeUndefined();
+      expect(released).toEqual({ ...before, claimToken: null, claimUntil: null });
+      expect(f.sends).toEqual(["readCommitChecks"]);
+      if (renew) {
+        if (!fresh) throw Error("lost fresh demand");
+        await f.job.complete(fresh, await f.job.run(fresh));
+        expect(f.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
+        expect(await f.job.claim(f.id, pastLease)).toBeNull();
+      } else expect(fresh).toBeNull();
+      expect(await f.read()).toMatchObject({
+        inventoryStatus: "passed",
+        coveredDemandRevision: before.demandRevision,
+        retryAttempts: 0,
+        claimToken: null,
+        dueAt: null,
+      });
+      expect(await f.db.select().from(integrationInbox)).toHaveLength(1);
+    },
+  );
+
   it("pinned CI keeps push-only pending recovery until a newer landing", async () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     f.replies.push(inventory(null));
