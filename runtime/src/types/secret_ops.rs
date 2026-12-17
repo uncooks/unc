@@ -120,6 +120,16 @@ pub enum PullRequestUpdateState {
     Closed,
 }
 
+/// Whose GitHub Administration read backs branch-policy evidence: an App
+/// installation token minted with it, or an account token that must prove it
+/// per repository.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BranchPolicyAuthority {
+    Installation,
+    Account,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -239,6 +249,12 @@ pub enum ProviderOperation {
         )]
         expected_repository_id: Option<String>,
         branch: String,
+        #[serde(
+            default,
+            deserialize_with = "present_branch_policy_authority",
+            skip_serializing_if = "Option::is_none"
+        )]
+        branch_policy_evidence: Option<BranchPolicyAuthority>,
     },
     Probe {
         #[serde(
@@ -465,6 +481,12 @@ fn present_repository_id<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("invalid expected repository id"));
     }
     Ok(Some(id))
+}
+
+fn present_branch_policy_authority<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BranchPolicyAuthority>, D::Error> {
+    BranchPolicyAuthority::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

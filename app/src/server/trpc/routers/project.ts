@@ -1,5 +1,11 @@
 import { editorRepository, repositoryScope } from "@/server/trpc/task-repository-read";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
+import {
+  combineEditorBranchRule,
+  readBranchPolicyEvidence,
+  readEditorBranchSigningRule,
+  recheckEditorBranchSigningRule,
+} from "@/server/git/remote-branch-rules";
 import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { InputFieldsError } from "@/server/trpc/input-fields-error";
@@ -1315,6 +1321,12 @@ export const projectRouter = router({
         scope: repositoryScope.optional(),
         projectId: z.string().min(1),
         branch: z.string().min(1).max(256),
+        /**
+         * For a saved pair's scoped check: `missing` also reads the policy a
+         * missing branch would get; `recheck` settles the exact branch's
+         * rule afresh, past any retained one.
+         */
+        policyEvidence: z.enum(["missing", "recheck"]).optional(),
       }),
     )
     .query(async ({ ctx, input }) => {
@@ -1326,6 +1338,42 @@ export const projectRouter = router({
         input.branch,
       );
       if (target.kind === "empty") throw new TaskRepositoryUnavailable();
+      if (target.kind === "remote" && input.scope) {
+        const { baseBranch } = target.identity;
+        const signing = () => new GitProviderError(signedCommitsBaseMessage(baseBranch));
+        const kind = input.scope.draft ? undefined : input.policyEvidence;
+        try {
+          const provider = await createRemoteProvider(ctx.db, target.owner);
+          if (kind === "recheck") {
+            // Existence first: a lost binding settles nothing.
+            const result = await withRuntimeMutationRetry(() => provider.checkBranch(baseBranch));
+            const rule = await recheckEditorBranchSigningRule(ctx.db, target.owner, baseBranch);
+            if (rule.requiresSignedCommits) throw signing();
+            return { ...result, ...target.identity, ...rule };
+          }
+          const rule = await readEditorBranchSigningRule(
+            ctx.db,
+            target.owner,
+            {
+              branchRules: (branch) => withRuntimeMutationRetry(() => provider.branchRules(branch)),
+            },
+            target.forgeRepoId,
+            baseBranch,
+          );
+          const { top, retained } = rule;
+          if (top === true || (top === null && retained === true)) throw signing();
+          const result = await withRuntimeMutationRetry(() => provider.checkBranch(baseBranch));
+          const branchPolicy =
+            kind === "missing" && top === null && !result.exists
+              ? await readBranchPolicyEvidence(provider, baseBranch)
+              : null;
+          const verdict = combineEditorBranchRule(rule, branchPolicy);
+          if (verdict.requiresSignedCommits) throw signing();
+          return { ...result, ...target.identity, ...verdict };
+        } catch (e) {
+          rethrowListFilesError(e as Error, target.repoUrl, `checking branch ${baseBranch}`);
+        }
+      }
       if (target.kind === "remote") {
         const { baseBranch } = target.identity;
         try {

@@ -3811,8 +3811,289 @@ async fn gitlab_review_preserves_reviewers_and_skips_authors_and_token_owner() {
     }
 }
 
+/// The fake GitHub of `github_branch_policy.json`: one repository whose
+/// tokens see only what their permissions allow. A held route parks its
+/// reply until `release`, after notifying `stalled`.
+struct PolicyForge {
+    origin: String,
+    task: tokio::task::JoinHandle<()>,
+    requests: Arc<Mutex<Vec<String>>>,
+    stalled: Arc<tokio::sync::Notify>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+async fn branch_policy_forge(fixture: Arc<Value>, case: Arc<Value>) -> PolicyForge {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let (release, release_rx) = tokio::sync::watch::channel(false);
+    let app = Router::new().fallback({
+        let (requests, stalled) = (requests.clone(), stalled.clone());
+        move |request: Request| {
+            let (fixture, case, requests, stalled) =
+                (fixture.clone(), case.clone(), requests.clone(), stalled.clone());
+            let mut release_rx = release_rx.clone();
+            async move {
+                let token = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .unwrap_or("")
+                    .to_owned();
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                let query = request.uri().query().unwrap_or("").to_owned();
+                let body: Value = serde_json::from_slice(
+                    &to_bytes(request.into_body(), 1024 * 1024).await.unwrap(),
+                )
+                .unwrap_or(Value::Null);
+                requests.lock().unwrap().push(format!("{method} {path}"));
+                let grants = &fixture["tokens"][&token];
+                if grants.is_null() {
+                    return response(401, json!({"message":"Bad credentials"}));
+                }
+                let classic = grants["classic"] == true;
+                let can = |permission: &str| {
+                    if classic {
+                        permission != "administration" || grants["admin"] == true
+                    } else {
+                        grants["permissions"][permission].is_string()
+                    }
+                };
+                let hold = |route: &str| case["hold"] == route;
+                let forbidden =
+                    || response(403, json!({"message":"Resource not accessible by integration"}));
+                let id = fixture["repository"]["databaseId"].clone();
+                let branch = case["branch"].as_str().unwrap();
+                let bound = format!("/repositories/{id}");
+                let encoded = utf8_percent_encode_all(branch);
+                if method == Method::GET && path == "/repos/o/r" {
+                    return response(200, json!({"id":id,"full_name":fixture["repository"]["fullName"]}));
+                }
+                if method == Method::POST && path == "/graphql" {
+                    if hold("graphql") {
+                        stalled.notify_one();
+                        let _ = release_rx.wait_for(|released| *released).await;
+                    }
+                    if case["rejects"] == "graphql" {
+                        return response(401, json!({"message":"Bad credentials"}));
+                    }
+                    let inventory = &case["inventory"];
+                    if inventory["hidden"] == true {
+                        return response(
+                            200,
+                            json!({"data":{"repository":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a Repository"}]}),
+                        );
+                    }
+                    let database_id = inventory.get("databaseId").cloned().unwrap_or(id);
+                    let viewer = classic && grants["admin"] == true;
+                    if !can("administration") {
+                        return response(
+                            200,
+                            json!({"data":{"repository":{"databaseId":database_id,"viewerCanAdminister":viewer,"branchProtectionRules":null}},"errors":[{"type":"FORBIDDEN","path":["repository","branchProtectionRules"],"message":"Resource not accessible by integration"}]}),
+                        );
+                    }
+                    let rules = case["classic"].as_array().unwrap();
+                    let total = inventory.get("totalCount").cloned().unwrap_or(json!(rules.len()));
+                    let page = |nodes: Value, next: bool, cursor: Value| {
+                        let mut reply = json!({"data":{"repository":{"databaseId":database_id,"viewerCanAdminister":viewer,"branchProtectionRules":{"totalCount":total,"pageInfo":{"hasNextPage":next,"endCursor":cursor},"nodes":nodes}}}});
+                        if let Some(errors) = inventory.get("errors") {
+                            reply["errors"] = errors.clone();
+                        }
+                        response(200, reply)
+                    };
+                    if inventory["endless"] == true {
+                        let after = body["variables"]["after"].as_str().unwrap_or("0");
+                        let next = after.parse::<u64>().unwrap() + 1;
+                        return page(json!([]), true, json!(next.to_string()));
+                    }
+                    return page(json!(rules), false, Value::Null);
+                }
+                assert_eq!(method, Method::GET, "unexpected {method} {path}");
+                if path == format!("{bound}/rules/branches/{encoded}") {
+                    if hold("rulesets") {
+                        stalled.notify_one();
+                        let _ = release_rx.wait_for(|released| *released).await;
+                    }
+                    if let Some(status) = case["rulesetStatus"].as_u64() {
+                        return response(status as u16, json!({"message":"Forbidden"}));
+                    }
+                    if !can("metadata") {
+                        return forbidden();
+                    }
+                    assert!(query.contains("per_page=100"));
+                    return response(200, case["rulesets"].clone());
+                }
+                if path == format!("{bound}/branches/{encoded}/protection/required_signatures") {
+                    if case["rejects"] == "classic" {
+                        return response(401, json!({"message":"Bad credentials"}));
+                    }
+                    if !can("administration") {
+                        return forbidden();
+                    }
+                    if case["exists"] != true {
+                        return response(404, json!({"message":"Branch not found"}));
+                    }
+                    let rule = case["classic"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|rule| rule["pattern"] == branch);
+                    return match rule {
+                        Some(rule) => response(200, json!({"enabled":rule["requiresCommitSignatures"]})),
+                        None => response(404, json!({"message":"Branch not protected"})),
+                    };
+                }
+                if path == format!("{bound}/branches/{encoded}") {
+                    if !can("contents") {
+                        return forbidden();
+                    }
+                    return if case["exists"] == true {
+                        response(200, json!({"name":branch,"commit":{"sha":"a".repeat(40)}}))
+                    } else {
+                        response(404, json!({"message":"Branch not found"}))
+                    };
+                }
+                if path == format!("{bound}/branches") {
+                    return if can("contents") { response(200, json!([])) } else { forbidden() };
+                }
+                panic!("unexpected {method} {path}");
+            }
+        }
+    });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    PolicyForge {
+        origin,
+        task,
+        requests,
+        stalled,
+        release,
+    }
+}
+
+fn utf8_percent_encode_all(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+fn branch_policy_transport(forge: &PolicyForge, token: &str, frozen: bool) -> Transport {
+    let mut t = Transport::new(
+        GitProviderKind::Github,
+        "https://github.com/o/r",
+        "https://github.com",
+        token.into(),
+        GitAuthScheme::GithubToken,
+        Instant::now(),
+        120000,
+        None,
+        false,
+    )
+    .unwrap();
+    t.base = url::Url::parse(&forge.origin).unwrap();
+    if frozen {
+        t.clock = crate::test_clock::now;
+        t.deadline = crate::test_clock::now() + Duration::from_secs(20);
+    }
+    t
+}
+
+/// Every case of `github_branch_policy.json`: each token's `branch_rules`
+/// with and without the evidence flag, and the case's `checkBranch`.
+async fn serve_branch_policy_cases() {
+    let fixture: Arc<Value> = Arc::new(
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/github_branch_policy.json"
+        ))
+        .unwrap(),
+    );
+    for case in fixture["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let branch = case["branch"].as_str().unwrap();
+        let forge = branch_policy_forge(fixture.clone(), Arc::new(case.clone())).await;
+        let t = branch_policy_transport(&forge, "ghs_check_branch", false);
+        assert_eq!(
+            gh(
+                &t,
+                json!({"type":"checkBranch","branch":branch,"expectedRepositoryId":"18"})
+            )
+            .await
+            .unwrap(),
+            case["checkBranch"],
+            "{name}: checkBranch"
+        );
+        for run in case["runs"].as_array().unwrap() {
+            let token = run["token"].as_str().unwrap();
+            let held = !case["hold"].is_null() && !run["evidence"].is_null();
+            forge.requests.lock().unwrap().clear();
+            let mut op = json!({"type":"branch_rules","branch":branch,"expectedRepositoryId":"18"});
+            if !run["evidence"].is_null() {
+                op["branchPolicyEvidence"] = run["evidence"].clone();
+            }
+            let t = branch_policy_transport(&forge, token, held);
+            let result = if held {
+                crate::test_clock::frozen(async {
+                    let answer = gh(&t, op);
+                    tokio::pin!(answer);
+                    tokio::select! {
+                        _ = forge.stalled.notified() => {}
+                        result = &mut answer => panic!("{name}: answered before the hold: {result:?}"),
+                    }
+                    tokio::time::advance(if case["hold"] == "graphql" {
+                        super::github::BRANCH_POLICY_INVENTORY_TIMEOUT * 2
+                    } else {
+                        Duration::from_secs(30)
+                    })
+                    .await;
+                    answer.await
+                })
+                .await
+            } else {
+                gh(&t, op).await
+            };
+            match run.get("error") {
+                Some(class) => assert_eq!(
+                    result.map_err(|e| e.class),
+                    Err(class.as_str().unwrap()),
+                    "{name}: {token} {}",
+                    run["evidence"]
+                ),
+                None => assert_eq!(
+                    result.unwrap(),
+                    run["value"],
+                    "{name}: {token} {}",
+                    run["evidence"]
+                ),
+            }
+            assert!(!t.mutation_started(), "{name}: {token} marked a mutation");
+            let requests = forge.requests.lock().unwrap().clone();
+            let existence = format!(
+                "GET /repositories/18/branches/{}",
+                utf8_percent_encode_all(branch)
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r == &existence || r.ends_with("/branches")),
+                "{name}: {token} probed the branch: {requests:?}"
+            );
+            if run["evidence"].is_null() {
+                assert!(
+                    !requests.iter().any(|r| r.starts_with("POST")),
+                    "{name}: {token} read the inventory without the flag"
+                );
+            }
+        }
+        forge.release.send_replace(true);
+        forge.task.abort();
+    }
+}
+
 #[tokio::test]
 async fn signed_commit_branch_rules_combine_sources_and_keep_denials_unknown() {
+    serve_branch_policy_cases().await;
     for (rules, classic, expected) in [
         (200, 200, json!(false)),
         (403, 200, Value::Null),

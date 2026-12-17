@@ -266,6 +266,20 @@ import { activeAgentsSignal, signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { verifiedRepositoryOwnerSchema } from "@/server/git/verified-repository-owner";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import {
+  recheckEditorBranchSigningRule,
+  SIGNING_SETTLEMENT_ATTEMPTS,
+} from "@/server/git/remote-branch-rules";
+import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { GitProviderError } from "@/server/git/errors";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
+import { REPOSITORY_NOT_READY } from "@/lib/task-repository-pair";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
+import { repositorySetup } from "@/server/trpc/task-repository-read";
 
 const owner = { accountId: "account", projectId: "one" };
 
@@ -332,6 +346,65 @@ const invalidUrls = [
   "https://gitlab.example/team//repo",
   "https://gitlab.example/team/repo/-/tree/main",
 ];
+
+interface HeldRuleRead {
+  op: "branchRules" | "branchPolicyEvidence";
+  branch: string;
+  answer: (required: boolean | null) => void;
+  fail: (error: Error) => void;
+}
+
+/**
+ * A provider whose rule reads wait for the test to answer them, in the order
+ * they are sent. A read is sent only after its caller's reservation commits,
+ * so receiving one proves the reservation is in place.
+ */
+function heldRuleProvider() {
+  const arrived: HeldRuleRead[] = [];
+  const waiting: ((read: HeldRuleRead) => void)[] = [];
+  let sent = 0;
+  function hold(op: HeldRuleRead["op"], branch: string) {
+    sent += 1;
+    return new Promise<boolean | null>((resolve, reject) => {
+      const read = { op, branch, answer: resolve, fail: reject };
+      const waiter = waiting.shift();
+      if (waiter) waiter(read);
+      else arrived.push(read);
+    });
+  }
+  return {
+    provider: {
+      branchRules: async (branch: string) => ({
+        requiresSignedCommits: await hold("branchRules", branch),
+      }),
+      branchPolicyEvidence: async (branch: string) => {
+        const required = await hold("branchPolicyEvidence", branch);
+        return required === null ? null : { requiresSignedCommits: required };
+      },
+      checkBranch: () => Promise.resolve({ exists: true }),
+      pushBranch: () => Promise.reject(new Error("A rule check never creates a branch")),
+    },
+    /** The next read sent to this provider; fails if `caller` settles first. */
+    next(caller?: Promise<object>): Promise<HeldRuleRead> {
+      const queued = arrived.shift();
+      const read = queued
+        ? Promise.resolve(queued)
+        : new Promise<HeldRuleRead>((resolve) => {
+            waiting.push(resolve);
+          });
+      if (!caller) return read;
+      return Promise.race([
+        read,
+        caller.then(() => {
+          throw new Error("The caller settled before sending its next rule read");
+        }),
+      ]);
+    },
+    sent: () => sent,
+  };
+}
+
+const ruleReadTimeout = () => new GitProviderError("Provider read timed out", 504, "deadline");
 
 describePostgres("project remote storage", () => {
   let env: PostgresTestEnv, first: PostgresSession;
@@ -4699,6 +4772,7 @@ describePostgres("project remote storage", () => {
     const signingUrls: string[] = [];
     let stealReservation = false;
     let observed: boolean | null = null;
+    let gate: { reached: () => void; released: Promise<void> } | null = null;
     const ownerReplica = new RuntimeReplicaRouter(db, socketOwnerTransport, {
       sessions: () => [presence],
       validate: () => Promise.resolve(true),
@@ -4745,6 +4819,12 @@ describePostgres("project remote storage", () => {
             dispatchedAt: new Date(),
             message: "Socket closed after dispatch",
           });
+        const held = gate;
+        gate = null;
+        if (held) {
+          held.reached();
+          await held.released;
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
@@ -4810,6 +4890,23 @@ describePostgres("project remote storage", () => {
       },
       setRule(value: boolean) {
         observed = value;
+      },
+      /** Hold the next provider reply after its fence: `reached` once sent, answered on `release`. */
+      hold() {
+        const reached = barrier();
+        const released = barrier();
+        gate = {
+          reached: () => {
+            reached.release();
+          },
+          released: released.wait,
+        };
+        return {
+          reached: reached.wait,
+          release: () => {
+            released.release();
+          },
+        };
       },
       activate(required: boolean | null, steal = false) {
         stealReservation = steal;
@@ -5529,6 +5626,575 @@ describePostgres("project remote storage", () => {
       await replica.close();
     }
   }, 120_000);
+
+  it("holds a stopped release settlement to its own reservation through a superseding Recheck", async () => {
+    const { db } = first;
+    const remote = await db.transaction(async (tx) => {
+      await insertProjectRemote(tx, repo);
+      return insertProjectRemote(tx, other);
+    });
+    const { forgeRepoId, repoUrl, defaultBranch: branch } = other;
+    const pat = await seedGithubPat([
+      {
+        repoUrl,
+        forgeRepoId,
+        repoUrlKey: repositoryCoordinates(repoUrl).repoUrlKey,
+        verifiedAt: new Date().toISOString(),
+      },
+    ]);
+    await db.insert(accountIntegrationProjects).values({ ...owner, accountIntegrationId: pat.id });
+    const key = { projectId: owner.projectId, remoteId: remote.id, forgeRepoId, branch };
+    await db.insert(remoteBranchRules).values({
+      ...key,
+      requiresSignedCommits: true,
+      checkedAt: legacyAffirmative.checkedAt,
+    });
+    const capture = await offlineSignedPolicy(db, [], "capture");
+    const transfer = await offlineSignedPolicy(db, { kind: "attached", capture }, "preflight");
+    const release = (receipts: JsonValue) =>
+      offlineSignedPolicy(db, { transfer, receipts }, "release");
+    for (const step of ["apply", "verify"] as const)
+      expect(await offlineSignedPolicy(db, transfer, step)).toEqual({ verified: 1 });
+    const stored = async () =>
+      (
+        await db
+          .select({ required: remoteBranchRules.requiresSignedCommits })
+          .from(remoteBranchRules)
+          .where(
+            and(eq(remoteBranchRules.remoteId, remote.id), eq(remoteBranchRules.branch, branch)),
+          )
+      )[0]?.required;
+    const directory = mkdtempSync(join(tmpdir(), "superseded-release-"));
+    const pin = await startObservers(transferSchema.parse(transfer), directory);
+    const replica = await activationReplica(transfer);
+    const checker = await env.session("recheck");
+    try {
+      expect(
+        await replica.scan(() =>
+          runObserverAction(db, "observer", {
+            action: "scan",
+            accountId: owner.accountId,
+            integrationId: pat.id,
+            original: pin.original,
+            runId: pin.runId,
+          }),
+        ),
+      ).toMatchObject({ status: "complete" });
+      replica.ops.length = 0;
+      // A Recheck reserves while the release's read is out: the release's
+      // clear cannot commit, so activation fails without a receipt and the
+      // veto stays.
+      const superseded = replica.hold();
+      const activation = replica.activate(false);
+      await superseded.reached;
+      const rules = heldRuleProvider();
+      vi.spyOn(remoteCredentials, "createRemoteProvider").mockImplementationOnce(() =>
+        Promise.resolve(rules.provider as never),
+      );
+      const recheck = recheckEditorBranchSigningRule(
+        checker.db,
+        { ...owner, remoteId: remote.id },
+        branch,
+      );
+      (await rules.next()).answer(null);
+      (await rules.next(recheck)).fail(ruleReadTimeout());
+      await expect(recheck).resolves.toEqual({
+        requiresSignedCommits: true,
+        signingRuleObserved: false,
+      });
+      superseded.release();
+      await expect(activation).rejects.toBeInstanceOf(CoverageChangedError);
+      expect(await stored()).toBe(true);
+
+      // A held release read that keeps its reservation commits the clear; its
+      // receipt passes the strict release schema.
+      const held = replica.hold();
+      const settling = replica.activate(false);
+      await held.reached;
+      held.release();
+      const receipts = await settling;
+      expect(receipts).toMatchObject([{ ...owner, ...key, requiresSignedCommits: false }]);
+      expect(await release(z.json().parse(JSON.parse(JSON.stringify(receipts))))).toEqual({
+        verified: 1,
+      });
+      expect(await stored()).toBe(false);
+      expect(replica.ops).toHaveLength(2);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(directory, { recursive: true, force: true });
+      await replica.close();
+    }
+  }, 120_000);
+
+  /**
+   * Remote A (the default) and B, both covered by one PAT, with B's own
+   * default `main`; tasks pinned to B. A start check and Rechecks of B/topic
+   * through held rule reads.
+   */
+  async function pinnedPairFixture() {
+    const { db } = first;
+    await first.query(
+      "insert into users(id,name,email) values ('member','member','member@example.org')",
+    );
+    await db.insert(members).values({
+      id: "pair-member",
+      organizationId: owner.accountId,
+      userId: "member",
+      role: "owner",
+      createdAt: new Date(),
+    });
+    await first.query(
+      "insert into roles(id,project_id,name,description,system_prompt,agent) values ('role','one','role','','','{}')",
+    );
+    await first.query(
+      "insert into workflows(id,project_id,name,coordinator_role_id) values ('workflow','one','workflow','role')",
+    );
+    const [a, b] = await db.transaction(async (tx) => [
+      await insertProjectRemote(tx, repo),
+      await insertProjectRemote(tx, { ...other, defaultBranch: "main" }),
+    ]);
+    expect([a.isDefault, b.isDefault]).toEqual([true, false]);
+    const coverage = [a, b].map(({ repoUrl, repoUrlKey, forgeRepoId }) => ({
+      repoUrl,
+      repoUrlKey,
+      forgeRepoId: must(forgeRepoId, "forge repository id"),
+      verifiedAt: new Date().toISOString(),
+    }));
+    const pat = await seedGithubPat(coverage);
+    await db.insert(accountIntegrationProjects).values({ ...owner, accountIntegrationId: pat.id });
+    let number = 0;
+    async function task(kind: "goal" | "regular", baseBranch: string) {
+      number += 1;
+      const id = ulid();
+      await createTaskWithLifecycle(db, {
+        task: withTaskExecutionPolicy({
+          id,
+          projectId: owner.projectId,
+          number,
+          slug: `pair-${String(number)}`,
+          kind,
+          workflowId: "workflow",
+          title: "Pair",
+          content: "",
+          createdBy: "member",
+          deliveryCode: "required",
+          resultRequirement: "required",
+          remoteId: b.id,
+          baseBranch,
+        }),
+        ingress: "browser",
+        commandId: ulid(),
+        receipt: { scope: "project", scopeId: owner.projectId },
+      });
+      const [row] = await db.select().from(tasks).where(eq(tasks.id, id));
+      return must(row, "pair task");
+    }
+    const ref = { ...owner, remoteId: b.id };
+    const branch = "topic";
+    const selected = await readTaskRepositoryIdentity(db, await task("regular", branch));
+    const starter = await env.session("start");
+    const checker = await env.session("recheck");
+    const selectBranchProvider = remoteCredentials.createSelectedBranchProvider;
+    const rule = and(eq(remoteBranchRules.remoteId, b.id), eq(remoteBranchRules.branch, branch));
+    return {
+      a,
+      b,
+      pat,
+      coverage,
+      task,
+      branch,
+      /** The pinned first start's branch check, its rule read through `rules`. */
+      start(rules: ReturnType<typeof heldRuleProvider>) {
+        vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementationOnce(
+          async (db, selection, recipe) => ({
+            anchor: (await selectBranchProvider(db, selection, recipe)).anchor,
+            provider: rules.provider,
+          }),
+        );
+        return checkSelectedBaseBranch(starter.db, selected);
+      },
+      /** A signing veto's Recheck of the same branch, its reads through `rules`. */
+      recheck(rules: ReturnType<typeof heldRuleProvider>) {
+        vi.spyOn(remoteCredentials, "createRemoteProvider").mockImplementationOnce(() =>
+          Promise.resolve(rules.provider as never),
+        );
+        return recheckEditorBranchSigningRule(checker.db, ref, branch);
+      },
+      async stored() {
+        const [row] = await db
+          .select({
+            required: remoteBranchRules.requiresSignedCommits,
+            checkedAt: remoteBranchRules.checkedAt,
+          })
+          .from(remoteBranchRules)
+          .where(rule);
+        return must(row, "stored rule");
+      },
+      async save(required: boolean) {
+        await db.delete(remoteBranchRules).where(rule);
+        await db.insert(remoteBranchRules).values({
+          projectId: owner.projectId,
+          remoteId: b.id,
+          forgeRepoId: must(b.forgeRepoId, "forge repository id"),
+          branch,
+          requiresSignedCommits: required,
+          checkedAt: new Date("2025-01-01T00:00:00.000Z"),
+        });
+      },
+    };
+  }
+
+  const clear = { requiresSignedCommits: false, signingRuleObserved: true };
+
+  it("clears a removed signing rule through overlapping Rechecks and starts that re-reserve", async () => {
+    const pair = await pinnedPairFixture();
+    try {
+      // Overlapping Rechecks: each superseded one reserves again and clears.
+      await pair.save(true);
+      const [r1, r2] = [heldRuleProvider(), heldRuleProvider()];
+      const firstRecheck = pair.recheck(r1);
+      const r1Read = await r1.next();
+      const secondRecheck = pair.recheck(r2);
+      const r2Read = await r2.next();
+      r1Read.answer(false);
+      (await r1.next(firstRecheck)).answer(false);
+      await expect(firstRecheck).resolves.toEqual(clear);
+      r2Read.answer(false);
+      (await r2.next(secondRecheck)).answer(false);
+      await expect(secondRecheck).resolves.toEqual(clear);
+      expect([r1.sent(), r2.sent()]).toEqual([2, 2]);
+      expect((await pair.stored()).required).toBe(false);
+
+      // A first start superseded by a pending Recheck reserves again, stores
+      // its own clear and is admitted.
+      await pair.save(true);
+      const [s1, pending] = [heldRuleProvider(), heldRuleProvider()];
+      const start = pair.start(s1);
+      const s1Read = await s1.next();
+      const pendingRecheck = pair.recheck(pending);
+      const pendingRead = await pending.next();
+      s1Read.answer(false);
+      (await s1.next(start)).answer(false);
+      await expect(start).resolves.toEqual({ exists: true });
+      expect((await pair.stored()).required).toBe(false);
+      pendingRead.answer(false);
+      (await pending.next(pendingRecheck)).answer(false);
+      await expect(pendingRecheck).resolves.toEqual(clear);
+
+      // The same against a Recheck that already settled its clear.
+      await pair.save(true);
+      const [s2, settled] = [heldRuleProvider(), heldRuleProvider()];
+      const afterSettled = pair.start(s2);
+      const s2Read = await s2.next();
+      const settledRecheck = pair.recheck(settled);
+      (await settled.next()).answer(false);
+      await expect(settledRecheck).resolves.toEqual(clear);
+      s2Read.answer(false);
+      (await s2.next(afterSettled)).answer(false);
+      await expect(afterSettled).resolves.toEqual({ exists: true });
+      expect(s2.sent()).toBe(2);
+      expect((await pair.stored()).required).toBe(false);
+
+      // Contention outlasting the bound: every own clear is superseded by an
+      // inconclusive Recheck. The start is refused as retryable, not as lost
+      // access, and the veto stays.
+      await pair.save(true);
+      const s3 = heldRuleProvider();
+      const contended = pair.start(s3);
+      void contended.catch(() => undefined);
+      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<object> }[] =
+        [];
+      const contenderReads: HeldRuleRead[] = [];
+      for (let attempt = 1; attempt <= SIGNING_SETTLEMENT_ATTEMPTS; attempt++) {
+        const own = await s3.next(contended);
+        const rules = heldRuleProvider();
+        contenders.push({ rules, result: pair.recheck(rules) });
+        contenderReads.push(await rules.next());
+        own.answer(false);
+      }
+      await expect(contended).rejects.toBeInstanceOf(GitProviderError);
+      await expect(contended).rejects.not.toBeInstanceOf(CoverageChangedError);
+      await expect(contended).rejects.toMatchObject({ errorClass: "transient" });
+      expect(s3.sent()).toBe(SIGNING_SETTLEMENT_ATTEMPTS);
+      expect((await pair.stored()).required).toBe(true);
+      for (const [index, { rules, result }] of contenders.entries()) {
+        must(contenderReads[index], "contender read").answer(null);
+        (await rules.next(result)).fail(ruleReadTimeout());
+        await expect(result).resolves.toEqual({
+          requiresSignedCommits: true,
+          signingRuleObserved: false,
+        });
+      }
+      expect((await pair.stored()).required).toBe(true);
+
+      // Genuine revocation while the start's read is out: lost access, the
+      // start refused, nothing stored.
+      await pair.save(true);
+      const s4 = heldRuleProvider();
+      const revoked = pair.start(s4);
+      void revoked.catch(() => undefined);
+      const s4Read = await s4.next();
+      await first.db
+        .update(accountIntegrations)
+        .set({
+          coverage: pair.coverage.filter(({ forgeRepoId }) => forgeRepoId !== other.forgeRepoId),
+        })
+        .where(eq(accountIntegrations.id, pair.pat.id));
+      s4Read.answer(false);
+      await expect(revoked).rejects.toBeInstanceOf(CoverageChangedError);
+      expect(s4.sent()).toBe(1);
+      expect((await pair.stored()).required).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 120_000);
+
+  it("refuses a start on its own signing observation until a start of its own commits a clear", async () => {
+    const pair = await pinnedPairFixture();
+    const signing = signedCommitsBaseMessage(pair.branch);
+    try {
+      // Saved clear, signing now required. The start observes it while a
+      // Recheck superseded its reservation; the Recheck's reads time out.
+      await pair.save(false);
+      const saved = await pair.stored();
+      const [s1, r1] = [heldRuleProvider(), heldRuleProvider()];
+      const pendingStart = pair.start(s1);
+      void pendingStart.catch(() => undefined);
+      const s1Read = await s1.next();
+      const timingOut = pair.recheck(r1);
+      const r1Read = await r1.next();
+      // Recheck pending.
+      s1Read.answer(true);
+      await expect(pendingStart).rejects.toThrow(signing);
+      expect(s1.sent()).toBe(1);
+      r1Read.fail(ruleReadTimeout());
+      (await r1.next(timingOut)).fail(ruleReadTimeout());
+      await expect(timingOut).resolves.toEqual({
+        requiresSignedCommits: false,
+        signingRuleObserved: false,
+      });
+      const afterTimeout = await pair.stored();
+      expect(afterTimeout.required).toBe(false);
+      expect(afterTimeout.checkedAt.getTime()).toBeGreaterThan(saved.checkedAt.getTime());
+
+      // Recheck already timed out when the start's observation arrives.
+      const [s2, r2] = [heldRuleProvider(), heldRuleProvider()];
+      const timedOutStart = pair.start(s2);
+      void timedOutStart.catch(() => undefined);
+      const s2Read = await s2.next();
+      const timedOut = pair.recheck(r2);
+      (await r2.next()).fail(ruleReadTimeout());
+      (await r2.next(timedOut)).fail(ruleReadTimeout());
+      await expect(timedOut).resolves.toEqual({
+        requiresSignedCommits: false,
+        signingRuleObserved: false,
+      });
+      s2Read.answer(true);
+      await expect(timedOutStart).rejects.toThrow(signing);
+      expect((await pair.stored()).required).toBe(false);
+
+      // A Recheck settled its clear first: the start's own signing still refuses.
+      const [s3, r3] = [heldRuleProvider(), heldRuleProvider()];
+      const settledStart = pair.start(s3);
+      void settledStart.catch(() => undefined);
+      const s3Read = await s3.next();
+      const settled = pair.recheck(r3);
+      (await r3.next()).answer(false);
+      await expect(settled).resolves.toEqual(clear);
+      s3Read.answer(true);
+      await expect(settledStart).rejects.toThrow(signing);
+      expect(s3.sent()).toBe(1);
+
+      // A separate start whose own read commits a clear is admitted.
+      const s4 = heldRuleProvider();
+      const admitted = pair.start(s4);
+      (await s4.next()).answer(false);
+      await expect(admitted).resolves.toEqual({ exists: true });
+      expect((await pair.stored()).required).toBe(false);
+
+      // A start whose last own clear cannot commit after a Recheck settled
+      // signing is refused, and the signing rule stays.
+      const s5 = heldRuleProvider();
+      const lastClear = pair.start(s5);
+      void lastClear.catch(() => undefined);
+      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<object> }[] =
+        [];
+      const contenderReads: HeldRuleRead[] = [];
+      for (let attempt = 1; attempt <= SIGNING_SETTLEMENT_ATTEMPTS; attempt++) {
+        const own = await s5.next(lastClear);
+        const rules = heldRuleProvider();
+        contenders.push({ rules, result: pair.recheck(rules) });
+        contenderReads.push(await rules.next());
+        if (attempt === SIGNING_SETTLEMENT_ATTEMPTS) {
+          must(contenderReads.pop(), "settling read").answer(true);
+          await expect(must(contenders.pop(), "settling Recheck").result).resolves.toEqual({
+            requiresSignedCommits: true,
+            signingRuleObserved: true,
+          });
+        }
+        own.answer(false);
+      }
+      await expect(lastClear).rejects.toBeInstanceOf(GitProviderError);
+      await expect(lastClear).rejects.not.toBeInstanceOf(CoverageChangedError);
+      expect((await pair.stored()).required).toBe(true);
+      for (const [index, { rules, result }] of contenders.entries()) {
+        must(contenderReads[index], "contender read").answer(null);
+        (await rules.next(result)).fail(ruleReadTimeout());
+        await expect(result).resolves.toEqual({
+          requiresSignedCommits: true,
+          signingRuleObserved: false,
+        });
+      }
+      expect((await pair.stored()).required).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 120_000);
+
+  const mismatch = {
+    gitProvider: "github" as const,
+    repoUrl: other.repoUrl,
+    repoId: "99",
+  };
+
+  function consent(
+    db: PostgresSession["db"],
+    goal: typeof tasks.$inferSelect,
+    pair: Awaited<ReturnType<typeof pinnedPairFixture>>,
+  ) {
+    return commitSetupTaskEdit(
+      db,
+      { projectId: owner.projectId, taskId: goal.id, projectSupportsDeliverable: () => true },
+      {
+        goalBaseProvision: {
+          actor: { userId: "member" },
+          request: {
+            kind: "create_if_missing",
+            expectedCardChangeSeq: goal.cardChangeSeq,
+            remoteId: pair.b.id,
+            branch: must(goal.baseBranch, "goal base"),
+            sourceRef: "main",
+          },
+        },
+      },
+    );
+  }
+
+  async function provisionIntents(taskId: string) {
+    return first.db
+      .select({ payload: events.payload })
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.eventType, "GoalBaseProvisionIntent")));
+  }
+
+  it("orders goal base consent against an identity observation on the pinned remote row", async () => {
+    const pair = await pinnedPairFixture();
+    const consenter = await env.session("consent");
+    const observer = await env.session("observer");
+    const readiness = remoteConnection.remoteCredentialReadiness;
+    try {
+      // Consent holds the remote row shared while it checks credential
+      // readiness: the observation waits, and lands after the grant.
+      const granted = await pair.task("goal", "feat/x-y");
+      const paused = barrier();
+      const resume = barrier();
+      vi.spyOn(remoteConnection, "remoteCredentialReadiness").mockImplementationOnce(
+        async (...args) => {
+          paused.release();
+          await resume.wait;
+          return readiness(...args);
+        },
+      );
+      const granting = consent(consenter.db, granted, pair);
+      void granting.catch(() => undefined);
+      await paused.wait;
+      const observing = recordRepositoryObservations(observer.db, owner.accountId, [mismatch]);
+      void observing.catch(() => undefined);
+      await env.waitUntilBlocked(observer, { operation: observing });
+      resume.release();
+      await granting;
+      expect(await observing).toBe(1);
+      expect(await provisionIntents(granted.id)).toMatchObject([
+        { payload: { intent: { kind: "grant", remoteId: pair.b.id, branch: "feat/x-y" } } },
+      ]);
+      const setup = await repositorySetup(first.db, "member", {
+        projectId: owner.projectId,
+        taskId: granted.id,
+      });
+      expect(setup.remotes.find(({ id }) => id === pair.b.id)).toMatchObject({ ready: false });
+      expect(setup.remotes.find(({ id }) => id === pair.a.id)).toMatchObject({ ready: true });
+
+      // An open observation transaction has marked the conflict: consent
+      // waits on the row, then refuses and records nothing.
+      await first.db
+        .update(projectGitRemotes)
+        .set({ repositoryConflictRevision: null })
+        .where(eq(projectGitRemotes.id, pair.b.id));
+      const refusedGoal = await pair.task("goal", "feat/x-y");
+      const marked = barrier();
+      const commit = barrier();
+      const marking = observer.db.transaction(async (tx) => {
+        const count = await recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+          mismatch,
+        ]);
+        marked.release();
+        await commit.wait;
+        return count;
+      });
+      void marking.catch(() => undefined);
+      await marked.wait;
+      const refusing = consent(consenter.db, refusedGoal, pair);
+      void refusing.catch(() => undefined);
+      await env.waitUntilBlocked(consenter, { operation: refusing });
+      commit.release();
+      expect(await marking).toBe(1);
+      await expect(refusing).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: REPOSITORY_NOT_READY,
+      });
+      expect(await provisionIntents(refusedGoal.id)).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 120_000);
+
+  it("reports a pinned non-default remote's setup readiness from its credential and identity only", async () => {
+    const pair = await pinnedPairFixture();
+    const pinned = await pair.task("regular", "topic");
+    const readiness = async () => {
+      const { remotes } = await repositorySetup(first.db, "member", {
+        projectId: owner.projectId,
+        taskId: pinned.id,
+      });
+      return Object.fromEntries(
+        remotes.map(({ id, ready }) => [id === pair.a.id ? "a" : "b", ready]),
+      );
+    };
+    // B's own default branch requires signed commits: B is still ready.
+    await first.db.insert(remoteBranchRules).values({
+      projectId: owner.projectId,
+      remoteId: pair.b.id,
+      forgeRepoId: must(pair.b.forgeRepoId, "forge repository id"),
+      branch: "main",
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    expect(await readiness()).toEqual({ a: true, b: true });
+    expect(await recordRepositoryObservations(first.db, owner.accountId, [mismatch])).toBe(1);
+    expect(await readiness()).toEqual({ a: true, b: false });
+    const { remotes } = await repositorySetup(first.db, "member", {
+      projectId: owner.projectId,
+      taskId: pinned.id,
+    });
+    expect(remotes.find(({ id }) => id === pair.b.id)?.problem).toMatch(
+      /restore the original repository/,
+    );
+    await first.db
+      .update(projectGitRemotes)
+      .set({ repositoryConflictRevision: null })
+      .where(eq(projectGitRemotes.id, pair.b.id));
+    expect(await readiness()).toEqual({ a: true, b: true });
+  });
 
   it("fences both attached capture sources and rejects drift before preflight", async () => {
     const { db } = first;

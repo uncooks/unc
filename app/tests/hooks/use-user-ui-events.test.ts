@@ -15,8 +15,9 @@ import {
   readMoveDestination,
   setDefaultRemote,
 } from "@/lib/project-remote-writes";
-import { UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
+import { readRepositorySignal } from "@/lib/repository-signal-generation";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -356,6 +357,8 @@ describe("connection edge during visibility catch-up", () => {
       ...utils,
       task: utils.task,
       project: utils.project,
+      user: utils.user,
+      account: utils.account,
       playbook: utils.playbook,
       loop: utils.loop,
       memory: utils.memory,
@@ -951,7 +954,7 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
-  it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
+  it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
     const branch = { projectId, branch: "release" };
@@ -975,10 +978,13 @@ describe("connection edge during visibility catch-up", () => {
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
+    // The signal expired the pin's grant; the reset reads it again, and
+    // leaves the default check to the read the receipt already started.
     expect(check.read).toHaveBeenCalledOnce();
-    expect(pinned.read).not.toHaveBeenCalled();
+    expect(pinned.read).toHaveBeenCalledOnce();
     expect(coverage.read).toHaveBeenCalledOnce();
     check.release();
+    pinned.release();
     coverage.release();
     await settle();
   });
@@ -998,6 +1004,80 @@ describe("connection edge during visibility catch-up", () => {
     expect(otherLibrary.read).not.toHaveBeenCalled();
     library.release();
     await settle();
+  });
+
+  it("advances the repository signal on receipt and resets that project's repository reads", async () => {
+    const f = providerHarness();
+    const queryClient = mocks.queryClient();
+    const own = { projectId: scope.projectId };
+    const pairScope = { taskId: scope.taskId, expectedCardChangeSeq: 3, remoteId: "another" };
+    const reads = [
+      getQueryKey(trpc.task.repositorySetup, { ...own, taskId: scope.taskId }, "query"),
+      getQueryKey(trpc.project.checkBranchExists, { ...own, branch: "main" }, "query"),
+      getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...own, branch: "release/next", scope: pairScope },
+        "query",
+      ),
+      getQueryKey(trpc.project.listRepoFiles, own, "query"),
+      getQueryKey(
+        trpc.project.listRepoFiles,
+        { ...own, ref: "release/next", scope: pairScope },
+        "query",
+      ),
+    ];
+    const otherProject = getQueryKey(
+      trpc.project.listRepoFiles,
+      { projectId: "other-project" },
+      "query",
+    );
+    for (const key of [...reads, otherProject]) queryClient.setQueryData(key, { cached: true });
+    const before = readRepositorySignal(scope.projectId);
+    const otherBefore = readRepositorySignal("other-project");
+
+    // A readiness change carries no card and no pair: only the signal says
+    // that an answer read before it may be stale.
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 1);
+    expect(readRepositorySignal("other-project")).toBe(otherBefore);
+    expect(queryClient.getQueryData(reads[0] ?? [])).toEqual({ cached: true });
+
+    await vi.advanceTimersByTimeAsync(200);
+    // The default check is refreshed on receipt instead: kept, marked stale.
+    const [setupRead, defaultCheck, ...pinnedReads] = reads;
+    for (const key of [setupRead ?? [], ...pinnedReads])
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryState(defaultCheck ?? [])).toMatchObject({
+      data: { cached: true },
+      isInvalidated: true,
+    });
+    expect(queryClient.getQueryData(otherProject)).toEqual({ cached: true });
+
+    f.send({ type: "projectListChanged" });
+    expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(queryClient.getQueryData(otherProject)).toBeUndefined();
+    await settle();
+  });
+
+  it("on reconnect, unconfirms every repository read and drops it", async () => {
+    const queryClient = new QueryClient();
+    const reads = [
+      getQueryKey(trpc.task.repositorySetup, { ...scope }, "query"),
+      getQueryKey(trpc.project.listRepoFiles, { projectId: "other-project" }, "query"),
+    ];
+    const kept = getQueryKey(trpc.task.taskMetaSlice, scope, "query");
+    for (const key of [...reads, kept]) queryClient.setQueryData(key, { cached: true });
+    const before = readRepositorySignal(scope.projectId);
+    const otherBefore = readRepositorySignal("other-project");
+    const done = catchUpRepositoryReads(queryClient);
+    // Before any read settles: an answer from before the reconnect is not current.
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 1);
+    expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
+    await done;
+    for (const key of reads) expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryData(kept)).toEqual({ cached: true });
   });
 
   it("refreshes open runtime-name readers on runtimeChanged", async () => {

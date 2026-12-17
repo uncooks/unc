@@ -111,6 +111,11 @@ export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as cons
 export const REPOSITORY_EDITOR_READS_CAPABILITY = "repository-editor-reads-v1" as const;
 export const REPOSITORY_BOUND_BRANCHES_CAPABILITY = "repository-bound-branches-v1" as const;
 const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
+/**
+ * A flagged `branch_rules` also reads GitHub's classic protection inventory
+ * and answers `branchPolicy`, the policy a missing branch would get.
+ */
+export const GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY = "github-branch-policy-evidence-v1" as const;
 /** Provision checks signing rules before checking or creating the branch. */
 export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
@@ -842,6 +847,11 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
       type: z.literal("branch_rules"),
       expectedRepositoryId: forgeWireIdSchema.optional(),
       branch: z.string().min(1).max(256),
+      /**
+       * Whose Administration read backs the evidence: the App installation
+       * token, or an account token that must prove it per repository.
+       */
+      branchPolicyEvidence: z.enum(["installation", "account"]).optional(),
     })
     .strict(),
   z
@@ -1101,6 +1111,8 @@ export function providerOperationCapability(op: ProviderOperation) {
   if (op.type === "listRepoFiles") {
     return op.expectedRepositoryId === undefined ? undefined : REPOSITORY_EDITOR_READS_CAPABILITY;
   }
+  if (op.type === "branch_rules" && op.branchPolicyEvidence !== undefined)
+    return GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY;
   const required =
     op.type === "gitlabBotCoverage"
       ? op.includeEvidence
@@ -1401,7 +1413,13 @@ const providerOperationValueSchemas = {
       repositoryObservation: repositoryObservationSchema.optional(),
     }),
   ]),
-  branch_rules: z.object({ requiresSignedCommits: z.boolean().nullable() }).strict(),
+  branch_rules: z
+    .object({
+      requiresSignedCommits: z.boolean().nullable(),
+      /** Present only when a flagged read settled the policy. */
+      branchPolicy: z.object({ requiresSignedCommits: z.boolean() }).strict().optional(),
+    })
+    .strict(),
   checkBranch: z.object({ exists: z.boolean() }).strict(),
   pushBranch: pushBranchResultSchema,
   findWebhookRegistration: z.object({ id: z.string().nullable() }).strict(),

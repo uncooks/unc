@@ -14,9 +14,13 @@ export async function seedGithubAppInstallationFixture(
     targetLogin: string;
     targetType: "User" | "Organization";
     repositorySelection: "all" | "selected";
-    repositories: string[];
+    /** A full name takes its position as its id; an entry with `repoId` keeps that id. */
+    repositories: (string | { fullName: string; repoId: string })[];
+    /** Records the push permissions an installation needs; `capabilities` replaces them. */
     pushReady?: boolean;
     state: "active" | "suspended" | "sync_failed" | "uninstalled";
+    /** A fresh installation permission snapshot, as a completed capability read records. */
+    capabilities?: { permissions: Record<string, "read" | "write"> };
   },
 ): Promise<{ integrationId: string }> {
   if (!e2eFixturesEnabled())
@@ -36,25 +40,38 @@ export async function seedGithubAppInstallationFixture(
       suspendedAt: input.state === "suspended" ? now.toISOString() : null,
       boundByUserId: userId,
       coverageSyncedAt: now.toISOString(),
-      ...(input.pushReady
+      ...(input.capabilities
         ? {
             capabilities: {
+              events: ["push"],
+              permissions: input.capabilities.permissions,
+              appPermissions: input.capabilities.permissions,
               checkedAt: now.toISOString(),
-              events: null,
-              appPermissions: null,
-              permissions: { contents: "write", workflows: "write", metadata: "read" },
             },
           }
-        : {}),
+        : input.pushReady
+          ? {
+              capabilities: {
+                checkedAt: now.toISOString(),
+                events: null,
+                appPermissions: null,
+                permissions: { contents: "write", workflows: "write", metadata: "read" },
+              },
+            }
+          : {}),
     },
     coverage:
       input.state === "uninstalled"
         ? []
-        : [...input.repositories].sort().map((fullName, index) => ({
-            repoId: String(index + 1),
-            fullName,
-            key: fullName.toLowerCase(),
-          })),
+        : input.repositories
+            .map((entry) => (typeof entry === "string" ? { fullName: entry } : entry))
+            // Code-unit order, as a plain sort of the names.
+            .sort((a, b) => (a.fullName < b.fullName ? -1 : a.fullName > b.fullName ? 1 : 0))
+            .map(({ fullName, ...entry }, index) => ({
+              repoId: "repoId" in entry ? entry.repoId : String(index + 1),
+              fullName,
+              key: fullName.toLowerCase(),
+            })),
     createdBy: userId,
     healthCheckedAt: now,
     healthError: input.state === "sync_failed" ? GITHUB_APP_SYNC_FAILED : null,

@@ -6,6 +6,8 @@ import {
 } from "@/server/git/project-remotes";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { GitProviderError } from "@/server/git/errors";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { getRepoBlobUrl } from "@/lib/repo-blob-url";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedProjectGitToken } from "../helpers/secrets";
@@ -883,7 +885,15 @@ describe("task repository editor", () => {
       const { projectId, taskId } = input;
       const initial = await read();
       expect(initial.remotes).toEqual([
-        { id: a.id, name: "origin", isDefault: true, defaultBranch: "main", ready: false },
+        {
+          id: a.id,
+          name: "origin",
+          isDefault: true,
+          defaultBranch: "main",
+          ready: false,
+          problem: "No eligible credential. Check repository coverage in Integrations.",
+          webUrl: "https://github.com/org/origin",
+        },
       ]);
       expect(
         await caller.project.checkBranchExists({ projectId, branch: " release/next " }),
@@ -892,6 +902,9 @@ describe("task repository editor", () => {
       expect(check).toHaveBeenCalledWith("release/next");
       check.mockClear();
       const b = await attach("another", "18");
+      expect((await read()).remotes.find((r) => r.id === b.id)?.webUrl).toBe(
+        "https://github.com/org/another",
+      );
       const scope = { taskId, expectedCardChangeSeq: initial.cardChangeSeq, remoteId: a.id };
       const draft = { deliverable: "code" as const, remoteId: b.id };
       const preview = { ...scope, remoteId: b.id, draft };
@@ -924,7 +937,12 @@ describe("task repository editor", () => {
       ).rejects.toMatchObject({ code: "CONFLICT" });
       const lookup = () =>
         caller.project.checkBranchExists({ projectId, branch: pasted, scope: pending });
+      // A scoped check refuses on a refused rules read; only the loop editor's
+      // unscoped check treats it as advisory.
       rules.mockRejectedValueOnce(new GitProviderError("no administration permission", 403));
+      await expect(lookup()).rejects.toThrow("no administration permission");
+      expect(check).not.toHaveBeenCalled();
+      rules.mockResolvedValueOnce({ requiresSignedCommits: null });
       check.mockResolvedValueOnce({ exists: false });
       expect(await lookup()).toMatchObject({
         exists: false,
@@ -993,6 +1011,30 @@ describe("task repository editor", () => {
       ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
       await db.transaction((tx) => retireProjectRemote(tx, a, "retiring"));
       expect(await caller.project.listRepoFiles({ projectId })).toEqual({ files: [] });
+    } finally {
+      vi.restoreAllMocks();
+      await destroyTestDatabase(pglite);
+    }
+  });
+  it("projects each remote's browser address from its verified HTTPS endpoint", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { owner, read } = await editorFixture(db);
+      const lab = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...owner,
+          ...repositoryCoordinates("http://gl.example:80/group/sub/project.git"),
+          name: "lab",
+          forgeRepoId: "19",
+          state: "attached",
+          defaultBranch: "main",
+        }),
+      );
+      const webUrl = (await read()).remotes.find((r) => r.id === lab.id)?.webUrl;
+      expect(webUrl).toBe("https://gl.example:80/group/sub/project");
+      expect(getRepoBlobUrl({ repoUrl: webUrl, ref: "release/next", path: "src/a b.ts" })).toBe(
+        "https://gl.example:80/group/sub/project/-/blob/release%2Fnext/src/a%20b.ts",
+      );
     } finally {
       vi.restoreAllMocks();
       await destroyTestDatabase(pglite);

@@ -1,11 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Editor } from "@milkdown/kit/core";
 import { editorViewCtx } from "@milkdown/kit/core";
 import { SlashProvider } from "@milkdown/kit/plugin/slash";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { trpc } from "@/components/providers";
+import { repositoryResponseMatches, type RepositoryFileSource } from "@/lib/task-repository-pair";
 import {
   isNoopViewUpdate,
   MenuDismissal,
@@ -21,6 +23,8 @@ import {
 import { insertForgeItemPill } from "@/lib/milkdown-forge-item-pill";
 import { insertRefPill } from "@/lib/milkdown-ref-pill";
 import { cn } from "@/lib/utils";
+import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
+import { repositoryReadHash, repositoryReadQueryKey } from "@/lib/repository-read-witness";
 import { MentionQueryStatus } from "@/components/mention-query-status";
 import {
   buildAtMentionSections,
@@ -36,6 +40,7 @@ import {
 } from "@/components/mention-rows";
 import type { UploadScope } from "@/hooks/use-file-uploader";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { useRepositoryReadFreshness } from "@/lib/repository-access-ledger";
 import { useNow } from "@/hooks/use-now";
 import { useCommentLayer } from "@/components/comments/comment-layers";
 
@@ -84,6 +89,7 @@ export function MentionPopover({
   attachesDocuments = false,
   offerJoinableRoles = false,
   attachesChannels = false,
+  repoFiles,
 }: {
   getEditor: () => Editor | undefined;
   mentionBridge: MentionBridge;
@@ -98,6 +104,8 @@ export function MentionPopover({
   /** Task chat only: list roles that a mention adds to the task. */
   offerJoinableRoles?: boolean;
   attachesChannels?: boolean;
+  /** The file tree to search, scoped to one repository pair; null offers no files. */
+  repoFiles?: RepositoryFileSource | null;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [show, setShow] = useState(false);
@@ -122,7 +130,10 @@ export function MentionPopover({
 
   const { data: projects } = trpc.project.list.useQuery();
   const project = projects?.find((p) => p.id === projectId);
-  const hasRepo = !!project?.repoUrl;
+  // A scoped editor searches only its repository pair's tree, and none while
+  // the pair is unconfirmed.
+  const scopedFiles = repoFiles !== undefined;
+  const hasRepo = scopedFiles ? repoFiles !== null : !!project?.repoUrl;
   const hasForge = attachesChannels && !!project?.connection?.kind;
   const accountId = project?.accountId;
   const atOpen = show && trigger === "@";
@@ -146,11 +157,51 @@ export function MentionPopover({
     { projectId },
     { enabled: atOpen && !!projectId && !taskId },
   );
+  const treeInput = repoFiles
+    ? { projectId, scope: repoFiles.scope, ref: repoFiles.pair.baseBranch }
+    : null;
+  // Each opening of `#` has one budget of scoped tree requests, checked
+  // before any is sent: see `RepositoryTreeBudget`.
+  const queryClient = useQueryClient();
+  const [treeBudget] = useState(() => new RepositoryTreeBudget(queryClient));
+  const treeHash = treeInput
+    ? repositoryReadHash(repositoryReadQueryKey("project.listRepoFiles", treeInput))
+    : null;
+  useLayoutEffect(() => treeBudget.observe(), [treeBudget]);
+  useLayoutEffect(() => {
+    treeBudget.sync(treeHash, referenceOpen);
+  }, [treeBudget, treeHash, referenceOpen]);
+  const treeEnabled = referenceOpen && hasRepo;
   const {
     data: filesData,
     isFetching: filesFetching,
     isError: filesError,
-  } = trpc.project.listRepoFiles.useQuery({ projectId }, { enabled: referenceOpen && hasRepo });
+    refetch: refetchFiles,
+  } = trpc.project.listRepoFiles.useQuery(treeInput ?? { projectId }, {
+    ...(treeHash !== null
+      ? treeBudget.queryOptions(treeHash, treeEnabled)
+      : { enabled: treeEnabled }),
+  });
+  // A scoped tree lists only an answer for its pair that the access ledger
+  // still counts: asked after the pair's latest refusal and under the latest
+  // repository signal. A refused or failed refresh hides what it listed.
+  const treeFreshness = useRepositoryReadFreshness("listRepoFiles", treeInput);
+  const repoFileRows =
+    !scopedFiles ||
+    (repoFiles &&
+      !filesError &&
+      treeFreshness === "usable" &&
+      repositoryResponseMatches(filesData, repoFiles.pair))
+      ? (filesData?.files ?? [])
+      : [];
+  // An open picker whose cached tree lists nothing now (refused, failed, or
+  // answered before the pair's latest refusal or repository signal) reads it
+  // again while its opening's budget allows.
+  const treeOutdated = filesData !== undefined && (filesError || treeFreshness !== "usable");
+  useEffect(() => {
+    if (!referenceOpen || treeHash === null || !treeOutdated || filesFetching) return;
+    treeBudget.recover(treeHash, refetchFiles);
+  }, [referenceOpen, treeHash, treeOutdated, filesFetching, treeBudget, refetchFiles]);
   const uploadListInput = uploadScope
     ? uploadScope.type === "task"
       ? { projectId, taskId: uploadScope.taskId }
@@ -235,7 +286,7 @@ export function MentionPopover({
           forgeItems: forgeOpen && forgeQuerySettled ? (forgeItems.data?.items ?? []) : [],
           hasForge,
           uploads: uploadsData ?? [],
-          files: (filesData?.files ?? []).filter((f) => f.type === "blob"),
+          files: repoFileRows.filter((f) => f.type === "blob"),
           query,
           category,
           hasRepo,

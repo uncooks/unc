@@ -15,6 +15,7 @@ import { loginViaApi, signInThroughForm } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
@@ -843,6 +844,47 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await s.runtime.close();
   });
 
+  for (const reply of ["verified", "withdrawn"] as const) {
+    test(`[simulated reply] a ${reply} reply after the reserved tab went to an app page leaves that page loaded and open`, async ({
+      page,
+    }) => {
+      const s = await scenario(page, seed);
+      await s.push("none", "a");
+      const forge = await forgeRoutes(page.context());
+      const hold = await holdResolver(page);
+      await openTask(page, s.taskId, false);
+      const opened = page.context().waitForEvent("page");
+      await sidebarBranch(page).click();
+      const tab = await opened;
+      const route = await hold.next();
+      // The user takes the reserved tab elsewhere in the app before the reply.
+      await tab.goto(`${baseURL()}/api/go/task/${s.taskId}`);
+      await expect(sidebarBranch(tab)).toBeVisible();
+      const loaded = tab.url();
+      const answered = route.request().response();
+      if (reply === "verified") await hold.answer(route, VERIFIED_URL);
+      else await hold.refuse(route);
+      await answered;
+      // The opener has handled the reply once its next frames have run.
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                resolve();
+              });
+            });
+          }),
+      );
+      expect(tab.isClosed()).toBe(false);
+      expect(tab.url()).toBe(loaded);
+      await expect(sidebarBranch(tab)).toBeVisible();
+      expect(forge).toEqual({ hits: [], stale: [] });
+      await tab.close();
+      await s.runtime.close();
+    });
+  }
+
   test("[simulated stall] a stalled sidebar, v35 or SSH open ends at its deadline; a retry asks afresh and the late reply changes nothing; closing the blank tab frees the row", async ({
     page,
   }) => {
@@ -969,11 +1011,20 @@ test.describe("historical branch links — desktop lifecycle", () => {
         await expect(fetchItem).toBeEnabled();
         await page.context().clearCookies();
         // Any RPC now answers UNAUTHORIZED. A background request may get there
-        // first and start the held sign-in navigation, so the click must not
-        // wait for the page to settle.
-        await fetchItem.evaluate((control) => {
-          if (control instanceof HTMLElement) control.click();
-        });
+        // first, start the held sign-in navigation and close the menu, so the
+        // click neither waits for the item nor for the page to settle: it
+        // presses Fetch only if the menu is still open.
+        await page
+          .evaluate(() => {
+            const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+              (control) => control.textContent.trim() === "Fetch",
+            );
+            if (item instanceof HTMLElement) item.click();
+          })
+          // The held sign-in navigation may already be replacing the document.
+          .catch((error: Error) => {
+            if (!/context was destroyed/i.test(error.message)) throw error;
+          });
         await expect.poll(() => loginRequested).toBe(true);
       },
       false,
@@ -1027,3 +1078,106 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await s.runtime.close();
   });
 });
+
+for (const mobile of [false, true]) {
+  test.describe(`SSH push on a task pinned to another host — ${mobile ? "mobile" : "desktop"}`, () => {
+    if (mobile) test.use({ viewport: MOBILE, isMobile: true, hasTouch: true });
+    let seed: Seed;
+    test.beforeAll(async ({ request }) => {
+      seed = await seedUser(request, mobile ? "sm" : "sd");
+    });
+
+    test("[real router] the key is sealed for the task's remote host, with no setup read between click and push", async ({
+      page,
+    }) => {
+      const s = await scenario(page, seed);
+      // The task moves to B on gitlab.com; the project's default stays on github.com.
+      const B = { repoUrl: "https://gitlab.com/acme/b", forgeRepoId: "303" };
+      await s.client.e2e.attachProjectRemote.mutate({
+        projectId: s.projectId,
+        name: "b",
+        repoUrl: B.repoUrl,
+        defaultBranch: "develop",
+        forgeRepoId: B.forgeRepoId,
+      });
+      const pinned = await s.fixture({
+        kind: "pin",
+        projectId: s.projectId,
+        taskId: s.taskId,
+        repoUrl: B.repoUrl,
+        gitProvider: "gitlab",
+        forgeRepoId: B.forgeRepoId,
+      });
+      const bRemoteId = "remoteId" in pinned ? pinned.remoteId : undefined;
+      const setup = await s.client.task.repositorySetup.query({
+        projectId: s.projectId,
+        taskId: s.taskId,
+      });
+      expect(setup.remoteId).toBe(bRemoteId);
+      expect(setup.remotes.find((remote) => remote.id === bRemoteId)?.webUrl).toBe(B.repoUrl);
+      const fallback = setup.remotes.find((remote) => remote.isDefault);
+      expect(fallback?.id).not.toBe(bRemoteId);
+      expect(new URL(fallback?.webUrl ?? "https://invalid.test").hostname).toBe("github.com");
+      await s.client.e2e.injectCommitArtifact.mutate({
+        projectId: s.projectId,
+        taskId: s.taskId,
+        sha: "c0ffee0123456789abcdef0123456789abcdef01",
+        branch: `unc/${s.taskId}/coordinator`,
+        message: "feat: change to push over SSH",
+        changedFiles: [{ path: "src/b.ts", kind: "modified", additions: 1, deletions: 0 }],
+      });
+
+      const gate = await gateCommandProcedure(page, "task.gitPushWithSshKey");
+      const sent: string[] = [];
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (!url.pathname.startsWith("/api/trpc/")) return;
+        sent.push(...decodeURIComponent(url.pathname.slice("/api/trpc/".length)).split(","));
+      });
+      try {
+        await openTask(page, s.taskId, mobile);
+        if (mobile)
+          await page.getByRole("button", { name: "Open task panel", exact: true }).click();
+        await expect(
+          page.getByRole("button", { name: "Commit: feat: change to push over SSH" }),
+        ).toBeVisible();
+        await page.getByRole("button", { name: "Git actions" }).click();
+        const item = page.getByRole("menuitem", { name: "Push with SSH key…" });
+        await expect(item).toBeEnabled();
+        await item.click();
+        // The menu closes as the dialog opens: nothing behind the dialog sits
+        // past a phone's right edge, widening the viewport it is centred in.
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            ),
+          )
+          .toBe(0);
+        const dialog = page.getByRole("dialog", { name: "Push branch via SSH" });
+        await dialog
+          .getByRole("textbox", { name: "SSH private key" })
+          .fill("-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----");
+        const before = sent.length;
+        await dialog.getByRole("button", { name: "Push", exact: true }).click();
+        await expect.poll(() => gate.calls.length).toBe(1);
+        const between = sent.slice(before, sent.indexOf("task.gitPushWithSshKey", before));
+        expect(between).not.toContain("task.repositorySetup");
+        expect(between).toContain("account.publicKey");
+        const envelope = gate.calls[0]?.input.sshPrivateKey;
+        expect(envelope).toMatchObject({
+          bind: { purpose: "ssh-key", target: "ssh://gitlab.com", label: "" },
+        });
+        expect(gate.calls[0]?.input).toMatchObject({ projectId: s.projectId, taskId: s.taskId });
+        const answered = page.waitForResponse((response) =>
+          new URL(response.url()).pathname.includes("task.gitPushWithSshKey"),
+        );
+        gate.release("refuse");
+        await answered;
+      } finally {
+        await gate.dispose();
+        await s.runtime.close();
+      }
+    });
+  });
+}

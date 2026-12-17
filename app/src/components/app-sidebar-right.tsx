@@ -54,6 +54,8 @@ import {
 } from "@/components/sidebar-change-row";
 import { SidebarAddColleague } from "@/components/sidebar-add-colleague";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
+import { useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
+import { REPOSITORY_UNVERIFIED } from "@/lib/task-repository-pair";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
 import {
@@ -1515,6 +1517,14 @@ function SubagentDrawerBody({ subagent }: { subagent: SubagentTranscriptEvent })
   );
 }
 
+/** The task and repository an SSH push dialog was opened for. */
+interface SshPushScope {
+  projectId: string;
+  taskId: string;
+  /** The repository URL the key is sealed for. */
+  binding: string;
+}
+
 interface TokenBreakdown {
   inputTokens: number;
   outputTokens: number;
@@ -1919,6 +1929,22 @@ function TaskRightSidebar() {
       : SIDEBAR_HEAVY_SLICES,
   });
   const data = heavySlices.data;
+  // The task's repository setup, through the same task-keyed projection the
+  // setup view reads: the goal amendment and the SSH push follow its mode and
+  // selected remote. Unknown until a current answer.
+  const repository = useTaskRepositorySetup({
+    projectId: projectId ?? "",
+    taskId: taskId ?? "",
+    cardVersion: snapshot?.task.version,
+    enabled: isTaskView,
+  });
+  const repositorySetup = repository.current ? repository.data : undefined;
+  const repositoryMode: RepositoryMode =
+    repositorySetup === undefined ? "unknown" : repositorySetup.legacy ? "legacy" : "converted";
+  const selectedRemote =
+    repositoryMode === "converted" && repositorySetup
+      ? (repositorySetup.remotes.find(({ id }) => id === repositorySetup.remoteId) ?? null)
+      : null;
   const runtimeUsage = useRuntimeUsage(data?.runtime?.id, data?.runtime?.lastUsage);
   const readiness = useTaskDetailReadiness(projectId ?? "", taskId ?? "");
   const agentsLoading = snapshotLoading || heavySlices.slices.agent === undefined;
@@ -2029,10 +2055,44 @@ function TaskRightSidebar() {
     setCancelDialogOpen(false);
     setRestartDialogOpen(false);
   }
-  /** "Push with SSH key…" dialog open state + textarea contents. The key is
-   * cleared whenever the dialog closes (cancel or successful push). */
-  const [sshPushDialogOpen, setSshPushDialogOpen] = useState(false);
-  const [sshPushKey, setSshPushKey] = useState("");
+  /**
+   * "Push with SSH key…": open while set. The pasted key belongs to the task
+   * and repository the dialog was opened for. Any close (Cancel, dismissal, a
+   * push started) discards it, and so does leaving that scope: another task,
+   * another selected remote or host. It is sealed only for that scope.
+   */
+  const [openedSshPush, setSshPush] = useState<{ scope: SshPushScope; key: string } | null>(null);
+  // The repository the key would be sealed for, read from the current
+  // projection: with remotes the task's selected remote, verified and not
+  // held; without, the project's repository.
+  const sshPushBinding = (): string | null =>
+    repositoryMode === "converted"
+      ? repository.current && !repository.isHeld()
+        ? (selectedRemote?.webUrl ?? null)
+        : null
+      : repositoryMode === "legacy"
+        ? (projectRow?.repoUrl ?? "")
+        : null;
+  // A known repository other than the scope's, or another task, ends the
+  // dialog and its key. An unverified one keeps them, and Push waits.
+  const sshPushKnownBinding =
+    repositoryMode === "converted"
+      ? (selectedRemote?.webUrl ?? null)
+      : repositoryMode === "legacy"
+        ? (projectRow?.repoUrl ?? "")
+        : null;
+  const sshPushLeft =
+    openedSshPush !== null &&
+    (openedSshPush.scope.projectId !== projectId ||
+      openedSshPush.scope.taskId !== taskId ||
+      (sshPushKnownBinding !== null && sshPushKnownBinding !== openedSshPush.scope.binding));
+  if (sshPushLeft) setSshPush(null);
+  const sshPush = sshPushLeft ? null : openedSshPush;
+  // The dialog as last committed, for a seal that finishes later.
+  const sshPushRef = useRef(sshPush);
+  useEffect(() => {
+    sshPushRef.current = sshPush;
+  });
 
   const utils = trpc.useUtils();
   const settingsScope = { projectId: projectId ?? "", taskId: taskId ?? "" };
@@ -2297,8 +2357,7 @@ function TaskRightSidebar() {
   const gitPushSsh = trpc.task.gitPushWithSshKey.useMutation({
     onSuccess: () => {
       toast.success("SSH push started. The result appears in task chat.");
-      setSshPushDialogOpen(false);
-      setSshPushKey("");
+      setSshPush(null);
       void utils.task.snapshot.invalidate({
         projectId: projectId ?? "",
         taskId: taskId ?? "",
@@ -3001,7 +3060,10 @@ function TaskRightSidebar() {
           progressNote={data.task.progressNote}
           baseBranch={data.task.baseBranch}
           defaultBranch={projectRow?.defaultBranch}
-          hasRepo={hasCodeRepo}
+          mode={repositoryMode}
+          remoteDefault={selectedRemote?.defaultBranch ?? null}
+          repository={repository}
+          hasRepo={repositoryMode === "converted" ? selectedRemote !== null : hasCodeRepo}
           goalChildren={data.taskChildren}
           childrenLoading={heavySlices.slices.taskChildren === undefined}
           planRow={planRow}
@@ -3644,17 +3706,24 @@ function TaskRightSidebar() {
                   <PendingIcon pending={gitPush.isPending} icon={Upload} />
                   Push
                 </DropdownMenuItem>
+                {/* Closes the menu: the dialog takes its place, and a menu
+                    left open behind it drifts past a phone's edge. */}
                 <DropdownMenuItem
-                  closeOnClick={false}
                   onClick={() => {
                     if (gitBusy) {
                       toast.info("A git action is already running");
                       return;
                     }
-                    if (projectId && taskId)
-                      setTimeout(() => {
-                        setSshPushDialogOpen(true);
-                      }, 0);
+                    if (!projectId || !taskId) return;
+                    const binding = sshPushBinding();
+                    if (binding === null) {
+                      toast.error(REPOSITORY_UNVERIFIED);
+                      return;
+                    }
+                    const scope = { projectId, taskId, binding };
+                    setTimeout(() => {
+                      setSshPush({ scope, key: "" });
+                    }, 0);
                   }}
                   disabled={
                     !readiness.canEditSettings ||
@@ -4075,10 +4144,9 @@ function TaskRightSidebar() {
        * persisted on this side.
        */}
       <Dialog
-        open={sshPushDialogOpen}
+        open={sshPush !== null}
         onOpenChange={(open) => {
-          setSshPushDialogOpen(open);
-          if (!open) setSshPushKey("");
+          if (!open) setSshPush(null);
         }}
       >
         <DialogContent className="sm:max-w-lg">
@@ -4090,9 +4158,10 @@ function TaskRightSidebar() {
             </DialogDescription>
           </DialogHeader>
           <Textarea
-            value={sshPushKey}
+            value={sshPush?.key ?? ""}
             onChange={(e) => {
-              setSshPushKey(e.target.value);
+              const key = e.target.value;
+              setSshPush((current) => (current ? { ...current, key } : current));
             }}
             placeholder={
               "-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"
@@ -4108,7 +4177,7 @@ function TaskRightSidebar() {
             <Button
               variant="outline"
               onClick={() => {
-                setSshPushDialogOpen(false);
+                setSshPush(null);
               }}
               disabled={gitPushSsh.isPending}
             >
@@ -4116,15 +4185,26 @@ function TaskRightSidebar() {
             </Button>
             <Button
               onClick={() => {
-                if (
-                  !readiness.canEditSettings ||
-                  !readiness.canControlAgents ||
-                  !projectId ||
-                  !taskId
-                )
-                  return;
-                const trimmed = sshPushKey.trim();
+                const opened = sshPush;
+                if (!readiness.canEditSettings || !readiness.canControlAgents || !opened) return;
+                const trimmed = opened.key.trim();
                 if (trimmed.length === 0) return;
+                const { scope } = opened;
+                // Sealed only for the scope the dialog opened with, and only
+                // while the current projection still names it.
+                const bindingUrl = sshPushBinding();
+                if (bindingUrl === null) {
+                  toast.error(REPOSITORY_UNVERIFIED);
+                  return;
+                }
+                if (
+                  bindingUrl !== scope.binding ||
+                  scope.projectId !== projectId ||
+                  scope.taskId !== taskId
+                ) {
+                  setSshPush(null);
+                  return;
+                }
                 void (async () => {
                   try {
                     if (!projectRow) return;
@@ -4138,11 +4218,14 @@ function TaskRightSidebar() {
                       key.publicKey,
                       key.kid,
                       trimmed,
-                      sshKeyBinding(projectRow.repoUrl ?? ""),
+                      sshKeyBinding(bindingUrl),
                     );
+                    // The dialog may have closed or left its scope while the
+                    // key was sealed: that envelope is dropped.
+                    if (sshPushRef.current?.scope !== scope) return;
                     gitPushSsh.mutate({
-                      projectId,
-                      taskId,
+                      projectId: scope.projectId,
+                      taskId: scope.taskId,
                       requestId: crypto.randomUUID(),
                       sshPrivateKey: envelope,
                     });
@@ -4156,7 +4239,7 @@ function TaskRightSidebar() {
                 !readiness.canControlAgents ||
                 !projectId ||
                 !taskId ||
-                sshPushKey.trim().length === 0 ||
+                (sshPush?.key.trim().length ?? 0) === 0 ||
                 gitPushSsh.isPending
               }
             >
@@ -4522,13 +4605,19 @@ export function SidebarTaskProgress({
   );
 }
 
-function GoalModeSections({
+/** What the task's repository setup says about the project, once current. */
+export type RepositoryMode = "unknown" | "legacy" | "converted";
+
+export function GoalModeSections({
   projectId,
   taskId,
   progressPct,
   progressNote,
   baseBranch,
   defaultBranch,
+  mode,
+  remoteDefault,
+  repository,
   hasRepo,
   goalChildren,
   planRow,
@@ -4542,6 +4631,15 @@ function GoalModeSections({
   baseBranch: string | null;
   /** Null for a repo-less project — the base-branch row falls back to a placeholder. */
   defaultBranch: string | null | undefined;
+  /**
+   * The task's repository setup: `legacy` keeps the project's default and its
+   * unscoped check; `converted` uses the selected remote's default, and the
+   * amendment decides; `unknown` shows the saved branch and submits nothing.
+   */
+  mode: RepositoryMode;
+  /** The selected remote's default branch, with remotes. */
+  remoteDefault: string | null;
+  repository: { current: boolean; isHeld: () => boolean };
   hasRepo: boolean;
   childrenLoading?: boolean;
   goalChildren: TaskItem[];
@@ -4575,7 +4673,11 @@ function GoalModeSections({
   const [baseInput, setBaseInput] = useState<string | null>(null);
   const baseValue = baseInput ?? baseBranch ?? "";
   const trimmedBase = baseValue.trim();
-  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (defaultBranch ?? "");
+  // A blank branch means the default: the selected remote's with remotes,
+  // the project's without, none while the mode is unknown.
+  const fallbackBase =
+    mode === "converted" ? remoteDefault : mode === "legacy" ? (defaultBranch ?? null) : null;
+  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (fallbackBase ?? "");
   const [debouncedBase, setDebouncedBase] = useState(proposedBase);
   useEffect(() => {
     const t = setTimeout(() => {
@@ -4585,18 +4687,26 @@ function GoalModeSections({
       clearTimeout(t);
     };
   }, [proposedBase]);
+  // Only a project without remotes checks the branch on its origin before
+  // submit; with remotes the amendment decides.
+  const legacyCheck = mode === "legacy";
   const { data: baseCheck, error: baseCheckError } = trpc.project.checkBranchExists.useQuery(
     { projectId, branch: debouncedBase },
-    { enabled: shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
+    { enabled: legacyCheck && shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
   );
-  const baseValidation = baseBranchValidation({
-    branch: proposedBase,
-    checkedBranch: debouncedBase,
-    exists: baseCheck?.exists,
-    error: baseCheckError,
-  });
-  const baseError = baseValidation.message;
+  const baseValidation = legacyCheck
+    ? baseBranchValidation({
+        branch: proposedBase,
+        checkedBranch: debouncedBase,
+        exists: baseCheck?.exists,
+        error: baseCheckError,
+      })
+    : { message: null, blocking: false };
+  const baseError =
+    baseValidation.message ?? (mode === "converted" ? (amend.error?.message ?? null) : null);
   const baseInvalid = baseValidation.blocking;
+  const baseSubmitBlocked =
+    mode === "unknown" || (mode === "converted" && trimmedBase === "" && !remoteDefault);
 
   // Same split the left sidebar's task lists use: done ≡ archived, and the done
   // ones collapse into a group. `isArchivedSidebarTask` is shared so the two
@@ -4674,7 +4784,7 @@ function GoalModeSections({
                 data-testid="goal-base-branch-trigger"
               >
                 <GitBranch className="size-3.5" />
-                <span className="font-mono">{baseBranch ?? defaultBranch ?? "base"}</span>
+                <span className="font-mono">{baseBranch ?? fallbackBase ?? "base"}</span>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-60">
                 <div className="flex flex-col gap-1.5">
@@ -4687,11 +4797,12 @@ function GoalModeSections({
                     data-testid="goal-base-branch-input"
                     {...amendWrite.asyncProps}
                     className="h-7 text-base md:text-xs"
-                    placeholder={defaultBranch ?? "default"}
+                    placeholder={fallbackBase ?? "default"}
                     value={baseValue}
                     aria-invalid={baseInvalid}
                     onChange={(e) => {
                       setBaseInput(e.target.value);
+                      amend.reset();
                     }}
                   />
                   {baseError !== null && (
@@ -4708,13 +4819,19 @@ function GoalModeSections({
                     className="h-7"
                     data-testid="goal-base-branch-save"
                     disabled={
-                      !readiness.canEditSettings || amendWrite.state === "saving" || baseInvalid
+                      !readiness.canEditSettings ||
+                      amendWrite.state === "saving" ||
+                      baseInvalid ||
+                      baseSubmitBlocked
                     }
                     onClick={() => {
                       if (
                         !readiness.canEditSettings ||
                         baseInvalid ||
-                        amendWrite.state === "saving"
+                        baseSubmitBlocked ||
+                        amendWrite.state === "saving" ||
+                        !repository.current ||
+                        repository.isHeld()
                       )
                         return;
                       void amendWrite.submit(trimmedBase);
