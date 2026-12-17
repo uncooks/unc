@@ -1976,7 +1976,7 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
-    it.each(["author", "revision", "destination"] as const)(
+    it.each(["author", "revision", "destination", "withdrawal worker first"] as const)(
       "limits pending withdrawal proof by %s",
       async (field) => {
         const h = await identityFixture("github", { beforeArm: true });
@@ -1985,7 +1985,8 @@ describePostgres("remote webhook transport", () => {
         expect((await signedNative("withdraw", deletion)).status).toBe(200);
         const body = "@unc implement held command";
         const other = field === "author" ? { id: 78, login: "another", type: "User" } : actor;
-        if (field === "destination") await h.elect("c");
+        const changedDestination = field === "destination" || field === "withdrawal worker first";
+        if (changedDestination) await h.elect("c");
         expect(
           (
             await signedDirect(h.b, "other-copy", {
@@ -2024,14 +2025,25 @@ describePostgres("remote webhook transport", () => {
             { original: false, withdrawn: false },
           ]),
         );
-        if (field === "destination") {
-          await detachHook("ra");
-          const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
-            browserContext(),
-          );
-          expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
-            status: "deleted",
-          });
+        if (changedDestination) {
+          if (field === "withdrawal worker first") {
+            const withdrawals = await first.query<{ id: string }>(
+              "select d.id from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where i.is_delete",
+            );
+            expect(withdrawals.length).toBeGreaterThan(0);
+            for (const { id } of withdrawals) await processStagedForgeDelivery(second.db, id);
+            expect((await deliveries()).find((d) => d.id === h.held.id)?.reason).toBe(
+              "deleted_before_identity",
+            );
+          } else {
+            await detachHook("ra");
+            const remove = createRemoteAutomation(
+              first.db,
+            ).deletion.procedures.project.createCaller(browserContext());
+            expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
+              status: "deleted",
+            });
+          }
           await h.link();
           await processPending(second.db);
           await processPending();
@@ -2409,16 +2421,21 @@ describePostgres("remote webhook transport", () => {
       for (const op of await job.claim(second.db, { limit: 1 }))
         await job.complete(op, await job.run(op));
     }
-    it.each(["original", "deletion"])(
-      "identity journey deletion before arm, %s first",
-      async (order) => {
+    it.each([
+      ["original", "b"],
+      ["deletion", "b"],
+      ["original", "c"],
+      ["deletion", "c"],
+    ] as const)(
+      "identity journey deletion before arm, %s first, frozen retry at %s",
+      async (order, destination) => {
         const h = await identityFixture("github", { beforeArm: true });
         expect((await h.send(872, "deleted")).status).toBe(200);
         const deletion = must(
           (await deliveries()).find((d) => d.id !== h.held.id),
           "delete",
         );
-        await h.elect("c");
+        if (destination === "c") await h.elect("c");
         await failAfterInboxInsert(async () => {
           expect(
             (await signedDirect(h.b, "copy", comment(65, 872, "@unc implement held command")))
@@ -2436,9 +2453,11 @@ describePostgres("remote webhook transport", () => {
         }
         await processStagedForgeDelivery(second.db, deletion.id);
         expect(
-          (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
+          await first.query(
+            "select tombstone from integration_subjects where winning_content ? 'retiredOriginal'",
+          ),
           await reportDeliveries(),
-        ).toBeTruthy();
+        ).toEqual([{ tombstone: true }]);
         await agePrompts();
         await first.query("update integration_subjects set created_at=now()-interval '2 days'");
         await runTasklessExpiry(first.db, { tables: ["integration_subjects"] });
@@ -2446,7 +2465,9 @@ describePostgres("remote webhook transport", () => {
         await recover("copy");
         await processPending();
         await runPrompt();
-        expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);
+        expect(await first.query("select project_id from tasks"), await reportDeliveries()).toEqual(
+          destination === "b" ? [] : [{ project_id: "c" }],
+        );
         expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
       },
     );

@@ -500,30 +500,44 @@ export async function preserveRetiredOriginals(tx: Tx, account: string, project:
     const deleted = d.reason === "deleted_before_identity" || (await hasRetraction(tx, { i, d }));
     // Loss of an admission source does not revoke a sibling's independent grant.
     if (!deleted && pendingGroup(i)?.destination?.projectId !== project && !d.identityKey) continue;
-    const key = {
-      accountId: account,
-      provider: i.provider,
-      connectionKey: proof.repository,
-      // A pending withdrawal owns only its exact frozen group. An elected
-      // identity hold owns the repository occurrence across default changes.
-      subjectKey: retiredKey(deleted && !d.identityKey ? (pendingGroup(i) ?? proof) : proof),
-    };
-    await tx
-      .insert(integrationSubjects)
-      .values({
-        ...key,
-        winningContent: { retiredOriginal: proof },
-        tombstone: deleted,
-        reopenAuthority: false,
-      })
-      .onConflictDoUpdate({
-        target: [
-          integrationSubjects.accountId,
-          integrationSubjects.provider,
-          integrationSubjects.connectionKey,
-          integrationSubjects.subjectKey,
-        ],
-        set: { tombstone: sql`${integrationSubjects.tombstone} or ${deleted}` },
-      });
+    await saveRetiredOriginal(tx, i, d, deleted);
   }
+}
+
+/** Keep a pending withdrawal independent of the subject slot: a different
+ * destination can win that slot without erasing or inheriting this proof. */
+export async function saveRetiredOriginal(
+  tx: Tx,
+  i: InboxOccurrence,
+  d: InboxDelivery,
+  deleted: boolean,
+) {
+  const proof = semanticOriginal(i);
+  const group = deleted && !d.identityKey ? pendingGroup(i) : proof;
+  if (!proof || !group) throw new RoutingRefusal("subject_changed");
+  const key = {
+    accountId: i.accountId,
+    provider: i.provider,
+    connectionKey: proof.repository,
+    // A pending withdrawal owns only its exact frozen group. An elected
+    // identity hold owns the repository occurrence across default changes.
+    subjectKey: retiredKey(group),
+  };
+  await tx
+    .insert(integrationSubjects)
+    .values({
+      ...key,
+      winningContent: { retiredOriginal: proof },
+      tombstone: deleted,
+      reopenAuthority: false,
+    })
+    .onConflictDoUpdate({
+      target: [
+        integrationSubjects.accountId,
+        integrationSubjects.provider,
+        integrationSubjects.connectionKey,
+        integrationSubjects.subjectKey,
+      ],
+      set: { tombstone: sql`${integrationSubjects.tombstone} or ${deleted}` },
+    });
 }
