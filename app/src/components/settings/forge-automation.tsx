@@ -239,6 +239,7 @@ export function ForgeAutomationStatus({
       >
         {controls}
       </SettingsRow>
+      {permission.feedback}
       {status.invalid.length ? (
         <SettingsAttentionCallout data-testid="forge-automation-invalid">
           {status.invalid.join(" ")}
@@ -269,12 +270,13 @@ function ForgeAutomationForm({
   const permission = useForgePermission(projectId);
   if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (!query.data) return <SettingsLoading />;
-  if (!permission.canManage) return <p>Ask an organization admin to configure automation.</p>;
+  if (permission.denied) return <p>Ask an organization admin to configure automation.</p>;
   const { status, options } = query.data;
   if (!status) return <p>This project has no repository.</p>;
   return (
     <ChoiceEditor
       editorKey={projectId}
+      permission={permission}
       status={status}
       options={options}
       summary={initial?.status?.summary}
@@ -326,6 +328,7 @@ function choiceIds(value?: StoredForgeAutomationChoices | null) {
 }
 function ChoiceEditor({
   editorKey,
+  permission,
   status,
   options,
   summary,
@@ -337,6 +340,7 @@ function ChoiceEditor({
   save,
 }: {
   editorKey: string;
+  permission: ReturnType<typeof useForgePermission>;
   status: Pick<Status, "invalidFields" | "ready" | "repositoryPath" | "connectionLabel">;
   options: Automation["options"];
   summary?: Status["summary"];
@@ -434,7 +438,7 @@ function ChoiceEditor({
       data-testid="forge-automation-form"
       onSubmit={(event) => {
         event.preventDefault();
-        if (pending) return;
+        if (pending || !permission.canManage) return;
         submission.submit(async () => {
           if (
             (await save(
@@ -447,6 +451,7 @@ function ChoiceEditor({
         });
       }}
     >
+      {permission.feedback}
       <SettingsRow
         label="Repository"
         description="Automation applies to this repository and connection."
@@ -465,7 +470,7 @@ function ChoiceEditor({
           <div className="w-full min-w-0 sm:w-64 sm:shrink-0">
             {field.options.length || field.value ? (
               <Select
-                disabled={pending}
+                disabled={pending || !permission.canManage}
                 value={field.value}
                 onValueChange={(value) => {
                   if (value && value !== field.value) {
@@ -537,6 +542,7 @@ function ChoiceEditor({
         pending={pending}
         submitLabel="Connect"
         disabled={
+          !permission.canManage ||
           !status.ready ||
           !runtimeId ||
           !implementWorkflowId ||
@@ -582,7 +588,32 @@ function useForgePermission(projectId: string) {
     });
     if (!fresh.canManage) throw new Error("Forge permission changed");
   };
-  return { canManage: !!query.data?.canManage && !query.error, verify, requireCurrent };
+  const feedback = query.error ? (
+    <div
+      role="alert"
+      className="flex items-center gap-2 text-13 text-t2"
+      data-testid="forge-access-retry"
+    >
+      Couldn’t verify Forge permissions.
+      <button
+        type="button"
+        className="btn btn-ghost"
+        disabled={query.isFetching}
+        onClick={() => {
+          void query.refetch();
+        }}
+      >
+        Retry
+      </button>
+    </div>
+  ) : null;
+  return {
+    canManage: query.data?.canManage === true && !query.error,
+    denied: query.data?.canManage === false && !query.error,
+    feedback,
+    verify,
+    requireCurrent,
+  };
 }
 
 function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
@@ -595,7 +626,8 @@ function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
     refetchOnMount: "always",
   });
   useMissingProcedureRecheck(query.error);
-  const { canManage, verify: verifyAdmin, requireCurrent } = useForgePermission(projectId);
+  const permission = useForgePermission(projectId);
+  const { canManage, verify: verifyAdmin, requireCurrent } = permission;
   const { forge } = useLifecycleReads(target);
   const action = useLifecycleAction("forge", async () => {
     await Promise.all([
@@ -662,7 +694,7 @@ function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
   ) : null;
   return {
     query,
-    canManage,
+    permission,
     stale,
     blocked,
     feedback,
@@ -686,12 +718,13 @@ function RemoteEditor({
   const form = useForgeActions(target, initial);
   if (form.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (form.blocked) return form.feedback;
-  if (!form.canManage) return <p>Ask an organization admin to configure automation.</p>;
+  if (form.permission.denied) return <p>Ask an organization admin to configure automation.</p>;
   return (
     <>
       {form.feedback}
       <ChoiceEditor
         editorKey={target.remoteId}
+        permission={form.permission}
         status={initial.status}
         options={initial.options}
         saved={choiceIds(initial.status.choices)}
@@ -788,7 +821,7 @@ export function RemoteForge({ target, notice }: { target: Attachment; notice?: s
         description={
           <>
             {description}
-            {!form.canManage ? (
+            {form.permission.denied ? (
               <span className="block">Ask an organization admin to manage automation.</span>
             ) : null}
             {election && (configured || election.savedProjectId) ? (
@@ -805,7 +838,7 @@ export function RemoteForge({ target, notice }: { target: Attachment; notice?: s
           </>
         }
       >
-        {form.canManage ? (
+        {form.permission.canManage ? (
           <span className="flex max-w-full flex-wrap gap-2 sm:max-w-64 sm:justify-end">
             {configured && saved?.runtimeId ? (
               <button
@@ -873,6 +906,7 @@ export function RemoteForge({ target, notice }: { target: Attachment; notice?: s
           </span>
         ) : null}
       </SettingsRow>
+      {form.permission.feedback}
       {form.feedback}
       {invalid ? (
         <SettingsAttentionCallout data-testid="forge-automation-invalid">

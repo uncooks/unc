@@ -417,12 +417,13 @@ export class RemoteFixtures {
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
   memberOnly = false;
-  unavailable: "surfaces" | "get" | null = null;
+  unavailable: "surfaces" | "get" | "permission" | null = null;
   private owned(path: string): boolean {
     return (
       path === SURFACES_PATH ||
       path.startsWith(REMOTES_PREFIX) ||
-      (this.memberOnly && path === "directory.integrationCapabilities")
+      ((this.memberOnly || this.unavailable === "permission") &&
+        path === "directory.integrationCapabilities")
     );
   }
   private seq = 0;
@@ -1066,7 +1067,19 @@ export class RemoteFixtures {
     return result;
   }
   private readonly handlers: Handlers = {
-    hookStatus: ({ projectId, remoteId }) => Promise.resolve(this.hook(projectId, remoteId)),
+    hookStatus: ({ projectId, remoteId }) => {
+      const status = this.hook(projectId, remoteId);
+      const { cleanup } = this.removalTarget(this.requireProject(projectId), remoteId);
+      // A test may explicitly select a different unresolved operation for hookStatus.
+      if (cleanup?.kind === "manual" && !status.manualBlock && status.canManage) {
+        return Promise.resolve({
+          ...status,
+          manualBlock: { ...cleanup.block, owner: cleanup.owner },
+          recovery: "recovery" in cleanup ? cleanup.recovery : null,
+        });
+      }
+      return Promise.resolve(status);
+    },
     registerHook: ({ projectId, remoteId, version }) => {
       this.settingsAt(projectId, version);
       const status = this.hook(projectId, remoteId);
@@ -1299,11 +1312,13 @@ export class RemoteFixtures {
   }
 
   private async answer(operation: Operation): Promise<Answer> {
-    if (operation.path === "directory.integrationCapabilities") {
+    if (operation.path === "directory.integrationCapabilities" && this.memberOnly) {
       const data: RouterOutputs["directory"]["integrationCapabilities"] = { canManage: false };
       return { kind: "result", data };
     }
     if (
+      (operation.path === "directory.integrationCapabilities" &&
+        this.unavailable === "permission") ||
       (operation.path === SURFACES_PATH && this.unavailable === "surfaces") ||
       (operation.path === "projectRemotes.get" && this.unavailable === "get")
     ) {

@@ -104,12 +104,11 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
   const input = { ...target, version: status.version };
   const verify = async () => {
     const fresh = await hook();
-    if (!sameSnapshot(status, fresh) || !fresh.canManage) return false;
-    if (removal) {
-      const result = await client.removalPreflight.query(input);
-      return !!result.retirement && sameSnapshot(result.retirement, removal.status);
-    }
-    return true;
+    if (!fresh.canManage || fresh.version !== input.version) return false;
+    if (!removal) return sameSnapshot(status, fresh);
+    // Only the drain selects the retirement blocker and its lease eligibility.
+    const result = await client.removalPreflight.query(input);
+    return !!result.retirement && sameSnapshot(result.retirement, removal.status);
   };
   const app = status.source === "github_app";
   const pending = status.registrationPending;

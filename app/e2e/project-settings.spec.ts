@@ -2092,6 +2092,161 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   }
 
+  async function finishLease(
+    f: RemoteFixtures,
+    project: { id: string },
+    b: string,
+    retirement: Locator,
+    canRetry: boolean,
+  ) {
+    await expect(retirement).toContainText("Recovery pending. Check again after");
+    await expect(retirement).toContainText("2099");
+    await expect(
+      retirement.getByRole("button", { name: "Retry with original registrar" }),
+    ).toHaveCount(0);
+    await expect(retirement.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
+    const waiting = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
+    if (waiting?.kind !== "manual" || !("recovery" in waiting) || !waiting.recovery)
+      throw new Error("Missing recovery lease");
+    f.hookCleanup(project.id, "second", {
+      ...waiting,
+      recovery: { ...waiting.recovery, notBefore: null, canRetry, canAcknowledge: true },
+    });
+    await retirement.getByRole("button", { name: "Check again" }).click();
+  }
+
+  test("attachment recovery accepts each first eligible press with the same blocker in both reads", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    f.surfaces.hooks = true;
+    const project = await realProject(page, "lease");
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl("first") });
+    const b = f.seedRemote(project, {
+      name: "second",
+      repoUrl: "https://gitlab.com/group/leased",
+      state: "retiring",
+    });
+    const owner = { kind: "cleanup" as const, cleanupId: "leased" };
+    const generation = crypto.randomUUID();
+    f.hookCleanup(project.id, "second", {
+      kind: "manual",
+      block: { code: "credential_unavailable", generation },
+      owner,
+      recovery: {
+        provider: "gitlab",
+        host: "gitlab.com",
+        repositoryId: "9101",
+        registrar: "git_pat",
+        integrationId: "original",
+        hookId: "987",
+        marker: null,
+        canRetry: false,
+        canAcknowledge: false,
+        notBefore: new Date("2099-01-02T03:04:05Z"),
+      },
+    });
+    await openSettings(page, project.id, "desktop");
+    const retirement = page.getByTestId("project-remote-retirement");
+    const lastStatus = () =>
+      f
+        .callsTo("projectRemotes.hookStatus")
+        .filter((c) => JSON.stringify(c.input).includes(b))
+        .at(-1)?.outcome;
+    const waiting = (id: string) =>
+      expect.poll(lastStatus).toMatchObject({
+        kind: "result",
+        data: {
+          manualBlock: { owner, generation: id },
+          recovery: { canRetry: false, canAcknowledge: false },
+        },
+      });
+    await waiting(generation);
+    await finishLease(f, project, b, retirement, true);
+    await retirement.getByRole("button", { name: "Retry with original registrar" }).click();
+    await expect(retirement).toContainText("Callback changed");
+    expect(inputsOf(f, "projectRemotes.retryHook")).toEqual([
+      expect.objectContaining({ remoteId: b, owner, generation }),
+    ]);
+    const changed = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
+    if (changed?.kind !== "manual") throw new Error("Missing callback blocker");
+    await waiting(changed.block.generation);
+    await finishLease(f, project, b, retirement, false);
+    await retirement.getByRole("button", { name: "Verify manually" }).click();
+    await retirement.getByLabel("Verification evidence").fill("Confirmed removal 987");
+    await retirement.getByRole("button", { name: "Acknowledge cleanup" }).click();
+    await expect(retirement.getByRole("button", { name: "Finish removal" })).toBeEnabled();
+    expect(inputsOf(f, "projectRemotes.acknowledgeHook")).toEqual([
+      expect.objectContaining({ remoteId: b, owner, generation: changed.block.generation }),
+    ]);
+    expect(f.callsTo("projectRemotes.registerHook")).toHaveLength(0);
+  });
+
+  for (const entry of ["inline", "Manage"] as const) {
+    test(`attachment Forge permission retry keeps the ${entry} Change draft and never writes`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "permission");
+      f.surfaces.forge = true;
+      if (entry === "Manage") f.seedRemote(project, { name: "origin", repoUrl: repoUrl("first") });
+      const b = f.seedRemote(project, {
+        name: "second",
+        repoUrl: "https://gitlab.com/group/permissions",
+      });
+      const { status, options } = f.automation(project.id, b);
+      if (!status.repositoryId) throw new Error("Missing repository");
+      status.state = "configured";
+      status.choices = {
+        provider: "gitlab",
+        host: status.host,
+        connectionKey: "pat",
+        repositoryId: status.repositoryId,
+        runtimeId: "machine",
+        implementWorkflowId: "code",
+        converseWorkflowId: "chat",
+        runAsUserId: "owner",
+      };
+      options.runtimes.push({
+        id: "alternative",
+        name: "Alternative runner",
+        kind: "shared",
+        assignee: null,
+      });
+      f.unavailable = "permission";
+      await openSettings(page, project.id, "desktop");
+      const section = await remotesSection(page);
+      if (entry === "Manage") await section.getByTestId("project-remote-manage-second").click();
+      const panel = entry === "Manage" ? page.getByTestId("project-remote-manage") : section;
+      const change = panel.getByTestId("forge-automation-change");
+      const problem = panel.getByTestId("forge-access-retry");
+      await expect(problem).toBeVisible({ timeout: UI_TIMEOUT });
+      await expect(panel).not.toContainText("Ask an organization admin to manage automation");
+      await expect(change).toHaveCount(0);
+      f.unavailable = null;
+      await problem.getByRole("button", { name: "Retry" }).click();
+      await change.click();
+      const editor = page.getByTestId("forge-automation-form");
+      const runtime = editor.getByTestId("forge-runtime");
+      await runtime.click();
+      await page.getByRole("option", { name: /Alternative runner/ }).click();
+      await expect(runtime).toContainText("Alternative runner");
+      f.unavailable = "permission";
+      await publishUserSignal(page, { kind: "projectListChanged", accountId: seed.organizationId });
+      const retry = editor.getByTestId("forge-access-retry");
+      await expect(retry).toBeVisible({ timeout: UI_TIMEOUT });
+      const save = editor.getByRole("button", { name: "Connect", exact: true });
+      await expect(save).toBeDisabled();
+      await expect(runtime).toContainText("Alternative runner");
+      f.unavailable = null;
+      await retry.getByRole("button", { name: "Retry" }).click();
+      await expect(save).toBeEnabled();
+      await expect(runtime).toContainText("Alternative runner");
+      expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
+      expect(f.callsTo("project.connectForgeAutomation")).toHaveLength(0);
+    });
+  }
+
   test("attachment notices stream, open only B and clear; missing targets never open A", async ({
     page,
   }) => {
@@ -2472,32 +2627,16 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       secondCheck.release();
       await expect(retirement).toContainText("actual-blocker");
       await expect(retirement).not.toContainText("different-owner");
-      async function finishLease(canRetry: boolean) {
-        await expect(retirement).toContainText("Recovery pending. Check again after");
-        await expect(retirement).toContainText("2099");
-        await expect(
-          retirement.getByRole("button", { name: "Retry with original registrar" }),
-        ).toHaveCount(0);
-        await expect(retirement.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
-        const waiting = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
-        if (waiting?.kind !== "manual" || !("recovery" in waiting) || !waiting.recovery)
-          throw new Error("Missing recovery lease");
-        f.hookCleanup(project.id, "second", {
-          ...waiting,
-          recovery: { ...waiting.recovery, notBefore: null, canRetry, canAcknowledge: true },
-        });
-        await retirement.getByRole("button", { name: "Check again" }).click();
-      }
       // Finish the signal's batched refetch before simulating lease expiry.
       await expect
         .poll(() => callsFor(f, "projectRemotes.get", project.id, secondSignal)[0]?.outcome?.kind)
         .toBe("result");
-      await finishLease(true);
+      await finishLease(f, project, b, retirement, true);
       const retry = retirement.getByRole("button", { name: "Retry with original registrar" });
       await expect(retry).toBeEnabled();
       await retry.press("Enter");
       await expect(retirement).toContainText("Callback changed");
-      await finishLease(false);
+      await finishLease(f, project, b, retirement, false);
       await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
       const evidence = retirement.getByLabel("Verification evidence");
       await evidence.click();
