@@ -506,6 +506,7 @@ for (const mobile of [false, true]) {
       const sha = "a".repeat(40);
       const probes: string[] = [];
       let liveId = A.forgeRepoId;
+      let transient = false;
       const identity = (url: string) => {
         if (url === A.repoUrl) return liveId;
         if (url === SIBLING.repoUrl) return SIBLING.forgeRepoId;
@@ -514,6 +515,7 @@ for (const mobile of [false, true]) {
       const s = await scenario(page, seed, {
         probe: ({ repoUrl }) => {
           probes.push(repoUrl);
+          if (transient) return { ok: true, value: { denied: "transient" } };
           return {
             ok: true,
             value: {
@@ -639,6 +641,7 @@ for (const mobile of [false, true]) {
           await expect(action).toHaveCount(0);
           await expect(page.locator('a[href*="/commit/"]')).toHaveCount(0);
           await activate(text, mobile);
+          await page.evaluate(() => navigator.clipboard.writeText(""));
           if (!mobile) await text.hover();
           await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
           await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(value);
@@ -768,16 +771,31 @@ for (const mobile of [false, true]) {
         await activate(chat, mobile);
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        // A temporary forge failure leaves the same drawer eligible to retry.
+        const refreshed = page.waitForResponse(
+          (response) => response.ok() && response.url().includes("task.artifactSlice"),
+        );
+        transient = true;
+        expect(await activateSha(null)).toEqual([A.repoUrl]);
+        await refreshed;
+        await expect(action).toHaveAttribute("aria-busy", "false");
+        transient = false;
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        // A recorded conflict instead removes Open, without remounting the drawer.
+        const beforeConflict = [calls.length, tabs.length, probes.length];
         liveId = "303";
         expect(await activateSha(null)).toEqual([A.repoUrl]);
-        expect(await activateSha(null)).toEqual([]);
+        await expectCopyOnly(sha);
+        expect([calls.length, tabs.length, probes.length]).toEqual(
+          beforeConflict.map((n) => n + 1),
+        );
         await s.fixture({ kind: "retire", projectId, remoteId });
         await page.reload();
         await suppressToastPointerEvents(page);
         await activate(chat, mobile);
         await expectCopyOnly(sha);
         expect(tabs.every((t) => t.isClosed())).toBe(true);
-        expect(hits).toEqual([destination, destination, destination, destination]);
+        expect(hits).toEqual([destination, destination, destination, destination, destination]);
       } finally {
         await s.runtime.close();
       }

@@ -18,6 +18,13 @@ import {
 const URL_A = "https://github.com/acme/api/tree/fix/retry%2Bmetrics";
 const SIDEBAR: HistoricalBranchItem = { taskId: "task-a", artifactId: "artifact-a" };
 const EVENT: HistoricalBranchItem = { taskId: "task-a", eventId: "event-a" };
+const COMMIT = {
+  projectId: "p",
+  taskId: "a",
+  artifactId: "commit-a",
+  remoteId: "original",
+  sha: "a".repeat(40),
+};
 
 interface FakeTab extends ReservedTab {
   closed: boolean;
@@ -83,6 +90,7 @@ const hooks = vi.hoisted(() => ({
   layout: [] as (() => void)[],
   cleanups: new Map<number, () => void>(),
   viewerId: "viewer-a",
+  invalidate: vi.fn<() => Promise<undefined>>(),
   mutate: vi.fn<(input: object, opts: { signal: AbortSignal }) => Promise<string | null>>(),
   open: vi.fn<(url: string, target: string) => object | null>(),
   toast: { error: vi.fn() },
@@ -93,6 +101,7 @@ vi.mock("@/contexts/viewer", () => ({ useViewer: () => ({ id: hooks.viewerId }) 
 vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
+      task: { artifactSlice: { invalidate: hooks.invalidate } },
       client: {
         task: {
           resolveHistoricalBranchLink: { mutate: hooks.mutate },
@@ -491,6 +500,7 @@ describe("useHistoricalBranchOpen", () => {
     hooks.layout.length = 0;
     hooks.viewerId = "viewer-a";
     hooks.toast.error.mockReset();
+    hooks.invalidate.mockReset();
     hooks.mutate.mockReset();
     clicks = [];
     const node = () => ({
@@ -515,13 +525,7 @@ describe("useHistoricalBranchOpen", () => {
   it.each(["viewer", "pin", "sha", "withdrawn"])(
     "cancels a held SHA reply on a %s change",
     async (change) => {
-      const item = {
-        projectId: "p",
-        taskId: "a",
-        artifactId: "commit-a",
-        remoteId: "original",
-        sha: "a".repeat(40),
-      };
+      const item = COMMIT;
       commit(item).open?.();
       expect(hooks.mutate).toHaveBeenCalledExactlyOnceWith(item, {
         signal: expect.any(AbortSignal) as AbortSignal,
@@ -543,6 +547,37 @@ describe("useHistoricalBranchOpen", () => {
       expect(clicks).toEqual([]);
     },
   );
+
+  it("blocks a second reservation until a denied SHA's local eligibility refresh settles", async () => {
+    const refresh = deferred<undefined>();
+    const started = deferred<undefined>();
+    hooks.invalidate.mockImplementation(() => {
+      started.resolve(undefined);
+      return refresh.promise;
+    });
+    commit(COMMIT).open?.();
+    reply.resolve(null);
+    await started.promise;
+    expect(hooks.invalidate).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "a" });
+    expect(tab.closes).toBe(1);
+    expect(commit(COMMIT).pending).toBe(true);
+    commit(COMMIT).open?.();
+    expect(hooks.open).toHaveBeenCalledTimes(1);
+    refresh.resolve(undefined);
+    await refresh.promise;
+    expect(commit(COMMIT).pending).toBe(false);
+  });
+
+  it("ignores a denied SHA reply after the drawer changes commits", async () => {
+    commit(COMMIT).open?.();
+    reply.resolve(null);
+    commit({ ...COMMIT, sha: "b".repeat(40) });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tab.closes).toBe(1);
+    expect(hooks.invalidate).not.toHaveBeenCalled();
+    expect(hooks.toast.error).not.toHaveBeenCalled();
+  });
 
   it("renders text, with no open, for a row without an exact item", () => {
     expect(commit(null)).toEqual({ open: null, pending: false });
@@ -572,6 +607,7 @@ describe("useHistoricalBranchOpen", () => {
     await vi.waitFor(() => {
       expect(hooks.toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't verify this branch");
     });
+    expect(hooks.invalidate).not.toHaveBeenCalled();
     expect(tab.closes).toBe(1);
     expect(clicks).toEqual([]);
     hooks.mutate.mockReturnValue(new Promise(() => undefined));
