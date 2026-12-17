@@ -513,13 +513,13 @@ export async function saveRetiredOriginal(
   deleted: boolean,
 ) {
   const proof = semanticOriginal(i);
-  const group = deleted && !d.identityKey ? pendingGroup(i) : proof;
+  const group = d.identityKey ? proof : pendingGroup(i);
   if (!proof || !group) throw new RoutingRefusal("subject_changed");
   const key = {
     accountId: i.accountId,
     provider: i.provider,
     connectionKey: proof.repository,
-    // A pending withdrawal owns only its exact frozen group. An elected
+    // Before election, withdrawal and destination loss own only the frozen group. An elected
     // identity hold owns the repository occurrence across default changes.
     subjectKey: retiredKey(group),
   };

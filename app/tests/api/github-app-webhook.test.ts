@@ -3321,9 +3321,8 @@ describe("webhook delivery recovery", () => {
         createAppHookRedeliverer({ db, minter: github.minter }),
       ),
     ];
-    const failure = vi
-      .spyOn(github.minter, "listAppHookDeliveries")
-      .mockRejectedValue(new GithubAppApiError("getDelivery", 403));
+    const failure = vi.fn(() => new Response("{}", { status: 403 }));
+    github.setIntercept(({ path }) => (path === "/app/hook/deliveries" ? failure() : undefined));
     for (const id of ["blocked-redelivery-1", "blocked-redelivery-2"]) {
       const claim = await claimWebhookDelivery(
         db,

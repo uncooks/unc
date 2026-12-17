@@ -1976,6 +1976,24 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
+    it("retires only the unelected destination without a withdrawal", async () => {
+      const h = await identityFixture("github", { beforeArm: true });
+      await h.elect("c");
+      expect((await h.send(872, "create", h.c, undefined, "independent")).status).toBe(200);
+      expect((await deliveries()).map((d) => d.createProjectId).sort()).toEqual(["b", "c"]);
+      await detachHook("rb");
+      const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+        browserContext(),
+      );
+      expect(await remove.deleteForAccount({ accountId, id: "b" })).toEqual({ status: "deleted" });
+      await h.link();
+      await processPending(second.db);
+      await processPending();
+      expect(await first.query("select project_id from tasks"), await reportDeliveries()).toEqual([
+        { project_id: "c" },
+      ]);
+    });
+
     it.each(["author", "revision", "destination", "withdrawal worker first"] as const)(
       "limits pending withdrawal proof by %s",
       async (field) => {
@@ -8205,6 +8223,44 @@ describePostgres("remote webhook transport", () => {
         (await admin.remove({ accountId, projectId, remoteId, version })).retirement,
       ).toMatchObject({ kind: "settled" });
     }
+
+    it("drops the failed installation receipt blocker only on reconnect", async () => {
+      const a = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const github = createFakeGithubApp();
+      github.install(42, { login: "org", repos: [{ id: 100, fullName: "org/shared" }] });
+      github.setIntercept(({ path }) =>
+        path === "/app/installations/42" ? new Response("{}", { status: 503 }) : undefined,
+      );
+      const response = await handleGithubAppWebhook(
+        signed(
+          "https://unc.example/api/webhooks/github-app",
+          must(FAKE_GITHUB_APP_CREDENTIALS.webhookSecret, "App secret"),
+          "failed-inline",
+          "installation_repositories",
+          { installation: { id: 42 }, action: "added" },
+        ),
+        {
+          db: first.db,
+          github: github.deps,
+          loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
+        },
+      );
+      expect(response.status).toBe(500);
+      expect(await blockersFor(a)).toContain(
+        "Finish or reconcile pending delivery recovery before removal.",
+      );
+      github.setIntercept(null);
+      await syncInstallation(first.db, {
+        installationId: 42,
+        trigger: "bind",
+        bind: { accountId, userId },
+        github: github.deps,
+      });
+      expect((await receipt("failed-inline")).status).toBe("failed");
+      expect(await blockersFor(a)).toEqual([]);
+      await removeUnhooked(a);
+    });
 
     it("keeps native refresh and its unconsumed App change independent of both attachments", async () => {
       const ra = await remote("a", "ra", "shared");

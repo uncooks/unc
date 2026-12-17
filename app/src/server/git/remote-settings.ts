@@ -16,6 +16,7 @@ import {
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import type { Tx } from "@/server/task-state/tx";
 import { outstandingTaskWork } from "./backfill-evidence";
+import { liveRecoveryBinding } from "./forge-due-sql";
 import { pendingWork } from "./backfill-fence";
 import { matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
@@ -188,7 +189,7 @@ export function pendingScope(row: Remote, deletion = false) {
           and ${transportRoute(sql`(remote_retry->'forgeRouting')`)})
       )) or (scope='project' and project_id=${projectId}
         and (retry_repo_snapshot->>'forgeRepoId' is null or retry_repo_snapshot->>'forgeRepoId'=${forgeRepoId}))
-        or (scope='installation' and installation_id in (select external_id from installations)
+        or (scope='installation' and installation_id in (select external_id from installations) and ${liveRecoveryBinding()}
         )
     ),
     integration_inbox_deliveries as (

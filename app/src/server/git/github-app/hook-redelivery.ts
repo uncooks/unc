@@ -1,3 +1,4 @@
+import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { forgeDueAdmission } from "../forge-retry";
 import type { AppDb } from "@/server/db/client";
 import { externalFailureReport, type ExternalAdmission } from "@/server/external-failure";
@@ -39,6 +40,7 @@ export function createAppHookRedeliverer(
     const results = new Map<string, RedeliveryResult>();
     const pageAdmission: { gate: ExternalAdmission | null } = { gate: null };
     if (!rows.length) return results;
+    let reader = 0;
     const byGuid = new Map<string, WebhookRecoveryRow>(rows.map((row) => [row.deliveryId, row]));
     const matched = new Map<string, number>();
     const oldest = Math.min(...rows.map((row) => row.createdAt.getTime()));
@@ -46,14 +48,25 @@ export function createAppHookRedeliverer(
     try {
       let cursor: string | null = null;
       for (;;) {
-        const representative = rows[0];
-        if (!representative) break;
         const page = await minter.listAppHookDeliveries(
           cursor,
           signal,
           deps.db
             ? async (send) => {
-                pageAdmission.gate = await gateFor(representative, "getDelivery");
+                pageAdmission.gate = null;
+                // A webhook may take over one row while other receipts still need this page.
+                for (let candidate = rows[reader]; candidate; candidate = rows[++reader]) {
+                  try {
+                    pageAdmission.gate = await gateFor(candidate, "getDelivery");
+                    break;
+                  } catch (error) {
+                    if (
+                      !(error instanceof ExternalAdmissionSupersededError) ||
+                      error.reason !== "owner"
+                    )
+                      throw error;
+                  }
+                }
                 if (
                   !pageAdmission.gate ||
                   pageAdmission.gate.blocked ||
@@ -80,7 +93,7 @@ export function createAppHookRedeliverer(
         error: error instanceof Error ? error.name : "error",
       });
       for (const row of rows) {
-        const gate = pageAdmission.gate ?? (await gateFor(rows[0] ?? row, "getDelivery"));
+        const gate = pageAdmission.gate;
         results.set(
           row.id,
           gate && error instanceof Error
@@ -107,6 +120,7 @@ export function createAppHookRedeliverer(
           signal,
           deps.db
             ? async (send) => {
+                post.gate = null;
                 post.gate = await gateFor(row, "redeliver");
                 if (!post.gate || post.gate.blocked || post.gate.pendingUnblock)
                   throw new GitProviderError("Redelivery admission refused", 403, "forbidden");
@@ -125,7 +139,7 @@ export function createAppHookRedeliverer(
             : "requested",
         );
       } catch (error) {
-        const gate = post.gate ?? (await gateFor(row, "redeliver"));
+        const gate = post.gate;
         console.warn("[github-app] hook redelivery failed", {
           deliveryId: row.deliveryId,
           error: error instanceof Error ? error.name : "error",

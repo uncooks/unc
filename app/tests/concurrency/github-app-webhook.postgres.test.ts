@@ -2593,6 +2593,68 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     },
   );
 
+  it.each(["list", "post"])("isolates installation recovery takeover before %s", async (phase) => {
+    await bindSeed();
+    await keeper.query(
+      "insert into accounts(id,slug,created_at) values ('other','other',now()); insert into members(id,user_id,organization_id,role,created_at) values ('other-member','gh-user','other','owner',now())",
+    );
+    github.install(43, { login: "other", repos: [B] });
+    await syncInstallation(keeper.db, {
+      installationId: 43,
+      trigger: "bind",
+      bind: { accountId: "other", userId: "gh-user" },
+      github: github.deps,
+    });
+    const { createAppHookRedeliverer } = await import("@/server/git/github-app/hook-redelivery");
+    unregister.push(
+      registerWebhookRedeliverer(
+        "installation",
+        createAppHookRedeliverer({ db: first.db, minter: github.minter }),
+      ),
+    );
+    const original = signed({ installation: { id: 42 } });
+    for (const id of [42, 43]) {
+      const guid = "takeover-" + id;
+      await claimWebhookDelivery(keeper.db, {
+        ...incoming(guid, signed({ installation: { id } }).sha, "push"),
+        installationId: String(id),
+      });
+      github.hookDeliveries.push({
+        id,
+        guid,
+        deliveredAt: new Date().toISOString(),
+        event: "push",
+        action: "",
+        installationId: id,
+      });
+    }
+    await keeper.query(
+      "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now()-case when installation_id='42' then interval '2 seconds' else interval '1 second' end,retry_attempts=1,retry_first_failed_at=now()",
+    );
+    const [batch] = await claimWebhookRecoveries(first.db);
+    if (!batch) throw Error("missing batch");
+    expect(batch.rows.map((row) => row.installationId)).toEqual(["42", "43"]);
+    const takeover = () => deliver(third, original, { id: "takeover-42", event: "push" });
+    let lists = 0;
+    github.setIntercept(async ({ path }) => {
+      if (path === "/app/hook/deliveries" && ++lists === 1 && phase === "post")
+        expect((await takeover()).status).toBe(200);
+      return undefined;
+    });
+    if (phase === "list") expect((await takeover()).status).toBe(200);
+    await runWebhookRecoveryBatch(second.db, batch);
+    expect(lists).toBe(phase === "list" ? 1 : 2);
+    expect(github.redeliveries).toEqual([43]);
+    expect(
+      await keeper.query(
+        "select status,redelivery_requested_at is not null requested from webhook_deliveries order by installation_id",
+      ),
+    ).toEqual([
+      { status: "done", requested: false },
+      { status: "failed", requested: true },
+    ]);
+  });
+
   it("fences recovery and webhook claims against each other", async () => {
     await bindSeed();
     const redelivered: string[] = [];
