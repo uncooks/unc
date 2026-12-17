@@ -1,3 +1,4 @@
+import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isJsonObject, jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { GitWebhookBodyError, readGitWebhookBody } from "@/server/api/git-webhook-body";
@@ -8,12 +9,14 @@ import {
   finishWebhookDelivery,
   WebhookDeliveryConflictError,
   claimInTransaction,
+  completedWebhookReplay,
   failWebhookDeliveryStandalone,
   type IncomingWebhookDelivery,
 } from "../webhook-deliveries";
 import type { GithubAppCredentials } from "./config";
 import { loadGithubAppCredentials } from "./config";
 import {
+  failUnexpectedInlineDelivery,
   finishWithoutEffect,
   GITHUB_APP_LIFECYCLE_EVENTS,
   processInstallationDelivery,
@@ -156,7 +159,19 @@ export async function handleGithubAppWebhook(
       const admit = () =>
         deps.db.transaction(async (tx) => {
           const id = incoming.installationId;
-          const binding = id ? await lockIngressBinding(tx, id) : null;
+          let binding: InstallationBinding | null = null;
+          if (id) {
+            try {
+              binding = await lockIngressBinding(tx, id);
+            } catch (error) {
+              if (
+                error instanceof AccountDeletionStartedError &&
+                (await completedWebhookReplay(tx, incoming))
+              )
+                return { kind: "duplicate" as const, binding: null };
+              throw error;
+            }
+          }
           const result = await claimInTransaction(
             tx,
             incoming,
@@ -228,12 +243,16 @@ export async function handleGithubAppWebhook(
           event,
           error: error instanceof Error ? error.name : "error",
         });
-        await failWebhookDeliveryStandalone(
-          deps.db,
-          claim.receiptId,
-          claim.claimToken,
-          "unexpected_error",
-        );
+        if (inlineEvent && incoming.installationId) {
+          if (!(await failUnexpectedInlineDelivery(deps.db, incoming.installationId, claim)))
+            return reply(202, { status: "in_progress" });
+        } else
+          await failWebhookDeliveryStandalone(
+            deps.db,
+            claim.receiptId,
+            claim.claimToken,
+            "unexpected_error",
+          );
         span.setAttribute("github.outcome", "failed");
         return reply(500, { status: "failed" });
       }

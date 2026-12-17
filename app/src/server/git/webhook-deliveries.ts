@@ -76,6 +76,18 @@ function keyFilter(key: WebhookDeliveryKey) {
   );
 }
 
+/** Deletion denies admission, not recognition of an already committed delivery. */
+export async function completedWebhookReplay(tx: Tx, incoming: IncomingWebhookDelivery) {
+  const [stored] = await tx
+    .select({ event: webhookDeliveries.event, bodySha256: webhookDeliveries.bodySha256 })
+    .from(webhookDeliveries)
+    .where(and(keyFilter(incoming), eq(webhookDeliveries.status, "done")));
+  if (!stored) return false;
+  if (stored.event !== incoming.event || stored.bodySha256 !== incoming.bodySha256)
+    throw new WebhookDeliveryConflictError();
+  return true;
+}
+
 function logMismatch(
   incoming: IncomingWebhookDelivery,
   stored: { event: string; bodySha256: string },
@@ -201,6 +213,16 @@ export async function lockWebhookClaim(
   claimToken: string,
   live = false,
 ): Promise<boolean> {
+  const row = await lockClaimRow(tx, receiptId, claimToken);
+  if (live && row)
+    return (
+      (await tx.execute(sql`select 1 where clock_timestamp()<${row.until}::timestamptz`)).rows
+        .length > 0
+    );
+  return row !== undefined;
+}
+
+async function lockClaimRow(tx: Tx, receiptId: string, claimToken: string) {
   const [row] = await tx
     .select({ id: webhookDeliveries.id, until: webhookDeliveries.leaseUntil })
     .from(webhookDeliveries)
@@ -214,12 +236,12 @@ export async function lockWebhookClaim(
     )
     .limit(1)
     .for("update");
-  if (live && row)
-    return (
-      (await tx.execute(sql`select 1 where clock_timestamp()<${row.until}::timestamptz`)).rows
-        .length > 0
-    );
-  return row !== undefined;
+  return row;
+}
+
+/** Settlement clears the persisted deadline. */
+export async function lockedWebhookDeadline(tx: Tx, id: string, token: string) {
+  return (await lockClaimRow(tx, id, token))?.until ?? null;
 }
 
 /** Phase 2, inside the effect's transaction. */

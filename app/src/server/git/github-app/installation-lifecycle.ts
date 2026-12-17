@@ -1,3 +1,5 @@
+import { sql } from "drizzle-orm";
+import type { Tx } from "@/server/task-state/tx";
 import { lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { isRetryableDbError } from "@/server/db/error";
 import { withDbRetry } from "@/server/db/retry";
@@ -16,10 +18,12 @@ import {
   failWebhookDelivery,
   finishWebhookDelivery,
   lockWebhookClaim,
+  lockedWebhookDeadline,
   type WebhookClaim,
 } from "../webhook-deliveries";
 import {
   InstallationIssuerConflict,
+  LostInlineReceipt,
   lockInstallationEvidence,
   type InstallationFetchAuthority,
   InstallationSyncError,
@@ -44,12 +48,51 @@ export type DeliveryOutcome = "done" | "failed" | "lost_claim";
 
 type Claimed = Extract<WebhookClaim, { kind: "claimed" }>;
 
+async function checkDeadline(tx: Tx, deadline: Date | null) {
+  if (
+    !deadline ||
+    !(await tx.execute(sql`select 1 where clock_timestamp()<${deadline}::timestamptz`)).rows.length
+  )
+    throw new LostInlineReceipt();
+}
+
+export async function failUnexpectedInlineDelivery(db: AppDb, id: string, claim: Claimed) {
+  const { binding, receiptId, claimToken } = claim;
+  if (binding === undefined) return false;
+  try {
+    return await db.transaction(async (tx) => {
+      if (!(await lockCurrentBinding(tx, id, binding))) return false;
+      const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
+      await checkDeadline(tx, deadline);
+      const failed = await failWebhookDelivery(tx, receiptId, claimToken, {
+        code: "unexpected_error",
+      });
+      await checkDeadline(tx, deadline);
+      return failed;
+    });
+  } catch (error) {
+    if (error instanceof LostInlineReceipt) return false;
+    throw error;
+  }
+}
+
+export async function processInstallationDelivery(
+  ...args: Parameters<typeof runInstallationDelivery>
+): Promise<DeliveryOutcome> {
+  try {
+    return await runInstallationDelivery(...args);
+  } catch (error) {
+    if (error instanceof LostInlineReceipt) return "lost_claim";
+    throw error;
+  }
+}
+
 /**
  * Installation-scope delivery after its claim bumped the pending generation.
  * Lifecycle event headers run `syncInstallation` inline; only the
  * installation id is taken from the payload.
  */
-export async function processInstallationDelivery(
+async function runInstallationDelivery(
   db: AppDb,
   input: {
     claim: Claimed;
@@ -65,12 +108,17 @@ export async function processInstallationDelivery(
     return finishWithoutEffect(db, receiptId, claimToken);
   }
   if (input.claim.binding === undefined) throw new Error("Missing installation binding");
+  let completedDeadline: Date | null = null;
   const done: SyncReceiptHooks = {
     binding: input.claim.binding,
     receiptId,
     lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken, true),
     complete: async (tx) => {
-      await finishWebhookDelivery(tx, receiptId, claimToken);
+      const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
+      await checkDeadline(tx, deadline);
+      if (!(await finishWebhookDelivery(tx, receiptId, claimToken))) throw new LostInlineReceipt();
+      await checkDeadline(tx, deadline);
+      completedDeadline = deadline;
     },
   };
   let authority: InstallationFetchAuthority | undefined;
@@ -116,9 +164,14 @@ export async function processInstallationDelivery(
           db.transaction(async (tx) => {
             if (!(await lockInstallationEvidence(tx, input.installationId, selected))) return;
             await lockInstallationReconcile(tx, String(input.installationId));
+            await checkDeadline(tx, completedDeadline);
             for (const success of successes) await clearExternalFailureCause(tx, success);
+            await checkDeadline(tx, completedDeadline);
           }),
-        );
+        ).catch((error: unknown) => {
+          // Coverage and receipt already committed. Leave the observed cause for a live retry.
+          if (!(error instanceof LostInlineReceipt)) throw error;
+        });
     }
     return outcome?.kind === "lost_claim" ? "lost_claim" : "done";
   } catch (error) {
@@ -139,18 +192,23 @@ export async function processInstallationDelivery(
           lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken, true),
           complete: async (tx, current) => {
             const reason = authority && !current ? "conflict" : error.reason;
-            await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${reason}` });
-            if (!current) return;
-            for (const success of successfulReads)
-              if (success.observedFailure) await clearExternalFailureCause(tx, success);
-            if (failureReport)
-              await recordExternalFailure(tx, failureReport, {
-                firstFailedAt: failureReport.admission.firstFailedAt,
-                owner: {
-                  workKind: "github_app_installation_reconciles",
-                  workId: String(input.installationId),
-                },
-              });
+            const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
+            await checkDeadline(tx, deadline);
+            if (!(await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${reason}` })))
+              throw new LostInlineReceipt();
+            if (current) {
+              for (const success of successfulReads)
+                if (success.observedFailure) await clearExternalFailureCause(tx, success);
+              if (failureReport)
+                await recordExternalFailure(tx, failureReport, {
+                  firstFailedAt: failureReport.admission.firstFailedAt,
+                  owner: {
+                    workKind: "github_app_installation_reconciles",
+                    workId: String(input.installationId),
+                  },
+                });
+            }
+            await checkDeadline(tx, deadline);
           },
         },
       }),

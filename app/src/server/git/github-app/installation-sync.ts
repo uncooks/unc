@@ -545,6 +545,8 @@ function sameCoverage(
   );
 }
 
+export class LostInlineReceipt extends Error {}
+
 async function settleInstallationObservations(
   db: AppDb,
   input: SyncInstallationInput,
@@ -577,7 +579,19 @@ async function settleInstallationObservations(
     )
       return;
     await input.observer?.before(tx);
-    await recordRepositoryObservationsInTransaction(tx, binding.accountId, observations);
+    const receipt = input.receipt;
+    const assertFresh = receipt
+      ? async () => {
+          if (!(await receipt.lock(tx))) throw new LostInlineReceipt();
+        }
+      : undefined;
+    await recordRepositoryObservationsInTransaction(
+      tx,
+      binding.accountId,
+      observations,
+      assertFresh,
+    );
+    await assertFresh?.();
     return true;
   });
   if (input.observer && !committed) throw new InstallationSyncError("conflict");
@@ -848,6 +862,7 @@ async function commitFetched(
             repositoryObservationCandidatesSql(row.accountId, observations),
           )
         : await lockInstallationReconcile(tx, String(input.installationId));
+    if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
     if (
       input.jobToken &&
       !(await lockLiveInstallationClaim(tx, String(input.installationId), input.jobToken))
@@ -1108,6 +1123,10 @@ export async function recordInstallationSyncFailure(
       (input.expect && !isExpectedRow(locked, input.expect))
     ) {
       return { lostClaim: true, integrationId: null };
+    }
+    if (input.receipt) {
+      await lockInstallationReconcile(tx, String(input.installationId));
+      if (!(await input.receipt.lock(tx))) return { lostClaim: true, integrationId: null };
     }
     // Issuer rotation alone leaves the original installation eligible to retry.
     if (admission === "refused") {

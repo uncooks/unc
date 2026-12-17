@@ -796,6 +796,108 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       },
     );
   });
+  async function inlineClock() {
+    await keeper.query(`create schema inline_clock;
+      create sequence inline_clock.offset_ms;
+      create function inline_clock.clock_timestamp() returns timestamptz language sql as
+        $$ select pg_catalog.clock_timestamp()+last_value*interval '1 millisecond' from inline_clock.offset_ms $$`);
+    await first.query("set search_path to inline_clock, public, pg_catalog");
+    return async () => {
+      await keeper.query("select setval('inline_clock.offset_ms', $1)", [
+        WEBHOOK_CLAIM_LEASE_MS + 1000,
+      ]);
+    };
+  }
+
+  it.each(["success", "failure", "partial"])(
+    "expires signed inline %s during the final owner wait without takeover",
+    async (mode) => {
+      const remote = mode === "partial" ? await pinAppRoute() : null;
+      await bindSeed();
+      const expire = await inlineClock();
+      if (mode === "partial") {
+        github.install(42, { repos: [{ ...A, id: 21 }, B] });
+        github.setPageSize(1);
+        github.setIntercept(({ path, search }) =>
+          path === "/installation/repositories" && search.get("page") === "2"
+            ? new Response("{}", { status: 503 })
+            : undefined,
+        );
+      } else if (mode === "failure")
+        github.setIntercept(({ path }) =>
+          path === lookup ? new Response("{}", { status: 503 }) : undefined,
+        );
+      else github.install(42, { repos: [C] });
+      const message = lifecycle("added"),
+        headers = { id: "inline-expiry", event: "installation" };
+      const before = await installationRow(),
+        causes = await mandatoryCauses();
+      const receipt = () =>
+        keeper.query("select * from webhook_deliveries where delivery_id='inline-expiry'");
+      const demand = () => keeper.query("select * from github_app_installation_reconciles");
+      await second.query("begin");
+      const running = deliver(
+        first,
+        message,
+        headers,
+        {
+          afterSnapshot: async () => {
+            await second.query(
+              mode === "partial"
+                ? "select id from project_git_remotes for update"
+                : "select installation_id from github_app_installation_reconciles for update",
+            );
+          },
+        },
+        true,
+      );
+      let admitted, pending;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+        admitted = await receipt();
+        pending = await demand();
+        await expire();
+      } finally {
+        await second.query("rollback");
+      }
+      expect((await running).status).toBe(202);
+      expect(await receipt()).toEqual(admitted);
+      expect(await demand()).toEqual(pending);
+      expect(await installationRow()).toEqual(before);
+      expect(await mandatoryCauses()).toEqual(causes);
+      if (remote) expect((await remote())?.repositoryConflictRevision).toBeNull();
+      await first.query("reset search_path");
+      await keeper.query(
+        "update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='inline-expiry'",
+      );
+      github.setIntercept(() => undefined);
+      expect((await deliver(first, message, headers, undefined, true)).status).toBe(200);
+      expect(await receipt()).toMatchObject([{ status: "done" }]);
+    },
+  );
+
+  it("keeps an observed failure when inline success clearance waits past the receipt deadline", async () => {
+    await storedInstallation();
+    await seedLookupFailure();
+    const before = await mandatoryCauses();
+    const expire = await inlineClock();
+    const publication = gateBeforeCommit(first, [], "kind");
+    const attempt = inline("late-clear", publication.db);
+    try {
+      await publication.entered;
+      await second.query("begin");
+      await second.query("select id from external_failure_causes for update");
+      publication.release();
+      expect(await env.waitUntilBlocked(first, { operation: attempt })).toContain(second.pid);
+      await expire();
+    } finally {
+      publication.release();
+      await second.query("rollback");
+    }
+    expect(await attempt).toBe("done");
+    expect(await mandatoryCauses()).toEqual(before);
+  });
+
   async function pinAppRoute() {
     const owner = { accountId: "gh-account", projectId: "gh-remote-project" };
     await db(keeper)

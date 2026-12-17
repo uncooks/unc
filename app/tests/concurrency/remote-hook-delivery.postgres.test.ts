@@ -5724,6 +5724,14 @@ describePostgres("remote webhook transport", () => {
               access: { mode: "selected_projects", projectIds },
             });
           };
+          const replay = comment(81, 811, "@unc b implement duplicate");
+          if (provider === "github") {
+            for (const id of ["accepted", "unfinished"])
+              expect((await signedNative(id, replay)).status).toBe(200);
+            await first.query(
+              "update webhook_deliveries set status='failed' where delivery_id='unfinished'",
+            );
+          }
           await change(["b"]);
           await detachHook("ra");
           await detachHook("rb");
@@ -5735,6 +5743,23 @@ describePostgres("remote webhook transport", () => {
             browserContext(),
           );
           expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
+          if (provider === "github") {
+            const state = async () =>
+              Promise.all([
+                first.query("select * from webhook_deliveries order by id"),
+                first.query("select * from github_app_installation_reconciles"),
+                deliveries(),
+              ]);
+            const before = await state();
+            const duplicate = await signedNative("accepted", replay);
+            expect(duplicate.status).toBe(200);
+            expect(await duplicate.json()).toEqual({ status: "duplicate" });
+            expect((await signedNative("accepted", replay, 42, "installation")).status).toBe(409);
+            expect((await signedNative("accepted", comment(81, 811, "changed"))).status).toBe(409);
+            for (const id of ["new", "unfinished"])
+              expect((await signedNative(id, replay)).status).toBe(500);
+            expect(await state()).toEqual(before);
+          }
           await expect(change(["a", "b"])).rejects.toThrow();
           const restart = createRemoteAutomation(second.db);
           await first.query(
