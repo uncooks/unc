@@ -2416,7 +2416,17 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
-  it.each(["parent", "child", "covered", "exhausted"] as const)(
+  const pairLegacyFallbacks = sql.raw(
+    readFileSync(
+      new URL(
+        "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+
+  it.each(["parent", "child", "covered", "exhausted", "rearmed"] as const)(
     "migrates a parked legacy chain and releases both anchors (%s first)",
     async (mode) => {
       const f = await fixture();
@@ -2425,10 +2435,12 @@ describePostgres("core DM decision protocol", () => {
         const { root, second } = await readyGroup(f);
         const state = root.decisionState;
         if (!state) throw new Error("Missing state");
+        const covered = mode === "covered" || mode === "rearmed";
         const missing = randomUUID();
         const retry = {
           decisionRetryAttempts: 2,
-          decisionRetryGaveUpAt: mode === "exhausted" ? new Date(Date.now() - 1000) : null,
+          decisionRetryGaveUpAt:
+            mode === "exhausted" || mode === "rearmed" ? new Date(Date.now() - 1000) : null,
           decisionRetryLastError: "decision_deferred",
           decisionRetryNotBefore: new Date(Date.now() - 10000),
           decisionRetryFirstFailedAt: new Date(Date.now() - 20000),
@@ -2451,7 +2463,7 @@ describePostgres("core DM decision protocol", () => {
                 drainedThrough: 1,
                 runtimeThrough: 1,
                 fallbackThrough: 1,
-                nextSequence: mode === "covered" ? 11 : 12,
+                nextSequence: covered ? 11 : 12,
                 fallbackRootId: second.id,
               },
             })
@@ -2477,24 +2489,15 @@ describePostgres("core DM decision protocol", () => {
             })
             .where(eq(d.id, second.id));
         });
-        const migrate = sql.raw(
-          readFileSync(
-            new URL(
-              "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
-              import.meta.url,
-            ),
-            "utf8",
-          ),
-        );
         await expect(
           left.db.transaction(async (tx) => {
-            await tx.execute(migrate);
+            await tx.execute(pairLegacyFallbacks);
             throw new Error("abort pairing");
           }),
         ).rejects.toThrow("abort pairing");
         expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
-        await left.db.execute(migrate);
-        await left.db.execute(migrate);
+        await left.db.execute(pairLegacyFallbacks);
+        await left.db.execute(pairLegacyFallbacks);
         await left.end();
         left = await env.session("legacy-cleanup");
         f.restartIngress();
@@ -2531,24 +2534,49 @@ describePostgres("core DM decision protocol", () => {
           await remove(root.id);
           expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
         }
-        const claims = await poll();
-        if (mode === "exhausted") expect(claims).toHaveLength(0);
-        else expect(claims.map((r) => r.id)).toContain(second.id);
-        expect(await row(second.id)).toMatchObject({
-          ...retry,
-          decisionDueAt: null,
-          decisionClaimToken: null,
-          decisionState: { missingFallback: missing, failure: "legacy_failure" },
-        });
+        if (mode === "rearmed") {
+          await seed.db
+            .update(d)
+            .set({
+              status: "pending",
+              decision: null,
+              settledAt: null,
+              inputRearmedAt: new Date(),
+              dueAt: new Date(),
+            })
+            .where(eq(d.id, second.id));
+          expect((await poll()).map((r) => r.id)).toContain(root.id);
+          expect(await row(second.id)).toMatchObject({
+            status: "settled",
+            decision: "refused",
+            reason: "decision_retry_exhausted",
+            inputRearmedAt: null,
+            decisionReserved: false,
+            decisionDueAt: null,
+            decisionState: { missingFallback: missing, drainedThrough: 2, fallbackThrough: 10 },
+          });
+          expect(await row(root.id)).toMatchObject({
+            decisionState: { fallbackThrough: 10 },
+            decisionDueAt: null,
+          });
+        } else {
+          const claims = await poll();
+          if (mode === "exhausted") expect(claims).toHaveLength(0);
+          else expect(claims.map((r) => r.id)).toContain(second.id);
+          expect(await row(second.id)).toMatchObject({
+            ...retry,
+            decisionDueAt: null,
+            decisionClaimToken: null,
+            decisionState: { missingFallback: missing, failure: "legacy_failure" },
+          });
+        }
         expect(await poll()).toHaveLength(0);
         await remove(second.id);
         if (mode !== "parent") {
           await poll();
           const parent = await row(root.id);
           expect(parent.decisionState?.fallbackThrough).toBe(10);
-          expect(parent.decisionState?.missingFallback).toBe(
-            mode === "covered" ? undefined : missing,
-          );
+          expect(parent.decisionState?.missingFallback).toBe(covered ? undefined : missing);
           expect(parent.decisionDueAt).toBeNull();
           await remove(root.id);
         }
@@ -2558,6 +2586,77 @@ describePostgres("core DM decision protocol", () => {
       }
     },
   );
+
+  it("keeps a fresh chooser reserved while exhausting the oldest of two legacy rearms", async () => {
+    const f = await fixture(true, { preStart: true });
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, root } = await readyGroup(f);
+      await f.press(left.db, await f.token("existing"));
+      await f.outboxPass();
+      await processDecisionGroup(left.db, root.id);
+      const old = await row(first.id);
+      const taskId = old.taskId;
+      if (!old.decisionState || !taskId) throw new Error("Missing activated group");
+      expect(old.decisionReserved).toBe(false);
+      const missing = randomUUID();
+      await seed.db
+        .update(d)
+        .set({
+          decisionRetryAttempts: 2,
+          decisionRetryGaveUpAt: new Date(),
+          decisionDueAt: null,
+          decisionState: {
+            ...old.decisionState,
+            phase: "failed",
+            nextSequence: 12,
+            fallbackRootId: missing,
+            fallbackThrough: 10,
+          },
+        })
+        .where(eq(d.id, first.id));
+      await left.db.execute(pairLegacyFallbacks);
+      expect((await row(first.id)).decisionState?.missingFallback).toBe(missing);
+      await f.expireBurst();
+      const fresh = await f.send("New chooser after the old holder expires");
+      expect(await f.root()).toMatchObject({ id: fresh.id, decisionKey: old.decisionKey });
+      const { rearmIntegrationInputsOnTerminal } =
+        await import("@/server/integrations/routing/claim-lifecycle");
+      await left.db.transaction(async (tx) => {
+        await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+        await rearmIntegrationInputsOnTerminal(tx, taskId);
+      });
+      for (const id of [first.id, second.id]) expect((await row(id)).inputRearmedAt).not.toBeNull();
+      const claims = await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db));
+      expect(claims.map((r) => r.id)).toContain(first.id);
+      expect(await row(first.id)).toMatchObject({
+        status: "settled",
+        decision: "refused",
+        reason: "decision_retry_exhausted",
+        inputRearmedAt: null,
+        decisionReserved: false,
+        decisionRetryGaveUpAt: null,
+        decisionState: { missingFallback: missing, fallbackThrough: 10 },
+      });
+      expect((await row(first.id)).decisionDueAt).not.toBeNull();
+      expect(await row(second.id)).toMatchObject({
+        status: "pending",
+        taskId,
+        decisionGroupId: first.id,
+      });
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      expect(await f.root()).toMatchObject({ id: fresh.id, decisionState: { phase: "awaiting" } });
+      await processIntegrationDelivery(left.db, second.id);
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "followup",
+        taskId,
+      });
+      expect((await f.root()).id).toBe(fresh.id);
+    } finally {
+      f.dispose();
+    }
+  });
 
   async function replacementClock(cutoff: Date) {
     await left.query(`

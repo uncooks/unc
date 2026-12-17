@@ -163,7 +163,8 @@ export async function failDecisionGroup(
       .set({
         status: "settled",
         settledAt: live.settledAt ?? dbNow(),
-        decisionReserved: remaining,
+        // Reopened positions need disposition, not a new intake reservation.
+        decisionReserved: live.decisionReserved && remaining,
         ...(exhausted || !remaining ? finishedDecisionGroupDemand : {}),
         ...(remaining || runtime.more || drained.more ? { decisionDueAt: dbNow() } : {}),
         decisionState: {
@@ -171,7 +172,8 @@ export async function failDecisionGroup(
           phase: "failed",
           failure: reason,
           drainedThrough: through,
-          fallbackThrough: through,
+          // Transferred positions need not be present in the local drained prefix.
+          fallbackThrough: Math.max(live.decisionState.fallbackThrough, through),
           runtimeThrough: runtime.through,
         },
         routingTrace: [...live.routingTrace.slice(-63), { step: "decision_activation", reason }],
