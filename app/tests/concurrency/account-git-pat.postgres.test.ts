@@ -3607,6 +3607,129 @@ describePostgres("account Git PAT authority races", () => {
       .where(eq(projects.id, f.projectId));
   }
 
+  async function retainPipeline(f: Fixture, id: number) {
+    await f.db
+      .update(artifacts)
+      .set({ refData: { ...(await f.pr()), ciRun: { pipelineId: id, jobs: {} } } })
+      .where(eq(artifacts.id, f.artifactId));
+  }
+
+  it("pinned CI advances a migrated pipeline clock on signed same-MR successor proof", async () => {
+    const f = await pinnedFixture("gitlab");
+    const a = await parkArtifactReview(f);
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    const { recoverMachineFacts } =
+      await import("@/server/integrations/forge/staged-repository-facts");
+    const { receiveRemoteWebhook } = await import("@/server/git/remote-webhook-receiver");
+    const { remoteHookDelivery } = await import("@/server/git/remote-hook-delivery");
+    const { createForgeRemoteIngress } = await import("@/server/integrations/forge/remote-ingress");
+    const { encryptAppSecret } = await import("@/server/app-secrets");
+    const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/webhook-setup");
+    const { createHmac } = await import("node:crypto");
+    f.hooks.mergeable = true;
+    const poll = await armFixtureRequest(f);
+    expect(await pollRequest(reader.db, poll)).toBe(true);
+    f.replies.push(pipeline(14));
+    await f.run();
+    expect(await a.ready()).toBe(true);
+    await retainPipeline(f, 15);
+    const { db, projectId, remoteId } = f;
+    const { anchor } = await requireRemoteSelection(db, { projectId, accountId, remoteId });
+    if (!anchor.slot) throw Error("missing reader slot");
+    const key = Buffer.alloc(32, 9);
+    const url = "https://unc.example/api/webhooks/" + projectId + "/" + remoteId;
+    await db
+      .update(projectGitRemotes)
+      .set({
+        webhookId: "1",
+        webhookInstalledGeneration: randomUUID(),
+        webhookCallbackUrl: url,
+        webhookSecret: encryptAppSecret(
+          { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
+          "whsec_" + key.toString("base64"),
+        ),
+        webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: f.baseline.integrationId,
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId: f.baseline.integrationId,
+          accessRevision: anchor.accessRevision,
+          lifecycleRevision: anchor.lifecycleRevision,
+          slot: anchor.slot,
+        },
+      })
+      .where(eq(projectGitRemotes.id, remoteId));
+    const view = await watchCi(f);
+    const body = JSON.stringify({
+      project_id: 41,
+      project: { id: 41, web_url: GITLAB_REPO },
+      object_kind: "pipeline",
+      merge_request: { iid: 7, id: 501, target_project_id: 41 },
+      object_attributes: {
+        id: 15,
+        source: "merge_request_event",
+        status: "failed",
+        sha,
+        ref: "b1",
+      },
+    });
+    const stamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac("sha256", key)
+      .update("pipeline." + stamp + "." + body)
+      .digest("base64");
+    const send = () =>
+      receiveRemoteWebhook(
+        new Request(url, {
+          method: "POST",
+          body,
+          headers: {
+            "x-gitlab-event": "Pipeline Hook",
+            "webhook-id": "pipeline",
+            "webhook-timestamp": stamp,
+            "webhook-signature": "v1," + signature,
+          },
+        }),
+        { kind: "remote", projectId, remoteId },
+        {
+          db,
+          delivery: remoteHookDelivery,
+          consumer: createForgeRemoteIngress({
+            stageVerified: (_, d) => Promise.resolve(d.binding),
+          }),
+          upgrade: () => {
+            throw Error("unexpected upgrade");
+          },
+        },
+      );
+    expect((await send()).status).toBe(200);
+    await recoverMachineFacts(db);
+    expect(await pollRequest(reader.db, poll)).toBe(true);
+    expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+    expect(await a.ready()).toBe(false);
+    f.replies.push(pipeline(16));
+    const result = await f.run();
+    expect(result.terminalDemand).toBe(false);
+    expect(result.prWitnesses).toMatchObject([
+      { prNumber: 7, coveredMrId: "501", pipelineId: "16", status: "passed" },
+    ]);
+    expect(await f.pr()).toMatchObject({ ciRun: { pipelineId: 16 } });
+    expect(await a.ready()).toBe(true);
+    expect(view.frames.at(-1)).toMatchObject({
+      toVersion: (await view.fresh())?.version,
+      entity: { reviewChecksPending: false },
+    });
+    expect((await send()).status).toBe(200);
+    await recoverMachineFacts(db);
+    expect((await f.read()).demandRevision).toBe(result.demandRevision);
+    await tickReview(db, f.taskId, clock);
+    expect(
+      await writer.query("select id from user_notifications where subject_ref=$1", [
+        "review:" + f.taskId,
+      ]),
+    ).toHaveLength(1);
+  });
+
   it.each(["failure", "success", "skipped", "no-proof", "common-head"] as const)(
     "pinned CI holds exact review through signed pipeline replacement: %s",
     async (mode) => {
@@ -3629,6 +3752,7 @@ describePostgres("account Git PAT authority races", () => {
       await b.run();
       expect(await attempt.ready()).toBe(true);
       expect(await ready()).toBe(true);
+      if (mode === "no-proof" || mode === "common-head") await retainPipeline(a, 15);
       const view = await watchCi(a);
       await exactRefresh(a, "15", { terminalMrPipeline: mode !== "no-proof" });
       expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
@@ -6021,6 +6145,7 @@ describePostgres("account Git PAT authority races", () => {
       job,
       taskId,
       projectId,
+      remoteId: b.id,
       id,
       revise: (id: string) => publishAutomation(id),
       async activate(branch?: string) {

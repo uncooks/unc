@@ -186,6 +186,17 @@ export function normalizeForgeCoreFact(
   );
 }
 
+/** Signed routing evidence stays outside the hashed occurrence for replay compatibility.
+ * A pipeline may run in a fork: its project does not identify the MR's target. */
+export function gitlabCiRequest(event: string, raw: JsonObject) {
+  if (!["Pipeline Hook", "Job Hook", "Build Hook"].includes(event)) return undefined;
+  const pipeline =
+    event === "Pipeline Hook" && object(raw.object_attributes).source === "merge_request_event";
+  if (raw.merge_request == null && !pipeline) return undefined;
+  const mr = object(raw.merge_request);
+  return { requestId: id(mr.id), targetProjectId: id(mr.target_project_id), pipeline };
+}
+
 /** Source verification owns repository identity; staged facts carry no automation credential. */
 export function normalizeCredentiallessForgeFacts(
   event: string,

@@ -483,6 +483,25 @@ export async function settlePinnedCi(
     row.provider === "gitlab" && row.terminalDemand
       ? (row.prWitnesses.find((w) => w.prNumber === 0)?.terminalHints ?? [{ id: null }])
       : [];
+  // A signed MR pipeline can advance the artifact clock before any provider read.
+  // Both the progress fence and the terminal obligation require the same lane.
+  function provesMrPipeline(
+    s: NonNullable<typeof candidates>[number],
+    hint: (typeof hints)[number],
+  ) {
+    const { id, mr, mrPipelineRequestId } = hint;
+    const current = s.exact.mrPipelineId;
+    return (
+      !!s.terminal &&
+      !!id &&
+      mr === s.mr &&
+      !!mrPipelineRequestId &&
+      s.witness.coveredMrId === mrPipelineRequestId &&
+      !!current &&
+      !s.exact.commonPipelineIds?.includes(current) &&
+      (current === id || (Number.isSafeInteger(Number(id)) && Number(current) > Number(id)))
+    );
+  }
   function holds(current: Claim["owners"]) {
     const held = new Set<number>();
     if (read.status !== "ok") return held;
@@ -508,14 +527,19 @@ export async function settlePinnedCi(
           commonProgress(a, sample) === undefined &&
           sample.mrPipelineId !== String(observed)
         ) {
-          // A newer MR clock can supersede only an exact prior MR witness.
+          const scope = candidates?.find(
+            (s) => s.mr === mr && s.witness.coveredMrId === a.refData.providerId,
+          );
+          const signed =
+            scope && hints.some((h) => h.id === String(observed) && provesMrPipeline(scope, h));
           const prior = row.prWitnesses.find(
             (w) => w.prNumber === mr && w.coveredMrId === a.refData.providerId,
           );
           if (
             !sample.mrPipelineId ||
             Number(sample.mrPipelineId) <= observed ||
-            (prior?.pipelineId !== String(observed) &&
+            (!signed &&
+              prior?.pipelineId !== String(observed) &&
               prior?.retainedMrPipelineId !== String(observed))
           )
             held.add(mr);
@@ -544,7 +568,8 @@ export async function settlePinnedCi(
   }
   function resolveScopes(current: Claim["owners"]) {
     const held = holds(current);
-    const remaining = hints.filter(({ id, mr, mrPipelineRequestId }) => {
+    const remaining = hints.filter((hint) => {
+      const { id, mr, mrPipelineRequestId } = hint;
       if (mr && displaced?.has(mr)) return false;
       const affected = candidates?.filter((s) => !held.has(s.mr) && (!mr || s.mr === mr));
       if (!affected?.length || read.status !== "ok") return true;
@@ -552,19 +577,7 @@ export async function settlePinnedCi(
       if (!id) return !terminal || !!held.size || !!displaced?.size;
       return !affected.some((s) => {
         const inventory = s.exact;
-        // The signed MR pipeline may already have been replaced before the first
-        // read. Only a terminal, provider-bound successor on that same lane counts.
-        if (mrPipelineRequestId) {
-          const current = inventory.mrPipelineId;
-          return (
-            !!s.terminal &&
-            mr === s.mr &&
-            s.witness.coveredMrId === mrPipelineRequestId &&
-            !!current &&
-            !inventory.commonPipelineIds?.includes(current) &&
-            (current === id || (Number.isSafeInteger(Number(id)) && Number(current) > Number(id)))
-          );
-        }
+        if (mrPipelineRequestId) return provesMrPipeline(s, hint);
         if (inventory.excludedTagPipelineIds?.includes(id)) return true;
         if (!s.terminal) return false;
         if (s.sample.items.some((i) => i.pipelineId === id)) return true;

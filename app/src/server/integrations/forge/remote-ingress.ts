@@ -36,7 +36,7 @@ import {
   forgeRepositorySchema,
   type ForgeRemoteAuthority,
 } from "./contracts";
-import { normalizeCredentiallessForgeFacts } from "./core-facts";
+import { gitlabCiRequest, normalizeCredentiallessForgeFacts } from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
 import { forgeObservedRepository, id, object } from "./normalize";
@@ -542,10 +542,8 @@ async function stageFacts(
         reservation: reservation && {
           ...reservation,
           pipelineId,
-          mrPipeline:
-            target.provider === "gitlab" &&
-            input.event === "Pipeline Hook" &&
-            object(input.payload.object_attributes).source === "merge_request_event",
+          gitlabMr:
+            target.provider === "gitlab" ? gitlabCiRequest(input.event, input.payload) : undefined,
         },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"

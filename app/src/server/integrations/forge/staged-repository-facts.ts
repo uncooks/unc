@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
@@ -49,6 +50,13 @@ const provenance = z.discriminatedUnion("kind", [
   }),
 ]);
 
+const gitlabMrSchema = z.strictObject({
+  requestId: z.string(),
+  targetProjectId: z.string(),
+  pipeline: z.boolean(),
+});
+type GitlabMr = z.infer<typeof gitlabMrSchema>;
+
 const frozenSchema = z.strictObject({
   version: z.literal(1),
   target: remoteHookTargetSchema,
@@ -61,7 +69,9 @@ const frozenSchema = z.strictObject({
       state: z.enum(["reserved", "admitted", "discarded"]),
       copies: z.array(z.uuid()),
       terminalPipelineId: z.string().optional(),
+      // A source flag alone carries no target identity.
       terminalMrPipeline: z.literal(true).optional(),
+      gitlabMr: gitlabMrSchema.optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -106,7 +116,7 @@ interface RepositoryFactInput {
   signedGitlabId?: string;
   reservation?: {
     pipelineId?: string;
-    mrPipeline?: boolean;
+    gitlabMr?: GitlabMr;
     binding: string;
     phase: "reserve" | "consume";
   };
@@ -238,11 +248,12 @@ export async function stageForgeRepositoryFact(
       )
         throw Error("Unproved machine occurrence");
       if (m.state === "admitted" || first.completion) return "duplicate";
+      if (m.gitlabMr && !isDeepStrictEqual(m.gitlabMr, reservation.gitlabMr))
+        throw Error("Signed MR evidence changed");
       if (phase === "consume") {
         m.state = "admitted";
         if (payload.ci?.terminal && reservation.pipelineId) {
           m.terminalPipelineId = reservation.pipelineId;
-          if (reservation.mrPipeline && payload.ci.mergeRequestIid) m.terminalMrPipeline = true;
         }
       } else {
         m.state = "reserved";
@@ -258,7 +269,14 @@ export async function stageForgeRepositoryFact(
     frozen.machine = {
       state: "reserved",
       copies: [binding],
-      recipients: await freezeRecipients(tx, target, payload, reservation.pipelineId),
+      gitlabMr: reservation.gitlabMr,
+      recipients: await freezeRecipients(
+        tx,
+        target,
+        payload,
+        reservation.pipelineId,
+        reservation.gitlabMr,
+      ),
     };
   }
   const [inserted] = await tx
@@ -456,11 +474,30 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
     .where(and(ownership(ref), pending()));
 }
 
+function matchesGitlabRequest(
+  request: { number: number; requestId: string },
+  iid: number | undefined,
+  proof: GitlabMr | undefined,
+  repositoryId: string,
+  corroborated: boolean,
+) {
+  if (iid && iid !== request.number) return false;
+  if (proof?.targetProjectId && proof.targetProjectId !== repositoryId) return false;
+  if (proof?.requestId && proof.requestId !== request.requestId) return false;
+  return (
+    corroborated ||
+    (iid === request.number &&
+      proof?.targetProjectId === repositoryId &&
+      proof.requestId === request.requestId)
+  );
+}
+
 async function freezeRecipients(
   tx: Tx,
   target: RemoteHookTarget,
   payload: import("./contracts").ForgeCoreStatePayload,
   pipelineId?: string,
+  gitlabMr?: GitlabMr,
 ) {
   const recipients: NonNullable<FrozenFact["machine"]>["recipients"] = [];
   const ci = payload.ci;
@@ -532,10 +569,32 @@ async function freezeRecipients(
         structuralOnly: true,
       });
       if (!owner || owner.pin.remoteId !== target.remoteId) continue;
+      const corroborated = (r: { number: number; requestId: string }) =>
+        !!(
+          ci?.terminal &&
+          pipelineId &&
+          ci.pipelineSha &&
+          ci.pipelineSha !== sha &&
+          !ci.sourceSha &&
+          known.length === 1 &&
+          known[0]?.exact &&
+          known[0].sha === sha &&
+          known[0].number === r.number &&
+          known[0].id === r.requestId
+        );
       const matchesCi = (r: { number: number; requestId: string }) => {
         if (!ci) return false;
-        if (ci.mergeRequestIid)
-          return ci.mergeRequestIid === r.number && (!ci.sourceSha || ci.sourceSha === sha);
+        if (ci.mergeRequestIid || gitlabMr)
+          return (
+            (!ci.sourceSha || ci.sourceSha === sha) &&
+            matchesGitlabRequest(
+              r,
+              ci.mergeRequestIid,
+              gitlabMr,
+              target.forgeRepoId,
+              corroborated(r),
+            )
+          );
         if (ci.headSha === sha) return true;
         if (known.length)
           return known.some(
@@ -560,27 +619,15 @@ async function freezeRecipients(
         return matchesCi(witness) ? [witness] : [];
       });
       const pushId = (
-        ci ? !ci.mergeRequestIid && ci.headSha === sha : task.branch && branches.has(task.branch)
+        ci
+          ? !ci.mergeRequestIid && !gitlabMr && ci.headSha === sha
+          : task.branch && branches.has(task.branch)
       )
         ? owner.pushId
         : null;
       // Synthetic merge commits identify a source head only through an exact
       // provider pipeline and MR witness present at first bind.
-      const bound =
-        ci?.terminal &&
-        pipelineId &&
-        ci.pipelineSha &&
-        ci.pipelineSha !== sha &&
-        !ci.sourceSha &&
-        known.length === 1 &&
-        known[0]?.exact
-          ? [...requests, ...ciArtifacts].find(
-              (r) =>
-                known[0]?.sha === sha &&
-                known[0].number === r.number &&
-                known[0].id === r.requestId,
-            )
-          : undefined;
+      const bound = [...requests, ...ciArtifacts].find(corroborated);
       if (requests.length || ciArtifacts.length || pushId)
         recipients.push({
           taskId: task.id,
@@ -676,10 +723,30 @@ export async function recoverMachineFacts(db: AppDb) {
       await handoffStagedForgeRepositoryFact(tx, ref, row.id, async ({ payload }) => {
         const ci = payload.kind === "state" && ref.provider === "gitlab" ? payload.ci : undefined;
         for (const { r, owner } of ready) {
-          let live = !!r.pushId && r.pushId === owner.pushId;
+          let live = !ci?.mergeRequestIid && !m.gitlabMr && !!r.pushId && r.pushId === owner.pushId;
           let exactMr: string | undefined;
           let witnessedMr: typeof r.pipelineBinding;
-          for (const poll of r.requests) await armRequest(tx, poll, true);
+          const binding = r.pipelineBinding;
+          const corroborated = (request: { number: number; requestId: string }) =>
+            !!(
+              binding &&
+              ci?.pipelineSha &&
+              ci.pipelineSha !== r.sha &&
+              !ci.sourceSha &&
+              binding.id === m.terminalPipelineId &&
+              binding.mr === request.number &&
+              binding.requestId === request.requestId
+            );
+          const matches = (request: { number: number; requestId: string }) =>
+            !(ci?.mergeRequestIid ?? m.gitlabMr) ||
+            matchesGitlabRequest(
+              request,
+              ci?.mergeRequestIid,
+              m.gitlabMr,
+              ref.forgeRepoId,
+              corroborated(request),
+            );
+          for (const poll of r.requests) if (matches(poll)) await armRequest(tx, poll, true);
           // lockedCiOwners already proves repository and head. Recheck only
           // the frozen artifact or linked designation, not polling's target base.
           for (const request of [...r.requests, ...(r.ciArtifacts ?? [])]) {
@@ -698,20 +765,10 @@ export async function recoverMachineFacts(db: AppDb) {
                   d.id === request.designationId &&
                   d.providerPullRequestNumber === request.number &&
                   d.providerPullRequestId === request.requestId;
-            if (!current) continue;
+            if (!current || !matches(request)) continue;
             live = true;
             if (ci?.mergeRequestIid === request.number) exactMr = request.requestId;
-            const binding = r.pipelineBinding;
-            if (
-              binding &&
-              ci?.pipelineSha &&
-              ci.pipelineSha !== r.sha &&
-              !ci.sourceSha &&
-              binding.id === m.terminalPipelineId &&
-              binding.mr === request.number &&
-              binding.requestId === request.requestId
-            )
-              witnessedMr = binding;
+            if (corroborated(request)) witnessedMr = binding;
           }
           const terminal =
             ci?.terminal &&
@@ -729,7 +786,7 @@ export async function recoverMachineFacts(db: AppDb) {
                 ...(terminal && {
                   terminal: true,
                   terminalPipelineId: m.terminalPipelineId,
-                  terminalMrPipeline: !!witnessedMr || (!!exactMr && m.terminalMrPipeline),
+                  terminalMrPipeline: !!witnessedMr || (!!exactMr && m.gitlabMr?.pipeline),
                 }),
                 observation: true,
                 settled: true,

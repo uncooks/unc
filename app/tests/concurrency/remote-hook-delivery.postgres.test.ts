@@ -1364,6 +1364,13 @@ describePostgres("remote webhook transport", () => {
       ["Pipeline Hook", "retained"],
       ["Pipeline Hook", "ci-only"],
       ["Pipeline Hook", "skipped"],
+      ["Pipeline Hook", "fork"],
+      ["Pipeline Hook", "wrong-id"],
+      ["Pipeline Hook", "wrong-target"],
+      ["Pipeline Hook", "missing-id"],
+      ["Pipeline Hook", "missing-target"],
+      ["Pipeline Hook", "missing-mr"],
+      ["Pipeline Hook", "historical"],
       ["Pipeline Hook", "running"],
       ["Pipeline Hook", "common"],
       ["Pipeline Hook", "witnessed"],
@@ -1462,16 +1469,37 @@ describePostgres("remote webhook transport", () => {
             `update forge_ci_head_states set pr_witnesses='[{"prNumber":12,"coveredMrId":"112","pipelineId":"99","pipelineSha":null}]'`,
           );
         }
+        const unbound = [
+          "fork",
+          "wrong-id",
+          "wrong-target",
+          "missing-id",
+          "missing-target",
+          "missing-mr",
+          "historical",
+        ].includes(mode);
         const raw = {
           project_id: 100,
           project: { id: 100, web_url: row.target.repoUrl },
           ...(event === "Pipeline Hook"
             ? {
                 object_kind: "pipeline",
-                ...(mode === "common" ? {} : { merge_request: { iid: 12 } }),
+                ...(["common", "missing-mr"].includes(mode)
+                  ? {}
+                  : {
+                      merge_request: {
+                        iid: 12,
+                        ...(!["missing-id", "witnessed"].includes(mode) && {
+                          id: ["fork", "wrong-id"].includes(mode) ? 912 : 112,
+                        }),
+                        ...(!["missing-target", "witnessed"].includes(mode) && {
+                          target_project_id: ["fork", "wrong-target"].includes(mode) ? 200 : 100,
+                        }),
+                      },
+                    }),
                 object_attributes: {
                   id: mode === "skipped" ? 97 : 99,
-                  ...(mode === "skipped" && { source: "merge_request_event" }),
+                  ...((mode === "skipped" || unbound) && { source: "merge_request_event" }),
                   sha: synthetic,
                   status: mode === "running" ? "running" : "failed",
                   ref: headBranch,
@@ -1543,6 +1571,28 @@ describePostgres("remote webhook transport", () => {
           );
         else if (exact) await recover("synthetic");
         expect((await send()).status).toBe(200);
+        if (unbound) {
+          if (mode === "historical")
+            await first.query(
+              "update integration_inbox set access_target=access_target #- '{frozen,machine,gitlabMr}' where connection_key='forge_staged_fact:v1'",
+            );
+          else
+            expect(
+              await first.query(
+                "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1'",
+              ),
+            ).toEqual([{ recipients: [] }]);
+          await recoverMachineFacts(first.db);
+          expect((await send()).status).toBe(200);
+          await recoverMachineFacts(first.db);
+          expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+          expect(
+            await first.query(
+              "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
+            ),
+          ).toEqual([]);
+          return;
+        }
         if (mode === "ci-only") {
           await first.query(`create function reject_handoff() returns trigger language plpgsql as $$
             begin if new.access_target#>>'{frozen,completion,kind}'='handed_off' then
