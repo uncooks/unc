@@ -960,6 +960,12 @@ fn try_add_pinned_checkout(
     add: impl FnOnce(&std::path::Path) -> std::result::Result<(), crate::types::WorktreeCliError>,
 ) -> Result<bool> {
     use std::path::Path;
+    // A failed publication must never resample the public leaf at exit,
+    // including when it is a file or symlink rather than a directory.
+    *pin.lock().unwrap() = Some(CheckoutPin {
+        workspace: None,
+        bare_identity,
+    });
     let bucket = roots
         .worktrees
         .child(Path::new(workspace_removal::bucket(relative)?), true)?;
@@ -993,7 +999,18 @@ fn try_add_pinned_checkout(
         std::fs::create_dir(private.descriptor_path().join(leaf))?;
         let destination = private.child(leaf, false)?;
         let identity = destination.identity()?;
-        if let Err(error) = move_leaf(&private, &bucket) {
+        #[cfg(test)]
+        if let Some((SpawnPhase::PublishCheckout, gate)) = gate {
+            gate.wait();
+        }
+        let publish = || {
+            #[cfg(test)]
+            if roots.inject_checkout_exdev {
+                return Err(std::io::ErrorKind::CrossesDevices.into());
+            }
+            move_leaf(&private, &bucket)
+        };
+        if let Err(error) = publish() {
             private.remove_empty_child_if_identity(leaf, identity)?;
             // Only EXDEV *at publication* permits the unpinned creation
             // path. Never fall back after Git or if the leaf is occupied.
@@ -1002,11 +1019,6 @@ fn try_add_pinned_checkout(
             {
                 return Ok(false);
             }
-            // Do not sample a conflicting path as this execution's checkout.
-            *pin.lock().unwrap() = Some(CheckoutPin {
-                workspace: None,
-                bare_identity,
-            });
             return Err(error.into());
         }
         *pin.lock().unwrap() = Some(CheckoutPin {
@@ -1052,7 +1064,9 @@ fn try_add_pinned_checkout(
         Ok(true)
     })();
     staging.remove_empty_child_if_identity(stage, stage_identity)?;
-    if rolled_back {
+    if matches!(result, Ok(false)) {
+        *pin.lock().unwrap() = None;
+    } else if rolled_back {
         bucket.sync_directory()?;
         pin.lock().unwrap().as_mut().unwrap().workspace = None;
     }
@@ -1086,6 +1100,8 @@ enum SpawnPhase {
     Clone,
     Fetch,
     LinkedRepos,
+    #[cfg(all(test, target_os = "linux"))]
+    PublishCheckout,
     #[cfg(all(test, target_os = "linux"))]
     BeforeAdd,
     #[cfg(all(test, target_os = "linux"))]
@@ -2123,6 +2139,10 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    #[cfg(all(test, target_os = "linux"))]
+    isolated_checkout_stage: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    inject_checkout_exdev: bool,
     #[cfg(test)]
     fail_after_checkpoint: Arc<AtomicBool>,
     #[cfg(test)]
@@ -2156,6 +2176,23 @@ impl std::fmt::Debug for CleanupRoots {
 }
 
 impl CleanupRoots {
+    fn has_protected_checkout_stage(&self) -> bool {
+        // Tests own a separate temporary namespace, without changing the
+        // process-wide sandbox shared by concurrently running fixtures.
+        #[cfg(all(test, target_os = "linux"))]
+        if self.isolated_checkout_stage {
+            return true;
+        }
+        crate::sandbox::current().is_some_and(|sandbox| {
+            sandbox.abi().is_some()
+                && sandbox
+                    .layout()
+                    .protected()
+                    .iter()
+                    .any(|root| root == self.runtime_private.path())
+        })
+    }
+
     /// Name the root that failed, and the path it was given.
     ///
     /// Roots are admitted here from the repos dir and the two adapter stores,
@@ -2240,6 +2277,10 @@ impl CleanupRoots {
             repo_locks: Arc::new(RepoLockMap::new()),
             #[cfg(test)]
             fail_after_checkpoint: Arc::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            isolated_checkout_stage: false,
+            #[cfg(all(test, target_os = "linux"))]
+            inject_checkout_exdev: false,
             #[cfg(test)]
             fail_after_unlink: Arc::default(),
             signals: None,
@@ -14187,6 +14228,10 @@ async fn perform_spawn_inner(
             review_target.is_some() || spawn.legacy_park.is_some() || prior_review.is_some();
         let pin_fresh_add = cfg!(target_os = "linux")
             && signal_tx.durable_store().is_some()
+            && engine
+                .cleanup_roots
+                .as_ref()
+                .is_some_and(CleanupRoots::has_protected_checkout_stage)
             && !review_checkout
             && (ordinary_branch || matches!(gc.worktree, WorktreeKind::Detached { .. }));
         let review = if review_checkout {
@@ -28171,8 +28216,24 @@ esac
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_conflicts_publish_failure_without_sampling_the_leaf() {
+        interrupted_checkout(false, CheckoutStop::FileConflict).await;
+        interrupted_checkout(true, CheckoutStop::SymlinkConflict).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_without_protected_stage_has_no_new_cleanup_authority() {
+        interrupted_checkout(false, CheckoutStop::Unconfined).await;
+    }
+
+    #[cfg(target_os = "linux")]
     enum CheckoutStop {
         CrossMount,
+        FileConflict,
+        SymlinkConflict,
+        Unconfined,
         ReplaceBeforeAdd,
         ReplaceAtGit,
         ReplaceAtRollback,
@@ -28200,17 +28261,33 @@ esac
         let disk = tempfile::tempdir().unwrap();
         let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
         let cross_mount = matches!(stop_mode, CheckoutStop::CrossMount);
+        let conflict = matches!(
+            stop_mode,
+            CheckoutStop::FileConflict | CheckoutStop::SymlinkConflict
+        );
+        let unconfined = matches!(stop_mode, CheckoutStop::Unconfined);
+        let roots = engine.cleanup_roots.as_mut().unwrap();
+        roots.isolated_checkout_stage = !unconfined;
+        // Prefer a real cross-device rename, including when TMPDIR is on
+        // tmpfs. With only one usable mount, inject EXDEV at publication.
         let _other_mount = if cross_mount {
-            let other = tempfile::tempdir_in("/dev/shm").unwrap();
-            let roots = engine.cleanup_roots.as_mut().unwrap();
-            roots.runtime_private =
-                crate::safe_remove::PinnedRoot::admit(other.path(), false).unwrap();
-            assert_ne!(
-                roots.runtime_private.identity().unwrap().0,
-                roots.worktrees.identity().unwrap().0
-            );
-            Some(other)
+            let mount = ["/dev/shm", "/tmp"]
+                .into_iter()
+                .filter_map(|dir| tempfile::tempdir_in(dir).ok())
+                .find_map(|other| {
+                    let root = crate::safe_remove::PinnedRoot::admit(other.path(), false).ok()?;
+                    (root.identity().ok()?.0 != roots.worktrees.identity().ok()?.0)
+                        .then_some((other, root))
+                });
+            if let Some((other, root)) = mount {
+                roots.runtime_private = root;
+                Some(other)
+            } else {
+                roots.inject_checkout_exdev = true;
+                None
+            }
         } else {
+            roots.inject_checkout_exdev = conflict;
             None
         };
         let engine = Arc::new(engine);
@@ -28255,7 +28332,9 @@ esac
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.spawn_phase_gate.lock().unwrap() = Some((
-            if at_git {
+            if conflict {
+                SpawnPhase::PublishCheckout
+            } else if at_git {
                 SpawnPhase::GitAdd
             } else if at_rollback {
                 SpawnPhase::RollbackAdd
@@ -28292,7 +28371,13 @@ esac
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(incarnation),
         };
-        if failed_add {
+        if failed_add || conflict {
+            let symlink = matches!(stop_mode, CheckoutStop::SymlinkConflict);
+            if symlink {
+                std::os::unix::fs::symlink(origin.path(), &path).unwrap();
+            } else if conflict {
+                std::fs::write(&path, "foreign").unwrap();
+            }
             let replaced = at_rollback.then(|| {
                 std::fs::rename(&path, path.with_extension("original")).unwrap();
                 crate::safe_remove::PinnedRoot::admit(&path, true).unwrap()
@@ -28313,6 +28398,16 @@ esac
                 .await
                 .unwrap()
                 .unwrap();
+            if conflict {
+                assert_eq!(exit.worktree.unwrap().target_inode, 0);
+                assert!(!exit.physical_cleanup_complete);
+                if symlink {
+                    assert_eq!(std::fs::read_link(&path).unwrap(), origin.path());
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+                }
+                return;
+            }
             if let Some(replacement) = replaced {
                 let original =
                     crate::safe_remove::PinnedRoot::admit(&path.with_extension("original"), false)
@@ -28368,7 +28463,7 @@ esac
         } else {
             assert!(path.join("file.txt").exists());
         }
-        if cross_mount {
+        if cross_mount || unconfined {
             assert!(engine.spawning.read().await[&agent]
                 .checkout
                 .lock()
@@ -28424,7 +28519,7 @@ esac
             .await
             .unwrap()
             .unwrap();
-        if cross_mount {
+        if cross_mount || unconfined {
             assert!(reply
                 .unwrap_err()
                 .to_string()
