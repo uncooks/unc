@@ -2502,6 +2502,70 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.branch()).toMatchObject({ value: "goal/saved" });
       expect(intent()).toBe(false);
       expect(fakes.update).not.toHaveBeenCalled();
+      // A reopened saved branch reads no policy, and offers no Create.
+      expect(fakes.branchQuery.mock.calls.some(([input]) => input.policyEvidence)).toBe(false);
+      expect(
+        jsxNodes<ElementProps>(ui.find(() => true)).some(
+          ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    ["released after Escape", "escape"],
+    ["released after retyping its branch", "retype"],
+    ["with no pair revision", "unrevised"],
+  ] as const)(
+    "records no typed intent from a goal's held autosave reply %s",
+    async (_case, edit) => {
+      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "goal/saved" };
+      serveRepository({ ...convertedSetup, baseBranch: "goal/saved", remotes: [originRemote] });
+      const save = Promise.withResolvers<undefined>();
+      const pairWrites = fakes.update.getMockImplementation();
+      fakes.update.mockImplementationOnce(async (input: object) => {
+        await save.promise;
+        const reply = (await pairWrites?.(input)) as object;
+        return edit === "unrevised" ? { repositoryPairRevision: null } : reply;
+      });
+      const ui = pairUi();
+      await ui.settle();
+      const intent = () =>
+        jsxNodes<ElementProps & { "data-goal-base-intent"?: string }>(ui.find(() => true)).some(
+          ({ props }) => props["data-goal-base-intent"] === "typed",
+        );
+      const field = () => {
+        const { pair } = ui.branch() as ElementProps & {
+          pair?: { onOpen: () => void; onCancel: (openedWith: string) => void };
+        };
+        if (!pair) throw new Error("Expected the one remote's branch editor");
+        return pair;
+      };
+      field().onOpen();
+      ui.branch().onChange?.("goal/other");
+      await ui.settle();
+      // The autosave is out, held.
+      expect(fakes.update).toHaveBeenCalledOnce();
+      expect(intent()).toBe(true);
+      if (edit === "escape") field().onCancel("goal/saved");
+      if (edit === "retype") {
+        ui.branch().onChange?.("goal/othe");
+        await ui.advance();
+        ui.branch().onChange?.("goal/other");
+      }
+      await ui.advance();
+      save.resolve(undefined);
+      await ui.settle();
+      await ui.settle();
+      if (edit === "retype") expect(fakes.update).toHaveBeenCalledOnce();
+      // Escape ends the typed intent; otherwise it stays typed, never written.
+      expect(intent()).toBe(edit !== "escape");
+      expect(fakes.branchQuery.mock.calls.some(([input]) => input.policyEvidence)).toBe(false);
+      expect(
+        jsxNodes<ElementProps>(ui.find(() => true)).some(
+          ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
+        ),
+      ).toBe(false);
     },
   );
 
@@ -2804,44 +2868,97 @@ describe("repository pair in a project with remotes", () => {
     ]);
   });
 
-  it("disables Code while the default remote is not ready, naming it, and sends nothing", async () => {
-    task = { ...task, deliveryCode: "not_required", baseBranch: null };
-    const problem = "No eligible credential. Check repository coverage in Integrations.";
+  it.each([
+    ["ready", true],
+    ["warning about another branch's signing rule", false],
+  ])(
+    "disables Code while the default remote is not ready, naming it, and sends nothing (project connection %s)",
+    async (_connection, connected) => {
+      projectReady = connected;
+      task = { ...task, deliveryCode: "not_required", baseBranch: null };
+      const problem = "No eligible credential. Check repository coverage in Integrations.";
+      serveRepository({
+        ...convertedSetup,
+        remoteId: null,
+        baseBranch: null,
+        remotes: [{ ...originRemote, ready: false, problem }, anotherRemote],
+      });
+      const ui = pairUi();
+      await ui.settle();
+      const line = () =>
+        jsxNodes<ElementProps & { id?: string }>(ui.find(() => true)).find(
+          ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
+        ) ?? null;
+      const code = ui.pick("task-setup-deliverable-code") as ElementProps & {
+        disabled?: boolean;
+        "aria-describedby"?: string;
+      };
+      expect(code.disabled).toBe(true);
+      expect(line()?.props.children).toBe(`Code needs origin: ${problem}`);
+      expect(code["aria-describedby"]).toBe(line()?.props.id);
+      ui.type().onValueChange?.(["code"]);
+      await ui.settle();
+      expect(fakes.setTaskKind).not.toHaveBeenCalled();
+      // The default switched to a ready remote, confirmed: Code is enabled.
+      serveRepository({
+        ...convertedSetup,
+        remoteId: null,
+        baseBranch: null,
+        remotes: [
+          { ...originRemote, ready: false, problem, isDefault: false },
+          { ...anotherRemote, isDefault: true },
+        ],
+      });
+      await ui.settle();
+      expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
+      expect(line()).toBeNull();
+    },
+  );
+
+  it("keeps Code on a task pinned to a ready remote while the default is not ready, and Go follows the pin", async () => {
     serveRepository({
       ...convertedSetup,
-      remoteId: null,
-      baseBranch: null,
-      remotes: [{ ...originRemote, ready: false, problem }, anotherRemote],
+      remoteId: "r-another",
+      baseBranch: "trunk",
+      remotes: [
+        { ...originRemote, ready: false, problem: "No eligible credential." },
+        anotherRemote,
+      ],
     });
     const ui = pairUi();
     await ui.settle();
-    const line = () =>
-      jsxNodes<ElementProps & { id?: string }>(ui.find(() => true)).find(
+    expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
+    expect(
+      jsxNodes<ElementProps>(ui.find(() => true)).some(
         ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
-      ) ?? null;
-    const code = ui.pick("task-setup-deliverable-code") as ElementProps & {
-      disabled?: boolean;
-      "aria-describedby"?: string;
-    };
-    expect(code.disabled).toBe(true);
-    expect(line()?.props.children).toBe(`Code needs origin: ${problem}`);
-    expect(code["aria-describedby"]).toBe(line()?.props.id);
-    ui.type().onValueChange?.(["code"]);
+      ),
+    ).toBe(false);
+    expect(ui.message()).toBeNull();
+    ui.go();
     await ui.settle();
-    expect(fakes.setTaskKind).not.toHaveBeenCalled();
-    // The default switched to a ready remote, confirmed: Code is enabled.
+    expect(checkedPairs()).toEqual(["r-another:trunk"]);
+    expectStart(basic);
+  });
+
+  it("holds Go on a selected remote that is not ready, with the default healthy, until a signal reads it ready", async () => {
     serveRepository({
       ...convertedSetup,
-      remoteId: null,
-      baseBranch: null,
-      remotes: [
-        { ...originRemote, ready: false, problem, isDefault: false },
-        { ...anotherRemote, isDefault: true },
-      ],
+      remoteId: "r-another",
+      baseBranch: "trunk",
+      remotes: [originRemote, { ...anotherRemote, ready: false }],
     });
+    const ui = pairUi();
     await ui.settle();
-    expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
-    expect(line()).toBeNull();
+    expect(ui.message()).toBe(REPOSITORY_NOT_READY);
+    expect(ui.goDisabled()).toBe(true);
+    repo.server = { ...repo.server, remotes: [originRemote, anotherRemote] };
+    await signalRepository();
+    await ui.settle();
+    expect(ui.message()).toBeNull();
+    expect(ui.goDisabled()).toBe(false);
+    ui.go();
+    await ui.settle();
+    expectStart(basic);
   });
 
   it("sends no Type write when the setup cannot be read, and reverts the control", async () => {
@@ -3782,6 +3899,644 @@ describe("repository pair in a project with remotes", () => {
       expect(access()).toBe("unknown");
       expect(ui.goDisabled()).toBe(false);
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    });
+  });
+
+  describe("goal base creation consent", () => {
+    type SetupUi = ReturnType<typeof pairUi>;
+    const typed = { remoteId: "r-another", branch: "feat/x-y" };
+    const pairScope = (seq: number) => ({
+      taskId: scope.taskId,
+      expectedCardChangeSeq: seq,
+      remoteId: "r-another",
+    });
+    /** The scoped check of B's `branch` at setup revision `seq`. */
+    const checkOf = (seq: number, policyEvidence?: "missing" | "recheck", branch = "feat/x-y") => ({
+      projectId: scope.projectId,
+      branch,
+      scope: pairScope(seq),
+      ...(policyEvidence ? { policyEvidence } : {}),
+    });
+    const grant = { remoteId: "r-another", branch: "feat/x-y", sourceRef: "trunk" };
+    const missingLine = 'Branch "feat/x-y" does not exist on another.';
+    const grantLine = "Will be created on another from trunk when the goal starts.";
+    const signing = (branch = "feat/x-y") =>
+      rpcError("BAD_REQUEST", signedCommitsBaseMessage(branch));
+    const timeout = () => rpcError("TIMEOUT", "The provider did not answer");
+    const uncertain = {
+      exists: false,
+      remoteId: "r-another",
+      baseBranch: "feat/x-y",
+      requiresSignedCommits: null,
+      signingRuleObserved: false,
+    };
+    const clear = { ...uncertain, requiresSignedCommits: false, signingRuleObserved: true };
+
+    /** The server's consent: a grant at the card revision, from B's default now. */
+    const serveConsent = () => {
+      const pairWrites = fakes.update.getMockImplementation();
+      fakes.update.mockImplementation(
+        (input: {
+          expectedCardChangeSeq?: number;
+          goalBaseProvision?: RepositorySetup["baseProvision"];
+        }) => {
+          const consent = input.goalBaseProvision;
+          if (!consent) return pairWrites?.(input) as Promise<object>;
+          const server = repo.server;
+          const remote = server.remotes.find(({ id }) => id === consent.remoteId);
+          if (
+            input.expectedCardChangeSeq !== server.cardChangeSeq ||
+            remote?.defaultBranch !== consent.sourceRef
+          )
+            return Promise.reject(rpcError("CONFLICT", "Repository selection changed"));
+          repo.server = {
+            ...server,
+            cardChangeSeq: server.cardChangeSeq + 1,
+            baseProvision: consent,
+          };
+          return Promise.resolve({ repositoryPairRevision: null });
+        },
+      );
+    };
+    const consents = () =>
+      fakes.update.mock.calls.filter((call: object[]) =>
+        call.some((input) => "goalBaseProvision" in input),
+      );
+    const createButton = (ui: SetupUi) =>
+      jsxNodes<ElementProps>(ui.find(() => true)).find(
+        ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
+      ) ?? null;
+    const rowCheck = () => fakes.branchQuery.mock.lastCall?.[0];
+
+    /** A standalone goal on B with `feat/x-y` typed and saved, at revision 6. */
+    const typedGoal = async (commit = true) => {
+      task = { ...task, kind: "goal", workflowId: "goal" };
+      serveRepository(convertedSetup);
+      serveConsent();
+      const ui = pairUi();
+      await ui.settle();
+      await ui.choose(typed);
+      if (commit) await ui.commit();
+      return ui;
+    };
+    /** A goal saved on B's missing `feat/x-y` with its creation granted, at revision 5. */
+    const grantedGoal = async (rowAnswer?: () => Promise<object>) => {
+      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y" };
+      serveRepository({
+        ...convertedSetup,
+        remoteId: "r-another",
+        baseBranch: "feat/x-y",
+        baseProvision: grant,
+      });
+      serveConsent();
+      if (rowAnswer) fakes.mountedCheck.mockImplementationOnce(rowAnswer);
+      const ui = pairUi();
+      await ui.settle();
+      return ui;
+    };
+    /** A regular Code task saved on B's `branch`. */
+    const codeTask = async (branch: string, rowAnswer?: () => Promise<object>) => {
+      task = { ...task, baseBranch: branch };
+      serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: branch });
+      if (rowAnswer) fakes.mountedCheck.mockImplementationOnce(rowAnswer);
+      const ui = pairUi();
+      await ui.settle();
+      return ui;
+    };
+    /** A repository signal and the reset of repository reads that follows it. */
+    const signalAndReset = async (ui: SetupUi) => {
+      void signalRepository();
+      await queryClient.resetQueries({ queryKey: [["project"]] });
+      await ui.settle();
+    };
+
+    it.each(["Escape", "a card change"] as const)(
+      "reads the missing branch's policy for the written intent only, until %s",
+      async (end) => {
+        const ui = await typedGoal();
+        expect(rowCheck()).toEqual(checkOf(6, "missing"));
+        expect(createButton(ui)).not.toBeNull();
+        if (end === "Escape") {
+          ui.pair().onOpen();
+          ui.pair().onChange({ remoteId: "r-another", branch: "feat/other" }, true);
+          await ui.advance();
+          ui.pair().onCancel();
+        } else {
+          repo.server = { ...repo.server, cardChangeSeq: 7 };
+          shownCard = 7;
+        }
+        await ui.settle();
+        expect(rowCheck()).toEqual(checkOf(end === "Escape" ? 6 : 7));
+        expect(createButton(ui)).toBeNull();
+        expect(ui.message()).toBe(missingLine);
+      },
+    );
+
+    it.each([
+      ["an observed clear policy", clear],
+      ["no policy observed", uncertain],
+    ])("starts a granted goal on its missing branch, read with %s", async (_policy, answer) => {
+      const ui = await grantedGoal();
+      expect(rowCheck()).toEqual(checkOf(5));
+      expect(ui.message()).toBe(grantLine);
+      expect(createButton(ui)).toBeNull();
+      expect(ui.goDisabled()).toBe(false);
+      fakes.checkBranch.mockResolvedValueOnce(answer);
+      ui.go();
+      await ui.settle();
+      expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "missing")]]);
+      expect(fakes.enqueue).toHaveBeenCalledOnce();
+      expect(consents()).toEqual([]);
+    });
+
+    it("stops a granted goal whose consented read loses coverage, and starts after Retry", async () => {
+      const ui = await grantedGoal();
+      const held = Promise.withResolvers<object>();
+      fakes.checkBranch.mockImplementationOnce(() => held.promise);
+      ui.go();
+      await ui.advance();
+      held.reject(rpcError("FORBIDDEN", "No credential covers another"));
+      await ui.settle();
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(ui.message()).toBe("No credential covers another");
+      expect(ui.goDisabled()).toBe(true);
+      await ui.pressRetry("check");
+      await ui.settle();
+      expect(ui.message()).toBe(grantLine);
+      ui.go();
+      await ui.settle();
+      expect(fakes.enqueue).toHaveBeenCalledOnce();
+    });
+
+    it.each<[string, () => Promise<SetupUi>, string | null, boolean, number]>([
+      [
+        "no grant: Go's existing answer released after a newer typed missing one",
+        async () => {
+          // No check of feat/x-y answers before Go: no verdict holds it back.
+          fakes.mountedCheck.mockImplementation((input) =>
+            input.branch === "feat/x-y"
+              ? Promise.reject(timeout())
+              : Promise.resolve(checkAnswer(input)),
+          );
+          const ui = await typedGoal();
+          const goRead = Promise.withResolvers<object>();
+          fakes.checkBranch.mockImplementationOnce(() => goRead.promise);
+          ui.go();
+          await ui.advance();
+          await ui.pressRetry("check");
+          goRead.resolve({ ...clear, exists: true });
+          await ui.settle();
+          expect(createButton(ui)).not.toBeNull();
+          return ui;
+        },
+        missingLine,
+        false,
+        0,
+      ],
+      [
+        "no grant: Go's newer existing answer, the older typed missing one released after",
+        async () => {
+          // No check of feat/x-y answers before Go: no verdict holds it back.
+          fakes.mountedCheck.mockImplementation((input) =>
+            input.branch === "feat/x-y"
+              ? Promise.reject(timeout())
+              : Promise.resolve(checkAnswer(input)),
+          );
+          const ui = await typedGoal();
+          const typedRead = Promise.withResolvers<object>();
+          fakes.checkBranch
+            .mockImplementationOnce(() => typedRead.promise)
+            .mockResolvedValueOnce({ ...clear, exists: true });
+          const retrying = ui.pressRetry("check");
+          await ui.advance();
+          ui.go();
+          await ui.settle();
+          expect(fakes.enqueue).toHaveBeenCalledOnce();
+          typedRead.resolve(clear);
+          await retrying;
+          await ui.settle();
+          expect(createButton(ui)).toBeNull();
+          return ui;
+        },
+        null,
+        false,
+        1,
+      ],
+      [
+        "grant: Go's consented permission held, Retry's signing error, Go released",
+        async () => {
+          const ui = await grantedGoal(() => Promise.reject(timeout()));
+          expect(ui.message()).toBe("The provider did not answer");
+          const goRead = Promise.withResolvers<object>();
+          fakes.checkBranch
+            .mockImplementationOnce(() => goRead.promise)
+            .mockRejectedValue(signing());
+          ui.go();
+          await ui.advance();
+          await ui.pressRetry("check");
+          goRead.resolve(clear);
+          await ui.settle();
+          return ui;
+        },
+        signedCommitsBaseMessage("feat/x-y"),
+        true,
+        0,
+      ],
+      [
+        "grant line, then Go's consented signing error",
+        async () => {
+          const ui = await grantedGoal();
+          expect(ui.message()).toBe(grantLine);
+          fakes.checkBranch.mockRejectedValueOnce(signing());
+          ui.go();
+          await ui.settle();
+          expect(fakes.errorToast).toHaveBeenCalledWith(signedCommitsBaseMessage("feat/x-y"));
+          return ui;
+        },
+        signedCommitsBaseMessage("feat/x-y"),
+        true,
+        0,
+      ],
+      [
+        "grant vetoed, rule removed: Retry rechecks once, clear, then Go",
+        async () => {
+          const ui = await grantedGoal(() => Promise.reject(signing()));
+          expect(ui.message()).toBe(signedCommitsBaseMessage("feat/x-y"));
+          expect(ui.goDisabled()).toBe(true);
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "recheck")]]);
+          expect(ui.message()).toBe(grantLine);
+          expect(fakes.enqueue).not.toHaveBeenCalled();
+          ui.go();
+          await ui.settle();
+          return ui;
+        },
+        grantLine,
+        false,
+        1,
+      ],
+      [
+        "grant vetoed: Retry's recheck answers uncertain",
+        async () => {
+          const ui = await grantedGoal(() => Promise.reject(signing()));
+          fakes.checkBranch.mockResolvedValueOnce(uncertain);
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "recheck")]]);
+          expect(ui.goDisabled()).toBe(true);
+          return ui;
+        },
+        signedCommitsBaseMessage("feat/x-y"),
+        true,
+        0,
+      ],
+      [
+        "grant: an older signing reply released after Go's newer consented permission",
+        async () => {
+          const older = Promise.withResolvers<object>();
+          const ui = await grantedGoal(() => older.promise);
+          ui.go();
+          await ui.settle();
+          expect(fakes.enqueue).toHaveBeenCalledOnce();
+          older.reject(signing());
+          await ui.settle();
+          return ui;
+        },
+        grantLine,
+        false,
+        1,
+      ],
+      [
+        "existing branch vetoed, rule removed: an ordinary read after a signal lifts nothing; Retry's recheck does",
+        async () => {
+          const ui = await codeTask("main", () => Promise.reject(signing("main")));
+          expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
+          fakes.mountedCheck.mockResolvedValueOnce({
+            ...uncertain,
+            exists: true,
+            baseBranch: "main",
+          });
+          await signalAndReset(ui);
+          expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
+          expect(ui.retry("check")).not.toBeNull();
+          expect(ui.goDisabled()).toBe(true);
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(fakes.checkBranch.mock.calls).toEqual([[checkOf(5, "recheck", "main")]]);
+          expect(ui.message()).toBeNull();
+          expect(fakes.enqueue).not.toHaveBeenCalled();
+          ui.go();
+          await ui.settle();
+          return ui;
+        },
+        null,
+        false,
+        1,
+      ],
+      [
+        "existing branch vetoed: Retry's recheck answers uncertain",
+        async () => {
+          const ui = await codeTask("main", () => Promise.reject(signing("main")));
+          fakes.checkBranch.mockResolvedValueOnce({
+            ...uncertain,
+            exists: true,
+            baseBranch: "main",
+          });
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(ui.goDisabled()).toBe(true);
+          return ui;
+        },
+        signedCommitsBaseMessage("main"),
+        true,
+        0,
+      ],
+      [
+        "an existing branch, then a timed-out check: Go starts",
+        async () => {
+          const ui = await codeTask("main");
+          await heldRead("checkBranchExists", checkOf(5, undefined, "main")).fail(
+            "TIMEOUT",
+            "The provider did not answer",
+          );
+          await ui.settle();
+          expect(ui.message()).toBe("The provider did not answer");
+          expect(ui.retry("check")).not.toBeNull();
+          expect(ui.goDisabled()).toBe(false);
+          ui.go();
+          await ui.settle();
+          return ui;
+        },
+        null,
+        false,
+        1,
+      ],
+      [
+        "a missing branch, then a timed-out check",
+        async () => {
+          const ui = await codeTask("feat/x-y");
+          await heldRead("checkBranchExists", checkOf(5)).fail(
+            "TIMEOUT",
+            "The provider did not answer",
+          );
+          await ui.settle();
+          expect(ui.goDisabled()).toBe(true);
+          return ui;
+        },
+        `${missingLine} The provider did not answer`,
+        true,
+        0,
+      ],
+      [
+        "a signing rule, then a timed-out check",
+        async () => {
+          const ui = await codeTask("main", () => Promise.reject(signing("main")));
+          await heldRead("checkBranchExists", checkOf(5, undefined, "main")).fail(
+            "TIMEOUT",
+            "The provider did not answer",
+          );
+          await ui.settle();
+          expect(ui.goDisabled()).toBe(true);
+          return ui;
+        },
+        `${signedCommitsBaseMessage("main")} The provider did not answer`,
+        true,
+        0,
+      ],
+      [
+        "a missing branch, a timed-out check, then a newer answer",
+        async () => {
+          const ui = await codeTask("feat/x-y");
+          await heldRead("checkBranchExists", checkOf(5)).fail(
+            "TIMEOUT",
+            "The provider did not answer",
+          );
+          await ui.settle();
+          await ui.pressRetry("check");
+          await ui.settle();
+          expect(ui.goDisabled()).toBe(true);
+          return ui;
+        },
+        missingLine,
+        false,
+        0,
+      ],
+    ])("decides Go from the pair's verdict: %s", async (_row, run, message, retry, starts) => {
+      const ui = await run();
+      expect(ui.message()).toBe(message);
+      expect(ui.retry("check") !== null).toBe(retry);
+      expect(fakes.enqueue).toHaveBeenCalledTimes(starts);
+    });
+
+    it("ends the intent on a consent refused as stale, until a new typed write", async () => {
+      const ui = await typedGoal();
+      // B's default changed; this page has not read it yet.
+      repo.server = {
+        ...repo.server,
+        remotes: [originRemote, { ...anotherRemote, defaultBranch: "develop" }],
+      };
+      createButton(ui)?.props.onClick?.();
+      await ui.settle();
+      expect(consents()).toHaveLength(1);
+      expect(fakes.errorToast).toHaveBeenCalledWith("Repository selection changed");
+      expect(createButton(ui)).toBeNull();
+      expect(ui.message()).toBe(missingLine);
+      await ui.choose({ remoteId: "r-another", branch: "feat/x-z" });
+      await ui.commit();
+      expect(createButton(ui)?.props.children).toContain("develop");
+    });
+
+    it("offers no Create once another editor saved the pair again, and a forced press sends nothing", async () => {
+      const ui = await typedGoal();
+      const button = createButton(ui);
+      expect(button).not.toBeNull();
+      // Another editor saves feat/other, then feat/x-y again.
+      repo.server = { ...repo.server, cardChangeSeq: 8 };
+      await readSetupAgain();
+      button?.props.onClick?.();
+      await vi.advanceTimersByTimeAsync(0);
+      shownCard = 8;
+      await ui.settle();
+      expect(createButton(ui)).toBeNull();
+      expect(consents()).toEqual([]);
+    });
+
+    it.each([
+      [
+        "a repository signal",
+        () => {
+          bumpRepositorySignal(scope.projectId);
+          return Promise.resolve();
+        },
+      ],
+      [
+        "a refusal outdating the typed read",
+        () =>
+          heldRead("listRepoFiles", {
+            projectId: scope.projectId,
+            scope: pairScope(6),
+            ref: "feat/x-y",
+          }).fail("FORBIDDEN", "No access"),
+      ],
+      [
+        "a refusal of the typed read",
+        () => heldRead("checkBranchExists", checkOf(6, "missing")).fail("FORBIDDEN", "No access"),
+      ],
+    ])("sends no consent for Create pressed after %s, before it renders", async (_event, event) => {
+      const ui = await typedGoal();
+      const button = createButton(ui);
+      expect(button).not.toBeNull();
+      await event();
+      button?.props.onClick?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(consents()).toEqual([]);
+    });
+
+    it("starts on an existing branch whose policy was not observed, as before", async () => {
+      const unobserved = { ...uncertain, exists: true, baseBranch: "main" };
+      fakes.mountedCheck.mockResolvedValue(unobserved);
+      fakes.checkBranch.mockResolvedValue(unobserved);
+      const ui = await codeTask("main");
+      expect(ui.message()).toBeNull();
+      ui.go();
+      await ui.settle();
+      expectStart(basic);
+    });
+
+    /** The typed check of a written intent answers `answer`; every other as the provider. */
+    const typedAnswer = (answer: () => Promise<object>) => {
+      fakes.mountedCheck.mockImplementation((input) =>
+        input.policyEvidence ? answer() : Promise.resolve(checkAnswer(input)),
+      );
+    };
+    /** The setup changes on the server and is read again after a repository signal. */
+    const serverChange = async (
+      ui: SetupUi,
+      change: (setup: RepositorySetup) => RepositorySetup,
+    ) => {
+      repo.server = change(repo.server);
+      await signalAndReset(ui);
+    };
+    it.each<[string, () => Promise<SetupUi>]>([
+      [
+        "a loaded branch",
+        async () => {
+          task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y" };
+          serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "feat/x-y" });
+          const ui = pairUi();
+          await ui.settle();
+          return ui;
+        },
+      ],
+      [
+        "another remote than the typed one",
+        async () => {
+          const ui = await typedGoal(false);
+          await ui.choose({ remoteId: "r-origin", branch: "feat/x-y" }, false);
+          await ui.commit();
+          return ui;
+        },
+      ],
+      ["a draft", () => typedGoal(false)],
+      [
+        "a source other than the confirmed default",
+        async () => {
+          const ui = await typedGoal();
+          await serverChange(ui, (setup) => ({
+            ...setup,
+            remotes: [originRemote, { ...anotherRemote, defaultBranch: "develop" }],
+          }));
+          return ui;
+        },
+      ],
+      [
+        "a refusal",
+        () => {
+          typedAnswer(() => Promise.reject(rpcError("FORBIDDEN", "No access")));
+          return typedGoal();
+        },
+      ],
+      [
+        "a signing rule",
+        () => {
+          typedAnswer(() => Promise.reject(signing()));
+          return typedGoal();
+        },
+      ],
+      [
+        "a TIMEOUT",
+        () => {
+          typedAnswer(() => Promise.reject(timeout()));
+          return typedGoal();
+        },
+      ],
+      [
+        "an unobserved policy",
+        () => {
+          typedAnswer(() => Promise.resolve(uncertain));
+          return typedGoal();
+        },
+      ],
+      [
+        "a not-ready remote",
+        async () => {
+          const ui = await typedGoal();
+          await serverChange(ui, (setup) => ({
+            ...setup,
+            remotes: [originRemote, { ...anotherRemote, ready: false }],
+          }));
+          return ui;
+        },
+      ],
+      [
+        "a goal under another task",
+        () => {
+          task = { ...task, parentTaskId: "parent" };
+          return typedGoal();
+        },
+      ],
+      [
+        "a fixed pair",
+        async () => {
+          const ui = await typedGoal();
+          await serverChange(ui, (setup) => ({ ...setup, fixed: true }));
+          return ui;
+        },
+      ],
+      [
+        "a locked task",
+        async () => {
+          const ui = await typedGoal();
+          access.canEditSettings = false;
+          await ui.settle();
+          return ui;
+        },
+      ],
+      [
+        "a scratch base",
+        async () => {
+          const ui = await typedGoal();
+          await serverChange(ui, (setup) => ({ ...setup, local: true }));
+          return ui;
+        },
+      ],
+      [
+        "a regular task",
+        async () => {
+          serveRepository(convertedSetup);
+          const ui = pairUi();
+          await ui.settle();
+          await ui.choose(typed);
+          await ui.commit();
+          expect(ui.message()).toBe(missingLine);
+          return ui;
+        },
+      ],
+    ])("offers no Create for %s", async (_case, run) => {
+      const ui = await run();
+      expect(createButton(ui)).toBeNull();
+      expect(consents()).toEqual([]);
     });
   });
 
