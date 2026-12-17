@@ -461,38 +461,44 @@ async function seedSlotCoordinatorTasks(
     workersPerTask?: number;
   },
 ) {
+  // The AFTER INSERT owner trigger seeds retention guards at statement end.
+  // Insert lifecycle rows in a later statement within the fixture transaction.
+  await client.query(
+    `INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy,
+      created_by, updated_at)
+    SELECT 'guard-slot-task-' || n, 'guard-slot-task-' || n, t.project_id, n + 1,
+      t.workflow_id, t.title, t.content, jsonb_set(t.execution_policy, '{dormancy}', '"enabled"'),
+      t.created_by, CASE WHEN n <= $2 THEN timestamptz '2029-12-31 23:55:00Z'
+        ELSE timestamptz '2029-12-31 23:01:00Z' END
+    FROM tasks t CROSS JOIN generate_series(1, $2::integer + $3::integer) n
+    WHERE t.id = $1`,
+    [fixture.taskId, cohort.local, cohort.foreign],
+  );
   await client.query(
     `WITH population AS MATERIALIZED (
       SELECT n, 'guard-slot-task-' || n AS task_id,
-        CASE WHEN n <= $3 THEN $5::text ELSE $6::text END AS runtime_id,
-        CASE WHEN n <= $3 THEN n ELSE n - $3 END AS runtime_ordinal,
-        CASE WHEN n > $7 AND NOT (n > $3 AND n <= $3 + $8) THEN 'closed'
+        CASE WHEN n <= $2 THEN $4::text ELSE $5::text END AS runtime_id,
+        CASE WHEN n <= $2 THEN n ELSE n - $2 END AS runtime_ordinal,
+        CASE WHEN n > $6 AND NOT (n > $2 AND n <= $2 + $7) THEN 'closed'
           WHEN n % 2 = 0 THEN 'assess' ELSE 'execute' END AS phase,
-        CASE WHEN n <= $3 THEN timestamptz '2029-12-31 23:55:00Z'
+        CASE WHEN n <= $2 THEN timestamptz '2029-12-31 23:55:00Z'
           ELSE timestamptz '2029-12-31 23:01:00Z' END AS updated_at
-      FROM generate_series(1, $3::integer + $4::integer) n
-    ), seeded_tasks AS (
-      INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy,
-        created_by, updated_at)
-      SELECT p.task_id, p.task_id, t.project_id, p.n + 1, t.workflow_id, t.title, t.content,
-        jsonb_set(t.execution_policy, '{dormancy}', '"enabled"'), t.created_by, p.updated_at
-      FROM population p CROSS JOIN tasks t WHERE t.id = $1
-      RETURNING id
+      FROM generate_series(1, $2::integer + $3::integer) n
     ), lifecycle AS (
       INSERT INTO events (id, task_id, event_type, source, payload, lifecycle_subject_kind, lifecycle_task_id)
       SELECT lpad((1000000 + p.n)::text, 26, '0'), p.task_id, 'TaskStateChanged', 'system', '{}', 'task', p.task_id
-      FROM population p JOIN seeded_tasks t ON t.id = p.task_id
+      FROM population p
       RETURNING task_id, id
     ), coordinators AS (
       INSERT INTO agents (task_id, runtime_id, role_id, state, agent_config, worktree_path, branch_name, wire_name)
-      SELECT p.task_id, p.runtime_id, $2, 'idle', '{"type":"claude","model":"opus"}', '', '', 'coordinator'
-      FROM population p JOIN seeded_tasks t ON t.id = p.task_id
+      SELECT p.task_id, p.runtime_id, $1, 'idle', '{"type":"claude","model":"opus"}', '', '', 'coordinator'
+      FROM population p
       ORDER BY p.runtime_ordinal, p.n
     ), workers AS (
       INSERT INTO agents (task_id, runtime_id, role_id, state, agent_config, worktree_path, branch_name, wire_name)
-      SELECT p.task_id, p.runtime_id, $9, 'errored', '{"type":"claude","model":"opus"}', '', '', 'worker-' || i
-      FROM population p JOIN seeded_tasks t ON t.id = p.task_id
-      CROSS JOIN generate_series(1, $10) i
+      SELECT p.task_id, p.runtime_id, $8, 'errored', '{"type":"claude","model":"opus"}', '', '', 'worker-' || i
+      FROM population p
+      CROSS JOIN generate_series(1, $9) i
       ORDER BY p.runtime_ordinal, p.n, i
     )
     INSERT INTO task_states (task_id, lifecycle_version, cycle, phase, outcome, closure_cause, plan_gate,
@@ -503,7 +509,6 @@ async function seedSlotCoordinatorTasks(
       CASE WHEN p.phase = 'closed' THEN p.updated_at END, e.id, 'task'
     FROM population p JOIN lifecycle e ON e.task_id = p.task_id`,
     [
-      fixture.taskId,
       fixture.coordinatorRoleId,
       cohort.local,
       cohort.foreign,
@@ -1388,7 +1393,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       for (const item of cases.filter(
         ({ key }) =>
           /:(candidate|wake-candidate|exhausted(-resume)?-candidate)$/.test(key) ||
-          key.startsWith("released-document-cleanup:") ||
+          // These are idle document probes, not the job's locking maintenance writes.
+          key === "released-document-cleanup:claim" ||
+          key === "released-document-cleanup:orphan-claim" ||
           key.startsWith("released-result-publication-repair:"),
       )) {
         const rendered = dialectOf(db).sqlToQuery(item.build(db));

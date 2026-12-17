@@ -1,7 +1,7 @@
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { formatPlanRevisionRef, formatTaskRef } from "@/lib/unc-ref";
 import { describe, expect, it, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
@@ -402,6 +402,105 @@ describe("persisted poll guardrail episodes", () => {
       }
     },
   );
+
+  it("gates only the coordinator on plan approval and plan validation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: true, coordinatorState: "working" });
+      const worker = s.worker;
+      if (!worker) throw new Error("scaffold has no worker");
+      const validating = {
+        taskId: s.taskId,
+        taskWire: formatTaskRef(s.projectSlug, s.taskNumber),
+        projectId: s.projectId,
+        taskKind: "regular" as const,
+        requirePlanApproval: false,
+        taskState: { ...mcpTaskState("planning"), planGate: "validating" as const },
+        validationEffort: "light" as const,
+      };
+      const awaitingUser = {
+        ...validating,
+        requirePlanApproval: true,
+        taskState: { ...mcpTaskState("planning"), planGate: "awaiting_user" as const },
+        validationEffort: "off" as const,
+      };
+      const poll = (session: Parameters<typeof observePersistedPollEpisode>[1]) =>
+        observePersistedPollEpisode(db, session, "read", { ref: session.taskWire });
+      const activeEpisode = async (agentId: number) =>
+        (
+          await db
+            .select()
+            .from(pollGuardrailEpisodes)
+            .where(
+              and(
+                eq(pollGuardrailEpisodes.agentId, agentId),
+                isNull(pollGuardrailEpisodes.endedAt),
+              ),
+            )
+        )[0];
+
+      // A worker doing its todos and a validator running the round are not
+      // waiting on either task-state gate.
+      for (const session of [
+        { ...validating, agentId: worker.id, role: "worker" as const, isValidator: false },
+        { ...validating, agentId: worker.id, role: "worker" as const, isValidator: true },
+        { ...awaitingUser, agentId: worker.id, role: "worker" as const, isValidator: false },
+      ]) {
+        for (let n = 1; n <= 8; n += 1) {
+          await expect(poll(session)).resolves.toEqual({ handled: true, nudge: null });
+        }
+      }
+      expect(
+        await db
+          .select()
+          .from(pollGuardrailEpisodes)
+          .where(eq(pollGuardrailEpisodes.agentId, worker.id)),
+      ).toEqual([]);
+
+      // The coordinator still waits on both.
+      for (const [state, waitingReason] of [
+        [validating, "validation_gate"],
+        [awaitingUser, "plan_approval"],
+      ] as const) {
+        const session = { ...state, agentId: s.coordinator.id, role: "coordinator" as const };
+        for (let n = 1; n <= POLL_LOOP_THRESHOLD; n += 1) {
+          expect((await poll(session)).nudge).toBe(
+            n >= POLL_LOOP_THRESHOLD ? POLL_LOOP_MESSAGE : null,
+          );
+        }
+        expect(await activeEpisode(s.coordinator.id)).toMatchObject({
+          waitingReason,
+          consecutivePolls: POLL_LOOP_THRESHOLD,
+        });
+        await observePersistedPollEpisode(db, session, "create_todo", {});
+      }
+
+      // A worker's own open question still gates it during validation.
+      await db.insert(todos).values({
+        id: ulid(),
+        taskId: s.taskId,
+        seq: 1,
+        content: "which ledger owns retries?",
+        kind: "question",
+        targetType: "agent",
+        targetAgentId: s.coordinator.id,
+        createdByAgentId: worker.id,
+        completed: false,
+      });
+      const asking = { ...validating, agentId: worker.id, role: "worker" as const };
+      for (let n = 1; n <= POLL_LOOP_THRESHOLD; n += 1) {
+        expect((await poll(asking)).nudge).toBe(
+          n >= POLL_LOOP_THRESHOLD ? POLL_LOOP_MESSAGE : null,
+        );
+      }
+      expect(await activeEpisode(worker.id)).toMatchObject({
+        audience: "worker",
+        waitingReason: "question",
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("ends an active episode on a productive tool call", async () => {
     const { db, pglite } = await createTestDatabase();

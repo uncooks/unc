@@ -337,7 +337,11 @@ for (const surface of ["native", "slack"] as const) {
     await sourceArtifact.click();
     const sourceDrawer = page.getByRole("dialog").last();
     await expect(sourceDrawer).toContainText("Handoff source conversation");
-    const openSource = sourceDrawer.getByRole("link", { name: "Open task" });
+    // The handoff row's title is the drawer's context fact.
+    await expect(sourceDrawer.getByTestId("task-drawer-context")).toHaveText(
+      "Source: Handoff source conversation",
+    );
+    const openSource = sourceDrawer.getByTestId("task-drawer-open-full-page");
     await expect(openSource).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`${surface}-source-provenance-390.png`) });
     await openSource.click();
@@ -353,14 +357,14 @@ for (const surface of ["native", "slack"] as const) {
     await expect(artifact).toBeVisible();
     await artifact.click();
     const targetDrawer = page.getByRole("dialog").last();
-    await expect(targetDrawer.getByRole("link", { name: "Open task" })).toBeVisible();
+    await expect(targetDrawer.getByTestId("task-drawer-open-full-page")).toBeVisible();
     await expect(targetDrawer).toContainText("Implement the browser handoff slice.");
     await client.project.removeLink.mutate({
       projectId: source.projectId,
       targetProjectId: target.projectId,
     });
     await expect(targetDrawer).toContainText("Development task unavailable");
-    await expect(targetDrawer.getByRole("link", { name: "Open task" })).toHaveCount(0);
+    await expect(targetDrawer.getByTestId("task-drawer-open-full-page")).toHaveCount(0);
     await expect(targetDrawer).not.toContainText("Implement the browser handoff slice.");
     const postRevocationTargetReads: string[] = [];
     page.on("request", (request) => {

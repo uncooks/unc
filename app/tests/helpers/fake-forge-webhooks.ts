@@ -287,7 +287,7 @@ export function gitlabWebhookPayload(
 
 /** The exact raw bytes and hashes travel together, including for replay/tamper tests. */
 export function signGithubWebhook(input: {
-  event: FakeGithubRoutedEvent | "installation" | "installation_repositories" | "ping";
+  event: FakeGithubRoutedEvent | "release" | "installation" | "installation_repositories" | "ping";
   payload: JsonValue;
   projectId?: string;
   secret?: string;

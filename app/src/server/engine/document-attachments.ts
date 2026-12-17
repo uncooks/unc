@@ -1,3 +1,8 @@
+import {
+  activeDocumentTaskAttachmentSql,
+  type DocumentTaskAttachmentRow,
+  asDocumentTaskAttachment,
+} from "@/server/db/task-attachment-rows";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import {
   lockGoalChildParentRows,
@@ -30,7 +35,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, ilike, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { taskWritableByHumanSql } from "@/server/db/task-visibility";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
@@ -44,7 +49,7 @@ import {
   members,
   pendingAgentInputs,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
   type CoveredAttachmentNotice,
@@ -96,7 +101,7 @@ export interface DocumentAttachmentAccess {
 }
 
 export interface DocumentAttachmentMutationResult {
-  attachment: typeof taskDocumentAttachments.$inferSelect;
+  attachment: DocumentTaskAttachmentRow;
   changed: boolean;
   notice: DocumentAttachmentNoticeTrigger | null;
 }
@@ -122,7 +127,7 @@ export interface AuthorizedDocumentReadTarget {
     currentRevisionId: string;
   };
   project: typeof projects.$inferSelect;
-  attachment: typeof taskDocumentAttachments.$inferSelect | null;
+  attachment: DocumentTaskAttachmentRow | null;
   effectiveAttachment: EffectiveDocumentAttachment | null;
   effectiveAccess: TaskDocumentAgentAccess | null;
   requestedVersion: number | null;
@@ -696,12 +701,12 @@ async function liveCoveredAttachmentNoticeTrigger(
       sequence: documents.seq,
       version: documentRevisions.version,
     })
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .innerJoin(
       documents,
       and(
-        eq(documents.projectId, taskDocumentAttachments.documentProjectId),
-        eq(documents.id, taskDocumentAttachments.documentId),
+        eq(documents.projectId, taskAttachments.sourceProjectId),
+        eq(documents.id, taskAttachments.documentId),
       ),
     )
     .innerJoin(projects, eq(projects.id, documents.projectId))
@@ -715,10 +720,10 @@ async function liveCoveredAttachmentNoticeTrigger(
     )
     .where(
       and(
-        eq(taskDocumentAttachments.id, trigger.attachmentId),
-        eq(taskDocumentAttachments.taskId, trigger.taskId),
-        eq(taskDocumentAttachments.consumedRevisionId, revisionId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.id, trigger.attachmentId),
+        eq(taskAttachments.taskId, trigger.taskId),
+        eq(taskAttachments.consumedRevisionId, revisionId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1);
@@ -812,7 +817,7 @@ export async function publishDocumentAttachmentTaskChanges(
     .filter((trigger) => trigger.publicationOwner !== "creation")
     .map((trigger) => trigger.taskId);
   if (taskIds.length === 0) return;
-  await publishDocumentTaskChanges(db, { taskIds, sources: ["task_document_attachments"] });
+  await publishDocumentTaskChanges(db, { taskIds, sources: ["task_attachments"] });
 }
 
 /** Attempt delivery of rows already reserved by an attachment producer transaction. */
@@ -852,7 +857,25 @@ export async function dispatchDocumentAttachmentNotices(
   }
 }
 
-/** A repeated grant is sticky. It neither refreshes consumption nor changes access. */
+export type DocumentAttachmentOrigin = "setup" | "independent";
+
+/** Add provenance under the attachment owner locks without advancing or notifying. */
+export async function recordDocumentAttachmentOriginInTransaction(
+  tx: Tx,
+  row: DocumentTaskAttachmentRow,
+  origin: DocumentAttachmentOrigin,
+): Promise<DocumentTaskAttachmentRow> {
+  if (row[origin]) return row;
+  const [updated] = await tx
+    .update(taskAttachments)
+    .set(origin === "setup" ? { setup: true } : { independent: true })
+    .where(and(eq(taskAttachments.id, row.id), activeDocumentTaskAttachmentSql(taskAttachments)))
+    .returning();
+  if (!updated) throw new McpToolError("document attachment changed; retry");
+  return asDocumentTaskAttachment(updated);
+}
+
+/** A repeated grant adds provenance without refreshing consumption or changing access. */
 export async function grantDocumentAttachmentAsHumanInTransaction(
   tx: Tx,
   actor: HumanDocumentAttachmentActor,
@@ -863,7 +886,7 @@ export async function grantDocumentAttachmentAsHumanInTransaction(
     role: TaskDocumentAttachmentRole;
     agentAccess: TaskDocumentAgentAccess;
   },
-  options: { providerSynchronization?: "deferred" } = {},
+  options: { providerSynchronization?: "deferred"; origin?: DocumentAttachmentOrigin } = {},
 ): Promise<DocumentAttachmentMutationResult> {
   const owner = await lockHumanAttachmentOwners(tx, actor, input);
   const revision = await exactRevision(
@@ -873,31 +896,39 @@ export async function grantDocumentAttachmentAsHumanInTransaction(
   );
   const [existing] = await tx
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskProjectId, owner.task.projectId),
-        eq(taskDocumentAttachments.taskId, owner.task.id),
-        eq(taskDocumentAttachments.documentProjectId, owner.document.projectId),
-        eq(taskDocumentAttachments.documentId, owner.document.id),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskProjectId, owner.task.projectId),
+        eq(taskAttachments.taskId, owner.task.id),
+        eq(taskAttachments.sourceProjectId, owner.document.projectId),
+        eq(taskAttachments.documentId, owner.document.id),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1)
     .for("update");
+  const origin = options.origin ?? "independent";
   if (existing) {
-    return { attachment: existing, changed: false, notice: null };
+    const attachment = await recordDocumentAttachmentOriginInTransaction(
+      tx,
+      asDocumentTaskAttachment(existing),
+      origin,
+    );
+    return { attachment, changed: false, notice: null };
   }
 
   await assertNormalWorkProjectAuthorityHeld(tx, owner.task.projectId);
   await assertNormalWorkProjectAuthorityHeld(tx, owner.document.projectId);
 
   const [attachment] = await tx
-    .insert(taskDocumentAttachments)
+    .insert(taskAttachments)
     .values({
       id: ulid(),
       accountId: owner.hostProject.accountId,
-      documentProjectId: owner.document.projectId,
+      sourceProjectId: owner.document.projectId,
+      kind: "document",
+      [origin]: true,
       documentId: owner.document.id,
       taskProjectId: owner.task.projectId,
       taskId: owner.task.id,
@@ -921,7 +952,7 @@ export async function grantDocumentAttachmentAsHumanInTransaction(
     source: "human_attachment",
     providerSynchronization: options.providerSynchronization,
   });
-  return { attachment, changed: true, notice };
+  return { attachment: asDocumentTaskAttachment(attachment), changed: true, notice };
 }
 
 /**
@@ -940,14 +971,17 @@ export async function insertParentAgentDocumentAttachmentInTransaction(
     agentAccess: TaskDocumentAgentAccess;
     grantedByUserId: string;
     agentId: number;
+    origin?: DocumentAttachmentOrigin;
   },
 ): Promise<DocumentAttachmentNoticeTrigger> {
   const [attachment] = await tx
-    .insert(taskDocumentAttachments)
+    .insert(taskAttachments)
     .values({
       id: ulid(),
       accountId: input.accountId,
-      documentProjectId: input.document.projectId,
+      sourceProjectId: input.document.projectId,
+      kind: "document",
+      [input.origin ?? "independent"]: true,
       documentId: input.document.id,
       taskProjectId: input.task.projectId,
       taskId: input.task.id,
@@ -1037,7 +1071,7 @@ export async function grantDocumentAttachmentAsHuman(
   if (committed.result.changed) {
     await publishDocumentTaskChanges(db, {
       taskIds: [committed.result.attachment.taskId],
-      sources: ["task_document_attachments"],
+      sources: ["task_attachments"],
     });
   }
   await emitted.publish(db);
@@ -1066,7 +1100,7 @@ export function grantDocumentAttachmentFromAuthenticatedIngress(
 async function loadAttachmentRevisionRef(
   tx: Tx,
   owner: LockedAttachmentOwners,
-  attachment: typeof taskDocumentAttachments.$inferSelect,
+  attachment: DocumentTaskAttachmentRow,
 ): Promise<string> {
   return (await exactRevision(tx, owner, attachment.consumedRevisionId)).ref;
 }
@@ -1079,43 +1113,59 @@ async function loadAttachmentRevisionRef(
 export async function revokeDocumentAttachmentAsHumanInTransaction(
   tx: Tx,
   actor: HumanDocumentAttachmentActor,
-  input: { documentId: string; taskId: string },
+  input: { documentId: string; taskId: string; setupOnly?: boolean },
   missing: "throw" | "ignore" = "throw",
 ): Promise<DocumentAttachmentMutationResult | null> {
   const owner = await lockHumanAttachmentOwners(tx, actor, input);
-  const [attachment] = await tx
+  const [row] = await tx
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskProjectId, owner.task.projectId),
-        eq(taskDocumentAttachments.taskId, owner.task.id),
-        eq(taskDocumentAttachments.documentProjectId, owner.document.projectId),
-        eq(taskDocumentAttachments.documentId, owner.document.id),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskProjectId, owner.task.projectId),
+        eq(taskAttachments.taskId, owner.task.id),
+        eq(taskAttachments.sourceProjectId, owner.document.projectId),
+        eq(taskAttachments.documentId, owner.document.id),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1)
     .for("update");
-  if (!attachment) {
+  if (!row) {
     if (missing === "ignore") return null;
     throw new McpToolError("document attachment not found");
+  }
+  const attachment = asDocumentTaskAttachment(row);
+  if (input.setupOnly && !attachment.setup) return null;
+  if (input.setupOnly && attachment.independent) {
+    await tx
+      .update(taskAttachments)
+      .set({ setup: false })
+      .where(
+        and(
+          eq(taskAttachments.id, attachment.id),
+          activeDocumentTaskAttachmentSql(taskAttachments),
+        ),
+      );
+    return null;
   }
   const previousRevisionRef = await loadAttachmentRevisionRef(tx, owner, attachment);
   const revokedAt = new Date();
   const [revoked] = await tx
-    .update(taskDocumentAttachments)
+    .update(taskAttachments)
     .set({
       revokedAt,
+      setup: false,
+      independent: false,
       revokedByUserId: actor.userId,
       revokedByAgentId: null,
       updatedAt: revokedAt,
     })
     .where(
       and(
-        eq(taskDocumentAttachments.id, attachment.id),
-        eq(taskDocumentAttachments.consumedRevisionId, attachment.consumedRevisionId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.id, attachment.id),
+        eq(taskAttachments.consumedRevisionId, attachment.consumedRevisionId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .returning();
@@ -1132,7 +1182,7 @@ export async function revokeDocumentAttachmentAsHumanInTransaction(
     actor: { kind: "user", id: actor.userId },
     source: "human_attachment",
   });
-  return { attachment: revoked, changed: true, notice };
+  return { attachment: asDocumentTaskAttachment(revoked), changed: true, notice };
 }
 
 export async function revokeDocumentAttachmentAsHuman(
@@ -1148,7 +1198,7 @@ export async function revokeDocumentAttachmentAsHuman(
   });
   await publishDocumentTaskChanges(db, {
     taskIds: [committed.attachment.taskId],
-    sources: ["task_document_attachments"],
+    sources: ["task_attachments"],
   });
   return committed;
 }
@@ -1174,36 +1224,49 @@ export async function updateDocumentAttachmentAccessAsHumanInTransaction(
   },
 ): Promise<DocumentAttachmentMutationResult> {
   const owner = await lockHumanAttachmentOwners(tx, actor, input);
-  const [attachment] = await tx
+  const [row] = await tx
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskProjectId, owner.task.projectId),
-        eq(taskDocumentAttachments.taskId, owner.task.id),
-        eq(taskDocumentAttachments.documentProjectId, owner.document.projectId),
-        eq(taskDocumentAttachments.documentId, owner.document.id),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskProjectId, owner.task.projectId),
+        eq(taskAttachments.taskId, owner.task.id),
+        eq(taskAttachments.sourceProjectId, owner.document.projectId),
+        eq(taskAttachments.documentId, owner.document.id),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1)
     .for("update");
-  if (!attachment) throw new McpToolError("document attachment not found");
-  if (attachment.role === input.role && attachment.agentAccess === input.agentAccess)
-    return { attachment, changed: false, notice: null };
+  if (!row) throw new McpToolError("document attachment not found");
+  const attachment = asDocumentTaskAttachment(row);
+  if (attachment.role === input.role && attachment.agentAccess === input.agentAccess) {
+    const independent = await recordDocumentAttachmentOriginInTransaction(
+      tx,
+      attachment,
+      "independent",
+    );
+    return { attachment: independent, changed: false, notice: null };
+  }
   const revisionRef = await loadAttachmentRevisionRef(tx, owner, attachment);
-  const [updated] = await tx
-    .update(taskDocumentAttachments)
-    .set({ role: input.role, agentAccess: input.agentAccess, updatedAt: new Date() })
+  const [updatedRow] = await tx
+    .update(taskAttachments)
+    .set({
+      role: input.role,
+      agentAccess: input.agentAccess,
+      independent: true,
+      updatedAt: new Date(),
+    })
     .where(
       and(
-        eq(taskDocumentAttachments.id, attachment.id),
-        eq(taskDocumentAttachments.consumedRevisionId, attachment.consumedRevisionId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.id, attachment.id),
+        eq(taskAttachments.consumedRevisionId, attachment.consumedRevisionId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .returning();
-  if (!updated) throw new McpToolError("document attachment changed; retry");
+  if (!updatedRow) throw new McpToolError("document attachment changed; retry");
+  const updated = asDocumentTaskAttachment(updatedRow);
   const notice = await recordAttachmentChange(tx, {
     taskId: owner.task.id,
     attachmentId: attachment.id,
@@ -1242,7 +1305,7 @@ export async function updateDocumentAttachmentAccessAsHuman(
   if (committed.changed) {
     await publishDocumentTaskChanges(db, {
       taskIds: [committed.attachment.taskId],
-      sources: ["task_document_attachments"],
+      sources: ["task_attachments"],
     });
   }
   return committed;
@@ -1278,31 +1341,31 @@ export async function advanceAttachmentForDirectWriteInTransaction(
 ): Promise<boolean> {
   const [attachment] = await tx
     .select()
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.accountId, input.accountId),
-        eq(taskDocumentAttachments.taskProjectId, input.taskProjectId),
-        eq(taskDocumentAttachments.taskId, input.taskId),
-        eq(taskDocumentAttachments.documentProjectId, input.documentProjectId),
-        eq(taskDocumentAttachments.documentId, input.documentId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.accountId, input.accountId),
+        eq(taskAttachments.taskProjectId, input.taskProjectId),
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.sourceProjectId, input.documentProjectId),
+        eq(taskAttachments.documentId, input.documentId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
     .limit(1)
     .for("update");
   if (attachment?.consumedRevisionId !== input.base.id) return false;
   const [advanced] = await tx
-    .update(taskDocumentAttachments)
+    .update(taskAttachments)
     .set({ consumedRevisionId: input.written.id, updatedAt: new Date() })
     .where(
       and(
-        eq(taskDocumentAttachments.id, attachment.id),
-        eq(taskDocumentAttachments.consumedRevisionId, input.base.id),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.id, attachment.id),
+        eq(taskAttachments.consumedRevisionId, input.base.id),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
-    .returning({ id: taskDocumentAttachments.id });
+    .returning({ id: taskAttachments.id });
   if (!advanced) throw new McpToolError("document attachment changed; re-read and retry");
   await recordAttachmentChange(tx, {
     taskId: input.taskId,
@@ -1393,22 +1456,23 @@ export async function advanceDocumentAttachment(
     if (document.document.currentRevisionId !== input.revisionId) {
       throw new McpToolError("document attachment can advance only to the current revision");
     }
-    const [attachment] = await tx
+    const [attachmentRow] = await tx
       .select()
-      .from(taskDocumentAttachments)
+      .from(taskAttachments)
       .where(
         and(
-          eq(taskDocumentAttachments.accountId, input.accountId),
-          eq(taskDocumentAttachments.taskProjectId, input.taskProjectId),
-          eq(taskDocumentAttachments.taskId, input.taskId),
-          eq(taskDocumentAttachments.documentProjectId, input.documentProjectId),
-          eq(taskDocumentAttachments.documentId, input.documentId),
-          isNull(taskDocumentAttachments.revokedAt),
+          eq(taskAttachments.accountId, input.accountId),
+          eq(taskAttachments.taskProjectId, input.taskProjectId),
+          eq(taskAttachments.taskId, input.taskId),
+          eq(taskAttachments.sourceProjectId, input.documentProjectId),
+          eq(taskAttachments.documentId, input.documentId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
         ),
       )
       .limit(1)
       .for("update");
-    if (!attachment) throw new McpToolError("document attachment not found");
+    if (!attachmentRow) throw new McpToolError("document attachment not found");
+    const attachment = asDocumentTaskAttachment(attachmentRow);
     if (
       input.expectedConsumedRevisionId !== undefined &&
       attachment.consumedRevisionId !== input.expectedConsumedRevisionId &&
@@ -1460,13 +1524,13 @@ export async function advanceDocumentAttachment(
     }
     const now = new Date();
     const [advanced] = await tx
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ consumedRevisionId: revision.id, updatedAt: now })
       .where(
         and(
-          eq(taskDocumentAttachments.id, attachment.id),
-          eq(taskDocumentAttachments.consumedRevisionId, attachment.consumedRevisionId),
-          isNull(taskDocumentAttachments.revokedAt),
+          eq(taskAttachments.id, attachment.id),
+          eq(taskAttachments.consumedRevisionId, attachment.consumedRevisionId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
         ),
       )
       .returning();
@@ -1505,12 +1569,15 @@ export async function advanceDocumentAttachment(
         userId: input.userId,
       });
     }
-    return { result: { attachment: advanced, changed: true, notice }, scheduled };
+    return {
+      result: { attachment: asDocumentTaskAttachment(advanced), changed: true, notice },
+      scheduled,
+    };
   });
   if (committed.result.changed) {
     await publishDocumentTaskChanges(db, {
       taskIds: [committed.result.attachment.taskId],
-      sources: ["task_document_attachments"],
+      sources: ["task_attachments"],
     });
   }
   await emitted.publish(db);
@@ -1581,41 +1648,43 @@ export async function listTaskDocumentAttachments(
   const grantIds = effective.flatMap((entry) => entry.grants.map((grant) => grant.id));
   const rows = await db
     .select({
-      attachment: taskDocumentAttachments,
+      attachment: taskAttachments,
       document: documents,
       projectSlug: projects.slug,
       revisionVersion: documentRevisions.version,
     })
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .innerJoin(
       documents,
       and(
-        eq(documents.projectId, taskDocumentAttachments.documentProjectId),
-        eq(documents.id, taskDocumentAttachments.documentId),
+        eq(documents.projectId, taskAttachments.sourceProjectId),
+        eq(documents.id, taskAttachments.documentId),
       ),
     )
     .innerJoin(projects, eq(projects.id, documents.projectId))
     .innerJoin(
       documentRevisions,
       and(
-        eq(documentRevisions.documentId, taskDocumentAttachments.documentId),
-        eq(documentRevisions.id, taskDocumentAttachments.consumedRevisionId),
+        eq(documentRevisions.documentId, taskAttachments.documentId),
+        eq(documentRevisions.id, taskAttachments.consumedRevisionId),
       ),
     )
     .where(
       and(
-        eq(taskDocumentAttachments.accountId, host.accountId),
-        sql`(${taskDocumentAttachments.taskId} = ${input.taskId} OR ${grantIds.length > 0 ? inArray(taskDocumentAttachments.id, grantIds) : sql`false`})`,
-        input.includeRevoked === true ? undefined : isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.accountId, host.accountId),
+        sql`(${taskAttachments.taskId} = ${input.taskId} OR ${grantIds.length > 0 ? inArray(taskAttachments.id, grantIds) : sql`false`})`,
+        input.includeRevoked === true
+          ? and(eq(taskAttachments.kind, "document"), eq(taskAttachments.originPending, false))
+          : activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
-    .orderBy(desc(taskDocumentAttachments.updatedAt), desc(taskDocumentAttachments.id));
+    .orderBy(desc(taskAttachments.updatedAt), desc(taskAttachments.id));
   return rows.map((row) => ({
-    ...row.attachment,
+    ...asDocumentTaskAttachment(row.attachment),
     inherited: row.attachment.taskId !== input.taskId,
     effectiveAccess:
       effective.find((entry) => entry.documentId === row.document.id)?.agentAccess ??
-      row.attachment.agentAccess,
+      asDocumentTaskAttachment(row.attachment).agentAccess,
     title: row.document.title,
     kind: row.document.kind,
     documentRef: formatDocumentRef(row.projectSlug, row.document.seq),
@@ -1670,8 +1739,8 @@ export async function listAttachableDocuments(db: AppDb, input: ListAttachableDo
     .select({
       document: documents,
       projectSlug: projects.slug,
-      attachedId: taskDocumentAttachments.id,
-      consumedRevisionId: taskDocumentAttachments.consumedRevisionId,
+      attachedId: taskAttachments.id,
+      consumedRevisionId: taskAttachments.consumedRevisionId,
     })
     .from(documents)
     .innerJoin(projects, eq(projects.id, documents.projectId))
@@ -1680,13 +1749,13 @@ export async function listAttachableDocuments(db: AppDb, input: ListAttachableDo
       and(eq(documentKinds.projectId, documents.projectId), eq(documentKinds.name, documents.kind)),
     )
     .leftJoin(
-      taskDocumentAttachments,
+      taskAttachments,
       input.taskId === undefined
         ? sql`false`
         : and(
-            eq(taskDocumentAttachments.taskId, input.taskId),
-            eq(taskDocumentAttachments.documentId, documents.id),
-            isNull(taskDocumentAttachments.revokedAt),
+            eq(taskAttachments.taskId, input.taskId),
+            eq(taskAttachments.documentId, documents.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
     )
     .where(
@@ -1694,7 +1763,7 @@ export async function listAttachableDocuments(db: AppDb, input: ListAttachableDo
         eq(projects.accountId, host.accountId),
         eq(documents.state, "live"),
         // Deleted from the Library: offered only to a task that already holds it.
-        or(ne(documents.retentionState, "released"), isNotNull(taskDocumentAttachments.id)),
+        or(ne(documents.retentionState, "released"), isNotNull(taskAttachments.id)),
         // A mention picks a document by name; body text is not a match.
         query
           ? and(

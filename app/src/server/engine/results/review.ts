@@ -1,9 +1,9 @@
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  prepareParentAgentDocumentRefParticipantsInTransaction,
+  applyParentAgentTaskRefsInTransaction,
+  validateParentAgentTaskRefsInTransaction,
   publishParentAgentDocumentGrants,
   type ParentAgentDocumentGrants,
-  type ParentAgentDocumentRefs,
+  type PreparedParentAgentTaskRefs,
 } from "@/server/engine/parent-agent-document-refs";
 import {
   RESULT_ACCEPT_BLOCK_MESSAGES,
@@ -202,7 +202,7 @@ import {
 } from "@/server/engine/wireframe-ref-ingress";
 import {
   attachHumanTextReferencesInTransaction,
-  prepareHumanTextReferenceParticipantsInTransaction,
+  prevalidateHumanTextReferencesInTransaction,
   emptyHumanTextAttachments,
   publishHumanTextAttachments,
   reserveHumanTextAttachmentNoticesInTransaction,
@@ -1075,8 +1075,8 @@ interface RequestResultChangesInput {
    * `authorControlledFeedback` cites, as chat does.
    */
   grantsDocuments?: boolean;
-  /** A collab coordinator's feedback attaches the cross-project documents it cites. */
-  parentDocumentRefs?: ParentAgentDocumentRefs;
+  externalBestEffort?: true;
+
   /** Browser feedback routes agent mentions like task chat; validators only join. */
   mentionRoute?: TextMentionRoute;
 }
@@ -1174,6 +1174,8 @@ export interface RequestResultChangesOptions {
   repairOwner?: ResultReviewRepairOwner;
   onQueued?: (tx: Tx, pendingInputId: string | null) => Promise<void>;
   allowNoRecipient?: boolean;
+  /** Prefix shared with the collab MCP fence, or acquired here by a direct caller. */
+  prepareParentTaskRefs?: (tx: Tx) => Promise<PreparedParentAgentTaskRefs | undefined>;
   beforeWrite?: (tx: Tx) => Promise<void>;
   recipientAgentId?: number;
 }
@@ -1218,14 +1220,23 @@ export async function prevalidateResultChanges(
   if (replay) return;
   if (input.actor.kind === "user" && input.authorControlledFeedback !== undefined) {
     const actor = input.actor;
-    await db.transaction((tx) =>
-      validateWireframeReferencesInTransaction(tx, {
-        kind: "author_controlled_wireframe_text",
-        markdown: input.authorControlledFeedback ?? "",
-        taskId: input.taskId,
-        actor: { kind: "human", userId: actor.id },
-      }),
-    );
+    await db.transaction(async (tx) => {
+      if (input.grantsDocuments) {
+        await prevalidateHumanTextReferencesInTransaction(tx, {
+          markdown: input.authorControlledFeedback ?? "",
+          taskId: input.taskId,
+          userId: actor.id,
+          externalBestEffort: input.externalBestEffort,
+        });
+      } else {
+        await validateWireframeReferencesInTransaction(tx, {
+          kind: "author_controlled_wireframe_text",
+          markdown: input.authorControlledFeedback ?? "",
+          taskId: input.taskId,
+          actor: { kind: "human", userId: actor.id },
+        });
+      }
+    });
   }
 }
 
@@ -1234,47 +1245,12 @@ export async function requestResultChangesAs(
   input: RequestResultChangesAsInput,
   options: Readonly<RequestResultChangesOptions> = {},
 ): Promise<ResultReviewCommandResult> {
-  await prevalidateResultChanges(db, input, options);
+  if (!input.grantsDocuments) await prevalidateResultChanges(db, input, options);
   const committed = await retryResultReviewPreparation(() =>
     withResultInputInvalidationDrain(db, () =>
-      withNotificationPublicationTransaction(db, async (tx) => {
-        const grantsHumanText =
-          input.actor.kind === "user" &&
-          input.grantsDocuments === true &&
-          input.authorControlledFeedback !== undefined;
-        if (grantsHumanText || input.parentDocumentRefs) {
-          const replay = await findReviewReplay(
-            tx,
-            reviewCommandIdentity({
-              taskId: input.taskId,
-              resultId: input.resultId,
-              attemptId: input.attemptId,
-              commandId: input.commandId,
-              actor: input.actor,
-              parentAcceptance: input.parentAcceptance,
-              decision: "changes_requested",
-              requestHash: reviewRequestHash({
-                ...input,
-                decision: "changes_requested",
-                feedbackDelivery: options.feedback,
-              }),
-            }),
-          );
-          if (!replay && grantsHumanText && input.actor.kind === "user")
-            await prepareHumanTextReferenceParticipantsInTransaction(tx, {
-              userId: input.actor.id,
-              taskId: input.taskId,
-              markdown: input.authorControlledFeedback ?? "",
-            });
-          if (!replay)
-            await prepareParentAgentDocumentRefParticipantsInTransaction(
-              tx,
-              input.parentDocumentRefs,
-              db,
-            );
-        }
-        return requestResultChangesAsInTransaction(tx, input, options);
-      }),
+      withNotificationPublicationTransaction(db, (tx) =>
+        requestResultChangesAsInTransaction(tx, input, options),
+      ),
     ),
   );
   await publishResultReviewPostcommit(db, committed.postcommit);
@@ -1297,19 +1273,6 @@ async function requestResultChangesAsInTransactionBody(
   options: Readonly<RequestResultChangesOptions> = {},
 ): Promise<ResultReviewTransaction<ResultReviewCommandResult>> {
   const db = rawTx as never as AppDb;
-  if (input.parentAcceptance)
-    await prelockCollabParentReview(
-      rawTx,
-      { ...input, parentAcceptance: input.parentAcceptance },
-      "changes_requested",
-    );
-  await options.beforeTaskLock?.(rawTx);
-  if (input.parentAcceptance) {
-    if (input.actor.kind !== "agent" || input.actor.id !== input.parentAcceptance.actorAgentId)
-      throw new McpToolError("parent change request actor conflicts");
-    await authorizeCollabParentCommand(rawTx, input.taskId, input.parentAcceptance);
-  } else if (input.actor.kind === "agent")
-    throw new McpToolError("agent change request requires parent authority");
   if (!input.feedback.trim()) throw new McpToolError("feedback is required");
   const actor = input.actor;
   const source =
@@ -1335,6 +1298,20 @@ async function requestResultChangesAsInTransactionBody(
     requestHash,
   });
   const replay = await findReviewReplay(db, commandIdentity);
+  const parentTaskRefs = replay ? undefined : await options.prepareParentTaskRefs?.(rawTx);
+  if (input.parentAcceptance)
+    await prelockCollabParentReview(
+      rawTx,
+      { ...input, parentAcceptance: input.parentAcceptance },
+      "changes_requested",
+    );
+  await options.beforeTaskLock?.(rawTx);
+  if (input.parentAcceptance) {
+    if (input.actor.kind !== "agent" || input.actor.id !== input.parentAcceptance.actorAgentId)
+      throw new McpToolError("parent change request actor conflicts");
+    await authorizeCollabParentCommand(rawTx, input.taskId, input.parentAcceptance);
+  } else if (input.actor.kind === "agent")
+    throw new McpToolError("agent change request requires parent authority");
   if (replay) return { outcome: replay, postcommit: [] };
   if (options.repairOwner) {
     const [owner] = await rawTx
@@ -1344,7 +1321,21 @@ async function requestResultChangesAsInTransactionBody(
     if (!owner) throw new McpToolError("task not found");
     await lockNormalTaskCreation(rawTx, owner.projectId);
   }
-  const prelockInput = { ...input, decision: "changes_requested" as const };
+  const prelockInput = {
+    ...input,
+    decision: "changes_requested" as const,
+    ...(actor.kind === "user" &&
+    input.grantsDocuments &&
+    input.authorControlledFeedback !== undefined
+      ? {
+          humanFeedback: {
+            userId: actor.id,
+            markdown: input.authorControlledFeedback,
+            externalBestEffort: input.externalBestEffort,
+          },
+        }
+      : {}),
+  };
   if (!resultReviewTransactionPrelocks(rawTx, prelockInput)) {
     if (options.requireHeldPrelock)
       throw new ResultReviewPreparationStaleError("Result review prelock is required; retry");
@@ -1578,11 +1569,22 @@ async function requestResultChangesAsInTransactionBody(
       },
       onApplied: async (tx, event, context) => {
         attachments = emptyHumanTextAttachments();
-        documentGrants = await attachParentAgentDocumentRefsInTransaction(
-          tx,
-          input.parentDocumentRefs,
-          input.taskId,
-        );
+        if (parentTaskRefs) {
+          const admission = await validateParentAgentTaskRefsInTransaction(
+            tx,
+            parentTaskRefs,
+            input.taskId,
+          );
+          await validateWireframeReferencesInTransaction(tx, {
+            kind: "author_controlled_wireframe_text",
+            taskId: input.taskId,
+            markdown: input.feedback.trim(),
+            actor: { kind: "agent" },
+            preparedWireframeCitations: admission?.preparedWireframeCitations,
+            preparedWireframeCitationsOnly: true,
+          });
+          documentGrants = await applyParentAgentTaskRefsInTransaction(tx, admission);
+        }
         if (
           actor.kind === "user" &&
           input.authorControlledFeedback !== undefined &&
@@ -1594,6 +1596,7 @@ async function requestResultChangesAsInTransactionBody(
               userId: actor.id,
               taskId: input.taskId,
               markdown: input.authorControlledFeedback,
+              externalBestEffort: input.externalBestEffort,
             },
             { deferNotices: true },
           );

@@ -55,6 +55,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { setTestDb } from "@/server/db/client";
 import { withReadConnection } from "@/server/db/read-connection";
 import { handleMcpRequest } from "@/server/mcp/handler";
+import { installRuntimeReplicaPort, type RuntimePresence } from "@/server/replica/runtime-port";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
@@ -70,6 +71,7 @@ import {
   memories,
   memoryKinds,
   pendingAgentInputs,
+  projects,
   runtimes,
   runtimeSignalReceipts,
   resultAttemptPublications,
@@ -100,8 +102,8 @@ import * as effectSettlement from "@/server/task-state/effects/settlement";
 import * as publications from "@/server/scheduler/dispatch-collection";
 import { runResultMemoryApplication } from "@/server/engine/results/memory-application";
 import {
-  authorityForRuntime,
   localReadySessions,
+  localRuntimePresence,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
@@ -258,31 +260,6 @@ vi.mock("@/server/runtime/commands", async (original) => {
     }),
   };
 });
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  const { sessionAuthority } = await import("@/server/runtime/session-authority");
-  return {
-    ...actual,
-    authorityForRuntime: (id: string) => {
-      const fixture = process.env.UNC_ACCEPT_RESTART_FIXTURE;
-      if (!fixture) return actual.authorityForRuntime(id);
-      const { authority } = JSON.parse(fixture) as {
-        authority: ReturnType<typeof actual.authorityForRuntime>;
-      };
-      return authority?.runtimeId === id
-        ? sessionAuthority(
-            authority.runtimeId,
-            authority.connectionId,
-            authority.activeConnectionSeq,
-          )
-        : null;
-    },
-    isRuntimeConnected: (id: string) =>
-      process.env.UNC_ACCEPT_RESTART_BRIDGE ? true : actual.isRuntimeConnected(id),
-    runtimeHasCapability: (...args: Parameters<typeof actual.runtimeHasCapability>) =>
-      process.env.UNC_ACCEPT_RESTART_BRIDGE ? true : actual.runtimeHasCapability(...args),
-  };
-});
 
 /**
  * The subprocess's freeze waits for an exit the parent ingests. Under a loaded
@@ -416,11 +393,20 @@ it.skipIf(!process.env.UNC_ACCEPT_RESTART_FIXTURE)(
       requestId: string;
       crash: boolean;
       responseFile: string;
+      runtime: RuntimePresence;
     };
     const pool = new Pool({ connectionString: fixture.url });
     const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
     setTestDb(db);
     acceptJournalCrash.remaining = fixture.crash ? 1 : 0;
+    // The other replica owns the socket and its lease throughout both requests.
+    installRuntimeReplicaPort({
+      changed: () => undefined,
+      remote: (id) => (id === fixture.runtime.runtimeId ? fixture.runtime : undefined),
+      remoteIds: () => [fixture.runtime.runtimeId],
+      presenceComplete: () => true,
+      send: () => Promise.reject(new Error("restart worker must send through the owner bridge")),
+    });
     try {
       const response = await handleMcpRequest(
         new Request("http://localhost/mcp", {
@@ -445,6 +431,7 @@ it.skipIf(!process.env.UNC_ACCEPT_RESTART_FIXTURE)(
       expect(result).toMatchObject({ result: ACCEPT_OK });
       expect(fixture.crash, "crash worker must stop before returning").toBe(false);
     } finally {
+      installRuntimeReplicaPort(undefined);
       setTestDb(null);
       await pool.end();
     }
@@ -724,8 +711,8 @@ describePostgres("product SQL budgets", () => {
       "goalie-accept": 8,
       "approve-plan": 2,
       "answer-question": 2,
-      // One additional send fence for the measured Git ownership probe.
-      "start-task": 12,
+      // The spawned agent's MCP delivery adds one reachability-fenced transaction.
+      "start-task": 11,
       "ask-agent": 2,
       assign: 2,
     };
@@ -923,7 +910,7 @@ describePostgres("product SQL budgets", () => {
     // Privacy owns one pre-tx checkout; legacy retirement owns one pre-claim checkout.
     const ownedPhasePins = [
       ["pre-tx", 107, 3, 7],
-      ["effect:runtime_spawn", 112, 7, 26],
+      ["effect:runtime_spawn", 110, 7, 26],
       ["delivery:first start spawn and assignment", 44, 5, 17],
       ["delivery:first start integration mailbox wake", 6, 1, 2],
       ["delivery:first start detached upload purge", 4, 1, 2],
@@ -942,15 +929,15 @@ describePostgres("product SQL budgets", () => {
       must(phases["delivery:first start spawn and assignment"], "spawn sweep"),
     ];
     expect(spawnPhases.reduce((n, p) => n + p.statements, 0)).toBeLessThanOrEqual(
-      152 +
+      126 +
         phaseExtra("effect:runtime_spawn") +
         phaseExtra("delivery:first start spawn and assignment"),
     );
-    expect(spawnPhases.reduce((n, p) => n + p.transactions, 0)).toBeLessThanOrEqual(10);
+    expect(spawnPhases.reduce((n, p) => n + p.transactions, 0)).toBeLessThanOrEqual(8);
     // Pre-claim retirement and a separately published red cursor each use one checkout.
     expect(
       spawnPhases.reduce((n, p) => n + must(p.checkouts, "spawn checkouts"), 0),
-    ).toBeLessThanOrEqual(40);
+    ).toBeLessThanOrEqual(39);
     const receipts = sqlCounts(
       all.queries.filter((q) => q.label?.startsWith("signal:")),
       all.checkouts.filter((c) => c.label?.startsWith("signal:")),
@@ -982,8 +969,8 @@ describePostgres("product SQL budgets", () => {
     expect(standalone.statements, "standalone fixed receipt 100/8/25").toBeLessThanOrEqual(
       348 + ownedExtra + actorLockExtra,
     );
-    expect(standalone.transactions).toBeLessThanOrEqual(23);
-    expect(standalone.checkouts).toBeLessThanOrEqual(81);
+    expect(standalone.transactions).toBeLessThanOrEqual(21);
+    expect(standalone.checkouts).toBeLessThanOrEqual(79);
     const integratedWarm = {
       statements: actual.statements - cold.statements,
       transactions: actual.transactions - cold.transactions,
@@ -993,9 +980,9 @@ describePostgres("product SQL budgets", () => {
     // claim; checking first costs it one no-op drain preflight (`select agents`).
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
     expect(integratedWarm.statements, "integrated warm first-start").toBeLessThanOrEqual(
-      308 + extra + actorLockExtra + redRearmExtra,
+      281 + extra + actorLockExtra + redRearmExtra,
     );
-    expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(67);
+    expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(66);
     console.info(
       "PRODUCT_START_OWNERS",
       JSON.stringify({
@@ -3383,7 +3370,13 @@ describePostgres("product SQL budgets", () => {
               UNC_ACCEPT_RESTART_BRIDGE: `http://127.0.0.1:${address.port}`,
               UNC_ACCEPT_RESTART_FIXTURE: JSON.stringify({
                 url: url.toString(),
-                authority: authorityForRuntime(g.fixture.runtime.runtimeId),
+                runtime: must(
+                  localRuntimePresence().find(
+                    (presence) =>
+                      presence.runtimeId === g.fixture.runtime.runtimeId && presence.ready,
+                  ),
+                  "ready runtime on the socket owner",
+                ),
                 token: g.token,
                 ref: g.attemptRef,
                 requestId,
@@ -3416,6 +3409,11 @@ describePostgres("product SQL budgets", () => {
         });
       });
     let failed = false;
+    // Keep the real socket lease alive while fresh workers load independently.
+    const ws = g.fixture.peer.ws;
+    const heartbeat = setInterval(() => {
+      if (ws.readyState === ws.OPEN) ws.ping();
+    }, 30_000).unref();
     try {
       const runWithRuntimeOwner = async (crash: boolean) => {
         const stop = new AbortController();
@@ -3455,6 +3453,7 @@ describePostgres("product SQL budgets", () => {
       failed = true;
       throw error;
     } finally {
+      clearInterval(heartbeat);
       try {
         // Settle fixture demand while its runtime is connected; openRun also
         // asserts the shared inventory before another fixture resets connections.
@@ -3754,8 +3753,18 @@ describePostgres("product SQL budgets", () => {
   }
 
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
-  async function startTaskFixture(unrelatedOwners = 0): Promise<MutationFixture> {
-    const fixture = await h.createLiveTask(await freshAccount());
+  async function startTaskFixture(
+    unrelatedOwners = 0,
+    withRepositoryId = true,
+  ): Promise<MutationFixture> {
+    const fixture = await h.createLiveTask(await freshAccount(), { verifiedGit: false });
+    if (withRepositoryId) {
+      // The same code Start requires the repository's immutable identity.
+      await h.db
+        .update(projects)
+        .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
+        .where(eq(projects.id, fixture.scaffold.projectId));
+    }
     fixture.peer.responders.set("ProviderOp", {
       ackResult: (command) => {
         expect(command).toMatchObject({
@@ -3923,20 +3932,25 @@ describePostgres("product SQL budgets", () => {
       expect.stringContaining('from "account_keys"'),
     ]);
     const checkouts = settled.checkouts.filter((c) => c.label === owner);
-    const costs = [lease, reads, fence].map((part) => {
+    const cuts = [lease, reads, fence].map((part) => {
       const before = must(
         queries[queries.indexOf(must(part[0], "probe start")) - 1],
         "preceding query",
       );
       const last = must(part.at(-1), "probe end");
-      const pool = checkouts.filter(
-        (c) => c.issuedAt > before.issuedAt && c.issuedAt <= last.issuedAt,
-      );
-      const counts = sqlCounts(part, pool);
+      return {
+        queries: part,
+        checkouts: checkouts.filter(
+          (c) => c.issuedAt > before.issuedAt && c.issuedAt <= last.issuedAt,
+        ),
+      };
+    });
+    const costs = cuts.map(({ queries, checkouts }) => {
+      const counts = sqlCounts(queries, checkouts);
       return [
         counts.statements,
         counts.transactions,
-        guardrailQueries(part).size,
+        guardrailQueries(queries).size,
         counts.checkouts,
       ];
     });
@@ -3945,8 +3959,46 @@ describePostgres("product SQL budgets", () => {
       [3, 0, 0, 3],
       [12, 1, 1, 1],
     ]);
-    expect(queries.slice(start, end + 1)).toEqual([...lease, ...reads, ...fence]);
-    console.info("PRODUCT_START_GIT_PROBE", m.run, JSON.stringify(costs));
+    const proofQueries = new Set(cuts.flatMap((cut) => cut.queries));
+    const proofCheckouts = new Set(cuts.flatMap((cut) => cut.checkouts));
+    expect(queries.slice(start, end + 1)).toEqual([...proofQueries]);
+    expect(proofCheckouts.size).toBe(5);
+    expect(sqlCounts([...proofQueries], [...proofCheckouts])).toMatchObject({
+      statements: 29,
+      transactions: 2,
+      commits: 2,
+      rollbacks: 0,
+      checkouts: 5,
+    });
+
+    // Subtract the actual observations before existing dev categories are applied:
+    // the probe's one authority gate must not also receive ordinary guardrail credit.
+    const buckets = Object.fromEntries(
+      Object.entries(m.buckets).map(([name, bucket]) => [
+        name,
+        {
+          queries: bucket.queries.filter((q) => !proofQueries.has(q)),
+          checkouts: bucket.checkouts.filter((c) => !proofCheckouts.has(c)),
+        },
+      ]),
+    );
+    const remaining = must(buckets.toSettled, "settled outside repository probe");
+    const audit = process.env.UNC_FIRST_START_AUDIT;
+    if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
+    console.info(
+      "PRODUCT_START_GIT_PROBE",
+      m.run,
+      JSON.stringify({
+        cuts: costs,
+        raw: sqlCounts(settled.queries, settled.checkouts),
+        remaining: sqlCounts(remaining.queries, remaining.checkouts),
+      }),
+    );
+    return {
+      ...m,
+      buckets,
+      checkouts: must(buckets.total, "total outside repository probe").checkouts.length,
+    };
   }
 
   async function mutationRun(
@@ -3977,13 +4029,14 @@ describePostgres("product SQL budgets", () => {
         };
       },
     });
-    if (flow === "start-task" && run !== "replay") {
-      const probes = h.runFrames(measured.run).filter((frame) => frame.type === "ProviderOp");
-      expect(probes).toHaveLength(1);
-      assertGitOwnershipProbe(measured.m, must(probes[0], "Git ownership check").sentAt);
-    }
     assertClassified(measured.m);
-    return measured;
+    if (flow !== "start-task" || run === "replay") return measured;
+    const probes = h.runFrames(measured.run).filter((frame) => frame.type === "ProviderOp");
+    expect(probes).toHaveLength(1);
+    return {
+      ...measured,
+      m: assertGitOwnershipProbe(measured.m, must(probes[0], "Git ownership check").sentAt),
+    };
   }
 
   const MUTATIONS: [MutationFlow, () => Promise<MutationFixture>][] = [
@@ -4188,6 +4241,25 @@ describePostgres("product SQL budgets", () => {
     },
     300_000,
   );
+  it("start-task: no repository identity stops Start before dispatch", async () => {
+    const f = await startTaskFixture(0, false);
+    const run = await h.openRun(f.scope);
+    const invoke = await f.request(ulid());
+    await expect(invoke()).rejects.toMatchObject({
+      message: "Spawn failed",
+      cause: {
+        cause: {
+          cause: {
+            name: "ExecutionRepoUnavailableError",
+            message: "Verified repository identity is unavailable",
+          },
+        },
+      },
+    });
+    await h.settle(f.scope.sockets);
+    expect(runCommandTypes(run)).toEqual([]);
+    expect(await mutationState(f)).toMatchObject({ phase: "setup", agents: null, inputs: null });
+  });
 });
 
 // Production FIFO builders must bound demand before the shared-source windows.

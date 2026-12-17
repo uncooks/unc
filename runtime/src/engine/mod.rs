@@ -1,5 +1,6 @@
 pub mod agent_supervisor;
 mod artifact_upload;
+mod branch_prune;
 pub mod exit_status;
 mod fork_capture;
 mod git_push_renewal;
@@ -1913,6 +1914,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
+    prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
+    #[cfg(test)]
     spawn_setup_gate: AgentDelayGate,
     #[cfg(test)]
     predecessor_stop_gate: AgentDelayGate,
@@ -3332,6 +3335,8 @@ impl RuntimeEngine {
             worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            prune_seams: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_setup_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -8344,6 +8349,7 @@ impl RuntimeEngine {
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
+            Command::PruneBranches { repos } => self.prune_branches(repos).await,
             Command::ReconcileRetainedMetadata { entry, scope } => {
                 let engine = self.clone();
                 tokio::spawn(async move { engine.reconcile_retained(entry, scope).await })
@@ -14072,7 +14078,18 @@ async fn perform_spawn_inner(
         };
         let checkout_progress = progress_tx.clone();
         let spawn_repo_url = gc.repo_url.clone();
+        let spawn_branch = match &gc.worktree {
+            WorktreeKind::Branch { branch, .. } => Some(branch.clone()),
+            WorktreeKind::Detached { .. } => None,
+        };
         let preparation_future = async {
+            // Reserve the destination before waiting for its physical bucket lock.
+            let spawn_registration = match spawn_branch.as_deref() {
+                Some(branch) => Some(Arc::new(
+                    repo_locks.spawned().register(&bucket, branch).await,
+                )),
+                None => None,
+            };
             let repo_guard = Arc::new(repo_locks.acquire_normalized(&bucket).await);
             let git_phase = phase.clone();
             let wt_path = replacement_path;
@@ -14086,7 +14103,7 @@ async fn perform_spawn_inner(
                 let worktree_kind = gc.worktree.clone();
                 let review = review.clone();
                 let roots = engine.cleanup_roots.clone();
-                let guard = repo_guard.clone();
+                let guard = (repo_guard.clone(), spawn_registration.clone());
                 let handoff = spawn.legacy_park.clone();
                 let preparation = preparation.clone();
                 let ca = ca.clone();
@@ -14171,20 +14188,23 @@ async fn perform_spawn_inner(
             let prior_execution = if let (Some(resolved), Some(_)) =
                 (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
             {
-                crate::blocking::with_operation_lifetime(repo_guard.clone(), async {
-                    let prior = engine
-                        .persist_owned_session_before_replacement(
-                            &agent_id,
-                            &selection.binding,
-                            &wt_path,
-                        )
-                        .await?;
-                    signal_tx
-                        .snapshots
-                        .capture_replaced_checkout(&wt_path, &stores, resolved, None)
-                        .await;
-                    Ok::<_, RuntimeError>(prior)
-                })
+                crate::blocking::with_operation_lifetime(
+                    Arc::new((spawn_registration.clone(), repo_guard.clone())),
+                    async {
+                        let prior = engine
+                            .persist_owned_session_before_replacement(
+                                &agent_id,
+                                &selection.binding,
+                                &wt_path,
+                            )
+                            .await?;
+                        signal_tx
+                            .snapshots
+                            .capture_replaced_checkout(&wt_path, &stores, resolved, None)
+                            .await;
+                        Ok::<_, RuntimeError>(prior)
+                    },
+                )
                 .await?
             } else {
                 None
@@ -14227,6 +14247,7 @@ async fn perform_spawn_inner(
             git_blocking_phase(move || {
                 let mut warnings = Vec::new();
                 let _repo_guard = repo_guard;
+                let _spawn_registration = spawn_registration;
                 let _filesystem_op = filesystem_op;
                 #[cfg(test)]
                 if let Some(gate) = git_gate {

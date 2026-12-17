@@ -2,13 +2,8 @@
 
 import { useState } from "react";
 import { trpc } from "@/components/providers";
-import { CopyableRef } from "@/components/copyable-ref";
-import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
@@ -33,8 +28,8 @@ const RESULT_BODY_SLICES = ["results"] as const;
 /**
  * The Result body, in the standard right drawer every other entity kind
  * uses. It owns a bounded scroller (the panel's decision footer scrolls with
- * its content — nothing is pinned below), and the drawer's built-in expand
- * toggle widens it when the item rows need the room.
+ * its content — nothing is pinned below), and the header's expand widens it
+ * when the item rows need the room.
  *
  * It reads the named Result through `project.getResultView` rather than the
  * task's slice: the slice carries only the newest open Result and the winning
@@ -107,45 +102,46 @@ export function ResultBody({
     selectedAttemptId !== null &&
     !result.attempts.some((item) => item.id === selectedAttemptId);
 
+  const pendingHeader = <RefHeader surface="drawer" kind="result" kindLabel="Result" />;
   if (state !== "ready" || !result || awaitingAttempt) {
     return (
-      <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-        <DrawerHeader>
-          <DrawerTitle>Result</DrawerTitle>
-        </DrawerHeader>
+      <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={pendingHeader}>
         <RefDrawerState
           state={awaitingAttempt ? "loading" : state === "ready" ? "missing" : state}
           label="This Result"
           missingText="Result not found"
           onRetry={retry}
         />
-      </DrawerContent>
+      </RefDrawerContent>
     );
   }
 
   if (!attempt) {
     return (
-      <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-        <DrawerHeader>
-          <DrawerTitle>Result</DrawerTitle>
-        </DrawerHeader>
+      <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={pendingHeader}>
         <RefDrawerState
           state="missing"
           label="This Result"
           missingText="No Result attempt"
           onRetry={retry}
         />
-      </DrawerContent>
+      </RefDrawerContent>
     );
   }
 
   const chip = resultAttemptChip(attempt);
-  return (
-    <DrawerContent
-      className={UNC_REF_DRAWER_CONTENT_CLASS}
-      // The attempt picker changes WHAT the drawer shows, so it rides in the
-      // expand button's cluster, as the findings drawer's pass picker does.
-      expandControls={
+  // The canonical attempt ref identifies the attempt by its suffix, so no
+  // attempt-number line repeats what the picker says. The chip comes from the
+  // same function the transcript card uses, so the two surfaces cannot call
+  // one attempt two things.
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="result"
+      kindLabel="Result"
+      refValue={attempt.ref}
+      facts={<span className={chip.className}>{chip.label}</span>}
+      viewControls={
         result.attempts.length > 1 ? (
           <ResultAttemptSelect
             attempts={result.attempts}
@@ -156,22 +152,11 @@ export function ResultBody({
           />
         ) : undefined
       }
-    >
-      {/* The drawer's own header, like every other entity body: the kind as
-          the title, and the identity plus standing as the description. The
-          canonical Result ref already identifies the attempt by its suffix, so
-          an extra attempt-number line would repeat what the picker says. The chip comes from the same function the transcript card uses,
-          so the two surfaces cannot call one attempt two things. */}
-      {/* Right padding reserves the overlaid attempt picker where it is
-          overlaid; below `@2xl` it is a row of its own. */}
-      <DrawerHeader className={result.attempts.length > 1 ? "@2xl/drawer:pr-56" : undefined}>
-        <DrawerTitle>Result</DrawerTitle>
-        <DrawerDescription className="flex flex-wrap items-center gap-2">
-          <CopyableRef value={attempt.ref} />
-          <span className={chip.className}>{chip.label}</span>
-        </DrawerDescription>
-      </DrawerHeader>
-      <ScrollArea className="min-h-0 flex-1 px-4 pb-4" data-testid="result-drawer-scroll">
+    />
+  );
+  return (
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
+      <ScrollArea className="min-h-0 flex-1 px-4 py-4" data-testid="result-drawer-scroll">
         <ResultPanel
           projectId={projectId}
           taskId={taskId}
@@ -184,7 +169,7 @@ export function ResultBody({
           onClose={onClose}
         />
       </ScrollArea>
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }
 

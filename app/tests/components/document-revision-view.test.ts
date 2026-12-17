@@ -1,4 +1,4 @@
-import { createElement } from "react";
+import { cloneElement, createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -32,6 +32,33 @@ vi.mock("@/hooks/use-custom-link-interceptor", () => ({
     onTouchEndCapture: () => undefined,
     onTouchMoveCapture: () => undefined,
   }),
+}));
+
+// The page renders without a slot; a drawer case sets one. Mocked rather than
+// provided so the direct-call case below can run the hook outside a render.
+const headerSlot = vi.fn<
+  () => import("@/components/document-header-slot").DocumentHeaderSlot | null
+>(() => null);
+vi.mock("@/components/document-header-slot", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/document-header-slot")>()),
+  useDocumentHeaderSlot: headerSlot,
+}));
+// The drawer header's Title and Description need Vaul's root; plain elements here.
+vi.mock("@/components/ui/drawer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/ui/drawer")>()),
+  DrawerTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
+  DrawerDescription: ({
+    asChild,
+    children,
+    className,
+  }: {
+    asChild?: boolean;
+    children?: ReactNode;
+    className?: string;
+  }) =>
+    asChild && isValidElement<{ "data-slot"?: string }>(children)
+      ? cloneElement(children, { "data-slot": "drawer-description" })
+      : createElement("p", { className, "data-slot": "drawer-description" }, children),
 }));
 
 const { DocumentRevisionView } = await import("@/components/document-revision-view");
@@ -133,6 +160,72 @@ describe("DocumentRevisionView", () => {
     });
     expect(first.key).toBe("unc://web/document/7-1");
     expect(second.key).toBe("unc://web/document/7-2");
+  });
+
+  describe("in a document drawer", () => {
+    const snapshot: NonNullable<Props["snapshot"]> = {
+      title: "Handbook",
+      body: "Revision content.",
+      backing: { kind: "native" },
+      access: { read: true, edit: true, reason: "source_task" },
+      retention: { pinned: false, reasons: [] },
+      resultRef: "unc://web/document/7-3",
+    };
+    const details = createElement("section", { "data-testid": "document-meta-panel" });
+    const renderIn = (slot: { exactRevision?: boolean }, props: Partial<Props> = {}) => {
+      headerSlot.mockReturnValue({ belowHeader: details, ...slot });
+      try {
+        return renderToStaticMarkup(
+          createElement(DocumentRevisionView, {
+            projectId: "p1",
+            documentId: "doc-1",
+            revisionId: "r3",
+            ...props,
+          }),
+        );
+      } finally {
+        headerSlot.mockReturnValue(null);
+      }
+    };
+    const headers = (html: string) => html.match(/data-slot="ref-header"/g)?.length ?? 0;
+
+    it("renders one shared header above the Details panel, naming the live document", () => {
+      revisionQuery.mockReturnValue({ isLoading: false, error: null, data: undefined });
+      const html = renderIn({}, { snapshot, current: true });
+      expect(headers(html)).toBe(1);
+      expect(html).not.toContain("<h1");
+      expect(html).toContain('<h2><span data-testid="document-view-title">Handbook</span></h2>');
+      expect(html).toContain('data-copy-ref="unc://web/document/7"');
+      expect(html.indexOf('data-slot="ref-header"')).toBeLessThan(
+        html.indexOf('data-testid="document-meta-panel"'),
+      );
+    });
+
+    it("names a held or exact revision by its exact ref", () => {
+      revisionQuery.mockReturnValue({ isLoading: false, error: null, data: undefined });
+      const held = renderIn({}, { snapshot, current: false });
+      expect(held).toContain('data-copy-ref="unc://web/document/7-3"');
+      expect(held).toContain("Historical revision");
+      const exact = renderIn({ exactRevision: true }, { snapshot, current: true });
+      expect(exact).toContain('data-copy-ref="unc://web/document/7-3"');
+      expect(exact).not.toContain("Historical revision");
+    });
+
+    it("keeps the kind-only header in its loading and not-found returns", () => {
+      revisionQuery.mockReturnValue({ isLoading: true, error: null, data: undefined });
+      const loading = renderIn({});
+      expect(headers(loading)).toBe(1);
+      expect(loading).toMatch(/data-slot="ref-header-kind"[^>]*>.*?<h2>Document<\/h2>/);
+      expect(loading).toContain('data-testid="document-meta-panel"');
+      revisionQuery.mockReturnValue({
+        isLoading: false,
+        error: { message: "Revision not found" },
+        data: undefined,
+      });
+      const missing = renderIn({});
+      expect(headers(missing)).toBe(1);
+      expect(missing).toContain("Revision not found");
+    });
   });
 
   it("reports a missing revision instead of an empty page", () => {

@@ -5,18 +5,19 @@ import { MemoryChangelog } from "@/components/memory-changelog";
 import { useMemo } from "react";
 import { Settings2 } from "lucide-react";
 import { trpc } from "@/components/providers";
+import { useRouteEntities } from "@/contexts/route-entities";
 import { useSettingsModal } from "@/contexts/settings-modal";
 import { Badge } from "@/components/ui/badge";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { Drawer } from "@/components/ui/drawer";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { SkeletonRows } from "@/components/ui/skeleton";
 import { MarkdownView } from "@/components/markdown-view";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import {
+  RefDrawerState,
+  UNC_REF_DRAWER_CONTENT_CLASS,
+  useRefQueryState,
+} from "@/components/unc-ref-state";
 
 // ---------------------------------------------------------------------------
 // Visibility bits (mirror the settings memory editor)
@@ -34,17 +35,6 @@ function visibilityLabels(value: number): string[] {
   if ((value & VIS_BIT_VALIDATOR) !== 0) labels.push("Validator");
   return labels;
 }
-
-// ---------------------------------------------------------------------------
-// Changelog (read-only recent-changes list)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Drawer content class (matches the other read-only link-stack drawers)
-// ---------------------------------------------------------------------------
-
-const drawerContentClass =
-  "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-line bg-content p-0 shadow-lg outline-none";
 
 // ---------------------------------------------------------------------------
 // Read-only memory preview. Editing routes to the settings Memory tab's edit
@@ -74,19 +64,36 @@ export function MemoryPreviewDrawer({
   onClose: () => void;
 }) {
   const { openProjectSettings } = useSettingsModal();
+  const { projectId: routeProjectId } = useRouteEntities();
+  const utils = trpc.useUtils();
   const { data: project } = trpc.project.get.useQuery({ id: projectId });
-  const shared = trpc.memory.getBySeq.useQuery(
-    { projectId, seq },
-    { enabled: open && stageId === undefined },
-  );
-  const staged = trpc.memory.getStage.useQuery(
-    { projectId, stageId: stageId ?? "" },
-    { enabled: open && stageId !== undefined },
-  );
-  const memory = stageId === undefined ? shared.data : staged.data;
-  const isLoading = stageId === undefined ? shared.isLoading : staged.isLoading;
+  const sharedInput = { projectId, seq };
+  const stageInput = { projectId, stageId: stageId ?? "" };
+  const staged = trpc.memory.getStage.useQuery(stageInput, {
+    enabled: open && stageId !== undefined,
+  });
   const stage = stageId === undefined ? null : (staged.data ?? null);
+  // A memory ref carries no project, so it only names a memory in the shared
+  // memory of the project the reader is in. An applied stage may have landed
+  // only in a goal's staging, and anyone may delete a shared memory, so the
+  // shared read, not the stage's status, says whether the ref resolves.
+  const sharedCandidate =
+    projectId === routeProjectId && (stageId === undefined || stage?.status === "applied");
+  const shared = trpc.memory.getBySeq.useQuery(sharedInput, {
+    enabled: open && (stageId === undefined || sharedCandidate),
+  });
+  const read = stageId === undefined ? shared : staged;
+  const memory = read.data;
   const { data: kinds } = trpc.memory.kinds.useQuery({ projectId }, { enabled: open });
+  const { state, retry } = useRefQueryState(
+    { isPending: read.isPending, isError: read.isError, data: memory },
+    {
+      reset: () => {
+        if (stageId === undefined) void utils.memory.getBySeq.reset(sharedInput);
+        else void utils.memory.getStage.reset(stageInput);
+      },
+    },
+  );
 
   const kindName = useMemo(
     () => (memory ? (kinds?.find((k) => k.id === memory.kindId)?.name ?? "—") : "—"),
@@ -98,6 +105,31 @@ export function MemoryPreviewDrawer({
     openProjectSettings(projectId, "memories", { memoryId: String(seq) });
   };
 
+  const memoryRef = sharedCandidate && shared.data ? `memory://${String(seq)}` : null;
+
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="memory"
+      kindLabel="Memory"
+      title={memory ? memory.description : undefined}
+      badges={
+        stage ? (
+          <Badge variant="secondary" data-testid="memory-preview-staged">
+            {stage.status === "pending" ? "staged" : `staged · ${stage.status}`}
+          </Badge>
+        ) : undefined
+      }
+      refValue={state === "ready" ? memoryRef : undefined}
+      facts={
+        memory && "readOnly" in memory && memory.readOnly ? (
+          <span>Injected into all agent prompts</span>
+        ) : undefined
+      }
+      description={stage ? STAGE_OP_COPY[stage.op] : undefined}
+    />
+  );
+
   return (
     <Drawer
       direction="right"
@@ -107,21 +139,14 @@ export function MemoryPreviewDrawer({
         if (!o) onClose();
       }}
     >
-      <DrawerContent className={drawerContentClass}>
-        <DrawerHeader className="shrink-0 border-b border-line px-4 py-4 text-left">
-          <DrawerTitle className="flex items-center gap-2">
-            <span>Memory #{String(seq)}</span>
-            {stage ? (
-              <Badge variant="secondary" data-testid="memory-preview-staged">
-                {stage.status === "pending" ? "staged" : `staged · ${stage.status}`}
-              </Badge>
-            ) : null}
-          </DrawerTitle>
-          <DrawerDescription>
-            {stage ? STAGE_OP_COPY[stage.op] : "Read-only preview."}
-          </DrawerDescription>
-        </DrawerHeader>
-        {memory ? (
+      <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
+        {state !== "ready" || !memory ? (
+          <RefDrawerState
+            state={state === "ready" ? "missing" : state}
+            label={`Memory #${String(seq)}`}
+            onRetry={retry}
+          />
+        ) : (
           <>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex flex-col gap-4 px-4 py-4 text-sm">
@@ -136,13 +161,6 @@ export function MemoryPreviewDrawer({
 
                 <section className="flex flex-col gap-1">
                   <div className="text-xs font-medium uppercase tracking-wider text-t3/70">
-                    Description
-                  </div>
-                  <p className="whitespace-pre-wrap">{memory.description}</p>
-                </section>
-
-                <section className="flex flex-col gap-1">
-                  <div className="text-xs font-medium uppercase tracking-wider text-t3/70">
                     Visible to
                   </div>
                   <div className="flex flex-row flex-wrap gap-1.5">
@@ -153,15 +171,6 @@ export function MemoryPreviewDrawer({
                     ))}
                   </div>
                 </section>
-
-                {"readOnly" in memory && memory.readOnly ? (
-                  <section className="flex flex-col gap-1">
-                    <div className="text-xs font-medium uppercase tracking-wider text-t3/70">
-                      Injection
-                    </div>
-                    <p className="text-xs text-t3">Injected into all agent prompts.</p>
-                  </section>
-                ) : null}
 
                 <section className="flex flex-col gap-1">
                   <div className="text-xs font-medium uppercase tracking-wider text-t3/70">
@@ -190,14 +199,8 @@ export function MemoryPreviewDrawer({
               </div>
             )}
           </>
-        ) : isLoading ? (
-          <SkeletonRows className="gap-3 p-4" rowClassName="h-4" />
-        ) : (
-          <div className="flex flex-1 items-center justify-center">
-            <p className="text-xs text-t3">Memory not found</p>
-          </div>
         )}
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }

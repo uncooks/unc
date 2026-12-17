@@ -331,7 +331,7 @@ describe("MCP tool input schemas are closed", () => {
         "List document kinds for the current project.",
       );
       expect(descriptions.get("read")).toBe(
-        "Read one canonical unc:// ref. Runtime agents receive absolute agent-directory paths for task bodies, exact Plan revisions, filed todos, documents, artifacts, and wireframes. External MCP clients receive body text inline. Container refs list their child refs. Reads may target this project, a directly linked project while its grant is active, or task, Plan, Result, todo, and validation refs of a linked child directly owned by this task.",
+        "Read one canonical unc:// ref. Runtime agents receive absolute agent-directory paths for task bodies, exact Plan revisions, filed todos, documents, artifacts, and wireframes. External MCP clients receive body text inline. Container refs list their child refs. Reads may target this project, a directly linked project while its grant is active, task, Plan, Result, todo, and validation refs of a linked child directly owned by this task, or refs covered by a task attachment. Attachments can allow reads across projects in the same account without granting access to the project itself.",
       );
       expect(descriptions.get("create_document")).toBe("Create a document.");
       expect(descriptions.get("update_document")).toBe(

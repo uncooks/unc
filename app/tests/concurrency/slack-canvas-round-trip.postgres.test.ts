@@ -4582,7 +4582,7 @@ describePostgres("editable Slack Canvas round-trip races", () => {
 
     async function consumed(documentId: string, taskId?: string): Promise<string | null> {
       const [attachment] = await env.readCommitted<{ consumed_revision_id: string | null }>(
-        `SELECT consumed_revision_id FROM task_document_attachments
+        `SELECT consumed_revision_id FROM task_attachments
           WHERE document_id = $1 AND revoked_at IS NULL AND ($2::text IS NULL OR task_id = $2)`,
         [documentId, taskId ?? null],
       );

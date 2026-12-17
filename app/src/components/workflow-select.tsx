@@ -101,10 +101,15 @@ export function WorkflowPanel({ testId, children }: { testId: string; children: 
   );
 }
 
-/** The workflow list pane: a `.sect` title over `.itm` rows. */
+/**
+ * The workflow list pane: a `.sect` title over `.itm` rows. `*:shrink-0` here
+ * and on {@link WorkflowPanelConfig}: a `truncate` label's flex minimum height
+ * is 0, so a pane taller than its cap would squeeze its labels under the rows
+ * instead of scrolling.
+ */
 export function WorkflowPanelList({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div className="flex flex-col py-1 sm:max-h-[28rem] sm:min-h-0 sm:w-56 sm:shrink-0 sm:overflow-y-auto">
+    <div className="flex flex-col py-1 *:shrink-0 sm:max-h-[28rem] sm:min-h-0 sm:w-56 sm:shrink-0 sm:overflow-y-auto">
       <div className="sect truncate px-2.5 pb-1 pt-1.5" title={title}>
         {title}
       </div>
@@ -127,7 +132,7 @@ export function WorkflowPanelConfig({
   return (
     <div
       className={cn(
-        "flex min-w-0 flex-col py-1 sm:max-h-[28rem] sm:min-h-0 sm:overflow-y-auto sm:border-l sm:border-line",
+        "flex min-w-0 flex-col py-1 *:shrink-0 sm:max-h-[28rem] sm:min-h-0 sm:overflow-y-auto sm:border-l sm:border-line",
         hidden && "hidden",
       )}
     >

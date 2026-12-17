@@ -1,9 +1,11 @@
 import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import { providerRegistry } from "@/server/integrations/provider-registry";
 import { and, eq } from "drizzle-orm";
+import { extractWireframeReferences } from "@/lib/wireframe-ref-ingress";
 
 import {
   extractDirectHumanDocumentRefs,
+  extractDirectHumanTaskRefs,
   type DirectHumanDocumentRefInput,
 } from "@/lib/document-ref-ingress";
 import {
@@ -12,7 +14,9 @@ import {
   documents,
   members,
   projects,
+  taskAttachments,
   tasks,
+  wireframes,
 } from "@/server/db/schema";
 import {
   grantDocumentAttachmentAsHumanInTransaction,
@@ -20,6 +24,7 @@ import {
   revokeDocumentAttachmentAsHumanInTransaction,
   updateDocumentAttachmentAccessAsHumanInTransaction,
   type DocumentAttachmentNoticeTrigger,
+  type DocumentAttachmentOrigin,
 } from "@/server/engine/document-attachments";
 import { McpToolError } from "@/server/engine/delivery";
 import type { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
@@ -30,7 +35,23 @@ import {
   lockNormalWorkAccounts,
   lockNormalWorkProjects,
   NormalWorkPreparationChangedError,
+  projectAccessSql,
 } from "@/server/db/normal-work-authority";
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
+import {
+  applyTaskRefAttachmentsInTransaction,
+  discoverTaskRefAttachmentsInTransaction,
+  prelockTaskRefAttachmentsInTransaction,
+  validateTaskRefAttachmentsInTransaction,
+  type PreparedTaskRefAttachments,
+  type TaskRefAttachmentAdmission,
+} from "@/server/engine/task-ref-attachments";
+import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import {
+  releaseWireframeSetupParticipation,
+  wireframeParticipationSql,
+} from "@/server/engine/wireframe-attachments";
+import { getTransactionParent } from "@/server/db/transaction-scope";
 import { requestCanvasPulls } from "@/server/integrations/slack/canvas-pull-demand";
 
 export interface ResolvedIngressDocument {
@@ -50,6 +71,7 @@ export interface PreparedDirectHumanDocumentRefs {
 export interface AttachDirectHumanDocumentRefsInput extends DirectHumanDocumentRefInput {
   userId: string;
   taskId: string;
+  origin?: DocumentAttachmentOrigin;
   exactNoticeTarget?: { agentId: number; executionGeneration: number };
   /**
    * Collects the attachment notices' `SystemInput` rows. Publish it once this
@@ -258,31 +280,12 @@ export async function prepareNormalDirectHumanDocumentRefsInTransaction(
      * the caller rechecks membership after its task lock.
      */
     host?: { projectId: string; accountId: string };
-    /**
-     * The task's text before the edit. Its documents' projects join the locked
-     * set, so a later revoke re-locks held projects instead of locking one
-     * after the task row.
-     */
-    revocableText?: string;
   },
 ): Promise<PreparedDirectHumanDocumentRefs> {
   const prepared = await prepareDirectHumanDocumentRefsInTransaction(tx, input);
-  const revocable = input.revocableText
-    ? await resolveIngressDocuments(
-        tx,
-        prepared.accountId,
-        extractDirectHumanDocumentRefs({
-          kind: "direct_human_message",
-          normalizedText: input.revocableText,
-          urlPolicy: input.urlPolicy,
-        }),
-        "ignore",
-      )
-    : new Map<string, ResolvedIngressDocument>();
   const projectIds = [
     prepared.projectId,
     ...prepared.documents.map((document) => document.documentProjectId),
-    ...[...revocable.values()].map((document) => document.documentProjectId),
   ];
   // Documents resolve only inside the host account, so a known host names every account.
   await lockNormalWorkAccounts(
@@ -295,57 +298,219 @@ export async function prepareNormalDirectHumanDocumentRefsInTransaction(
   return prepared;
 }
 
-export interface ReconcileDirectHumanDocumentRefsInput extends AttachDirectHumanDocumentRefsInput {
-  /**
-   * Full author text before and after the edit. A document referenced in
-   * `previousText`, absent from `nextText` and not selected loses its active
-   * attachment on this task.
-   */
-  previousText: string;
-  nextText: string;
+interface DirectHumanTaskRefsInput extends DirectHumanDocumentRefInput {
+  host: { projectId: string; accountId: string; projectSlug?: string };
+  /** Omit for fresh creation only; the insert supplies the recipient at admission. */
+  taskId?: string;
+  userId: string;
+  origin?: DocumentAttachmentOrigin;
+  /** Both saved fields after the edit, used only to release existing setup claims. */
+  retainedSetupFields?: readonly string[];
+  extraTaskIds?: readonly string[];
+  bestEffortLocalWireframes?: true;
+  unresolvable?: "throw" | "ignore";
 }
 
-/**
- * Resolve and grant every direct human reference under the transaction that
- * owns the task/message mutation. Repeated refs and existing active grants are
- * sticky: the first identity wins and consumption/access do not move.
- */
+export interface PreparedDirectHumanTaskRefs {
+  readonly input: DirectHumanTaskRefsInput;
+  readonly refs: PreparedTaskRefAttachments | null;
+  readonly documents: PreparedDirectHumanDocumentRefs | null;
+  readonly projectIds: readonly string[];
+  readonly taskIds: readonly string[];
+}
+
+/** Discovery is read-only. Merge these participants into the interaction's root prefix. */
+export async function discoverDirectHumanTaskRefsInTransaction(
+  tx: Tx,
+  input: DirectHumanTaskRefsInput,
+): Promise<PreparedDirectHumanTaskRefs> {
+  const { host, taskId, userId, retainedSetupFields, extraTaskIds } = input;
+  const parsed = extractDirectHumanTaskRefs(input);
+  const retainedSetupRefs =
+    retainedSetupFields === undefined
+      ? undefined
+      : extractDirectHumanTaskRefs({
+          kind: "direct_human_message",
+          normalizedText: retainedSetupFields,
+          urlPolicy: input.urlPolicy,
+        });
+  const refs =
+    parsed.length || retainedSetupRefs !== undefined || extraTaskIds?.length
+      ? await discoverTaskRefAttachmentsInTransaction(tx, {
+          ...host,
+          ...{ bestEffortLocalWireframes: input.bestEffortLocalWireframes },
+          taskId,
+          actor: { kind: "human", userId },
+          refs: parsed,
+          retainedSetupRefs,
+          origin: input.origin ?? "independent",
+          extraTaskIds,
+        })
+      : null;
+  const documents = extractDirectHumanDocumentRefs(input).length
+    ? await prepareDirectHumanDocumentRefsInTransaction(tx, { ...input, taskId: taskId ?? "" })
+    : null;
+  return {
+    refs,
+    documents,
+    input,
+    projectIds: refs?.projectIds ?? [host.projectId],
+    taskIds: refs?.taskIds ?? [],
+  };
+}
+
+/** For roots with no additional authority prefix. */
+export async function prelockDirectHumanTaskRefsInTransaction(
+  tx: Tx,
+  prepared: PreparedDirectHumanTaskRefs,
+): Promise<void> {
+  if (prepared.refs) await prelockTaskRefAttachmentsInTransaction(tx, prepared.refs);
+  else {
+    await lockNormalWorkAccounts(tx, { accountIds: [prepared.input.host.accountId] });
+    await lockNormalWorkProjects(tx, prepared.projectIds);
+  }
+}
+
+/** Before every specialized writer, recheck the full joint authority and target batch. */
+export async function validateDirectHumanTaskRefsInTransaction(
+  tx: Tx,
+  prepared: PreparedDirectHumanTaskRefs,
+  taskId: string,
+): Promise<TaskRefAttachmentAdmission | null> {
+  const admission = prepared.refs
+    ? await validateTaskRefAttachmentsInTransaction(tx, prepared.refs, taskId)
+    : null;
+  if (prepared.documents)
+    await revalidateDirectHumanDocumentRefsInTransaction(
+      tx,
+      { ...prepared.input, projectId: prepared.input.host.projectId, taskId },
+      { ...prepared.documents, taskId },
+    );
+  return admission;
+}
+
+/** Browser setup writes use the same admission for local participation, document effects and pins. */
+export async function applyDirectHumanTaskRefsInTransaction(
+  tx: Tx,
+  options: Pick<
+    AttachDirectHumanDocumentRefsInput,
+    "exactNoticeTarget" | "deferNotices" | "upgradeReadToEditDocumentIds"
+  > & {
+    prepared: PreparedDirectHumanTaskRefs;
+    admission?: TaskRefAttachmentAdmission | null;
+    taskId: string;
+    emitted: EmittedSystemInputs;
+  },
+): Promise<DocumentAttachmentNoticeTrigger[]> {
+  const { prepared, taskId, emitted } = options;
+  const input = prepared.input;
+  const admission =
+    options.admission === undefined
+      ? await validateDirectHumanTaskRefsInTransaction(tx, prepared, taskId)
+      : options.admission;
+  const wireframeAssociations = await associateWireframeReferencesInTransaction(tx, {
+    kind: "author_controlled_wireframe_text",
+    markdown: input.normalizedText,
+    selectedWireframeRefs: input.selectedWireframeRefs,
+    preparedWireframeCitations: admission?.preparedWireframeCitations,
+    preparedWireframeCitationsOnly: input.bestEffortLocalWireframes,
+    participationOrigin: input.origin,
+    taskId,
+    actor: { kind: "human", userId: input.userId },
+  });
+  const retainedSetupFields = input.retainedSetupFields;
+  if (retainedSetupFields !== undefined)
+    await reconcileWireframeSetupParticipation(tx, {
+      hostProjectId: input.host.projectId,
+      taskId,
+      retainedSetupFields,
+      acceptedWireframeIds: wireframeAssociations.map((association) => association.wireframeId),
+    });
+  if (admission) await applyTaskRefAttachmentsInTransaction(tx, admission);
+  return reconcileTargets(
+    tx,
+    {
+      ...input,
+      taskId,
+      emitted,
+      exactNoticeTarget: options.exactNoticeTarget,
+      deferNotices: options.deferNotices,
+      upgradeReadToEditDocumentIds: options.upgradeReadToEditDocumentIds,
+      prepared: prepared.documents ? { ...prepared.documents, taskId } : undefined,
+    },
+    retainedSetupFields,
+  );
+}
+
+async function reconcileWireframeSetupParticipation(
+  tx: Tx,
+  input: {
+    hostProjectId: string;
+    taskId: string;
+    retainedSetupFields: readonly string[];
+    acceptedWireframeIds: readonly string[];
+  },
+): Promise<void> {
+  const key = (slug: string, sequence: number) => `${slug}/${String(sequence)}`;
+  const retained = new Set(
+    extractWireframeReferences({
+      kind: "author_controlled_wireframe_text",
+      markdown: input.retainedSetupFields,
+    }).map((ref) => key(ref.projectSlug, ref.wireframeSequence)),
+  );
+  const accepted = new Set(input.acceptedWireframeIds);
+  // Admission has locked the identities of existing setup rows. Do not look up
+  // or lock targets from removed text: the text might never have acquired a pin.
+  const persisted = await tx
+    .select({ id: wireframes.id, slug: projects.slug, sequence: wireframes.seq })
+    .from(taskAttachments)
+    .innerJoin(wireframes, eq(wireframes.id, taskAttachments.wireframeId))
+    .innerJoin(projects, eq(projects.id, wireframes.projectId))
+    .where(
+      and(
+        eq(taskAttachments.taskId, input.taskId),
+        eq(taskAttachments.taskProjectId, input.hostProjectId),
+        wireframeParticipationSql(),
+        eq(taskAttachments.setup, true),
+      ),
+    );
+  await releaseWireframeSetupParticipation(tx, {
+    projectId: input.hostProjectId,
+    taskId: input.taskId,
+    wireframeIds: persisted
+      .filter(({ id, slug, sequence }) => !accepted.has(id) && !retained.has(key(slug, sequence)))
+      .map(({ id }) => id),
+  });
+}
+
+/** Admit direct document grants without changing existing role, access or consumption. */
 export async function attachDirectHumanDocumentRefsInTransaction(
   tx: Tx,
   input: AttachDirectHumanDocumentRefsInput,
 ): Promise<DocumentAttachmentNoticeTrigger[]> {
-  return reconcileTargets(tx, input, null);
+  return reconcileTargets(tx, input);
 }
 
-/**
- * The setup-edit form of `attachDirectHumanDocumentRefsInTransaction`: grants
- * the same refs, then revokes attachments whose last ref the edit removed.
- * Grants and revokes take document locks in one sorted pass.
- */
-export async function reconcileDirectHumanDocumentRefsInTransaction(
-  tx: Tx,
-  input: ReconcileDirectHumanDocumentRefsInput,
-): Promise<DocumentAttachmentNoticeTrigger[]> {
-  return reconcileTargets(tx, input, {
-    previousText: input.previousText,
-    nextText: input.nextText,
-  });
+function holdsIngressProjectAuthority(tx: Tx, projectId: string): boolean {
+  for (let current: Tx | undefined = tx; current; current = getTransactionParent(current)) {
+    if (isNormalWorkProjectAuthorityHeld(current, projectId)) return true;
+  }
+  return false;
 }
 
 async function reconcileTargets(
   tx: Tx,
   input: AttachDirectHumanDocumentRefsInput,
-  removal: { previousText: string; nextText: string } | null,
+  retainedSetupFields?: readonly string[],
 ): Promise<DocumentAttachmentNoticeTrigger[]> {
   const parsed = extractDirectHumanDocumentRefs(input);
-  const parseText = (normalizedText: string) =>
+  const parseText = (normalizedText: readonly string[]) =>
     extractDirectHumanDocumentRefs({
       kind: "direct_human_message",
       normalizedText,
       urlPolicy: input.urlPolicy,
     });
-  const previousRefs = removal ? parseText(removal.previousText) : [];
-  if (parsed.length === 0 && previousRefs.length === 0) return [];
+  if (parsed.length === 0 && retainedSetupFields === undefined) return [];
 
   // A preparation for this task whose project this transaction holds FOR SHARE
   // names the current host: the project's account cannot change under that lock.
@@ -380,17 +545,31 @@ async function reconcileTargets(
     ...target,
     operation: "grant",
   }));
-  if (removal && previousRefs.length > 0) {
-    const previous = await resolveIngressDocuments(tx, host.accountId, previousRefs, "ignore");
+  if (retainedSetupFields !== undefined) {
+    const persisted = await tx
+      .select({
+        documentId: taskAttachments.documentId,
+        documentProjectId: taskAttachments.sourceProjectId,
+      })
+      .from(taskAttachments)
+      .where(
+        and(
+          eq(taskAttachments.taskId, input.taskId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
+          eq(taskAttachments.setup, true),
+          // Source project teardown releases rows that setup discovery excludes.
+          projectAccessSql(taskAttachments.sourceProjectId),
+        ),
+      );
     const kept = await resolveIngressDocuments(
       tx,
       host.accountId,
-      parseText(removal.nextText),
+      parseText(retainedSetupFields),
       "ignore",
     );
-    for (const target of previous.values()) {
-      if (granted.has(target.documentId) || kept.has(target.documentId)) continue;
-      targets.push({ ...target, operation: "revoke" });
+    for (const { documentId, documentProjectId } of persisted) {
+      if (!documentId || granted.has(documentId) || kept.has(documentId)) continue;
+      targets.push({ documentId, documentProjectId, revisionId: null, operation: "revoke" });
     }
   }
   // A revoke locks its document's project after the task row unless the root
@@ -399,7 +578,7 @@ async function reconcileTargets(
     targets.some(
       (target) =>
         target.operation === "revoke" &&
-        !isNormalWorkProjectAuthorityHeld(tx, target.documentProjectId),
+        !holdsIngressProjectAuthority(tx, target.documentProjectId),
     )
   )
     throw new NormalWorkPreparationChangedError();
@@ -421,7 +600,7 @@ async function reconcileTargets(
           revokeDocumentAttachmentAsHumanInTransaction(
             sp,
             actor,
-            { taskId: input.taskId, documentId: target.documentId },
+            { taskId: input.taskId, documentId: target.documentId, setupOnly: true },
             "ignore",
           ),
         { isExpected: isAttachmentIngressRefusal },
@@ -440,7 +619,10 @@ async function reconcileTargets(
           role: "reference",
           agentAccess: "edit",
         },
-        { providerSynchronization: input.providerSynchronization },
+        {
+          providerSynchronization: input.providerSynchronization,
+          origin: input.origin,
+        },
       );
       if (
         !result.changed &&

@@ -1,5 +1,4 @@
-import { prepareParentAgentDocumentRefsInTransaction } from "@/server/engine/parent-agent-document-refs";
-import { childQuestionAnswerDocumentRefs } from "@/server/engine/todos";
+import { prepareChildQuestionAnswerRefsInTransaction } from "@/server/engine/todos";
 import { childAdmissionMarker } from "@/server/engine/handoff-event";
 import {
   childInputAdmission,
@@ -465,10 +464,9 @@ export function registerTodoTools(
               .where(and(eq(todos.taskId, session.taskId), eq(todos.seq, input.id)))
               .limit(1);
             if (question)
-              await prepareParentAgentDocumentRefsInTransaction(
-                tx,
-                await childQuestionAnswerDocumentRefs(tx, session, question.id, input.answer),
-              );
+              await prepareChildQuestionAnswerRefsInTransaction(tx, session, question.id, [
+                input.answer,
+              ]);
             const permission = await childInputAdmission(tx, {
               taskId: session.taskId,
               notificationId: question?.childAdmissionId

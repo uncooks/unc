@@ -1,4 +1,6 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -6,6 +8,7 @@ import { appUrlToUncRef, parseAppEntityUrl } from "@/lib/app-url-ref";
 import {
   documentPath,
   documentRevisionPath,
+  isUnknownPagePath,
   orgPath,
   parseEntityPath,
   projectPath,
@@ -549,6 +552,137 @@ describe("entity-urls", () => {
         projectSlug: "Web-2",
         taskNumber: 42,
       });
+    });
+  });
+
+  describe("isUnknownPagePath", () => {
+    it("leaves global routes, public files and account pages alone", () => {
+      for (const known of [
+        "/",
+        "/home",
+        "/.env.old",
+        "/login/complete",
+        "/.well-known/x/y",
+        "/claim/tok.en",
+        "/claim/a%2Fb",
+        // Static segments are matched raw, but this one fits the account grammar.
+        "/%63laim/abc",
+        "/_next/x/y.json",
+        "/email/wordmark-dark.png",
+        // Next serves a public file by its decoded path.
+        "/email/wordmark-dark%2Epng",
+        "/ws/ui",
+        "/acme",
+        "/acme/web",
+        "/acme/web/",
+        "/acme/web/42",
+        // The task route resolves a zero-padded number.
+        "/acme/web/042",
+        "/acme/web/documents/new",
+        "/acme/web/documents/doc_7",
+        "/acme/web/documents/doc_7/revisions/revision_01J8ZK7Q4N3M2V5X6Y7Z8A9B0C",
+        // Next decodes route params, so this is the acme/web project.
+        "/%61cme/web",
+        // Shaped like a project, so only the database could say otherwise.
+        "/concepts/goals",
+        "/home/x",
+      ]) {
+        expect(isUnknownPagePath(known), known).toBe(false);
+      }
+    });
+
+    it("refuses paths only the account tree could take that name none of its pages", () => {
+      for (const unknown of [
+        "/assets/wordmark.svg",
+        "/.env/x",
+        "/acme/web/x.json",
+        "/acme/web/settings",
+        "/acme/web/documents/foo",
+        "/acme/web/0",
+        "/acme/web/000",
+        "/acme/web/2147483648",
+        // An encoded separator does not split a segment into two slugs.
+        "/acme%2Fweb/x",
+        "/%E0%A4%A/x",
+        "/a//b",
+        "/email/x.json",
+        "/home/x.json",
+        "/claim/a/b",
+        // Next matches the static `claim` segment literally.
+        "/%63laim/x.json",
+        "/ws/runtime/invalid",
+        "/oauth/authorize/invalid",
+      ]) {
+        expect(isUnknownPagePath(unknown), unknown).toBe(true);
+      }
+    });
+
+    const appRoot = fileURLToPath(new URL("../../src/app/", import.meta.url));
+    const accountTree = path.join("(app)", "[accountSlug]");
+    const appFiles = readdirSync(appRoot, { recursive: true, encoding: "utf8" });
+
+    function routeDirs(files: string[], pattern: RegExp): string[][] {
+      return files
+        .filter((file) => pattern.test(path.basename(file)))
+        .map((file) =>
+          path
+            .dirname(file)
+            .split(path.sep)
+            .filter((segment) => segment !== "."),
+        );
+    }
+
+    it("accepts a sample of every account-tree page", () => {
+      const samples: Record<string, string> = {
+        "[accountSlug]": "acme",
+        "[projectSlug]": "web",
+        "[taskNumber]": "1",
+        "[documentWire]": "doc_1",
+        "[revisionId]": "revision_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      };
+      const pages = routeDirs(
+        appFiles.filter((file) => file.startsWith(accountTree + path.sep)),
+        /^page\.tsx?$/,
+      );
+      expect(pages.length).toBeGreaterThan(0);
+      for (const dirs of pages) {
+        const sample = `/${dirs
+          .slice(1)
+          .map((segment) => samples[segment] ?? segment)
+          .join("/")}`;
+        expect(sample, sample).not.toContain("[");
+        expect(isUnknownPagePath(sample), sample).toBe(false);
+      }
+    });
+
+    it("exempts every other page, route and public file", () => {
+      const routes = routeDirs(
+        appFiles.filter((file) => !file.startsWith(accountTree + path.sep)),
+        /^(?:page|route)\.tsx?$/,
+      );
+      expect(routes.length).toBeGreaterThan(0);
+      for (const dirs of routes) {
+        const sample = `/${dirs
+          .filter((segment) => !/^\(.*\)$/.test(segment))
+          .map((segment) =>
+            segment.startsWith("[[...") || segment.startsWith("[...")
+              ? "x.test/y.test"
+              : segment.startsWith("[")
+                ? "x.test"
+                : segment,
+          )
+          .join("/")}`;
+        expect(isUnknownPagePath(sample), sample).toBe(false);
+      }
+      const publicRoot = fileURLToPath(new URL("../../public/", import.meta.url));
+      const publicFiles = readdirSync(publicRoot, { recursive: true, encoding: "utf8" }).filter(
+        (file) => statSync(path.join(publicRoot, file)).isFile(),
+      );
+      expect(publicFiles.length).toBeGreaterThan(0);
+      for (const file of publicFiles) {
+        const sample = `/${file.split(path.sep).join("/")}`;
+        expect(isUnknownPagePath(sample), sample).toBe(false);
+      }
     });
   });
 });

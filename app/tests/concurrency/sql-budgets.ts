@@ -718,28 +718,26 @@ export const SQL_BUDGETS: {
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
     // +3 statements: default-ceiling occupancy counts (two spawn admission
     // transactions and the post-spawn slot wake) on a null-limit host.
-    // First Start includes a verified Git probe (29/2/5 including one separately
-    // counted authority control). Increase only the measured excess at each cut.
     "start-task": {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: COLD_AUTH,
         frame: null,
         settled: null,
-        toSettled: b(315, 24),
+        toSettled: b(288, 22),
         due: b(85, 13),
         teardown: NONE,
-        total: b(397, 36),
+        total: b(372, 35),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
         frame: null,
         settled: null,
-        toSettled: b(308, 23),
+        toSettled: b(281, 21),
         due: b(85, 13),
         teardown: NONE,
-        total: b(390, 35),
+        total: b(365, 34),
       },
       replay: {
         auth: WARM_AUTH,
@@ -1453,8 +1451,8 @@ export const PRODUCT_CHECKOUT_BUDGETS: Partial<
   },
   "start-task": {
     // MCP delivery's reachability precheck and fenced send add two checkouts.
-    cold: { toSettled: 69, due: 29, total: 98 },
-    warm: { toSettled: 67, due: 29, total: 96 },
+    cold: { toSettled: 66, due: 29, total: 95 },
+    warm: { toSettled: 64, due: 29, total: 93 },
     replay: { toSettled: 8, due: 0, total: 8 },
   },
 };

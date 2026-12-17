@@ -1,3 +1,7 @@
+import {
+  activeDocumentTaskAttachmentSql,
+  activeTaskAttachmentSql,
+} from "@/server/db/task-attachment-rows";
 import { resetServerEnvCache } from "@/env/server";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import os from "node:os";
@@ -5,19 +9,14 @@ import fs from "fs";
 import fsPromises from "fs/promises";
 import path from "path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
+import { formatTaskRef } from "@/lib/unc-ref";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
-import {
-  documentRevisions,
-  taskDocumentAttachments,
-  tasks,
-  taskWireframeAttachments,
-  uploads,
-} from "@/server/db/schema";
+import { documentRevisions, projects, taskAttachments, tasks, uploads } from "@/server/db/schema";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import * as documentRefIngress from "@/server/engine/document-ref-ingress";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
@@ -71,12 +70,12 @@ function update(f: Fixture, fields: { brief?: string; content?: string; uploadId
 
 async function activeDocumentAttachments(db: TestDb, f: Fixture) {
   return db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.taskId, f.host.taskId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.taskId, f.host.taskId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     );
 }
@@ -154,6 +153,150 @@ describe("setup edits detach removed pills", () => {
     expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: f.document.id }]);
   });
 
+  it.each([true, false])(
+    "keeps a document after setup release when manual grant comes first: %s",
+    async (manualFirst) => {
+      const f = await setupFixture(db);
+      const pill = `[Doc](${f.document.wire})`;
+      const attach = () =>
+        f.caller.document.attach({
+          projectId: f.host.projectId,
+          taskId: f.host.taskId,
+          documentId: f.document.id,
+          revisionId: f.document.revision.id,
+          role: "dependency",
+          agentAccess: "read",
+        });
+      if (manualFirst) await attach();
+      await update(f, { brief: `See ${pill}` });
+      if (!manualFirst) await attach();
+
+      const [before] = await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(
+            eq(taskAttachments.taskId, f.host.taskId),
+            eq(taskAttachments.documentId, f.document.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
+          ),
+        );
+      expect(before).toMatchObject({
+        setup: true,
+        independent: true,
+        agentAccess: manualFirst ? "read" : "edit",
+        role: manualFirst ? "dependency" : "reference",
+        consumedRevisionId: f.document.revision.id,
+      });
+      await update(f, { brief: "No document in setup" });
+      const [after] = await db
+        .select()
+        .from(taskAttachments)
+        .where(
+          and(
+            eq(taskAttachments.taskId, f.host.taskId),
+            eq(taskAttachments.documentId, f.document.id),
+            activeDocumentTaskAttachmentSql(taskAttachments),
+          ),
+        );
+      expect(after).toEqual({ ...before, setup: false });
+    },
+  );
+
+  it.each(["brief", "content"] as const)(
+    "does not admit an unsubmitted %s citation that becomes resolvable",
+    async (field) => {
+      const f = await setupFixture(db);
+      const source = await scaffoldTask(db, {
+        accountId: f.identity.organizationId,
+        userId: f.identity.userId,
+        withWorker: false,
+      });
+      const ref = formatTaskRef(source.projectSlug, 2);
+      const otherField = field === "brief" ? "content" : "brief";
+      const grants = () =>
+        db
+          .select({
+            kind: taskAttachments.kind,
+            setup: taskAttachments.setup,
+            independent: taskAttachments.independent,
+            source: taskAttachments.retentionSourceTaskId,
+          })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, f.host.taskId),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          );
+
+      await update(f, { [field]: ref });
+      expect(await grants()).toEqual([]);
+      // The exact task number is now resolvable, but this save submits only the other field.
+      await db.update(tasks).set({ number: 2 }).where(eq(tasks.id, source.taskId));
+      await update(f, { [otherField]: "Unrelated change" });
+      expect(await grants()).toEqual([]);
+
+      await update(f, { [field]: ref, [otherField]: ref });
+      const expected = [{ kind: "task", setup: true, independent: false, source: source.taskId }];
+      expect(await grants()).toEqual(expected);
+      await update(f, { [field]: "" });
+      expect(await grants()).toEqual(expected);
+      await update(f, { [otherField]: "" });
+      expect(await grants()).toEqual([]);
+    },
+  );
+
+  it.each(["> Background", "```text\nBackground"])(
+    "keeps Content's setup citations independent of Brief Markdown: %s",
+    async (brief) => {
+      const f = await setupFixture(db);
+      const source = await scaffoldTask(db, {
+        accountId: f.identity.organizationId,
+        userId: f.identity.userId,
+        withWorker: false,
+      });
+      const wireframe = await createWireframe({
+        db,
+        actor: { kind: "human", projectId: f.host.projectId, userId: f.identity.userId },
+        document: wireframeDocument("Setup layout"),
+        command: { id: ulid(), requestHash: "a".repeat(64) },
+        rationale: "Fixture",
+      });
+      const content = [
+        formatTaskRef(source.projectSlug, source.taskNumber),
+        f.document.wire,
+        wireframe.ref,
+      ].join(" ");
+      const setupKinds = () =>
+        db
+          .select({ kind: taskAttachments.kind, independent: taskAttachments.independent })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, f.host.taskId),
+              eq(taskAttachments.setup, true),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          )
+          .orderBy(taskAttachments.kind);
+      const expected = ["document", "task", "wireframe"].map((kind) => ({
+        kind,
+        independent: false,
+      }));
+
+      await update(f, { content });
+      expect(await setupKinds()).toEqual(expected);
+      await update(f, { brief });
+      expect(await setupKinds()).toEqual(expected);
+
+      await update(f, { content: "" });
+      expect(await setupKinds()).toEqual([]);
+      await update(f, { brief, content });
+      expect(await setupKinds()).toEqual(expected);
+    },
+  );
+
   it("deletes the wireframe attachment row when its pill leaves the text", async () => {
     const f = await setupFixture(db);
     const wireframe = await createWireframe({
@@ -165,9 +308,9 @@ describe("setup edits detach removed pills", () => {
     });
     const rows = () =>
       db
-        .select({ wireframeId: taskWireframeAttachments.wireframeId })
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.taskId, f.host.taskId));
+        .select({ wireframeId: taskAttachments.wireframeId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.taskId, f.host.taskId));
 
     await update(f, { content: `Layout [Detach](${wireframe.ref})` });
     expect(await rows()).toEqual([{ wireframeId: wireframe.wireframeId }]);
@@ -259,6 +402,40 @@ describe("setup edits detach removed pills", () => {
     expect(await detachedAt(db, documentUpload.id)).toBeNull();
   });
 
+  it("lets a setup edit remove a citation while its source project is deleting", async () => {
+    const f = await setupFixture(db);
+    const source = await scaffoldTask(db, {
+      accountId: f.identity.organizationId,
+      userId: f.identity.userId,
+      withWorker: false,
+    });
+    const document = await createDocumentAsHuman(
+      db,
+      { projectId: source.projectId, userId: f.identity.userId },
+      {
+        placement: "library",
+        title: "Deleting project's document",
+        kind: GENERAL_DOCUMENT_KIND_NAME,
+        body: "# Body",
+        rationale: "Cover setup reconciliation while project deletion drains.",
+      },
+    );
+    await update(f, { brief: `See ${document.wire} and ${f.document.wire}.` });
+    expect(await activeDocumentAttachments(db, f)).toEqual(
+      expect.arrayContaining([{ documentId: document.id }, { documentId: f.document.id }]),
+    );
+
+    await db
+      .update(projects)
+      .set({ canvasDeletionStartedAt: new Date() })
+      .where(eq(projects.id, source.projectId));
+
+    const edited = await update(f, { brief: "No document citations" });
+    expect(edited.brief).toBe("No document citations");
+    // Deletion owns the first row; the live project's setup grant is still revoked normally.
+    expect(await activeDocumentAttachments(db, f)).toEqual([{ documentId: document.id }]);
+  });
+
   it("revokes a cross-project document and rejects a revoke the prelock did not cover", async () => {
     const f = await setupFixture(db);
     const home = await scaffoldTask(db, {
@@ -286,9 +463,9 @@ describe("setup edits detach removed pills", () => {
     expect(await activeDocumentAttachments(db, f)).toHaveLength(0);
 
     // A concurrent edit adds the pill after this edit's prelock read the text.
-    const prepare = documentRefIngress.prepareNormalDirectHumanDocumentRefsInTransaction;
+    const prepare = documentRefIngress.discoverDirectHumanTaskRefsInTransaction;
     const spy = vi
-      .spyOn(documentRefIngress, "prepareNormalDirectHumanDocumentRefsInTransaction")
+      .spyOn(documentRefIngress, "discoverDirectHumanTaskRefsInTransaction")
       .mockImplementationOnce(async (tx, input) => {
         const prepared = await prepare(tx, input);
         await tx

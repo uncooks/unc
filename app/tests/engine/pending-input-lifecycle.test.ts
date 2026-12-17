@@ -483,9 +483,7 @@ describe("pending input lifecycle", () => {
       ).toBeDefined();
       // The marker is transaction-local.
       expect((await queue(completed, "incomplete_todos_nudge")).refused).toBe("task_closed");
-      expect(nudgePhaseAllows("incomplete_todos_nudge", "closed", { consultationOnly: true })).toBe(
-        false,
-      );
+      expect(nudgePhaseAllows("incomplete_todos_nudge", "closed")).toBe(false);
 
       // Rows that predate the guard: the sweep removes what nobody owes.
       const orphanId = ulid();

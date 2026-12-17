@@ -10,24 +10,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import { wave1TaskRetentionUnpinnedSql } from "@/server/db/wave1-deletion";
-import { taskRetentionNeighborsSql } from "@/server/db/task-retention-group";
-
-const DAY_MS = 86_400_000;
-
-export interface CapturedState {
-  cycle: number;
-  phase: string;
-  outcome: string | null;
-  finishedAt: Date | null;
-  archiveAt: Date | null;
-}
-export type CapturedGroup = Map<string, CapturedState>;
-export interface CleanupGateGroup {
-  project: { id: string };
-  taskIds: string[];
-  snapshots: CapturedGroup;
-}
+import { RetentionLeaseExpiredError } from "@/server/scheduler/retention-lease";
 
 export const timestampAt = (at?: Date): SQL =>
   at ? sql`${at}::timestamptz` : sql`clock_timestamp()`;
@@ -89,149 +72,80 @@ export function pendingTaskRequestSql(taskIds: string[]) {
 }
 
 /**
- * Cleanup-gate statement 1: the full inspection's lock set (project, parent-first
- * members, Results, attempts, their items, reviews, states) without waiting.
- * False when any row is held: a writer, an incoming reference's FK KEY SHARE
- * included, is in flight.
- */
-export async function acquireCleanupGateFences(tx: Tx, group: CleanupGateGroup): Promise<boolean> {
-  const ids = idList(group.taskIds);
-  const n = group.taskIds.length;
-  // oxlint-disable-next-line unc/no-task-row-for-update -- Retention fences task-referencing inserts; SKIP LOCKED never waits.
-  const result = await tx.execute<{ fenced: boolean }>(sql`
-    WITH policy AS (
-      SELECT id FROM projects WHERE id = ${group.project.id} FOR KEY SHARE SKIP LOCKED
-    ),
-    locked AS (
-      SELECT id FROM tasks
-      WHERE project_id = ${group.project.id} AND id IN (${ids})
-      ORDER BY CASE WHEN kind = 'collab' AND parent_task_id IS NULL AND goal_task_id IS NULL THEN 0 WHEN kind = 'goal' THEN 1 ELSE 2 END, id
-      FOR UPDATE SKIP LOCKED
-    ),
-    results AS (
-      SELECT id FROM task_results WHERE task_id IN (${ids}) ORDER BY id FOR UPDATE SKIP LOCKED
-    ),
-    attempts AS (
-      SELECT id FROM result_attempts WHERE task_id IN (${ids}) ORDER BY id FOR UPDATE SKIP LOCKED
-    ),
-    items AS (
-      SELECT id FROM result_items
-      WHERE attempt_id IN (SELECT id FROM result_attempts WHERE task_id IN (${ids}))
-      ORDER BY id FOR UPDATE SKIP LOCKED
-    ),
-    reviews AS (
-      SELECT id FROM result_reviews WHERE task_id IN (${ids}) ORDER BY id FOR UPDATE SKIP LOCKED
-    ),
-    states AS (
-      SELECT task_id FROM task_states WHERE task_id IN (${ids}) ORDER BY task_id FOR UPDATE SKIP LOCKED
-    )
-    SELECT (SELECT count(*) FROM policy) = 1
-      AND (SELECT count(*) FROM locked) = ${n}
-      AND (SELECT count(*) FROM states) = ${n}
-      AND (SELECT count(*) FROM results) = (SELECT count(*) FROM task_results WHERE task_id IN (${ids}))
-      AND (SELECT count(*) FROM attempts) = (SELECT count(*) FROM result_attempts WHERE task_id IN (${ids}))
-      AND (SELECT count(*) FROM items) = (
-        SELECT count(*) FROM result_items
-        WHERE attempt_id IN (SELECT id FROM result_attempts WHERE task_id IN (${ids}))
-      )
-      AND (SELECT count(*) FROM reviews) = (SELECT count(*) FROM result_reviews WHERE task_id IN (${ids}))
-      AS fenced
-  `);
-  return result.rows[0]?.fenced === true;
-}
-
-/**
- * Cleanup-gate statement 2, on a snapshot taken after statement 1's locks: renew
- * the owner lease only while the token and every claim still belong to the
- * owner, policy keeps the captured group mature, lifecycle anchors are
- * unchanged, no neighbor lies outside the group, and no pin or provider work is
- * present.
+ * Revalidate one operation at READ COMMITTED. The lock order is initiating
+ * lease, current member claim, witness. The witness represents all other
+ * members and dependencies; their writes dirty it transactionally.
+ *
+ * A caller must abort the batch on false or lock contention. These locks are
+ * released before the cleanup operation, and no new proof is enrolled here.
  */
 export async function renewThroughCleanupGate(
   tx: Tx,
-  input: { ownerId: string; token: string; leaseMs: number; now?: Date },
-  group: CleanupGateGroup,
+  input: {
+    ownerId: string;
+    memberId: string;
+    taskIds: string[];
+    token: string;
+    leaseMs: number;
+    now?: Date;
+  },
 ): Promise<boolean> {
+  const { ownerId, memberId, token } = input;
   const at = timestampAt(input.now);
-  const { taskIds } = group;
-  const ids = idList(taskIds);
-  let latestAnchor = 0;
-  const anchors = [...group.snapshots].map(([taskId, state]) => {
-    const finishedAt = state.finishedAt?.getTime() ?? 0;
-    latestAnchor = Math.max(latestAnchor, finishedAt, state.archiveAt?.getTime() ?? finishedAt);
-    return {
-      task_id: taskId,
-      cycle: state.cycle,
-      phase: state.phase,
-      outcome: state.outcome,
-      finished_at: state.finishedAt?.toISOString() ?? null,
-      archive_at: state.archiveAt?.toISOString() ?? null,
-    };
-  });
-  // Captured timestamps are millisecond Dates; stored ones keep microseconds.
-  const drifted = (stored: SQL, captured: SQL) =>
-    sql`((${stored} IS NULL) <> (${captured} IS NULL) OR abs(extract(epoch FROM ${stored} - ${captured})) >= 0.001)`;
-  const result = await tx.execute<{ id: string }>(sql`
-    WITH anchors AS (
-      SELECT * FROM jsonb_to_recordset(${JSON.stringify(anchors)}::jsonb)
-        AS a(task_id text, cycle integer, phase text, outcome text, finished_at timestamptz, archive_at timestamptz)
-    ),
-    pins AS (
-      SELECT bool_and(${wave1TaskRetentionUnpinnedSql(tasks.id)}) AS unpinned
-      FROM ${tasks}
-      WHERE ${inArray(tasks.id, taskIds)}
+  // The materialized CTE locks the initiating lease before the lateral probe locks the member claim.
+  const ownership = await tx.execute<{ live: boolean; member_id: string | null }>(sql`
+    WITH owner_lease AS MATERIALIZED (
+      SELECT id, coalesce(task_data_retention_claim_until > ${at}, false) AS live
+      FROM ${tasks} WHERE id = ${ownerId} AND task_data_retention_claim_token = ${token}
+      FOR NO KEY UPDATE
     )
-    UPDATE tasks
-    SET task_data_retention_claim_until = greatest(
-      task_data_retention_claim_until, ${at} + make_interval(secs => ${input.leaseMs / 1000})
-    )
-    WHERE tasks.id = ${input.ownerId}
-      AND tasks.task_data_retention_claim_token = ${input.token}
-      AND tasks.task_data_retention_claim_until > ${at}
-      AND (
-        SELECT count(*) FROM task_retention_claims c
-        WHERE c.task_id IN (${ids}) AND c.token = ${input.token}
-          AND coalesce(c.lease_owner_task_id, c.task_id) = ${input.ownerId}
-      ) = ${taskIds.length}
-      AND EXISTS (
-        SELECT 1 FROM projects p
-        WHERE p.id = ${group.project.id} AND p.task_data_retention_days > 0
-          AND ${new Date(latestAnchor)}::timestamptz
-            + make_interval(secs => p.task_data_retention_days * ${DAY_MS / 1000}) <= ${at}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM anchors a
-        LEFT JOIN task_states s ON s.task_id = a.task_id
-        LEFT JOIN tasks m ON m.id = a.task_id
-        WHERE s.task_id IS NULL OR m.id IS NULL
-          OR s.cycle <> a.cycle OR s.phase <> a.phase
-          OR s.outcome IS DISTINCT FROM a.outcome
-          OR ${drifted(sql`s.finished_at`, sql`a.finished_at`)}
-          OR ${drifted(sql`m.error_archived_at`, sql`a.archive_at`)}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM (${taskRetentionNeighborsSql(group.project.id, taskIds)}) n
-        WHERE n.id IS NOT NULL AND n.id NOT IN (${ids})
-      )
-      AND (SELECT unpinned FROM pins)
-      AND NOT ${pendingTaskRequestSql(taskIds)}
-      AND NOT EXISTS (
-        SELECT 1 FROM ${providerEventReceipts}
-        WHERE ${inArray(providerEventReceipts.taskId, taskIds)} AND ${receiptBlocksSql(at)}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM ${taskEffects}
-        WHERE ${inArray(taskEffects.taskId, taskIds)} AND ${reconcileBlocksSql()}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM ${resultMemberMergeCommands}
-        WHERE ${inArray(resultMemberMergeCommands.taskId, taskIds)} AND ${mergeBlocksSql()}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM ${integrationOutbox}
-        WHERE ${inArray(integrationOutbox.taskId, taskIds)} AND ${outboxBlocksSql()}
-      )
-    RETURNING tasks.id
+    SELECT lease.live, member.task_id AS member_id
+    FROM owner_lease lease
+    LEFT JOIN LATERAL (
+      SELECT c.task_id FROM task_retention_claims c
+      WHERE lease.live AND c.task_id = ${memberId}
+        AND c.token = ${token}
+        AND coalesce(c.lease_owner_task_id, c.task_id) = lease.id
+      FOR SHARE NOWAIT
+    ) member ON true
   `);
-  return result.rows.length > 0;
+  const authority = ownership.rows[0];
+  if (!authority) return false;
+  if (!authority.live) throw new RetentionLeaseExpiredError("task-data-retention");
+  if (authority.member_id === null) return false;
+
+  const witness = await tx.execute<{ owner_id: string }>(sql`
+    SELECT owner_id FROM task_retention_cleanup_witnesses
+    WHERE owner_id = ${ownerId} AND token = ${token}
+    FOR SHARE NOWAIT
+  `);
+  if (!witness.rows.length) return false;
+
+  // A fresh snapshot under the three locks, including a fresh lease clock.
+  // UPDATE only the initiating scheduler lease, not the proof's expiry.
+  const gate = await tx.execute<{ id: string | null; live: boolean }>(sql`
+    WITH fence AS MATERIALIZED (
+      SELECT ${at} AS checked_at
+    ), renewed AS (
+      UPDATE tasks t SET task_data_retention_claim_until = greatest(
+        t.task_data_retention_claim_until, fence.checked_at + make_interval(secs => ${input.leaseMs / 1000})
+      )
+      FROM fence, task_retention_cleanup_witnesses w
+      WHERE t.id = ${ownerId}
+        AND t.task_data_retention_claim_until > fence.checked_at
+        AND w.owner_id = ${ownerId} AND w.token = ${token}
+        AND NOT w.dirty AND w.expires_at > fence.checked_at
+        AND NOT ${pendingTaskRequestSql(input.taskIds)}
+        AND NOT EXISTS (
+          SELECT 1 FROM ${integrationOutbox}
+          WHERE ${inArray(integrationOutbox.taskId, input.taskIds)} AND ${unresolvedRemoteSendSql}
+        )
+      RETURNING t.id
+    )
+    SELECT renewed.id, tasks.task_data_retention_claim_until > fence.checked_at AS live
+    FROM tasks CROSS JOIN fence LEFT JOIN renewed ON renewed.id = tasks.id
+    WHERE tasks.id = ${ownerId}
+  `);
+  if (!gate.rows[0]?.live) throw new RetentionLeaseExpiredError("task-data-retention");
+  return gate.rows[0].id !== null;
 }

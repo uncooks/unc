@@ -5,6 +5,7 @@ import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { captureBackgroundErrors } from "./helpers/background-errors";
+import { openSidebarTaskDrawer } from "./helpers/sidebar";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 
 type SpawnAgentCommand = Extract<RuntimeCommandBody, { type: "SpawnAgent" }>;
@@ -200,6 +201,15 @@ test.describe("SubagentMessage drawer", () => {
       page.getByText("The module compiled successfully. All 42 tests passed."),
     ).toBeVisible();
 
+    // The shared header: kind, the run's description as title, the agent type as a fact.
+    const header = page.locator('[data-slot="ref-header"]');
+    await expect(header.locator('[data-slot="ref-header-kind"]')).toHaveText("Subagent");
+    await expect(header.locator('[data-slot="drawer-title"]')).toHaveText(
+      "Compile and test the module",
+    );
+    await expect(header).toContainText("rust");
+    await expect(header.getByRole("button", { name: "Expand drawer" })).toBeVisible();
+
     // Token section should be visible
     await expect(page.getByText("Token usage")).toBeVisible();
     await page.screenshot({
@@ -228,6 +238,24 @@ test.describe("SubagentMessage drawer", () => {
     await expect(
       page.getByText("Please compile the Rust module and run the tests."),
     ).not.toBeVisible({ timeout: 3_000 });
+  });
+
+  test("the sidebar's Task heading opens the shared task drawer", async ({ page }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
+
+    const drawer = await openSidebarTaskDrawer(page);
+    const header = drawer.locator('[data-slot="ref-header"]');
+    await expect(header.locator('[data-slot="drawer-title"]')).toContainText(
+      "Test task for subagent drawer",
+    );
+    await expect(header).toContainText(/unc:\/\/[^/\s]+\/task\/\d+/);
+    await expect(drawer.getByTestId("task-drawer-open-full-page")).toHaveAttribute(
+      "href",
+      `/api/go/task/${taskId}`,
+    );
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
   });
 
   test("subagent row is keyboard accessible (Tab + Enter)", async ({ page }) => {

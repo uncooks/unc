@@ -104,8 +104,6 @@ export interface SystemInputCounterOptions {
   agentId: number;
   kind: SystemInputKind;
   expectedExecutionGeneration: number;
-  /** Every open todo behind this nudge is a question or a blocker. */
-  consultationOnly?: boolean;
 }
 
 export interface SystemInputCounterCharge {
@@ -153,13 +151,7 @@ export async function incrementSystemInputCounterLocked(
     facts.assessMode === "dormant"
   )
     return { allowed: false, errored: false, denied: "dormant" };
-  if (
-    !facts ||
-    !nudgePhaseAllows(opts.kind, facts.phase, {
-      ...facts,
-      consultationOnly: opts.consultationOnly,
-    })
-  )
+  if (!facts || !nudgePhaseAllows(opts.kind, facts.phase, facts))
     return { allowed: false, errored: false, denied: "phase" };
   const [updated] = await tx
     .update(agents)

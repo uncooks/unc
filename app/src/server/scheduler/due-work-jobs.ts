@@ -1,3 +1,12 @@
+import {
+  expiredTaskRetentionCleanupWitnessesSql,
+  reapTaskRetentionProofRows,
+  retiredTaskRetentionGuardsSql,
+} from "@/server/db/task-retention-witness";
+import {
+  expiredBlockedTaskRetentionWitnessesSql,
+  sweepExpiredTaskRetentionWitnesses,
+} from "@/server/db/task-retention-components";
 import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
 import { runtimeEffectDueSql } from "./runtime-probes";
@@ -1021,6 +1030,8 @@ export function retentionDueWorkEnabled(
   );
 }
 
+const RETENTION_PROOF_REAP_BATCH = 500;
+
 /** Register independent jobs before starting the runner. The return value removes this installation. */
 export function registerSchedulerDueWorkJobs(
   db: AppDb,
@@ -1083,6 +1094,21 @@ export function registerSchedulerDueWorkJobs(
         registerDueWorkJob<never>({
           planCases: () => [
             {
+              key: "released-document-cleanup:retired-guards",
+              orderedWorklistIndex: "task_retention_retired_guards_pkey",
+              build: () => retiredTaskRetentionGuardsSql(RETENTION_PROOF_REAP_BATCH),
+            },
+            {
+              key: "released-document-cleanup:expired-cleanup-witnesses",
+              selectiveOn: ["expires_at"],
+              build: () => expiredTaskRetentionCleanupWitnessesSql(RETENTION_PROOF_REAP_BATCH),
+            },
+            {
+              key: "released-document-cleanup:expired-blocked-witnesses",
+              selectiveOn: ["expires_at"],
+              build: () => expiredBlockedTaskRetentionWitnessesSql(),
+            },
+            {
               key: "released-document-cleanup:claim",
               selectiveOn: ["retention_state"],
               build: (db) => releasedDocumentCandidatesQuery(db).getSQL(),
@@ -1097,6 +1123,10 @@ export function registerSchedulerDueWorkJobs(
           pollMs: 60_000,
           concurrency: 1,
           claim: async (connection) => {
+            await connection.transaction(async (tx) => {
+              await reapTaskRetentionProofRows(tx, { limit: RETENTION_PROOF_REAP_BATCH });
+            });
+            await sweepExpiredTaskRetentionWitnesses(connection);
             await sweepReleasedDocuments(connection);
             return [];
           },

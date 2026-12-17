@@ -70,7 +70,7 @@ import {
   resultAttempts,
   slackCanvasPublishRequests,
   slackCanvasPublicationDocuments,
-  taskDocumentAttachments,
+  taskAttachments,
   documentBindings,
   integrationEntities,
   integrationActionReceipts,
@@ -3996,8 +3996,8 @@ describePostgres("Canvas access reconcile races", () => {
       expect(
         await seeder.db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, document.id)),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.documentId, document.id)),
       ).toEqual(
         expectedAttachmentId === null
           ? []

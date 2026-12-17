@@ -3,8 +3,8 @@ import { eq } from "drizzle-orm";
 
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { getAuth } from "@/server/auth/auth";
-import { taskWireframeAttachments, tasks } from "@/server/db/schema";
-import { createWireframe } from "@/server/engine/wireframes";
+import { taskAttachments, tasks } from "@/server/db/schema";
+import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -76,9 +76,63 @@ describe("authenticated browser wireframe ref ingress", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId)),
     ).toEqual([]);
+  });
+
+  it("admits a chat citation without extending wireframe participation across projects", async () => {
+    const f = await fixture();
+    await f.caller.task.update({
+      projectId: f.scaffold.projectId,
+      taskId: f.scaffold.taskId,
+      content: f.draft.ref,
+    });
+    const recipient = await scaffoldTask(db, {
+      accountId: f.scaffold.accountId,
+      userId: f.scaffold.userId,
+      withWorker: false,
+    });
+    const chat = {
+      projectId: recipient.projectId,
+      taskId: recipient.taskId,
+      commandId: crypto.randomUUID(),
+    };
+    await expect(
+      f.caller.task.sendCoordinatorInput({
+        ...chat,
+        text: `${f.draft.ref} and unc://${f.scaffold.projectSlug}/wireframe/2147483647`,
+      }),
+    ).rejects.toThrow("wireframe is unavailable");
+    const rows = () =>
+      db.select().from(taskAttachments).where(eq(taskAttachments.wireframeId, f.draft.wireframeId));
+    expect(await rows()).toMatchObject([
+      {
+        taskId: f.scaffold.taskId,
+        wireframeRole: "participation",
+        setup: true,
+        independent: false,
+      },
+    ]);
+
+    await expect(
+      f.caller.task.sendCoordinatorInput({
+        ...chat,
+        commandId: crypto.randomUUID(),
+        text: `Compare ${f.draft.ref}.`,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(await rows()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          taskId: recipient.taskId,
+          wireframeRole: "citation",
+          sourceProjectId: f.scaffold.projectId,
+          independent: true,
+        }),
+      ]),
+    );
+    expect((await rows()).filter(({ taskId }) => taskId === recipient.taskId)).toHaveLength(1);
   });
 
   it("drops a setup association when later task text removes the ref", async () => {
@@ -97,9 +151,42 @@ describe("authenticated browser wireframe ref ingress", () => {
 
     expect(
       await db
-        .select({ taskId: taskWireframeAttachments.taskId })
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, f.draft.wireframeId)),
+        .select({ taskId: taskAttachments.taskId })
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId)),
     ).toEqual([]);
   });
+  it.each([true, false])(
+    "preserves independent participation across setup removal (first: %s)",
+    async (first) => {
+      const f = await fixture();
+      const independent = () =>
+        db.transaction((tx) =>
+          associateWireframeWithTask(tx, {
+            projectId: f.scaffold.projectId,
+            taskId: f.scaffold.taskId,
+            ref: f.draft.ref,
+          }),
+        );
+      if (first) await independent();
+      await f.caller.task.update({
+        projectId: f.scaffold.projectId,
+        taskId: f.scaffold.taskId,
+        content: `Implement ${f.draft.ref}`,
+      });
+      if (!first) await independent();
+      await f.caller.task.update({
+        projectId: f.scaffold.projectId,
+        taskId: f.scaffold.taskId,
+        content: "",
+      });
+      const rows = await db
+        .select()
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, f.draft.wireframeId));
+      expect(rows).toMatchObject([
+        { wireframeRole: "participation", setup: false, independent: true },
+      ]);
+    },
+  );
 });

@@ -211,7 +211,7 @@ test("GOAL-01 The goal starts and reviews its first child Plan", async ({ page }
           await expect(composer).toBeVisible();
           await composer.click();
           await page.keyboard.type("@reviewer");
-          await page.getByTestId("mention-agent-reviewer").click();
+          await page.getByTestId("chat-composer").getByTestId("mention-agent-reviewer").click();
           await page.keyboard.type("look closely at child ordering");
           await page.getByTestId("task-chat-send").click();
           const refused = await expectRefusedChatMessage(

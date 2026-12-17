@@ -35,6 +35,7 @@ import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake
 import {
   attachHumanTextReferencesInTransaction,
   prepareHumanTextReferencesInTransaction,
+  lockPreparedHumanTextReferenceResourcesInTransaction,
   emptyHumanTextAttachments,
   publishHumanTextAttachments,
   reserveHumanTextAttachmentNoticesInTransaction,
@@ -348,15 +349,30 @@ export async function submitDocumentDiffComments(
   const settled = await boundary.settleForPublication(
     db.transaction(async (tx) => {
       attachments = emptyHumanTextAttachments();
+      const dedupeKey = `document-diff-comments:${input.commandId}`;
+      const [replayHint] = await tx
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, dedupeKey)))
+        .limit(1);
       // Deny hidden hosts before reference errors can surface; acquire project locks before the task lock.
       const [visible] = await taskAccessQuery(tx, input);
       if (!visible) unavailable();
+      const authored = { userId: input.userId, taskId: input.taskId, markdown };
+      const reviewed = parseDocumentTaskRefSource(
+        input.target.kind === "proposal_diff" ? input.target.proposalRef : input.target.toRef,
+      );
+      const snapshot =
+        !replayHint && reviewed
+          ? await loadExactDocumentSnapshotByRef(tx, reviewed, { accountId: visible.accountId })
+          : null;
       try {
-        await prepareHumanTextReferencesInTransaction(tx, {
-          userId: input.userId,
-          taskId: input.taskId,
-          markdown,
-        });
+        if (!replayHint) {
+          if (!snapshot) unavailable();
+          await prepareHumanTextReferencesInTransaction(tx, authored, {
+            extraProjectIds: [input.projectId, snapshot.documentProjectId],
+          });
+        }
       } catch (error) {
         if (error instanceof Error && isMcpToolError(error) && /not found/i.test(error.message))
           unavailable();
@@ -365,7 +381,6 @@ export async function submitDocumentDiffComments(
       const owner = await lockTaskAccess(tx, input);
       return boundary.mutateInTransaction(tx, input.taskId, async (tx) => {
         const value = await (async () => {
-          const dedupeKey = `document-diff-comments:${input.commandId}`;
           const [existing] = await tx
             .select()
             .from(events)
@@ -390,15 +405,10 @@ export async function submitDocumentDiffComments(
               replayed: true as const,
             };
           }
-          attachments = await attachHumanTextReferencesInTransaction(
-            tx,
-            {
-              userId: input.userId,
-              taskId: input.taskId,
-              markdown,
-            },
-            { deferNotices: true },
-          );
+          if (!snapshot) unavailable();
+          await lockPreparedHumanTextReferenceResourcesInTransaction(tx, [authored], {
+            documentIds: [snapshot.documentId],
+          });
 
           const authorized =
             input.target.kind === "proposal_diff"
@@ -427,6 +437,9 @@ export async function submitDocumentDiffComments(
               "This task has no coordinator to send comments to",
             );
           }
+          attachments = await attachHumanTextReferencesInTransaction(tx, authored, {
+            deferNotices: true,
+          });
           // Read after `lockTaskAccess` took the task row, so a close that held it
           // first is visible. The audit row records the refusal for replays.
           const state = await readClosedTaskInputState(tx, input.taskId);

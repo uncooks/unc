@@ -10,9 +10,11 @@ interface TransactionScope {
 const registry = globalThis as typeof globalThis & {
   __unc_transactionScopes?: AsyncLocalStorage<TransactionScope>;
   __unc_transactionParents?: WeakMap<object, Tx>;
+  __unc_releasedSavepoints?: WeakSet<Tx>;
 };
 const scopes = (registry.__unc_transactionScopes ??= new AsyncLocalStorage<TransactionScope>());
 const transactionParents = (registry.__unc_transactionParents ??= new WeakMap<object, Tx>());
+const releasedSavepoints = (registry.__unc_releasedSavepoints ??= new WeakSet<Tx>());
 
 /** Register actual savepoints, rather than transactions nested only in the async call stack. */
 export function registerTransactionParent(parent: Tx, child: Tx): void {
@@ -21,6 +23,15 @@ export function registerTransactionParent(parent: Tx, child: Tx): void {
 
 export function getTransactionParent(tx: object): Tx | undefined {
   return transactionParents.get(tx);
+}
+
+/** Record successful RELEASE, not merely completion of a savepoint body. */
+export function registerReleasedSavepoint(tx: Tx): void {
+  releasedSavepoints.add(tx);
+}
+
+export function isReleasedSavepoint(parent: Tx, child: Tx): boolean {
+  return getTransactionParent(child) === parent && releasedSavepoints.has(child);
 }
 
 /** Track the whole BEGIN/COMMIT or savepoint lifetime, including detached continuations. */

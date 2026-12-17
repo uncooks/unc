@@ -329,12 +329,13 @@ describe("task-drawer-attachments", () => {
       expect(body).not.toMatch(/document\.(?:attach|revoke|advance)\.useMutation/);
     });
 
-    it("uses the same projection in the task artifact drawer", () => {
-      const body = functionBody(sidebarSource, "TaskArtifactDrawer", "MemoryArtifactDrawer");
-      expect(
-        body.match(/<TaskAttachedDocuments\s+projectId=\{projectId\}\s+taskId=\{taskId\}\s*\/>/g),
-      ).toHaveLength(1);
-      expect(body).not.toMatch(/document\.(?:attach|revoke|advance)\.useMutation/);
+    it("leaves the right sidebar's task rows to the unified task drawer", () => {
+      // Its rows open TaskBody through the ref drawer stack; it renders no task body of its own.
+      const body = functionBody(sidebarSource, "TaskRightSidebar");
+      expect(body).toMatch(/uncLink\?\.open\(\{ kind: "task", taskId: data\.task\.id \}/);
+      expect(body).toMatch(/kind: "handoff", taskId, handoffId: opens\.handoffId/);
+      expect(sidebarSource).not.toMatch(/<TaskAttachedDocuments\b/);
+      expect(sidebarSource).not.toMatch(/function \w*ArtifactDrawer\w*\(/);
     });
   });
 });

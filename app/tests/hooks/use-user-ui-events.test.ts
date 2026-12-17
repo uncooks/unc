@@ -1000,6 +1000,23 @@ describe("connection edge during visibility catch-up", () => {
     await settle();
   });
 
+  it("rechecks open memory refs of the changed project, which settings deletes signal", async () => {
+    const f = providerHarness();
+    const live = f.holdRead(
+      getQueryKey(trpc.memory.getBySeq, { projectId: scope.projectId, seq: 9 }, "query"),
+    );
+    const other = f.holdRead(
+      getQueryKey(trpc.memory.getBySeq, { projectId: "other-project", seq: 9 }, "query"),
+    );
+    f.visible();
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(live.read).toHaveBeenCalledOnce();
+    expect(other.read).not.toHaveBeenCalled();
+    live.release();
+    await settle();
+  });
+
   it("refreshes open runtime-name readers on runtimeChanged", async () => {
     const f = providerHarness();
     const readers = [

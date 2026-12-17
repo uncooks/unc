@@ -17,7 +17,8 @@ import { commandOverlay } from "@/lib/command-overlay";
 import { CommandDraftStore } from "@/lib/command-drafts";
 import { planDecisionStatus } from "@/lib/plan-decision-status";
 import type { ClientCommandOutcome, CommandRow } from "@/lib/command-contract";
-import type { CommentAction, CommentNavigationItem } from "@/components/comments/comment-navigator";
+import type { CommentNavigationItem } from "@/components/comments/comment-navigator";
+import type { SurfaceNoteFieldProps } from "@/components/comments/surface-note-field";
 import type { TaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { commandStorage, deferred, entry, outcome } from "../helpers/client-commands";
 import { must } from "../helpers/assert";
@@ -291,7 +292,7 @@ function controls(
     ).props;
     if (typeof props["data-testid"] === "string") found[props["data-testid"]] = props;
     visit(props.children);
-    visit((props as { leading?: ReactNode }).leading);
+    visit((props as { decisions?: ReactNode }).decisions);
     visit(props.render);
   }
   visit(tree);
@@ -322,13 +323,21 @@ afterEach(() => {
 });
 
 /** The props the plan body tests read off the element tree. */
-interface NodeProps {
+interface NodeProps extends Pick<
+  SurfaceNoteFieldProps,
+  "noteBinding" | "onEmptyChange" | "required"
+> {
   children?: ReactNode;
   render?: ReactNode;
-  leading?: ReactNode;
+  decisions?: ReactNode;
   value?: string;
   "data-testid"?: string;
   "aria-label"?: string;
+  verb?: string;
+  disabled?: boolean;
+  onClick?: () => void;
+  disabledReason?: string;
+  surfaceNote?: ReactNode;
   action?: { label?: string; count?: number; disabled?: boolean; onClick: () => void };
   items?: readonly CommentNavigationItem[];
 }
@@ -344,7 +353,8 @@ function elements(node: ReactNode, out: PlanNode[] = []) {
   out.push(element);
   elements(element.props.children, out);
   elements(element.props.render, out);
-  elements(element.props.leading, out);
+  elements(element.props.decisions, out);
+  elements(element.props.surfaceNote, out);
   return out;
 }
 
@@ -395,21 +405,21 @@ describe("plan body modes", () => {
     expect(named(body({ bodyMode: "changes", compareWith: null }), "PlanReview")).toHaveLength(1);
   });
 
-  it("drops the Diff button and offers Comment in New only", () => {
-    const draft = {
-      comments: [{ id: "c1", quote: "New", body: "Why?" }],
-      setComments: vi.fn(),
-      editingCommentId: null,
-      setEditingCommentId: vi.fn(),
-    };
-    const bar = (tree: PlanNode[]) => named(tree, "CommentBar")[0]?.props;
-    const fresh = body({ draft });
-    expect(bar(fresh)?.action?.label).toBe("Comment");
-    expect(
-      fresh.some((node) => node.props.children === "Diff" || node.props["aria-label"] === "Diff"),
-    ).toBe(false);
-    expect(bar(body({ draft, bodyMode: "old" }))?.action).toBeUndefined();
-    expect(bar(body({ draft, bodyMode: "changes" }))?.action).toBeUndefined();
+  it("always offers Send and switches to New before validating an anchored payload", () => {
+    drafts.planApproval("plan").setComments([{ id: "c1", quote: "x".repeat(8193), body: "Why?" }]);
+    const bar = (tree: PlanNode[]) => must(named(tree, "CommentBar")[0], "comment bar").props;
+    const fresh = body({});
+    expect(bar(fresh).verb).toBe("send");
+    expect(bar(fresh).disabledReason).toMatch(/quote/i);
+    const onBodyModeChange = vi.fn();
+    for (const bodyMode of ["old", "changes"] as const) {
+      const commentBar = bar(body({ bodyMode, onBodyModeChange }));
+      expect(commentBar.verb).toBe("send");
+      expect(commentBar.items).toHaveLength(0);
+      expect(commentBar.disabledReason).toBeNull();
+      commentBar.action?.onClick();
+    }
+    expect(onBodyModeChange.mock.calls).toEqual([["new"], ["new"]]);
   });
 
   it("returns to New without sending, then rejects directly with filled comments", async () => {
@@ -424,24 +434,14 @@ describe("plan body modes", () => {
         failure: commandFailure,
       },
     });
-    const draft = {
-      comments: [
-        { id: "c1", quote: "New", body: "Why?" },
-        { id: "c2", quote: "", body: "Recovered" },
-        { id: "c3", quote: "plan", body: " " },
-      ],
-      setComments: vi.fn(),
-      editingCommentId: null,
-      setEditingCommentId: vi.fn(),
-    };
+    drafts.planApproval("plan").setComments([
+      { id: "c1", quote: "New", body: "Why?" },
+      { id: "c2", quote: "", body: "Recovered" },
+      { id: "c3", quote: "plan", body: " " },
+    ]);
     const onBodyModeChange = vi.fn();
-    const reject = (bodyMode: "new" | "old" | "changes") => {
-      const navigator = named(body({ draft, bodyMode, onBodyModeChange }), "CommentNavigator");
-      must(
-        navigator.find((node) => node.props.action?.label === "Reject")?.props.action,
-        "Reject action",
-      ).onClick();
-    };
+    const reject = (bodyMode: "new" | "old" | "changes") =>
+      rejectAction(body({ bodyMode, onBodyModeChange })).onClick?.();
 
     reject("changes");
     expect(onBodyModeChange).toHaveBeenCalledExactlyOnceWith("new");
@@ -486,15 +486,18 @@ describe("plan body modes", () => {
   }
   const rejectAction = (tree: PlanNode[]) =>
     must(
-      named(tree, "CommentNavigator").find((node) => node.props.action?.label === "Reject")?.props
-        .action,
+      tree.find(
+        (node) =>
+          node.props["data-testid"] === "plan-approve-full-reject" ||
+          node.props["data-testid"] === "plan-approve-drawer-reject",
+      ),
       "Reject action",
-    );
+    ).props;
   interface DialogProps {
     open?: boolean;
     onOpenChange?: (open: boolean) => void;
     onSubmit?: (markdown: string) => void;
-    onUploadPendingChange?: (pending: boolean) => void;
+
     disabled?: boolean;
     variant?: string;
   }
@@ -516,8 +519,7 @@ describe("plan body modes", () => {
       expect(dialogPart(tree, "AlertDialog").open).toBe(false);
       const reject = rejectAction(tree);
       expect(reject.disabled).toBe(false);
-      expect(reject.count).toBe(0);
-      reject.onClick();
+      reject.onClick?.();
       expect(onBodyModeChange).not.toHaveBeenCalled();
       expect(drafts.get("plan:plan").rejectDialog).toBe("inline");
       expect(dialogPart(body({ bodyMode }), "AlertDialog").open).toBe(true);
@@ -527,13 +529,13 @@ describe("plan body modes", () => {
   });
 
   it("opens the dialog only in the host whose Reject was pressed", () => {
-    rejectAction(body(drawerHost)).onClick();
+    rejectAction(body(drawerHost)).onClick?.();
     expect(drafts.get("plan:plan").rejectDialog).toBe("drawer");
     expect(dialogPart(body(drawerHost), "AlertDialog").open).toBe(true);
     expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
 
     dialogPart(body(drawerHost), "AlertDialog").onOpenChange?.(false);
-    rejectAction(body({})).onClick();
+    rejectAction(body({})).onClick?.();
     expect(dialogPart(body({}), "AlertDialog").open).toBe(true);
     expect(dialogPart(body(drawerHost), "AlertDialog").open).toBe(false);
   });
@@ -545,7 +547,7 @@ describe("plan body modes", () => {
       drafts.set("plan:plan", "rejectFeedback", blank);
       const tree = body({});
       expect(rejectPlanButton(tree).disabled).toBe(true);
-      dialogPart(tree, "ProseInput").onSubmit?.(blank);
+      dialogPart(tree, "SurfaceNoteField").onSubmit?.(blank);
     }
     await Promise.resolve();
     expect(rows.size).toBe(0);
@@ -553,7 +555,7 @@ describe("plan body modes", () => {
     drafts.set("plan:plan", "rejectFeedback", "Split the rollout");
     const tree = body({});
     expect(rejectPlanButton(tree).disabled).toBe(false);
-    dialogPart(tree, "ProseInput").onSubmit?.("  Split the rollout  ");
+    dialogPart(tree, "SurfaceNoteField").onSubmit?.("unused shortcut argument");
     await vi.waitFor(() => {
       expect(rows.size).toBe(1);
     });
@@ -564,21 +566,15 @@ describe("plan body modes", () => {
 
   it("sends an excerpt-less filled comment directly, without the dialog", async () => {
     const rows = holdingOutbox();
-    const draft = {
-      comments: [
-        { id: "c1", quote: "", body: "Recovered" },
-        { id: "c2", quote: "New", body: "" },
-      ],
-      setComments: vi.fn(),
-      editingCommentId: null,
-      setEditingCommentId: vi.fn(),
-    };
-    const tree = body({ draft });
-    expect(named(tree, "CommentBar")[0]?.props.action?.label).toBe("Comment");
+    drafts.planApproval("plan").setComments([
+      { id: "c1", quote: "", body: "Recovered" },
+      { id: "c2", quote: "New", body: "" },
+    ]);
+    const tree = body({});
+    expect(named(tree, "CommentBar")[0]?.props.verb).toBe("send");
     const reject = rejectAction(tree);
     expect(reject.disabled).toBe(false);
-    expect(reject.count).toBe(1);
-    reject.onClick();
+    reject.onClick?.();
     expect(drafts.get("plan:plan").rejectDialog).toBeUndefined();
     await vi.waitFor(() => {
       expect(rows.size).toBe(1);
@@ -593,14 +589,14 @@ describe("plan body modes", () => {
 
   it("keeps the dialog open while its feedback upload is pending", () => {
     drafts.set("plan:plan", "rejectDialog", "inline");
-    dialogPart(body({}), "ProseInput").onUploadPendingChange?.(true);
+    const upload = drafts.trayNotes.beginUpload("plan:plan", vi.fn());
     const uploading = body({});
     expect(dialogPart(uploading, "AlertDialogCancel").disabled).toBe(true);
     expect(rejectPlanButton(uploading).disabled).toBe(true);
     dialogPart(uploading, "AlertDialog").onOpenChange?.(false);
     expect(dialogPart(body({}), "AlertDialog").open).toBe(true);
 
-    dialogPart(body({}), "ProseInput").onUploadPendingChange?.(false);
+    upload.finish();
     const settled = body({});
     expect(dialogPart(settled, "AlertDialogCancel").disabled).toBe(false);
     dialogPart(settled, "AlertDialog").onOpenChange?.(false);
@@ -608,44 +604,156 @@ describe("plan body modes", () => {
     expect(dialogPart(body({}), "AlertDialog").open).toBe(false);
   });
 
-  it("puts the decision buttons in the leading slot and Comment in the actions slot", () => {
-    const draft = {
-      comments: [{ id: "c1", quote: "New", body: "Why?" }],
-      setComments: vi.fn(),
-      editingCommentId: null,
-      setEditingCommentId: vi.fn(),
-    };
-    const bar = must(named(body({ draft, onDiscuss: vi.fn() }), "CommentBar")[0], "comment bar");
-    const leading = elements(bar.props.leading);
-    const order = leading.flatMap((node) => {
+  it("puts Validate and Discuss before the grouped Reject and Approve controls", () => {
+    const tree = body({ hasValidator: true, onDiscuss: vi.fn() });
+    const bar = must(named(tree, "CommentBar")[0], "comment bar");
+    const order = elements(bar.props.decisions).flatMap((node) => {
+      if (node.props["data-testid"] === "plan-validate") return ["Validate"];
       if (node.props["data-testid"] === "plan-approve-full-primary") return ["Approve"];
-      if (node.props.action?.label === "Reject") return ["Reject"];
+      if (node.props["data-testid"] === "plan-approve-full-reject") return ["Reject"];
       if (node.props.children === "Discuss") return ["Discuss"];
       return [];
     });
-    expect(order).toEqual(["Approve", "Reject", "Discuss"]);
-    expect(bar.props.action?.label).toBe("Comment");
+    expect(order).toEqual(["Validate", "Discuss", "Reject", "Approve"]);
+    expect(bar.props.verb).toBe("send");
   });
 
-  it("lists the drafts, with their Clear, on Reject in New only", () => {
-    const draft = {
-      comments: [{ id: "c1", quote: "New", body: "Why?" }],
-      setComments: vi.fn(),
-      editingCommentId: null,
-      setEditingCommentId: vi.fn(),
+  it("omits Discuss in the Plan drawer, which has no chat to collapse into", () => {
+    const tree = body({ hasValidator: true });
+    const bar = must(named(tree, "CommentBar")[0], "comment bar");
+    const order = elements(bar.props.decisions).flatMap((node) => {
+      if (node.props["data-testid"] === "plan-validate") return ["Validate"];
+      if (node.props["data-testid"] === "plan-approve-full-primary") return ["Approve"];
+      if (node.props["data-testid"] === "plan-approve-full-reject") return ["Reject"];
+      if (node.props.children === "Discuss") return ["Discuss"];
+      return [];
+    });
+    expect(order).toEqual(["Validate", "Reject", "Approve"]);
+    expect(bar.props.verb).toBe("send");
+  });
+
+  it("shows anchor navigation only in New, and Clear keeps the general comment", () => {
+    drafts.planApproval("plan").setComments([{ id: "c1", quote: "New", body: "Why?" }]);
+    drafts.set("plan:plan", "note", "Keep this");
+    const bar = (bodyMode: "new" | "old" | "changes") =>
+      must(named(body({ bodyMode }), "CommentBar")[0], "comment bar").props;
+    expect(bar("new").items).toHaveLength(1);
+    expect(bar("old").items).toEqual([]);
+    expect(bar("changes").items).toEqual([]);
+    const current = bar("new") as NodeProps & { onClear: () => void };
+    current.onClear();
+    expect(bar("new").items).toHaveLength(0);
+    expect(drafts.get("plan:plan").note).toBe("Keep this");
+  });
+
+  function mountNote(tree: PlanNode[]) {
+    const field = must(
+      named(tree, "SurfaceNoteField").find((node) => !("required" in node.props)),
+      "general comment",
+    ).props;
+    const binding = must(field.noteBinding, "tray note binding");
+    let markdown = field.value ?? "";
+    const unmount = binding.mount({
+      read: () => markdown,
+      refresh: (next) => {
+        markdown = next;
+      },
+    });
+    return {
+      binding,
+      read: () => markdown,
+      unmount,
+      type(next: string) {
+        markdown = next;
+        field.onEmptyChange?.(false);
+        return binding.captureChange();
+      },
     };
-    const rejectNavigator = (bodyMode: "new" | "old" | "changes") =>
-      must(
-        named(body({ draft, bodyMode }), "CommentNavigator").find(
-          (node) => node.props.action?.label === "Reject",
-        ),
-        "Reject navigator",
-      ).props;
-    expect(rejectNavigator("new").items).toHaveLength(1);
-    for (const mode of ["old", "changes"] as const) {
-      expect(rejectNavigator(mode).items).toEqual([]);
-      expect(rejectNavigator(mode).action?.count).toBe(1);
-    }
+  }
+
+  it("sends the other host's undebounced text and never accepts a stale editor's callback", async () => {
+    const rows = holdingOutbox();
+    drafts.set("plan:plan", "rejectFeedback", "Unsent feedback");
+    const inline = mountNote(body({}));
+    const drawer = mountNote(body(drawerHost));
+    const emit = inline.type("Only in the live editor");
+    expect(drafts.get("plan:plan").note).toBeUndefined();
+    const bar = must(named(body(drawerHost), "CommentBar")[0], "comment bar").props;
+    bar.action?.onClick();
+    await vi.waitFor(() => {
+      expect(rows.size).toBe(1);
+    });
+    const row = must([...rows.values()][0], "captured command");
+    expect(row.payload.comments).toEqual([{ quote: "", body: "Only in the live editor" }]);
+    expect(row.draft?.values).toMatchObject({ note: "Only in the live editor" });
+    expect(row.draft?.values).not.toHaveProperty("rejectFeedback");
+
+    drawer.type("More text typed after Send");
+    emit?.("Stale text, delayed from the outgoing lease");
+    inline.binding.takeLease();
+    expect(inline.read()).toBe("More text typed after Send");
+    drafts.settle(row.commandId, row.draft);
+    expect(drafts.get("plan:plan")).toMatchObject({
+      note: "More text typed after Send",
+      rejectFeedback: "Unsent feedback",
+    });
+    drawer.unmount();
+    inline.unmount();
+  });
+
+  it("rechecks live text before Approve, even if the click has a stale disabled state", () => {
+    const rows = holdingOutbox();
+    const tree = body({});
+    const approve = must(
+      tree.find((node) => node.props["data-testid"] === "plan-approve-full-primary"),
+      "Approve",
+    ).props;
+    const note = mountNote(tree);
+    expect(approve.disabled).toBe(false);
+    note.type("A");
+    approve.onClick?.();
+    expect(rows.size).toBe(0);
+    expect(drafts.get("plan:plan").note).toBe("A");
+    note.unmount();
+  });
+
+  it("uses only the general note as feedback on Changes and captures it verbatim", async () => {
+    const rows = holdingOutbox();
+    const tree = body({ bodyMode: "changes" });
+    const note = mountNote(tree);
+    note.type("Split the rollout");
+    rejectAction(tree).onClick?.();
+    await vi.waitFor(() => {
+      expect(rows.size).toBe(1);
+    });
+    const row = must([...rows.values()][0], "captured command");
+    expect(row.payload.feedback).toBe("Split the rollout");
+    expect(row.payload).not.toHaveProperty("comments");
+    expect(row.draft?.values).toMatchObject({ note: "Split the rollout" });
+    expect(row.draft?.values).not.toHaveProperty("rejectFeedback");
+    note.unmount();
+  });
+
+  it("keeps the feedback limit inline and waits for either kind of upload in both hosts", () => {
+    const controller = drafts.planApproval("plan");
+    controller.setRejectHost("inline");
+    drafts.set(controller.owner, "rejectFeedback", "a".repeat(8193));
+    expect(rejectPlanButton(body({})).disabled).toBe(true);
+    expect(
+      body({}).some(
+        (node) => node.props.children === "Feedback can contain at most 8,192 characters.",
+      ),
+    ).toBe(true);
+
+    controller.setRejectHost(null);
+    const hold = vi.fn();
+    const batch = drafts.trayNotes.beginUpload(controller.owner, vi.fn(), hold);
+    const drawer = body(drawerHost);
+    expect(rejectAction(drawer).disabled).toBe(true);
+    expect(drafts.trayNotes.holdSwitch(controller.owner)).toBe(true);
+    expect(hold).toHaveBeenCalledOnce();
+    batch.finish();
+    expect(rejectAction(body(drawerHost)).disabled).toBe(false);
   });
 
   it("publishes its upload gate to the host's switch guard", () => {
@@ -803,18 +911,17 @@ describe("plan drawer decision feedback", () => {
     "data-decision-pending"?: string;
     "data-plan-owner-id"?: string;
     "data-testid"?: string;
-    action?: CommentAction;
     disabled?: boolean;
     onClick?: () => void;
     children?: ReactNode;
-    leading?: ReactNode;
+    decisions?: ReactNode;
   }
 
   function elements(node: ReactNode): ReactElement<ElementProps>[] {
     if (!isValidElement<ElementProps>(node)) return [];
     return [
       node,
-      ...Children.toArray(node.props.leading).flatMap(elements),
+      ...Children.toArray(node.props.decisions).flatMap(elements),
       ...Children.toArray(node.props.children).flatMap(elements),
     ];
   }
@@ -869,15 +976,14 @@ describe("plan drawer decision feedback", () => {
         "approve button",
       ).props;
       const reject = must(
-        nodes.find(({ props }) => props.action?.["data-testid"] === prefix + "-reject")?.props
-          .action,
+        nodes.find(({ props }) => props["data-testid"] === prefix + "-reject")?.props,
         "reject action",
       );
       return {
         approve,
         approveSpins: renderToStaticMarkup(approve.children).includes('aria-label="Loading"'),
         reject,
-        rejectSpins: renderToStaticMarkup(reject.icon).includes('aria-label="Loading"'),
+        rejectSpins: renderToStaticMarkup(reject.children).includes('aria-label="Loading"'),
         pending: nodes.find(({ props }) => props["data-plan-owner-id"] !== undefined)?.props[
           "data-decision-pending"
         ],

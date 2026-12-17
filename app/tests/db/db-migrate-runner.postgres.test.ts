@@ -33,8 +33,6 @@ import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
 import { createProjectInAccount, projectRouter } from "@/server/trpc/routers/project";
 import { taskActionsContext } from "../helpers/action-envelope";
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
-import { cp } from "node:fs/promises";
-import { drizzle } from "drizzle-orm/node-postgres";
 import {
   transferStoppedMachine,
   releaseMachine,
@@ -50,18 +48,20 @@ import {
   members,
   integrationInbox,
 } from "@/server/db/schema";
-import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
+import { provisionTestAccountKeys, seedAccount, seedProjectGitToken } from "../helpers/secrets";
 import { encryptAppSecret } from "@/server/app-secrets/aead";
 import { resolveGitCredential } from "@/server/git/credentials";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client, Pool } from "pg";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -432,7 +432,7 @@ describePostgres("migration runner", () => {
     const prefix = join(directory, "legacy-pat");
     for (const name of migrations.slice(
       0,
-      migrations.indexOf("20261215125225_project_git_remotes"),
+      migrations.indexOf("20261217135057_project_git_remotes"),
     ))
       await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
     await runMigrations({ databaseUrl, migrationsFolder: prefix });
@@ -2409,7 +2409,7 @@ describePostgres("migration runner", () => {
   }, 120_000);
   it("upgrades populated Git storage without changing legacy authority", async () => {
     const prefix = join(directory, "before-remotes");
-    const pivot = migrations.indexOf("20261215125225_project_git_remotes");
+    const pivot = migrations.indexOf("20261217135057_project_git_remotes");
     expect(pivot).toBeGreaterThan(0);
     for (const name of migrations.slice(0, pivot))
       await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
@@ -2519,7 +2519,7 @@ describePostgres("migration runner", () => {
 
   it("preserves exact SSH vetoes when hook storage upgrades an already-attached installation", async () => {
     const prefix = join(directory, "before-hook-storage");
-    const pivot = migrations.indexOf("20261215181045_remote_hook_storage");
+    const pivot = migrations.indexOf("20261217135241_remote_hook_storage");
     expect(pivot).toBeGreaterThan(0);
     for (const name of migrations.slice(0, pivot))
       await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
@@ -2591,7 +2591,7 @@ describePostgres("migration runner", () => {
     expect(result.code, result.output).toBe(0);
     const ledger = await journal();
     expect(ledger.map((row) => row.name)).toEqual(migrations);
-    const hook = "20261215181045_remote_hook_storage";
+    const hook = "20261217135241_remote_hook_storage";
     const marker = migrations[migrations.indexOf(hook) + 1];
     if (!marker) throw new Error("Missing conflict marker migration");
     expect(marker).toMatch(/_repository_conflict_revision$/);
@@ -2634,6 +2634,408 @@ describePostgres("migration runner", () => {
     const rerun = await cli(MASTER, {}, true).done;
     expect(rerun.code, rerun.output).toBe(0);
     expect(await journal()).toEqual(ledger);
+  }, 180_000);
+
+  it.each(["empty", "populated"] as const)(
+    "upgrades the %s dev tip offline and reruns unchanged",
+    async (fixture) => {
+      const prefix = join(directory, database);
+      await mkdir(prefix);
+      const draftIndex = migrations.findIndex((name) => name.endsWith("_project_git_remotes"));
+      expect(draftIndex).toBeGreaterThan(0);
+      const prefixNames = migrations.slice(0, draftIndex);
+      expect(prefixNames.at(-1)).toMatch(/_task_retention_point_guard_locks$/);
+      for (const name of prefixNames) {
+        await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+      }
+      await migrate(drizzle({ client }), { migrationsFolder: prefix });
+      const prefixLedger = await journal();
+      expect(prefixLedger.map(({ name }) => name)).toEqual(prefixNames);
+
+      const repoUrl = "https://github.com/team/legacy";
+      if (fixture === "populated") {
+        await client.query(`
+        INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'account', now());
+        INSERT INTO projects (id, slug, account_id) VALUES
+          ('legacy', 'legacy', 'account'), ('no-git', 'no-git', 'account');
+      `);
+        await client.query(
+          `UPDATE projects SET repo_url=$1, default_branch='main', git_provider='github',
+          forge_repo_id='42' WHERE id='legacy'`,
+          [repoUrl],
+        );
+        const db = drizzle({ client: appPool, relations: appRelations });
+        await provisionTestAccountKeys(db, "account");
+        await seedProjectGitToken(db, { accountId: "account", projectId: "legacy" });
+      }
+      const state = async () => ({
+        receipts: (
+          await client.query(
+            "SELECT key,value FROM instance_settings WHERE key LIKE 'git_%' ORDER BY key",
+          )
+        ).rows,
+        holds: (await client.query("SELECT id,git_upgrade FROM projects ORDER BY id")).rows,
+        remotes: (
+          await client.query(
+            "SELECT id,project_id,repo_url,forge_repo_id,state FROM project_git_remotes ORDER BY id",
+          )
+        ).rows,
+      });
+      const migrateDefault = () =>
+        cli(
+          MASTER,
+          {
+            NODE_ENV: "production",
+            UNC_PUBLIC_URL: "https://unc.example.test",
+            UNC_ACCOUNT_SUBDOMAINS: "true",
+          },
+          true,
+        ).done;
+      const initial = await migrateDefault();
+      expect(initial.code, initial.output).toBe(0);
+      const ledger = await journal();
+      expect(ledger.slice(0, draftIndex)).toEqual(prefixLedger);
+      expect(ledger.map(({ name }) => name)).toEqual(migrations);
+      const converted = await state();
+      if (fixture === "populated") {
+        expect(converted.receipts).toEqual(
+          expect.arrayContaining([expect.objectContaining({ key: "git_upgrade" })]),
+        );
+        expect(converted.holds).toMatchObject([
+          { id: "legacy", git_upgrade: { source: { kind: "project_pat" }, status: "pending" } },
+          { id: "no-git", git_upgrade: { source: null, status: "unavailable" } },
+        ]);
+        expect(converted.remotes).toMatchObject([
+          { project_id: "legacy", repo_url: repoUrl, forge_repo_id: "42", state: "quarantined" },
+        ]);
+      } else {
+        expect(converted.holds).toEqual([]);
+        expect(converted.remotes).toEqual([]);
+      }
+
+      const rerun = await migrateDefault();
+      expect(rerun.code, rerun.output).toBe(0);
+      expect(await journal()).toEqual(ledger);
+      expect(await state()).toEqual(converted);
+    },
+    180_000,
+  );
+
+  it("upgrades persisted legacy attachments and retries failed classification without SQL replay", async () => {
+    const env = {
+      NODE_ENV: "production",
+      UNC_PUBLIC_URL: "https://unc.example.test",
+      UNC_ACCOUNT_SUBDOMAINS: "true",
+    };
+    const prefix = join(directory, database);
+    await mkdir(prefix);
+    const copyIndex = migrations.findIndex((name) => name.endsWith("_task_attachments_copy"));
+    expect(copyIndex).toBeGreaterThan(0);
+    const prefixNames = migrations.slice(0, copyIndex);
+    for (const name of prefixNames) {
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    }
+    await migrate(drizzle({ client }), { migrationsFolder: prefix });
+    expect((await journal()).map((row) => row.name)).toEqual(prefixNames);
+
+    const brief = [
+      "https://unrelated.example.test/origin-account/source/documents/doc_2",
+      "https://other-account.unc.example.test/source/documents/doc_3",
+      "unc://source/document/4-1 unc://source/document/5-99 unc://source/document/6 unc://source/document/7",
+      "> Brief background",
+    ].join("\n\n");
+    const content = [
+      "[Setup](https://origin-account.unc.example.test/source/documents/doc_1) [Layout](unc://holder/wireframe/1-1)",
+      "`unc://holder/wireframe/2`",
+      "> unc://holder/wireframe/3",
+      "```text\nunc://holder/wireframe/4\n```",
+      "<<<provider-context\nunc://holder/wireframe/5\nprovider-context>>>",
+      "unc://holder/wireframe/6",
+    ].join("\n\n");
+    await client.query(`
+      INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'origin-account', now());
+      INSERT INTO projects (id, slug, account_id) VALUES
+        ('host', 'holder', 'account'), ('source', 'source', 'account');
+      INSERT INTO users (id, name, email) VALUES ('member', 'Member', 'member@example.test');
+      INSERT INTO document_kinds (id, project_id, name, description)
+        VALUES ('kind', 'source', 'test', 'Fixture');
+      INSERT INTO documents
+        (id, project_id, seq, kind, title, body, version, current_revision_id, placement)
+        SELECT 'doc-' || n, 'source', n, 'test', 'Document', '', 1, 'rev-' || n, 'library'
+        FROM generate_series(1,7) n;
+      INSERT INTO document_revisions
+        (id, project_id, document_id, version, canonical_markdown, content_hash, title, rationale, source_kind)
+        SELECT 'rev-' || n, 'source', 'doc-' || n, 1, '', 'hash', 'Document', 'Fixture', 'user'
+        FROM generate_series(1,7) n;
+    `);
+    await client.query(
+      `INSERT INTO tasks
+         (id, project_id, slug, number, title, brief, content, created_by, execution_policy)
+       VALUES ('task', 'host', 'task', 1, 'Task', $1, $2, 'member', '{}')`,
+      [brief, content],
+    );
+    await client.query(`
+      INSERT INTO document_revisions
+        (id, project_id, document_id, version, canonical_markdown, content_hash, title, rationale, source_kind)
+        VALUES ('rev-1-v2', 'source', 'doc-1', 2, '', 'hash', 'Document', 'Fixture', 'user');
+      UPDATE documents SET current_revision_id = 'rev-1-v2', version = 2 WHERE id = 'doc-1';
+      INSERT INTO task_document_attachments
+        (id, account_id, task_project_id, task_id, document_project_id,
+         document_id, role, agent_access, consumed_revision_id, first_consumed_revision_id,
+         granted_by_user_id, created_at, updated_at)
+        SELECT 'att-' || n, 'account', 'host', 'task', 'source', 'doc-' || n,
+               'reference', 'edit', CASE WHEN n = 1 THEN 'rev-1-v2' ELSE 'rev-' || n END,
+               'rev-' || n, 'member', '2025-01-02T03:04:05Z', '2025-04-02T03:04:05Z'
+        FROM generate_series(1,6) n;
+      INSERT INTO events (id, task_id, event_type, source, payload)
+        VALUES ('01AAAAAAAAAAAAAAAAAAAAAAAA', 'task', 'TaskDocumentAttachmentChanged', 'agent',
+         '{"type":"TaskDocumentAttachmentChanged","operation":"grant","attachmentId":"att-6",
+           "documentId":"doc-6","source":"parent_agent_reference"}');
+      INSERT INTO wireframes (id, project_id, seq, title, current_revision_id, current_version)
+        SELECT 'wire-' || n, 'host', n, 'Layout', 'wire-rev-' || n, 1
+        FROM generate_series(1,6) n;
+      INSERT INTO task_wireframe_attachments (project_id, task_id, wireframe_id, first_associated_at)
+        SELECT 'host', 'task', 'wire-' || n, '2025-03-04T05:06:07Z'::timestamptz
+        FROM generate_series(1,6) n;
+      INSERT INTO wireframe_revisions
+        (id, project_id, wireframe_id, version, canonical_json, content_hash, appearance_state,
+         rationale, command_scope, command_id, command_request_hash, acting_task_id)
+        VALUES
+          ('wire-rev-1', 'host', 'wire-1', 1, '{}', repeat('0',64), 'neutral',
+           'Fixture', 'user:member', 'command-1', repeat('0',64), NULL),
+          ('wire-rev-6', 'host', 'wire-6', 1, '{}', repeat('0',64), 'styled',
+           'Fixture', 'agent:123', 'command-6', repeat('0',64), 'task');
+      INSERT INTO task_document_attachments
+        (id, account_id, task_project_id, task_id, document_project_id,
+         document_id, role, agent_access, consumed_revision_id, first_consumed_revision_id,
+         granted_by_user_id, revoked_by_user_id, revoked_at, created_at, updated_at)
+        VALUES ('revoked', 'account', 'host', 'task', 'source',
+                'doc-1', 'dependency', 'read', 'rev-1', 'rev-1', 'member', 'member',
+                '2024-07-07T04:00:00Z', '2024-06-07T04:00:00Z', '2024-07-07T04:00:00Z');
+      CREATE FUNCTION fail_origin_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'attachment origin fixture commit failure';
+      END;
+      $$;
+    `);
+    const repoUrl = "https://github.com/team/legacy";
+    await client.query(
+      `UPDATE projects SET repo_url=$1, default_branch='main', git_provider='github',
+              forge_repo_id='42' WHERE id='host'`,
+      [repoUrl],
+    );
+    const db = drizzle({ client: appPool, relations: appRelations });
+    await provisionTestAccountKeys(db, "account");
+    await seedProjectGitToken(db, { accountId: "account", projectId: "host" });
+    const gitState = async () => ({
+      receipts: (
+        await client.query(
+          "SELECT key,value FROM instance_settings WHERE key LIKE 'git_%' ORDER BY key",
+        )
+      ).rows,
+      holds: (await client.query("SELECT id,git_upgrade FROM projects ORDER BY id")).rows,
+      remotes: (
+        await client.query(
+          "SELECT id,project_id,repo_url,forge_repo_id,state FROM project_git_remotes ORDER BY id",
+        )
+      ).rows,
+      pats: (
+        await client.query(
+          "SELECT id,provider FROM account_integrations WHERE provider::text = 'git_pat' ORDER BY id",
+        )
+      ).rows,
+    });
+    const documentEvidenceColumns = `
+      id, account_id, task_project_id, task_id, document_id, role, agent_access,
+      consumed_revision_id, first_consumed_revision_id, granted_by_user_id, granted_by_agent_id,
+      revoked_at, revoked_by_user_id, revoked_by_agent_id, created_at, updated_at
+    `;
+    const documentsBefore = await client.query<{ id: string }>(
+      `SELECT ${documentEvidenceColumns}, document_project_id AS source_project_id
+       FROM task_document_attachments ORDER BY id`,
+    );
+    const wireframesBefore = await client.query<{ wireframe_id: string }>(
+      `SELECT a.project_id AS task_project_id, a.project_id AS source_project_id, p.account_id,
+              a.task_id, a.wireframe_id, a.first_associated_at AS created_at,
+              a.first_associated_at AS updated_at
+       FROM task_wireframe_attachments a JOIN projects p ON p.id = a.project_id
+       ORDER BY a.wireframe_id`,
+    );
+    const installFailure = () =>
+      client.query(`CREATE CONSTRAINT TRIGGER fail_origin_fixture
+        AFTER UPDATE ON task_attachments DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION fail_origin_fixture()`);
+    const origins = async () =>
+      (
+        await client.query<{
+          id: string;
+          target: string;
+          origin_pending: boolean;
+          setup: boolean;
+          independent: boolean;
+        }>(`SELECT id, coalesce(wireframe_id, id) AS target, origin_pending, setup, independent
+            FROM task_attachments ORDER BY target`)
+      ).rows;
+
+    await installFailure();
+    expect(await origins()).toEqual([]);
+    const missingPolicy = await cli(MASTER, { ...env, UNC_PUBLIC_URL: "" }, true).done;
+    expect(missingPolicy.code).toBe(1);
+    expect(missingPolicy.stderr).toContain("UNC_PUBLIC_URL and UNC_ACCOUNT_SUBDOMAINS");
+    const ledger = await journal();
+    expect(ledger.map((row) => row.name)).toEqual(migrations);
+    const unconverted = {
+      receipts: [],
+      holds: [
+        { id: "host", git_upgrade: null },
+        { id: "source", git_upgrade: null },
+      ],
+      remotes: [],
+      pats: [],
+    };
+    expect(await gitState()).toEqual(unconverted);
+    expect(
+      (
+        await client.query(
+          `SELECT to_regclass('task_document_attachments') AS documents,
+              to_regclass('task_wireframe_attachments') AS wireframes`,
+        )
+      ).rows,
+    ).toEqual([{ documents: null, wireframes: null }]);
+    const before = await origins();
+    expect(before).toHaveLength(13);
+    expect(before.filter((row) => row.origin_pending)).toHaveLength(12);
+    expect(before.every((row) => !row.setup && !row.independent)).toBe(true);
+    expect(
+      (
+        await client.query<{ id: string }>(
+          `SELECT ${documentEvidenceColumns}, source_project_id
+       FROM task_attachments WHERE kind = 'document' ORDER BY id`,
+        )
+      ).rows,
+    ).toEqual(documentsBefore.rows);
+    expect(
+      (
+        await client.query<{ wireframe_id: string }>(
+          `SELECT task_project_id, source_project_id, account_id, task_id, wireframe_id, created_at, updated_at
+       FROM task_attachments WHERE kind = 'wireframe' AND wireframe_role = 'participation'
+       ORDER BY wireframe_id`,
+        )
+      ).rows,
+    ).toEqual(wireframesBefore.rows);
+
+    const failure = await cli(MASTER, env, true).done;
+    expect(failure.code).toBe(1);
+    expect(failure.stderr).toContain("attachment origin fixture commit failure");
+    expect(await origins()).toEqual(before);
+    expect(await journal()).toEqual(ledger);
+    expect(await gitState()).toEqual(unconverted);
+
+    await client.query("DROP TRIGGER fail_origin_fixture ON task_attachments");
+    const retry = await cli(MASTER, env, true).done;
+    expect(retry.code, retry.output).toBe(0);
+    const after = await origins();
+    expect(after.filter((row) => row.origin_pending)).toEqual([]);
+    expect(after.filter((row) => row.setup).map((row) => row.target)).toEqual([
+      "att-1",
+      "att-4",
+      "att-6",
+      "wire-1",
+      "wire-6",
+    ]);
+    expect(after.filter((row) => row.independent).map((row) => row.target)).toEqual([
+      "att-2",
+      "att-3",
+      "att-5",
+      "att-6",
+      "wire-2",
+      "wire-3",
+      "wire-4",
+      "wire-5",
+      "wire-6",
+    ]);
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(await journal()).toEqual(ledger);
+    const converted = await gitState();
+    expect(converted.receipts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ key: "git_upgrade" })]),
+    );
+    expect(converted.holds).toMatchObject([
+      { id: "host", git_upgrade: { source: { kind: "project_pat" }, status: "pending" } },
+      { id: "source", git_upgrade: { source: null, status: "unavailable" } },
+    ]);
+    expect(converted.remotes).toMatchObject([
+      { project_id: "host", repo_url: repoUrl, forge_repo_id: "42", state: "quarantined" },
+    ]);
+    expect(converted.pats).toEqual([]);
+
+    await installFailure();
+    const repeat = await cli(MASTER, env, true).done;
+    expect(repeat.code, repeat.output).toBe(0);
+    expect(await origins()).toEqual(after);
+    expect(await journal()).toEqual(ledger);
+    expect(await gitState()).toEqual(converted);
+  }, 180_000);
+
+  it("indexes all attachment foreign keys and purges an exact target through unrelated history", async () => {
+    const initial = await cli(MASTER, {}, true).done;
+    expect(initial.code, initial.output).toBe(0);
+    const foreignKeys = await client.query<{ conname: string; indexed: boolean }>(`
+      SELECT f.conname, EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_class idx ON idx.oid = i.indexrelid
+        JOIN pg_am am ON am.oid = idx.relam
+        WHERE i.indrelid = f.conrelid AND i.indisvalid AND i.indisready AND i.indislive
+          AND am.amname = 'btree' AND i.indpred IS NULL
+          AND i.indnkeyatts >= cardinality(f.conkey)
+          AND ARRAY(SELECT k.col FROM unnest(i.indkey) WITH ORDINALITY AS k(col, pos)
+                    WHERE k.pos <= cardinality(f.conkey) ORDER BY k.col)
+              = ARRAY(SELECT unnest(f.conkey) ORDER BY 1)
+      ) AS indexed
+      FROM pg_constraint f WHERE f.contype = 'f' AND f.conrelid = 'task_attachments'::regclass
+    `);
+    expect(foreignKeys.rows.length).toBeGreaterThan(20);
+    expect(foreignKeys.rows.filter((row) => !row.indexed)).toEqual([]);
+
+    await client.query(`
+      INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'purge-fixture', now());
+      INSERT INTO projects (id, slug, account_id) VALUES ('project', 'project', 'account');
+      INSERT INTO users (id, name, email) VALUES ('member', 'Member', 'member@example.test');
+      INSERT INTO tasks (id, project_id, slug, number, title, content, created_by, execution_policy)
+        VALUES ('holder', 'project', 'holder', 1, 'Holder', '', 'member', '{}'),
+               ('source', 'project', 'source', 2, 'Source', '', 'member', '{}');
+      INSERT INTO todos (id, task_id, seq, content, kind, target_type, target_user)
+        SELECT 'todo-' || n, 'source', n, 'Question', 'question', 'user', 'member'
+        FROM generate_series(1,6000) n;
+      INSERT INTO task_attachments
+        (id, account_id, task_project_id, task_id, source_project_id, kind,
+         retention_source_task_id, todo_id, revoked_at)
+        SELECT 'old-' || n, 'account', 'project', 'holder', 'project', 'todo',
+               'source', 'todo-' || n, now()
+        FROM generate_series(1,6000) n;
+      INSERT INTO task_attachments
+        (id, account_id, task_project_id, task_id, source_project_id, kind,
+         retention_source_task_id, todo_id, independent)
+        VALUES ('active', 'account', 'project', 'holder', 'project', 'todo', 'source', 'todo-1', true);
+      ANALYZE task_attachments;
+    `);
+    // Match the exact foreign-key cascade lookup, which includes revoked history.
+    const plan = await client.query<{ "QUERY PLAN": string }>(`
+      EXPLAIN (COSTS OFF) DELETE FROM ONLY task_attachments
+      WHERE retention_source_task_id = 'source' AND todo_id = 'todo-1'
+    `);
+    expect(plan.rows.map((row) => row["QUERY PLAN"]).join("\n")).toContain(
+      "task_attachments_todo_fk_idx",
+    );
+    await client.query("DELETE FROM todos WHERE task_id = 'source' AND id = 'todo-1'");
+    expect(
+      (
+        await client.query(
+          `SELECT count(*)::int AS remaining, count(*) FILTER (WHERE todo_id = 'todo-1')::int AS purged_target
+       FROM task_attachments`,
+        )
+      ).rows,
+    ).toEqual([{ remaining: 5999, purged_target: 0 }]);
   }, 180_000);
 
   it("serializes two CLI runners on the advisory lock with file hold barriers", async () => {

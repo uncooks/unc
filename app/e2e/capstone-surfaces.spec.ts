@@ -225,11 +225,12 @@ test.describe("capstone browser surfaces", () => {
     await page.getByTestId(`sidebar-document-${documentRef}`).click();
     const diffDrawer = page.getByRole("dialog").last();
     await expect(diffDrawer).toContainText(`E2E ${namespace} collaboration brief`);
-    // The header is the title alone; the document ref is the corner copy button.
+    // The header names the created revision, never the bare document.
     await expect(
-      diffDrawer.getByRole("button", { name: "Copy document ref", exact: true }),
-    ).toHaveAttribute("data-copy-ref", documentRef);
-    await expect(diffDrawer).not.toContainText(`${documentRef}-1`);
+      diffDrawer
+        .locator('[data-slot="ref-header"]')
+        .getByRole("button", { name: "Copy ref", exact: true }),
+    ).toHaveAttribute("data-copy-ref", `${documentRef}-1`);
     await expect(diffDrawer).toContainText("Proceed with a staged launch");
     await page.keyboard.press("Escape");
     await expect(diffDrawer).toBeHidden();

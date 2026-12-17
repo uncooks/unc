@@ -32,7 +32,8 @@ describe("planning nudge eligibility", () => {
   });
   it("denies every reminder once the task is closed", () => {
     for (const kind of [...EXECUTION_NUDGE_KINDS, "pre_plan_changes_nudge", "run_dev_server_nudge"])
-      expect(nudgePhaseAllows(kind, "closed", { consultationOnly: true })).toBe(false);
+      expect(nudgePhaseAllows(kind, "closed")).toBe(false);
+    expect(nudgePhaseAllows("incomplete_todos_nudge", "closed")).toBe(false);
   });
   it("admits Plan findings while fencing Result findings in planning", async () => {
     expect(nudgePhaseAllows("plan_validation_findings_nudge", "plan")).toBe(true);
@@ -88,32 +89,17 @@ describe("planning nudge eligibility", () => {
     expect(nudgePhaseAllows("run_dev_server_nudge", "assess", { runDevServer: false })).toBe(false);
     expect(nudgePhaseAllows("run_dev_server_nudge", "assess", { runDevServer: true })).toBe(true);
   });
-  it("lets a consultation todo be chased during planning", () => {
-    expect(nudgePhaseAllows("incomplete_todos_nudge", "plan", { consultationOnly: true })).toBe(
-      true,
-    );
-    expect(nudgePhaseAllows("incomplete_todos_nudge", "plan", { consultationOnly: false })).toBe(
-      false,
-    );
-    expect(nudgePhaseAllows("unsubmitted_result_nudge", "plan", { consultationOnly: true })).toBe(
-      false,
-    );
+  it("chases open todos during planning while still holding execution reminders", () => {
+    expect(nudgePhaseAllows("incomplete_todos_nudge", "plan")).toBe(true);
+    expect(nudgePhaseAllows("unsubmitted_result_nudge", "plan")).toBe(false);
   });
-  it("holds dormant todo reminders before applying the consultation exemption", () => {
-    for (const consultationOnly of [true, false]) {
-      expect(
-        nudgePhaseAllows("incomplete_todos_nudge", "assess", {
-          assessMode: "dormant",
-          consultationOnly,
-        }),
-      ).toBe(false);
-      expect(
-        nudgePhaseAllows("incomplete_todos_nudge", "assess", {
-          assessMode: "deliverable",
-          consultationOnly,
-        }),
-      ).toBe(true);
-    }
+  it("holds dormant todo reminders", () => {
+    expect(nudgePhaseAllows("incomplete_todos_nudge", "assess", { assessMode: "dormant" })).toBe(
+      false,
+    );
+    expect(
+      nudgePhaseAllows("incomplete_todos_nudge", "assess", { assessMode: "deliverable" }),
+    ).toBe(true);
     expect(nudgePhaseAllows("question_answered", "assess", { assessMode: "dormant" })).toBe(true);
   });
   it("rechecks phase at the socket boundary while retaining planning feedback", async () => {
@@ -142,22 +128,21 @@ describe("planning nudge eligibility", () => {
       await destroyTestDatabase(pglite);
     }
   });
-  it("does not spend loop budget or stop an agent for planning todos", async () => {
+  it("charges a planning todo reminder but not a refused pre-plan reminder", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "planning" });
-      for (const kind of ["incomplete_todos_nudge", "pre_plan_changes_nudge"] as const) {
-        expect(
-          await tryIncrementAndMaybeError(db, {
-            taskId: s.taskId,
-            agentId: s.coordinator.id,
-            kind,
-            expectedExecutionGeneration: 0,
-          }),
-        ).toEqual({ allowed: false, errored: false });
-      }
+      const spend = (kind: "incomplete_todos_nudge" | "pre_plan_changes_nudge") =>
+        tryIncrementAndMaybeError(db, {
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          kind,
+          expectedExecutionGeneration: 0,
+        });
+      expect(await spend("pre_plan_changes_nudge")).toEqual({ allowed: false, errored: false });
+      expect(await spend("incomplete_todos_nudge")).toEqual({ allowed: true, errored: false });
       const [agent] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      expect(agent?.systemInputCount).toBe(0);
+      expect(agent?.systemInputCount).toBe(1);
       expect(agent?.state).not.toBe("errored");
     } finally {
       await destroyTestDatabase(pglite);

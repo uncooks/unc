@@ -13,6 +13,7 @@ import {
   type Dispatch,
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   type RefObject,
   type SetStateAction,
 } from "react";
@@ -22,6 +23,8 @@ import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { Textarea } from "@/components/ui/textarea";
 import { useEscapeWithin } from "@/hooks/use-escape-within";
 import { cn } from "@/lib/utils";
+import { isBlankMarkdown } from "@/lib/blank-markdown";
+import type { BeginTrayUpload, TrayNoteBinding } from "@/lib/tray-note-runtime";
 import { createCommentCommitLifecycle } from "@/components/comments/comment-commit";
 
 // The Markdown parts load on demand: the Slack review embed renders only the
@@ -93,7 +96,30 @@ const CommentUploadsContext = createContext<ReportCommentUpload | null>(null);
  * comment holds its blur-save until then, so a submit during an upload sends
  * the comment without the file.
  */
-export const CommentUploadsProvider = CommentUploadsContext.Provider;
+const TrayUploadContext = createContext<BeginTrayUpload | undefined>(undefined);
+
+export function CommentUploadsProvider({
+  value,
+  beginBatch,
+  children,
+}: {
+  value?: ReportCommentUpload | null;
+  beginBatch?: BeginTrayUpload;
+  children: ReactNode;
+}) {
+  const parentBatch = useContext(TrayUploadContext);
+  return (
+    <CommentUploadsContext.Provider value={value ?? null}>
+      <TrayUploadContext.Provider value={beginBatch ?? parentBatch}>
+        {children}
+      </TrayUploadContext.Provider>
+    </CommentUploadsContext.Provider>
+  );
+}
+
+export function useBeginCommentUpload(): BeginTrayUpload | undefined {
+  return useContext(TrayUploadContext);
+}
 
 /** What `useCommentUploadGate` returns. A drawer host owns one so it outlives `DiffReview`. */
 export interface CommentUploadGate {
@@ -220,12 +246,17 @@ export interface CommentEditorProps {
   saveBlocked?: boolean;
   editorRef?: RefObject<CommentEditorHandle | null>;
   onDraftChange?: (body: string) => void;
+  /** Append to the current stored anchor when an upload outlives its editor. */
+  onAppendUpload?: (markdown: string) => void;
   onUploadPendingChange?: (pending: boolean) => void;
   className?: string;
 }
 
 export interface CommentFeedbackFieldProps {
   ariaLabel?: string;
+  id?: string;
+  ariaLabelledBy?: string;
+  editorClassName?: string;
   value: string;
   /** Late uploads append through this updater, including after the field unmounts. */
   onChange: Dispatch<SetStateAction<string>>;
@@ -237,6 +268,9 @@ export interface CommentFeedbackFieldProps {
   autoFocus?: boolean;
   onEscape?: () => void;
   onBlur?: (body: string) => void;
+  onFocusChange?: (focused: boolean) => void;
+  onEmptyChange?: (empty: boolean) => void;
+  noteBinding?: TrayNoteBinding;
   onUploadPendingChange?: (pending: boolean) => void;
   offerJoinableRoles?: boolean;
   className?: string;
@@ -369,13 +403,35 @@ export function CommentEditor(props: CommentEditorProps) {
  */
 function PlainCommentFeedbackField(props: CommentFeedbackFieldProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const binding = props.noteBinding;
+  useLayoutEffect(
+    () =>
+      binding?.mount({
+        read: () => inputRef.current?.value,
+        refresh: (markdown) => {
+          if (inputRef.current && inputRef.current.value !== markdown)
+            inputRef.current.value = markdown;
+        },
+      }),
+    [binding],
+  );
   useEscapeWithin(ref, props.onEscape);
   return (
     <div ref={ref} className="comment-surface-note min-w-0 flex-1">
       <Textarea
+        ref={inputRef}
+        id={props.id}
+        aria-labelledby={props.ariaLabelledBy}
         value={props.value}
+        onPointerDownCapture={binding?.takeLease}
+        onFocus={() => {
+          binding?.takeLease();
+          props.onFocusChange?.(true);
+        }}
         onChange={(event) => {
-          props.onChange(event.target.value);
+          (binding ? binding.captureChange() : props.onChange)?.(event.target.value);
+          props.onEmptyChange?.(isBlankMarkdown(event.target.value));
         }}
         onKeyDown={onModEnter(props.onSubmit)}
         placeholder={props.placeholder}
@@ -386,10 +442,12 @@ function PlainCommentFeedbackField(props: CommentFeedbackFieldProps) {
         autoFocus={props.autoFocus}
         onBlur={(event) => {
           props.onBlur?.(event.target.value);
+          props.onFocusChange?.(false);
         }}
         className={cn(
           "comment-surface-note-input min-h-0 min-w-0 flex-1 resize-none px-2.5 py-1.5 text-base md:text-14 field-sizing-content",
           props.className,
+          props.editorClassName,
         )}
       />
     </div>

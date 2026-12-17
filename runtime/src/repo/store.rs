@@ -190,6 +190,13 @@ impl ResolvedRepo {
     }
 }
 
+/// A read-only prune proof and its held volume lease. The caller also holds
+/// the runtime's bucket mutex and keeps this proof alive through update-ref.
+pub(super) struct PruneStore {
+    pub(super) resolved: ResolvedRepo,
+    _volume_lock: StoreLock,
+}
+
 #[derive(Clone, Default)]
 struct Index {
     by_endpoint: BTreeMap<String, BTreeSet<String>>,
@@ -522,6 +529,62 @@ impl RepoStore {
             return Err(invalid("Git store bucket differs from the indexed owner"));
         }
         self.lookup_layout(&layout, &binding)
+    }
+
+    pub(super) fn prove_prune_store(
+        &self,
+        bucket: &str,
+        budget: &super::PruneBudget,
+    ) -> io::Result<PruneStore> {
+        budget.check()?;
+        validate_bucket(bucket)?;
+        let lock = self.private.open_regular(Path::new("volume.lock"))?;
+        FileExt::try_lock_shared(&lock)?;
+        let volume_lock = StoreLock(lock);
+        let marker = self
+            .owner_marker(bucket)?
+            .ok_or_else(|| invalid("Git store has no verified ownership proof"))?;
+        if self.quarantine_marker(bucket)?.is_some()
+            || self
+                .index
+                .try_read()
+                .map_err(|_| invalid("Git store index is busy"))?
+                .select(&marker.endpoint_key)?
+                != Some(bucket)
+        {
+            return Err(invalid("Git store bucket differs from the indexed owner"));
+        }
+        let layout = self.layout(bucket);
+        let bare = self.root.child(&layout.bare_relative(), false)?;
+        self.check_marker_identity(&layout, &bare, &marker)?;
+        budget.entering_proof();
+        if sole_origin_with_bound(&bare, || budget.read_time())? != marker.origin_url {
+            return Err(invalid("Git store origin changed"));
+        }
+        self.validate_registrations_with(&layout, &bare, &marker, || budget.check())?;
+        budget.check()?;
+        Ok(PruneStore {
+            resolved: ResolvedRepo {
+                layout,
+                bare,
+                marker,
+            },
+            _volume_lock: volume_lock,
+        })
+    }
+
+    pub(super) fn check_prune_store(&self, store: &PruneStore) -> io::Result<()> {
+        let ResolvedRepo {
+            layout,
+            bare,
+            marker,
+        } = &store.resolved;
+        if self.quarantine_marker(layout.bucket())?.is_some()
+            || self.owner_marker(layout.bucket())?.as_ref() != Some(marker)
+        {
+            return Err(invalid("Git store owner changed during prune"));
+        }
+        self.check_marker_identity(layout, bare, marker)
     }
 
     fn lookup_layout(
@@ -1168,13 +1231,25 @@ impl RepoStore {
         bare: &PinnedRoot,
         marker: &StoreOwnerMarker,
     ) -> io::Result<()> {
+        self.check_marker_identity(layout, bare, marker)?;
+        if sole_origin(bare)? != marker.origin_url {
+            return Err(invalid("Git store origin changed"));
+        }
+        Ok(())
+    }
+
+    fn check_marker_identity(
+        &self,
+        layout: &RepoLayout,
+        bare: &PinnedRoot,
+        marker: &StoreOwnerMarker,
+    ) -> io::Result<()> {
         if marker.bucket != layout.bucket
             || PinnedRoot::open_absolute_no_follow(self.root.path())?.identity()?
                 != marker.volume_identity
             || marker.volume_identity != self.root.identity()?
             || marker.bare_identity != bare.identity()?
             || self.root.directory_identity(&layout.bare_relative())? != Some(marker.bare_identity)
-            || sole_origin(bare)? != marker.origin_url
         {
             return Err(invalid(
                 "Git store origin or pinned directory identity changed",
@@ -1320,6 +1395,13 @@ fn optional_dir(root: &PinnedRoot, rel: &Path) -> io::Result<Option<PinnedRoot>>
 }
 
 fn sole_origin(root: &PinnedRoot) -> io::Result<String> {
+    sole_origin_with_bound(root, || Ok(LOCAL_GIT_TIMEOUT))
+}
+
+fn sole_origin_with_bound(
+    root: &PinnedRoot,
+    read_time: impl Fn() -> io::Result<std::time::Duration>,
+) -> io::Result<String> {
     if read_regular(root, Path::new("HEAD"))?.is_none() {
         return Err(invalid("Git store has no HEAD"));
     }
@@ -1334,7 +1416,7 @@ fn sole_origin(root: &PinnedRoot) -> io::Result<String> {
         .arg(root.descriptor_path().join(config))
         .arg("--list")
         .pass_pinned_roots()
-        .deadline_output(LOCAL_GIT_TIMEOUT)?;
+        .deadline_output(read_time()?)?;
     if !out.status.success() {
         return Err(invalid("cannot parse Git store local config"));
     }
@@ -1667,10 +1749,22 @@ impl RepoStore {
         bare: &PinnedRoot,
         marker: &StoreOwnerMarker,
     ) -> io::Result<Vec<PathBuf>> {
+        self.validate_registrations_with(layout, bare, marker, || Ok(()))
+    }
+
+    fn validate_registrations_with(
+        &self,
+        layout: &RepoLayout,
+        bare: &PinnedRoot,
+        marker: &StoreOwnerMarker,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Vec<PathBuf>> {
+        check()?;
         let mut witnessed = BTreeSet::new();
         let mut present = Vec::new();
         if let Some(regs) = optional_dir(bare, Path::new("worktrees"))? {
             for entry in fs::read_dir(regs.descriptor_path())? {
+                check()?;
                 let entry = entry?;
                 let name = entry
                     .file_name()
@@ -1714,6 +1808,7 @@ impl RepoStore {
         let bucket_path = Path::new("worktrees").join(layout.bucket());
         if let Some(bucket) = optional_dir(&self.root, &bucket_path)? {
             for entry in fs::read_dir(bucket.descriptor_path())? {
+                check()?;
                 let entry = entry?;
                 if !entry.file_type()?.is_dir()
                     || !witnessed.contains(&bucket_path.join(entry.file_name()))
@@ -1724,7 +1819,7 @@ impl RepoStore {
                 }
             }
         }
-        self.verify_capture_claims(bare, marker)?;
+        self.verify_capture_claims(bare, marker, check)?;
         present.sort();
         Ok(present)
     }
@@ -1733,6 +1828,7 @@ impl RepoStore {
         &self,
         bare: &PinnedRoot,
         marker: &StoreOwnerMarker,
+        check: impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         // The private capture record and its stay-alive ref are two witnesses:
         // a record created just before a failed ref write isn't authority over
@@ -1743,6 +1839,7 @@ impl RepoStore {
             .references_glob("refs/unc/fork-captures/*")
             .map_err(io::Error::other)?;
         for reference in references {
+            check()?;
             let reference = reference.map_err(io::Error::other)?;
             let id = reference
                 .name()

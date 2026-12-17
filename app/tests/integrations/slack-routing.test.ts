@@ -28,6 +28,7 @@ import { acceptResultAttempt } from "@/server/engine/results/review";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
+import { formatTaskRef } from "@/lib/unc-ref";
 import { createHmac } from "node:crypto";
 import {
   createSlackCoreHarness,
@@ -63,6 +64,7 @@ import {
   projectWakeBots,
   runtimes,
   slackInstallationSecrets,
+  taskAttachments,
   taskChannels,
   taskSubscriptions,
   tasks,
@@ -3942,6 +3944,129 @@ describe("authorized member loop prose", () => {
 });
 
 describe("core Slack human document admission", () => {
+  it("pins accepted cross-project citations, not quotes, templates, stale edits or replay", async () => {
+    const { db, pglite } = await createTestDatabase();
+    let f: Awaited<ReturnType<typeof createSlackCoreHarness>> | undefined;
+    try {
+      f = await createSlackCoreHarness(db);
+      const opts = { accountId: f.scaffold.accountId, userId: f.scaffold.userId };
+      const source = await scaffoldTask(db, opts);
+      const ref = formatTaskRef(source.projectSlug, source.taskNumber);
+      const followup = formatTaskRef(f.scaffold.projectSlug, f.scaffold.taskNumber);
+      const quoted = await scaffoldTask(db, opts);
+      const quoteRef = formatTaskRef(quoted.projectSlug, quoted.taskNumber);
+      const edited = await scaffoldTask(db, opts);
+      const editRef = formatTaskRef(edited.projectSlug, edited.taskNumber);
+      const lateRef = formatTaskRef(source.projectSlug, source.taskNumber + 100);
+      await f.publishSeed("mention", { content: `Template: ${quoteRef}\n{event.text}` });
+
+      const event = slackCoreMessage({
+        text: `<@${SLACK_CORE.botUserId}> Use <${ref}|this task> and ${lateRef}.\n> ${quoteRef}`,
+        attachments: [{ is_msg_unfurl: true, text: quoteRef }],
+      });
+      f.seedRemoteMessage(event);
+      await f.receive(event, "EV_CITATION_ROOT");
+      await f.inboxPass();
+      const [task] = await f.createdTasks();
+      if (!task) throw new Error("Missing citation recipient");
+      const pins = () =>
+        db.select().from(taskAttachments).where(eq(taskAttachments.taskId, task.id));
+      expect(await pins()).toEqual([
+        expect.objectContaining({
+          kind: "task",
+          sourceProjectId: source.projectId,
+          retentionSourceTaskId: source.taskId,
+          independent: true,
+          setup: false,
+        }),
+      ]);
+
+      const messageTs = "1800000001.000100";
+      const reply = slackCoreMessage({
+        type: "message",
+        ts: messageTs,
+        thread_ts: SLACK_CORE.rootTs,
+        text: `Compare ${followup}\n${quoteRef}`,
+        blocks: [
+          {
+            type: "rich_text",
+            elements: [
+              {
+                type: "rich_text_section",
+                elements: [{ type: "text", text: `Compare ${followup}` }],
+              },
+              { type: "rich_text_quote", elements: [{ type: "text", text: quoteRef }] },
+            ],
+          },
+        ],
+      });
+      f.seedRemoteMessage(reply);
+      await f.receive(reply, "EV_CITATION_REPLY");
+      await f.inboxPass();
+      expect((await pins()).map((row) => row.retentionSourceTaskId)).toEqual(
+        expect.arrayContaining([source.taskId, f.scaffold.taskId]),
+      );
+
+      const edit = async (revisionTs: string, text: string, eventId: string) => {
+        await f?.receive(
+          slackMessageChangedEvent({
+            channel: SLACK_CORE.channelId,
+            messageTs,
+            threadTs: SLACK_CORE.rootTs,
+            revisionTs,
+            userId: SLACK_CORE.humanUserId,
+            text,
+            previousText: reply.text as string,
+          }),
+          eventId,
+        );
+        await f?.inboxPass();
+      };
+      const winning = "1800000003.000100";
+      f.seedRemoteMessage({
+        ...reply,
+        text: editRef,
+        edited: { ts: winning, user: SLACK_CORE.humanUserId },
+      });
+      await edit(winning, editRef, "EV_CITATION_WINNING");
+      await edit("1800000002.000100", quoteRef, "EV_CITATION_STALE");
+      const allPins = await pins();
+      expect(new Set(allPins.map((row) => row.retentionSourceTaskId))).toEqual(
+        new Set([source.taskId, f.scaffold.taskId, edited.taskId]),
+      );
+      expect(await db.select().from(integrationInboxDeliveries)).toEqual(
+        expect.arrayContaining([expect.objectContaining({ reason: "stale_revision" })]),
+      );
+
+      // Make the formerly unresolved local number valid in the cited project.
+      const [sourceTask] = await db.select().from(tasks).where(eq(tasks.id, source.taskId));
+      if (!sourceTask) throw new Error("Missing source");
+      const [late] = await db
+        .insert(tasks)
+        .values({
+          id: ulid(),
+          projectId: source.projectId,
+          createdBy: opts.userId,
+          workflowId: sourceTask.workflowId,
+          kind: sourceTask.kind,
+          number: source.taskNumber + 100,
+          title: "Appeared after acceptance",
+          slug: "appeared-after-acceptance",
+          content: "",
+          executionPolicy: sourceTask.executionPolicy,
+        })
+        .returning();
+      expect(late).toBeDefined();
+      f.restartIngress();
+      await f.receive(event, "EV_CITATION_ROOT");
+      await f.inboxPass();
+      expect(await pins()).toEqual(allPins);
+    } finally {
+      f?.dispose();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.each(["unc-ref", "tenant-enabled", "tenant-disabled"] as const)(
     "freezes a signed human mention's %s document ref only when admitted",
     async (mode) => {
@@ -3952,7 +4077,7 @@ describe("core Slack human document admission", () => {
         f = await createSlackCoreHarness(db, { fake: { replies } });
         const { createDocumentAsHuman, saveDocumentAsHuman } =
           await import("@/server/engine/documents");
-        const { accounts, taskDocumentAttachments } = await import("@/server/db/schema");
+        const { accounts, taskAttachments } = await import("@/server/db/schema");
         const actor = { projectId: f.scaffold.projectId, userId: f.scaffold.userId };
         const document = await createDocumentAsHuman(db, actor, {
           placement: "library",
@@ -3983,10 +4108,7 @@ describe("core Slack human document admission", () => {
         const [task] = await f.createdTasks();
         if (!task) throw new Error("Missing core mention task");
         expect(
-          await db
-            .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, task.id)),
+          await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, task.id)),
         ).toEqual(
           mode === "tenant-disabled"
             ? []
@@ -4026,10 +4148,7 @@ describe("core Slack human document admission", () => {
         await f.inboxPass();
         expect(await f.createdTasks()).toHaveLength(1);
         expect(
-          await db
-            .select()
-            .from(taskDocumentAttachments)
-            .where(eq(taskDocumentAttachments.taskId, task.id)),
+          await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, task.id)),
         ).toHaveLength(1);
       } finally {
         vi.unstubAllEnvs();
@@ -4150,7 +4269,7 @@ describe("sponsored Slack wake bots", () => {
       f = fixture.f;
       const event = message(
         SLACK_CORE.rootTs,
-        `<@${SLACK_CORE.botUserId}> implement the bot request`,
+        `<@${SLACK_CORE.botUserId}> implement the bot request ${formatTaskRef(f.scaffold.projectSlug, f.scaffold.taskNumber)}`,
       );
       delete event.thread_ts;
       event.type = "app_mention";
@@ -4160,9 +4279,11 @@ describe("sponsored Slack wake bots", () => {
         runAsUserId: f.scaffold.userId,
       });
       expect(await db.select().from(taskBotWakes)).toHaveLength(0);
+      expect(await db.select().from(taskAttachments)).toEqual([]);
       await f.inboxPass();
       const task = (await f.createdTasks())[0];
       expect(task).toMatchObject({ createdBy: f.scaffold.userId });
+      expect(await db.select().from(taskAttachments)).toEqual([]);
       const stored = (await db.select().from(integrationInboxDeliveries)).find(
         (item) => item.id === row.id,
       );

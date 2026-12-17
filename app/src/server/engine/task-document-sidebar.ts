@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { resolveDocumentGoalContext } from "@/server/engine/goal-document-staging";
 import { resolveEffectiveDocumentAttachments } from "@/server/engine/document-effective-attachments";
 import { aliasedTable, and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
@@ -15,7 +16,7 @@ import {
   documents,
   members,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -143,7 +144,7 @@ export async function loadTaskDocumentSidebarItems(
 
   const proposalBase = aliasedTable(documentRevisions, "sidebar_proposal_base");
   const proposalApplied = aliasedTable(documentRevisions, "sidebar_proposal_applied");
-  const proposalAttachment = aliasedTable(taskDocumentAttachments, "sidebar_proposal_attachment");
+  const proposalAttachment = aliasedTable(taskAttachments, "sidebar_proposal_attachment");
   const proposalCandidates = db
     .select({
       documentId: sql<string>`${documents.id}`.as("document_id"),
@@ -200,9 +201,9 @@ export async function loadTaskDocumentSidebarItems(
       and(
         eq(proposalAttachment.taskId, input.taskId),
         eq(proposalAttachment.taskProjectId, host.projectId),
-        eq(proposalAttachment.documentProjectId, documents.projectId),
+        eq(proposalAttachment.sourceProjectId, documents.projectId),
         eq(proposalAttachment.documentId, documents.id),
-        isNull(proposalAttachment.revokedAt),
+        activeDocumentTaskAttachmentSql(proposalAttachment),
       ),
     )
     .where(
@@ -241,7 +242,7 @@ export async function loadTaskDocumentSidebarItems(
 
   const directRevision = aliasedTable(documentRevisions, "sidebar_direct_revision");
   const directPrevious = aliasedTable(documentRevisions, "sidebar_direct_previous");
-  const directAttachment = aliasedTable(taskDocumentAttachments, "sidebar_direct_attachment");
+  const directAttachment = aliasedTable(taskAttachments, "sidebar_direct_attachment");
   const directCandidates = db
     .select({
       documentId: documents.id,
@@ -291,9 +292,9 @@ export async function loadTaskDocumentSidebarItems(
       and(
         eq(directAttachment.taskId, input.taskId),
         eq(directAttachment.taskProjectId, host.projectId),
-        eq(directAttachment.documentProjectId, documents.projectId),
+        eq(directAttachment.sourceProjectId, documents.projectId),
         eq(directAttachment.documentId, documents.id),
-        isNull(directAttachment.revokedAt),
+        activeDocumentTaskAttachmentSql(directAttachment),
       ),
     )
     .where(
@@ -327,14 +328,14 @@ export async function loadTaskDocumentSidebarItems(
       kind: documentRevisions.kind,
       revisionId: documentRevisions.id,
       revisionVersion: documentRevisions.version,
-      activityAt: taskDocumentAttachments.updatedAt,
+      activityAt: taskAttachments.updatedAt,
     })
-    .from(taskDocumentAttachments)
+    .from(taskAttachments)
     .innerJoin(
       documents,
       and(
-        eq(documents.id, taskDocumentAttachments.documentId),
-        eq(documents.projectId, taskDocumentAttachments.documentProjectId),
+        eq(documents.id, taskAttachments.documentId),
+        eq(documents.projectId, taskAttachments.sourceProjectId),
         eq(documents.state, "live"),
       ),
     )
@@ -344,23 +345,23 @@ export async function loadTaskDocumentSidebarItems(
       and(
         eq(documentRevisions.projectId, documents.projectId),
         eq(documentRevisions.documentId, documents.id),
-        eq(documentRevisions.id, taskDocumentAttachments.consumedRevisionId),
+        eq(documentRevisions.id, taskAttachments.consumedRevisionId),
       ),
     )
     .where(
       and(
-        eq(taskDocumentAttachments.accountId, host.accountId),
-        eq(taskDocumentAttachments.taskProjectId, host.projectId),
+        eq(taskAttachments.accountId, host.accountId),
+        eq(taskAttachments.taskProjectId, host.projectId),
         goal
           ? effectiveGrantIds.length > 0
-            ? inArray(taskDocumentAttachments.id, effectiveGrantIds)
+            ? inArray(taskAttachments.id, effectiveGrantIds)
             : sql`false`
-          : eq(taskDocumentAttachments.taskId, input.taskId),
-        isNull(taskDocumentAttachments.revokedAt),
+          : eq(taskAttachments.taskId, input.taskId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
         eq(projects.accountId, host.accountId),
       ),
     )
-    .orderBy(desc(taskDocumentAttachments.updatedAt), desc(taskDocumentAttachments.id))
+    .orderBy(desc(taskAttachments.updatedAt), desc(taskAttachments.id))
     .limit(limit);
 
   const headBase = aliasedTable(documentRevisions, "sidebar_head_base");

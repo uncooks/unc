@@ -38,7 +38,8 @@ import { InstallationTokenCache } from "@/server/git/github-app/installation-tok
 import * as gitCredentials from "@/server/git/credentials";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
-import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
+import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
+import { insertProjectRemote } from "@/server/git/project-remotes";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { buildSpawnGitConfig, projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -3227,6 +3228,59 @@ async function fetchFixture(db: AppDb, existing?: Awaited<ReturnType<typeof setu
 }
 
 describe("supervisor fetch hints", () => {
+  it.each(["default", "missing"] as const)(
+    "does not substitute the %s scalar repository for a verified non-default execution",
+    async (scalar) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await fetchFixture(db);
+        const remote = await db.transaction(async (tx) => {
+          const shared = {
+            accountId: s.accountId,
+            projectId: s.projectId,
+            origin: s.executionRepo.verifiedOwner.forgeOrigin,
+            gitProvider: s.executionRepo.gitProvider,
+            defaultBranch: "main",
+            state: "attached" as const,
+          };
+          await insertProjectRemote(tx, {
+            ...shared,
+            repoUrl: s.executionRepo.repoUrl,
+            forgeRepoId: s.executionRepo.verifiedOwner.repositoryId,
+          });
+          return insertProjectRemote(tx, {
+            ...shared,
+            name: "other",
+            repoUrl: "https://github.com/o/non-default",
+            forgeRepoId: "923",
+          });
+        });
+        expect(remote.isDefault).toBe(false);
+        await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
+        await db
+          .update(agents)
+          .set({
+            executionRepo: {
+              ...s.executionRepo,
+              repoUrl: remote.repoUrl,
+              effectiveRepoUrl: remote.repoUrl,
+              verifiedOwner: { ...s.executionRepo.verifiedOwner, repositoryId: "923" },
+            },
+          })
+          .where(eq(agents.id, s.coordinator.id));
+        if (scalar === "missing")
+          await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
+        const resolver = vi.fn(() => Promise.reject(new Error("No fetch authority")));
+        setGitCredentialResolverForTests(resolver);
+        await handleRepoFetchDue(db, s.runtimeId, s.hint);
+        expect(resolver).not.toHaveBeenCalled();
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each([
     "generation",
     "incarnation",
@@ -3306,16 +3360,26 @@ describe("supervisor fetch hints", () => {
           {
             type: "FetchRepo",
             agentId: s.hint.agentId,
+            repoUrl: s.executionRepo.effectiveRepoUrl,
+            verifiedOwner: s.executionRepo.verifiedOwner,
             gitToken: first.envelope,
             authScheme: first.authScheme,
           },
           {
             type: "FetchRepo",
             agentId: s.hint.agentId,
+            repoUrl: s.executionRepo.effectiveRepoUrl,
+            verifiedOwner: s.executionRepo.verifiedOwner,
             gitToken: next.envelope,
             authScheme: next.authScheme,
           },
         ]);
+        const bodies = vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body);
+        expect(bodies.map((body) => (body as { deadlineMs?: number }).deadlineMs)).toEqual([
+          now + REPO_FETCH_DUE_DEADLINE_MS,
+          now + 55_000 + REPO_FETCH_DUE_DEADLINE_MS,
+        ]);
+        for (const body of bodies) expect(body).not.toHaveProperty("branch");
         expect(resolver.mock.calls).toEqual([
           [db, { projectId: s.projectId, op: "fetch", actor: null }],
           [db, { projectId: s.projectId, op: "fetch", actor: null }],

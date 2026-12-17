@@ -39,6 +39,7 @@ export function useTaskCommand(
     label: string,
     commandId = crypto.randomUUID(),
     draft?: JsonObject,
+    options?: { draftFields?: readonly string[] },
   ) {
     setPersisting(true);
     return outbox
@@ -52,7 +53,7 @@ export function useTaskCommand(
         surface,
         payload: { ...payload, commandId },
         label,
-        draft: { ...drafts.capture(ownerRef, commandId), ...draft },
+        draft: { ...drafts.capture(ownerRef, commandId, {}, options?.draftFields), ...draft },
         requestHash: browserCommandRequestHash({ ...payload, commandId }),
       })
       .then((result) => {
