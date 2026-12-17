@@ -1,6 +1,12 @@
 import { hashKey, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
-import { createElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import {
+  createElement,
+  isValidElement,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ValidationEffort } from "@/server/db/schema";
 import type { AgentConfig } from "@/server/db/json-types";
@@ -30,7 +36,17 @@ const fakes = vi.hoisted(() => ({
   branchQuery: vi.fn<(input: BranchCheckInput, options: { enabled: boolean }) => void>(),
   cancelCheck: vi.fn<(input: object) => Promise<void>>(),
   actions: vi.fn<() => object>(),
+  /** Another task's setup read, as its mounted query fetches it. */
+  fetchOtherSetup: vi.fn<(input: { projectId: string; taskId: string }) => Promise<object>>(),
+  amend: vi.fn<(input: object) => Promise<object>>(),
+  sshPush: vi.fn<(input: object) => void>(),
+  publicKey: vi.fn<(input: object) => Promise<object>>(),
+  seal: vi.fn<(bind: object) => void>(),
 }));
+/** The task the route names; the setup view is always mounted on `scope`. */
+const route = vi.hoisted(() => ({ projectId: "project", taskId: "task" }));
+/** What the viewer may do on the task. */
+const access = vi.hoisted(() => ({ canEditSettings: true }));
 
 vi.mock("react", async (original) => {
   const { hooks } = harness;
@@ -55,7 +71,18 @@ vi.mock("@/contexts/task-entity-cache", () => ({
   useTaskEntityCache: () => entityCache,
 }));
 vi.mock("@/contexts/route-entities", () => ({
-  useRouteEntities: () => ({ ...scope, accountSlug: "account", projectSlug: "project" }),
+  useRouteEntities: () => ({ ...route, accountSlug: "account", projectSlug: "project" }),
+}));
+vi.mock("@/lib/kbs-account-key", async (original) => ({
+  ...(await original<typeof import("@/lib/kbs-account-key")>()),
+  getVerifiedSealingKey: () => Promise.resolve({ publicKey: "public-key", kid: "kid" }),
+}));
+vi.mock("@/lib/sealed-secret", async (original) => ({
+  ...(await original<typeof import("@/lib/sealed-secret")>()),
+  sealSecret: (_publicKey: string, kid: string, _plaintext: string, bind: object) => {
+    fakes.seal(bind);
+    return Promise.resolve({ v: 2, bind, kid, enc: "enc", ct: "ct" });
+  },
 }));
 vi.mock("@/contexts/sidebar-scope", () => ({ usePendingArchives: () => ({}) }));
 vi.mock("@/components/app-sidebar-left", () => ({ useTasksPaneArchiveTarget: () => vi.fn() }));
@@ -65,8 +92,10 @@ vi.mock("@/components/prose-input", () => ({
   useProseUploads: () => ({ pending: false, onFiles: vi.fn() }),
 }));
 vi.mock("@/hooks/use-task-entity-cache", () => ({
+  useNormalizedTaskList: () => ({ data: [] }),
   useNormalizedTaskSnapshot: () => ({
-    data: shownCard === undefined ? undefined : { task: { version: shownCard } },
+    data:
+      shownCard === undefined ? undefined : { task: { version: shownCard }, taskState: { phase } },
   }),
 }));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
@@ -80,14 +109,16 @@ vi.mock("@/hooks/use-task-heavy-slices", () => ({
       agents: [],
       replacementStart,
       goalChildCoordinatorConfig,
+      taskChildren: [],
     },
     slices: shownCard === undefined ? {} : { taskMeta: {}, projectSetup: {} },
   }),
 }));
 vi.mock("@/hooks/use-task-detail-readiness", () => ({
   useTaskDetailReadiness: () => ({
-    canEditSettings: true,
+    canEditSettings: access.canEditSettings,
     canEditTitle: true,
+    canControlAgents: true,
     actionsConfirmed: true,
   }),
 }));
@@ -150,6 +181,7 @@ vi.mock("@/components/providers", () => {
             getData: () => repo.cached,
           },
         },
+        account: { publicKey: { fetch: (input: object) => fakes.publicKey(input) } },
         project: {
           checkBranchExists: {
             fetch: (input: BranchCheckInput, options?: { staleTime?: number }) =>
@@ -180,15 +212,25 @@ vi.mock("@/components/providers", () => {
         snapshot: { _def: () => ({ path: ["task", "snapshot"] }) },
         taskMetaSlice: { _def: () => ({ path: ["task", "taskMetaSlice"] }) },
         repositorySetup: {
-          useQuery: () => ({
-            data: repo.cached,
-            isPlaceholderData: false,
-            isError: repo.failed,
-            dataUpdatedAt: repo.updatedAt,
-            errorUpdatedAt: repo.errorAt,
-            fetchStatus: repo.fetching ? "fetching" : "idle",
-          }),
+          useQuery: (
+            input: { projectId: string; taskId: string },
+            options: { enabled?: boolean },
+          ) =>
+            input.projectId === scope.projectId && input.taskId === scope.taskId
+              ? {
+                  data: repo.cached,
+                  isPlaceholderData: false,
+                  isError: repo.failed,
+                  dataUpdatedAt: repo.updatedAt,
+                  errorUpdatedAt: repo.errorAt,
+                  fetchStatus: repo.fetching ? "fetching" : "idle",
+                }
+              : otherSetupQuery(input, options.enabled ?? true),
         },
+        amendGoalBase: {
+          useMutation: () => ({ mutateAsync: fakes.amend, reset: vi.fn(), error: null }),
+        },
+        goalBacklog: emptyQuery,
         update: { useMutation: () => ({ mutateAsync: fakes.update }) },
         setTaskKind: { useMutation: () => ({ mutateAsync: fakes.setTaskKind }) },
         setWorkflowId: { useMutation: () => ({ mutateAsync: fakes.setWorkflowId }) },
@@ -203,7 +245,9 @@ vi.mock("@/components/providers", () => {
         gitPush: idleMutation,
         gitRebase: idleMutation,
         gitMerge: idleMutation,
-        gitPushWithSshKey: idleMutation,
+        gitPushWithSshKey: {
+          useMutation: () => ({ isPending: false, mutate: fakes.sshPush }),
+        },
       },
       search: { everything: { _def: () => ({ path: ["search", "everything"] }) } },
       project: {
@@ -213,6 +257,7 @@ vi.mock("@/components/providers", () => {
               projectSummary === "missing"
                 ? undefined
                 : {
+                    accountId: "account",
                     repoUrl:
                       projectSummary === "no-url" ? null : "https://example.com/org/repo.git",
                     connection: { ready: projectReady },
@@ -247,7 +292,7 @@ vi.mock("@/components/providers", () => {
   };
 });
 
-import { AppSidebarRight } from "@/components/app-sidebar-right";
+import { AppSidebarRight, GoalModeSections } from "@/components/app-sidebar-right";
 import { trpc } from "@/components/providers";
 import { TaskSetupView } from "@/components/task-setup-view";
 import {
@@ -375,6 +420,27 @@ function cachedRead(
   return {
     data: state?.data,
     error: state?.error ?? null,
+    isError: state?.status === "error",
+    dataUpdatedAt: state?.dataUpdatedAt ?? 0,
+    errorUpdatedAt: state?.errorUpdatedAt ?? 0,
+    fetchStatus: state?.fetchStatus ?? "idle",
+  };
+}
+/**
+ * Another task's mounted setup query on the real cache: it reads when enabled
+ * with nothing cached, and shows only what the cache holds for its own key.
+ */
+function otherSetupQuery(input: { projectId: string; taskId: string }, enabled: boolean) {
+  const queryKey = [["task", "repositorySetup"], { input, type: "query" }];
+  const cached = queryClient.getQueryState(queryKey);
+  if (enabled && !cached)
+    void queryClient
+      .query({ queryKey, queryFn: () => fakes.fetchOtherSetup(input) })
+      .catch(() => undefined);
+  const state = queryClient.getQueryState(queryKey);
+  return {
+    data: state?.data,
+    isPlaceholderData: false,
     isError: state?.status === "error",
     dataUpdatedAt: state?.dataUpdatedAt ?? 0,
     errorUpdatedAt: state?.errorUpdatedAt ?? 0,
@@ -555,6 +621,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   entityCache = new TaskEntityCache();
   phase = "setup";
+  Object.assign(route, scope);
+  access.canEditSettings = true;
   task = { ...initial, workerAgentOverrides: {} };
   replacementStart = null;
   goalChildCoordinatorConfig = null;
@@ -3714,6 +3782,399 @@ describe("repository pair in a project with remotes", () => {
       expect(access()).toBe("unknown");
       expect(ui.goDisabled()).toBe(false);
       expect(ui.editor()).toMatchObject({ fileLinks: "inert" });
+    });
+  });
+
+  describe("goal sidebar on the task's repository setup", () => {
+    interface InputProps {
+      placeholder?: string;
+      value?: string;
+      "aria-invalid"?: boolean;
+      onChange?: (event: { target: { value: string } }) => void;
+    }
+    /** Every element in a tree, through the props that hold elements too. */
+    const deepNodes = (node: ReactNode): ReactElement<ElementProps>[] => {
+      if (Array.isArray(node)) return node.flatMap((child: ReactNode) => deepNodes(child));
+      if (!isValidElement<ElementProps>(node)) return [];
+      return [
+        node,
+        ...Object.values(node.props as Record<string, ReactNode>).flatMap((value) =>
+          deepNodes(value),
+        ),
+      ];
+    };
+    /** B on another host than A, the project's default. */
+    const gitlabRemote = { ...anotherRemote, webUrl: "https://gitlab.com/org/another" };
+    const pinnedToB: RepositorySetup = {
+      ...convertedSetup,
+      remoteId: gitlabRemote.id,
+      baseBranch: gitlabRemote.defaultBranch,
+      remotes: [originRemote, gitlabRemote],
+    };
+    const goalTask = () => {
+      task = {
+        ...task,
+        kind: "goal",
+        workflowId: "goal",
+        deliveryCode: "required",
+        baseBranch: null,
+      };
+    };
+    const unscopedChecks = () =>
+      fakes.branchQuery.mock.calls.filter(([input]) => input.scope === undefined);
+
+    function sidebarUi() {
+      const frame = harness.mount();
+      const goalFrame = harness.mount();
+      /** The task panel, shown once the task has started. */
+      const render = () => {
+        const shown = phase;
+        phase = "execute";
+        try {
+          return frame(() => callChild(AppSidebarRight()));
+        } finally {
+          phase = shown;
+        }
+      };
+      const goal = () => {
+        const node = deepNodes(render()).find(({ type }) => type === GoalModeSections);
+        if (!node) throw new Error("Expected the goal sections");
+        const sections: ReactElement<ComponentProps<typeof GoalModeSections>> = node as never;
+        return sections;
+      };
+      const popover = (node = goal()) => {
+        const nodes = deepNodes(goalFrame(() => callChild(node)));
+        const pick = (testId: string) => {
+          const found = nodes.find(({ props }) => props["data-testid"] === testId);
+          if (!found) throw new Error(`Expected ${testId}`);
+          return found;
+        };
+        const label = deepNodes(pick("goal-base-branch-trigger")).find(
+          ({ type, props }) => type === "span" && props.className === "font-mono",
+        )?.props.children;
+        const input: InputProps = pick("goal-base-branch-input").props as never;
+        return {
+          label,
+          input,
+          save: pick("goal-base-branch-save").props,
+          error: nodes.find(
+            ({ type, props }) =>
+              type === "div" &&
+              typeof props.className === "string" &&
+              props.className.startsWith("text-13"),
+          )?.props.children,
+        };
+      };
+      /** Paste a key into the SSH push dialog, and press Push. */
+      const pushWithKey = async (key: string) => {
+        const field = () =>
+          deepNodes(render()).find(({ props }) => props["aria-label"] === "SSH private key");
+        const { onChange } = (field()?.props ?? {}) as InputProps;
+        onChange?.({ target: { value: key } });
+        const push = deepNodes(render()).find(
+          ({ props }) =>
+            props.onClick !== undefined &&
+            Array.isArray(props.children) &&
+            props.children.includes("Push"),
+        );
+        if (!push) throw new Error("Expected the SSH Push button");
+        push.props.onClick?.();
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      return {
+        render,
+        goal,
+        popover,
+        pushWithKey,
+        unmount: () => {
+          frame.unmount();
+          goalFrame.unmount();
+        },
+      };
+    }
+
+    beforeEach(() => {
+      fakes.amend.mockResolvedValue({});
+      fakes.publicKey.mockResolvedValue({ publicKey: "public-key", kid: "kid" });
+    });
+
+    it("shows B's default for a blank amendment of a goal pinned to B, and mounts no unscoped check", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const ui = sidebarUi();
+      expect(ui.goal().props).toMatchObject({ mode: "converted", remoteDefault: "trunk" });
+      const shown = ui.popover();
+      expect(shown.label).toBe("trunk");
+      expect(shown.input.placeholder).toBe("trunk");
+      expect(shown.save.disabled).toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      ui.popover();
+      expect(unscopedChecks().length).toBeGreaterThan(0);
+      expect(unscopedChecks().every(([, options]) => !options.enabled)).toBe(true);
+      shown.save.onClick?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakes.amend).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ ...scope, baseBranch: "" }),
+      );
+    });
+
+    it.each(["unknown", "converted"] as const)(
+      "never reads A's cached unscoped answer in %s mode, and submits nothing unknown",
+      async (mode) => {
+        goalTask();
+        task = { ...task, baseBranch: "main" };
+        serveRepository(pinnedToB);
+        if (mode === "unknown") repo.cached = undefined;
+        queryClient.setQueryData(
+          readKey("checkBranchExists", { projectId: scope.projectId, branch: "main" }),
+          {
+            exists: false,
+          },
+        );
+        const ui = sidebarUi();
+        await vi.advanceTimersByTimeAsync(400);
+        const shown = ui.popover();
+        expect(ui.goal().props.mode).toBe(mode);
+        expect(shown.label).toBe("main");
+        expect(shown.input["aria-invalid"]).toBe(false);
+        expect(shown.error).toBeUndefined();
+        expect(unscopedChecks().every(([, options]) => !options.enabled)).toBe(true);
+        expect(shown.save.disabled).toBe(mode === "unknown");
+        shown.save.onClick?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(fakes.amend).toHaveBeenCalledTimes(mode === "unknown" ? 0 : 1);
+      },
+    );
+
+    it("withdraws the preview at a signal before the reset, and a press then sends nothing", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const ui = sidebarUi();
+      const before = ui.popover();
+      expect(before.input.placeholder).toBe("trunk");
+      expect(before.save.disabled).toBe(false);
+      bumpRepositorySignal(scope.projectId);
+      // Pressed before the panel renders the signal.
+      before.save.onClick?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakes.amend).not.toHaveBeenCalled();
+      const held = ui.popover();
+      expect(ui.goal().props.mode).toBe("unknown");
+      expect(held).toMatchObject({ label: "base", input: { placeholder: "default" } });
+      expect(held.save.disabled).toBe(true);
+      held.save.onClick?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakes.amend).not.toHaveBeenCalled();
+      // The reset's read confirms the setup again.
+      await readSetupAgain();
+      expect(ui.popover()).toMatchObject({ label: "trunk", input: { placeholder: "trunk" } });
+    });
+
+    it("stays unknown on a first read asked before a signal; only the reset's read decides", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      repo.cached = undefined;
+      const first = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await first.promise;
+        return serveSetup();
+      });
+      // The panel's mounted query reads first.
+      const mounted = readSetup().catch(() => undefined);
+      const ui = sidebarUi();
+      expect(ui.goal().props.mode).toBe("unknown");
+      bumpRepositorySignal(scope.projectId);
+      first.resolve(undefined);
+      await mounted;
+      expect(ui.goal().props).toMatchObject({ mode: "unknown", remoteDefault: null });
+      expect(ui.popover().save.disabled).toBe(true);
+      await readSetupAgain();
+      expect(ui.goal().props).toMatchObject({ mode: "converted", remoteDefault: "trunk" });
+    });
+
+    it("shows a returning goal unknown until the reset reads B's new default", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const ui = sidebarUi();
+      expect(ui.goal().props.remoteDefault).toBe("trunk");
+      // Away from the task, B's default changes.
+      Object.assign(route, { projectId: undefined, taskId: undefined });
+      expect(ui.render()).toBeNull();
+      repo.server = {
+        ...pinnedToB,
+        remotes: [originRemote, { ...gitlabRemote, defaultBranch: "release" }],
+      };
+      bumpRepositorySignal(scope.projectId);
+      Object.assign(route, scope);
+      expect(ui.goal().props).toMatchObject({ mode: "unknown", remoteDefault: null });
+      expect(ui.popover()).toMatchObject({ label: "base", save: { disabled: true } });
+      await readSetupAgain();
+      expect(ui.goal().props).toMatchObject({ mode: "converted", remoteDefault: "release" });
+      expect(ui.popover().input.placeholder).toBe("release");
+    });
+
+    it("holds another project's task on its own signal, whatever the first project answers", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const ui = sidebarUi();
+      expect(ui.goal().props.remoteDefault).toBe("trunk");
+      // A refresh of the first project's setup is out as the user moves on.
+      const refresh = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await refresh.promise;
+        repo.server = {
+          ...pinnedToB,
+          remotes: [originRemote, { ...gitlabRemote, defaultBranch: "from-p" }],
+        };
+        return serveSetup();
+      });
+      const refreshing = readSetupAgain();
+      const other = { projectId: "project-q", taskId: "task-2" };
+      const qSetup = (defaultBranch: string): RepositorySetup => ({
+        ...pinnedToB,
+        remotes: [originRemote, { ...gitlabRemote, defaultBranch }],
+      });
+      fakes.fetchOtherSetup.mockResolvedValueOnce(qSetup("q-main"));
+      Object.assign(route, other);
+      void ui.render();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ui.goal().props).toMatchObject({ mode: "converted", remoteDefault: "q-main" });
+      refresh.resolve(undefined);
+      await refreshing;
+      expect(ui.goal().props.remoteDefault).toBe("q-main");
+      bumpRepositorySignal(other.projectId);
+      expect(ui.goal().props).toMatchObject({ mode: "unknown", remoteDefault: null });
+      // A read of the first project confirms nothing here.
+      await readSetupAgain();
+      expect(ui.goal().props.mode).toBe("unknown");
+      fakes.fetchOtherSetup.mockResolvedValueOnce(qSetup("q-next"));
+      await queryClient.refetchQueries({
+        queryKey: [["task", "repositorySetup"], { input: other, type: "query" }],
+      });
+      expect(ui.goal().props).toMatchObject({ mode: "converted", remoteDefault: "q-next" });
+      expect(fakes.fetchOtherSetup).toHaveBeenCalledTimes(2);
+    });
+
+    it("holds the setup view and the panel together, and one reset read confirms both", async () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const view = pairUi();
+      await view.settle();
+      const panel = sidebarUi();
+      expect(panel.goal().props.mode).toBe("converted");
+      expect(view.pair()).toMatchObject({ held: false });
+      const reads = fakes.fetchSetup.mock.calls.length;
+      bumpRepositorySignal(scope.projectId);
+      await view.advance();
+      expect(view.pair()).toMatchObject({ held: true });
+      expect(panel.goal().props.mode).toBe("unknown");
+      await readSetupAgain();
+      await view.advance();
+      expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 1);
+      expect(view.pair()).toMatchObject({ held: false });
+      expect(panel.goal().props.mode).toBe("converted");
+      // A newer card than the setup's: one read, whoever sees it first.
+      shownCard = pinnedToB.cardChangeSeq + 1;
+      void panel.render();
+      await view.advance();
+      void panel.render();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 2);
+    });
+
+    it("disables a blank amendment while the selected remote's default is unknown", () => {
+      goalTask();
+      serveRepository(pinnedToB);
+      const ui = sidebarUi();
+      const node = ui.goal();
+      const unknownDefault = createElement(GoalModeSections, {
+        ...node.props,
+        remoteDefault: null,
+      });
+      const shown = ui.popover(unknownDefault);
+      expect(shown).toMatchObject({ label: "base", input: { placeholder: "default" } });
+      expect(shown.save.disabled).toBe(true);
+      shown.input.onChange?.({ target: { value: "feat/typed" } });
+      expect(ui.popover(unknownDefault).save.disabled).toBe(false);
+    });
+
+    it("keeps a project without remotes on its default and its origin check", async () => {
+      goalTask();
+      serveRepository(legacySetup);
+      const ui = sidebarUi();
+      expect(ui.goal().props).toMatchObject({ mode: "legacy", remoteDefault: null });
+      expect(ui.popover()).toMatchObject({ label: "main", input: { placeholder: "main" } });
+      await vi.advanceTimersByTimeAsync(400);
+      ui.popover();
+      expect(unscopedChecks().at(-1)).toEqual([
+        { projectId: scope.projectId, branch: "main" },
+        { enabled: true },
+      ]);
+      fakes.mountedCheck.mockResolvedValueOnce({ exists: false });
+      ui.popover().input.onChange?.({ target: { value: "gone" } });
+      ui.popover();
+      await vi.advanceTimersByTimeAsync(400);
+      ui.popover();
+      await vi.advanceTimersByTimeAsync(0);
+      const invalid = ui.popover();
+      expect(invalid.input["aria-invalid"]).toBe(true);
+      expect(invalid.save.disabled).toBe(true);
+    });
+
+    describe("SSH push", () => {
+      const sshBinding = (target: string) => ({ purpose: "ssh-key", target, label: "" });
+
+      it("seals for B's host from the current setup, with no setup read between press and push", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        const ui = sidebarUi();
+        void ui.render();
+        const reads = fakes.fetchSetup.mock.calls.length;
+        await ui.pushWithKey("-----BEGIN OPENSSH PRIVATE KEY-----");
+        expect(fakes.seal).toHaveBeenCalledExactlyOnceWith(sshBinding("ssh://gitlab.com"));
+        expect(fakes.publicKey).toHaveBeenCalledExactlyOnceWith({ accountId: "account" });
+        expect(fakes.sshPush).toHaveBeenCalledOnce();
+        expect(fakes.sshPush.mock.calls[0]?.[0]).toMatchObject({
+          ...scope,
+          sshPrivateKey: { bind: sshBinding("ssh://gitlab.com") },
+        });
+        expect(fakes.fetchSetup.mock.calls.length).toBe(reads);
+        expect(fakes.checkBranch).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          "not read yet",
+          () => {
+            repo.cached = undefined;
+          },
+        ],
+        [
+          "held by a signal",
+          () => {
+            bumpRepositorySignal(scope.projectId);
+          },
+        ],
+      ])("sends nothing while the setup is %s", async (_state, hold) => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        hold();
+        const ui = sidebarUi();
+        await ui.pushWithKey("-----BEGIN OPENSSH PRIVATE KEY-----");
+        expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
+        expect(fakes.publicKey).not.toHaveBeenCalled();
+        expect(fakes.seal).not.toHaveBeenCalled();
+        expect(fakes.sshPush).not.toHaveBeenCalled();
+      });
+
+      it("seals for the project's repository without remotes", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(legacySetup);
+        const ui = sidebarUi();
+        await ui.pushWithKey("-----BEGIN OPENSSH PRIVATE KEY-----");
+        expect(fakes.seal).toHaveBeenCalledExactlyOnceWith(sshBinding("ssh://example.com"));
+        expect(fakes.sshPush).toHaveBeenCalledOnce();
+      });
     });
   });
 

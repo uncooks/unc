@@ -292,6 +292,50 @@ describe("historical branch opens", () => {
     expect(tab.closes).toBe(0);
   });
 
+  it.each([
+    ["a denial", "deny"],
+    ["a failed call", "fail"],
+    ["the deadline", "expire"],
+    ["a cancel", "cancel"],
+  ] as const)("leaves a tab taken elsewhere open at %s", async (_end, end) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const h = harness();
+      const open = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      const tab = h.tabs[0];
+      if (!tab) throw new Error("Expected a reserved tab");
+      tab.document = { URL: URL_A } as Document;
+      if (end === "deny") h.replies[0]?.resolve(null);
+      if (end === "fail") h.replies[0]?.reject(new Error("Network down"));
+      if (end === "expire") await vi.advanceTimersByTimeAsync(HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
+      if (end === "cancel") open.cancel();
+      await expect(open.outcome).resolves.toBe("stale");
+      expect(tab.closes).toBe(0);
+      expect(h.navigate).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["a denial", "deny"],
+    ["the deadline", "expire"],
+    ["a cancel", "cancel"],
+  ] as const)("closes a blank reservation at %s", async (_end, end) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const h = harness();
+      const open = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      if (end === "deny") h.replies[0]?.resolve(null);
+      if (end === "expire") await vi.advanceTimersByTimeAsync(HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
+      if (end === "cancel") open.cancel();
+      await expect(open.outcome).resolves.toBe(end === "cancel" ? "stale" : "denied");
+      expect(h.tabs[0]?.closes).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets a newer open supersede an older one", async () => {
     const h = harness();
     const older = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);

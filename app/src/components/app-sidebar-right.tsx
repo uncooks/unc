@@ -4555,9 +4555,9 @@ export function SidebarTaskProgress({
 }
 
 /** What the task's repository setup says about the project, once current. */
-type RepositoryMode = "unknown" | "legacy" | "converted";
+export type RepositoryMode = "unknown" | "legacy" | "converted";
 
-function GoalModeSections({
+export function GoalModeSections({
   projectId,
   taskId,
   progressPct,
