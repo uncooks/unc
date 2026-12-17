@@ -398,9 +398,9 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
       row.accountId,
       owners.map((o) => o.pin.projectId),
     );
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- RetiredOwner signals a missing live project after a successful query. All SQL errors propagate.
   } catch (error) {
-    if (!(error instanceof RetiredOwner)) throw error;
-    if (restarting()) throw error;
+    if (!(error instanceof RetiredOwner) || restarting()) throw error;
     return false;
   }
 
