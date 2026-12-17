@@ -1551,10 +1551,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // typed before that must not be retired as unchanged meanwhile.
     if (next.deliveryCode === "not_required") pendingAnswers.current.add(intent);
     setIntent(null);
-    const preview =
-      next.deliveryCode === "required" && converted && repository.confirmed
-        ? (identityCtl.value.preview ?? defaultRepositoryPair(converted) ?? undefined)
-        : undefined;
+    // A follow-up workflow choice carries the same Code intent, including
+    // the absence of a preview when the initial selection needed a refresh.
+    let preview: RepositoryPair | undefined;
+    if (next.deliveryCode === "required") {
+      if (identityCtl.value.deliveryCode === "required") preview = identityCtl.value.preview;
+      else if (converted && repository.confirmed)
+        preview = defaultRepositoryPair(converted) ?? undefined;
+    }
     void identityCtl
       .set({ ...next, intent, preview })
       .then(() => pendingAnswers.current.delete(intent));
@@ -1648,27 +1652,31 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     },
   });
   const showCodeSetup = identityCtl.value.deliveryCode === "required" && codeGitAvailable;
-  const showBaseBranchRow = identityCtl.value.deliveryCode === "required" && baseRowGitAvailable;
   const connectionBlocksStart =
     identityCtl.value.deliveryCode === "required" && codeBlockedReason !== null;
 
-  // The pair the row shows. While a Type change is written, the editor waits
-  // and shows what the server will save: Code from Other takes the default
-  // remote at its default branch.
+  // Only preview a pair captured by the Type choice. If setup needed a
+  // refresh, neither the held default nor a later one represents the write.
   const identityPending = identityCtl.pending;
+  const enteringCode =
+    identityPending &&
+    identityCtl.value.deliveryCode === "required" &&
+    identityCtl.getAcknowledged().deliveryCode !== "required";
+  const showBaseBranchRow =
+    identityCtl.value.deliveryCode === "required" &&
+    baseRowGitAvailable &&
+    (!enteringCode || repositoryMode === "legacy" || identityCtl.value.preview !== undefined);
   // A write whose read-back failed still shows: the setup on screen is older.
   const savedPair = converted
     ? unreadWrite && converted.cardChangeSeq <= unreadWrite.seq
       ? unreadWrite.expected
       : savedRepositoryPair(converted)
     : null;
-  const typePreview =
-    converted && identityPending && identityCtl.getAcknowledged().deliveryCode !== "required"
-      ? (identityCtl.value.preview ?? defaultRepositoryPair(converted))
+  const restingPair = enteringCode
+    ? identityCtl.value.preview
+    : converted
+      ? (savedPair ?? defaultRepositoryPair(converted))
       : null;
-  const restingPair = converted
-    ? (typePreview ?? savedPair ?? defaultRepositoryPair(converted))
-    : null;
   const shownPairDraft: RepositoryPairDraft | null = editBaseBranch?.repository
     ? { remoteId: editBaseBranch.repository.remoteId, branch: editBaseBranch.value }
     : restingPair

@@ -2348,6 +2348,53 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
   });
 
+  it("withholds the Type preview when Make Default signals before the Code choice", async () => {
+    task = { ...task, deliveryCode: "not_required", baseBranch: null };
+    serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
+    await observeTaskMeta();
+    const ui = pairUi();
+    await ui.settle();
+    const refresh = Promise.withResolvers<undefined>();
+    fakes.fetchSetup.mockImplementationOnce(async () => {
+      await refresh.promise;
+      return serveSetup();
+    });
+    repo.server = {
+      ...repo.server,
+      remotes: repo.server.remotes.map((r) => ({ ...r, isDefault: !r.isDefault })),
+    };
+    bumpRepositorySignal(scope.projectId);
+    await ui.advance();
+    expect(ui.pick("task-setup-deliverable-code").disabled).toBe(false);
+    const write = Promise.withResolvers<undefined>();
+    const save = fakes.setTaskKind.getMockImplementation();
+    fakes.setTaskKind.mockImplementationOnce(async (input: KindWrite) => {
+      await write.promise;
+      await save?.(input);
+    });
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    expect(ui.pairNodes()).toEqual([]);
+    expect(() => ui.branch()).toThrow("Expected setup element");
+    refresh.resolve(undefined);
+    await ui.settle();
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("code")[0],
+      remoteId: "r-another",
+      baseBranch: "trunk",
+      expectedCardChangeSeq: 5,
+    });
+    // A further refresh while the write is pending cannot supply a preview either.
+    repo.server = { ...repo.server, remotes: convertedSetup.remotes };
+    await signalRepository();
+    await ui.settle();
+    expect(ui.pairNodes()).toEqual([]);
+    write.resolve(undefined);
+    await ui.settle();
+    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "trunk" });
+  });
+
   it("pins a cleared branch to the displayed default across a refresh", async () => {
     serveRepository({ ...convertedSetup, baseBranch: "develop" });
     const ui = pairUi();
