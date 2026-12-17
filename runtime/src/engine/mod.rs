@@ -2813,7 +2813,8 @@ impl RuntimeEngine {
                     } else {
                         &roots.agents
                     };
-                    // Retirement uses the verified checkout’s descriptor identity.
+                    // A pin constrains cleanup to the original directory.
+                    // It does not prove Git registration or checkout ownership.
                     let identity = match &checkout {
                         Some(pin) => pin.workspace.as_ref().map(|w| w.identity()).transpose()?,
                         // A non-directory blocks creation, not terminal
