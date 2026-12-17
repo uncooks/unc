@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { isManagerKind } from "@/lib/manager-task";
 import { isRetryableDbError } from "@/server/db/error";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -667,6 +668,7 @@ export async function runTaskDataRetention(
             return false;
           await markCanvasMirrorsForTasksDirty(tx, checked.taskIds);
           await applyTaskAttachmentRelease(tx, scope, release, checked.at);
+          await beforeTagOwnerChange(tx, checked.taskIds);
           const { validatedTaskIds } = await preDeleteTaskRetentionResults(tx, checked.taskIds);
           for (const member of checked.members) {
             registerTaskCardDelete(tx, {

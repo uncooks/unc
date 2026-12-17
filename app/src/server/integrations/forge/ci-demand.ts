@@ -1,3 +1,4 @@
+import { lockForgeIdentity, machineTransaction } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
@@ -80,7 +81,11 @@ type CiHeadIdentity = Pick<
 >;
 
 /** Demand and expiry serialize on the identity even when there is no head row. */
-export async function lockCiHeadIdentity(tx: Tx, identity: CiHeadIdentity): Promise<void> {
+export async function lockCiHeadIdentity(
+  tx: Tx,
+  identity: CiHeadIdentity,
+  nonWaiting?: boolean,
+): Promise<void> {
   const key = JSON.stringify([
     "forge-ci-head",
     identity.accountId,
@@ -89,7 +94,7 @@ export async function lockCiHeadIdentity(tx: Tx, identity: CiHeadIdentity): Prom
     identity.forgeRepoId,
     identity.headSha.toLowerCase(),
   ]);
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  await lockForgeIdentity(tx, key, nonWaiting);
 }
 
 /** Caller holds its source/project/task fences before the aggregate row. No provider I/O. */
@@ -137,6 +142,14 @@ export async function mergeCiHeadDemand(
   const [current] = await tx.select().from(forgeCiHeadStates).where(identity).for("update");
   if (!current) throw new Error("CI aggregate demand missing");
   const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
+  // A parked or pending owner keeps its key until pinned re-admission.
+  const linked =
+    lane === "pinned" &&
+    (
+      await tx.execute(
+        sql`select 1 from external_failure_blocked_work where work_kind='forge_ci_head_states' and work_id=${current.id} limit 1`,
+      )
+    ).rows.length > 0;
   const witness = current.prWitnesses.find((w) => w.prNumber === input.prNumber);
   if (
     replay &&
@@ -227,7 +240,7 @@ export async function mergeCiHeadDemand(
   const [armed] = await tx
     .update(forgeCiHeadStates)
     .set({
-      authority,
+      authority: linked ? current.authority : authority,
       candidateAuthorities: [
         ...current.candidateAuthorities.filter(
           (candidate) => JSON.stringify(candidate.config) !== JSON.stringify(authority.config),
@@ -254,7 +267,7 @@ export async function mergeCiHeadDemand(
       // Settled demand survives a superseded in-flight read, so later hooks cannot debounce it.
       settledDemand,
       // Otherwise producer demand sets the deadline and ends the head's placeability wake eligibility.
-      ...(keepParked
+      ...(keepParked || linked
         ? {}
         : {
             runtimeUnplaceableSince: null,
@@ -263,7 +276,7 @@ export async function mergeCiHeadDemand(
               : trailingEdgeCiDemandSql(),
           }),
       updatedAt: dbNow(),
-      ...(current.retryGaveUpAt
+      ...(current.retryGaveUpAt && !linked
         ? {
             retryAttempts: 0,
             retryNotBefore: null,
@@ -577,6 +590,6 @@ export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
   for (const witness of await ownerEvidence(db, taskId)) {
     const sha = witness.sha;
     if (typeof sha !== "string") continue;
-    await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
+    await machineTransaction(db, (tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
   }
 }

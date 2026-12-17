@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { forgeItemIntentSchema, forgeProviderSchema } from "@/server/integrations/forge/contracts";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
@@ -1207,6 +1208,8 @@ export async function applyTaskOwnerMutations(
     let updated: readonly object[];
     switch (mutation.ownerKind) {
       case "task":
+        if (["remoteId", "codeTarget", "codeTargetEpoch"].some((k) => k in mutation.changes))
+          await beforeTagOwnerChange(tx, [task.id]);
         updated = await tx
           .update(tasks)
           .set(mutation.changes)
@@ -1316,9 +1319,18 @@ export async function applyTaskOwnerMutations(
         break;
       case "artifact": {
         const [previousArtifact] = await tx
-          .select({ refData: artifacts.refData })
+          .select({ type: artifacts.type, refData: artifacts.refData, prUrl: artifacts.prUrl })
           .from(artifacts)
           .where(eq(artifacts.id, mutation.ownerId));
+        const { refData, prUrl } = mutation.changes;
+        if (
+          previousArtifact?.type === "pr" &&
+          ((prUrl !== undefined && prUrl !== previousArtifact.prUrl) ||
+            (refData &&
+              (refData.headSha !== previousArtifact.refData.headSha ||
+                refData.headBranch !== previousArtifact.refData.headBranch)))
+        )
+          await beforeTagOwnerChange(tx, [task.id]);
         updated = await tx
           .update(artifacts)
           .set({
@@ -1369,6 +1381,7 @@ export async function applyTaskOwnerMutations(
         break;
       }
       case "artifact_create": {
+        await beforeTagOwnerChange(tx, [task.id]);
         const allocation = await allocateProjectArtifactSerial(tx, task.id);
         updated = await tx
           .insert(artifacts)

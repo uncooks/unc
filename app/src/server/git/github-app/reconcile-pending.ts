@@ -4,7 +4,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { githubAppInstallationReconciles as reconciles, MILLISECOND_NOW } from "@/server/db/schema";
 import { mergeDueDemandSql } from "@/server/scheduler/due-work";
-import { WEBHOOK_CLAIM_LEASE_MS } from "../webhook-deliveries";
+import { WEBHOOK_CLAIM_LEASE_MS } from "../webhook-lease";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 

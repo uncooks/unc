@@ -299,6 +299,7 @@ export interface RemoteHookAdmittedDelivery {
 }
 
 export interface RemoteHookConsumer {
+  signedStages?: boolean;
   installation?: (
     tx: Tx,
     deliveries: readonly RemoteHookAdmittedDelivery[],

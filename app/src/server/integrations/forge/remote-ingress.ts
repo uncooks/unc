@@ -1,3 +1,6 @@
+import { digest } from "@/server/git/legacy-authority";
+import { tagRevision } from "./tag-identity";
+import { consumeTagStage, reserveTagStage, observedTag } from "./tag-stage";
 import { randomUUID } from "node:crypto";
 import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
@@ -53,6 +56,7 @@ import {
   revalidateForgeRemoteAuthority,
 } from "./remote-authority";
 import {
+  frozenOccurrenceSchema,
   forgeRoutingSnapshotSchema,
   type ForgeRoutingEvidence,
   type ForgeRoutingSnapshot,
@@ -440,6 +444,7 @@ export async function previewRemoteRouting(
 async function firstBind(
   tx: Tx,
   { input, automation }: RemoteHookAdmittedDelivery,
+  capture?: (item: FrozenTag) => void,
   selected?: {
     routes: Map<string, Routing>;
     authority: ForgeRemoteAuthority;
@@ -501,41 +506,54 @@ async function firstBind(
     )
       continue;
     const payload = forgePayloadSchema.parse(item.payload);
-    // Exact tag confirmation and any dependent release routing have their own downstream gate.
-    if (payload.kind === "tag" || payload.kind === "release") continue;
+    const tag =
+      payload.kind === "tag" || payload.kind === "release"
+        ? tagRevision(input.target, payload, input.payload, input)
+        : null;
+    if (tag && (!capture || item.eventClass !== "fresh")) continue;
     const binding =
       input.source.kind === "direct"
         ? ["direct", input.target.remoteId]
         : ["installation", input.source.installationId];
     const observed = observedOccurrences?.get(item.occurrenceId) ?? item;
-    // Every App source shares the installation connection and canonical repository.
-    // Freeze a single routing decision before inserting the first independent attempt.
-    const route =
-      selected?.routes.get(item.occurrenceId) ??
-      (await freezeRouting(tx, item, authority, discovery));
-    selected?.routes.set(item.occurrenceId, route);
-    occurrences.push({
+    const route = tag
+      ? {
+          semanticId: tag.semanticId,
+          designation: null,
+          createProjectId: null,
+          projectRefusal: null,
+          ownerRefusal: null,
+          owner: null,
+          destinations: [...discovery.destinations.values()],
+        }
+      : null;
+    const routing = route
+      ? { ...route, candidates: await frozenSubscriptions(tx, item, route) }
+      : (selected?.routes.get(item.occurrenceId) ??
+        (await freezeRouting(tx, item, authority, discovery)));
+    if (!tag) selected?.routes.set(item.occurrenceId, routing);
+    const frozen = frozenOccurrenceSchema.parse({
       occurrenceId: forgeRoutingAttemptId([
         input.target.accountId,
         input.target.projectId,
         input.target.remoteId,
         ...binding,
         input.deliveryId,
-        item.occurrenceId,
+        tag?.semanticId ?? item.occurrenceId,
       ]),
       payloadHash: observed.payloadHash,
       eventClass: item.eventClass,
       envelope: { ...item.envelope, provider: authority.provider },
       payload,
       routingKeys: item.routingKeys,
-      subjectKey: item.subjectKey,
+      subjectKey: tag ? "event:" + tag.semanticId : item.subjectKey,
       conversationKey: item.conversationKey,
       parentSubjectKey: item.parentSubjectKey,
-      subjectRevision: item.subjectRevision,
+      subjectRevision: tag?.key ?? item.subjectRevision,
       isDelete: item.isDelete,
       reopenAuthority: item.reopenAuthority,
       routing: {
-        ...route,
+        ...routing,
         semanticHash: forgeSemanticContentHash({
           payload: observed.payload,
           actor: observed.envelope.actor,
@@ -543,6 +561,8 @@ async function firstBind(
         }),
       },
     });
+    if (tag) capture?.(frozen);
+    else occurrences.push(frozen);
   }
   return forgeRoutingSnapshotSchema.parse({ version: 1, authority, occurrences });
 }
@@ -551,6 +571,7 @@ async function stageFacts(
   tx: Tx,
   input: RemoteHookRetryEnvelope,
   reservation?: { binding: string; phase: "reserve" | "consume" } | { phase: "admit" },
+  dedicatedTags = false,
 ) {
   const { target, source } = input;
   const repository = forgeRepositorySchema.parse({
@@ -575,6 +596,7 @@ async function stageFacts(
   let admitted = false;
   for (const occurrence of facts)
     if (
+      (!dedicatedTags || occurrence.envelope.type !== target.provider + ".tag.state") &&
       (await stageForgeRepositoryFact(tx, {
         target,
         source,
@@ -603,7 +625,10 @@ async function consume(
     tx,
     input,
     snapshot.machine ? { binding: snapshot.machine.binding, phase: "consume" } : { phase: "admit" },
+    snapshot.machine?.staged?.startsWith("tag:"),
   );
+  if (snapshot.machine?.staged?.startsWith("tag:"))
+    return consumeTagStage(tx, input, snapshot.machine);
   const source = snapshot.authority;
   if (
     !source ||
@@ -681,15 +706,27 @@ export function createForgeRemoteIngress(options?: {
     const discovery = { authorized, destinations, overflow };
     const routes = new Map<string, Routing>();
     for (const { d, authority } of resolved) {
-      const snapshot = await firstBind(tx, d, { authority, discovery, routes });
+      let tag: FrozenTag | undefined;
+      const snapshot = await firstBind(
+        tx,
+        d,
+        options?.stageVerified === stageVerified
+          ? (item) => {
+              tag = item;
+            }
+          : undefined,
+        { authority, discovery, routes },
+      );
       const { payload, event } = d.input;
       if (
         options &&
         (/release|tag/i.test(event) ||
           (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/")))
       ) {
-        if (!(await options.stageVerified?.(tx, { ...d, binding: randomUUID(), snapshot })))
-          throw Error("Verified tag staging required");
+        const binding = randomUUID();
+        const staged = await options.stageVerified?.(tx, { ...d, binding, snapshot, tag });
+        if (staged?.startsWith("tag:")) snapshot.machine = { binding, staged };
+        if (!staged) throw Error("Verified tag staging required");
       }
       await consume(tx, { ...d, input: { ...d.input, forgeRouting: snapshot } });
     }
@@ -697,30 +734,66 @@ export function createForgeRemoteIngress(options?: {
   if (!options) return Object.assign(consume, { firstBind, installation });
   const receiver: RemoteHookConsumer = (tx, d) => {
     if (!d.input.forgeRouting?.machine) throw Error("Missing first-bound machine evidence");
+    const { binding, staged } = d.input.forgeRouting.machine;
+    if (
+      receiver.signedStages &&
+      (observedTag(d.input)
+        ? staged !== "tag:" + binding
+        : !staged && d.input.forgeRouting.occurrences.length)
+    )
+      throw new WebhookDeliveryConflictError();
+    if (
+      options.stageVerified === stageVerified &&
+      staged !== undefined &&
+      !staged.startsWith("tag:") &&
+      staged !== journalReference(d.input, binding)
+    )
+      throw new WebhookDeliveryConflictError();
     return consume(tx, d);
   };
+  receiver.signedStages = options.stageVerified === stageVerified;
   receiver.installation = installation;
   receiver.firstBind = async (tx, d) => {
-    const snapshot = await firstBind(tx, d);
+    const dedicated = options.stageVerified === stageVerified;
+    let tag: FrozenTag | undefined;
+    const snapshot = await firstBind(
+      tx,
+      d,
+      dedicated
+        ? (item) => {
+            tag = item;
+          }
+        : undefined,
+    );
     const binding = randomUUID();
-    const { hasFacts } = await stageFacts(tx, d.input, { binding, phase: "reserve" });
-    const { payload, event } = d.input;
+    const { hasFacts } = await stageFacts(tx, d.input, { binding, phase: "reserve" }, dedicated);
+
     const requiresStage =
-      snapshot.occurrences.length > 0 ||
-      !hasFacts ||
-      /release|tag/i.test(event) ||
-      (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/"));
+      !!tag || snapshot.occurrences.length > 0 || !hasFacts || !!observedTag(d.input);
     const staged = requiresStage
-      ? await options.stageVerified?.(tx, { ...d, binding, snapshot })
+      ? await options.stageVerified?.(tx, { ...d, binding, snapshot, tag })
       : undefined;
     if (requiresStage && !staged) throw Error("Verified Forge input staging required");
     return forgeRoutingSnapshotSchema.parse({ ...snapshot, machine: { binding, staged } });
   };
   return receiver;
 }
+type FrozenTag = ForgeRoutingSnapshot["occurrences"][number];
+function journalReference(input: RemoteHookRetryEnvelope, binding: string) {
+  return (
+    "journal:" +
+    digest([binding, input.target.remoteId, input.deliveryId, input.event, input.bodySha256])
+  );
+}
+export const stageVerified: VerifiedStage = async (tx, d) =>
+  (await reserveTagStage(tx, d)) ?? journalReference(d.input, d.binding);
 export type VerifiedStage = (
   tx: Tx,
-  source: RemoteHookAdmittedDelivery & { binding: string; snapshot: ForgeRoutingSnapshot },
+  source: RemoteHookAdmittedDelivery & {
+    binding: string;
+    snapshot: ForgeRoutingSnapshot;
+    tag?: FrozenTag;
+  },
 ) => Promise<string | undefined>;
 
 /** @public Historical webhook transport receipts alone are not Forge success evidence. */

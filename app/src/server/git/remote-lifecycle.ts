@@ -121,7 +121,10 @@ export const cleanup = createRemoteHookCleanup({
       );
     },
     async cancelForDeletion(tx, ref) {
-      await cancelStagedForgeRepositoryFactsForDeletion(tx, ref);
+      await cancelStagedForgeRepositoryFactsForDeletion(tx, {
+        ...ref,
+        claimToken: ref.deletionClaim,
+      });
       await remoteHookDelivery.cancelForDeletion(tx, ref);
     },
   },

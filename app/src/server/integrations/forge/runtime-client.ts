@@ -67,7 +67,7 @@ export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async 
             throw new RoutingRefusal("repository_identity_mismatch");
           return remote.getMemberAccessLevel(input);
         }),
-      resolveTagCommit: () => Promise.reject(new RoutingRefusal("tag_commit_unverified")),
+      resolveTagCommit: (input) => bound(() => remote.resolveTagCommit(input)),
     };
   } catch (error) {
     if (error instanceof CoverageChangedError) throw new RoutingRefusal("connection_changed");

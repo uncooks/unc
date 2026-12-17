@@ -211,6 +211,8 @@ export async function resolveRetainedForgeOwner(
   const evidence = forgeRoutingEvidenceSchema.safeParse(inbox.accessTarget.frozen).data;
   if ("mode" in frozen && !evidence) return { refused: "destination_access_revoked" };
   if (evidence?.routing.ownerRefusal) return { refused: evidence.routing.ownerRefusal };
+  if (evidence?.routing.tagProof)
+    return (await import("./tag-delivery")).retainedTagOwner(tx, evidence, headSha);
   const liveHead =
     value.kind === "pr" || value.kind === "push" ? value.livePullRequestHead : undefined;
   const expectedPushOwner = evidence ? liveHead?.owner : undefined;

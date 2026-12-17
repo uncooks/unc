@@ -400,6 +400,7 @@ export async function createRemoteProvider(
     | "branchRules"
     | "branchPolicyEvidence"
     | "repository"
+    | "resolveTagCommit"
     | "getCommentTarget"
     | "getPullRequestTarget"
     | "listOpenPullRequestsByHead"

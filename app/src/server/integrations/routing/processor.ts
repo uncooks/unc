@@ -765,6 +765,9 @@ async function processClaimedIntegrationDeliveryInternal(
       return true;
     });
   }
+  // Signed preparation belongs to this claim. Retrying a rolled-back settlement
+  // rechecks the proof under lock without spending another provider read.
+  const signedProof = lane === "staged-forge" && remoteRoutingEvidence(inbox)?.routing.tagProof;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       if (lane === "staged-forge") {
@@ -932,16 +935,20 @@ async function processClaimedIntegrationDeliveryInternal(
         });
         return;
       }
+      if (signedProof && caught instanceof RoutingRetry && caught.message === "lost_lease")
+        throw caught;
       if (caught instanceof MessageTextAttachmentRequired) {
         await prepareMessageTextAttachment(db, context.delivery, caught.text);
         continue;
       }
       const error =
-        caught instanceof LifecyclePolicyBusyError
-          ? new RoutingDeferred("lifecycle_policy_busy")
-          : caught instanceof ExternalCauseBusyError
-            ? new RoutingDeferred("external_cause_busy")
-            : caught;
+        signedProof && contentPrepared && attempt === 2 && describeDbError(caught)?.code === "55P03"
+          ? new RoutingDeferred("tag_evidence_busy")
+          : caught instanceof LifecyclePolicyBusyError
+            ? new RoutingDeferred("lifecycle_policy_busy")
+            : caught instanceof ExternalCauseBusyError
+              ? new RoutingDeferred("external_cause_busy")
+              : caught;
       const [committed] = await db
         .select({ status: integrationInboxDeliveries.status })
         .from(integrationInboxDeliveries)

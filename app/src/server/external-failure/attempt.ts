@@ -1,3 +1,4 @@
+import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
 import { externalMutationTransaction } from "./mutation-fence";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -45,6 +46,10 @@ export function withExternalReadAttempt<T>(options: ExternalAttemptOptions<T>): 
 }
 
 async function runExternalAttempt<T>(options: ExternalAttemptOptions<T>): Promise<T> {
+  const accountFor: typeof externalMutationTransaction = (db, run, recover) =>
+    restarting() && "$client" in db
+      ? settleResponse(db, run)
+      : externalMutationTransaction(db, run, recover);
   const source = options.key ?? options.projection;
   const load = () => externalCauseGate(options.db, source, options);
   const admission =
@@ -55,9 +60,9 @@ async function runExternalAttempt<T>(options: ExternalAttemptOptions<T>): Promis
   try {
     value = await withExternalCause(admission, () => options.run(admission));
   } catch (error) {
-    if (error instanceof ExternalAdmissionSupersededError) throw error;
+    if (restartDeferral(error) || error instanceof ExternalAdmissionSupersededError) throw error;
     if (error instanceof Error) {
-      await externalMutationTransaction(
+      await accountFor(
         options.db,
         async (tx) => {
           await options.slow?.lockOwner(tx, admission);
@@ -79,7 +84,7 @@ async function runExternalAttempt<T>(options: ExternalAttemptOptions<T>): Promis
     throw error;
   }
   if (admission.observedFailure) {
-    await externalMutationTransaction(
+    await accountFor(
       options.db,
       async (tx) => {
         await options.slow?.lockOwner(tx, admission);

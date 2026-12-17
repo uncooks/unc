@@ -120,7 +120,7 @@ export async function settleRoutingDelivery(
       | "routingTrace"
       | "retryGaveUpAt"
     >
-  > = {},
+  > & { requireLiveClaim?: boolean } = {},
 ): Promise<void> {
   if (!delivery.claimToken) throw new RoutingRetry("lost_lease");
   // Recheck after contention, including the refusal path when a locked writer
@@ -131,7 +131,7 @@ export async function settleRoutingDelivery(
     (await deferHeldWithdrawal(tx, delivery))
   )
     return;
-  const { taskId, ...fields } = extra;
+  const { taskId, requireLiveClaim, ...fields } = extra;
   const [settled] = await tx
     .update(integrationInboxDeliveries)
     .set({
@@ -152,6 +152,9 @@ export async function settleRoutingDelivery(
       and(
         eq(integrationInboxDeliveries.id, delivery.id),
         eq(integrationInboxDeliveries.claimToken, delivery.claimToken),
+        requireLiveClaim
+          ? gt(integrationInboxDeliveries.claimUntil, sql`clock_timestamp()`)
+          : undefined,
       ),
     )
     .returning(settlementColumns);

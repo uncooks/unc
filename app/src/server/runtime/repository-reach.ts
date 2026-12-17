@@ -1,3 +1,10 @@
+import {
+  TAG_READ,
+  dueProofSql,
+  tagProofLiveSql,
+  tagDeliverySql,
+  tagDeliveryLiveSql,
+} from "@/server/integrations/forge/tag-work";
 import { replyOwnersOpen, outboundLaneSql } from "@/server/integrations/outbound/forge-lane";
 import { mcpReplayCandidateSql, mcpReplayDemandSql } from "@/server/engine/mcp-refresh-predicates";
 import {
@@ -340,10 +347,27 @@ const routingAccount = (table: RoutingOwner) =>
     ? sql`(SELECT d.account_id FROM integration_inbox_deliveries d WHERE d.id = task_input_mailbox.delivery_id)`
     : sql`integration_inbox_deliveries.account_id`;
 
+function tagProofNeedsRuntimeSql(clock: SQL) {
+  return sql`(${tagProofLiveSql}
+    and coalesce((access_target#>>'{frozen,failed}')::numeric+86400000>extract(epoch from ${clock}::timestamptz)*1000,true))`;
+}
+
+export function tagProofNotHeldSql(clock: SQL) {
+  const account = sql`integration_inbox.account_id`;
+  return sql`(not ${tagProofNeedsRuntimeSql(clock)}
+    or not ${repositoryRuntimeWaitableSql(account, clock, TAG_READ)}
+    or ${repositoryRuntimeNotHeldSql(account, clock, true, TAG_READ)})`;
+}
+
 export function routingRuntimeNotHeldSql(table: RoutingOwner, now?: Date | SQL): SQL<boolean> {
   const account = sql`owner.account_id`;
+  const bound =
+    table === "integration_inbox_deliveries"
+      ? sql`(CASE WHEN ${tagDeliverySql} THEN ${capabilityArraySql([TAG_READ])} END)`
+      : undefined;
   return sql<boolean>`(SELECT NOT ${routingWaitSql(table, account, clockSql(now))} OR
-    ${repositoryRuntimeNotHeldSql(account, now, true)} FROM (SELECT ${routingAccount(table)} AS account_id OFFSET 0) owner)`;
+    ${bound ? sql`(${tagDeliverySql} AND NOT ${tagDeliveryLiveSql}) OR` : sql.empty()}
+    ${repositoryRuntimeNotHeldSql(account, now, true, bound)} FROM (SELECT ${routingAccount(table)} AS account_id OFFSET 0) owner)`;
 }
 
 /** Outbox rows whose destination is a forge thread. */
@@ -585,11 +609,20 @@ export function runtimeRepositoryInFlightSql(
     OR ${claimed("provider_event_receipts", accounts.providerEventReceipt, "repair_")}
     OR ${hooks === "external" ? sql`false` : claimed("project_webhook_reconciles", accounts.projectWebhookReconcile)}
     OR ${claimed("forge_ci_head_states", accounts.forgeCiHead)}
+    OR ${
+      hooks === "external"
+        ? sql`exists(select from integration_inbox i join runtimes reach_rt on reach_rt.id=${runtimeId}
+    where i.connection_key='forge_staged_fact:v1' and i.access_target#>>'{frozen,completion}' is null
+    and (i.access_target#>>'{frozen,claim,until}')::numeric>=extract(epoch from ${clock}::timestamptz)*1000
+    and ${servesAccountSql(sql`i.account_id`)} ${capabilityFilterSql("reach_rt", TAG_READ)})`
+        : sql`false`
+    }
     OR ${claimed("forge_tag_confirmations", accounts.forgeTagConfirmation)}
     OR ${hooks === "external" ? sql`false` : claimed("project_hook_cleanups", accounts.projectHookCleanup)}
     OR ${hooks === "external" ? sql`false` : claimed("project_hook_reconciles", accounts.projectHookReconcile)}
     OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d JOIN integration_inbox i ON i.id = d.inbox_id
       WHERE d.claim_until >= ${clock} AND d.claim_token IS NOT NULL AND i.provider IN ('github','gitlab')
+        AND (i.access_target#>'{frozen,routing,tagProof}' is null or exists(select from runtimes rt where rt.id=${runtimeId} ${capabilityFilterSql("rt", TAG_READ)}))
         AND ${serves(sql`d.account_id`)})
     OR EXISTS (SELECT 1 FROM task_input_mailbox m WHERE m.claim_until >= ${clock} AND m.claim_token IS NOT NULL
       AND EXISTS (SELECT 1 FROM task_input_mailbox origin JOIN integration_inbox_deliveries d ON d.id = origin.delivery_id
@@ -707,16 +740,20 @@ export function runtimeRepositoryDemandSql(
   const openDelivery = openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status);
   const routingCandidates = (table: RoutingOwner, eligible: SQL) => {
     const account = routingAccount(table);
+    const ordinary =
+      pinnedCi && table === "integration_inbox_deliveries"
+        ? sql`and not ${tagDeliverySql}`
+        : sql.empty();
     const ranges = dueRowRanges(table, STANDARD_DUE, clock);
     if (candidate) {
       // Screen the due and expired ranges against one open/wait predicate.
       const open =
         table === "integration_inbox_deliveries" ? openDelivery : sql`drained_at IS NULL`;
       return sql`SELECT ${account} FROM ${sql.raw(table)}
-        WHERE (${ranges[0]} OR ${ranges[1]}) AND ${open} AND ${routingWaitCandidateSql} AND retry_gave_up_at IS NULL`;
+        WHERE (${ranges[0]} OR ${ranges[1]}) AND ${open} AND ${routingWaitCandidateSql} AND retry_gave_up_at IS NULL ${ordinary}`;
     }
     return sql`SELECT ${account} AS account_id FROM ${readyRowsSql(table, ranges)}
-      WHERE ${sql.raw(table)}.retry_gave_up_at IS NULL AND ${eligible} AND ${routingWaitSql(table, account, clock)}`;
+      WHERE ${sql.raw(table)}.retry_gave_up_at IS NULL AND ${eligible} AND ${routingWaitSql(table, account, clock)} ${ordinary}`;
   };
   return sql`(${candidate ? sql`` : sql`WITH ${servingCandidates}, ${demandProjectCredentialsSql()}`} SELECT
     EXISTS (SELECT 1 FROM task_effects WHERE task_effects.state = 'pending'
@@ -780,6 +817,18 @@ export function runtimeRepositoryDemandSql(
         AND ((d.claim_token IS NULL AND d.due_at<=${clock}) OR d.claim_until<=${clock})
         AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})`
         : sql``
+    }
+    OR ${
+      pinnedCi
+        ? sql`exists(select from integration_inbox where ${dueProofSql(clock)} and ${tagProofNeedsRuntimeSql(clock)}
+     and ${repositoryServingRuntimeSql(sql`integration_inbox.account_id`, null, now, TAG_READ)}=${runtimeId})
+     OR exists(select from integration_inbox_deliveries where ${openDelivery} and retry_gave_up_at is null
+     and (${sql.join(dueRowRanges("integration_inbox_deliveries", STANDARD_DUE, clock), sql` OR `)})
+     and ${tagDeliverySql} and ${tagDeliveryLiveSql}
+     and ${routingWaitSql("integration_inbox_deliveries", sql`integration_inbox_deliveries.account_id`, clock)}
+     and not ${inboundDeliveryHasBlockedWorkSql(sql`integration_inbox_deliveries.id`)}
+     and ${repositoryServingRuntimeSql(sql`integration_inbox_deliveries.account_id`, null, now, TAG_READ)}=${runtimeId})`
+        : sql`false`
     }
     OR ${rowArm("forge_tag_confirmations", STANDARD_DUE, accounts.forgeTagConfirmation, null)}
     ${

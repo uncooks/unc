@@ -7,6 +7,9 @@ import type { AppDb } from "@/server/db/client";
 import type { LegacyWebhookDeliveryScope } from "@/server/db/json-types";
 import { MILLISECOND_NOW, webhookDeliveries } from "@/server/db/schema";
 import { retryAfterFailure } from "@/server/retry-policy";
+import { WEBHOOK_CLAIM_LEASE_MS } from "./webhook-lease";
+
+export { WEBHOOK_CLAIM_LEASE_MS };
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
@@ -17,9 +20,6 @@ export class WebhookDeliveryConflictError extends Error {
     this.name = "WebhookDeliveryConflictError";
   }
 }
-
-/** A webhook claim older than this is treated as abandoned. */
-export const WEBHOOK_CLAIM_LEASE_MS = 3 * 60_000;
 
 export interface WebhookDeliveryKey {
   scope: LegacyWebhookDeliveryScope;

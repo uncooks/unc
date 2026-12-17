@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { demandArtifactCi } from "@/server/integrations/forge/ci-demand";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import { cancelStaleRepositoryValidation } from "@/server/engine/result-validation-lifecycle";
@@ -93,6 +94,7 @@ export async function insertArtifact(
         taskId: values.taskId,
       });
     }
+    if (values.type === "pr") await beforeTagOwnerChange(tx, [values.taskId]);
     const allocation = await allocateProjectArtifactSerial(tx, values.taskId);
     const [row] = await tx
       .insert(artifacts)

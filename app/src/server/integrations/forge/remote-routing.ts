@@ -209,6 +209,7 @@ export async function checkFrozenForgeCandidateRoute(
   const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
   if (
     !subscription.enabled ||
+    (evidence.routing.tagProof !== undefined && loop.currentRevisionId !== candidate.revisionId) ||
     !loop.enabled ||
     loop.deletedAt ||
     loop.id !== candidate.loopId ||
@@ -407,7 +408,10 @@ export async function prepareForgeRoutingWinner(
     if (!matches) throw new RoutingRefusal("forge_occurrence_conflict");
     throw new ForgeSemanticDuplicate();
   }
-  if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  if (
+    !evidence.routing.tagProof &&
+    (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  )
     throw new ForgeSemanticDuplicate();
   const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
   winners.set(delivery.id, {
