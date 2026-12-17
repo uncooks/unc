@@ -925,16 +925,19 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     async (operation) => {
       const { cause, before, expire } = await metadataBarrier(operation);
       await demand();
-      const claim = () => keeper.query("select * from github_app_installation_reconciles");
+      const claim = () =>
+        keeper.query<{ claim_token: string | null; claim_until: Date | null }>(
+          "select * from github_app_installation_reconciles",
+        );
       const binding = await installationRow();
       const running = scheduled();
       let admitted;
       try {
         expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
         admitted = await claim();
-        expect(admitted).toMatchObject([
-          { claim_token: expect.any(String), claim_until: expect.anything() },
-        ]);
+        expect(admitted).toHaveLength(1);
+        expect(admitted[0]?.claim_token).toBeTypeOf("string");
+        expect(admitted[0]?.claim_until).toBeInstanceOf(Date);
         await expire(3600000);
       } finally {
         await second.query("rollback");
