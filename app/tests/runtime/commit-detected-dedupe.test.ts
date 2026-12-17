@@ -246,7 +246,10 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .update(runtimes)
       .set({ accountId: project?.accountId ?? accountId })
       .where(eq(runtimes.id, runtimeId));
-    await db.update(projects).set({ slug: "repo-invalidation" }).where(eq(projects.id, projectId));
+    await db
+      .update(projects)
+      .set({ slug: "repo-invalidation", forgeRepoId: "1" })
+      .where(eq(projects.id, projectId));
     const [coordinator] = await db
       .select({ incarnation: agents.turnIncarnationId, roleId: agents.roleId })
       .from(agents)
@@ -316,7 +319,18 @@ describe("CommitDetected → commit artifact dedupe", () => {
       .select()
       .from(validations)
       .where(eq(validations.roundId, oldRound?.id ?? ""));
-    if (!oldRound || !oldPass?.assignmentTodoId) throw new Error("active validation missing");
+    if (!oldRound || !oldPass?.assignmentTodoId || !oldPass.validatorAgentId)
+      throw new Error("active validation missing");
+    const [validator] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, oldPass.validatorAgentId));
+    if (!validator) throw new Error("assigned validator missing");
+    expect(validator.executionRepo).toMatchObject({
+      kind: "git",
+      projectId,
+      verifiedOwner: { provider: "github", repositoryId: "1" },
+    });
     await db.insert(pendingAgentInputs).values({
       id: "unrelated-result-input",
       taskId,
@@ -362,8 +376,8 @@ describe("CommitDetected → commit artifact dedupe", () => {
         validationId: oldPass.id,
         todoId: oldPass.assignmentTodoId,
         summary: "Late validator completion",
-        senderAgentId: workerAgentId,
-        senderWire: "worker",
+        senderAgentId: validator.id,
+        senderWire: validator.wireName,
         commandId: "late-completion-after-result-move",
       }),
     ).rejects.toThrow(/already cancelled|no longer open/);

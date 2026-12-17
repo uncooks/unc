@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { decodeProtectedHeader, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import {
+  fencedGithubAppFetch,
   ForgeProviderNotConfiguredError,
   InAppForgeTokenMinter,
   type ForgeTokenMinter,
@@ -596,6 +597,38 @@ describe("forge OAuth exchange and refresh", () => {
 });
 
 describe("forge OAuth endpoint seam", () => {
+  it("only sends authenticated App inventory to the exact launcher origin inside the fence", async () => {
+    const origin = "https://127.0.0.1:9443";
+    const path = "/installation/repositories?per_page=100";
+    const init = { headers: { authorization: "Bearer fixture-installation" } };
+    const transport = vi.fn(() => Promise.resolve(new Response("{}")));
+    vi.stubGlobal("fetch", transport);
+    vi.stubEnv("E2E_DB", "pglite");
+    vi.stubEnv("UNC_FORGE_FAKE", "1");
+    vi.stubEnv("UNC_E2E_FORGE_OAUTH_ORIGIN", origin);
+    const fence = (send: () => void) => {
+      expect(transport).not.toHaveBeenCalled();
+      send();
+      return Promise.resolve();
+    };
+    try {
+      await expect(
+        fencedGithubAppFetch("https://127.0.0.1:9444" + path, init, fence),
+      ).rejects.toThrow("Missing GitHub App fixture");
+      await expect(
+        fencedGithubAppFetch(origin + path, init, () => Promise.resolve()),
+      ).rejects.toThrow("Dispatch refused");
+      await fencedGithubAppFetch(origin + path, init, fence);
+      expect(transport).toHaveBeenCalledExactlyOnceWith(origin + path, {
+        ...init,
+        redirect: "error",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("is ignored without E2E_DB and applies to every public authorize/token/profile endpoint in E2E", async () => {
     const { forgeOAuthEndpoints, forgeOAuthFetchOptions } =
       await import("@/server/auth/forge-oauth-endpoints");

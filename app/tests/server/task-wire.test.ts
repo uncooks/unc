@@ -282,6 +282,22 @@ describe("ui-event-wire-routing", () => {
           reason: "provider confirmation needs repair",
         },
         {
+          type: "GoalBaseProvisionIntent",
+          actorId: "user-1",
+          intent: {
+            kind: "grant",
+            remoteId: "origin",
+            repoUrl: "https://github.com/o/r",
+            repositoryOwner: {
+              provider: "github",
+              forgeOrigin: "https://github.com",
+              repositoryId: "1",
+            },
+            branch: "goal",
+            sourceRef: "main",
+          },
+        },
+        {
           type: "GoalDocumentProposalStaged",
           documentId: "document-1",
           proposalId: "proposal-1",

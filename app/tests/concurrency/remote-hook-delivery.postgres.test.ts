@@ -81,12 +81,16 @@ import type { Tx } from "@/server/task-state/tx";
 import { createTaskWithLifecycle, setCreatedTaskRouting } from "@/server/task-state/create";
 import * as routed from "@/server/engine/routed-task-start";
 import * as scheduled from "@/server/engine/scheduled-dispatch";
-import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
+import { taskRouter } from "@/server/trpc/routers/task";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
   createIntegrationMailboxJob,
   createStagedForgeMailboxJob,
 } from "@/server/integrations/routing/mailbox";
-import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
+import {
+  runtimeSpawnAttemptFromEffect,
+  runtimeWakeAttemptFromEffect,
+} from "@/server/task-state/effects/runtime-spawn";
 import {
   deferredPostCommitWork,
   type DeferredPostCommitWork,
@@ -5596,7 +5600,37 @@ describePostgres("remote webhook transport", () => {
       ]);
     });
 
-    async function confirmReopenCheckout(
+    async function browserStart(projectId: string, taskId: string) {
+      const caller = taskRouter.createCaller(browserContext());
+      const read = () => caller.repositorySetup({ projectId, taskId });
+      const { cardChangeSeq } = await read();
+      const command = {
+        projectId,
+        taskId,
+        runtimeId,
+        expectedCardChangeSeq: cardChangeSeq,
+        adapterType: "claude",
+        model: "sonnet",
+        action: { kind: "start_task", ownerKind: "task", ownerId: null },
+        commandId: randomUUID(),
+      } as const;
+      return { read, cardChangeSeq, start: () => caller.startTask(command) };
+    }
+
+    async function expectForgeRefusalAndRetry(
+      start: Awaited<ReturnType<typeof browserStart>>["start"],
+    ) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(start()).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          message: "Forge start authority is no longer available",
+        });
+        expect(await first.db.$count(agents)).toBe(0);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+      }
+    }
+
+    async function confirmResolverCheckout(
       taskId: string,
       head: string,
       launchEpoch = 1,
@@ -5615,10 +5649,67 @@ describePostgres("remote webhook transport", () => {
         (await first.db.select().from(agents).where(eq(agents.taskId, taskId)))[0],
         "reopened agent",
       );
-      const identity = {
+      const kind = launchEpoch ? "runtime_wake" : "runtime_spawn";
+      const effect = must(
+        (
+          await first.db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(
+                eq(taskEffects.taskId, taskId),
+                eq(taskEffects.effectKind, kind),
+                eq(taskEffects.spawnIncarnationId, must(agent.turnIncarnationId, "incarnation")),
+              ),
+            )
+        )[0],
+        "checkout effect",
+      );
+      const attempt = launchEpoch
+        ? runtimeWakeAttemptFromEffect(effect)
+        : runtimeSpawnAttemptFromEffect(effect);
+      const readEffect = async () =>
+        must(
+          (await first.db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0],
+          "launch",
+        );
+      if (effect.state === "pending") {
+        await runEffectSweep(first.db, { kinds: [kind], effectIds: [effect.id], limit: 1 });
+      }
+      const ack = await readEffect();
+      expect(ack, JSON.stringify([runtimeCommands, ack.state, ack.lastError])).toMatchObject({
+        state: "ambiguous",
+        ambiguityDetail: { kind: "spawn_ack_without_evidence" },
+      });
+      const { command } = must(
+        launches?.find((row) => row.commandId === attempt.commandId),
+        "checkout command",
+      );
+      expect(command).toMatchObject({
+        taskId,
         agentId: String(agent.id),
         executionGeneration: agent.executionGeneration,
-        spawnIncarnationId: must(agent.turnIncarnationId, "reopened incarnation"),
+        spawnIncarnationId: agent.turnIncarnationId,
+        gitConfig: {
+          repoUrl,
+          verifiedOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: repoId,
+          },
+          worktree: {
+            type: "Branch",
+            branch: headBranch,
+            ...(launchEpoch
+              ? { adoptRemoteHead: true, adoptLocalExpectedSha: headSha }
+              : { expectedRemoteHeadSha: headSha }),
+          },
+        },
+      });
+      const identity = {
+        agentId: command.agentId,
+        executionGeneration: command.executionGeneration,
+        spawnIncarnationId: command.spawnIncarnationId,
         streamEpoch: TEST_STREAM_EPOCH,
         turnEpoch: 0,
       };
@@ -5633,6 +5724,7 @@ describePostgres("remote webhook transport", () => {
       const readTask = async () =>
         (await first.db.select().from(tasks).where(eq(tasks.id, taskId)))[0];
       if (launchEpoch) expect((await readTask())?.codeTargetAdoptFromSha).toBe(headSha);
+      else expect((await readTask())?.codeTargetRemoteHeadSha).toBeNull();
       await handleRuntimeSignal(
         identifiedRuntimeSignal({
           ...identity,
@@ -5644,6 +5736,7 @@ describePostgres("remote webhook transport", () => {
         }),
         context(),
       );
+      expect((await readEffect()).state).toBe("succeeded");
       expect(await readTask()).toMatchObject({
         codeTargetAdoptFromSha: null,
         codeTargetRemoteHeadSha: head,
@@ -5694,6 +5787,8 @@ describePostgres("remote webhook transport", () => {
           headSha,
           true,
         );
+        launches = [];
+        const initial = mode === "post-start first reopen";
         if (mode !== "open") {
           await first.db
             .update(tasks)
@@ -5705,21 +5800,12 @@ describePostgres("remote webhook transport", () => {
                 baseBranch,
                 initialHeadSha: headSha,
               }),
-              codeTargetRemoteHeadSha: headSha,
+              codeTargetRemoteHeadSha: initial ? null : headSha,
             })
             .where(eq(tasks.id, taskId));
         }
-        await deferredPostCommitWork.run([], () =>
-          taskOrchestrationRouter.createCaller(browserContext()).startTask({
-            projectId: b.target.projectId,
-            taskId,
-            runtimeId,
-            adapterType: "claude",
-            model: "sonnet",
-            action: { kind: "start_task", ownerKind: "task", ownerId: null },
-            commandId: randomUUID(),
-          }),
-        );
+        const { start } = await browserStart(b.target.projectId, taskId);
+        await deferredPostCommitWork.run([], start);
         const assignment = must(
           (await first.db.select().from(pendingAgentInputs))[0],
           "assignment",
@@ -5738,6 +5824,7 @@ describePostgres("remote webhook transport", () => {
             assignment.targetAgentId,
           );
         });
+        const initialReceipt = initial ? await confirmResolverCheckout(taskId, headSha, 0) : null;
         const closeOwner = async () => {
           const state = must((await first.db.select().from(taskStates))[0], "started");
           await deferredPostCommitWork.run([], () =>
@@ -5806,10 +5893,10 @@ describePostgres("remote webhook transport", () => {
           expect(edited[0]?.deliveryId).not.toBe(original.deliveryId);
           expect(edited[0]?.payload).toContain("edited text");
         }
-        const started = postStart
-          ? await confirmReopenCheckout(taskId, headSha, originalEpoch)
-          : null;
-        if (mode === "checkout before drain") await confirmReopenCheckout(taskId, headSha);
+        const started =
+          initialReceipt ??
+          (postStart ? await confirmResolverCheckout(taskId, headSha, originalEpoch) : null);
+        if (mode === "checkout before drain") await confirmResolverCheckout(taskId, headSha);
         const before = operations.length;
         await drainStagedHead();
         const mail = await first.db
@@ -5824,19 +5911,20 @@ describePostgres("remote webhook transport", () => {
         if (mode === "unrelated epoch")
           await first.db.update(tasks).set({ codeTargetEpoch: 2 }).where(eq(tasks.id, taskId));
         if (mode === "checkout before dispatch" || mode === "different checkout") {
-          await confirmReopenCheckout(
+          await confirmResolverCheckout(
             taskId,
             mode === "different checkout" ? "e".repeat(40) : headSha,
           );
-        } else if (!postStart && mode !== "checkout before drain")
+        } else if (!postStart && mode !== "checkout before drain") {
           await first.db
             .update(agents)
             .set({ state: "idle", pid: 42, turnIncarnationId: randomUUID() })
             .where(eq(agents.taskId, taskId));
-        await first.db
-          .update(taskEffects)
-          .set({ state: "succeeded" })
-          .where(eq(taskEffects.taskId, taskId));
+          await first.db
+            .update(taskEffects)
+            .set({ state: "succeeded" })
+            .where(eq(taskEffects.taskId, taskId));
+        }
         await deferredPostCommitWork.run([], () =>
           dispatchPendingInputsForAgent(second.db, assignment.targetAgentId, {
             throwOnDirectFailure: true,
@@ -5871,11 +5959,7 @@ describePostgres("remote webhook transport", () => {
                 reopenCompletedTaskForAgent(first.db, taskId, closed, { source: "user", userId }),
               ),
             );
-            receipt = await confirmReopenCheckout(taskId, headSha, originalEpoch + 1, 3);
-            await first.db
-              .update(taskEffects)
-              .set({ state: "succeeded" })
-              .where(eq(taskEffects.taskId, taskId));
+            receipt = await confirmResolverCheckout(taskId, headSha, originalEpoch + 1, 3);
           }
           if (mode === "post-start changed head")
             await first.db
@@ -6522,19 +6606,29 @@ describePostgres("remote webhook transport", () => {
         const task = must((await first.db.select().from(tasks))[0], "scratch task");
         expect(task.remoteId).toBeNull();
         expect(task.autoStartRequestedAt).not.toBeNull();
-        const caller = taskOrchestrationRouter.createCaller(browserContext());
-        const start = () =>
-          caller.startTask({
-            projectId: "a",
-            taskId: task.id,
-            runtimeId,
-            adapterType: "claude",
-            model: "sonnet",
-            action: { kind: "start_task", ownerKind: "task", ownerId: null },
-            commandId: randomUUID(),
-          });
+        const { start, read, cardChangeSeq } = await browserStart("a", task.id);
         if (mode === "current") {
-          await start();
+          const admitted = await start();
+          expect(admitted.commandOutcome).toMatchObject({
+            state: "accepted",
+            replayed: false,
+            eventId: expect.any(String) as string,
+            attemptId: expect.any(String) as string,
+          });
+          expect((await read()).cardChangeSeq).toBeGreaterThan(cardChangeSeq);
+          expect(await start()).toMatchObject({
+            agentId: admitted.agentId,
+            commandOutcome: {
+              replayed: true,
+              state: "accepted",
+              eventId: admitted.commandOutcome.eventId,
+              attemptId: admitted.commandOutcome.attemptId,
+            },
+          });
+          expect(await first.db.$count(agents)).toBe(1);
+          expect(
+            await first.db.$count(taskEffects, eq(taskEffects.effectKind, "runtime_spawn")),
+          ).toBe(1);
           expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
             { taskId: task.id, dispatchGuard: { kind: "forge_assignment" } },
           ]);
@@ -6542,25 +6636,23 @@ describePostgres("remote webhook transport", () => {
         }
         if (mode === "disconnected") {
           await disconnect(binding.ref);
-          await expect(start()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
         } else {
           const launch = scheduled.spawnCoordinatorAndDeliverTask;
-          vi.spyOn(scheduled, "spawnCoordinatorAndDeliverTask").mockImplementationOnce(
-            async (db, options) => {
+          const race = vi
+            .spyOn(scheduled, "spawnCoordinatorAndDeliverTask")
+            .mockImplementationOnce(async (db, options) => {
               await second.db
                 .delete(accountIntegrationProjects)
                 .where(eq(accountIntegrationProjects.projectId, "a"));
               return launch(db, options);
-            },
-          );
+            });
           expect(await routed.startRoutedTask(first.db, task.id)).toBe("skipped");
+          expect(race).toHaveBeenCalledOnce();
         }
+        await expectForgeRefusalAndRetry(start);
         expect(await first.db.select().from(tasks)).toMatchObject([
           { id: task.id, autoStartRequestedAt: null },
         ]);
-        await expect(start()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-        expect(await first.db.$count(agents)).toBe(0);
-        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
       },
     );
 
@@ -7552,21 +7644,11 @@ describePostgres("remote webhook transport", () => {
           return;
         }
         if (waiting) {
+          const browser = mode === "editBrowser" ? await browserStart("b", task.id) : null;
           await disconnect(must(editorBinding, "C").ref);
-          if (mode === "editAuto")
-            expect(await routed.startRoutedTask(second.db, task.id)).toBe("skipped");
-          else
-            await expect(
-              taskOrchestrationRouter.createCaller(browserContext()).startTask({
-                projectId: "b",
-                taskId: task.id,
-                runtimeId,
-                adapterType: "claude",
-                model: "sonnet",
-                action: { kind: "start_task", ownerKind: "task", ownerId: null },
-                commandId: randomUUID(),
-              }),
-            ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+          if (browser) {
+            await expectForgeRefusalAndRetry(browser.start);
+          } else expect(await routed.startRoutedTask(second.db, task.id)).toBe("skipped");
           expect(await first.db.$count(agents)).toBe(0);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           await holds(false);

@@ -1,3 +1,4 @@
+import { readRegisteredForgeApp } from "@/server/e2e/forge-network";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
@@ -91,11 +92,13 @@ async function refreshInstallationCapabilities(
         try {
           const installation = await client.getInstallation(Number(row.externalId));
           if (!installation) return;
+          const app = await (readRegisteredForgeApp(row.externalId, () => client.getApp()) ??
+            metadata);
           const capabilities = nextCapabilitySnapshot(config.data.capabilities, {
-            events: metadata.events,
-            appPermissions: metadata.permissions,
+            events: app.events,
+            appPermissions: app.permissions,
             permissions: installation.permissions ?? null,
-            app: githubAppIdentity(metadata),
+            app: githubAppIdentity(app),
             checkedAt: new Date().toISOString(),
           });
           await db
