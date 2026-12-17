@@ -20,6 +20,12 @@ const KEY_PREFIX: &str = "unc-store-v2-";
 const MAX_METADATA: u64 = 256 * 1024;
 type Inode = (u64, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistrationScope {
+    Individual,
+    Inventory,
+}
+
 struct StoreLock(File);
 
 impl StoreLock {
@@ -504,6 +510,19 @@ impl RepoStore {
         self.lookup_layout(&layout, binding)
     }
 
+    pub(crate) fn lookup_inventory(
+        &self,
+        binding: &RepoBinding,
+    ) -> io::Result<Option<ResolvedRepo>> {
+        let resolved = self.lookup(binding)?;
+        if let Some(repo) = &resolved {
+            // An incomplete inventory must refuse listing without quarantining
+            // an otherwise verified store for individual operations.
+            self.validate_registrations(&repo.layout, &repo.bare, &repo.marker)?;
+        }
+        Ok(resolved)
+    }
+
     /// Resolve a checked-out physical bucket, not an endpoint query. Useful
     /// for proven path-only inventory/cleanup; never authorize from this
     /// alone without the separate workspace/owner witness.
@@ -561,7 +580,13 @@ impl RepoStore {
         if sole_origin_with_bound(&bare, || budget.read_time())? != marker.origin_url {
             return Err(invalid("Git store origin changed"));
         }
-        self.validate_registrations_with(&layout, &bare, &marker, || budget.check())?;
+        self.validate_registrations_with(
+            &layout,
+            &bare,
+            &marker,
+            RegistrationScope::Inventory,
+            || budget.check(),
+        )?;
         budget.check()?;
         Ok(PruneStore {
             resolved: ResolvedRepo {
@@ -617,8 +642,14 @@ impl RepoStore {
         let bare = self.root.child(&layout.bare_relative(), false)?;
         let validate = || {
             self.check_marker(layout, &bare, &marker)?;
-            self.validate_registrations(layout, &bare, &marker)
-                .map(|_| ())
+            self.validate_registrations_with(
+                layout,
+                &bare,
+                &marker,
+                RegistrationScope::Individual,
+                || Ok(()),
+            )
+            .map(|_| ())
         };
         if let Err(error) = validate() {
             // Only a confirmed conflicting structural witness is durable;
@@ -1749,7 +1780,9 @@ impl RepoStore {
         bare: &PinnedRoot,
         marker: &StoreOwnerMarker,
     ) -> io::Result<Vec<PathBuf>> {
-        self.validate_registrations_with(layout, bare, marker, || Ok(()))
+        self.validate_registrations_with(layout, bare, marker, RegistrationScope::Inventory, || {
+            Ok(())
+        })
     }
 
     fn validate_registrations_with(
@@ -1757,6 +1790,7 @@ impl RepoStore {
         layout: &RepoLayout,
         bare: &PinnedRoot,
         marker: &StoreOwnerMarker,
+        scope: RegistrationScope,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<Vec<PathBuf>> {
         check()?;
@@ -1810,13 +1844,32 @@ impl RepoStore {
             for entry in fs::read_dir(bucket.descriptor_path())? {
                 check()?;
                 let entry = entry?;
-                if !entry.file_type()?.is_dir()
-                    || !witnessed.contains(&bucket_path.join(entry.file_name()))
-                {
-                    return Err(invalid(
-                        "Git store bucket contains an unexplained workspace",
-                    ));
+                let name = entry.file_name();
+                if entry.file_type()?.is_dir() {
+                    if witnessed.contains(&bucket_path.join(&name)) {
+                        continue;
+                    }
+                    // A crash before Git registration can leave an empty leaf.
+                    // It proves no ownership: exclude it from verified paths
+                    // and still require reciprocal proof for any use or unlink.
+                    if scope == RegistrationScope::Individual
+                        && name.to_str().is_some_and(crate::engine::is_safe_filename)
+                    {
+                        let leaf = Path::new(&name);
+                        let pinned = bucket.child(leaf, false)?;
+                        if fs::read_dir(pinned.descriptor_path())?
+                            .next()
+                            .transpose()?
+                            .is_none()
+                            && bucket.directory_identity(leaf)? == Some(pinned.identity()?)
+                        {
+                            continue;
+                        }
+                    }
                 }
+                return Err(invalid(
+                    "Git store bucket contains an unexplained workspace",
+                ));
             }
         }
         self.verify_capture_claims(bare, marker, check)?;
@@ -2557,6 +2610,50 @@ mod tests {
             ],
         );
         cwd
+    }
+
+    #[test]
+    fn lookup_rejects_unexplained_entries_and_incomplete_registrations() {
+        for conflict in [
+            "file",
+            "symlink",
+            "populated",
+            "malformed",
+            "missing pointer",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let binding = gitlab("https://forge.example.test/org/repo", "11");
+            let store = open(&root);
+            let layout = store.provisional(&binding).unwrap();
+            store
+                .initialize(&layout, &binding, |stage| init_empty(stage, &binding))
+                .unwrap();
+            let path = layout.worktree_path("17").unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match conflict {
+                "file" => fs::write(&path, "keep").unwrap(),
+                "symlink" => {
+                    let target = root.path().join("empty");
+                    fs::create_dir(&target).unwrap();
+                    std::os::unix::fs::symlink(target, &path).unwrap();
+                }
+                "populated" => {
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("keep"), "keep").unwrap();
+                }
+                _ => {
+                    fs::create_dir(&path).unwrap();
+                    let reg = layout.bare_path().join("worktrees/17");
+                    fs::create_dir_all(&reg).unwrap();
+                    fs::write(reg.join("gitdir"), path.join(".git").to_str().unwrap()).unwrap();
+                    if conflict == "missing pointer" {
+                        fs::write(reg.join("commondir"), "../..").unwrap();
+                    }
+                }
+            }
+            assert!(open(&root).lookup(&binding).is_err(), "{conflict}");
+            assert!(path.symlink_metadata().is_ok());
+        }
     }
 
     #[test]
