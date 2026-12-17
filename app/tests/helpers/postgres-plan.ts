@@ -101,7 +101,7 @@ export interface DuePlanRules {
   selectiveOn?: readonly string[];
   scalarVictimProbe?: ScalarVictimProbe;
   exactEligibilityIndex?: string;
-  exactCursorSeek?: { column: string; bind: number };
+  exactCursorSeek?: { column: string; bind: number; value?: string };
   orderedWorklistIndex?: string;
   /** pg_catalog: each table's physical columns and types. */
   relations: ReadonlyMap<string, ReadonlyMap<string, string>>;
@@ -676,6 +676,24 @@ function isDeclaredScalarProbe(
   );
 }
 
+function matchesWorklistCursor(
+  condition: string,
+  alias: string | undefined,
+  seek: NonNullable<DuePlanRules["exactCursorSeek"]>,
+) {
+  const predicate = unwrap(condition);
+  const lhs = `${alias}.${seek.column} > `;
+  if (predicate === lhs + "$" + seek.bind) return true;
+  if (!seek.value) return false;
+  if (seek.column === "sequence" && /^\d+$/.test(seek.value))
+    return predicate === lhs + `'${seek.value}'::bigint`;
+  return (
+    seek.column === "id" &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(seek.value) &&
+    predicate === lhs + `'${seek.value}'::uuid`
+  );
+}
+
 /** Structural check only; default-planner execution budgets are a separate witness. */
 export function duePlanViolations(root: PlanNode, rules: DuePlanRules): string[] {
   const visits = Array.from(walk(root));
@@ -717,8 +735,7 @@ export function duePlanViolations(root: PlanNode, rules: DuePlanRules): string[]
     if (
       condition &&
       rules.exactCursorSeek &&
-      unwrap(condition) ===
-        `${relation?.Alias}.${rules.exactCursorSeek.column} > $${rules.exactCursorSeek.bind}` &&
+      matchesWorklistCursor(condition, relation?.Alias, rules.exactCursorSeek) &&
       node["Index Name"] &&
       node["Index Name"] === rules.exactEligibilityIndex &&
       !node.Filter &&

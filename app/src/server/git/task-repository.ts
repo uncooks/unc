@@ -67,18 +67,18 @@ export function legacyTaskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
 }
 
 function legacyTaskRowLaunchAllowedSql(task: SQL) {
-  return sql<boolean>`${task}.remote_id IS NULL AND NOT ((${task}.delivery_code = 'required' OR ${task}.code_target IS NOT NULL) AND EXISTS (SELECT 1 FROM project_git_remotes WHERE project_id = ${task}.project_id))`;
+  return sql<boolean>`${task}.remote_id IS NULL AND NOT ((${task}.delivery_code = 'required' OR ${task}.code_target IS NOT NULL) AND (SELECT true FROM project_git_remotes WHERE project_id = ${task}.project_id LIMIT 1) IS TRUE)`;
 }
 
 /** Reuse the gate when the demand arm has already loaded the task row. */
 export function taskRowRepositoryLaunchAllowedSql(task: SQL) {
-  const held = sql`exists(select from projects gu where gu.id=${task}.project_id and gu.git_upgrade is not null)`;
+  const held = sql`(select gu.git_upgrade is not null from projects gu where gu.id=${task}.project_id) is true`;
   return sql<boolean>`not ${held} and ${taskRepositoryExecutionEnabled() ? sql`true` : legacyTaskRowLaunchAllowedSql(task)}`;
 }
 
 /** @public Shared claim/demand gate; validated selection still owns each converted send. */
 export function taskRepositoryLaunchAllowedSql(taskId: SQLWrapper) {
-  return sql<boolean>`not exists(select from tasks pin where pin.id=${taskId} and not (${taskRowRepositoryLaunchAllowedSql(sql`pin`)}))`;
+  return sql<boolean>`(select (${taskRowRepositoryLaunchAllowedSql(sql`pin`)}) is not false from tasks pin where pin.id=${taskId}) is not false`;
 }
 
 export type TaskExecutionRepositoryInput = Pick<

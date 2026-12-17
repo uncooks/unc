@@ -1726,7 +1726,9 @@ export interface IntegrationDecisionGroup {
   nextSequence: number;
   drainedThrough: number;
   /** Numbered deliveries removed before the routing frontier reached them. */
-  expiredSequences?: number[];
+  expiredSequences?: (number | [number, number])[];
+  /** A promoted chooser and its replan share the absolute decision expiry. */
+  replacementCutoff?: boolean;
   runtimeThrough: number;
   fallbackThrough: number;
   fallbackRootId: string | null;

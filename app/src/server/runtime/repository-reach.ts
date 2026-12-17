@@ -517,22 +517,21 @@ export function forgeCiHeadCheckedSql(now?: Date | SQL): SQL {
 
 /** Predicate shared by the ordinary hook-cleanup claim and its wake arm. */
 export function ordinaryHookCleanupPredicateSql(): SQL {
-  return sql`(project_hook_cleanups.remote_id IS NULL
+  return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
     AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NULL
     AND project_hook_cleanups.registration_id IS NULL
     AND (SELECT true FROM projects p
       WHERE p.id = project_hook_cleanups.project_id
-        AND (SELECT true FROM accounts a WHERE a.id = p.account_id
-          AND (p.canvas_deletion_started_at IS NOT NULL OR a.deletion_started_at IS NOT NULL)
-          LIMIT 1) IS TRUE
+        AND (SELECT p.canvas_deletion_started_at IS NOT NULL OR a.deletion_started_at IS NOT NULL
+          FROM accounts a WHERE a.id = p.account_id) IS TRUE
       LIMIT 1) IS NOT TRUE)`;
 }
 
 /** Deletion's claim and runtime demand share retry, completion and lease eligibility. */
 export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
   const clock = clockSql(now);
-  return sql`(project_hook_cleanups.remote_id IS NULL
+  return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
     AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NOT NULL
     AND project_hook_cleanups.retry_gave_up_at IS NULL
@@ -540,7 +539,8 @@ export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
     AND (project_hook_cleanups.claim_token IS NULL OR project_hook_cleanups.claim_until < ${clock}))`;
 }
 
-const ordinaryForgeOutbox = sql`${forgeOutboxRowSql()} AND (NOT ${outboundLaneSql(true)} OR (${replyOwnersOpen}))`;
+const replyAllowed = sql`(NOT ${outboundLaneSql(true)} OR (${replyOwnersOpen}))`;
+const ordinaryForgeOutbox = sql`${forgeOutboxRowSql()} AND ${replyAllowed}`;
 
 /**
  * Repository work running now on any account this runtime serves: a leased
@@ -553,6 +553,7 @@ export function runtimeRepositoryInFlightSql(
   runtimeId: string | SQL,
   now?: Date | SQL,
   hooks: "scalar" | "external" = "scalar",
+  effects: "check" | "none-leased" = "check",
 ): SQL {
   const clock = clockSql(now);
   const serves = (account: SQL) =>
@@ -566,12 +567,16 @@ export function runtimeRepositoryInFlightSql(
         AND ${serves(account)})`;
   };
   return sql`(
-    EXISTS (SELECT 1 FROM task_effects WHERE task_effects.state = 'leased'
+    ${
+      effects === "none-leased"
+        ? sql`false`
+        : sql`EXISTS (SELECT 1 FROM task_effects WHERE task_effects.state = 'leased'
       AND task_effects.effect_kind IN (${sql.join(
         REPOSITORY_REACH_EFFECT_KINDS.map((kind) => sql`${kind}`),
         sql`, `,
       )})
-      AND ${serves(accounts.taskEffect)})
+      AND ${serves(accounts.taskEffect)})`
+    }
     OR ${claimed("account_keys", sql`account_keys.account_id`, "reseal_")}
     OR EXISTS (SELECT 1 FROM integration_oauth_tokens WHERE provider = 'mcp' AND refresh_lease_id IS NOT NULL
       AND refresh_runtime_id = ${runtimeId} AND refresh_lease_until > ${clock})
@@ -688,15 +693,15 @@ export function runtimeRepositoryDemandSql(
     OFFSET 0) project_hook_cleanups`;
   const outboxArm = (dispatch: SQL, ...reconcile: SQL[]) => {
     const source = readyRowsSql("integration_outbox", [
-      sql`${ordinaryForgeOutbox} AND integration_outbox.status = 'pending' AND ${dispatch}`,
+      sql`${forgeOutboxRowSql()} AND integration_outbox.status = 'pending' AND ${dispatch}`,
       ...reconcile.map(
-        (range) => sql`${ordinaryForgeOutbox}
+        (range) => sql`${forgeOutboxRowSql()}
         AND integration_outbox.status = 'unconfirmed'
         AND integration_outbox.resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
       ),
     ]);
     return sql`EXISTS (SELECT 1 FROM ${source}
-      WHERE ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("integration_outbox", outboxFirstFailed, "id", now)}`}
+      WHERE ${replyAllowed} AND ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("integration_outbox", outboxFirstFailed, "id", now)}`}
         AND ${serves(accounts.integrationOutbox, taskPin(sql`integration_outbox.task_id`))})`;
   };
   const openDelivery = openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status);
@@ -781,7 +786,12 @@ export function runtimeRepositoryDemandSql(
       hooks === "external"
         ? sql.empty()
         : candidate
-          ? sql`OR ${rowArm("project_hook_reconciles", STANDARD_DUE, accounts.projectHookReconcile, null)}
+          ? sql`OR EXISTS (SELECT FROM ${readyRowsSql(
+              "project_hook_reconciles",
+              dueRowRanges("project_hook_reconciles", STANDARD_DUE, clock),
+            )}
+              JOIN projects reach_hp ON reach_hp.id=project_hook_reconciles.project_id
+              WHERE ${projectHookRestoreSql("candidate")})
             OR ${rowArm("project_hook_cleanups", STANDARD_DUE, accounts.projectHookCleanup, null)}
             OR EXISTS (SELECT 1 FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)})`
           : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}

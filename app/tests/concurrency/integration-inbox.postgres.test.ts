@@ -237,7 +237,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       await tx.execute(migrate);
       const rows = (await snapshot()).rows;
       expect(rows).toMatchObject([
-        { quiet: true, state: { fallbackGeneration: 2, missingFallback: expect.any(String) } },
+        {
+          quiet: true,
+          state: { fallbackGeneration: 2, missingFallback: "a87ff679-a2f3-e71d-9181-a67b7542122c" },
+        },
         {
           quiet: true,
           state: {
@@ -248,7 +251,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         },
         {
           quiet: false,
-          state: { fallbackParent: { generation: 2 }, missingFallback: expect.any(String) },
+          state: {
+            fallbackParent: { generation: 2 },
+            missingFallback: "a87ff679-a2f3-e71d-9181-a67b7542122c",
+          },
         },
         { quiet: true, state: { fallbackThrough: 10 } },
       ]);

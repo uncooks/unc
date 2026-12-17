@@ -1,3 +1,4 @@
+import { preserveDecisionSurvivors } from "@/server/integrations/routing/project-deletion";
 import * as connection from "@/server/runtime/connection";
 import * as delivery from "@/server/engine/delivery";
 import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
@@ -7,7 +8,7 @@ import {
   wireEnvelopeOf,
 } from "../helpers/runtime-command-mocks";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterAll, beforeAll, expect, it, vi } from "vitest";
 import { jsonStringField, type JsonObject } from "@/lib/json-value";
 import {
@@ -2016,6 +2017,88 @@ describePostgres("core DM decision protocol", () => {
           await seed.db.select().from(taskInputMailbox).where(eq(taskInputMailbox.taskId, taskId)),
         ).toHaveLength(0);
         expect(await f.createdTasks()).toHaveLength(1);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it.each(["selected", "awaiting"] as const)(
+    "restores a %s chooser across an anchor and interior cascade without renewing the deadline",
+    async (phase) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, first, second } = await readyGroup(f);
+        const old = await f.token("new");
+        // Preserve the inherited positions of a conversation transferred at 4.
+        await seed.db.update(d).set({ decisionSequence: 5 }).where(eq(d.id, second.id));
+        const before = await row(root.id);
+        if (!before.decisionState) throw new Error("Missing original decision");
+        await seed.db
+          .update(d)
+          .set({
+            decisionSequence: 4,
+            decisionState: {
+              ...before.decisionState,
+              drainedThrough: 3,
+              runtimeThrough: 3,
+              fallbackThrough: 3,
+              nextSequence: 6,
+            },
+          })
+          .where(eq(d.id, first.id));
+        const six = await f.send("Removed interior message");
+        const seven = await f.send("Surviving later message");
+        if (phase === "selected") await selectWithoutActivation(f, root.id, "new");
+        const anchor = await row(root.id);
+        expect(anchor.decisionState?.drainedThrough).toBe(3);
+        expect(anchor.decisionState?.phase).toBe(phase);
+        const removing = [anchor, await row(six.id)];
+        const cascade = async (rollback: boolean) =>
+          left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, removing);
+            if (rollback) throw new Error("abort promotion");
+            await tx.delete(d).where(
+              inArray(
+                d.id,
+                removing.map((row) => row.id),
+              ),
+            );
+          });
+        await expect(cascade(true)).rejects.toThrow("abort promotion");
+        expect((await f.root()).id).toBe(root.id);
+        await cascade(false);
+        const promoted = await f.root();
+        expect(promoted.id).toBe(second.id);
+        expect(promoted.decisionState).toMatchObject({
+          phase: "failed",
+          drainedThrough: 4,
+          expiredSequences: [6],
+          replacementCutoff: true,
+        });
+        await left.end();
+        left = await env.session("replan-after-removal");
+        f.restartIngress();
+        await processDecisionGroup(left.db, promoted.id);
+        expect((await f.root()).decisionState?.phase).toBe("awaiting");
+        const control = await f.token("new");
+        expect(control).not.toBe(old);
+        await f.press(left.db, old);
+        expect((await f.root()).decisionState?.phase).toBe("awaiting");
+        const joined = await f.send("A timely join cannot extend this chooser");
+        expect((await row(joined.id)).decisionExpiresAt).toEqual(anchor.decisionExpiresAt);
+        expect((await f.root()).decisionExpiresAt).toEqual(anchor.decisionExpiresAt);
+        await f.press(left.db, control);
+        for (let pass = 0; pass < 3; pass++) {
+          await f.outboxPass();
+          await processDecisionGroup(left.db, promoted.id);
+        }
+        const sent = await row(second.id);
+        expect(sent.decision).toBe("created");
+        expect(sent.decisionState?.drainedThrough).toBe(8);
+        expect((await row(seven.id)).taskId).toBe(sent.taskId);
+        expect((await row(joined.id)).taskId).toBe(sent.taskId);
       } finally {
         f.dispose();
       }

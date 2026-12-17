@@ -1,11 +1,18 @@
+import { dbNow } from "@/server/db/sql-clock";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray, lt } from "drizzle-orm";
 import { integrationInboxDeliveries, tasks, agents, pendingAgentInputs } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { decisionMembersWhere, contiguousDecisionFrontier } from "./decision-group-state";
+import {
+  decisionProgress,
+  liveDecisionMembers,
+  decisionMembersWhere,
+  contiguousDecisionFrontier,
+} from "./decision-group-state";
 
 type OrderedInput = Pick<
   typeof pendingAgentInputs.$inferSelect,
@@ -73,6 +80,22 @@ export async function decisionRuntimeInputReady(
     .where(eq(integrationInboxDeliveries.id, delivery.decisionGroupId ?? delivery.id));
   if (!root?.decisionState) return false;
   const sequence = delivery.decisionSequence;
+  if (root.decisionState.phase === "failed") {
+    if (root.decisionGeneration !== delivery.decisionGeneration) return false;
+    const [reopened] = await db
+      .select({ id: integrationInboxDeliveries.id })
+      .from(integrationInboxDeliveries)
+      .where(
+        and(
+          liveDecisionMembers(root.id),
+          lt(integrationInboxDeliveries.decisionSequence, sequence),
+        ),
+      )
+      .limit(1);
+    if (reopened) return false;
+    const progress = await decisionProgress(db, root, root.decisionState, "runtime", sequence);
+    return progress.through >= sequence - 1;
+  }
   const earlier = await db
     .select()
     .from(integrationInboxDeliveries)
@@ -102,10 +125,18 @@ export async function settleDecisionRuntimeInput(tx: Tx, row: OrderedInput): Pro
   if (!delivery) return;
   await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, row.taskId)).for(TASK_ROW_LOCK);
   const rootId = delivery.decisionGroupId ?? delivery.id;
+  const [snapshot] = await tx
+    .select({ state: integrationInboxDeliveries.decisionState })
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.id, rootId));
   const members = await tx
     .select()
     .from(integrationInboxDeliveries)
-    .where(decisionMembersWhere(rootId))
+    .where(
+      snapshot?.state?.phase === "failed"
+        ? inArray(integrationInboxDeliveries.id, [rootId, delivery.id])
+        : decisionMembersWhere(rootId),
+    )
     .orderBy(asc(integrationInboxDeliveries.id))
     .for("update");
   const root = members.find((member) => member.id === rootId);
@@ -120,18 +151,28 @@ export async function settleDecisionRuntimeInput(tx: Tx, row: OrderedInput): Pro
         eq(integrationInboxDeliveries.taskId, row.taskId),
       ),
     );
-  const through = contiguousDecisionFrontier(
-    members.map((member) =>
-      member.id === delivery.id ? { ...member, decisionRuntimeSettledAt: now } : member,
-    ),
-    root.decisionState.runtimeThrough,
-    "runtime",
-    root.decisionState.drainedThrough,
-  );
+  const progress =
+    root.decisionState.phase === "failed"
+      ? await decisionProgress(tx, root, root.decisionState, "runtime")
+      : null;
+  const through =
+    progress?.through ??
+    contiguousDecisionFrontier(
+      members.map((member) =>
+        member.id === delivery.id ? { ...member, decisionRuntimeSettledAt: now } : member,
+      ),
+      root.decisionState.runtimeThrough,
+      "runtime",
+      root.decisionState.drainedThrough,
+    );
   await tx
     .update(integrationInboxDeliveries)
-    .set({ decisionState: { ...root.decisionState, runtimeThrough: through } })
+    .set({
+      decisionState: { ...root.decisionState, runtimeThrough: through },
+      ...(progress?.more ? { decisionDueAt: dbNow() } : {}),
+    })
     .where(eq(integrationInboxDeliveries.id, rootId));
+  if (root.decisionState.phase === "failed") wakeDueWorkJobs(["integration-decision-group"]);
 }
 
 /** Only an ACK for the current durable claim/incarnation releases a successor. */
@@ -198,10 +239,18 @@ export async function resetDecisionRuntimeInput(tx: Tx, row: OrderedInput): Prom
   const delivery = await sourceDelivery(tx, row);
   if (!delivery?.decisionSequence) return;
   const rootId = delivery.decisionGroupId ?? delivery.id;
+  const [snapshot] = await tx
+    .select({ state: integrationInboxDeliveries.decisionState })
+    .from(integrationInboxDeliveries)
+    .where(eq(integrationInboxDeliveries.id, rootId));
   const members = await tx
     .select()
     .from(integrationInboxDeliveries)
-    .where(decisionMembersWhere(rootId))
+    .where(
+      snapshot?.state?.phase === "failed"
+        ? inArray(integrationInboxDeliveries.id, [rootId, delivery.id])
+        : decisionMembersWhere(rootId),
+    )
     .orderBy(asc(integrationInboxDeliveries.id))
     .for("update");
   const root = members.find((member) => member.id === rootId);
@@ -213,12 +262,14 @@ export async function resetDecisionRuntimeInput(tx: Tx, row: OrderedInput): Prom
   await tx
     .update(integrationInboxDeliveries)
     .set({
+      ...(root.decisionState.phase === "failed" ? { decisionDueAt: dbNow() } : {}),
       decisionState: {
         ...root.decisionState,
         runtimeThrough: Math.min(root.decisionState.runtimeThrough, delivery.decisionSequence - 1),
       },
     })
     .where(eq(integrationInboxDeliveries.id, rootId));
+  if (root.decisionState.phase === "failed") wakeDueWorkJobs(["integration-decision-group"]);
 }
 
 /** A terminal, never-started owner has no initial assignment that can reach a runtime. */

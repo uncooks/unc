@@ -221,7 +221,7 @@ const externalKind = sql`task_effects.effect_kind IN (${sql.join(
   sql`, `,
 )}) AND NOT ${pinnedArchiveEffectSql(sql`task_effects.effect_kind`, sql`task_effects.payload`)}`;
 /** Claims and demand exclude retained links; fresh causes are authoritative only at pre-I/O admission. */
-const pinnedTransport = sql`task_effects.effect_kind IN ('result_publish','pr_close','result_member_merge','repository_lineage_probe','provider_merge_reconcile') AND EXISTS (SELECT 1 FROM tasks pinned_owner WHERE pinned_owner.id=task_effects.task_id AND pinned_owner.remote_id IS NOT NULL)`;
+const pinnedTransport = sql`task_effects.effect_kind IN ('result_publish','pr_close','result_member_merge','repository_lineage_probe','provider_merge_reconcile') AND (SELECT remote_id IS NOT NULL FROM tasks pinned_owner WHERE pinned_owner.id=task_effects.task_id) IS TRUE`;
 
 export function externalEffectSuppressedSql(): SQL<boolean> {
   return sql<boolean>`CASE WHEN ${pinnedTransport} THEN false WHEN ${externalKind} THEN (
