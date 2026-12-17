@@ -57,7 +57,9 @@ export async function exerciseMailboxRecovery(
   const fresh = await env.session("restarted mailbox");
   const locked = (sql: string) => /from "integration_inbox_deliveries"[\s\S]*for update/i.test(sql);
   const page = (sql: string) =>
-    /from "task_input_mailbox" where .*?"retry_gave_up_at" is not null.*?order by/is.test(sql);
+    /from "task_input_mailbox" where [\s\S]*?"retry_gave_up_at" is not null[\s\S]*?order by/i.test(
+      sql,
+    );
   const recorder = instrumentPostgresPool(fresh.db.$client, {
     captureParameters: (sql) => locked(sql) || page(sql),
   });

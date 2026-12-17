@@ -864,7 +864,10 @@ async function drainClaim(
 
 // Page before checking ownership so a sparse lane never walks the other lane's backlog.
 const mailboxPageSize = 32;
-type MailboxCursor = { sequence: number; id: string };
+interface MailboxCursor {
+  sequence: number;
+  id: string;
+}
 const mailboxCursors = {
   scalar: new WeakMap<AppDb, MailboxCursor>(),
   "staged-forge": new WeakMap<AppDb, MailboxCursor>(),
