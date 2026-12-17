@@ -115,7 +115,7 @@ export function bindClaim(current: NonNullable<Attempt["current"]>) {
 }
 
 // Never wrap provider I/O or publication. Each attempt starts after rollback
-// and revalidates the live lease; the DB clock, not the request budget, ends it.
+// and revalidates the live lease. The database clock determines lease expiry.
 export async function settleResponse<T>(db: AppDb, run: (tx: Tx) => Promise<T>) {
   const item = recovery.getStore();
   if (!item?.current) return db.transaction(run);

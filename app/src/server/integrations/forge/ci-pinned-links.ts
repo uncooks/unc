@@ -47,7 +47,7 @@ export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) 
       if (!sample) return null;
       await lockRemoteCoverage(child, sample.accountId, { nonWaiting: true });
       // Coverage holds the account. A disappearing project invalidates the
-      // candidate set, not the witnesses on its surviving siblings.
+      // candidate set. Witnesses on surviving sibling projects remain valid.
       const { owners, liveWitness } = await lockedCiOwners(child, sample, "retain").catch(
         (error: Error) => {
           if (retired(error)) throw new RowLockBusyError("CI participants changed");

@@ -440,7 +440,7 @@ async function complete(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
   await lockRemoteCoverage(tx, row.accountId);
   if (await releaseCoveredRead(tx, claim, outcome)) return;
   // Successful operations can clear an external episode even on a retry-preserving
-  // outcome. Discard all accounting, not an already committed inventory or verdict.
+  // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
   try {
     await lockCiReadParticipants(tx, reader, fence);
   } catch (error) {
