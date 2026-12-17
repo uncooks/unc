@@ -1903,8 +1903,7 @@ describePostgres("product SQL budgets", () => {
           settled,
         }),
     });
-    // The physical socket write must fall inside the exact owner's lock
-    // transaction, not just follow a successful preflight on that session.
+    // The frame must land inside the exact owner's socket authority transaction.
     const stops = h
       .runFrames(measured)
       .filter((frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal");

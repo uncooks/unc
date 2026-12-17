@@ -664,7 +664,7 @@ async function seedInboxBacklog(
   );
 }
 
-/** Exercise publication reads with independent live owners, not empty-table estimates. */
+/** Exercise publication reads with independent live owners. */
 async function seedPublicationBacklog(
   client: Client,
   fixture: Awaited<ReturnType<typeof scaffoldTask>>,

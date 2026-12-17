@@ -2587,6 +2587,105 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  it("settles a pre-upgrade rearm and parks the incomplete ancestor behind its proven prefix", async () => {
+    const f = await fixture(true, { preStart: true });
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, taskId } = await selectedExisting(f);
+      const parent = await row(first.id);
+      const state = parent.decisionState;
+      if (!state) throw new Error("Missing activated group");
+      const missing = randomUUID();
+      const due = new Date(Date.now() - 10_000);
+      await seed.db.transaction(async (tx) => {
+        await tx
+          .update(taskInputMailbox)
+          .set({ drainedAt: new Date(), dueAt: null })
+          .where(eq(taskInputMailbox.deliveryId, first.id));
+        const failed = {
+          ...state,
+          phase: "failed" as const,
+          nextSequence: 12,
+          drainedThrough: 1,
+          runtimeThrough: 1,
+          fallbackThrough: 1,
+        };
+        await tx
+          .update(d)
+          .set({
+            decisionState: { ...failed, fallbackRootId: second.id },
+            decisionDueAt: due,
+          })
+          .where(eq(d.id, first.id));
+        await tx
+          .update(d)
+          .set({
+            decisionGroupId: null,
+            decisionGeneration: parent.decisionGeneration + 1,
+            decisionState: {
+              ...failed,
+              drainedThrough: 2,
+              fallbackThrough: 10,
+              fallbackRootId: missing,
+            },
+            decisionDueAt: due,
+          })
+          .where(eq(d.id, second.id));
+      });
+      const { rearmIntegrationInputsOnTerminal } =
+        await import("@/server/integrations/routing/claim-lifecycle");
+      await left.db.transaction(async (tx) => {
+        await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+        await rearmIntegrationInputsOnTerminal(tx, taskId);
+      });
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      await left.db.execute(pairLegacyFallbacks);
+      await left.db.execute(pairLegacyFallbacks);
+      await left.end();
+      left = await env.session("legacy-rearm");
+      f.restartIngress();
+      const parked = {
+        decisionDueAt: null,
+        decisionState: {
+          fallbackRootId: second.id,
+          fallbackGeneration: parent.decisionGeneration + 1,
+          missingFallback: missing,
+          fallbackThrough: 10,
+        },
+      };
+      expect(await row(second.id)).toMatchObject({
+        decisionDueAt: due,
+        status: "pending",
+        taskId,
+        decisionState: { fallbackParent: { id: first.id }, missingFallback: missing },
+      });
+      const poll = async () =>
+        (
+          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 5000),
+          })
+        )
+          .map((r) => r.id)
+          .filter((id) => id === first.id || id === second.id);
+      expect(await row(first.id)).toMatchObject(parked);
+      expect(await poll()).toEqual([second.id]);
+      expect((await row(second.id)).inputRearmedAt).not.toBeNull();
+      await processIntegrationDelivery(left.db, second.id);
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "followup",
+        inputRearmedAt: null,
+        taskId,
+      });
+      expect(await poll()).toEqual([second.id]);
+      expect(await row(first.id)).toMatchObject(parked);
+      expect((await row(second.id)).decisionDueAt).toBeNull();
+      expect(await poll()).toEqual([]);
+    } finally {
+      f.dispose();
+    }
+  });
+
   it("keeps a fresh chooser reserved while exhausting the oldest of two legacy rearms", async () => {
     const f = await fixture(true, { preStart: true });
     const d = integrationInboxDeliveries;

@@ -30,7 +30,9 @@ WITH RECURSIVE roots AS MATERIALIZED (
   WHERE i.proven < p.boundary - 1 AND NOT EXISTS (
     SELECT FROM integration_inbox_deliveries d
     WHERE coalesce(d.decision_group_id, d.id) = i.id
-      AND d.decision_sequence IS NOT NULL AND d.status <> 'settled'
+      -- Rearms inside the proven prefix retain their own delivery demand.
+      AND d.decision_sequence > greatest(p.proven, i.proven)
+      AND d.decision_sequence < p.boundary AND d.status <> 'settled'
   )
 ), changes AS (
   SELECT r.id,

@@ -38,7 +38,7 @@ export function exhaustionDeadline() {
  * Doubling the restart prefix spends less than another prefix on revisits.
  * Thus sustained earlier arrivals must stay below 8 mailbox, 4 decision or
  * 50/6 delivery identities per completed poll (discount partial visits).
- * Overload can delay unseen keys; the database, not this cache, owns retries.
+ * Overload can delay unseen keys. PostgreSQL owns durable retries.
  */
 export async function sweepExhaustion(
   db: AppDb,
