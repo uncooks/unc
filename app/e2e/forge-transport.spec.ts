@@ -944,15 +944,30 @@ test.describe("Forge signed running-app journeys", () => {
             await expect
               .poll(async () => {
                 await forge.route();
-                return (await forge.inspect()).ci[0]?.generation;
+                return (await forge.inspect()).ci[0];
               })
-              .toBe(1);
-            await expect
-              .poll(async () => {
-                await forge.route();
-                return (await forge.inspect()).tasks;
-              })
-              .toHaveLength(lateBranch ? 0 : 1);
+              .toMatchObject({ generation: 1, inventoryStatus: "failed", dueAt: null });
+            if (!lateBranch)
+              await expect
+                .poll(async () => {
+                  await forge.route();
+                  return (await forge.inspect()).tasks;
+                })
+                .toHaveLength(1);
+
+            const initial = await forge.inspect();
+            const head = initial.ci[0];
+            if (!head) throw new Error("Missing settled CI head");
+            const notices = (state: typeof initial) =>
+              state.inbox.filter((row) => row.eventType === `${provider}.ci`);
+            if (lateBranch) {
+              expect(head.observedBranches).toEqual([]);
+              expect(head.coveredDemandRevision).toBe(head.demandRevision);
+              expect(initial.tasks).toHaveLength(0);
+              expect(notices(initial)).toMatchObject([
+                { payload: { branch: null, outcome: "failed" } },
+              ]);
+            }
             const companion = forge.pipeline({
               kind: "workflow_run",
               conclusion: "failure",
@@ -963,6 +978,47 @@ test.describe("Forge signed running-app journeys", () => {
             await forge.route();
             expect((await forge.deliver(companionEvent, companion)).status).toBe(200);
             await forge.route();
+            if (lateBranch) {
+              await expect
+                .poll(async () => {
+                  await forge.route();
+                  const current = (await forge.inspect()).ci.find((row) => row.id === head.id);
+                  return (
+                    current && {
+                      observedBranches: current.observedBranches,
+                      advanced: current.demandRevision > head.demandRevision,
+                      covered: current.coveredDemandRevision === current.demandRevision,
+                      inventoryStatus: current.inventoryStatus,
+                      dueAt: current.dueAt,
+                      retryLastError: current.retryLastError,
+                    }
+                  );
+                })
+                .toEqual({
+                  observedBranches: ["main"],
+                  advanced: true,
+                  covered: true,
+                  inventoryStatus: "failed",
+                  dueAt: null,
+                  retryLastError: null,
+                });
+              const unchanged = await forge.inspect();
+              expect(unchanged.ci).toMatchObject([{ id: head.id, generation: 1 }]);
+              expect(notices(unchanged).map(({ id }) => id)).toEqual(
+                notices(initial).map(({ id }) => id),
+              );
+              expect(unchanged.tasks).toHaveLength(0);
+
+              // Only a new failed attempt, not the new branch evidence, can announce again.
+              checks(forge, "failure", 2);
+              const retry = forge.pipeline({
+                kind: "workflow_run",
+                id: 202,
+                conclusion: "failure",
+                branch: "main",
+              });
+              expect((await forge.deliver(companionEvent, retry)).status).toBe(200);
+            }
           }
           if (conflict) {
             const other = forge.pipeline({
