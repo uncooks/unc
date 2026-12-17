@@ -116,6 +116,9 @@ export function repositorySetup(
       return {
         legacy,
         cardChangeSeq,
+        // Other and Collab can share a null pair. Go needs the identity of
+        // this exact card, not a separately refreshed task metadata slice.
+        identity: { kind: task.kind, deliveryCode: task.deliveryCode, workflowId: task.workflowId },
         ...pair,
         local: localBase(task),
         fixed: phase !== "setup" || (await repositoryFixed(tx, task)),

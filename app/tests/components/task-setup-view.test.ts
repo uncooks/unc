@@ -538,7 +538,12 @@ const anotherRemote = {
   problem: null,
   webUrl: "https://github.com/org/another",
 };
+function taskIdentity() {
+  const { kind, deliveryCode, workflowId } = task;
+  return { kind, deliveryCode, workflowId };
+}
 const legacySetup: RepositorySetup = {
+  identity: taskIdentity(),
   legacy: true,
   cardChangeSeq: 1,
   remoteId: null,
@@ -549,6 +554,7 @@ const legacySetup: RepositorySetup = {
   baseProvision: null,
 };
 const convertedSetup: RepositorySetup = {
+  identity: { ...taskIdentity(), deliveryCode: "required" },
   legacy: false,
   cardChangeSeq: 5,
   remoteId: originRemote.id,
@@ -1876,8 +1882,8 @@ describe("repository pair in a project with remotes", () => {
   }
 
   function serveRepository(setup: RepositorySetup) {
-    repo.server = setup;
-    repo.cached = setup;
+    repo.server = { ...setup, identity: taskIdentity() };
+    repo.cached = repo.server;
     confirmSetupNow();
     const legacyUpdate = fakes.update.getMockImplementation();
     fakes.update.mockImplementation(
@@ -1941,6 +1947,7 @@ describe("repository pair in a project with remotes", () => {
           };
         }
         applyKindWrite(input);
+        repo.server = { ...repo.server, identity: taskIdentity() };
         return Promise.resolve();
       },
     );
@@ -2276,6 +2283,41 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.message()).toBeNull();
     expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "release/next" });
   });
+
+  it.each([true, false])(
+    "checks the Type returned by Go's setup read even for a null pair (competing Collab: %s)",
+    async (competing) => {
+      task = { ...task, deliveryCode: "not_required", baseBranch: null };
+      serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
+      const ui = pairUi();
+      await ui.settle();
+      const release = Promise.withResolvers<void>();
+      fakes.fetchSetup.mockImplementationOnce(async () => {
+        await release.promise;
+        return serveSetup();
+      });
+      ui.go();
+      await ui.advance();
+      expect(fakes.fetchSetup).toHaveBeenCalledOnce();
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      // Another tab advances the card before the read, without a metadata update here.
+      repo.server = {
+        ...repo.server,
+        cardChangeSeq: 6,
+        identity: competing
+          ? { ...taskIdentity(), kind: "collab", workflowId: "C" }
+          : taskIdentity(),
+      };
+      release.resolve();
+      await ui.settle();
+      if (competing) {
+        expect(fakes.enqueue).not.toHaveBeenCalled();
+        expect(fakes.errorToast).toHaveBeenCalledWith(
+          "Task type or workflow changed; reload and retry.",
+        );
+      } else expectStart(basic);
+    },
+  );
 
   it("pins the Type preview even if Make Default overlaps its refresh", async () => {
     task = { ...task, deliveryCode: "not_required", baseBranch: null };

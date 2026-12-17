@@ -220,8 +220,13 @@ type RepositoryGate =
   | "stop"
   | { expectedCardChangeSeq: number; admit: () => boolean };
 
-/** One Go press: how often its branch check was read again for an outdated answer. */
+function sameIdentity(a: RepositorySetup["identity"], b: RepositorySetup["identity"]) {
+  return a.workflowId === b.workflowId && a.kind === b.kind && a.deliveryCode === b.deliveryCode;
+}
+
+/** Keep the displayed identity across restarts of the same Go press. */
 interface StartAttempt {
+  identity: RepositorySetup["identity"];
   rereads: number;
 }
 
@@ -1461,8 +1466,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       intent: 0,
     },
     queue: configQueue,
-    equals: (a, b) =>
-      a.workflowId === b.workflowId && a.kind === b.kind && a.deliveryCode === b.deliveryCode,
+    equals: sameIdentity,
     ...settings.meta(() => {
       const meta = settings.readMeta();
       return meta
@@ -2900,11 +2904,18 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         !repository.cardAhead(expectedCardChangeSeq) &&
         repository.readCached()?.cardChangeSeq === expectedCardChangeSeq,
     };
+    if (
+      !sameIdentity(attempt.identity, setup.identity) ||
+      !sameIdentity(identityCtl.getAcknowledged(), setup.identity)
+    ) {
+      toast.error("Task type or workflow changed; reload and retry.");
+      return "stop";
+    }
     if (converted && !samePair(acknowledgedPair(converted), savedRepositoryPair(setup))) {
       toast.error(REPOSITORY_CHANGED);
       return "stop";
     }
-    if (setup.local || identityCtl.getAcknowledged().deliveryCode !== "required") return verified;
+    if (setup.local || setup.identity.deliveryCode !== "required") return verified;
     const layout = repositoryRowLayout(setup);
     if (layout === "none") return verified;
     if (layout === "unavailable") {
@@ -3112,7 +3123,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const failureRevision = () => configQueue.failureRevision() + textWriter.failureRevision();
     const mounted = () => barrier.current !== null;
     const initialFailures = failureRevision();
-    const attempt: StartAttempt = { rereads: 0 };
+    const attempt: StartAttempt = { identity: identityCtl.value, rereads: 0 };
     try {
       for (;;) {
         const generation = configGeneration.current();

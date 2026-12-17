@@ -989,6 +989,7 @@ describe("task repository editor", () => {
       });
       const scratch = await read();
       expect(scratch.remoteId).toBeNull();
+      expect(scratch.identity).toMatchObject({ kind: "regular", deliveryCode: "not_required" });
       expect(await files({ ...preview, expectedCardChangeSeq: scratch.cardChangeSeq })).toEqual([
         { path: "two/main/readme.md", type: "blob" },
       ]);
@@ -1000,6 +1001,7 @@ describe("task repository editor", () => {
       });
       const pinned = await read();
       expect(pinned.remoteId).toBe(b.id);
+      expect(pinned.identity).toMatchObject({ kind: "regular", deliveryCode: "required" });
       await db.transaction((tx) => retireProjectRemote(tx, b, "retiring"));
       expect((await read()).remotes).toEqual(initial.remotes);
       await expect(
