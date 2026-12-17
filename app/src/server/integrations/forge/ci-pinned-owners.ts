@@ -290,6 +290,63 @@ export function pinnedMrs(owners: PinnedOwner[]) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
+// A push displaces branch-artifact fallback even when its head or epoch
+// no longer matches. Rank within the pinned repository before testing SHA.
+function branchAtHeadSql(sha: string) {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM agents ag
+    JOIN project_git_remotes r ON r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+    LEFT JOIN LATERAL (
+      SELECT p.head_sha,p.coordinator_agent_id,p.code_target_epoch,p.id
+      FROM git_push_requests p
+      WHERE p.task_id=ag.task_id AND p.project_id=r.project_id AND p.branch=ag.branch_name
+        AND p.state='succeeded' AND p.git_provider=r.git_provider AND p.forge_repo_id=r.forge_repo_id
+        AND lower(substring(p.repo_url from '^https?://[^/]+'))=lower(substring(r.repo_url from '^https?://[^/]+'))
+      ORDER BY p.created_at DESC,p.id DESC LIMIT 1
+    ) latest ON true
+    WHERE ag.task_id=${tasks.id} AND ag.wire_name='coordinator'
+      AND (${tasks.codeTarget} IS NULL OR ${tasks.codeTarget}->>'branch'=ag.branch_name)
+      AND CASE WHEN latest.id IS NOT NULL THEN
+        latest.coordinator_agent_id=ag.id AND lower(latest.head_sha)=${sha}
+        AND (latest.code_target_epoch IS NULL OR latest.code_target_epoch=${tasks.codeTargetEpoch})
+      ELSE (
+        SELECT lower(a.ref_data->>'sha') FROM artifacts a
+        WHERE a.task_id=ag.task_id AND a.agent_id=ag.id AND a.project_id=r.project_id
+          AND a.type='branch-pushed' AND a.ref_data->>'branch'=ag.branch_name
+          AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
+          AND a.ref_data#>>'{repository,provider}'=r.git_provider::text
+          AND a.ref_data#>>'{repository,host}'=split_part(r.origin,'://',2)
+        ORDER BY a.seq DESC NULLS LAST,a.created_at DESC,a.id DESC LIMIT 1
+      )=${sha} END
+  )`;
+}
+
+function headCandidateSql(head: Head, retention: boolean) {
+  const sha = head.headSha;
+  const participant = inArray(tasks.projectId, head.projectIds);
+  const pr = sql`EXISTS (
+    SELECT 1 FROM project_git_remotes r JOIN artifacts a ON a.task_id=${tasks.id}
+    WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+      AND r.account_id=${head.accountId} AND r.state='attached'
+      AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
+      AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
+      AND a.ref_data#>>'{repository,provider}'=r.git_provider::text
+      AND a.ref_data#>>'{repository,host}'=${head.host}
+      AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
+  // A submitted snapshot can still own its immutable push after the branch advances.
+  const attempt = sql`EXISTS (SELECT 1 FROM task_results tr WHERE tr.task_id=${tasks.id}
+    AND ${liveCiAttemptSql(
+      {
+        attemptId: sql`tr.current_attempt_id`,
+        taskId: sql`tr.task_id`,
+        projectId: sql`tr.project_id`,
+      },
+      sql`${sha}`,
+    )})`;
+  return sql`((${retention ? sql`true` : participant} AND ${pr})
+    OR (${participant} AND (${attempt} OR ${branchAtHeadSql(sha)})))`;
+}
+
 /** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
@@ -320,28 +377,7 @@ export async function lockedCiOwners(
       and(
         eq(projects.accountId, scope.accountId),
         sql`${projects.canvasDeletionStartedAt} is null`,
-        "taskId" in scope
-          ? eq(tasks.id, scope.taskId)
-          : and(
-              retention
-                ? sql`(${inArray(tasks.projectId, scope.projectIds)} OR EXISTS (
-                  SELECT 1 FROM project_git_remotes r JOIN artifacts a ON a.task_id=${tasks.id}
-                  WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
-                    AND r.account_id=${scope.accountId} AND r.state='attached'
-                    AND r.git_provider=${scope.provider} AND r.forge_repo_id=${scope.forgeRepoId}
-                    AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
-                    AND a.ref_data#>>'{repository,provider}'=r.git_provider::text
-                    AND a.ref_data#>>'{repository,host}'=${scope.host}
-                    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha}))`
-                : inArray(tasks.projectId, scope.projectIds),
-              sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
-      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha}
-        AND ${liveCiAttemptSql(
-          { attemptId: sql`rp.attempt_id`, taskId: sql`rp.task_id`, projectId: sql`rp.project_id` },
-          sql`${sha}`,
-        )})
-      OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
-            ),
+        "taskId" in scope ? eq(tasks.id, scope.taskId) : headCandidateSql(scope, retention),
       ),
     )
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
@@ -465,13 +501,18 @@ export async function lockedCiOwners(
         .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
     ).filter((p) => new URL(p.repoUrl).origin === new URL(pin.repoUrl).origin);
     const agentQuery = tx
-      .select({ id: agents.id, branch: agents.branchName })
+      .select({ id: agents.id, branch: agents.branchName, current: branchAtHeadSql(sha) })
       .from(agents)
+      .innerJoin(tasks, eq(tasks.id, agents.taskId))
       .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")));
-    const [agent] = await (display ? agentQuery : agentQuery.for("share", { noWait: true }));
+    const [agent] = await (display
+      ? agentQuery
+      : agentQuery.for("share", { of: agents, noWait: true }));
     const latest = pushes.find((p) => p.branch === agent?.branch);
     const branch =
-      matches && agent && (!target || target.branch === agent.branch) ? agent.branch : null;
+      matches && agent?.current && (!target || target.branch === agent.branch)
+        ? agent.branch
+        : null;
     const pushId =
       branch &&
       latest &&

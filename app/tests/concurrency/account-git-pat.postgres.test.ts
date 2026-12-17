@@ -6889,36 +6889,59 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it("pinned Retry ignores an obsolete designation under a held sibling task", async () => {
-    const { f, api, cause, links } = await blockedFixture();
-    const peer = await pinnedFixture("github", { otherToken: true, skipDemand: true });
-    await peer.db.delete(artifacts).where(eq(artifacts.id, peer.sibling));
-    const { publication } = await peer.attempt();
-    const id = await armFixtureRequest(peer);
-    const [request] = await writer.query<{ designation: string }>(
-      "select payload->>'designationId' as designation from integration_inbox where id=(select inbox_id from integration_inbox_deliveries where id=$1)",
-      [id],
-    );
-    expect(request?.designation).toBe(publication.id);
-    expect((await f.read()).projectIds).toContain(peer.projectId);
-    await writer.query("update task_results set current_attempt_id=null where task_id=$1", [
-      peer.taskId,
-    ]);
-    await peer.db
-      .update(artifacts)
-      .set({ refData: { ...peer.data, headSha: later } })
-      .where(eq(artifacts.id, peer.artifactId));
-    expect((await f.read()).dueAt).toBeNull();
-    await holder.query("begin");
-    try {
-      await holder.query("select id from tasks where id=$1 for update", [peer.taskId]);
-      await api.retry({ causeId: cause.id });
-      expect(await links()).toHaveLength(0);
-      expect((await f.read()).dueAt).not.toBeNull();
-    } finally {
-      await holder.query("rollback");
-    }
-  });
+  it.each(["designation", "push", "branch artifact"])(
+    "pinned Retry and claim ignore an obsolete %s under a held sibling task",
+    async (mode) => {
+      const { f, api, cause, links } = await blockedFixture();
+      const peer = await pinnedFixture("github", { otherToken: true, skipDemand: true });
+      const branchArtifact = (head: string, seq: number) =>
+        peer.db.insert(artifacts).values({
+          id: randomUUID(),
+          taskId: peer.taskId,
+          projectId: peer.projectId,
+          agentId: peer.coordinatorId,
+          type: "branch-pushed",
+          seq,
+          refData: { branch: "b1", sha: head, repository: peer.data.repository },
+        });
+      if (mode === "push") await peer.push(sha);
+      if (mode !== "designation") await branchArtifact(sha, 3);
+      const { publication } = await peer.attempt();
+      const id = await armFixtureRequest(peer);
+      const [request] = await writer.query<{ designation: string }>(
+        "select payload->>'designationId' as designation from integration_inbox where id=(select inbox_id from integration_inbox_deliveries where id=$1)",
+        [id],
+      );
+      expect(request?.designation).toBe(publication.id);
+      expect((await f.read()).projectIds).toContain(peer.projectId);
+      await writer.query("update task_results set current_attempt_id=null where task_id=$1", [
+        peer.taskId,
+      ]);
+      if (mode === "push") await peer.push(later);
+      if (mode === "branch artifact") await branchArtifact(later, 4);
+      await peer.db
+        .update(artifacts)
+        .set({ refData: { ...peer.data, headSha: later } })
+        .where(eq(artifacts.id, peer.artifactId));
+      const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
+      expect(await peer.db.transaction((tx) => lockedCiTask(tx, peer.taskId, sha))).toBeNull();
+      const advanced = await peer.db.transaction((tx) => lockedCiTask(tx, peer.taskId, later));
+      if (mode === "push") expect(advanced?.pushBranch).toBe("b1");
+      if (mode === "branch artifact") expect(advanced?.branches).toHaveLength(1);
+      expect((await f.read()).dueAt).toBeNull();
+      await holder.query("begin");
+      try {
+        await holder.query("select id from tasks where id=$1 for update", [peer.taskId]);
+        await api.retry({ causeId: cause.id });
+        expect(await links()).toHaveLength(0);
+        expect((await f.read()).dueAt).not.toBeNull();
+        const claim = await f.claim();
+        expect(claim.owners.map((o) => o.taskId)).toEqual([f.taskId]);
+      } finally {
+        await holder.query("rollback");
+      }
+    },
+  );
 
   it.each(["busy", "missing", "advanced", "retried", "relinked"] as const)(
     "pinned Retry through registered expiry (%s)",
@@ -7819,6 +7842,7 @@ describePostgres("account Git PAT authority races", () => {
       db,
       job,
       taskId,
+      coordinatorId: task.coordinator.id,
       projectId,
       remoteId: b.id,
       id,
