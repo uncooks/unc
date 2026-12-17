@@ -3150,6 +3150,54 @@ describePostgres("remote webhook transport", () => {
           const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
             browserContext(),
           );
+          const { cleanup } = await import("@/server/git/remote-lifecycle");
+          const c = must(sibling, "editor hook");
+          const [installed] = await first.db
+            .select()
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.id, "rc"));
+          await first.db.transaction((tx) =>
+            cleanup.recordTarget(tx, {
+              target: c.target,
+              hookId: "1",
+              callback: { route: "remote", url: c.url },
+              installedGeneration: generation,
+              credentialWitness: must(installed?.webhookCredentialWitness, "registrar"),
+            }),
+          );
+          await first.query(
+            "update project_hook_cleanups set claim_token=$1,claim_until=to_timestamp(1),provider_dispatch_started_at=to_timestamp(1),provider_dispatch_lease_until=to_timestamp(2) where remote_id='rc'",
+            [randomUUID()],
+          );
+          const busy = await env.session("downstream");
+          await busy.query("begin");
+          try {
+            if (waiting)
+              await busy.query(
+                "select pg_advisory_xact_lock(hashtextextended($1::text,$2::bigint))",
+                [task.id, 0x43414e56],
+              );
+            else await busy.query("select id from tasks where id=$1 for no key update", [task.id]);
+            expect(await caller.deleteForAccount({ accountId, id: "c" })).toMatchObject({
+              status: "deleting",
+            });
+            expect(
+              await env.readCommitted(
+                "select manual_block from project_hook_cleanups where remote_id='rc' and deletion_request_id='c'",
+              ),
+            ).toMatchObject([{ manual_block: { generation: expect.any(String) as string } }]);
+            if (waiting)
+              expect(
+                (await first.db.select().from(tasks).where(eq(tasks.id, task.id)))[0]
+                  ?.autoStartRequestedAt,
+              ).not.toBeNull();
+            else expect(await first.db.$count(pendingAgentInputs)).toBe(1);
+          } finally {
+            await busy.query("rollback");
+          }
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
           expect(await caller.deleteForAccount({ accountId, id: "c" })).toMatchObject({
             status: "deleting",
           });
@@ -3382,8 +3430,21 @@ describePostgres("remote webhook transport", () => {
                 "update integration_outbox set provider_checkpoint=jsonb_set(provider_checkpoint,'{opId}',to_jsonb('different'::text))",
               );
           } finally {
-            ack();
-            await job.complete(claimed, await running);
+            const busy = await env.session("reply recipient");
+            await busy.query("begin");
+            try {
+              await busy.query("select id from tasks where id=$1 for no key update", [task.id]);
+              ack();
+              await Promise.race([
+                env.waitUntilBlockedBy([first], busy),
+                running.then(() => {
+                  throw new Error("settlement dropped instead of waiting");
+                }),
+              ]);
+            } finally {
+              await busy.query("rollback");
+              await job.complete(claimed, await running);
+            }
           }
           if (mode === "lateMismatch") {
             expect(await journal()).toMatchObject({ status: "sending", providerMessageId: null });
@@ -3515,6 +3576,9 @@ describePostgres("remote webhook transport", () => {
             .returning();
           expect(grants).toHaveLength(1);
           const frames = operations.length;
+          await first.query("update integration_outbox set reconcile_due_at=to_timestamp(1)");
+          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          await first.query("update integration_outbox set reconcile_due_at=null");
           expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
           expect(await remove()).toEqual({ status: "deleting" });
           expect(operations).toHaveLength(frames);

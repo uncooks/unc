@@ -67,18 +67,18 @@ function coordinates(row: OutboxRow) {
   return c;
 }
 
-async function lockRecipient(tx: Tx, row: OutboxRow) {
+async function lockRecipient(tx: Tx, row: OutboxRow, noWait = true) {
   if (!row.taskId || !row.channelId) return;
   await tx
     .select({ id: tasks.id })
     .from(tasks)
     .where(eq(tasks.id, row.taskId))
-    .for(TASK_ROW_LOCK, { noWait: true });
+    .for(TASK_ROW_LOCK, noWait ? { noWait: true } : {});
   await tx
     .select({ id: taskChannels.id })
     .from(taskChannels)
     .where(eq(taskChannels.id, row.channelId))
-    .for("update", { noWait: true });
+    .for("update", noWait ? { noWait: true } : {});
 }
 
 const finished = {
@@ -139,12 +139,13 @@ export async function acceptLateReply(tx: Tx, op: OutboxRow, outcome: DispatchOu
       );
     if (active) return false;
   }
-  await lockRecipient(tx, op);
+  // The only proof may be in this settlement; wait for writers, unlike a drain scan.
+  await lockRecipient(tx, op, false);
   const [live] = await tx
     .select({ row: journal, active: sql<boolean>`${journal.claimExpiresAt}>clock_timestamp()` })
     .from(journal)
     .where(and(eq(journal.id, op.id), eq(journal.claimToken, op.claimToken)))
-    .for("update", { noWait: true });
+    .for("update");
   if (!live) return true;
   if (!request && live.active) return false;
   const row = live.row;

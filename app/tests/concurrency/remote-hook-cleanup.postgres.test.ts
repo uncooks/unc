@@ -21,7 +21,7 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
-import { createRemoteDeletion, settleVerifiedHookDeletion } from "@/server/engine/remote-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import * as canvas from "@/server/integrations/slack/canvas-mirror";
 import {
   createRemoteHookCleanupExpiryJob,
@@ -106,8 +106,23 @@ describePostgres("remote hook cleanup and retirement", () => {
         input.operation.type === "deleteWebhook" &&
         deleteError &&
         (!failingRepository || input.operation.expectedRepositoryId === failingRepository)
-      )
-        return Promise.reject(deleteError);
+      ) {
+        const error = deleteError;
+        if (
+          input.fence.kind === "cleanup" &&
+          error instanceof GitProviderError &&
+          error.wireDetail?.httpStatus === 403
+        )
+          return owner.db
+            .update(projectHookCleanups)
+            .set({
+              providerDispatchStartedAt: new Date(1),
+              providerDispatchLeaseUntil: new Date(2),
+            })
+            .where(eq(projectHookCleanups.id, input.fence.cleanupId))
+            .then(() => Promise.reject(error));
+        return Promise.reject(error);
+      }
       const result = input.operation.type === "findWebhookRegistration" ? { id: recovered } : null;
       return Promise.resolve(result as RemoteHookOperationResults[Op["type"]]);
     },
@@ -526,30 +541,14 @@ describePostgres("remote hook cleanup and retirement", () => {
       role: "owner",
       createdAt: new Date(),
     });
-    let verified = false;
     const direct = createRemoteDeletion(db, {
       pending: () => Promise.resolve(false),
-      claim: async (tx) =>
-        (
-          await tx
-            .select()
-            .from(projectHookCleanups)
-            .where(eq(projectHookCleanups.deletionRequestId, projectId))
-        )[0],
+      claim: () => Promise.resolve(),
       async reconcile() {
         if (mode === "positive-before-adoption")
           await service.worker.complete(db, claimed, result, now);
-        return verified;
       },
-      async settle(tx, claim, row, proof) {
-        if (row && proof) {
-          expect(await settleVerifiedHookDeletion(tx, claim, { ...row, hookId: "different" })).toBe(
-            false,
-          );
-          expect(await settleVerifiedHookDeletion(tx, claim, row)).toBe(true);
-        }
-        return { kind: "settled" as const };
-      },
+      settle: () => Promise.resolve({ kind: "settled" as const }),
       settled: () => Promise.resolve(true),
     });
     using send = vi.spyOn(remoteHookDispatch, "send").mockResolvedValue(null);
@@ -601,7 +600,23 @@ describePostgres("remote hook cleanup and retirement", () => {
       await service.worker.complete(db, claimed, result, now);
     }
     if (!positive)
-      for (verified of [false, true]) {
+      for (const verified of [false, true]) {
+        if (verified) {
+          const row = await readCleanupForA();
+          if (!row?.manualBlock) throw new Error("Missing manual generation");
+          await router(deletionHooks)
+            .createCaller(taskActionsContext(db, "owner", accountId))
+            .acknowledgeDeletionHook({
+              accountId,
+              projectId,
+              requestId: projectId,
+              remoteId: "a",
+              kind: "cleanup",
+              cleanupId: row.id,
+              generation: row.manualBlock.generation,
+              evidence: "Verified manual removal",
+            });
+        }
         await db.update(hardDeletionRequests).set({ dueAt: new Date(1), retryNotBefore: null });
         const [job] = await direct.job.claim(db, { limit: 1 });
         if (!job) throw new Error("Expected resumed deletion");
@@ -1019,7 +1034,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     ]);
   });
 
-  it.each(["marker", "runtime", "unknown"])(
+  it.each(["marker", "runtime", "unknown", "denied"])(
     "parks %s custody without starving compensation and recovers by generation",
     async (mode) => {
       const db = owner.db;
@@ -1039,6 +1054,11 @@ describePostgres("remote hook cleanup and retirement", () => {
       });
       if (mode === "marker") await seedUnknownGitlabAttempt(a);
       if (mode === "runtime") deleteError = new RuntimeRequiredError();
+      if (mode === "denied")
+        deleteError = new GitProviderError("denied", 403, "forbidden", {
+          wireProvider: "gitlab",
+          wireDetail: { httpStatus: 403, providerClass: "forbidden" },
+        });
       const pass = () => service.teardownForDeletion(db, input);
       if (mode === "unknown") {
         await db.transaction((tx) => service.recordTarget(tx, a));

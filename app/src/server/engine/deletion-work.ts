@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { tryLockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
+import { HardDeleteCleanupPending } from "./hard-delete";
 import { survivingForgeMutations } from "@/server/integrations/routing/mutations";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
@@ -69,13 +72,37 @@ async function linkedOwners(tx: Tx, ids: string[]) {
 export async function driveLinkedCleanup(
   db: AppDb,
   linked: Awaited<ReturnType<typeof linkedOwners>>,
-  check: () => Promise<void>,
+  check: (tx: Tx) => Promise<void>,
 ) {
   for (const agent of linked) {
     if (agent.workspaceCleanClaimId) continue;
-    await check();
     // The stop effect owns the captured execution after admission, never the task's other agents.
-    await ensureExecutionInvalidationTeardown(db, agent);
+    await ensureExecutionInvalidationTeardown(db, agent, undefined, async (tx) => {
+      await check(tx);
+      // Recheck the frozen workspace on both sides of the agent mutation.
+      // The second read is under the mutation's row lock.
+      const [current] = await tx
+        .select({
+          taskId: agents.taskId,
+          executionRepo: agents.executionRepo,
+          executionProjectId: agents.executionProjectId,
+          path: agents.worktreePath,
+          claim: agents.workspaceCleanClaimId,
+          cleanedAt: agents.workspaceCleanedAt,
+        })
+        .from(agents)
+        .where(eq(agents.id, agent.id));
+      if (
+        !current ||
+        current.taskId !== agent.taskId ||
+        current.claim ||
+        current.path !== agent.worktreePath ||
+        current.executionProjectId !== agent.executionProjectId ||
+        !isDeepStrictEqual(current.executionRepo, agent.executionRepo) ||
+        current.cleanedAt?.getTime() !== agent.workspaceCleanedAt?.getTime()
+      )
+        throw new HardDeleteCleanupPending();
+    });
   }
 }
 
@@ -196,6 +223,15 @@ async function cancelInputs(tx: Tx, ids: string[]) {
     .from(remotes)
     .where(inArray(remotes.projectId, ids))
     .orderBy(remotes.id);
+  // Coverage is already held, so never wait behind a Canvas owner. Acquire
+  // the complete sorted set before any task lock, even across attachments.
+  const canvas = new Set<string>();
+  for (const ref of refs) {
+    const starts = await tx.execute<{ id: string }>(sql`select t.id ${forgeStartScope(ref)}`);
+    for (const row of starts.rows) canvas.add(row.id);
+  }
+  if (!(await tryLockCanvasTasksInTransaction(tx, [...canvas])))
+    throw new HardDeleteCleanupPending();
   for (const ref of refs) {
     const mailScope = forgeMailScope(ref),
       startScope = forgeStartScope(ref);
@@ -217,6 +253,7 @@ async function cancelInputs(tx: Tx, ids: string[]) {
     const starts = await tx.execute<{ id: string }>(sql`select t.id ${startScope}`);
     for (const task of owners) {
       if (!starts.rows.some((r) => r.id === task.id)) continue;
+      if (!canvas.has(task.id)) throw new HardDeleteCleanupPending();
       const provenance = task.integrationProvenance;
       if (!provenance?.forgeStart) continue;
       if (task.autoStartRequestedAt) {
@@ -265,26 +302,14 @@ async function cancelInputs(tx: Tx, ids: string[]) {
 }
 
 export async function claimRepositoryWork(tx: Tx, claim: Claim) {
-  const ids = await adoptDeletionHooks(tx, {
-    ...claim.target,
-    requestId: claim.requestId,
-    deletionClaim: claim.token,
-  });
-  await cancelIntake(tx, claim);
+  const ids = await projectsForDeletion(tx, claim);
   await cancelInputs(tx, ids);
+  await cancelIntake(tx, claim);
   return linkedOwners(tx, ids);
 }
 
 export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {
-  const ids =
-    target.kind === "project"
-      ? [target.projectId]
-      : (
-          await tx
-            .select({ id: projects.id })
-            .from(projects)
-            .where(eq(projects.accountId, target.accountId))
-        ).map((p) => p.id);
+  const ids = await projectsForDeletion(tx, { target });
   if ((await linkedOwners(tx, ids)).length) return false;
   if (
     target.kind === "project" &&
@@ -313,4 +338,22 @@ export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {
   where d.account_id=${target.accountId} and i.provider in ('github','gitlab') and d.status<>'settled'
   and ${target.kind === "account" ? sql`true` : sql`(coalesce(d.destination_project_id,i.access_target#>>'{frozen,routing,owner,projectId}',d.create_project_id)=${target.projectId} or i.access_target#>>'{frozen,authority,anchor,projectId}'=${target.projectId})`} limit 1`);
   return !unsupported.rows.length;
+}
+
+async function projectsForDeletion(tx: Tx, { target }: Pick<Claim, "target">) {
+  return target.kind === "project"
+    ? [target.projectId]
+    : (
+        await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.accountId, target.accountId))
+      ).map((p) => p.id);
+}
+export async function adoptRepositoryHooks(tx: Tx, claim: Claim) {
+  await adoptDeletionHooks(tx, {
+    ...claim.target,
+    requestId: claim.requestId,
+    deletionClaim: claim.token,
+  });
 }

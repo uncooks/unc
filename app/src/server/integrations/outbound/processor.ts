@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { lockReplyOwner, recordReplyReceipt } from "../forge/reply-fence";
-import { stagedOperation, outboundLaneSql } from "./forge-lane";
+import { withDbRetry } from "@/server/db/retry";
+import { replyOwnersOpen, stagedOperation, outboundLaneSql } from "./forge-lane";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { recordSlackDmChooserWitness } from "../slack/dm-chooser-witness";
@@ -617,10 +618,6 @@ export function replyPreflight(row: OutboxRow) {
 }
 
 /** Dispatch recovery never reposts an expired sending lease. Reconcile has independent lease state. */
-const replyOwnersOpen = sql`not exists(select from accounts a where a.id=integration_outbox.account_id and a.deletion_started_at is not null)
-          and not exists(select from projects p where p.canvas_deletion_started_at is not null and p.id in
-          (integration_outbox.project_id,integration_outbox.destination#>>'{coordinates,sourceAuthority,anchor,projectId}'))`;
-
 function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number, staged = false) {
   return db
     .select()
@@ -1265,8 +1262,21 @@ function outboxPhysicalDispatch(
 }
 
 async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome): Promise<void> {
+  const evidence = stagedOperation(op) && ("sent" in outcome || "not_sent" in outcome);
+  // Retry only the database settlement. Never repeat the physical POST.
+  const settle = () => settleDispatchTransaction(db, op, outcome, evidence);
+  if (evidence) await withDbRetry(settle, { extraRetryableCodes: new Set(["55P03"]) });
+  else await settle();
+}
+
+async function settleDispatchTransaction(
+  db: AppDb,
+  op: OutboxRow,
+  outcome: DispatchOutcome,
+  evidence: boolean,
+) {
   await db.transaction(async (tx) => {
-    if (stagedOperation(op) && ("sent" in outcome || "not_sent" in outcome)) {
+    if (evidence) {
       const { acceptLateReply } = await import("../forge/deletion-replies");
       if (await acceptLateReply(tx, op, outcome)) return;
     }

@@ -1536,6 +1536,7 @@ async function armExecutionInvalidationStop(
   db: AppDb,
   agent: typeof agents.$inferSelect,
   authority?: SessionAuthority,
+  admission?: (tx: Tx) => Promise<void>,
 ): Promise<string | null> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
     const existing = await latestInvalidationStopEffect(db, agent);
@@ -1691,8 +1692,10 @@ async function armExecutionInvalidationStop(
       // agent and returns the invalidation stop effect the winner recorded.
       transition = await withDbRetry(() =>
         db.transaction(async (tx) => {
+          await admission?.(tx);
           const result = await mutateTaskPresentationInTransaction(tx, command, serialized);
           await armErrorNotice(tx, result.replayed);
+          await admission?.(tx);
           return result;
         }),
       );
@@ -1765,6 +1768,7 @@ export async function ensureExecutionInvalidationTeardown(
     witness: ExecutionInvalidationLiveWitness;
     authority: SessionAuthority;
   },
+  admission?: (tx: Tx) => Promise<void>,
 ): Promise<ExecutionInvalidationTeardownStatus> {
   let effect;
   if (reconciliation) {
@@ -1791,7 +1795,7 @@ export async function ensureExecutionInvalidationTeardown(
   }
   if (!effect) {
     if (reconciliation) return "manual";
-    const armedId = await armExecutionInvalidationStop(db, agent);
+    const armedId = await armExecutionInvalidationStop(db, agent, undefined, admission);
     if (armedId !== null) {
       [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, armedId)).limit(1);
     }

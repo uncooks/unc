@@ -1,5 +1,6 @@
 import type { AppDb } from "@/server/db/client";
 import {
+  adoptRepositoryHooks,
   claimRepositoryWork,
   driveLinkedCleanup,
   repositoryWorkSettled,
@@ -21,12 +22,13 @@ type Proof = Awaited<ReturnType<typeof readReply>>[];
 export function repositoryDeletionOwner(db: AppDb): RemoteDeletionOwner<Work, Proof> {
   return {
     pending: hasStagedMutation,
+    adopt: adoptRepositoryHooks,
     async claim(tx, claim) {
       const linked = await claimRepositoryWork(tx, claim);
       return { linked, replies: await claimReplies(tx, claim) };
     },
     async reconcile(claim, { linked, replies }) {
-      await driveLinkedCleanup(db, linked, () => db.transaction((tx) => prefix(tx, claim)));
+      await driveLinkedCleanup(db, linked, (tx) => prefix(tx, claim));
       return Promise.all(replies.map((row) => readReply(db, claim, row)));
     },
     async settle(tx, claim, { replies }, proofs) {

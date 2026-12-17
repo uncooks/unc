@@ -1014,7 +1014,10 @@ export function createRemoteHookCleanup(deps: {
       // Each child token owns one operation. After expiry or takeover the
       // sender can still report evidence for that child, never settle the parent.
       const deleting = owner.projectDeleting || account.deletionStartedAt !== null;
-      const unsent = !row.registrationId && outcome.deleteUnsent === true;
+      const safeToRetry =
+        !row.registrationId &&
+        (outcome.deleteUnsent === true ||
+          refusedDelete("retryable" in outcome ? outcome.error : undefined, row));
       const confirmed = !row.registrationId && !("retryable" in outcome) && !outcome.next;
       let evidenceOnly = false;
       if (deletion) {
@@ -1022,9 +1025,9 @@ export function createRemoteHookCleanup(deps: {
           projectDeleting: owner.projectDeleting,
           accountDeleting: account.deletionStartedAt !== null,
         }));
-        if (evidenceOnly && (!deletionClaim || (!unsent && !confirmed))) return;
+        if (evidenceOnly && (!deletionClaim || (!safeToRetry && !confirmed))) return;
       } else if (deleting) {
-        if (!unsent && !confirmed) return;
+        if (!safeToRetry && !confirmed) return;
         evidenceOnly = true;
       }
       const [locked] = await tx
@@ -1052,10 +1055,10 @@ export function createRemoteHookCleanup(deps: {
       if (!locked) return;
       const current = locked.row;
       const live = and(eq(cleanups.id, row.id), eq(cleanups.claimToken, token));
-      if (!locked.live && !unsent && !confirmed) return;
+      if (!locked.live && !safeToRetry && !confirmed) return;
       if (evidenceOnly || !locked.live) {
         if (
-          (!unsent && !current.providerDispatchStartedAt) ||
+          (!safeToRetry && !current.providerDispatchStartedAt) ||
           current.registrationId ||
           current.remoteProjectId !== row.remoteProjectId ||
           current.provider !== row.provider ||
@@ -1072,14 +1075,14 @@ export function createRemoteHookCleanup(deps: {
           return;
         // An expired ordinary confirmation still runs normal child success,
         // including reconciliation after candidate compensation.
-        if (deletion || deleting || unsent) {
+        if (deletion || deleting || safeToRetry) {
           const retryAt = new Date(now.getTime() + WAIT_RUNTIME_MS);
           await tx
             .update(cleanups)
             .set({
               manualBlock: null,
               retryLastError: null,
-              ...(unsent
+              ...(safeToRetry
                 ? { dueAt: retryAt, retryNotBefore: retryAt, providerDispatchStartedAt: null }
                 : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
               claimToken: null,
@@ -1102,8 +1105,7 @@ export function createRemoteHookCleanup(deps: {
         !current.registrationId &&
         current.providerDispatchStartedAt &&
         !confirmed &&
-        !unsent &&
-        !refusedDelete("retryable" in outcome ? outcome.error : undefined, current)
+        !safeToRetry
       ) {
         await tx
           .update(cleanups)
@@ -1126,7 +1128,7 @@ export function createRemoteHookCleanup(deps: {
               claimToken: null,
               claimUntil: null,
               dueAt: outcome.next,
-              ...(unsent ? { providerDispatchStartedAt: null } : {}),
+              ...(safeToRetry ? { providerDispatchStartedAt: null } : {}),
               ...(deletion ? { retryNotBefore: outcome.next } : {}),
               updatedAt: clock,
             })
@@ -1232,7 +1234,7 @@ export function createRemoteHookCleanup(deps: {
         .set({
           claimToken: null,
           claimUntil: null,
-          ...(unsent ? { providerDispatchStartedAt: null } : {}),
+          ...(safeToRetry ? { providerDispatchStartedAt: null } : {}),
           retryAttempts: decision.attempts,
           retryFirstFailedAt: decision.firstFailedAt,
           retryLastError: externallyParked ? "external_cause_blocked" : outcome.retryable,
