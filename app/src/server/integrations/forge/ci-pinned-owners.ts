@@ -378,6 +378,7 @@ export async function lockedCiOwners(
         headSha: string;
         publication?: true;
         structuralOnly?: true;
+        excludeClosed?: true;
       },
   mode: "reader" | "settle" | "retain" | "status" = "reader",
 ) {
@@ -390,7 +391,7 @@ export async function lockedCiOwners(
   const outsideDemand = (projectId: string) =>
     "projectIds" in scope && !scope.projectIds.includes(projectId);
   // Closure can commit between discovery and the task lock statement.
-  const participating = "taskId" in scope ? undefined : taskNotClosedSql();
+  const participating = "taskId" in scope && !scope.excludeClosed ? undefined : taskNotClosedSql();
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)

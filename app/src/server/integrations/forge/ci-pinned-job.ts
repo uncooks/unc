@@ -39,7 +39,12 @@ import { claimDueRows, completeDueRow, type DueWorkOutcome } from "@/server/sche
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { isCurrentCiRead } from "./ci-aggregate";
-import { assertCiRead, ciReadFence, type CiReadFence } from "./ci-pinned-fence";
+import {
+  assertCiRead,
+  ciReadFence,
+  lockCiReadParticipants,
+  type CiReadFence,
+} from "./ci-pinned-fence";
 import {
   ciReaderAuthority,
   coversPinnedMr,
@@ -363,10 +368,11 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
 
 async function complete(tx: Tx, { row, reader, fence }: Claim, outcome: DueWorkOutcome) {
   await lockRemoteCoverage(tx, row.accountId);
-  if (restarting() && "retryable" in outcome && outcome.external) {
-    // An access failure belongs only to the reader that made this exact read.
+  if ("retryable" in outcome && outcome.external) {
+    // Check participation before even the old-credential failure path below.
+    // The locked head separately fences newer demand and lease changes.
     try {
-      await assertCiRead(tx, reader, fence);
+      await lockCiReadParticipants(tx, reader, fence);
     } catch (error) {
       if (!(error instanceof CoverageChangedError)) throw error;
       outcome = { next: await dueWorkTime(tx), preserveRetry: true };

@@ -3155,6 +3155,44 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each([false, true])(
+    "pinned CI rejects a denial after the original reader starts deletion (new demand: %s)",
+    async (renew) => {
+      const b = await pinnedFixture();
+      const a = await pinnedFixture("github", { otherToken: true });
+      const claim = await a.claim();
+      expect(claim.reader.projectId).toBe(a.projectId);
+      expect(claim.owners).toHaveLength(2);
+      a.replies.push(denied);
+      const denial = await a.job.run(claim);
+      expect(denial).toMatchObject({ external: { failure: { disposition: "access" } } });
+      const before = await a.read();
+      await writer.query(
+        "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+        [a.projectId],
+      );
+      if (renew) await b.demand();
+      await a.job.complete(claim, denial);
+      expect(await a.db.select().from(externalFailureCauses)).toEqual([]);
+      expect(await writer.query("select work_id from external_failure_blocked_work")).toEqual([]);
+      const current = await b.read();
+      expect(current).toMatchObject({
+        id: before.id,
+        claimToken: null,
+        retryAttempts: before.retryAttempts,
+        retryLastError: before.retryLastError,
+        retryNotBefore: before.retryNotBefore,
+      });
+      expect(current.dueAt).toBeInstanceOf(Date);
+      const next = await b.claim();
+      expect(next.reader.projectId).toBe(b.projectId);
+      expect(next.owners.map((o) => o.taskId)).toEqual([b.taskId]);
+      await b.job.complete(next, await b.job.run(next));
+      expect(await b.pr()).toMatchObject({ ci_build: "success" });
+      expect(a.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
+    },
+  );
+
   it("pinned CI rolls back receipt refusal and retains one readable failure log on replay", async () => {
     const f = await pinnedFixture();
     const a = await f.attempt();
@@ -5943,6 +5981,90 @@ describePostgres("account Git PAT authority races", () => {
       ]);
     },
   );
+  it.each([
+    ["closed", "drain", "started"],
+    ["closed", "restart", "started"],
+    ["deleting", "drain", "started"],
+    ["deleting", "restart", "started"],
+    ["closed", "drain", "dropped"],
+  ] as const)(
+    "shared CI verdict bypasses a %s first recipient during %s (%s)",
+    async (state, path, verdict) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const first = await pinnedFixture();
+      const second = await pinnedFixture("github", { otherToken: true });
+      for (const f of [first, second]) {
+        await f.activate();
+        await f.attempt();
+      }
+      const m = machine();
+      const c = await second.claim();
+      second.replies.push(inventory("failure"));
+      await m.ci.complete(c, await m.ci.run(c));
+      const { machineReceiptSchema } = await import("@/server/integrations/forge/machine-progress");
+      const [row] = await first.db.select().from(integrationInbox);
+      if (!row) throw Error("missing shared verdict");
+      const recipients = machineReceiptSchema.parse(row.accessTarget.frozen).recipients;
+      const [a, b] = recipients[0]?.taskId === first.taskId ? [first, second] : [second, first];
+      expect(recipients).toMatchObject([
+        { taskId: a.taskId, disposition: "pending" },
+        { taskId: b.taskId, disposition: "pending" },
+      ]);
+      const delivery = () =>
+        first.db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.inboxId, row.id));
+      const inputs = async () =>
+        (await b.db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId);
+      expect(await inputs()).toEqual([]);
+      if (state === "closed")
+        await writer.query(
+          "update task_states set phase='closed', outcome='abandoned', closure_cause='user', finished_at=now() where task_id=$1",
+          [a.taskId],
+        );
+      else
+        await writer.query(
+          "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+          [a.projectId],
+        );
+      await holder.query("begin");
+      try {
+        await holder.query("select id from tasks where id=$1 for update", [a.taskId]);
+        // Restart refreshes inventory before draining the committed verdict.
+        if (path === "restart") second.replies.push(inventory("failure"));
+        await m[path]();
+        expect((await b.read()).inventoryStatus).toBe("failed");
+        const [input] = await inputs();
+        if (!input) throw Error("missing surviving input");
+        expect(await inputs()).toMatchObject([{ taskId: b.taskId }]);
+        expect(await delivery()).toMatchObject([
+          { id: input.integrationDeliveryId, status: "pending", decision: null },
+        ]);
+        const sent = await sendMachineInput(b, input);
+        await m.drain();
+        expect(await inputs()).toMatchObject([{ id: input.id, deliveryAttemptId: sent.attemptId }]);
+        const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+        await b.db.transaction((tx) => settleTransportReceipt(tx, { ...sent, verdict }));
+        expect(await inputs()).toEqual([]);
+        expect(await delivery()).toMatchObject([{ status: "pending", decision: null }]);
+      } finally {
+        await holder.query("rollback");
+      }
+      if (state === "deleting") {
+        const { drainMachine } = await import("@/server/integrations/forge/machine-deletion");
+        await b.db.transaction((tx) => drainMachine(tx, accountId, [a.projectId]));
+      }
+      await m.drain();
+      second.replies.push(inventory("failure"));
+      await m.restart();
+      expect(await inputs()).toEqual([]);
+      expect(await delivery()).toMatchObject([
+        { status: "settled", decision: verdict === "started" ? "followup" : "ignored" },
+      ]);
+    },
+  );
+
   it.each(["unsent", "started", "dropped", "served-first"] as const)(
     "shared machine dispatch and project deletion: %s",
     async (mode) => {

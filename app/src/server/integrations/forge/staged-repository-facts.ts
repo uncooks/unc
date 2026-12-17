@@ -604,6 +604,7 @@ async function freezeRecipients(
         taskId: task.id,
         headSha: sha.toLowerCase(),
         structuralOnly: true,
+        excludeClosed: true,
       });
       if (!owner || owner.pin.remoteId !== target.remoteId) continue;
       const corroborated = (r: { number: number; requestId: string }) =>
@@ -741,6 +742,7 @@ export async function recoverMachineFacts(db: AppDb) {
           accountId: ref.accountId,
           taskId: r.taskId,
           headSha: r.sha,
+          excludeClosed: true,
         });
         if (!owner && (liveWitness || deferred.length)) {
           const [same] = await tx

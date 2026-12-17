@@ -1158,6 +1158,7 @@ describePostgres("remote webhook transport", () => {
       ["Pipeline Hook", "historical"],
       ["Pipeline Hook", "running"],
       ["Pipeline Hook", "common"],
+      ["Pipeline Hook", "cleanup"],
       ["Pipeline Hook", "witnessed"],
       ["Pipeline Hook", "unproved"],
       ["Pipeline Hook", "ambiguous"],
@@ -1280,7 +1281,7 @@ describePostgres("remote webhook transport", () => {
           ...(event === "Pipeline Hook"
             ? {
                 object_kind: "pipeline",
-                ...(["common", "missing-mr"].includes(mode)
+                ...(["common", "cleanup", "missing-mr"].includes(mode)
                   ? {}
                   : {
                       merge_request: {
@@ -1311,6 +1312,47 @@ describePostgres("remote webhook transport", () => {
               }),
         };
         const send = () => signedDirect(row, "synthetic", raw, event);
+        if (mode === "cleanup") {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          expect((await send()).status).toBe(200);
+          const fact = () =>
+            first.query(
+              "select access_target#>'{frozen,machine,recipients}' recipients, access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+            );
+          expect(await fact()).toMatchObject([
+            {
+              recipients: [original, peerTask].sort().map((taskId) => ({ taskId })),
+              completion: null,
+            },
+          ]);
+          await add(3, 14);
+          const requests = () =>
+            first.query(
+              "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
+            );
+          for (const closed of [false, true]) {
+            if (closed)
+              await first.query(
+                "update task_states set phase='closed', outcome='abandoned', closure_cause='user', finished_at=now() where task_id=$1",
+                [original],
+              );
+            await second.query("begin");
+            try {
+              await second.query("select id from tasks where id=$1 for update", [original]);
+              await recoverMachineFacts(first.db);
+              expect(await fact()).toMatchObject([{ completion: closed ? "handed_off" : null }]);
+              expect(await requests()).toEqual(closed ? [{ task_id: peerTask }] : []);
+              expect(
+                await first.query("select head_sha,terminal_demand from forge_ci_head_states"),
+              ).toEqual(closed ? [{ head_sha: headSha, terminal_demand: true }] : []);
+            } finally {
+              await second.query("rollback");
+            }
+          }
+          await recoverMachineFacts(first.db);
+          expect(await requests()).toEqual([{ task_id: peerTask }]);
+          return;
+        }
         const expires = mode.includes("expired-");
         const expire = () =>
           first.query(
@@ -3936,7 +3978,7 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each(["single", "ambiguous", "mismatch"] as const)(
+    it.each(["single", "inferred", "ambiguous", "mismatch"] as const)(
       "held tag GitLab release verifies %s commit without a waiting period",
       async (mode) => {
         const { b, taskId } = await gitlabReleaseOwner();
@@ -3950,7 +3992,11 @@ describePostgres("remote webhook transport", () => {
             id: other.target.remoteId,
           }),
         );
-        for (const sha of mode === "ambiguous" ? [headSha, "e".repeat(40)] : []) {
+        for (const sha of mode === "ambiguous"
+          ? [headSha, "e".repeat(40)]
+          : mode === "inferred"
+            ? [headSha]
+            : []) {
           expect(
             (
               await signedDirect(
@@ -3977,8 +4023,8 @@ describePostgres("remote webhook transport", () => {
           tag,
           name: "v1",
           action: "create",
-          released_at: revisionTime,
-          ...(mode === "ambiguous" ? {} : { commit: { id: headSha } }),
+          released_at: mode === "inferred" ? "2026-10-20T10:01:00Z" : revisionTime,
+          ...(mode === "ambiguous" || mode === "inferred" ? {} : { commit: { id: headSha } }),
         };
         expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
         await tagJob(second.db).drain();
@@ -3988,8 +4034,24 @@ describePostgres("remote webhook transport", () => {
           "select d.task_id from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where i.payload->>'kind'='release' and d.decision='followup'",
         );
         expect(accepted, await reportDeliveries()).toEqual(
-          mode === "single" ? [{ task_id: taskId }] : [],
+          mode === "single" || mode === "inferred" ? [{ task_id: taskId }] : [],
         );
+        if (mode === "inferred") {
+          const proof = { repoUrl: b.target.repoUrl, op: { tag, expectedRepositoryId: "100" } };
+          expect(
+            operations.slice(before).filter(({ op }) => op.type === "resolveTagCommit"),
+          ).toMatchObject([proof, proof]);
+          const inputs = () =>
+            first.query(
+              "select m.task_id, m.id from task_input_mailbox m join integration_inbox_deliveries d on d.id=m.delivery_id join integration_inbox i on i.id=d.inbox_id where i.payload->>'kind'='release'",
+            );
+          const delivered = await inputs();
+          expect(delivered).toMatchObject([{ task_id: taskId }]);
+          expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
+          await tagJob(second.db).drain();
+          await processPending();
+          expect(await inputs()).toEqual(delivered);
+        }
       },
     );
 
