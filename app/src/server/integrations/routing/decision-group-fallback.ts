@@ -116,7 +116,7 @@ export async function failDecisionGroup(
         live.decisionState.replacementCutoff &&
         !(await replacementOpen(tx, live))
       ) {
-        await closeReplacement(
+        await settleChooserExpiry(
           tx,
           live,
           live.decisionState,
@@ -124,6 +124,7 @@ export async function failDecisionGroup(
             .filter((row) => row.status !== "settled")
             .sort((a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0)),
           "decision_expired",
+          access && !("refused" in access) ? origin : undefined,
         );
         return;
       }
@@ -217,14 +218,16 @@ export async function failDecisionGroup(
 
 const d = integrationInboxDeliveries;
 
-async function closeReplacement(
+export async function settleChooserExpiry(
   tx: Tx,
   live: InboxDelivery,
   current: IntegrationDecisionGroup,
   suffix: InboxDelivery[],
   reason: string,
+  authorizedInbox: InboxOccurrence | undefined,
 ) {
   if (
+    current.replacementCutoff &&
     suffix.some(
       (row) => row.taskId !== null || row.status !== "awaiting_decision" || row.inputRearmedAt,
     )
@@ -239,10 +242,15 @@ async function closeReplacement(
         claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60000),
       })
       .where(eq(d.id, row.id));
-    await settleRoutingDelivery(tx, { ...row, claimToken: token }, "refused", reason);
+    await settleRoutingDelivery(
+      tx,
+      { ...row, claimToken: token },
+      row.reason === "deleted_before_decision" ? "ignored" : "refused",
+      row.reason ?? reason,
+    );
     await tx.update(d).set({ claimToken: null, claimUntil: null }).where(eq(d.id, row.id));
   }
-  await tx
+  const [closed] = await tx
     .update(d)
     .set({
       decisionReserved: false,
@@ -250,13 +258,17 @@ async function closeReplacement(
       decisionState: {
         ...current,
         phase: "settled",
-        failure: reason,
-        replacementCutoff: undefined,
+        ...(current.replacementCutoff ? { failure: reason, replacementCutoff: undefined } : {}),
         drainedThrough: current.nextSequence - 1,
         runtimeThrough: current.nextSequence - 1,
       },
     })
-    .where(eq(d.id, live.id));
+    .where(eq(d.id, live.id))
+    .returning();
+  if (authorizedInbox && closed && reason === "decision_expired")
+    await getIntegrationProvider(authorizedInbox.provider).eventTypes[
+      authorizedInbox.eventType
+    ]?.decisionGroup?.notify?.(tx, { root: closed, inbox: authorizedInbox, reason: "expired" });
 }
 
 /** An active holder accepts fresh positions without a chooser reservation.
@@ -421,6 +433,13 @@ export async function recoverFailedDecisionGroup(
   }
   if (state.replacementCutoff && root.status === "settled") {
     await db.transaction(async (tx) => {
+      const access = await lockOriginalDestination(tx, {
+        inbox,
+        projectId: root.createProjectId ?? "",
+        machineUserId: "",
+        stage: "decision_activation",
+        deferPrincipal: true,
+      });
       const { live, state: current, suffix } = await lockedRecovery(tx, root);
       if (
         !current.replacementCutoff ||
@@ -433,7 +452,15 @@ export async function recoverFailedDecisionGroup(
         throw new RoutingRetry("decision_group_changed");
       if (await replacementOpen(tx, live)) {
         await tx.update(d).set({ decisionDueAt: d.decisionExpiresAt }).where(eq(d.id, live.id));
-      } else await closeReplacement(tx, live, current, suffix, "decision_expired");
+      } else
+        await settleChooserExpiry(
+          tx,
+          live,
+          current,
+          suffix,
+          "decision_expired",
+          "refused" in access ? undefined : inbox,
+        );
     });
     return;
   }
@@ -551,7 +578,14 @@ export async function recoverFailedDecisionGroup(
         }
       }
       if (!(await replacementOpen(tx, live))) reason = "decision_expired";
-      await closeReplacement(tx, live, current, suffix, reason);
+      await settleChooserExpiry(
+        tx,
+        live,
+        current,
+        suffix,
+        reason,
+        "refused" in access ? undefined : source,
+      );
       return;
     }
     if (

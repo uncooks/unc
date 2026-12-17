@@ -20,7 +20,11 @@ import {
 } from "@/server/engine/human-text-attachments";
 import { lockTaskRoutingKeys } from "./claim-lifecycle";
 import { logRoutingDiagnostic } from "./diagnostics";
-import { failDecisionGroup, recoverFailedDecisionGroup } from "./decision-group-fallback";
+import {
+  failDecisionGroup,
+  recoverFailedDecisionGroup,
+  settleChooserExpiry,
+} from "./decision-group-fallback";
 import { RoutingHolderHandoff, materializationKeys } from "./materialize";
 import { deriveHolderKeys } from "./holder-keys";
 import { hasConversationRetention } from "@/lib/task-policy";
@@ -834,41 +838,14 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
           : liveRoot.decisionExpiresAt && liveRoot.decisionExpiresAt > (await dueWorkTime(tx))
       )
         throw new RoutingDeferred("decision_not_due");
-      for (const row of members)
-        if (row.status !== "settled") {
-          const token = ulid();
-          await tx
-            .update(integrationInboxDeliveries)
-            .set({
-              claimToken: token,
-              claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60_000),
-            })
-            .where(eq(integrationInboxDeliveries.id, row.id));
-          await settleRoutingDelivery(
-            tx,
-            { ...row, claimToken: token },
-            row.reason === "deleted_before_decision" ? "ignored" : "refused",
-            row.reason ?? "decision_expired",
-          );
-        }
-      await tx
-        .update(integrationInboxDeliveries)
-        .set({
-          decisionReserved: false,
-          decisionState: {
-            ...state,
-            phase: "settled",
-            drainedThrough: state.nextSequence - 1,
-            runtimeThrough: state.nextSequence - 1,
-          },
-          ...finishedDecisionGroupDemand,
-        })
-        .where(eq(integrationInboxDeliveries.id, root.id));
-      await tx
-        .update(integrationInboxDeliveries)
-        .set({ claimToken: null, claimUntil: null })
-        .where(decisionMembersWhere(root.id));
-      if (notifyAllowed) await notify(tx, liveRoot, rootInbox, "expired");
+      await settleChooserExpiry(
+        tx,
+        liveRoot,
+        state,
+        members.filter((row) => row.status !== "settled"),
+        "decision_expired",
+        notifyAllowed ? rootInbox : undefined,
+      );
       return;
     }
     if (!outcome || !state.actor) throw new RoutingRefusal("decision_selection_invalid");

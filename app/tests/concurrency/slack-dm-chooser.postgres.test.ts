@@ -2412,7 +2412,7 @@ describePostgres("core DM decision protocol", () => {
           } else {
             const small = baseline.get(phase);
             if (!small) throw new Error("Unmeasured phase " + phase);
-            // Allow index depth and two narrow 64-row evidence pages, not a scan of retained payloads.
+            // Row allowance covers two 64-row evidence pages. The block margin covers index-depth variation.
             const [statements, checkouts, projected, rows, blocks] = small;
             const limits = [
               (statements ?? 0) + 16,
@@ -3016,7 +3016,13 @@ describePostgres("core DM decision protocol", () => {
       throw new Error("Missing cutoff");
     const expire = await replacementClock(live.decisionExpiresAt);
     await seed.query("SET search_path TO dm_cutoff,public,pg_catalog");
-    return { head: second.id, tail: third.id, cutoff: live.decisionExpiresAt, expire };
+    return {
+      head: second.id,
+      message: second.message,
+      tail: third.id,
+      cutoff: live.decisionExpiresAt,
+      expire,
+    };
   }
 
   async function clearClock() {
@@ -3081,19 +3087,35 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
-  it.each([true, false])(
-    "expires the exhausted replacement cohort (already due: %s)",
-    async (due) => {
+  it.each(["ordinary", "ordinary deleted", "exhausted", "exhausted deleted", "early"])(
+    "closes the posted replacement and expires only survivors (%s)",
+    async (mode) => {
       const f = await fixture();
       try {
-        const { head, tail, cutoff, expire } = await promotedChooser(f);
-        await seed.query(
-          "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
-          [head],
-        );
+        const { head, message, tail, cutoff, expire } = await promotedChooser(f);
+        expect(await f.token("new", head)).toContain("unc.dm.v1.");
+        const deleted = mode.endsWith("deleted");
+        const withdrawal = { decision: "ignored", reason: "deleted_before_decision" };
+        const receipt = async () =>
+          seed.query("select decision,reason from integration_receipts where id=$1", [
+            (await row(head)).receiptId,
+          ]);
+        if (deleted) {
+          const mutation = await f.admit("", { subject: message, remove: true });
+          await processIntegrationDelivery(left.db, mutation.id);
+          expect(await row(head)).toMatchObject({ ...withdrawal, status: "awaiting_decision" });
+          expect(await receipt()).toEqual([withdrawal]);
+          await f.outboxPass();
+        }
+        const before = f.client.calls.length;
+        if (!mode.startsWith("ordinary"))
+          await seed.query(
+            "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
+            [head],
+          );
         const poll = (now: Date) =>
           runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), { now });
-        if (!due) {
+        if (mode === "early") {
           expect((await poll(new Date(cutoff.getTime() - 1))).map((r) => r.id)).toContain(head);
           expect(await row(head)).toMatchObject({
             status: "settled",
@@ -3114,13 +3136,21 @@ describePostgres("core DM decision protocol", () => {
           decisionReserved: false,
           decisionDueAt: null,
           decisionClaimToken: null,
-          reason: due ? "decision_expired" : "decision_retry_exhausted",
+          status: "settled",
+          ...(deleted
+            ? withdrawal
+            : { reason: mode === "early" ? "decision_retry_exhausted" : "decision_expired" }),
         });
         expect(await row(tail)).toMatchObject({
           status: "settled",
           decision: "refused",
           reason: "decision_expired",
         });
+        if (deleted) expect(await receipt()).toEqual([withdrawal]);
+        for (let i = 0; i < 3; i++) await f.outboxPass();
+        const updates = f.client.calls.slice(before).filter((c) => c.method === "chat.update");
+        expect(JSON.stringify(updates)).toContain("chooser is closed");
+        expect(JSON.stringify(updates)).not.toContain("unc.dm.v1.");
         const fresh = await f.send("Independent fresh arrival");
         expect((await f.root()).id).toBe(fresh.id);
         await poll(cutoff);
