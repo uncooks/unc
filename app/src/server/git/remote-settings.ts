@@ -189,14 +189,7 @@ export function pendingScope(row: Remote, deletion = false) {
       )) or (scope='project' and project_id=${projectId}
         and (retry_repo_snapshot->>'forgeRepoId' is null or retry_repo_snapshot->>'forgeRepoId'=${forgeRepoId}))
         or (scope='installation' and installation_id in (select external_id from installations)
-          and installation_fanout is null)
-    ),
-    webhook_installation_targets as (
-      select * from webhook_installation_targets
-      where account_id=${accountId} and (
-        (project_id=${projectId} and remote_id=${id})
-        or ${transportRoute(sql`(source->'forgeRouting')`)}
-      )
+        )
     ),
     integration_inbox_deliveries as (
       select d.* from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id

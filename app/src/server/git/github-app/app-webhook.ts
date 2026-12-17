@@ -4,7 +4,10 @@ import { GitWebhookBodyError, readGitWebhookBody } from "@/server/api/git-webhoo
 import type { AppDb } from "@/server/db/client";
 import { withSpan } from "@/server/tracing";
 import {
-  claimWebhookDelivery,
+  allowsScalarDemand,
+  finishWebhookDelivery,
+  WebhookDeliveryConflictError,
+  claimInTransaction,
   failWebhookDeliveryStandalone,
   type IncomingWebhookDelivery,
 } from "../webhook-deliveries";
@@ -17,6 +20,7 @@ import {
   type DeliveryOutcome,
 } from "./installation-lifecycle";
 import type { SyncInstallationInput } from "./installation-sync";
+import { lockIngressBinding, type InstallationBinding } from "./installation-binding";
 import { bumpInstallationReconcile } from "./reconcile-pending";
 import { fanOutProjectWebhook, GITHUB_APP_ROUTED_EVENTS } from "./project-fanout";
 import type { RemoteHookInstallationEnvelope } from "../remote-hook-contracts";
@@ -25,12 +29,11 @@ export type VerifiedGithubAppInstallationDelivery = RemoteHookInstallationEnvelo
   deliveryId: string;
 };
 
-/** Server-side injection for a fenced installation receiver. Unbound lifecycle events return null. */
 export type VerifiedGithubAppInstallationReceiver = (
-  db: AppDb,
+  tx: import("@/server/task-state/tx").Tx,
   input: VerifiedGithubAppInstallationDelivery,
-  options: { lifecycleBumped: boolean },
-) => Promise<Response | null>;
+  binding: InstallationBinding,
+) => Promise<void>;
 
 export interface GithubAppWebhookDeps {
   db: AppDb;
@@ -78,9 +81,8 @@ function actionOf(payload: JsonValue): string | null {
 /**
  * `POST /api/webhooks/github-app`. Logs and spans carry event, action, scope,
  * delivery id, installation id and outcome; never the body, signature or tokens.
- * A signed delivery naming an installation bumps its pending generation,
- * duplicates and live claims included. The optional remote adapter owns the
- * bump for deliveries it handles before a scalar claim.
+ * Scalar duplicates and live claims signal demand only for the admitting binding.
+ * The remote adapter owns demand for native receipts under their original binding.
  */
 export async function handleGithubAppWebhook(
   request: Request,
@@ -150,38 +152,45 @@ export async function handleGithubAppWebhook(
               appSlug: credentials.slug,
             }
           : null;
-      if (verified) {
-        const remote = await deps.receiveInstallation?.(deps.db, verified, {
-          lifecycleBumped: false,
+      const routed = verified && GITHUB_APP_ROUTED_EVENTS.has(event);
+      const admit = () =>
+        deps.db.transaction(async (tx) => {
+          const id = incoming.installationId;
+          const binding = id ? await lockIngressBinding(tx, id) : null;
+          const result = await claimInTransaction(
+            tx,
+            incoming,
+            binding,
+            verified ? GITHUB_APP_ROUTED_EVENTS : undefined,
+          );
+          if (routed && result.kind === "claimed") {
+            if (binding && deps.receiveInstallation)
+              await deps.receiveInstallation(tx, verified, binding);
+            if (!(await finishWebhookDelivery(tx, result.receiptId, result.claimToken)))
+              throw Error("Admission lost receipt");
+          }
+          if (id && allowsScalarDemand(result) && (binding || result.kind === "claimed"))
+            await bumpInstallationReconcile(tx, id, {
+              inlineReconcile: result.kind === "claimed" && inlineEvent,
+            });
+          return { ...result, binding };
         });
-        if (remote) return remote;
-        if (GITHUB_APP_ROUTED_EVENTS.has(event)) return reply(503, { status: "unavailable" });
+      let claim;
+      try {
+        claim = await admit();
+      } catch (error) {
+        if (error instanceof WebhookDeliveryConflictError)
+          return reply(409, { status: "conflict" });
+        if (!verified) throw error;
+        console.warn("[remote-webhook] installation admission failed", {
+          error: error instanceof Error ? error.name : "error",
+        });
+        return reply(500, { status: "failed" });
       }
-      const claim = await claimWebhookDelivery(
-        deps.db,
-        incoming,
-        installationId === null
-          ? {}
-          : {
-              inClaim: (tx, result) =>
-                bumpInstallationReconcile(tx, String(installationId), {
-                  inlineReconcile: result.kind === "claimed" && inlineEvent,
-                }),
-            },
-      );
       span.setAttribute("github.claim", claim.kind);
       if (claim.kind === "duplicate") return reply(200, { status: "duplicate" });
-      if (claim.kind === "in_progress") {
-        // A remote first bind may commit between the receiver's probe and the
-        // scalar claim. The scalar claim cannot mutate a bound parent.
-        if (verified) {
-          const remote = await deps.receiveInstallation?.(deps.db, verified, {
-            lifecycleBumped: true,
-          });
-          if (remote) return remote;
-        }
-        return reply(202, { status: "in_progress" });
-      }
+      if (claim.kind === "in_progress") return reply(202, { status: "in_progress" });
+      if (routed) return reply(200, { status: "admitted" });
       let outcome: DeliveryOutcome;
       try {
         if (

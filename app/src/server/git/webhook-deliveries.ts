@@ -1,3 +1,5 @@
+import { lockIngressBinding, type InstallationBinding } from "./github-app/installation-binding";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -40,19 +42,24 @@ export type WebhookClaim =
       claimToken: string;
       /** `new`: first sight. `retry`: a failed or expired claim. */
       reason: "new" | "retry";
+      binding?: InstallationBinding | null;
     }
   /** Already done. Project event/body conflicts throw before this outcome. */
-  | { kind: "duplicate" }
-  | { kind: "in_progress" };
+  | { kind: "duplicate"; unverifiedBinding?: true }
+  | { kind: "in_progress"; unverifiedBinding?: true };
+
+export function allowsScalarDemand(claim: WebhookClaim) {
+  return claim.kind === "claimed" || !claim.unverifiedBinding;
+}
 
 export interface ClaimWebhookOptions {
-  /** Runs last in the claim transaction for every outcome. */
+  /** Runs last for scalar outcomes with verified installation ownership. */
   inClaim?: (tx: Tx, claim: WebhookClaim) => Promise<void>;
 }
 
 /** Scalar workers must not claim or expire receipts owned by remote transport. */
 export function legacyWebhookDeliverySql() {
-  return sql`${webhookDeliveries.scope} <> 'remote' AND ${webhookDeliveries.installationFanout} IS NULL`;
+  return sql`${webhookDeliveries.scope} <> 'remote'`;
 }
 
 function keyFilter(key: WebhookDeliveryKey) {
@@ -87,9 +94,8 @@ function logMismatch(
  * Phase 1. Deduplicates by scope key + delivery id only: a done receipt
  * suppresses matching later requests with that id, and a live claim answers
  * `in_progress`. Project receipts reject event or body conflicts. Installation
- * receipts log conflicts and retain their lifecycle reconciliation behavior.
- * A failed or expired claim can be taken over. Correctness independent of the
- * unsigned event header belongs in `inClaim`, which sees every outcome.
+ * receipts log conflicts. Only the original binding can take over a failed
+ * or expired installation claim or wake reconciliation through `inClaim`.
  */
 export async function claimWebhookDelivery(
   db: AppDb,
@@ -97,16 +103,29 @@ export async function claimWebhookDelivery(
   options: ClaimWebhookOptions = {},
 ): Promise<WebhookClaim> {
   return db.transaction(async (tx) => {
-    const claim = await claimInTransaction(tx, incoming);
-    await options.inClaim?.(tx, claim);
-    return claim;
+    const binding = incoming.installationId
+      ? ((await lockIngressBinding(tx, incoming.installationId)) ?? null)
+      : null;
+    const claim = await claimInTransaction(tx, incoming, binding);
+    if (allowsScalarDemand(claim)) await options.inClaim?.(tx, claim);
+    return claim.kind === "claimed" && incoming.installationId ? { ...claim, binding } : claim;
   });
 }
 
 export async function claimInTransaction(
   tx: Tx,
   incoming: IncomingWebhookDelivery,
+  binding: InstallationBinding | null,
+  routed?: ReadonlySet<string>,
 ): Promise<WebhookClaim> {
+  // Scalar installation receipts need only a per-delivery comparison proof,
+  // not a GitHub payload or a recoverable account identifier. Null binds an
+  // explicitly unbound admission and differs from missing historical evidence.
+  const proof =
+    incoming.scope === "installation"
+      ? "installation:v1:" +
+        hashTaskStatePayload([incoming.installationId, incoming.deliveryId, binding])
+      : null;
   const claimToken = randomUUID();
   const lease = sql`${MILLISECOND_NOW} + ${`${String(WEBHOOK_CLAIM_LEASE_MS)} milliseconds`}::interval`;
   const id = ulid();
@@ -121,6 +140,7 @@ export async function claimInTransaction(
       bodySha256: incoming.bodySha256,
       event: incoming.event,
       action: incoming.action,
+      retryPayload: proof,
       status: "claimed",
       claimToken,
       leaseUntil: lease,
@@ -132,7 +152,9 @@ export async function claimInTransaction(
     .select({
       id: webhookDeliveries.id,
       status: webhookDeliveries.status,
-      remoteOwned: sql<boolean>`${webhookDeliveries.installationFanout} IS NOT NULL`,
+      bindingMatches: proof
+        ? sql<boolean>`${webhookDeliveries.retryPayload}=to_jsonb(${proof}::text)`
+        : sql<boolean>`true`,
       event: webhookDeliveries.event,
       bodySha256: webhookDeliveries.bodySha256,
       leaseLive: sql<boolean>`${webhookDeliveries.leaseUntil} > now()`,
@@ -140,12 +162,17 @@ export async function claimInTransaction(
     .from(webhookDeliveries)
     .where(keyFilter(incoming))
     .limit(1)
-    .for("update");
-  if (!row || row.remoteOwned) return { kind: "in_progress" };
+    .for("update", routed ? { noWait: true } : undefined);
+  if (!row) throw Error("Missing conflicting receipt");
   if (row.event !== incoming.event || row.bodySha256 !== incoming.bodySha256) {
     logMismatch(incoming, row);
-    if (incoming.scope === "project") throw new WebhookDeliveryConflictError();
+    if (incoming.scope === "project" || routed?.has(row.event) || routed?.has(incoming.event))
+      throw new WebhookDeliveryConflictError();
+    if (incoming.scope === "installation")
+      return { kind: row.status === "done" ? "duplicate" : "in_progress", unverifiedBinding: true };
   }
+  if (!row.bindingMatches || (routed?.has(incoming.event) && row.status !== "done"))
+    return { kind: row.status === "done" ? "duplicate" : "in_progress", unverifiedBinding: true };
   if (row.status === "claimed" && row.leaseLive) return { kind: "in_progress" };
   if (row.status === "done") return { kind: "duplicate" };
   await tx
@@ -172,9 +199,10 @@ export async function lockWebhookClaim(
   tx: Tx,
   receiptId: string,
   claimToken: string,
+  live = false,
 ): Promise<boolean> {
   const [row] = await tx
-    .select({ id: webhookDeliveries.id })
+    .select({ id: webhookDeliveries.id, until: webhookDeliveries.leaseUntil })
     .from(webhookDeliveries)
     .where(
       and(
@@ -186,6 +214,11 @@ export async function lockWebhookClaim(
     )
     .limit(1)
     .for("update");
+  if (live && row)
+    return (
+      (await tx.execute(sql`select 1 where clock_timestamp()<${row.until}::timestamptz`)).rows
+        .length > 0
+    );
   return row !== undefined;
 }
 
@@ -199,7 +232,9 @@ export async function finishWebhookDelivery(
     .update(webhookDeliveries)
     .set({
       status: "done",
-      retryPayload: null,
+      retryPayload: sql`case when ${webhookDeliveries.scope} = 'installation'
+        and (${webhookDeliveries.retryPayload} #>> '{}') ~ '^installation:v1:[0-9a-f]{64}$'
+        then ${webhookDeliveries.retryPayload} end`,
       retryEvent: null,
       retryRoute: null,
       retryProvider: null,

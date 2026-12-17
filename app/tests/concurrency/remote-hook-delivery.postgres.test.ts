@@ -132,26 +132,19 @@ import {
   tasks,
   users,
   webhookDeliveries,
-  webhookInstallationTargets,
   workflows,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import {
-  expireRemoteHookDeliveries,
-  recoverRemoteHookDeliveries,
-  remoteHookDelivery,
-} from "@/server/git/remote-hook-delivery";
+import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { canonicalJson } from "@/server/task-state/effective-launch";
 import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import type {
   RemoteHookConsumer,
-  RemoteHookInstallationEnvelope,
   RemoteHookRetryEnvelope,
   RemoteHookTarget,
 } from "@/server/git/remote-hook-contracts";
 import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
-import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import {
   instrumentPostgresPool,
   barrier,
@@ -305,38 +298,6 @@ describePostgres("remote webhook transport", () => {
     });
   }
 
-  function installation(
-    deliveryId: string,
-  ): RemoteHookInstallationEnvelope & { deliveryId: string } {
-    return {
-      version: 1,
-      deliveryId,
-      installationId: "42",
-      event: "push",
-      action: null,
-      bodySha256: hash,
-      payload: { installation: { id: 42 }, repository: { id: 100 } },
-      receivedAt: now().toISOString(),
-    };
-  }
-
-  function candidate(
-    { installationId, ...envelope }: ReturnType<typeof installation>,
-    target: RemoteHookTarget,
-  ): RemoteHookRetryEnvelope {
-    return {
-      ...envelope,
-      target,
-      source: {
-        kind: "installation",
-        integrationId: "installation",
-        installationId,
-        lifecycleRevision: 0,
-        accessRevision: 0,
-      },
-    };
-  }
-
   const admit = (() => Promise.resolve("admitted")) satisfies RemoteHookConsumer;
 
   it("isolates matching direct IDs on GitHub and GitLab and rolls back a failed consumer", async () => {
@@ -457,275 +418,6 @@ describePostgres("remote webhook transport", () => {
       .where(eq(webhookDeliveries.deliveryId, lost.deliveryId));
     expect(rejected).toMatchObject({ status: "done", remoteOutcome: "rejected" });
     expect(rejected?.remoteRetry?.automationWitness?.integrationId).toBe("installation");
-  });
-
-  it("does not rediscover a completed historical installation delivery", async () => {
-    const envelope = installation("legacy-installation-receipt");
-    await first.db.insert(webhookDeliveries).values({
-      id: "legacy-installation-receipt",
-      scope: "installation",
-      installationId: envelope.installationId,
-      deliveryId: envelope.deliveryId,
-      event: envelope.event,
-      bodySha256: envelope.bodySha256,
-      status: "done",
-      completedAt: now(),
-    });
-    const discovery = vi.fn(() =>
-      Promise.reject(new Error("completed receipt must not rediscover")),
-    );
-    const consumer = vi.fn(admit);
-    expect(await remoteHookDelivery.fanout(first.db, envelope, discovery, consumer)).toBe(
-      "duplicate",
-    );
-    await expect(
-      remoteHookDelivery.fanout(first.db, { ...envelope, event: "different" }, discovery, consumer),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
-    expect(discovery).not.toHaveBeenCalled();
-    expect(consumer).not.toHaveBeenCalled();
-    const [receipt] = await first.db.select().from(webhookDeliveries);
-    expect(receipt?.installationFanout).toBeNull();
-    expect(await first.db.select().from(webhookInstallationTargets)).toEqual([]);
-  });
-
-  it("keeps the first recipients during backoff and refreshes the same winning source on resend", async () => {
-    await app();
-    const a = await remote("a", "ra", "shared");
-    const b = await remote("b", "rb", "shared");
-    const envelope = installation("installation-delivery");
-    const calls: string[] = [];
-    await expect(
-      remoteHookDelivery.fanout(
-        first.db,
-        envelope,
-        [candidate(envelope, a.target), candidate(envelope, b.target)],
-        (_, { input }) => {
-          calls.push(input.target.remoteId);
-          if (input.target.remoteId === "rb") return Promise.reject(new Error("target failed"));
-          return Promise.resolve("admitted");
-        },
-      ),
-    ).rejects.toThrow("target failed");
-    expect(calls).toEqual(["ra", "rb"]);
-    expect(await first.db.transaction((tx) => remoteHookDelivery.hasPending(tx, a.target))).toBe(
-      false,
-    );
-    expect(await first.db.transaction((tx) => remoteHookDelivery.hasPending(tx, b.target))).toBe(
-      true,
-    );
-    const [row] = await first.db.select().from(webhookDeliveries);
-    const started = must(row?.retryFirstFailedAt, "bound failure");
-    expect(
-      await expireRemoteHookDeliveries(first.db, {
-        now: new Date(started.getTime() + RETRY_GIVE_UP_MS - 1000),
-      }),
-    ).toBe(0);
-    expect(await first.db.select().from(webhookInstallationTargets)).toHaveLength(2);
-
-    await remote("new", "r-new", "shared");
-    await first.db
-      .update(accountIntegrations)
-      .set({ lifecycleRevision: 4, accessRevision: 6 })
-      .where(eq(accountIntegrations.id, "installation"));
-    const discover = vi.fn(() => Promise.reject(new Error("redelivery must not rediscover")));
-    const resumed: string[] = [];
-    expect(
-      await remoteHookDelivery.fanout(first.db, envelope, discover, (_, { input, automation }) => {
-        resumed.push(input.target.remoteId);
-        expect(automation).toMatchObject({
-          kind: "github_app",
-          integrationId: "installation",
-          lifecycleRevision: 4,
-          accessRevision: 6,
-        });
-        expect(input.source).toMatchObject({
-          kind: "installation",
-          lifecycleRevision: 4,
-          accessRevision: 6,
-        });
-        return Promise.resolve("admitted");
-      }),
-    ).toBe("admitted");
-    expect(discover).not.toHaveBeenCalled();
-    expect(resumed).toEqual(["rb"]);
-    const witness = must(
-      (
-        await first.db
-          .select()
-          .from(webhookInstallationTargets)
-          .where(eq(webhookInstallationTargets.remoteId, "rb"))
-      )[0],
-      "saved target",
-    );
-    expect(witness.source.lifecycleRevision).toBe(0);
-    expect(witness.sourceWitness?.lifecycleRevision).toBe(4);
-  });
-
-  it("compares immutable first inputs before a stale parent claim can be taken over", async () => {
-    await app();
-    const a = await remote("a", "ra", "shared");
-    const envelope = installation("first-input");
-    const entered = barrier();
-    const release = barrier();
-    const delivery = remoteHookDelivery.fanout(
-      first.db,
-      envelope,
-      [candidate(envelope, a.target)],
-      async () => {
-        entered.release();
-        await release.wait;
-        return "admitted";
-      },
-    );
-    await entered.wait;
-    try {
-      const discover = vi.fn(() => Promise.resolve([]));
-      await expect(
-        remoteHookDelivery.fanout(second.db, { ...envelope, event: "different" }, discover, admit),
-      ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
-      expect(discover).not.toHaveBeenCalled();
-    } finally {
-      release.release();
-      await delivery;
-    }
-  });
-
-  it("rejects mismatched takeover before the first target and cancels only one initial recipient", async () => {
-    await app();
-    const a = await remote("a", "ra", "shared");
-    const b = await remote("b", "rb", "shared");
-    const { deliveryId, ...envelope } = installation("expired-lease");
-    await first.db.insert(webhookDeliveries).values({
-      id: "bound-parent",
-      scope: "installation",
-      installationId: envelope.installationId,
-      event: envelope.event,
-      deliveryId,
-      bodySha256: envelope.bodySha256,
-      installationFanout: envelope,
-      status: "claimed",
-      claimToken: "abandoned",
-      leaseUntil: new Date(0),
-    });
-    for (const { target } of [a, b]) {
-      await first.db.insert(webhookInstallationTargets).values({
-        receiptId: "bound-parent",
-        installationId: envelope.installationId,
-        accountId,
-        projectId: target.projectId,
-        remoteId: target.remoteId,
-        target,
-        source: {
-          kind: "installation",
-          installationId: envelope.installationId,
-          integrationId: "installation",
-          lifecycleRevision: 0,
-          accessRevision: 0,
-        },
-      });
-    }
-    const seen: string[] = [];
-    const consumer: RemoteHookConsumer = (_, { input }) => {
-      seen.push(input.target.remoteId);
-      return Promise.resolve("admitted");
-    };
-    const discover = vi.fn(() => Promise.reject(new Error("first binding already stored")));
-    await expect(
-      remoteHookDelivery.fanout(
-        second.db,
-        { ...envelope, deliveryId, bodySha256: "b".repeat(64) },
-        discover,
-        consumer,
-      ),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
-    expect(seen).toEqual([]);
-
-    await first.db.transaction(async (tx) => {
-      await lockAccountDeletionAuthority(tx, accountId);
-      await tx
-        .update(projects)
-        .set({ canvasDeletionStartedAt: now() })
-        .where(eq(projects.id, a.target.projectId));
-      await remoteHookDelivery.cancelForDeletion(tx, a.target);
-      expect(await remoteHookDelivery.hasPending(tx, a.target)).toBe(false);
-      expect(await remoteHookDelivery.hasPending(tx, b.target)).toBe(true);
-    });
-    await first.db.delete(projects).where(eq(projects.id, a.target.projectId));
-    expect(
-      await remoteHookDelivery.fanout(second.db, { ...envelope, deliveryId }, discover, consumer),
-    ).toBe("admitted");
-    expect(discover).not.toHaveBeenCalled();
-    expect(seen).toEqual(["rb"]);
-    expect(
-      await first.query<{ remote_id: string; outcome: string; project_id: string | null }>(
-        "SELECT remote_id, outcome, project_id FROM webhook_installation_targets ORDER BY remote_id",
-      ),
-    ).toEqual([
-      { remote_id: "ra", outcome: "deletion_cancelled", project_id: null },
-      { remote_id: "rb", outcome: "admitted", project_id: "b" },
-    ]);
-  });
-
-  it("rejects a revoked original installation without substitution, and exhausts only due work", async () => {
-    await app();
-    const a = await remote("a", "ra", "shared");
-    const fail: RemoteHookConsumer = () => Promise.reject(new Error("retry me"));
-    const revoked = installation("revoke");
-    await expect(
-      remoteHookDelivery.fanout(first.db, revoked, [candidate(revoked, a.target)], fail),
-    ).rejects.toThrow("retry me");
-    await first.db
-      .update(accountIntegrations)
-      .set({ coverage: [], lifecycleRevision: 1 })
-      .where(eq(accountIntegrations.id, "installation"));
-    const never = vi.fn(admit);
-    expect(await remoteHookDelivery.fanout(first.db, revoked, [], never)).toBe("rejected");
-    expect(await remoteHookDelivery.fanout(first.db, revoked, [], never)).toBe("rejected");
-    expect(never).not.toHaveBeenCalled();
-    expect((await first.db.select().from(webhookInstallationTargets))[0]?.outcome).toBe("rejected");
-
-    const b = await remote("b", "rb", "other", "gitlab", "105");
-    await first.db
-      .update(accountIntegrations)
-      .set({
-        coverage: [{ fullName: "org/shared", key: "org/shared", repoId: "100" }],
-        lifecycleRevision: 2,
-      })
-      .where(eq(accountIntegrations.id, "installation"));
-    const stranded = installation("stranded");
-    await expect(
-      remoteHookDelivery.fanout(first.db, stranded, [candidate(stranded, a.target)], fail),
-    ).rejects.toThrow("retry me");
-    await expect(remoteHookDelivery.ingest(first.db, direct(b), fail)).rejects.toThrow("retry me");
-    const [row] = await first.db
-      .select()
-      .from(webhookDeliveries)
-      .where(eq(webhookDeliveries.deliveryId, "stranded"));
-    const started = must(row?.retryFirstFailedAt, "failed installation");
-    const deadline = new Date(started.getTime() + RETRY_GIVE_UP_MS);
-    await first.db
-      .update(webhookDeliveries)
-      .set({ nextAttemptAt: new Date(deadline.getTime() + 1000) })
-      .where(eq(webhookDeliveries.deliveryId, "same-id"));
-
-    expect(await recoverRemoteHookDeliveries(first.db, never, { now: deadline })).toEqual({
-      retried: 1,
-      failed: 0,
-    });
-    expect(never).not.toHaveBeenCalled();
-    expect(await first.db.transaction((tx) => remoteHookDelivery.hasPending(tx, a.target))).toBe(
-      false,
-    );
-    expect(await first.db.transaction((tx) => remoteHookDelivery.hasPending(tx, b.target))).toBe(
-      true,
-    );
-    expect(await expireRemoteHookDeliveries(first.db, { now: deadline })).toBe(1); // only the earlier terminal delivery
-    const [terminal] = await first.db
-      .select()
-      .from(webhookDeliveries)
-      .where(eq(webhookDeliveries.deliveryId, "stranded"));
-    expect(terminal?.remoteOutcome).toBe("exhausted");
-    expect(await remoteHookDelivery.fanout(first.db, stranded, [], never)).toBe("rejected");
   });
 
   it("holds the remote retirement fence through replay, then rejects late enqueue", async () => {
@@ -1957,6 +1649,7 @@ describePostgres("remote webhook transport", () => {
       payload: JsonObject,
       installationId = 42,
       event = "issue_comment",
+      db: AppDb = first.db,
     ) {
       return handleGithubAppWebhook(
         signed(
@@ -1967,10 +1660,9 @@ describePostgres("remote webhook transport", () => {
           { ...payload, installation: { id: installationId } },
         ),
         {
-          db: first.db,
+          db,
           loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
           receiveInstallation: createRemoteGithubAppInstallationReceiver({
-            fanout: remoteHookDelivery.fanout,
             consumer,
           }),
         },
@@ -1996,7 +1688,7 @@ describePostgres("remote webhook transport", () => {
       expect(await receipt(id)).toMatchObject({ status: "done", id: row.id });
     }
 
-    async function failAfterInboxInsert(body: () => Promise<void>, onlyRemote?: "rb") {
+    async function failAfterInboxInsert(body: () => Promise<void>, onlyRemote?: string) {
       // Throw after the actual prepared inbox insert, inside the transport target's transaction.
       await second.query(`
         CREATE FUNCTION forge_fail_admission() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2559,6 +2251,8 @@ describePostgres("remote webhook transport", () => {
                 : await signedNative("deleted872", deletionPayload());
             expect(result.status).toBe(500);
           });
+        if (transport === "native")
+          expect((await signedNative("deleted872", deletionPayload())).status).toBe(200);
         await processStagedForgeDelivery(
           second.db,
           h.held.id,
@@ -2571,7 +2265,7 @@ describePostgres("remote webhook transport", () => {
           decision: null,
           ...(transport === "resumed retry" ? { retryAttempts: 1 } : {}),
         });
-        if (retry) await recover("deleted872");
+        if (transport === "direct") await recover("deleted872");
         const deletion = must(
           (await deliveries()).find((d) => d.id !== h.held.id),
           "delete",
@@ -2959,6 +2653,8 @@ describePostgres("remote webhook transport", () => {
             expect(res.status).toBe(500);
           });
         else expect((await h.send(872, "deleted")).status).toBe(200);
+        if (ordering === "native retry")
+          expect((await signedNative("deleted872", deletionPayload())).status).toBe(200);
         if (ordering === "copy first" || retry) {
           await h.link();
           const copy = must(
@@ -2978,7 +2674,7 @@ describePostgres("remote webhook transport", () => {
         }
         if (retry) {
           await agePrompts();
-          await recover("deleted872");
+          if (ordering === "direct retry") await recover("deleted872");
         }
         const deletion = must(
           (await deliveries()).find((d) => d.id !== h.held.id && d.createProjectId === "b"),
@@ -4303,9 +3999,10 @@ describePostgres("remote webhook transport", () => {
         const send = (raw: JsonObject, event: string) =>
           kind === "direct" ? signedDirect(row, id, raw, event) : signedNative(id, raw, 42, event);
         consumer = createForgeRemoteIngress({});
-        expect((await send(comment(63, 354, "@unc implement"), "issue_comment")).status).not.toBe(
-          200,
-        );
+        if (kind === "direct")
+          expect((await send(comment(63, 354, "@unc implement"), "issue_comment")).status).not.toBe(
+            200,
+          );
         expect(
           await first.query("select id from webhook_deliveries where delivery_id=$1", [id]),
         ).toEqual([]);
@@ -4408,11 +4105,14 @@ describePostgres("remote webhook transport", () => {
         const direct = () => signedDirect(row, "direct", raw, "push");
         const native = () => signedNative("installation", raw, 42, "push");
         const appFirst = firstCopy === "installation";
-        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        if (appFirst) {
+          consumer = original;
+          expect((await native()).status).toBe(200);
+        } else expect((await direct()).status).not.toBe(200);
         await add(3);
         consumer = original;
         expect((await (appFirst ? direct() : native())).status).toBe(200);
-        await recover(firstCopy);
+        if (!appFirst) await recover(firstCopy);
         const work = async () =>
           first.query(
             "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
@@ -4455,15 +4155,20 @@ describePostgres("remote webhook transport", () => {
         const direct = () => signedDirect(row, "machine-direct", raw, "pull_request");
         const native = () => signedNative("machine-native", raw, 42, "pull_request");
         const appFirst = kind === "installation";
-        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        if (appFirst) {
+          consumer = original;
+          expect((await native()).status).toBe(200);
+        } else expect((await direct()).status).not.toBe(200);
         const fact = async () =>
           first.query(
             "select access_target#>'{frozen,machine}' machine,access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
           );
-        await recoverMachineFacts(first.db);
-        expect(await fact()).toMatchObject([
-          { machine: { state: "reserved", recipients: [] }, completion: null },
-        ]);
+        if (!appFirst) {
+          await recoverMachineFacts(first.db);
+          expect(await fact()).toMatchObject([
+            { machine: { state: "reserved", recipients: [] }, completion: null },
+          ]);
+        } else expect(await fact()).toMatchObject([{ machine: { state: "admitted", copies: [] } }]);
         consumer = original;
         if (kind === "rotated" || kind === "expired") {
           if (kind === "expired")
@@ -4482,8 +4187,7 @@ describePostgres("remote webhook transport", () => {
         }
         expect((await (appFirst ? direct() : native())).status).toBe(200);
         await recoverMachineFacts(first.db);
-        if (kind === "direct" || appFirst)
-          await recover(appFirst ? "machine-native" : "machine-direct");
+        if (kind === "direct") await recover("machine-direct");
         await recoverMachineFacts(first.db);
         expect(await fact()).toMatchObject([
           { machine: { state: "admitted", recipients: [] }, completion: "handed_off" },
@@ -7281,73 +6985,157 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
     });
 
-    it("retries only the failed native target and preserves its first routing default", async () => {
+    it.each(["current", "rebound"] as const)(
+      "signals a delayed signed inbox mint refusal only for the %s incarnation",
+      async (mode) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        expect((await signedNative("mint", comment(40, 100, "@unc implement"))).status).toBe(200);
+        const entered = barrier(),
+          release = barrier();
+        const { GithubAppApiError } = await import("@/server/git/github-app/client");
+        vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementationOnce(
+          async () => {
+            entered.release();
+            await release.wait;
+            throw new GithubAppApiError("mint", 422);
+          },
+        );
+        const processing = processPending(second.db);
+        await Promise.race([
+          entered.wait,
+          processing.then(() => {
+            throw Error("no token request");
+          }),
+        ]);
+        const state = () => first.query("select * from github_app_installation_reconciles");
+        if (mode === "rebound") {
+          const github = createFakeGithubApp();
+          github.install(42, { login: "org", repos: [{ id: 100, fullName: "org/shared" }] });
+          expect(
+            (
+              await syncInstallation(first.db, {
+                installationId: 42,
+                trigger: "bind",
+                bind: { accountId, userId },
+                github: github.deps,
+              })
+            ).kind,
+          ).toBe("bound");
+        }
+        const before = await state();
+        release.release();
+        await processing;
+        if (mode === "rebound") expect(await state()).toEqual(before);
+        else expect(await state()).not.toEqual(before);
+      },
+    );
+    it("commits once under concurrent redelivery and never elects later attachments", async () => {
       const ra = await remote("a", "ra", "shared");
       const rb = await remote("b", "rb", "shared");
+      await remote("a", "other", "other", "github", "101");
       await installApp(["a", "b"]);
       const a = await activate(ra);
       const b = await activate(rb);
-      const repository = { origin, id: repoId };
-      async function setDefault(projectId: string) {
-        await first.db.transaction(async (tx) => {
+      const setDefault = (id: string) =>
+        first.db.transaction(async (tx) => {
           await lockRemoteCoverage(tx, accountId);
-          await setForgeRepositoryDefaultProject(tx, a.connection, repository, projectId);
+          await setForgeRepositoryDefaultProject(tx, a.connection, { origin, id: repoId }, id);
         });
+      await setDefault("b");
+      const raw = comment(40, 100, "@unc implement once");
+      const entered = barrier(),
+        release = barrier();
+      const write = must(consumer.installation, "App ingress");
+      consumer.installation = async (...args) => {
+        await write(...args);
+        entered.release();
+        await release.wait;
+      };
+      const send = (db: AppDb) => signedNative("once", raw, 42, "issue_comment", db);
+      const pending = send(first.db);
+      await entered.wait;
+      const duplicate = send(second.db);
+      try {
+        expect(await env.waitUntilBlocked(second, { operation: duplicate })).toContain(first.pid);
+      } finally {
+        release.release();
       }
-      await setDefault("a");
-      const id = "fanout-retry";
-      const payload = comment(40, 100, "@unc implement native retry");
-      await failAfterInboxInsert(async () => {
-        expect((await signedNative(id, payload)).status).toBe(500);
-      }, "rb");
-      const before = await receipt(id);
-      const targets = () =>
-        first.db
-          .select()
-          .from(webhookInstallationTargets)
-          .where(eq(webhookInstallationTargets.receiptId, before.id))
-          .orderBy(webhookInstallationTargets.remoteId);
-      const originalTargets = await targets();
-      expect(originalTargets).toMatchObject([
-        { remoteId: "ra", outcome: "admitted" },
-        { remoteId: "rb", outcome: null },
-      ]);
-      for (const recipient of originalTargets) expect(recipient.source.forgeRouting).toBeDefined();
-      const [alreadyAdmitted] = await deliveries();
-      const settledSibling = must(alreadyAdmitted, "settled sibling's sole admitted inbox");
-      expect(settledSibling.createProjectId).toBe("a");
-      expect(await deliveries()).toHaveLength(1);
-      expect(await aliases()).toEqual([]);
-
+      expect((await pending).status).toBe(200);
+      expect(await (await duplicate).json()).toEqual({ status: "duplicate" });
+      expect(await deliveries()).toHaveLength(2);
       const rc = await remote("c", "rc", "shared");
       await grantApp(["c"]);
       await activate(rc);
-      await setDefault(b.target.projectId);
-      await recover(id);
-      expect(await targets()).toMatchObject([
-        { ...must(originalTargets[0], "settled first target"), outcome: "admitted" },
-        {
-          remoteId: "rb",
-          outcome: "admitted",
-          source: must(originalTargets[1], "frozen second target").source,
-        },
-      ]);
-      const pending = await deliveries();
-      expect(pending).toHaveLength(2);
-      const resumed = must(
-        pending.find((row) => row.id !== settledSibling.id),
-        "recovered target inbox",
-      );
-      expect(resumed.createProjectId).toBe("a");
-      await processStagedForgeDelivery(first.db, resumed.id);
-      await processStagedForgeDelivery(first.db, settledSibling.id);
-      const task = await assertCreated(a);
-      expect(await first.db.select().from(tasks)).toHaveLength(1);
-      expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);
-      expect(await (await signedNative(id, payload)).json()).toEqual({ status: "duplicate" });
+      await setDefault("a");
+      expect(await (await send(second.db)).json()).toEqual({ status: "duplicate" });
       expect(await deliveries()).toHaveLength(2);
-      expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
+      expect((await signedDirect(a, "once", raw)).status).toBe(200);
+      const attempts = await deliveries();
+      expect(attempts).toHaveLength(3);
+      for (const row of attempts.filter((d) => d.createProjectId === "b"))
+        await processStagedForgeDelivery(second.db, row.id);
+      await processPending();
+      await assertCreated(b);
+      expect(await first.db.$count(tasks)).toBe(1);
+      expect(await aliases()).toHaveLength(1);
+      expect(await first.db.$count(taskInputMailbox)).toBe(0);
     });
+
+    it.each([6, 50])(
+      "commits all %i signed attachments in one transaction after full rollback",
+      async (size) => {
+        const ids = Array.from({ length: size }, (_, i) => "proj" + String(i).padStart(2, "0"));
+        const rows = [];
+        for (const id of ids) rows.push(await remote(id, "r" + id, "shared"));
+        await installApp(ids);
+        for (const row of rows) await activate(row);
+        const measured = instrumentPostgresPool(first.db.$client);
+        const payload = comment(40, 100, "@unc implement");
+        const run = async (phase: string, id: string, status: number) => {
+          measured.start();
+          const started = performance.now();
+          const response = await signedNative(id, payload);
+          const elapsed = performance.now() - started;
+          measured.stop();
+          const { queries, checkouts } = measured;
+          console.info("APP measurement", {
+            size,
+            phase,
+            elapsed,
+            statements: queries.length,
+            rows: queries.reduce((sum, q) => sum + (q.rowCount ?? 0), 0),
+            checkouts: checkouts.length,
+          });
+          expect(response.status).toBe(status);
+          expect(checkouts).toHaveLength(1);
+          expect(queries.filter((q) => /^begin/i.test(q.sql))).toHaveLength(1);
+          expect(queries.filter((q) => q.sql.includes("SELECT t.idx"))).toHaveLength(
+            phase === "duplicate" ? 0 : 1,
+          );
+          expect(queries.at(-1)?.sql.toLowerCase()).toContain(
+            status === 500 ? "rollback" : "commit",
+          );
+        };
+        try {
+          await failAfterInboxInsert(
+            () => run("rollback", "retry", 500),
+            "r" + must(ids.at(-1), "last"),
+          );
+          expect(await first.query("select id from webhook_deliveries")).toEqual([]);
+          expect(await deliveries()).toHaveLength(0);
+          await run("retry", "retry", 200);
+          expect(await deliveries()).toHaveLength(size);
+          await run("duplicate", "retry", 200);
+          expect(await deliveries()).toHaveLength(size);
+          await run("fresh", "fresh", 200);
+          expect(await deliveries()).toHaveLength(2 * size);
+        } finally {
+          measured.restore();
+        }
+      },
+    );
 
     async function splitCredentials(event: "comment.created" | "pr.updated" = "comment.created") {
       const ra = await remote("a", "ra", "shared");
@@ -8144,7 +7932,7 @@ describePostgres("remote webhook transport", () => {
           (await blockersFor(b)).some(
             (reason) => reason.includes("admission") || reason.includes("delivery recovery"),
           ),
-        ).toBe(true);
+        ).toBe(lane === "direct");
         await first.query(
           "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='b'",
         );
@@ -8153,7 +7941,8 @@ describePostgres("remote webhook transport", () => {
             .deletion.procedures.project.createCaller(browserContext())
             .deleteForAccount({ accountId, id: "b" }),
         ).toEqual({ status: "deleted" });
-        await recover(id);
+        if (lane === "direct") await recover(id);
+        else expect((await send()).status).toBe(200);
         const facts = () =>
           first.db.$count(integrationInbox, sql`access_target#>>'{frozen,target,remoteId}'='ra'`);
         expect(await facts()).toBe(1);
@@ -8162,7 +7951,7 @@ describePostgres("remote webhook transport", () => {
         expect((await deliveries()).filter((d) => d.createProjectId === "b")).toEqual([]);
       },
     );
-    it("blocks only the owning attachment while native hook admission awaits recovery", async () => {
+    it("blocks only committed inbox work on the owning attachment", async () => {
       const ra = await remote("a", "ra", "shared");
       const gitlab = await remote("a", "gl", "other", "gitlab", "101");
       await installApp(["a"]);
@@ -8170,12 +7959,12 @@ describePostgres("remote webhook transport", () => {
       await failAfterInboxInsert(async () => {
         expect((await signedNative("owned", comment(31, 300, "@unc implement"))).status).toBe(500);
       });
-      const admission = "Finish or reconcile pending installation target admission before removal.";
-      expect(await blockersFor(ra)).toContain(admission);
+      expect(await blockersFor(ra)).not.toContain(
+        "Finish or reconcile pending forge delivery before removal.",
+      );
       expect(await blockersFor(gitlab)).toEqual([]);
-      await recover("owned");
+      expect((await signedNative("owned", comment(31, 300, "@unc implement"))).status).toBe(200);
       const blockers = await blockersFor(ra);
-      expect(blockers).not.toContain(admission);
       expect(blockers).toContain("Finish or reconcile pending forge delivery before removal.");
       expect(await blockersFor(gitlab)).toEqual([]);
     });
@@ -9012,35 +8801,20 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("renews only the transport witness and never replaces or upgrades a frozen Forge grant", async () => {
+    it("never replaces or upgrades an admitted Forge grant", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const a = await activate(row);
       const renewal = comment(80, 501, "@unc implement do not upgrade this grant");
       const removed = comment(81, 502, "@unc implement do not replace this source");
-      await failAfterInboxInsert(async () => {
-        expect((await signedNative("renewal", renewal)).status).toBe(500);
-        expect((await signedNative("replacement", removed)).status).toBe(500);
-      });
-      const renewed = await receipt("renewal");
-      const replaced = await receipt("replacement");
-      const renewalDue = must(renewed.nextAttemptAt, "renewal retry due");
-      await first.db
-        .update(webhookDeliveries)
-        .set({ nextAttemptAt: new Date(renewalDue.getTime() + 1_000) })
-        .where(eq(webhookDeliveries.id, replaced.id));
+      expect((await signedNative("renewal", renewal)).status).toBe(200);
+      expect((await signedNative("replacement", removed)).status).toBe(200);
       await first.db
         .update(accountIntegrations)
         .set({ lifecycleRevision: 1, accessRevision: 1 })
         .where(eq(accountIntegrations.id, "installation"));
-      await recover("renewal");
-      const [sameSource] = await first.db
-        .select()
-        .from(webhookInstallationTargets)
-        .where(eq(webhookInstallationTargets.receiptId, renewed.id));
-      expect(sameSource).toMatchObject({
-        source: { integrationId: "installation", lifecycleRevision: 0, accessRevision: 0 },
-        sourceWitness: { integrationId: "installation", lifecycleRevision: 1, accessRevision: 1 },
+      expect(await (await signedNative("renewal", renewal)).json()).toEqual({
+        status: "duplicate",
       });
       await processPending();
       expect(await aliases()).toEqual([]);
@@ -9068,15 +8842,8 @@ describePostgres("remote webhook transport", () => {
           b.target.projectId,
         );
       });
-      await recover("replacement");
-      const [original] = await first.db
-        .select()
-        .from(webhookInstallationTargets)
-        .where(eq(webhookInstallationTargets.receiptId, replaced.id));
-      expect(original).toMatchObject({
-        remoteId: "ra",
-        outcome: "rejected",
-        source: { integrationId: "installation", installationId: "42" },
+      expect(await (await signedNative("replacement", removed)).json()).toEqual({
+        status: "duplicate",
       });
       await processPending();
       expect(await aliases()).toMatchObject([{ ownerTaskId: task.id }]);

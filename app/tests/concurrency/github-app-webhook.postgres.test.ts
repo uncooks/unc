@@ -1,3 +1,9 @@
+import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
+import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
+import {
+  accountGithubAppRouter,
+  setAccountGithubAppDepsForTests,
+} from "@/server/trpc/routers/account-github-app";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
@@ -12,7 +18,7 @@ import type { CoverageFence } from "@/lib/connection-label";
 import { githubWebhookPayload, gitlabWebhookPayload } from "../helpers/fake-forge-webhooks";
 import * as webhookIngest from "@/server/git/webhook-ingest";
 import { createHash, createHmac } from "node:crypto";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encryptAppSecret, encryptGithubAppSecret } from "@/server/app-secrets";
 import { InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { AppDb } from "@/server/db/client";
@@ -109,12 +115,14 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   let github: FakeGithubApp;
   let unregister: (() => void)[] = [];
 
-  const db = (session: PostgresSession): AppDb => session.db;
+  const db = (session: Pick<PostgresSession, "db">): AppDb => session.db;
 
   async function deliver(
-    session: PostgresSession,
+    session: Pick<PostgresSession, "db">,
     message: ReturnType<typeof signed>,
     headers: { event: string; id: string },
+    syncHooks?: Parameters<typeof syncInstallation>[1]["hooks"],
+    native = false,
   ) {
     return handleGithubAppWebhook(
       new Request("https://unc.test/api/webhooks/github-app", {
@@ -129,6 +137,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       }),
       {
         db: db(session),
+        syncHooks,
+        receiveInstallation: native
+          ? createRemoteGithubAppInstallationReceiver({ consumer: createForgeRemoteIngress() })
+          : undefined,
         github: github.deps,
         loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
       },
@@ -181,6 +193,442 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(outcome.kind).toBe("bound");
   }
 
+  describe("installation demand boundary", () => {
+    const signal = (id: string) => deliver(keeper, lifecycle("added"), { event: "ping", id });
+    const snapshot = () =>
+      keeper.query("select * from github_app_installation_reconciles order by installation_id");
+    const job = () => createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
+    async function claimed() {
+      const worker = job();
+      const [item] = await worker.claim(db(first), { limit: 1 });
+      if (!item) throw Error("missing installation claim");
+      return { worker, item };
+    }
+    function context(database: AppDb) {
+      const userId = "gh-user",
+        accountId = "gh-account",
+        createdAt = new Date();
+      return {
+        db: database,
+        session: {
+          session: {
+            id: "s",
+            userId,
+            activeOrganizationId: accountId,
+            token: "test",
+            expiresAt: new Date(Date.now() + 86400000),
+            createdAt,
+            updatedAt: createdAt,
+          },
+          user: {
+            id: userId,
+            email: "gh@example.test",
+            emailVerified: true,
+            name: "GH User",
+            image: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        },
+      };
+    }
+    const zero = (session: Pick<PostgresSession, "db">, id: string, event = "push") =>
+      deliver(
+        session,
+        lifecycle("push", { repository: { id: 7, full_name: "acme/api" } }),
+        { id, event },
+        undefined,
+        true,
+      );
+    async function selected() {
+      const [row] = await keeper.query<{ id: string }>(
+        "select id from account_integrations where external_id='42'",
+      );
+      return { integrationId: row!.id };
+    }
+    it("refreshes only an exact zero-target duplicate on its original incarnation", async () => {
+      await bindSeed();
+      for (const id of ["old", "historical"]) expect((await zero(first, id)).status).toBe(200);
+      const before = await reconcileState();
+      expect((await zero(first, "old")).status).toBe(200);
+      expect((await reconcileState())?.generation).toBe(before!.generation + 1);
+      await keeper.query(
+        "update webhook_deliveries set retry_payload=null where delivery_id='historical'",
+      );
+      const unchanged = await snapshot();
+      expect((await zero(first, "old", "installation")).status).toBe(409);
+      expect((await zero(first, "historical")).status).toBe(200);
+      expect(await snapshot()).toEqual(unchanged);
+      await bindSeed();
+      const rebound = await snapshot();
+      await zero(first, "old");
+      expect(await snapshot()).toEqual(rebound);
+    });
+    it.each(["Remove", "bind"] as const)(
+      "retries cleanly behind uncommitted %s",
+      async (action) => {
+        if (action === "Remove") await bindSeed();
+        const gate = gateBeforeCommit(first, [], action === "bind" ? "kind" : undefined);
+        const operation =
+          action === "Remove"
+            ? accountGithubAppRouter.createCaller(context(gate.db)).remove(await selected())
+            : syncInstallation(gate.db, {
+                installationId: 42,
+                trigger: "bind",
+                bind: { accountId: "gh-account", userId: "gh-user" },
+                github: github.deps,
+              });
+        await Promise.race([gate.entered, operation]);
+        const request = zero(second, "race");
+        try {
+          expect(await env.waitUntilBlocked(second, { operation: request })).toContain(first.pid);
+          expect(await keeper.query("select * from webhook_deliveries")).toHaveLength(0);
+        } finally {
+          gate.release();
+        }
+        await operation;
+        expect((await request).status).toBe(500);
+        expect((await zero(second, "race")).status).toBe(200);
+        expect(await keeper.query("select status from webhook_deliveries")).toHaveLength(1);
+        expect((await reconcileState())!.generation).toBe((await reconcileState())!.reconciled + 1);
+      },
+    );
+    it.each(["Remove", "bind"] as const)(
+      "commits signed intake before %s and retires only that generation",
+      async (action) => {
+        if (action === "Remove") await bindSeed();
+        const gate = gateBeforeCommit(first, [], "kind");
+        const request = zero({ db: gate.db }, "race");
+        await Promise.race([gate.entered, request]);
+        const operation =
+          action === "Remove"
+            ? accountGithubAppRouter.createCaller(context(second.db)).remove(await selected())
+            : syncInstallation(second.db, {
+                installationId: 42,
+                trigger: "bind",
+                bind: { accountId: "gh-account", userId: "gh-user" },
+                github: github.deps,
+              });
+        try {
+          expect(await env.waitUntilBlocked(second, { operation })).toContain(first.pid);
+        } finally {
+          gate.release();
+        }
+        expect((await request).status).toBe(200);
+        await operation;
+        expect(await runReconcileJob(third)).toEqual([]);
+        const before = await snapshot();
+        expect((await zero(second, "race")).status).toBe(200);
+        expect(await snapshot()).toEqual(before);
+      },
+    );
+    it.each([true, false])(
+      "rejects manual refresh after same-ID reconnect (failure=%s)",
+      async (failure) => {
+        await bindSeed();
+        const caller = accountGithubAppRouter.createCaller(context(first.db));
+        const input = await selected();
+        setAccountGithubAppDepsForTests(github.deps);
+        const entered = barrier(),
+          release = barrier();
+        let pause = true;
+        github.setIntercept(async ({ path }) => {
+          if (pause && path === lookup) {
+            pause = false;
+            entered.release();
+            await release.wait;
+            if (failure) return new Response("{}", { status: 503 });
+          }
+          return undefined;
+        });
+        try {
+          const pending = caller.refreshCoverage(input);
+          await Promise.race([entered.wait, pending]);
+          await bindSeed();
+          const state = await snapshot(),
+            row = await installationRow(),
+            causes = await mandatoryCauses();
+          release.release();
+          await expect(pending).rejects.toThrow("integration_not_found");
+          expect(await snapshot()).toEqual(state);
+          expect(await installationRow()).toEqual(row);
+          expect(await mandatoryCauses()).toEqual(causes);
+          expect((await caller.refreshCoverage(input)).repoCount).toBe(2);
+        } finally {
+          release.release();
+          setAccountGithubAppDepsForTests(null);
+        }
+      },
+    );
+    it("leaves all fresh demand on bounded reconnect exhaustion", async () => {
+      await bindSeed();
+      let reads = 0;
+      const before = await reconcileState();
+      await expect(
+        syncInstallation(first.db, {
+          installationId: 42,
+          trigger: "bind",
+          bind: { accountId: "gh-account", userId: "gh-user" },
+          github: github.deps,
+          hooks: {
+            afterFetch: async () => {
+              expect((await zero(second, "advance-" + String(++reads))).status).toBe(200);
+            },
+          },
+        }),
+      ).rejects.toMatchObject({ reason: "conflict" });
+      expect(reads).toBe(3);
+      expect(await reconcileState()).toEqual({
+        generation: before!.generation + 3,
+        reconciled: before!.reconciled,
+      });
+      expect(await runReconcileJob(third)).toEqual(["42"]);
+    });
+    it("admits permission refresh only against the locked, current installation", async () => {
+      const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+      const permissions = createRemoteAutomation(second.db).jobs.permissions;
+      const refresh = () => permissions.claim(second.db, { limit: 1 });
+      await bindSeed();
+      await keeper.query(
+        "update account_integrations set config=config-'capabilities';update github_app_installation_reconciles set updated_at=now()-interval '1 hour'",
+      );
+      const gate = gateBeforeCommit(first, [], "kind");
+      const operation = syncInstallation(gate.db, {
+        installationId: 42,
+        trigger: "bind",
+        bind: { accountId: "gh-account", userId: "gh-user" },
+        github: github.deps,
+      });
+      try {
+        await Promise.race([gate.entered, operation]);
+        expect(await refresh()).toEqual({ worked: false });
+      } finally {
+        gate.release();
+      }
+      await operation;
+      expect(await refresh()).toEqual({ worked: false });
+      await keeper.query(
+        "update account_integrations set config=config-'capabilities';update github_app_installation_reconciles set updated_at=now()-interval '1 hour'",
+      );
+      expect(await refresh()).toEqual({ worked: true });
+      expect(await runReconcileJob(third)).toEqual(["42"]);
+    });
+    it("does not start a provider read with an expired, unchanged token", async () => {
+      await bindSeed();
+      await signal("expire");
+      const { worker, item } = await claimed();
+      await keeper.query(
+        "update github_app_installation_reconciles set claim_until=clock_timestamp()-interval '1 second'",
+      );
+      const before = await snapshot(),
+        count = github.requests.length;
+      await worker.complete(item, await worker.run(item));
+      expect(await snapshot()).toEqual(before);
+      expect(github.requests).toHaveLength(count);
+    });
+    it("refetches when signed demand follows the final page and never transfers the job", async () => {
+      await bindSeed();
+      github.installations.get(42)?.repos.splice(1, 1);
+      const fetched = barrier(),
+        resume = barrier();
+      let reads = 0;
+      const bind = syncInstallation(db(first), {
+        installationId: 42,
+        trigger: "bind",
+        bind: { accountId: "gh-account", userId: "gh-user" },
+        github: github.deps,
+        hooks: {
+          afterFetch: async () => {
+            if (++reads === 1) {
+              fetched.release();
+              await resume.wait;
+            }
+          },
+        },
+      });
+      await fetched.wait;
+      github.installations.get(42)?.repos.push(B);
+      const held = barrier(),
+        release = barrier();
+      const pending = deliver(
+        second,
+        lifecycle("added", { repositories_added: [B] }),
+        { id: "grant", event: "installation_repositories" },
+        {
+          afterSnapshot: async () => {
+            held.release();
+            await release.wait;
+          },
+        },
+      );
+      await held.wait;
+      resume.release();
+      try {
+        expect((await bind).kind).toBe("bound");
+        expect(reads).toBe(2);
+        expect(await coverageIds()).toEqual([A.id, B.id]);
+      } finally {
+        release.release();
+      }
+      const calls = github.requests.length;
+      await pending;
+      expect(await runReconcileJob(third)).toEqual([]);
+      expect(github.requests).toHaveLength(calls);
+      await signal("fresh");
+      expect(await runReconcileJob(third)).toEqual(["42"]);
+    });
+
+    it("retires exact App claims at mounted zero-project account cascade, not before", async () => {
+      await bindSeed();
+      await signal("before-delete");
+      const { worker, item } = await claimed();
+      await keeper.query(
+        `insert into github_app_installation_reconciles(installation_id,generation,due_at) values ('999',1,now()+interval '1 day')`,
+      );
+      const before = await snapshot();
+      const entered = barrier(),
+        resume = barrier();
+      let pause = true;
+      github.setIntercept(async ({ path }) => {
+        if (pause && path === lookup) {
+          pause = false;
+          entered.release();
+          await resume.wait;
+          return new Response("{}", { status: 503 });
+        }
+        return undefined;
+      });
+      const work = worker.run(item);
+      await entered.wait;
+      const { accountRouter } = await import("@/server/trpc/routers/account");
+      const accountId = "gh-account",
+        userId = "gh-user";
+      const caller = accountRouter.createCaller(context(second.db));
+      await keeper.query(`create function deny_delete() returns trigger language plpgsql as $$begin raise exception 'rollback account cascade';end$$;
+        create trigger deny_delete before delete on accounts for each row execute function deny_delete()`);
+      try {
+        await expect(caller.delete({ accountId })).rejects.toThrow();
+        expect(await snapshot()).toEqual(before);
+        expect(await installationRow()).toBeDefined();
+        await keeper.query("drop trigger deny_delete on accounts");
+        expect(await caller.delete({ accountId })).toEqual({ status: "deleted" });
+        expect(await installationRow()).toBeUndefined();
+        expect((await snapshot())[1]).toEqual(before[1]);
+        expect(await runReconcileJob(third)).toEqual([]);
+        await keeper.query(
+          "insert into accounts(id,slug,created_at) values ('replacement','replacement',now())",
+        );
+        await syncInstallation(db(keeper), {
+          installationId: 42,
+          trigger: "bind",
+          bind: { accountId: "replacement", userId },
+          github: github.deps,
+        });
+        await signal("after-delete");
+      } finally {
+        resume.release();
+      }
+      const fresh = await snapshot();
+      await worker.complete(item, await work);
+      expect(await snapshot()).toEqual(fresh);
+      expect(await runReconcileJob(third)).toEqual(["42"]);
+    });
+    it.each(["failed", "expired"] as const)(
+      "retains immutable proof across %s claim and same-id reconnect",
+      async (kind) => {
+        await bindSeed();
+        const body = lifecycle("suspend");
+        const send = (id: string) => deliver(second, body, { id, event: "installation" });
+        for (const id of ["live", "stale"]) {
+          await claimWebhookDelivery(db(first), incoming(id, body.sha));
+        }
+        const proof = () =>
+          keeper.query(
+            "select delivery_id,retry_payload from webhook_deliveries order by delivery_id",
+          );
+        const original = await proof();
+        await keeper.query(
+          kind === "failed"
+            ? "update webhook_deliveries set status='failed',claim_token=null,lease_until=null"
+            : "update webhook_deliveries set lease_until=now()-interval '1 second'",
+        );
+        expect((await send("live")).status).toBe(200);
+        expect(await proof()).toEqual(original);
+        await bindSeed();
+        const before = await snapshot(),
+          count = github.requests.length;
+        await send("stale");
+        await send("live");
+        expect(await snapshot()).toEqual(before);
+        expect(await proof()).toEqual(original);
+        expect(github.requests).toHaveLength(count);
+      },
+    );
+
+    it.each(["before run", "after lookup", "before completion"] as const)(
+      "stops an old claim %s",
+      async (phase) => {
+        await bindSeed();
+        await signal("old");
+        const { worker, item } = await claimed();
+        const entered = barrier(),
+          resume = barrier();
+        let pause = phase === "after lookup";
+        github.setIntercept(async ({ path }) => {
+          if (pause && path === lookup) {
+            pause = false;
+            entered.release();
+            await resume.wait;
+          }
+          return undefined;
+        });
+        const pending = phase === "before run" ? null : worker.run(item);
+        if (phase === "after lookup") await entered.wait;
+        if (phase === "before completion") await pending;
+        await bindSeed();
+        expect(await runReconcileJob(third)).toEqual([]);
+        await signal("new");
+        const before = await snapshot(),
+          count = github.requests.length;
+        resume.release();
+        const result = await (pending ?? worker.run(item));
+        await worker.complete(item, result);
+        expect(await snapshot()).toEqual(before);
+        expect(github.requests).toHaveLength(count);
+        expect(await runReconcileJob(third)).toEqual(["42"]);
+      },
+    );
+
+    it.each([true, false])(
+      "rejects completion after a lease expires while waiting without takeover (failure=%s)",
+      async (failure) => {
+        await bindSeed();
+        await signal("lease");
+        if (failure)
+          github.setIntercept(({ path }) =>
+            path === lookup ? new Response("{}", { status: 503 }) : undefined,
+          );
+        const { worker, item } = await claimed();
+        const result = await worker.run(item);
+        expect("retryable" in result).toBe(failure);
+        const causes = await mandatoryCauses();
+        await second.query("begin");
+        await second.query(
+          "update github_app_installation_reconciles set claim_until=clock_timestamp()-interval '1 second'",
+        );
+        const expected = await second.query("select * from github_app_installation_reconciles");
+        const finishing = worker.complete(item, result);
+        try {
+          expect(await env.waitUntilBlocked(first, { operation: finishing })).toContain(second.pid);
+        } finally {
+          await second.query("commit");
+        }
+        await finishing;
+        expect(await snapshot()).toEqual(expected);
+        expect(await mandatoryCauses()).toEqual(causes);
+      },
+    );
+  });
   async function pinAppRoute() {
     const owner = { accountId: "gh-account", projectId: "gh-remote-project" };
     await db(keeper)
@@ -1652,7 +2100,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await again.json()).toEqual({ status: "duplicate" });
   });
 
-  it("keeps a ping-header replay's bump while the live claim reconciles a stale read", async () => {
+  it("ignores a changed header and keeps an exact replay bump during a stale read", async () => {
     await bindSeed();
     const message = lifecycle("removed", { repositories_removed: [B] });
     const held = barrier();
@@ -1683,6 +2131,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     github.installations.get(42)?.repos.splice(1, 1);
     const replay = await deliver(second, message, { event: "ping", id: "live-1" });
     expect(replay.status).toBe(202);
+    expect(await reconcileState()).toEqual({ generation: 1, reconciled: 0 });
+    expect(
+      (await deliver(second, message, { event: "installation_repositories", id: "live-1" })).status,
+    ).toBe(202);
     held.release();
     expect((await slow).status).toBe(200);
     expect(await coverageIds()).toEqual([A.id, B.id]);

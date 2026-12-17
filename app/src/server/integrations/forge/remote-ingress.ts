@@ -49,6 +49,7 @@ import {
   isForgeRemoteActivated,
   matchesForgeRemoteSubscription,
   prepareForgeRemoteAuthority,
+  snapshotForgeRemote,
   revalidateForgeRemoteAuthority,
 } from "./remote-authority";
 import {
@@ -439,13 +440,19 @@ export async function previewRemoteRouting(
 async function firstBind(
   tx: Tx,
   { input, automation }: RemoteHookAdmittedDelivery,
+  selected?: {
+    routes: Map<string, Routing>;
+    authority: ForgeRemoteAuthority;
+    discovery: Awaited<ReturnType<typeof discoverDestinations>>;
+  },
 ): Promise<ForgeRoutingSnapshot> {
   assertRemoteCoverageHeld(tx, input.target.accountId);
-  const authority = automation
-    ? await prepareForgeRemoteAuthority(tx, input.target, automation)
-    : null;
+  const authority =
+    selected?.authority ??
+    (automation ? await prepareForgeRemoteAuthority(tx, input.target, automation) : null);
   if (!authority) return { version: 1, authority: null, occurrences: [] };
-  const discovery = await discoverDestinations(tx, input.target, authority);
+  const discovery =
+    selected?.discovery ?? (await discoverDestinations(tx, input.target, authority));
   const bots =
     input.target.provider === "gitlab"
       ? await tx
@@ -501,6 +508,12 @@ async function firstBind(
         ? ["direct", input.target.remoteId]
         : ["installation", input.source.installationId];
     const observed = observedOccurrences?.get(item.occurrenceId) ?? item;
+    // Every App source shares the installation connection and canonical repository.
+    // Freeze a single routing decision before inserting the first independent attempt.
+    const route =
+      selected?.routes.get(item.occurrenceId) ??
+      (await freezeRouting(tx, item, authority, discovery));
+    selected?.routes.set(item.occurrenceId, route);
     occurrences.push({
       occurrenceId: forgeRoutingAttemptId([
         input.target.accountId,
@@ -522,7 +535,7 @@ async function firstBind(
       isDelete: item.isDelete,
       reopenAuthority: item.reopenAuthority,
       routing: {
-        ...(await freezeRouting(tx, item, authority, discovery)),
+        ...route,
         semanticHash: forgeSemanticContentHash({
           payload: observed.payload,
           actor: observed.envelope.actor,
@@ -537,7 +550,7 @@ async function firstBind(
 async function stageFacts(
   tx: Tx,
   input: RemoteHookRetryEnvelope,
-  reservation?: { binding: string; phase: "reserve" | "consume" },
+  reservation?: { binding: string; phase: "reserve" | "consume" } | { phase: "admit" },
 ) {
   const { target, source } = input;
   const repository = forgeRepositorySchema.parse({
@@ -581,7 +594,7 @@ async function stageFacts(
 
 async function consume(
   tx: Tx,
-  { input, automation }: RemoteHookAdmittedDelivery,
+  { input, automation, selected }: RemoteHookAdmittedDelivery,
 ): ReturnType<RemoteHookConsumer> {
   const { target, forgeRouting: snapshot } = input;
   assertRemoteCoverageHeld(tx, target.accountId);
@@ -589,7 +602,9 @@ async function consume(
   const { admitted: factsAdmitted, hasFacts } = await stageFacts(
     tx,
     input,
-    snapshot.machine && { binding: snapshot.machine.binding, phase: "consume" },
+    selected
+      ? { phase: "admit" }
+      : snapshot.machine && { binding: snapshot.machine.binding, phase: "consume" },
   );
   const source = snapshot.authority;
   if (
@@ -598,7 +613,7 @@ async function consume(
     source.anchor.remoteId !== target.remoteId ||
     source.anchor.projectId !== target.projectId ||
     source.accountId !== target.accountId ||
-    !(await revalidateForgeRemoteAuthority(tx, source))
+    (!selected && !(await revalidateForgeRemoteAuthority(tx, source)))
   ) {
     return factsAdmitted ? "admitted" : hasFacts ? "duplicate" : source ? "rejected" : "admitted";
   }
@@ -608,18 +623,19 @@ async function consume(
   const liveProjects = new Map<string, boolean>();
   for (const { routing, ...occurrence } of snapshot.occurrences) {
     hasAttempts = true;
-    for (const destination of routing.destinations) {
-      const { projectId } = destination.anchor;
-      if (!liveProjects.has(projectId))
-        liveProjects.set(
-          projectId,
-          await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }),
-        );
-    }
+    if (!selected)
+      for (const destination of routing.destinations) {
+        const { projectId } = destination.anchor;
+        if (!liveProjects.has(projectId))
+          liveProjects.set(
+            projectId,
+            await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }),
+          );
+      }
     // Keep the original route evidence for owner checks and retirement; a
     // disappeared candidate can never gain permission by waiting for recovery.
-    const candidates = routing.candidates.filter((candidate) =>
-      liveProjects.get(candidate.projectId),
+    const candidates = routing.candidates.filter(
+      (candidate) => selected ?? liveProjects.get(candidate.projectId),
     );
     const result = await admitFrozenForgeOccurrence(
       tx,
@@ -645,11 +661,47 @@ async function consume(
 export function createForgeRemoteIngress(options?: {
   stageVerified?: VerifiedStage;
 }): RemoteHookConsumer {
-  if (!options) return Object.assign(consume, { firstBind });
+  const installation: NonNullable<RemoteHookConsumer["installation"]> = async (
+    tx,
+    deliveries,
+    overflow,
+  ) => {
+    const authorized = new Map<string, string>();
+    const destinations = new Map<string, ForgeRemoteAuthority>();
+    const resolved = [];
+    for (const d of deliveries) {
+      const row = d.selected;
+      if (!row || !d.automation) throw Error("Missing locked App selection");
+      const authority = await snapshotForgeRemote(tx, row, d.automation, { row });
+      if (!authority) throw Error("Invalid App authority");
+      if (!overflow) {
+        authorized.set(row.projectId, row.slug);
+        if (isForgeRemoteActivated(row, authority)) destinations.set(row.projectId, authority);
+      }
+      resolved.push({ d, authority });
+    }
+    const discovery = { authorized, destinations, overflow };
+    const routes = new Map<string, Routing>();
+    for (const { d, authority } of resolved) {
+      const snapshot = await firstBind(tx, d, { authority, discovery, routes });
+      const { payload, event } = d.input;
+      if (
+        options &&
+        (/release|tag/i.test(event) ||
+          (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/")))
+      ) {
+        if (!(await options.stageVerified?.(tx, { ...d, binding: randomUUID(), snapshot })))
+          throw Error("Verified tag staging required");
+      }
+      await consume(tx, { ...d, input: { ...d.input, forgeRouting: snapshot } });
+    }
+  };
+  if (!options) return Object.assign(consume, { firstBind, installation });
   const receiver: RemoteHookConsumer = (tx, d) => {
     if (!d.input.forgeRouting?.machine) throw Error("Missing first-bound machine evidence");
     return consume(tx, d);
   };
+  receiver.installation = installation;
   receiver.firstBind = async (tx, d) => {
     const snapshot = await firstBind(tx, d);
     const binding = randomUUID();

@@ -156,3 +156,57 @@ export async function keepInstallationReconcilePending(
   if (observation.rows[0]?.external)
     await gateForgeDueDemand(tx, "github_app_installation_reconciles", installationId);
 }
+
+/** Caller holds the exact binding row or the installation absence lock. */
+export async function retireInstallationDemand(tx: Tx, installationId: string) {
+  await tx
+    .update(reconciles)
+    .set({
+      reconciledGeneration: reconciles.generation,
+      claimToken: null,
+      claimUntil: null,
+      dueAt: null,
+      retryAttempts: 0,
+      retryFirstFailedAt: null,
+      retryNotBefore: null,
+      retryGaveUpAt: null,
+      retryLastError: null,
+      updatedAt: now,
+    })
+    .where(eq(reconciles.installationId, installationId));
+}
+
+/** The account cascade removes integration ownership, not the installation-keyed work. */
+export async function retireAccountInstallationDemand(tx: Tx, accountId: string) {
+  const rows = await tx.execute<{ id: string }>(sql`select external_id id from account_integrations
+    where account_id=${accountId} and provider='github_app' and external_id is not null
+    order by external_id for update nowait`);
+  for (const row of rows.rows) await retireInstallationDemand(tx, row.id);
+}
+
+/** Check the database clock after waiting for the owner, not the poll clock. */
+export async function lockLiveInstallationClaim(
+  tx: Tx,
+  id: string,
+  token: string,
+  pending = false,
+) {
+  const [owner] = await tx
+    .select({
+      until: reconciles.claimUntil,
+      token: reconciles.claimToken,
+      generation: reconciles.generation,
+      covered: reconciles.reconciledGeneration,
+    })
+    .from(reconciles)
+    .where(eq(reconciles.installationId, id))
+    .for("update");
+  if (!owner?.until || owner.token !== token || (pending && owner.generation <= owner.covered))
+    return null;
+  return (await liveDeadline(tx, owner.until)) ? owner.until : null;
+}
+
+export async function liveDeadline(tx: Tx, deadline: Date) {
+  const { rows } = await tx.execute(sql`select 1 where clock_timestamp()<${deadline}::timestamptz`);
+  return rows.length > 0;
+}

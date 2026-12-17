@@ -729,7 +729,7 @@ describe("GitHub App lifecycle reconcile", () => {
     expect((await receipts())[0]).toMatchObject({ status: "done", event: "ping" });
     expect(await isPending()).toBe(true);
 
-    // The genuine header is a duplicate now; it bumps again and changes nothing inline.
+    // A different header cannot refresh demand or change the admitted event.
     const genuine = await deliver(signed, { event: "installation_repositories", id: "hdr-1" });
     expect(await genuine.json()).toEqual({ status: "duplicate" });
     expect(await coverageIds()).toEqual([A.id, B.id]);
@@ -747,6 +747,8 @@ describe("GitHub App lifecycle reconcile", () => {
     github.installations.get(42)?.repos.splice(1, 1);
     const genuine = await deliver(signed, { event: "installation_repositories", id: "live-1" });
     expect(genuine.status).toBe(202);
+    expect(await reconcileRow()).toMatchObject({ generation: 1, reconciledGeneration: 0 });
+    expect((await deliver(signed, { event: "ping", id: "live-1" })).status).toBe(202);
     expect(await finishWithoutEffect(db, replay.receiptId, replay.claimToken)).toBe("done");
     expect(await coverageIds()).toEqual([A.id, B.id]);
     expect(await reconcileRow()).toMatchObject({ generation: 2, reconciledGeneration: 0 });
@@ -756,7 +758,7 @@ describe("GitHub App lifecycle reconcile", () => {
     expect(await isPending()).toBe(false);
   });
 
-  it("recovers a failed lifecycle delivery after a ping-header replay takes its receipt", async () => {
+  it("recovers a failed lifecycle delivery without accepting a changed event header", async () => {
     const signed = sign(lifecyclePayload("removed", { repositories_removed: [B] }));
     github.setIntercept((request) =>
       request.path === "/app/installations/42" ? new Response("{}", { status: 502 }) : undefined,
@@ -768,8 +770,13 @@ describe("GitHub App lifecycle reconcile", () => {
     expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
     github.setIntercept(null);
 
-    expect((await deliver(signed, { event: "ping", id: "fail-1" })).status).toBe(200);
-    expect((await receipts())[0]).toMatchObject({ status: "done", event: "ping" });
+    const before = await reconcileRow();
+    expect((await deliver(signed, { event: "ping", id: "fail-1" })).status).toBe(202);
+    expect(await reconcileRow()).toEqual(before);
+    expect((await receipts())[0]).toMatchObject({
+      status: "failed",
+      event: "installation_repositories",
+    });
     expect((await installationRow()).healthError).toBe(GITHUB_APP_SYNC_FAILED);
     expect(await isPending()).toBe(true);
 
@@ -779,7 +786,7 @@ describe("GitHub App lifecycle reconcile", () => {
     expect(await isPending()).toBe(false);
   });
 
-  it("recovers an expired claim taken over by a ping-header replay", async () => {
+  it("recovers an expired claim only with the original header", async () => {
     const signed = sign(lifecyclePayload("removed", { repositories_removed: [B] }));
     // The genuine request bumped and claimed, then died before reconciling.
     await holdClaim("crash-1", signed, "installation_repositories");
@@ -790,11 +797,21 @@ describe("GitHub App lifecycle reconcile", () => {
       .set({ leaseUntil: new Date(Date.now() - 1000) })
       .where(eq(webhookDeliveries.deliveryId, "crash-1"));
 
-    expect((await deliver(signed, { event: "ping", id: "crash-1" })).status).toBe(200);
-    expect((await receipts())[0]).toMatchObject({ status: "done", event: "ping" });
+    const before = await reconcileRow();
+    expect((await deliver(signed, { event: "ping", id: "crash-1" })).status).toBe(202);
+    expect(await reconcileRow()).toEqual(before);
+    expect((await receipts())[0]).toMatchObject({
+      status: "claimed",
+      event: "installation_repositories",
+    });
     expect(await coverageIds()).toEqual([A.id, B.id]);
-
-    expect(await runReconcileJob()).toEqual(["42"]);
+    expect(
+      (await deliver(signed, { event: "installation_repositories", id: "crash-1" })).status,
+    ).toBe(200);
+    expect((await receipts())[0]).toMatchObject({
+      status: "done",
+      event: "installation_repositories",
+    });
     expect(await coverageIds()).toEqual([A.id]);
     expect(await isPending()).toBe(false);
   });
@@ -954,7 +971,7 @@ describe("GitHub App lifecycle reconcile", () => {
       event: "installation",
       bodySha256: createHash("sha256").update(bodyA.body).digest("hex"),
     });
-    expect(await runReconcileJob()).toEqual(["42"]);
+    expect(await runReconcileJob()).toEqual([]);
     expect(await coverageIds()).toEqual([A.id]);
     expect((await installationRow()).lifecycleRevision).toBe(revision);
 

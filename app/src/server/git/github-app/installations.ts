@@ -198,7 +198,11 @@ export async function listUserInstallationIds(
 export async function getGithubInstallation(installationId: number, deps: GithubInstallationsDeps) {
   const signal = deps.signal ?? githubOperationSignal();
   try {
-    return await (deps.minter ?? getForgeTokenMinter()).getInstallation(installationId, signal);
+    return await (deps.minter ?? getForgeTokenMinter()).getInstallation(
+      installationId,
+      signal,
+      deps.fence,
+    );
   } catch (error) {
     if (error instanceof GithubAppApiError) {
       throw new GithubOperationFailedError("installation lookup", "http", error.status);

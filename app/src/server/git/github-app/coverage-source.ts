@@ -1,3 +1,4 @@
+import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { maintenanceMode, maintenanceRead, upgradeRun } from "@/server/runtime/maintenance";
 import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
@@ -31,6 +32,7 @@ import { bumpInstallationReconcile } from "./reconcile-pending";
 export async function mintCoverageInstallationToken(
   db: AppDbOrTx,
   input: {
+    binding: InstallationBinding;
     installationId: string;
     repoId: number;
     permissions: GithubAppPermissions;
@@ -79,10 +81,14 @@ export async function mintCoverageInstallationToken(
         maintenanceMode() === "activation" &&
         scope?.kind === "signing" &&
         scope.runId === process.env.UNC_OBSERVER_RUN;
-      if (!heldSigning && !heldUpgrade)
-        await db.transaction((tx) =>
-          bumpInstallationReconcile(tx, installationId, { inlineReconcile: false }),
-        );
+      if (!heldSigning && !heldUpgrade) {
+        const current = await db.transaction(async (tx) => {
+          if (!(await lockCurrentBinding(tx, installationId, input.binding))) return false;
+          await bumpInstallationReconcile(tx, installationId, { inlineReconcile: false });
+          return true;
+        });
+        if (!current) throw new CoverageChangedError();
+      }
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
         const minter = getForgeTokenMinter();
@@ -132,7 +138,7 @@ export async function probeGithubInstallationOperation(
   const { lifecycleRevision, accessRevision } = frozen;
   if (lifecycleRevision === null || accessRevision === null) throw new CoverageChangedError();
   const [integration] = await db
-    .select({ installationId: accountIntegrations.externalId })
+    .select({ epoch: appEpoch, installationId: accountIntegrations.externalId })
     .from(accountIntegrations)
     .where(
       and(
@@ -148,6 +154,11 @@ export async function probeGithubInstallationOperation(
   if (!integration?.installationId || !Number.isSafeInteger(repoId))
     throw new CoverageChangedError();
   await mintCoverageInstallationToken(db, {
+    binding: {
+      epoch: integration.epoch,
+      accountId: frozen.accountId,
+      integrationId: frozen.config.integrationId,
+    },
     installationId: integration.installationId,
     repoId,
     permissions,
@@ -181,6 +192,7 @@ export const githubAppCoverageSource: CoverageSource = {
     const [integration] = await db
       .select({
         accountId: accountIntegrations.accountId,
+        epoch: appEpoch,
         installationId: accountIntegrations.externalId,
       })
       .from(accountIntegrations)
@@ -197,6 +209,11 @@ export const githubAppCoverageSource: CoverageSource = {
     if (!integration?.installationId || !Number.isSafeInteger(repoId))
       throw new CoverageChangedError();
     const token = await mintCoverageInstallationToken(db, {
+      binding: {
+        epoch: integration.epoch,
+        accountId: integration.accountId,
+        integrationId: candidate.integrationId,
+      },
       installationId: integration.installationId,
       repoId,
       permissions,

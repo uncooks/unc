@@ -86,7 +86,10 @@ export class ForgeOAuthTokenError extends Error {
  */
 export interface ForgeTokenMinter {
   /** Live diagnostic App capabilities; optional for remote minters without metadata support. */
-  getApp?(signal?: AbortSignal): Promise<GithubAppMetadata>;
+  getApp?(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata>;
   /**
    * Installation token for one GitHub App installation, optionally narrowed.
    * `signal` bounds this caller's wait only; issuance shared with other
@@ -259,8 +262,11 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     );
   }
 
-  async getApp(signal?: AbortSignal): Promise<GithubAppMetadata> {
-    return (await this.githubApp()).client.getApp(signal);
+  async getApp(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata> {
+    return (await this.githubApp()).client.getApp(signal, fence);
   }
 
   async getInstallation(

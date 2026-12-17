@@ -139,7 +139,7 @@ export function ownerQuery(
     table === "project_hook_cleanups"
       ? sql` AND ${column("remote_id")} IS NULL`
       : table === "webhook_deliveries"
-        ? sql` AND ${column("scope")} <> 'remote' AND ${column("installation_fanout")} IS NULL`
+        ? sql` AND ${column("scope")} <> 'remote'`
         : table === "provider_event_receipts"
           ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
           : sql``;

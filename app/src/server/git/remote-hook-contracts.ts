@@ -288,12 +288,22 @@ export const remoteHookTerminalOutcomeSchema = z.enum([
 export type RemoteHookTerminalOutcome = z.infer<typeof remoteHookTerminalOutcomeSchema>;
 
 export interface RemoteHookAdmittedDelivery {
+  selected?: NonNullable<
+    Awaited<
+      ReturnType<typeof import("@/server/integrations/forge/remote-authority").readForgeRemote>
+    >
+  > & { slug: string };
   input: RemoteHookRetryEnvelope;
   /** Ingress revalidates this authority independently of the authenticated source. */
   automation: RemoteAnchor | null;
 }
 
 export interface RemoteHookConsumer {
+  installation?: (
+    tx: Tx,
+    deliveries: readonly RemoteHookAdmittedDelivery[],
+    overflow: boolean,
+  ) => Promise<void>;
   (tx: Tx, delivery: RemoteHookAdmittedDelivery): Promise<"admitted" | "duplicate" | "rejected">;
   /** DB-only, after transport authentication and once per initially bound target. */
   firstBind?: (tx: Tx, delivery: RemoteHookAdmittedDelivery) => Promise<ForgeRoutingSnapshot>;

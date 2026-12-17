@@ -216,7 +216,6 @@ import {
   tasks,
   users,
   webhookDeliveries,
-  webhookInstallationTargets,
   workflows,
 } from "@/server/db/schema";
 import {
@@ -1036,24 +1035,6 @@ describePostgres("project remote storage", () => {
       })
       .where(eq(projectGitRemotes.id, b.id));
 
-    // The intake attachment and the selected destination share one unsettled native receipt.
-    await first.query(`insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,installation_fanout)
-      values('app-receipt','installation','17','same-delivery',repeat('a',64),'pull_request','failed','{"version":1}')`);
-    await first.query(
-      `insert into webhook_installation_targets(receipt_id,installation_id,account_id,project_id,remote_id,target,source)
-      values ('app-receipt','17',$1,$2,$3,$4::jsonb,$5::jsonb)`,
-      [
-        a.accountId,
-        a.projectId,
-        a.id,
-        JSON.stringify({ accountId: a.accountId, projectId: a.projectId, remoteId: a.id }),
-        JSON.stringify({
-          kind: "installation",
-          installationId: "17",
-          forgeRouting: { occurrences: [{ routing }] },
-        }),
-      ],
-    );
     expect((await admin.removalPreflight(await input(b))).blockers).toContainEqual(
       expect.stringMatching(/Disconnect Forge/),
     );
@@ -1066,14 +1047,12 @@ describePostgres("project remote storage", () => {
     expect(disconnected.epoch).not.toBe(connected.status.epoch);
     expect(await readProjectRemote(db, b)).toMatchObject({ forgeAutomation: null });
     const removeB = await input(b);
-    await expect(admin.remove(removeB)).rejects.toThrow(/installation target admission/);
+
     const removeC = await input(c);
     const remover = await env.session("removal across handoff");
     const removeAcrossHandoff = remoteSettingsCaller(remover, userId);
     const denied = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, a.accountId);
-      await tx.execute(sql`update webhook_installation_targets set outcome='admitted', completed_at=date_trunc('milliseconds', now())
-        where receipt_id='app-receipt'`);
       const inserted = await tx.execute<{
         id: string;
       }>(sql`insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,
@@ -3168,7 +3147,6 @@ describePostgres("project remote storage", () => {
       });
       const registration = createRemoteHookRegistration(remoteHookDispatch, cleanup);
       const receiveInstallation = createRemoteGithubAppInstallationReceiver({
-        fanout: remoteHookDelivery.fanout,
         consumer,
       });
       const direct = (event: string, body: string, deliveryId: string, key = "hook-value") =>
@@ -7297,37 +7275,7 @@ describePostgres("project remote storage", () => {
     expect(await db.select().from(remoteBranchRules)).toEqual([]);
     const migrated = await originalWebhookRemote(db, owner);
     if (!migrated) throw new Error("Missing original remote");
-    await db.insert(webhookInstallationTargets).values({
-      receiptId: receipt.id,
-      installationId: "101",
-      remoteId: migrated.id,
-      ...owner,
-      target: {
-        ...owner,
-        remoteId: migrated.id,
-        provider: "github",
-        repoUrl: proof.current.repoUrl,
-        origin: proof.current.origin,
-        forgeRepoId: proof.current.forgeRepoId,
-      },
-      source: {
-        kind: "installation",
-        installationId: "101",
-        integrationId: "app",
-        lifecycleRevision: 0,
-        accessRevision: 0,
-      },
-      retryNotBefore: new Date(Date.now() + 3600000),
-    });
     const verify = { mode: "verify", baseline } as const;
-    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow(
-      "installation target admission",
-    );
-    await db
-      .update(webhookInstallationTargets)
-      .set({ outcome: "exhausted", completedAt: new Date() });
-    await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
-    await db.delete(webhookInstallationTargets);
     await db.insert(remoteBranchRules).values({
       projectId,
       remoteId: migrated.id,

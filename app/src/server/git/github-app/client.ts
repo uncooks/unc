@@ -380,9 +380,10 @@ export class GithubAppClient {
     );
   }
 
-  async getApp(signal?: AbortSignal): Promise<GithubAppMetadata> {
+  async getApp(signal?: AbortSignal, fence?: SendFence): Promise<GithubAppMetadata> {
     return appMetadataSchema.parse(
-      (await this.requestAsAppWithHeaders("app lookup", "GET", "/app", undefined, signal)).json,
+      (await this.requestAsAppWithHeaders("app lookup", "GET", "/app", undefined, signal, fence))
+        .json,
     );
   }
 

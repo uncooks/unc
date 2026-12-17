@@ -1,3 +1,4 @@
+import { lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { isRetryableDbError } from "@/server/db/error";
 import { withDbRetry } from "@/server/db/retry";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -63,9 +64,11 @@ export async function processInstallationDelivery(
   if (!GITHUB_APP_LIFECYCLE_EVENTS.has(input.event)) {
     return finishWithoutEffect(db, receiptId, claimToken);
   }
+  if (input.claim.binding === undefined) throw new Error("Missing installation binding");
   const done: SyncReceiptHooks = {
+    binding: input.claim.binding,
     receiptId,
-    lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken),
+    lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken, true),
     complete: async (tx) => {
       await finishWebhookDelivery(tx, receiptId, claimToken);
     },
@@ -128,10 +131,12 @@ export async function processInstallationDelivery(
     const failed = await withDbRetry(() =>
       recordInstallationSyncFailure(db, {
         authority,
+        expect: input.claim.binding ?? undefined,
+        unbound: input.claim.binding === null,
         installationId: input.installationId,
         receipt: {
           receiptId,
-          lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken),
+          lock: (tx) => lockWebhookClaim(tx, receiptId, claimToken, true),
           complete: async (tx, current) => {
             const reason = authority && !current ? "conflict" : error.reason;
             await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${reason}` });
@@ -174,8 +179,9 @@ export async function finishWithoutEffect(
 async function reconcilePendingInstallationInner(
   db: AppDb,
   onEvidence: SyncInstallationInput["onEvidence"],
+  onBinding: SyncInstallationInput["onBinding"],
   installationId: string,
-  deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number } = {},
+  deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number; jobToken?: string } = {},
 ): Promise<DueWorkOutcome> {
   const id = Number(installationId);
   if (!Number.isSafeInteger(id) || id <= 0) return { next: null };
@@ -183,6 +189,8 @@ async function reconcilePendingInstallationInner(
     await syncInstallation(db, {
       installationId: id,
       onEvidence,
+      onBinding,
+      jobToken: deps.jobToken,
       trigger: "lifecycle",
       github: deps.github ?? {},
       deadlineMs: deps.deadlineMs,
@@ -211,8 +219,9 @@ function issuerRecheck() {
 export async function reconcilePendingInstallation(
   db: AppDb,
   installationId: string,
-  deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number } = {},
+  deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number; jobToken?: string } = {},
 ): Promise<DueWorkOutcome> {
+  let initial: InstallationBinding | null | undefined;
   let authority: InstallationFetchAuthority | undefined;
   const outcome = await runForgeDueUnit(
     db,
@@ -224,36 +233,49 @@ export async function reconcilePendingInstallation(
         (selected) => {
           authority = selected;
         },
+        (binding) => {
+          initial = binding;
+        },
         installationId,
         deps,
       ),
   );
   // Keep the health transaction outside provider attribution. A captured denial
   // can park reconciliation only after coverage has closed.
-  if ("retryable" in outcome) {
+  if ("retryable" in outcome && initial !== undefined) {
     try {
       await withDbRetry(() =>
-        recordInstallationSyncFailure(db, { installationId: Number(installationId) }),
+        recordInstallationSyncFailure(db, {
+          authority,
+          jobToken: deps.jobToken,
+          expect: initial ?? undefined,
+          unbound: initial === null,
+          installationId: Number(installationId),
+        }),
       );
     } catch (error) {
       if (!isRetryableDbError(error)) throw error;
       console.warn("[github-app] installation failure write deferred", { installationId });
-      return { next: new Date((await dueWorkTime(db)).getTime() + 60_000), preserveRetry: true };
+      return {
+        next: new Date((await dueWorkTime(db)).getTime() + 60_000),
+        preserveRetry: true,
+        fenceExternal: guard,
+      };
     }
   }
-  if (
-    !("retryable" in outcome && outcome.external) &&
-    !outcome.externalSuccesses?.some((read) => read.observedFailure)
-  )
-    return outcome;
-
-  const selected = authority;
-  return {
-    ...outcome,
-    fenceExternal: async (tx) => {
-      if (selected && (await lockInstallationEvidence(tx, Number(installationId), selected)))
-        return null;
-      return "retryable" in outcome ? issuerRecheck() : { next: outcome.next, preserveRetry: true };
-    },
-  };
+  async function guard(tx: import("./installation-sync").SyncTx) {
+    const evidence =
+      ("retryable" in outcome && !!outcome.external) ||
+      !!outcome.externalSuccesses?.some((read) => read.observedFailure);
+    const validIssuer =
+      !evidence ||
+      (authority && (await lockInstallationEvidence(tx, Number(installationId), authority)));
+    if (initial === undefined || !(await lockCurrentBinding(tx, installationId, initial)))
+      throw new LostInstallationClaim();
+    if (validIssuer) return null;
+    return "retryable" in outcome ? issuerRecheck() : { next: outcome.next, preserveRetry: true };
+  }
+  return { ...outcome, fenceExternal: guard };
 }
+
+export class LostInstallationClaim extends Error {}
