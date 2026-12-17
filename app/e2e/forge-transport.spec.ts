@@ -549,14 +549,17 @@ test.describe("Forge signed running-app journeys", () => {
     forge: Awaited<ReturnType<typeof setup>>["forge"],
     outcome: "failure" | "success",
     revision: number,
+    item: { id: string; kind: "job" | "run"; attempt: number | null } = {
+      id: "201",
+      kind: "run",
+      attempt: revision,
+    },
   ) {
     forge.rest.setChecks({
       status: "ok",
       items: [
         {
-          kind: "run",
-          id: "201",
-          attempt: revision,
+          ...item,
           name: "tests",
           status: "completed",
           conclusion: outcome,
@@ -567,15 +570,15 @@ test.describe("Forge signed running-app journeys", () => {
           kind: "completed",
           failed: outcome === "failure" ? ["tests"] : [],
           succeeded: outcome === "success" ? ["tests"] : [],
-          failedJobs: outcome === "failure" ? [{ name: "tests", id: "201" }] : [],
+          failedJobs: outcome === "failure" ? [{ name: "tests", id: item.id }] : [],
           cleared: [],
           statusRevision: revision,
         },
       ],
       failedJobs:
-        outcome === "failure" ? [{ checkName: "tests", jobId: "201", name: "unit tests" }] : [],
+        outcome === "failure" ? [{ checkName: "tests", jobId: item.id, name: "unit tests" }] : [],
     });
-    forge.rest.setJobLog("201", "FAIL expected green\nAssertionError: fixture failure excerpt\n");
+    forge.rest.setJobLog(item.id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
   }
 
   for (const provider of ["github", "gitlab"] as const) {
@@ -915,9 +918,14 @@ test.describe("Forge signed running-app journeys", () => {
               product: "other",
             },
           });
-          checks(forge, "failure", 1);
           const job = scenario.startsWith("job-");
           const lateBranch = scenario === "job-late-branch";
+          const item =
+            provider === "gitlab"
+              ? ({ kind: "job", attempt: null } as const)
+              : ({ kind: "run", attempt: 1 } as const);
+          const retryJobId = 202;
+          checks(forge, "failure", 1, lateBranch ? { ...item, id: "201" } : undefined);
           const event = job
             ? provider === "github"
               ? "workflow_job"
@@ -1009,11 +1017,10 @@ test.describe("Forge signed running-app journeys", () => {
               );
               expect(unchanged.tasks).toHaveLength(0);
 
-              // Only a new failed attempt, not the new branch evidence, can announce again.
-              checks(forge, "failure", 2);
+              checks(forge, "failure", 2, { ...item, id: String(retryJobId) });
               const retry = forge.pipeline({
                 kind: "workflow_run",
-                id: 202,
+                id: retryJobId,
                 conclusion: "failure",
                 branch: "main",
               });
@@ -1077,7 +1084,9 @@ test.describe("Forge signed running-app journeys", () => {
           expect(task.content).not.toContain("fixture failure excerpt");
           expect(state.uploads.length).toBeGreaterThan(0);
           expect(state.uploads.every((upload) => upload.taskId === created.id)).toBe(true);
-          expect(state.uploads.map((upload) => upload.filename)).toContain("ci-tests-201.log");
+          expect(state.uploads.map((upload) => upload.filename)).toContain(
+            `ci-tests-${lateBranch ? retryJobId : 201}.log`,
+          );
           await forge.deliver(event, payload, deliveryId);
           await forge.route();
           expect((await forge.inspect()).tasks).toHaveLength(1);
