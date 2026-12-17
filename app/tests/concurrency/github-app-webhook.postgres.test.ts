@@ -944,11 +944,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       expect(await cause()).toEqual(before);
       expect(await installationRow()).toEqual(binding);
       await first.query("reset search_path");
-      await keeper.query(
-        "update github_app_installation_reconciles set claim_until=clock_timestamp()-interval '1 second'",
-      );
+      // The first sweep charges the expired lease; the next one admits the retry.
+      const job = createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
+      const now = new Date(Date.now() + 3600000);
+      expect(await job.claim(db(first), { limit: 1, now })).toEqual([]);
+      expect(await claim()).toMatchObject([
+        { claim_token: null, retry_last_error: "lease_expired" },
+      ]);
       github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
-      await (await scheduled()).complete();
+      await (await scheduled(new Date(now.getTime() + 300_000))).complete();
       expect(await cause()).toMatchObject([{ failure_count: 0 }]);
       expect(await claim()).toMatchObject([{ claim_token: null }]);
     },
