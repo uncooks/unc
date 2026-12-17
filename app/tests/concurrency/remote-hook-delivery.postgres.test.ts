@@ -139,7 +139,11 @@ import {
   workflows,
 } from "@/server/db/schema";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import {
+  expireRemoteHookDeliveries,
+  recoverRemoteHookDeliveries,
+  remoteHookDelivery,
+} from "@/server/git/remote-hook-delivery";
 import { canonicalJson } from "@/server/task-state/effective-launch";
 import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
@@ -1407,7 +1411,7 @@ describePostgres("remote webhook transport", () => {
             "update account_integrations set config=jsonb_set(config,'{expiresAt}','null'::jsonb) where id=$1",
             [patId],
           );
-        else if (exact) await recover("synthetic");
+        else if (exact) await recover("gitlab-local:" + digest([generation, "synthetic"]));
         expect((await send()).status).toBe(200);
         if (unbound) {
           if (mode === "historical")
@@ -1594,45 +1598,6 @@ describePostgres("remote webhook transport", () => {
         }
       },
     );
-    it("machine signed GitLab holds a timestamp-free tag after its direct proof disappears", async () => {
-      const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
-      const { transferStoppedMachine } =
-        await import("@/server/integrations/forge/machine-transfer");
-      await first.db.transaction((tx) => migrateStoppedGit(tx));
-      const row = await remote("a", "ra", "shared", "gitlab");
-      await installPat(row);
-      await activate(row);
-      consumer = createForgeRemoteIngress({ stageVerified: (_, d) => Promise.resolve(d.binding) });
-      const raw = {
-        project: { id: 100, web_url: row.target.repoUrl },
-        ref: "refs/tags/v1",
-        after: headSha,
-        checkout_sha: headSha,
-        before: "0".repeat(40),
-      };
-      expect((await signedDirect(row, "tag", raw, "Tag Push Hook")).status).toBe(200);
-      // Restore the timestamp-free legacy identity that predates signed message keys.
-      const legacy = forgeOccurrenceKey(
-        { host: "gitlab.com", id: "100" },
-        raw.ref + ":state",
-        "pushed",
-        headSha,
-      );
-      expect(
-        await first.query(
-          "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,occurrence}',to_jsonb($1::text)) where event_type='gitlab.tag.state' returning id",
-          [legacy],
-        ),
-      ).toHaveLength(1);
-      const migrate = () =>
-        first.db.transaction(async (tx) => {
-          await migrateStoppedGit(tx);
-          await transferStoppedMachine(tx);
-        });
-      await migrate();
-      await first.query("delete from webhook_deliveries where delivery_id='tag'");
-      await expect(migrate()).rejects.toThrow("Missing GitLab tag receipt");
-    });
     it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
@@ -1670,7 +1635,7 @@ describePostgres("remote webhook transport", () => {
         expect((await note(91)).status).toBe(500);
       });
       expect(await deliveries()).toEqual([]);
-      await recover("91");
+      await recover("gitlab-local:" + digest([generation, "91"]));
       await processPending();
       expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
       const task = await assertCreated(binding);
@@ -3583,8 +3548,9 @@ describePostgres("remote webhook transport", () => {
       resolverOnly = false,
       native = false,
       www = false,
+      remoteId = "b",
     ) {
-      const row = await remote("project", "b", "shared");
+      const row = await remote("project", remoteId, "shared");
       if (native) await installApp(["project"]);
       else
         await installPat(
@@ -3723,6 +3689,126 @@ describePostgres("remote webhook transport", () => {
         expect(await tagOwner(tx, b.target, "proven", headSha)).toMatchObject({ taskId });
       });
     });
+
+    it.each(["bare", "machine"] as const)(
+      "signed GitLab %s retries the original bind independently of raw history",
+      async (mode) => {
+        const row = await remote("a", "ra", "shared", "gitlab");
+        await installPat(row);
+        await activate(row);
+        const live =
+          mode === "machine"
+            ? createForgeRemoteIngress({ stageVerified })
+            : createForgeRemoteIngress();
+        const firstBind = vi.fn(must(live.firstBind, "first bind"));
+        const id = "shared-id",
+          event = "Tag Push Hook";
+        const payload = {
+          project: { id: 100, web_url: row.target.repoUrl },
+          ref: "refs/tags/v1",
+          after: headSha,
+          checkout_sha: headSha,
+          before: "0".repeat(40),
+        };
+        const raw = {
+          ...direct(row, id),
+          event,
+          payload,
+          bodySha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+        };
+        expect(await remoteHookDelivery.ingest(first.db, raw, admit)).toBe("admitted");
+        const history = await receipt(id);
+        expect(await recoverRemoteHookDeliveries(first.db, live)).toEqual({
+          retried: 0,
+          failed: 0,
+        });
+        expect(await first.db.$count(integrationInbox)).toBe(0);
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), { firstBind });
+        const send = () => signedDirect(row, id, payload, event);
+        expect((await send()).status).toBe(500);
+        const key = "gitlab-local:" + digest([generation, id]);
+        const failed = await receipt(key);
+        expect(failed.status).toBe("failed");
+        expect(failed.remoteRetry).toMatchObject({
+          deliveryId: id,
+          signedGitlabMessage: true,
+          source: raw.source,
+        });
+        expect(failed.remoteRetry?.forgeRouting).toBeDefined();
+        expect((await send()).status).toBe(500);
+        expect(await receipt(key)).toMatchObject({
+          id: failed.id,
+          remoteRetry: failed.remoteRetry,
+          retryAttempts: 2,
+        });
+        consumer = Object.assign(live, { firstBind });
+        await recover(key);
+        expect(await receipt(key)).toMatchObject({
+          id: failed.id,
+          remoteRetry: failed.remoteRetry,
+          remoteOutcome: "admitted",
+        });
+        expect(await (await send()).json()).toEqual({ status: "duplicate" });
+        expect(firstBind).toHaveBeenCalledTimes(1);
+        expect(
+          (await signedDirect(row, id, { ...payload, event_created_at: revisionTime }, event))
+            .status,
+        ).toBe(409);
+        expect(await receipt(id)).toEqual(history);
+        expect(await first.db.$count(webhookDeliveries)).toBe(2);
+        expect(await first.db.$count(integrationInbox)).toBe(1);
+        expect(
+          await expireRemoteHookDeliveries(first.db, { now: new Date(Date.now() + 26 * 3600000) }),
+        ).toBe(1);
+        expect(await receipt(id)).toEqual(history);
+      },
+    );
+
+    it.each(["tag", "release"] as const)(
+      "signed GitLab %s admits new proof over conflicting raw history",
+      async (kind) => {
+        const row = await remote("a", "ra", "shared", "gitlab");
+        await installPat(row);
+        await activate(row);
+        consumer = createForgeRemoteIngress({ stageVerified });
+        const project = { id: 100, web_url: row.target.repoUrl };
+        const event = kind === "tag" ? "Tag Push Hook" : "Release Hook";
+        const payload: JsonObject =
+          kind === "tag"
+            ? {
+                project,
+                ref: "refs/tags/v1",
+                after: headSha,
+                checkout_sha: headSha,
+                before: "0".repeat(40),
+                event_created_at: revisionTime,
+              }
+            : {
+                project,
+                tag: "v1",
+                action: "create",
+                commit: { id: headSha },
+                released_at: revisionTime,
+              };
+        const id = "prior";
+        expect(
+          await remoteHookDelivery.ingest(first.db, { ...direct(row, id), event }, admit),
+        ).toBe("admitted");
+        const history = await receipt(id);
+        const send = () => signedDirect(row, id, payload, event);
+        expect(await (await send()).json()).toEqual({ status: "admitted" });
+        const proof = await first.db.select().from(integrationInbox);
+        expect(proof).toMatchObject([{ eventType: "gitlab." + kind + ".state" }]);
+        expect(await (await send()).json()).toEqual({ status: "duplicate" });
+        const changed = { ...payload };
+        if (kind === "tag") delete changed.event_created_at;
+        else changed.action = "update";
+        expect((await signedDirect(row, id, changed, event)).status).toBe(409);
+        expect(await first.db.select().from(integrationInbox)).toEqual(proof);
+        expect(await receipt(id)).toEqual(history);
+        expect(await first.db.$count(webhookDeliveries)).toBe(2);
+      },
+    );
 
     it("held tag GitLab distinguishes recreation from cross-generation replay and refuses non-publications", async () => {
       const row = await remote("a", "ra", "shared", "gitlab");
@@ -4303,6 +4389,130 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    async function matchingScalarFollowup(
+      inboxId: string,
+      taskId: string,
+      via: "pat" | "installation",
+    ) {
+      const [event] = await first.db
+        .select()
+        .from(integrationInbox)
+        .where(eq(integrationInbox.id, inboxId));
+      const row = must(event, "routed occurrence");
+      const evidence = forgeRoutingEvidenceSchema.parse(row.accessTarget.frozen);
+      const { authority, routing } = evidence;
+      const { provider, anchor } = authority;
+      expect(authority.config.via).toBe(via);
+      const slot = anchor.slot;
+      const frozen = {
+        accountId,
+        provider,
+        repository: authority.repository,
+        config: authority.config,
+        lifecycleRevision: slot ? null : anchor.lifecycleRevision,
+        accessRevision: slot ? null : anchor.accessRevision,
+        secretId: slot?.secretId ?? null,
+        secretUpdatedAt: slot ? new Date(slot.updatedAt).toISOString() : null,
+      };
+      const id = randomUUID(),
+        receiptId = randomUUID();
+      const key = {
+        accountId,
+        provider,
+        connectionKey: forgeConnectionKey(provider, authority.config),
+        occurrenceId: routing.semanticId,
+        payloadHash: row.payloadHash,
+      };
+      await first.db
+        .insert(integrationInbox)
+        .values({ ...row, ...key, id, accessTarget: { kind: "forge", frozen } });
+      const [old] = await first.db
+        .insert(integrationReceipts)
+        .values({ ...key, id: receiptId, taskId, ownerTaskId: taskId, decision: "followup" })
+        .returning();
+      await first.db.insert(integrationInboxDeliveries).values({
+        inboxId: id,
+        receiptId,
+        taskId,
+        accountId,
+        destinationProjectId: anchor.projectId,
+        status: "settled",
+        decision: "followup",
+        settledAt: now(),
+      });
+      const { verifyRetainedForgeRoutingOrigin } =
+        await import("@/server/integrations/forge/remote-routing-owner");
+      await first.db.transaction(async (tx) => {
+        await lockRemoteCoverage(tx, accountId);
+        expect(
+          await verifyRetainedForgeRoutingOrigin(tx, authority, {
+            ...key,
+            projectId: anchor.projectId,
+            remoteId: anchor.remoteId,
+            accessTarget: { kind: "forge", frozen },
+          }),
+        ).toBe(true);
+      });
+      return { receiptId, old };
+    }
+
+    it.each(["pr.updated", "comment.created"] as const)(
+      "signed %s routes to the pinned owner over a settled scalar follow-up",
+      async (event) => {
+        const remoteId = legacyOriginId({ accountId, projectId: "project" });
+        const { b, taskId, revisionId } = await preparePinnedPrOwner(
+          event,
+          headSha,
+          false,
+          true,
+          false,
+          remoteId,
+        );
+        const pr = event === "pr.updated";
+        const payload = pr ? pullRequest() : prComment(700, "@unc implement this follow-up");
+        const type = pr ? "pull_request" : "issue_comment";
+        const directCopy = () => signedDirect(b, "direct", payload, type);
+        const appCopy = () => signedNative("native", payload, 42, type);
+        const [send, copy] = pr
+          ? ([appCopy, directCopy] as const)
+          : ([directCopy, appCopy] as const);
+        expect((await send()).status).toBe(200);
+        const live = must((await deliveries())[0], "fresh attempt");
+        const { old, receiptId } = await matchingScalarFollowup(
+          live.inboxId,
+          taskId,
+          "installation",
+        );
+        expect(await aliases()).toHaveLength(0);
+        await processPending();
+        expect(
+          (await deliveries()).find((d) => d.id === live.id),
+          await reportDeliveries(),
+        ).toMatchObject({
+          taskId,
+          status: "settled",
+          decision: "followup",
+          selectedRevisionId: revisionId,
+        });
+        expect((await send()).status).toBe(200);
+        expect((await copy()).status).toBe(200);
+        await processPending();
+        expect(await aliases()).toMatchObject([
+          { taskId, actionResult: { receiptId: live.receiptId } },
+        ]);
+        expect(await first.db.select().from(tasks)).toMatchObject([{ id: taskId, remoteId }]);
+        expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+          { taskId, deliveryId: live.id },
+        ]);
+        expect(
+          await first.db
+            .select()
+            .from(integrationReceipts)
+            .where(eq(integrationReceipts.id, receiptId)),
+        ).toEqual([old]);
+      },
+    );
+
     it.each(["github", "gitlab"] as const)(
       "held tag live %s winner ignores a matching scalar follow-up",
       async (provider) => {
@@ -4326,64 +4536,11 @@ describePostgres("remote webhook transport", () => {
         expect((await send(b, "signed-one")).status).toBe(200);
         await tagJob(first.db).drain();
         const [live] = await deliveries();
-        const [event] = await first.db
-          .select()
-          .from(integrationInbox)
-          .where(eq(integrationInbox.id, must(live, "live event").inboxId));
-        const row = must(event, "routed occurrence");
-        const evidence = forgeRoutingEvidenceSchema.parse(row.accessTarget.frozen);
-        const { authority, routing } = evidence;
-        expect(authority.config.via).toBe("pat");
-        const slot = must(authority.anchor.slot, "authority");
-        const frozen = {
-          accountId,
-          provider,
-          repository: authority.repository,
-          config: authority.config,
-          lifecycleRevision: null,
-          accessRevision: null,
-          secretId: slot.secretId,
-          secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
-        };
-        const id = randomUUID(),
-          receiptId = randomUUID();
-        const key = {
-          accountId,
-          provider,
-          connectionKey: forgeConnectionKey(provider, authority.config),
-          occurrenceId: routing.semanticId,
-          payloadHash: row.payloadHash,
-        };
-        await first.db
-          .insert(integrationInbox)
-          .values({ ...row, ...key, id, accessTarget: { kind: "forge", frozen } });
-        const [old] = await first.db
-          .insert(integrationReceipts)
-          .values({ ...key, id: receiptId, taskId, ownerTaskId: taskId, decision: "followup" })
-          .returning();
-        await first.db.insert(integrationInboxDeliveries).values({
-          inboxId: id,
-          receiptId,
+        const { old, receiptId } = await matchingScalarFollowup(
+          must(live, "live event").inboxId,
           taskId,
-          accountId,
-          destinationProjectId: b.target.projectId,
-          status: "settled",
-          decision: "followup",
-          settledAt: now(),
-        });
-        const { readHistoricalForgeRoutingWinner } =
-          await import("@/server/integrations/forge/remote-ingress");
-        await first.db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, accountId);
-          expect(
-            await readHistoricalForgeRoutingWinner(
-              tx,
-              evidence,
-              row.payloadHash,
-              routing.semanticHash,
-            ),
-          ).toEqual({ receiptId, taskId });
-        });
+          "pat",
+        );
         expect(await aliases()).toHaveLength(0);
         await processPending();
         expect(await aliases(), await reportDeliveries()).toHaveLength(1);
@@ -9425,7 +9582,7 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
     });
 
-    it("matches retained tag revisions across signed direct and native copies", async () => {
+    it("ignores SHA-only history and dedupes live signed tag revisions", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const { target } = await activate(row);
@@ -9466,17 +9623,26 @@ describePostgres("remote webhook transport", () => {
           },
         })
         .where(eq(integrationInbox.id, fact.id));
+      expect(await facts()).toHaveLength(1);
+      expect((await signedNative("first-revision", original, 42, "push")).status).toBe(200);
+      const live = must(
+        (await facts()).find((f) => f.id !== fact.id),
+        "live revision",
+      );
+      expect(live.payload).toEqual(fact.payload);
+      expect(live.payload).toMatchObject({
+        providerTime: new Date(1792490400 * 1000).toISOString(),
+      });
+      expect(await facts()).toHaveLength(2);
       for (const stage of ["pending", "completed"]) {
         if (stage === "completed")
           expect(
             await first.db.transaction((tx) =>
-              handoffStagedForgeRepositoryFact(tx, target, fact.id, async () => {
-                await Promise.resolve();
-              }),
+              handoffStagedForgeRepositoryFact(tx, target, live.id, () => Promise.resolve()),
             ),
           ).toBe(true);
-        expect((await signedNative(stage, original, 42, "push")).status).toBe(200);
-        expect(await facts()).toMatchObject([{ id: fact.id }]);
+        expect((await signedDirect(row, stage, original, "push")).status).toBe(200);
+        expect((await facts()).map((f) => f.id).sort()).toEqual([fact.id, live.id].sort());
       }
       expect(
         (
@@ -9490,9 +9656,16 @@ describePostgres("remote webhook transport", () => {
       ).toBe(200);
       const next = tag(1792490500);
       expect((await signedNative("new", next, 42, "push")).status).toBe(200);
-      expect(await facts()).toHaveLength(2);
+      expect(await facts()).toHaveLength(3);
+      const latest = must(
+        (await facts()).find((f) => f.id !== fact.id && f.id !== live.id),
+        "new revision",
+      );
+      expect(latest.payload).toMatchObject({
+        providerTime: new Date(1792490500 * 1000).toISOString(),
+      });
       expect((await signedDirect(row, "new-copy", next, "push")).status).toBe(200);
-      expect(await facts()).toHaveLength(2);
+      expect(await facts()).toHaveLength(3);
     });
 
     it("tracks direct and native attempts independently on the same App key across an activation change", async () => {

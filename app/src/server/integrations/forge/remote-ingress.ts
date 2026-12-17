@@ -5,9 +5,6 @@ import { randomUUID } from "node:crypto";
 import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   accountIntegrations,
-  integrationInbox,
-  integrationInboxDeliveries,
-  integrationReceipts,
   projectGitRemotes,
   projectLoops,
   projectRoutingKeys,
@@ -65,7 +62,6 @@ import {
   lockForgeCanonicalRouting,
   readForgeCanonicalOwner,
   sameForgeRoutingRepository as sameRepository,
-  verifyRetainedForgeRoutingOrigin,
 } from "./remote-routing-owner";
 import { identifyForgeCodeOwner } from "./routing-types";
 import { stageForgeRepositoryFact } from "./state-facts";
@@ -795,64 +791,3 @@ export type VerifiedStage = (
     tag?: FrozenTag;
   },
 ) => Promise<string | undefined>;
-
-/** @public Historical webhook transport receipts alone are not Forge success evidence. */
-export async function readHistoricalForgeRoutingWinner(
-  tx: Tx,
-  evidence: ForgeRoutingEvidence,
-  payloadHash: string,
-  semanticHash: string | undefined,
-) {
-  const { authority, routing } = evidence;
-  assertRemoteCoverageHeld(tx, authority.accountId);
-  const rows = await tx
-    .select({
-      receiptId: integrationReceipts.id,
-      receiptHash: integrationReceipts.payloadHash,
-      inboxHash: integrationInbox.payloadHash,
-      payload: integrationInbox.payload,
-      actor: integrationInbox.actor,
-      eventType: integrationInbox.eventType,
-      taskId: tasks.id,
-      projectId: tasks.projectId,
-      remoteId: tasks.remoteId,
-      accessTarget: integrationInbox.accessTarget,
-      connectionKey: integrationInbox.connectionKey,
-    })
-    .from(integrationReceipts)
-    .innerJoin(
-      integrationInboxDeliveries,
-      eq(integrationInboxDeliveries.receiptId, integrationReceipts.id),
-    )
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-    .innerJoin(tasks, eq(tasks.id, integrationReceipts.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(
-        eq(projects.accountId, authority.accountId),
-        eq(integrationReceipts.accountId, authority.accountId),
-        eq(integrationReceipts.provider, authority.provider),
-        eq(integrationReceipts.occurrenceId, routing.semanticId),
-        eq(integrationInbox.occurrenceId, routing.semanticId),
-        eq(integrationInbox.accountId, authority.accountId),
-        eq(integrationInbox.provider, authority.provider),
-        eq(integrationInbox.connectionKey, integrationReceipts.connectionKey),
-        eq(integrationInboxDeliveries.taskId, tasks.id),
-        eq(integrationInboxDeliveries.destinationProjectId, tasks.projectId),
-        eq(integrationInboxDeliveries.status, "settled"),
-        inArray(integrationReceipts.decision, ["created", "followup"]),
-      ),
-    )
-    .orderBy(asc(integrationReceipts.createdAt), asc(integrationReceipts.id));
-  for (const row of rows) {
-    if (
-      row.receiptHash !== row.inboxHash ||
-      (row.receiptHash !== payloadHash &&
-        (!semanticHash || forgeSemanticContentHash(row) !== semanticHash))
-    )
-      continue;
-    if (await verifyRetainedForgeRoutingOrigin(tx, authority, row))
-      return { receiptId: row.receiptId, taskId: row.taskId };
-  }
-  return null;
-}

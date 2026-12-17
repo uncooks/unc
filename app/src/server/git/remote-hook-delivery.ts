@@ -1,6 +1,6 @@
 import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
 import { asError } from "@/server/tracing";
-import { tagTransportId } from "@/server/integrations/forge/tag-identity";
+import { directTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -252,7 +252,6 @@ async function claimDirect(
   at?: Date,
   expectedReceiptId?: string,
   firstBind?: RemoteHookConsumer["firstBind"],
-  signedStages = false,
 ): Promise<Admission> {
   const { target } = input;
   const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId);
@@ -260,39 +259,23 @@ async function claimDirect(
   if (!liveAccount) return { outcome: "rejected" };
   const locked = await lockRemoteOwner(tx, target);
   if (!locked || locked.projectDeleting) return { outcome: "rejected" };
-  const key =
-    signedStages || input.forgeRouting?.machine?.staged?.startsWith("tag:")
-      ? tagTransportId(input)
-      : input.deliveryId;
-  const candidates = await tx
+  const key = directTransportId(input);
+  const [existing] = await tx
     .select()
     .from(receipts)
-    .where(or(remoteReceipt(target, key), remoteReceipt(target, input.deliveryId)))
+    .where(remoteReceipt(target, key))
     .for("update", restarting() ? { noWait: true } : undefined);
-  const matching = candidates.filter((row) => {
-    if (key === input.deliveryId) {
-      if (signedStages && row.remoteRetry && row.remoteRetry.deliveryId !== input.deliveryId)
-        throw new WebhookDeliveryConflictError();
-      return true;
-    }
-    const saved = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+  if (existing) {
+    const saved = existing.remoteRetry;
+    if (saved && saved.deliveryId !== input.deliveryId) throw new WebhookDeliveryConflictError();
     if (
-      saved.source.kind !== "direct" ||
-      input.source.kind !== "direct" ||
-      saved.deliveryId !== input.deliveryId ||
-      !isDeepStrictEqual(saved.target, target)
+      input.signedGitlabMessage &&
+      (!saved?.signedGitlabMessage ||
+        !isDeepStrictEqual(saved.target, target) ||
+        !isDeepStrictEqual(saved.source, input.source))
     )
       throw new WebhookDeliveryConflictError();
-    if (
-      saved.source.installedGeneration !== input.source.installedGeneration &&
-      row.deliveryId === input.deliveryId
-    )
-      return false;
-    if (!isDeepStrictEqual(saved.source, input.source)) throw new WebhookDeliveryConflictError();
-    return true;
-  });
-  if (matching.length > 1) throw new WebhookDeliveryConflictError();
-  const [existing] = matching;
+  }
   const now = await receiptClock(tx, at);
   const accepted = scheduled ? null : await validateSource(tx, input, locked, !existing);
   if (!scheduled && !accepted) return { outcome: "rejected" };
@@ -413,7 +396,7 @@ async function ingest(
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires atomic inbox admission");
   const admission = await db.transaction((tx) =>
-    claimDirect(tx, input, false, undefined, undefined, consumer.firstBind, consumer.signedStages),
+    claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
   );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }

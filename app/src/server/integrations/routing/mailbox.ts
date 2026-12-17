@@ -1228,9 +1228,7 @@ async function appendIntegrationInput(
 /** Machine consumer holds the current task, head and delivery and checks the frozen recipient. */
 export async function appendMachineInput(
   tx: Tx,
-  input:
-    | Omit<IntegrationInput, "sourceAuthorization">
-    | { taskId: string; deliveryId: string; mailboxId: string | undefined },
+  input: Omit<IntegrationInput, "sourceAuthorization">,
   notificationId: string,
 ) {
   const [first] = await tx
@@ -1240,20 +1238,12 @@ export async function appendMachineInput(
     .orderBy(taskInputMailbox.sequence)
     .limit(1)
     .for("update");
-  let message: Omit<IntegrationInput, "sourceAuthorization">;
-  if ("mailboxId" in input) {
-    if (!first || first.id !== input.mailboxId || first.deliveryId !== input.deliveryId)
-      return null;
-    message = { ...first, presentation: first.presentation ?? undefined };
-  } else {
-    if (first) return null;
-    message = input;
-  }
+  if (first) return null;
   const coordinator = await getCoordinatorAgentForTask(tx, input.taskId);
   if (!coordinator) return null;
   const inserted = await appendIntegrationInput(
     tx,
-    message,
+    input,
     coordinator.id,
     coordinator.wireName,
     notificationId,
@@ -1266,10 +1256,5 @@ export async function appendMachineInput(
     },
   );
   if (!inserted.row) throw new RoutingRetry("mailbox_input_conflict");
-  if (first)
-    await tx
-      .update(taskInputMailbox)
-      .set({ drainedAt: await dueWorkTime(tx), dueAt: null })
-      .where(eq(taskInputMailbox.id, first.id));
   return { id: inserted.row.id, event: inserted.event };
 }

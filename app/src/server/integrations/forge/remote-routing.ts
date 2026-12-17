@@ -18,7 +18,6 @@ import { resolveCodeOwnership } from "../routing/code-ownership";
 import { forgeHeadOwnerLookup } from "./remote-head-owner";
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
-import { readHistoricalForgeRoutingWinner } from "./remote-ingress";
 import { forgeSemanticContentHash } from "./semantic-content";
 import {
   forgeConnectionKey,
@@ -408,11 +407,6 @@ export async function prepareForgeRoutingWinner(
     if (!matches) throw new RoutingRefusal("forge_occurrence_conflict");
     throw new ForgeSemanticDuplicate();
   }
-  if (
-    !evidence.routing.tagProof &&
-    (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
-  )
-    throw new ForgeSemanticDuplicate();
   const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
   winners.set(delivery.id, {
     evidence,
