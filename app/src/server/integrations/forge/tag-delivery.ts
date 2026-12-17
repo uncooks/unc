@@ -1,47 +1,42 @@
 import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { integrationInbox as inbox, tasks } from "@/server/db/schema";
+import { tasks } from "@/server/db/schema";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
-import { digest } from "@/server/git/legacy-authority";
-import { canonicalJson } from "@/server/task-state/effective-launch";
 import type { InboxDelivery, InboxOccurrence } from "../routing/registry";
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
-import { forgeReleasePayloadSchema } from "./contracts";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
 import { checkFrozenForgeCandidateRoute, checkFrozenForgeDestination } from "./remote-routing";
 import { lockTagRepository, tagOwner } from "./tag-owner";
 import { createForgeRoutingRuntimeClient } from "./runtime-client";
 import { readTag, sourceLive, verifyWindow } from "./tag-proof";
-import { DAY, tagStageSchema, type TagStage } from "./tag-stage";
+import { DAY, tagEvidence, type TagStage } from "./tag-stage";
 
 const fresh = new WeakMap<
   InboxDelivery,
-  { token: string; binding: string; head: string; refs: { id: string; hash: string }[] }
+  {
+    token: string;
+    fingerprint: string;
+    binding: string;
+    head: string;
+    refs: { id: string; hash: string }[];
+  }
 >();
 
-async function load(db: AppDb | Tx, e: ForgeRoutingEvidence) {
+async function load(db: AppDb | Tx, e: ForgeRoutingEvidence, lock = false) {
   const proof = e.routing.tagProof;
   if (!proof) throw new RoutingRefusal("tag_commit_unverified");
-  const [row] = await db.select().from(inbox).where(eq(inbox.id, proof.binding));
-  const s = tagStageSchema.safeParse(row?.accessTarget.frozen).data;
-  const p = forgeReleasePayloadSchema.safeParse(row?.payload).data;
+  const { s, p, fingerprint } = await tagEvidence(db, proof, lock);
   if (
-    !row ||
-    !s ||
-    !p ||
-    s.state !== "admitted" ||
-    s.refusal ||
-    s.binding !== proof.binding ||
+    s.revision.key !== proof.revision.key ||
     s.head !== proof.commit ||
     p.headSha !== proof.original ||
     p.tag !== proof.tag ||
     s.owner?.taskId !== e.routing.owner?.taskId ||
-    s.owner?.witness !== proof.witness ||
-    row.payloadHash !== digest([s.occurrence, canonicalJson(p)])
+    s.owner?.witness !== proof.witness
   )
     throw new RoutingRefusal("tag_commit_unverified");
-  return { s, p, proof };
+  return { s, p, proof, fingerprint };
 }
 
 async function requireRoute(
@@ -74,7 +69,7 @@ export async function prepareTagDelivery(db: AppDb, row: InboxOccurrence, d: Inb
   if (!d.claimToken) throw new RoutingRetry("lost_lease");
   if (d.retryFirstFailedAt && +(await dueWorkTime(db)) >= +d.retryFirstFailedAt + DAY)
     throw new RoutingRefusal("tag_proof_expired");
-  const { s, p, proof } = await load(db, e);
+  const { s, p, proof, fingerprint } = await load(db, e);
   await db.transaction(async (tx) => {
     if (!s.owner || !(await currentPin(tx, s.owner))) throw new RoutingRefusal("owner_changed");
     await requireRoute(tx, row, d, e);
@@ -91,7 +86,7 @@ export async function prepareTagDelivery(db: AppDb, row: InboxOccurrence, d: Inb
     proof.observations.some((r) => !result.refs.some((n) => n.id === r.id && n.hash === r.hash))
   )
     throw new RoutingRefusal("stale_tag");
-  fresh.set(d, { token: d.claimToken, binding: s.binding, ...result });
+  fresh.set(d, { token: d.claimToken, fingerprint, binding: s.binding, ...result });
   return true;
 }
 
@@ -106,7 +101,8 @@ export async function settleTagDelivery(tx: Tx, row: InboxOccurrence, d: InboxDe
     local.head !== e.routing.tagProof.commit
   )
     throw new RoutingRetry("lost_lease");
-  const { s, p } = await load(tx, e);
+  const { s, p, fingerprint } = await load(tx, e, true);
+  if (fingerprint !== local.fingerprint) throw new RoutingRefusal("tag_commit_unverified");
   await requireRoute(tx, row, d, e, true);
   await lockTagRepository(tx, s.repo);
   if (

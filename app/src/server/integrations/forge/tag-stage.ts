@@ -3,7 +3,7 @@ import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { integrationInbox as inbox } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
 import {
@@ -15,6 +15,7 @@ import { parseGitLabRepoUrl } from "@/server/git/repo-url";
 import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
 import { canonicalJson } from "@/server/task-state/effective-launch";
 import type { Tx } from "@/server/task-state/tx";
+import { RoutingRefusal } from "../routing/settlement-errors";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   forgeReleasePayloadSchema,
@@ -131,21 +132,75 @@ function restrictRoute(s: TagStage, first: TagStage) {
   );
 }
 
-export function tagObservations(db: AppDb | Tx, t: TagStage["target"], tag: string) {
-  return db
-    .select({ id: inbox.id, hash: inbox.payloadHash, p: inbox.payload, a: inbox.accessTarget })
+type EvidenceRow = typeof inbox.$inferSelect;
+
+function payloadDigest(occurrence: string, payload: Parameters<typeof canonicalJson>[0]) {
+  return digest([occurrence, canonicalJson(payload)]);
+}
+
+export function checkedTag(row: EvidenceRow | undefined) {
+  const s = tagStageSchema.safeParse(row?.accessTarget.frozen).data;
+  const p = forgeReleasePayloadSchema.safeParse(row?.payload).data;
+  if (
+    !row ||
+    !s ||
+    !p ||
+    s.binding !== row.id ||
+    s.repo !== tagRepoKey(s.target) ||
+    s.revision.key !== digest([s.repo, s.revision.semanticId]) ||
+    s.target.accountId !== row.accountId ||
+    s.target.provider !== row.provider ||
+    row.payloadHash !== payloadDigest(s.occurrence, p)
+  )
+    throw new RoutingRefusal("tag_commit_unverified");
+  return { s, p, hash: row.payloadHash };
+}
+
+// Lock a copy and its original in the same order, including when both ids coincide.
+export async function tagEvidence(
+  db: AppDb | Tx,
+  ref: Pick<TagStage, "binding" | "birth">,
+  lock = false,
+) {
+  const query = db
+    .select()
+    .from(inbox)
+    .where(and(tagStages, inArray(inbox.id, [ref.binding, ref.birth])))
+    .orderBy(inbox.id);
+  const rows = await (lock ? query.for("update", { noWait: true }) : query);
+  const stage = checkedTag(rows.find((r) => r.id === ref.binding));
+  const birth = checkedTag(rows.find((r) => r.id === ref.birth));
+  if (
+    stage.s.state !== "admitted" ||
+    stage.s.refusal ||
+    stage.s.birth !== ref.birth ||
+    birth.s.birth !== ref.birth ||
+    birth.s.repo !== stage.s.repo ||
+    birth.s.revision.key !== stage.s.revision.key ||
+    birth.s.interval !== stage.s.interval ||
+    birth.p.kind !== stage.p.kind ||
+    birth.p.tag !== stage.p.tag
+  )
+    throw new RoutingRefusal("tag_commit_unverified");
+  return { ...stage, birth: birth.s, fingerprint: digest([stage.hash, birth.hash]) };
+}
+
+export function tagObservations(db: AppDb | Tx, t: TagStage["target"], tag: string, lock = false) {
+  const query = db
+    .select()
     .from(inbox)
     .where(
       and(
         eq(inbox.accountId, t.accountId),
         eq(inbox.provider, t.provider),
-        eq(inbox.connectionKey, key),
+        tagStages,
         eq(inbox.eventType, t.provider + ".tag.state"),
         sql`${inbox.payload}->>'tag'=${tag} and ${inbox.accessTarget}#>>'{frozen,target,origin}'=${t.origin} and ${inbox.accessTarget}#>>'{frozen,target,forgeRepoId}'=${t.forgeRepoId}`,
       ),
     )
     .orderBy(inbox.id)
     .limit(501);
+  return lock ? query.for("share", { noWait: true }) : query;
 }
 
 export async function reserveTagStage(
@@ -205,7 +260,7 @@ export async function reserveTagStage(
         sql`${inbox.accessTarget}#>>'{frozen,revision,base}'=${revision.base}`,
       ),
     );
-  const hash = digest([s.occurrence, canonicalJson(payload)]);
+  const hash = payloadDigest(s.occurrence, payload);
   for (const row of prior) {
     const old = tagStageSchema.parse(row.access.frozen);
     if (old.revision.key === revision.key) {
@@ -239,7 +294,7 @@ export async function reserveTagStage(
     if (!s.refusal && s.birth === binding) {
       const observations = await tagObservations(tx, target, payload.tag);
       if (observations.length > 500) s.refusal = "tag_history_incomplete";
-      else s.support = observations.map(({ id, hash }) => ({ id, hash }));
+      else s.support = observations.map(({ id, payloadHash }) => ({ id, hash: payloadHash }));
     }
   }
   if (s.birth === binding) {

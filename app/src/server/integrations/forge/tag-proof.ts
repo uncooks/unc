@@ -1,5 +1,4 @@
 import { dueProofSql, tagProofLiveSql } from "./tag-work";
-import { isJsonObject } from "@/lib/json-value";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -13,7 +12,6 @@ import {
 } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
-import { canonicalJson } from "@/server/task-state/effective-launch";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { admitFrozenForgeOccurrence } from "../routing/admission";
@@ -25,34 +23,31 @@ import { createForgeRoutingRuntimeClient } from "./runtime-client";
 import { lockForgeRemoteTargets, revalidateForgeRemoteAuthority } from "./remote-authority";
 import { confirmTag, lockTagRepository, tagOwner } from "./tag-owner";
 import { DAY, tagStageSchema, tagAccess, finishTag, type TagStage } from "./tag-stage";
-import { tagObservations } from "./tag-stage";
+import { tagObservations, tagEvidence, checkedTag } from "./tag-stage";
 import type { ForgeRoutingClientFactory } from "./client";
 import { type TagPayload } from "./tag-identity";
 
-async function supports(db: Tx, s: TagStage, p: TagPayload) {
+async function supports(db: Tx, s: TagStage, p: TagPayload, lock = false) {
   if (p.kind !== "release" || p.headSha) return [];
   const t = s.target;
-  const rows = await tagObservations(db, t, p.tag);
-  if (s.support.some((ref) => !rows.some((r) => r.id === ref.id && r.hash === ref.hash)))
+  const rows = await tagObservations(db, t, p.tag, lock);
+  if (s.support.some((ref) => !rows.some((r) => r.id === ref.id && r.payloadHash === ref.hash)))
     throw new RoutingRefusal("tag_history_incomplete");
   if (!rows.length || rows.length > 500 || !p.publishedAt)
     throw new RoutingRefusal("tag_history_incomplete");
-  return rows.map(({ id, hash, p: raw, a }) => {
-    const f = a.frozen;
-    if (!isJsonObject(f)) throw new RoutingRefusal("tag_history_incomplete");
+  return rows.map((row) => {
+    const { s: f, p: tag, hash } = checkedTag(row);
     if (f.state === "reserved" && !f.completion) throw new RoutingDeferred("tag_admission_pending");
-    const tag = forgeReleasePayloadSchema.safeParse(raw).data;
     if (
       f.state !== "admitted" ||
-      !tag?.providerTime ||
+      !tag.providerTime ||
       tag.kind !== "tag" ||
       !tag.headSha ||
       !Number.isFinite(Date.parse(tag.providerTime)) ||
-      Date.parse(tag.providerTime) > Date.parse(p.publishedAt ?? "") ||
-      hash !== digest([f.occurrence, canonicalJson(tag)])
+      Date.parse(tag.providerTime) > Date.parse(p.publishedAt ?? "")
     )
       throw new RoutingRefusal("tag_history_incomplete");
-    return { id, hash, sha: tag.headSha };
+    return { id: row.id, hash, sha: tag.headSha };
   });
 }
 
@@ -87,7 +82,7 @@ export async function verifyWindow(
   refs: { id: string; hash: string }[],
 ) {
   if (p.kind !== "release" || p.headSha) return;
-  const live = (await supports(tx, s, p)).map(({ id, hash }) => ({ id, hash }));
+  const live = (await supports(tx, s, p, true)).map(({ id, hash }) => ({ id, hash }));
   if (
     refs.length !== live.length ||
     live.some((r, i) => refs[i]?.id !== r.id || refs[i].hash !== r.hash)
@@ -203,6 +198,7 @@ async function emit(
 
 async function prove(
   tx: Tx,
+  birth: TagStage,
   s: TagStage,
   p: TagPayload,
   result: Awaited<ReturnType<typeof readTag>>,
@@ -218,9 +214,6 @@ async function prove(
     .where(eq(tasks.id, original.taskId))
     .for(TASK_ROW_LOCK, { noWait: true });
   await lockTagRepository(tx, s.repo);
-  const [row] = await tx.select().from(inbox).where(eq(inbox.id, s.birth)).for("update");
-  if (!row) throw new RoutingRefusal("owner_unverified");
-  const birth = tagStageSchema.parse(row.accessTarget.frozen);
   if (
     birth.excluded.includes(digest([birth.birth, head])) ||
     birth.excluded.includes("*") ||
@@ -275,15 +268,30 @@ export function tagJob(
     });
   }
   type Claim = NonNullable<Awaited<ReturnType<typeof claim>>>;
-  async function settle(c: Claim, result?: Awaited<ReturnType<typeof readTag>>, reason?: string) {
+  async function settle(
+    c: Claim,
+    result?: Awaited<ReturnType<typeof readTag>> & { fingerprint: string },
+    reason?: string,
+  ) {
     await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, c.s.target.accountId);
-      const [row] = await tx.select().from(inbox).where(eq(inbox.id, c.id)).for("update");
-      if (!row) return;
-      const s = tagStageSchema.parse(row.accessTarget.frozen);
-      if (s.completion || s.claim?.token !== c.token || s.claim.until <= +(await dueWorkTime(tx)))
+      const evidence = result ? await tagEvidence(tx, c.s, true) : undefined;
+      const [row] = evidence
+        ? []
+        : await tx.select().from(inbox).where(eq(inbox.id, c.id)).for("update", { noWait: true });
+      const s = evidence?.s ?? (row && tagStageSchema.parse(row.accessTarget.frozen));
+      if (
+        !s ||
+        s.completion ||
+        s.claim?.token !== c.token ||
+        s.claim.until <= +(await dueWorkTime(tx))
+      )
         return;
-      if (result) await prove(tx, s, c.p, result);
+      if (result && evidence) {
+        if (result.fingerprint !== evidence.fingerprint)
+          throw new RoutingRefusal("tag_commit_unverified");
+        await prove(tx, evidence.birth, s, evidence.p, result);
+      }
       const now = +(await dueWorkTime(tx));
       if (s.claim.until <= now) throw new RoutingDeferred("lost_lease");
       s.claim = null;
@@ -309,7 +317,12 @@ export function tagJob(
           .where(and(eq(inbox.id, c.id), tagProofLiveSql));
         if (!live) throw new RoutingRefusal("destination_access_revoked");
       }
-      await settle(c, await readTag(db, c.s, c.p, factory, AbortSignal.timeout(60000)));
+      const { s, p, fingerprint } = await tagEvidence(db, c.s);
+      if (s.claim?.token !== c.token) return;
+      await settle(c, {
+        ...(await readTag(db, s, p, factory, AbortSignal.timeout(60000))),
+        fingerprint,
+      });
     } catch (error) {
       await settle(c, undefined, error instanceof RoutingRefusal ? error.reason : undefined);
     }
