@@ -1442,6 +1442,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     deliveryCode: TaskDeliveryCode;
     intent: number;
     preview?: RepositoryPair;
+    afterPendingAnswer?: boolean;
   }
   const identityEditable =
     task != null &&
@@ -1559,8 +1560,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       else if (converted && repository.confirmed)
         preview = defaultRepositoryPair(converted) ?? undefined;
     }
+    const afterPendingAnswer = next.deliveryCode === "required" && pendingAnswers.current.size > 0;
     void identityCtl
-      .set({ ...next, intent, preview })
+      .set({ ...next, intent, preview, afterPendingAnswer })
       .then(() => pendingAnswers.current.delete(intent));
   };
 
@@ -1658,14 +1660,21 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // Only preview a pair captured by the Type choice. If setup needed a
   // refresh, neither the held default nor a later one represents the write.
   const identityPending = identityCtl.pending;
+  const acknowledgedIdentity = identityCtl.getAcknowledged();
+  // A queued Other can either clear the pin or leave it intact. Until the
+  // following Code choice settles, neither pin nor default is a safe preview.
+  const awaitingPair =
+    identityCtl.value.afterPendingAnswer &&
+    identityCtl.value.intent !== acknowledgedIdentity.intent;
   const enteringCode =
     identityPending &&
     identityCtl.value.deliveryCode === "required" &&
-    identityCtl.getAcknowledged().deliveryCode !== "required";
+    acknowledgedIdentity.deliveryCode !== "required";
   const showBaseBranchRow =
     identityCtl.value.deliveryCode === "required" &&
     baseRowGitAvailable &&
-    (!enteringCode || repositoryMode === "legacy" || identityCtl.value.preview !== undefined);
+    (repositoryMode === "legacy" ||
+      (!awaitingPair && (!enteringCode || identityCtl.value.preview !== undefined)));
   // A write whose read-back failed still shows: the setup on screen is older.
   const savedPair = converted
     ? unreadWrite && converted.cardChangeSeq <= unreadWrite.seq

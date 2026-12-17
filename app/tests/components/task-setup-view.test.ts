@@ -2439,6 +2439,50 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.errorToast).toHaveBeenCalledWith("Type refused");
   });
 
+  it.each([true, false])(
+    "withholds the pin when Code is reselected during Other (Other accepted: %s)",
+    async (accepted) => {
+      task = { ...task, baseBranch: "develop" };
+      serveRepository({ ...convertedSetup, baseBranch: "develop" });
+      await observeTaskMeta();
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "develop" });
+      const other = Promise.withResolvers<undefined>();
+      const save = fakes.setTaskKind.getMockImplementation();
+      fakes.setTaskKind.mockImplementationOnce(async (input: KindWrite) => {
+        await other.promise;
+        await save?.(input);
+      });
+      ui.type().onValueChange?.(["answer"]);
+      await ui.settle();
+      expect(ui.pick("task-setup-deliverable-code").disabled).toBe(false);
+      ui.type().onValueChange?.(["code"]);
+      await ui.settle();
+      expect(ui.type().value).toEqual(["code"]);
+      expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+        ...kindWrite("answer")[0],
+        expectedCardChangeSeq: 5,
+      });
+      expect(ui.pairNodes()).toEqual([]);
+      expect(() => ui.branch()).toThrow("Expected setup element");
+
+      if (accepted) other.resolve(undefined);
+      else other.reject(new Error("Other refused"));
+      await ui.settle();
+      expect(fakes.setTaskKind).toHaveBeenCalledTimes(2);
+      expect(fakes.setTaskKind).toHaveBeenLastCalledWith({
+        ...kindWrite("code")[0],
+        expectedCardChangeSeq: accepted ? 6 : 5,
+        ...(accepted ? { remoteId: "r-origin", baseBranch: "main" } : {}),
+      });
+      expect(ui.pair().value).toEqual({
+        remoteId: "r-origin",
+        branch: accepted ? "main" : "develop",
+      });
+    },
+  );
+
   it("defaults the pair through Code → Other → Code once each Type is read back", async () => {
     serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "release/next" });
     await observeTaskMeta();
