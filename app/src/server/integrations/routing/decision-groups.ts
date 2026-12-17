@@ -1,4 +1,3 @@
-import { sweepExhaustion } from "./exhaustion";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { jsonValueSchema } from "@/lib/json-value";
@@ -25,11 +24,7 @@ import {
 } from "@/server/engine/human-text-attachments";
 import { lockTaskRoutingKeys } from "./claim-lifecycle";
 import { logRoutingDiagnostic } from "./diagnostics";
-import {
-  failDecisionGroup,
-  recoverFailedDecisionGroup,
-  settleChooserExpiry,
-} from "./decision-group-fallback";
+import { failDecisionGroup, recoverFailedDecisionGroup } from "./decision-group-fallback";
 import {
   RoutingHolderHandoff,
   materializationKeys,
@@ -45,7 +40,7 @@ import {
 import { isRuntimeOfflineError } from "@/server/engine/runtime-pinning";
 import type { IntegrationReopenOptions } from "./reopen-contract";
 import { publishIntegrationTaskTitles } from "./task-title";
-import { and, asc, eq, inArray, isNull, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, isNotNull, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import type { DecisionGroupOutcome, IntegrationActor } from "@/server/db/json-types";
@@ -80,12 +75,9 @@ import {
 import { lockDecisionGroup } from "./decision-lock";
 import {
   initialDecisionGroup,
-  guardReplacement,
-  replacementOpen,
   decisionGroupDeadline,
   decisionMembersWhere,
   lockDecisionMembers,
-  liveDecisionMembers,
   reserveDecisionSelection,
   assertDecisionGroupLease,
   contiguousDecisionFrontier,
@@ -205,7 +197,6 @@ export async function selectDecisionGroup(
   }
   const selected = await reserveDecisionSelection(tx, live, outcome, actor);
   await notify(tx, selected, inbox, "selected");
-  if (!(await replacementOpen(tx, live))) throw new RoutingRefusal("decision_expired");
   return selected;
 }
 
@@ -325,18 +316,12 @@ export async function routeDecisionGroup(
         .from(integrationInboxDeliveries)
         .where(eq(integrationInboxDeliveries.id, activeRootId));
     const ids = [delivery.id, ...(root ? [root.id] : [])].sort();
-    const locked = await tx
+    await tx
       .select()
       .from(integrationInboxDeliveries)
       .where(inArray(integrationInboxDeliveries.id, ids))
       .orderBy(asc(integrationInboxDeliveries.id))
       .for("update");
-    if (root) {
-      const anchorId = root.id;
-      root = locked.find((row) => row.id === anchorId);
-      if (!root || root.decisionKey !== key) throw new RoutingRetry("decision_group_changed");
-      await guardReplacement(tx, root);
-    }
     const live = await lockRoutingDelivery(tx, delivery);
     if (live.decisionSequence) return live.decisionGroupId ?? live.id;
     // Concurrent intake workers must not let a later message of the conversation join (and
@@ -346,7 +331,6 @@ export async function routeDecisionGroup(
     const now = await dueWorkTime(tx);
     if (
       root?.decisionState?.phase === "awaiting" &&
-      !root.decisionState.replacementCutoff &&
       root.decisionExpiresAt &&
       root.decisionExpiresAt <= now
     )
@@ -372,17 +356,12 @@ export async function routeDecisionGroup(
         (staged.length >= root.decisionState.policy.maxMessages ||
           bytes > root.decisionState.policy.maxBytes)
       ) {
-        await guardReplacement(tx, root);
         await settleRoutingDelivery(tx, live, "refused", "decision_capacity_exceeded");
         await notify(tx, root, inbox, "overflow");
-        await guardReplacement(tx, root);
         return "";
       }
-      const accepted = await lockOriginalSubject(tx, inbox, live);
-      await guardReplacement(tx, root);
-      if (!accepted) {
+      if (!(await lockOriginalSubject(tx, inbox, live))) {
         await settleRoutingDelivery(tx, live, "ignored", "deleted_before_decision");
-        await guardReplacement(tx, root);
         return "";
       }
       const state = {
@@ -391,7 +370,7 @@ export async function routeDecisionGroup(
         renderRevision: root.decisionState.renderRevision + 1,
       };
       const expiry =
-        rootState.phase === "awaiting" && !rootState.replacementCutoff
+        rootState.phase === "awaiting"
           ? decisionGroupDeadline(state.policy, now, root.decisionExpiresAt)
           : root.decisionExpiresAt;
       await tx
@@ -479,7 +458,6 @@ export async function routeDecisionGroup(
         .update(integrationSubjects)
         .set({ handoff: "awaiting_decision", updatedAt: dbNow() })
         .where(subjectWhere(inbox));
-    await guardReplacement(tx, root);
     return root.id;
   });
   if (rootId) {
@@ -548,34 +526,6 @@ class DecisionGroupReopen extends Error {
 
 /** One transaction owns every append/skip in the staged snapshot, never a ready prefix. */
 async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Promise<void> {
-  if (claimed.decisionState?.phase === "failed") {
-    const d = integrationInboxDeliveries;
-    const [current] = await db
-      .select({ root: d, inbox: integrationInbox })
-      .from(d)
-      .innerJoin(integrationInbox, eq(d.inboxId, integrationInbox.id))
-      .where(
-        and(
-          eq(d.id, claimed.id),
-          isNull(d.decisionGroupId),
-          eq(d.decisionGeneration, claimed.decisionGeneration),
-          eq(d.decisionClaimToken, claimed.decisionClaimToken ?? ""),
-          routingDeliveryLaneSql("scalar"),
-        ),
-      );
-    if (
-      current?.root.decisionState?.phase !== "failed" ||
-      current.root.decisionKey !== claimed.decisionKey ||
-      current.root.inboxId !== claimed.inboxId ||
-      current.root.accountId !== current.inbox.accountId ||
-      current.root.destinationProjectId !== claimed.destinationProjectId ||
-      current.root.decisionReserved !== claimed.decisionReserved
-    )
-      throw new RoutingRetry("decision_group_changed");
-    assertDecisionGroupLease(current.root, claimed.decisionClaimToken ?? "", await dueWorkTime(db));
-    await recoverFailedDecisionGroup(db, current.root, effectiveInbox(current.inbox, current.root));
-    return;
-  }
   const snapshot = await groupSnapshot(db, claimed.id);
   if (snapshot.some(({ inbox }) => isStagedForgeDelivery(inbox))) return;
   const root = snapshot.find((row) => row.delivery.id === claimed.id)?.delivery;
@@ -850,20 +800,43 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
     const state = liveRoot.decisionState;
     if (task) await lockTaskRoutingKeys(tx, task.id, [decisionGroupClaimKey(rootKey)]);
     if (state.phase === "awaiting") {
-      if (
-        state.replacementCutoff
-          ? await replacementOpen(tx, liveRoot)
-          : liveRoot.decisionExpiresAt && liveRoot.decisionExpiresAt > (await dueWorkTime(tx))
-      )
+      if (liveRoot.decisionExpiresAt && liveRoot.decisionExpiresAt > (await dueWorkTime(tx)))
         throw new RoutingDeferred("decision_not_due");
-      await settleChooserExpiry(
-        tx,
-        liveRoot,
-        state,
-        members.filter((row) => row.status !== "settled"),
-        "decision_expired",
-        notifyAllowed ? rootInbox : undefined,
-      );
+      for (const row of members)
+        if (row.status !== "settled") {
+          const token = ulid();
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({
+              claimToken: token,
+              claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60_000),
+            })
+            .where(eq(integrationInboxDeliveries.id, row.id));
+          await settleRoutingDelivery(
+            tx,
+            { ...row, claimToken: token },
+            row.reason === "deleted_before_decision" ? "ignored" : "refused",
+            row.reason ?? "decision_expired",
+          );
+        }
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({
+          decisionReserved: false,
+          decisionState: {
+            ...state,
+            phase: "settled",
+            drainedThrough: state.nextSequence - 1,
+            runtimeThrough: state.nextSequence - 1,
+          },
+          ...finishedDecisionGroupDemand,
+        })
+        .where(eq(integrationInboxDeliveries.id, root.id));
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({ claimToken: null, claimUntil: null })
+        .where(decisionMembersWhere(root.id));
+      if (notifyAllowed) await notify(tx, liveRoot, rootInbox, "expired");
       return;
     }
     if (!outcome || !state.actor) throw new RoutingRefusal("decision_selection_invalid");
@@ -1197,14 +1170,7 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
       ...claim.planCases(),
       {
         key: "integration-decision-group:exhausted",
-        build: () => decisionExhaustionPage(16),
-        selectiveOn: ["integration_inbox_deliveries.decision_retry_gave_up_at"],
-        exactEligibilityIndex: "integration_inbox_deliveries_decision_exhausted_idx",
-      },
-      {
-        key: "integration-decision-group:exhausted-resume",
-        build: () => decisionExhaustionPage(16, "80000000-0000-0000-0000-000000000000"),
-        selectiveOn: ["integration_inbox_deliveries.decision_retry_gave_up_at"],
+        build: (owner) => exhaustedDecisionGroupCandidates(owner).getSQL(),
         exactEligibilityIndex: "integration_inbox_deliveries_decision_exhausted_idx",
       },
     ],
@@ -1212,9 +1178,8 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
     pollMs: 1000,
     concurrency: 4,
     drainBacklog: true,
-    claim: async (owner, { limit, now, signal }) => {
-      await settleExhaustedDecisionGroups(owner, signal);
-      signal?.throwIfAborted();
+    claim: async (owner, { limit, now }) => {
+      await settleExhaustedDecisionGroups(owner);
       return claimDueRows(owner, claim, { limit, now });
     },
     run: async (row) => {
@@ -1302,50 +1267,81 @@ export async function processDecisionGroup(db: AppDb, id: string): Promise<void>
   }
 }
 
-/** Exhausted leases become visible skips/fresh-routing demand, never an abandoned reservation. */
-function decisionExhaustionPage(limit: number, after?: string) {
-  return sql`SELECT id FROM integration_inbox_deliveries
-    WHERE decision_retry_gave_up_at IS NOT NULL AND decision_claim_token IS NULL
-      AND decision_group_id IS NULL ${after ? sql`AND id>${after}::uuid` : sql``}
-    ORDER BY id LIMIT ${limit}`;
+// Advance past every inspected root, including rows without a usable scalar key.
+const decisionPageSize = 16;
+const decisionCursors = new WeakMap<AppDb, string>();
+
+function exhaustedDecisionGroupCandidates(db: AppDb, after?: string) {
+  return db
+    .select({
+      id: integrationInboxDeliveries.id,
+      decisionKey: integrationInboxDeliveries.decisionKey,
+      scalar: routingDeliveryLaneSql("scalar"),
+    })
+    .from(integrationInboxDeliveries)
+    .where(
+      and(
+        after ? gt(integrationInboxDeliveries.id, after) : undefined,
+        isNotNull(integrationInboxDeliveries.decisionRetryGaveUpAt),
+        isNull(integrationInboxDeliveries.decisionClaimToken),
+        isNull(integrationInboxDeliveries.decisionGroupId),
+      ),
+    )
+    .orderBy(asc(integrationInboxDeliveries.id))
+    .limit(decisionPageSize);
 }
 
-async function settleExhaustedDecisionGroups(db: AppDb, signal?: AbortSignal) {
-  const d = integrationInboxDeliveries;
-  await sweepExhaustion(db, {
-    name: "decision",
-    size: 16,
-    lockMs: 1000,
-    signal,
-    pages: [
-      async (tx, limit, after) =>
-        (await tx.execute<{ id: string }>(decisionExhaustionPage(limit, after?.id))).rows,
-    ],
-    settle: async (tx, id) => {
-      const [row] = await tx
+/** Exhausted leases become visible skips/fresh-routing demand, never an abandoned reservation. */
+async function settleExhaustedDecisionGroups(db: AppDb): Promise<void> {
+  const rows = await exhaustedDecisionGroupCandidates(db, decisionCursors.get(db));
+  const last = rows.at(-1);
+  if (last && rows.length === decisionPageSize) decisionCursors.set(db, last.id);
+  else decisionCursors.delete(db);
+  for (const row of rows) {
+    if (!row.scalar || !row.decisionKey) continue;
+    const key = row.decisionKey;
+    const claimed = await db.transaction(async (tx) => {
+      await lockDecisionGroup(tx, key);
+      const [live] = await tx
         .select()
-        .from(d)
-        .where(
-          and(
-            eq(d.id, id),
-            isNull(d.decisionGroupId),
-            isNull(d.decisionClaimToken),
-            isNotNull(d.decisionRetryGaveUpAt),
-            routingDeliveryLaneSql("scalar"),
-          ),
-        );
-      if (!row?.decisionKey) return;
-      // Retained exhaustion evidence stays visible to the bounded ID scan.
-      // Avoid relocking a quiet chain unless a live position has reopened.
-      if (row.decisionState?.missingFallback && !row.decisionDueAt) {
-        const [live] = await tx
-          .select({ id: d.id })
-          .from(d)
-          .where(liveDecisionMembers(id))
-          .limit(1);
-        if (!live) return;
-      }
-      await failDecisionGroup(tx, row, "decision_retry_exhausted", true);
-    },
-  });
+        .from(integrationInboxDeliveries)
+        .where(and(eq(integrationInboxDeliveries.id, row.id), routingDeliveryLaneSql("scalar")))
+        .for("update");
+      if (
+        !live?.decisionRetryGaveUpAt ||
+        live.decisionClaimToken ||
+        live.decisionGroupId !== null ||
+        live.decisionKey !== key
+      )
+        return null;
+      const token = ulid();
+      const [reserved] = await tx
+        .update(integrationInboxDeliveries)
+        .set({
+          decisionClaimToken: token,
+          decisionClaimUntil: new Date((await dueWorkTime(tx)).getTime() + 60_000),
+          decisionRetryGaveUpAt: null,
+          decisionRetryAttempts: 0,
+          decisionRetryNotBefore: null,
+          decisionRetryFirstFailedAt: null,
+          decisionRetryLastError: null,
+          decisionDueAt: null,
+        })
+        .where(eq(integrationInboxDeliveries.id, live.id))
+        .returning();
+      return reserved ?? null;
+    });
+    if (!claimed) continue;
+    await failDecisionGroup(db, claimed, "decision_retry_exhausted");
+    const [live] = await db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.id, row.id));
+    await completeDueRow(db, {
+      ...columns,
+      id: row.id,
+      token: claimed.decisionClaimToken ?? "",
+      outcome: { next: live?.decisionDueAt ?? null },
+    });
+  }
 }

@@ -1,7 +1,7 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "b0486415-0854-4037-b2f9-5b6eedc9a6d3",
+  "id": "bca8b85c-78dc-4087-a988-c2415d8ac73a",
   "prevIds": [
     "a1331761-7cf7-4f93-8a4b-e6d6613aabff"
   ],
@@ -51472,34 +51472,6 @@
       "method": "btree",
       "concurrently": false,
       "name": "integration_inbox_deliveries_decision_sequence_uidx",
-      "entityType": "indexes",
-      "schema": "public",
-      "table": "integration_inbox_deliveries"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        {
-          "value": "coalesce(\"decision_group_id\", \"id\")",
-          "isExpression": true,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        },
-        {
-          "value": "decision_sequence",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        }
-      ],
-      "isUnique": false,
-      "where": "\"decision_sequence\" IS NOT NULL AND \"status\" <> 'settled'",
-      "with": "",
-      "method": "btree",
-      "concurrently": false,
-      "name": "integration_inbox_deliveries_decision_live_idx",
       "entityType": "indexes",
       "schema": "public",
       "table": "integration_inbox_deliveries"

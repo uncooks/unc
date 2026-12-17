@@ -1,0 +1,1 @@
+CREATE INDEX "webhook_installation_targets_receipt_owner_idx" ON "webhook_installation_targets" ("receipt_id","installation_id");

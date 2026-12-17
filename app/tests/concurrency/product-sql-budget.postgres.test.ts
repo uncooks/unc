@@ -99,7 +99,8 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as effectDispatcher from "@/server/task-state/effects/dispatcher";
 import * as effectClaims from "@/server/task-state/effects/claim";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
-import * as publications from "@/server/scheduler/dispatch-collection";
+import * as liveConfig from "@/server/mcp/live-config";
+import * as runtimeSpawnSettlement from "@/server/task-state/effects/runtime-spawn-settlement";
 import { runResultMemoryApplication } from "@/server/engine/results/memory-application";
 import {
   localReadySessions,
@@ -454,7 +455,6 @@ describePostgres("product SQL budgets", () => {
   });
   const h = createSqlBudgetHarness({
     label: "product-sql-budget",
-    verifiedGit: true,
     reportPrefix: "PRODUCT_SQL_BUDGET",
     labelEffects: true,
     labelSignals: true,
@@ -696,7 +696,7 @@ describePostgres("product SQL budgets", () => {
     );
     // Each validator's exit settles at the closed owner's frozen generation:
     // four fenced statements per validator.
-    // The cleanup owner and socket write share one authority gate per terminal stop.
+    // The Git stop owner checks the live lease and physical send under one authority gate.
     const capPins: Record<ProductFlow, number> = {
       "accept-merge": 19,
       "accept-merge-memories": 19,
@@ -821,23 +821,6 @@ describePostgres("product SQL budgets", () => {
     const audit = process.env.UNC_FIRST_START_AUDIT;
     if (audit) writeFileSync(`${audit}.${m.run}.json`, JSON.stringify(m));
     const all = must(m.buckets.toSettled, "first-start settled");
-    // Spawned resolves the new agent's socket lane once. Idle hits that lane
-    // but rediscovers the mutable owner and replacement parent in its receipt.
-    expect(
-      all.queries.filter(
-        (q) =>
-          q.label === "runtime/other" &&
-          q.sql.startsWith('select "agents"."task_id", "tasks"."project_id"'),
-      ),
-      "socket lane lookup",
-    ).toHaveLength(1);
-    const parentDiscovery = all.queries.filter(
-      (q) =>
-        q.label === "signal:AgentStateChanged" && q.sql.includes('"replacement_source_attempt_id"'),
-    );
-    expect(parentDiscovery, "idle replacement discovery").toHaveLength(1);
-    expect(parentDiscovery[0]?.sql).toContain('"agents"."execution_generation"');
-    expect(parentDiscovery[0]?.sql).toContain('"agents"."turn_incarnation_id"');
     const overhead = guardrailQueries(must(m.buckets.total, "total").queries);
     const phaseExtra = (label: string) =>
       all.queries.filter(
@@ -989,6 +972,8 @@ describePostgres("product SQL budgets", () => {
         run: m.run,
         signalDispatch: order.signalDispatch,
         redRearm: redRearmExtra,
+        actorLocks: actorLockExtra,
+        charged: actual.statements - extra - actorLockExtra - redRearmExtra,
         phases,
         actual,
         receipts,
@@ -1258,7 +1243,7 @@ describePostgres("product SQL budgets", () => {
       references: 0,
     },
   ): Promise<AcceptFixture> {
-    const { fixture, validatorId } = await liveTaskWithValidator();
+    const { fixture, validatorId } = await liveTaskWithValidator(1, true);
     const s = fixture.scaffold;
     await updateTaskPolicy(h.db, s.taskId, {
       deliveryCode: "required",
@@ -1467,7 +1452,10 @@ describePostgres("product SQL budgets", () => {
   }
 
   /** A live fixture whose `count` validators (default one) are live on the fixture runtime. */
-  async function liveTaskWithValidator(count = 1): Promise<{
+  async function liveTaskWithValidator(
+    count = 1,
+    verifiedGit = false,
+  ): Promise<{
     fixture: LiveTaskFixture;
     validatorId: number;
     validatorIds: number[];
@@ -1478,6 +1466,7 @@ describePostgres("product SQL budgets", () => {
     let roleIds: string[] = [];
     let roleNames: string[] = [];
     const fixture = await h.createLiveTask(await freshAccount(), {
+      verifiedGit,
       beforeConnect: async (scaffold, runtimeId) => {
         const topology = await createValidatorTopology(h.db, scaffold, {
           count,
@@ -1519,12 +1508,6 @@ describePostgres("product SQL budgets", () => {
           roleNames: [],
         };
     const taskId = fixture.scaffold.taskId;
-    await h.db
-      .update(agents)
-      .set({
-        executionRepo: { kind: "scratch", projectId: fixture.scaffold.projectId, readOnly: false },
-      })
-      .where(eq(agents.taskId, taskId));
     await updateTaskPolicy(h.db, taskId, {
       deliveryCode: "not_required",
       resultRequirement: "required",
@@ -1943,7 +1926,9 @@ describePostgres("product SQL budgets", () => {
         expect.arrayContaining([
           expect.stringMatching(/from "runtime_authority_gates".*for share/),
           expect.stringMatching(/from "tasks".*for no key update/),
-          expect.stringContaining('for update of "task_states"'),
+          expect.stringMatching(
+            /from "task_states" (?!.* join ).*for update$|for update of "task_states"/i,
+          ),
           expect.stringMatching(
             /from "agents".*"execution_generation".*"turn_incarnation_id".*"worktree_path".*for share/,
           ),
@@ -3107,6 +3092,7 @@ describePostgres("product SQL budgets", () => {
     let childId = "";
     let childCoordinatorId = 0;
     const fixture = await h.createLiveTask(await freshAccount(), {
+      verifiedGit: true,
       beforeConnect: async (scaffold, runtimeId) => {
         childId = ulid();
         await createTaskWithLifecycle(h.db, {
@@ -3757,7 +3743,7 @@ describePostgres("product SQL budgets", () => {
     unrelatedOwners = 0,
     withRepositoryId = true,
   ): Promise<MutationFixture> {
-    const fixture = await h.createLiveTask(await freshAccount(), { verifiedGit: false });
+    const fixture = await h.createLiveTask(await freshAccount());
     if (withRepositoryId) {
       // The same code Start requires the repository's immutable identity.
       await h.db
@@ -3901,6 +3887,8 @@ describePostgres("product SQL budgets", () => {
    * Keep the physical write between the locked authority read and its commit. */
   function assertGitOwnershipProbe(m: Measurement, sentAt: number) {
     const settled = must(m.buckets.toSettled, "first-start settlement");
+    const audit = process.env.UNC_FIRST_START_AUDIT;
+    if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
     const owner = "effect:runtime_spawn";
     const queries = settled.queries.filter((q) => q.label === owner);
     const writes = queries.filter((q) =>
@@ -3983,8 +3971,6 @@ describePostgres("product SQL budgets", () => {
       ]),
     );
     const remaining = must(buckets.toSettled, "settled outside repository probe");
-    const audit = process.env.UNC_FIRST_START_AUDIT;
-    if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
     console.info(
       "PRODUCT_START_GIT_PROBE",
       m.run,
@@ -4045,169 +4031,145 @@ describePostgres("product SQL budgets", () => {
     ["start-task", startTaskFixture],
   ];
 
-  async function checkStartScaling(signalFirst: boolean) {
-    const counts = [];
-    const activePasses = new Map<number, number>();
-    const starts = new Set<number>();
-    // Compare cardinalities with the same assignment claimant. Both passes run
-    // inside the measurement; the independent eager runs retain both orders.
-    const delivery = await import("@/server/engine/delivery");
-    const dispatch = delivery.dispatchPendingInputsForAgent;
-    const direct = delivery.deliverOrQueueToAgent;
-    const firstOwner = signalFirst ? "signal:AgentSpawned" : FIRST_START_DELIVERY;
-    let assignment = Promise.withResolvers<undefined>();
-    const dispatchSpy = vi
-      .spyOn(delivery, "dispatchPendingInputsForAgent")
-      .mockImplementation(async (...args) => {
-        if (!signalFirst && sqlPhaseLabel() === "signal:AgentSpawned") await assignment.promise;
-        return dispatch(...args);
-      });
-    const directSpy = vi
-      .spyOn(delivery, "deliverOrQueueToAgent")
-      .mockImplementation(async (...args) => {
-        if (signalFirst && sqlPhaseLabel() === FIRST_START_DELIVERY) await assignment.promise;
-        return direct(...args);
-      });
-    const priorStart = drainLaneTestHooks.onPassStart;
-    const priorExit = drainLaneTestHooks.beforeLaneExit;
-    drainLaneTestHooks.onPassStart = (agentId, kind) => {
-      priorStart?.(agentId, kind);
-      if (sqlPhaseLabel() === firstOwner) assignment.resolve(undefined);
-      starts.add(agentId);
-      activePasses.set(agentId, (activePasses.get(agentId) ?? 0) + 1);
-    };
-    drainLaneTestHooks.beforeLaneExit = async (agentId) => {
-      await priorExit?.(agentId);
-      activePasses.set(agentId, (activePasses.get(agentId) ?? 0) - 1);
-    };
-    // Hold the committed Spawned frame until the sweep loses its lease.
-    // The fallback then sees the new locked cursor before the local entity
-    // install, independently of which caller wins the assignment drain.
-    let spawnReceipt:
-      | {
-          agentId: string;
-          committed: PromiseWithResolvers<undefined>;
-          fallback: PromiseWithResolvers<undefined>;
-        }
-      | undefined;
-    const collect = publications.collectPostcommitPublication;
-    const publicationSpy = vi
-      .spyOn(publications, "collectPostcommitPublication")
-      .mockImplementation((tx, key, publish) => {
-        const receipt = spawnReceipt;
-        if (
-          !receipt ||
-          sqlPhaseLabel() !== "signal:AgentSpawned" ||
-          !key.startsWith("task-entity:")
-        )
-          return collect(tx, key, publish);
-        return collect(tx, key, async (...args) => {
-          receipt.committed.resolve(undefined);
-          await receipt.fallback.promise;
-          return publish(...args);
+  it.each([false, true])(
+    "start-task: unrelated owner scaling stays flat (signal first: %s)",
+    async (signalFirst) => {
+      // Order the two post-commit continuations, leaving both drain calls and
+      // all publication work intact. Observe the actual claimant in the SQL.
+      let firstPass = Promise.withResolvers<undefined>();
+      const queueConfig = liveConfig.queueAgentMcpConfig;
+      const configSpy = vi
+        .spyOn(liveConfig, "queueAgentMcpConfig")
+        .mockImplementation(async (...args) => {
+          await queueConfig(...args);
+          if (!signalFirst && String(args[1]) === spawnReceipt?.agentId) await firstPass.promise;
         });
-      });
-    const settle = effectSettlement.settleEffectOwnerMutation;
-    const settlementSpy = vi
-      .spyOn(effectSettlement, "settleEffectOwnerMutation")
-      .mockImplementation(async (root, effect, mutate) => {
-        if (
-          effect.effectKind === "runtime_spawn" &&
-          String(effect.agentId) === spawnReceipt?.agentId
-        ) {
-          const receipt = spawnReceipt;
-          await receipt.committed.promise;
-          try {
-            return await settle(root, effect, mutate);
-          } finally {
-            receipt.fallback.resolve(undefined);
+      const counts = [];
+      const activePasses = new Map<number, number>();
+      const starts = new Set<number>();
+      const priorStart = drainLaneTestHooks.onPassStart;
+      const priorExit = drainLaneTestHooks.beforeLaneExit;
+      drainLaneTestHooks.onPassStart = (agentId, kind) => {
+        priorStart?.(agentId, kind);
+        if (String(agentId) === spawnReceipt?.agentId) firstPass.resolve(undefined);
+        starts.add(agentId);
+        activePasses.set(agentId, (activePasses.get(agentId) ?? 0) + 1);
+      };
+      drainLaneTestHooks.beforeLaneExit = async (agentId) => {
+        await priorExit?.(agentId);
+        activePasses.set(agentId, (activePasses.get(agentId) ?? 0) - 1);
+      };
+      // The accepted spawn ACK leaves the effect to Spawned evidence. Pin the
+      // measured order: the Spawned receipt settles the effect under its task lock
+      // before the sweep's ambiguous fallback opens, so that fallback waits for
+      // the receipt commit and then loses its lease without a write.
+      let spawnReceipt: { agentId: string; settled: PromiseWithResolvers<undefined> } | undefined;
+      const settleFromEvidence = runtimeSpawnSettlement.settleRuntimeSpawnEffectsFromEvidence;
+      const evidenceSpy = vi
+        .spyOn(runtimeSpawnSettlement, "settleRuntimeSpawnEffectsFromEvidence")
+        .mockImplementation(async (tx, evidence, owners) => {
+          const settled = await settleFromEvidence(tx, evidence, owners);
+          if (String(evidence.agentId) === spawnReceipt?.agentId)
+            spawnReceipt.settled.resolve(undefined);
+          return settled;
+        });
+      const settle = effectSettlement.settleEffectOwnerMutation;
+      const settlementSpy = vi
+        .spyOn(effectSettlement, "settleEffectOwnerMutation")
+        .mockImplementation(async (root, effect, mutate) => {
+          if (
+            effect.effectKind === "runtime_spawn" &&
+            String(effect.agentId) === spawnReceipt?.agentId
+          ) {
+            await spawnReceipt.settled.promise;
+            const result = await settle(root, effect, mutate);
+            if (signalFirst) await firstPass.promise;
+            return result;
           }
-        }
-        return settle(root, effect, mutate);
-      });
-    try {
-      for (const unrelatedOwners of [0, 100]) {
-        assignment = Promise.withResolvers<undefined>();
-        const fixture = await startTaskFixture(unrelatedOwners);
-        // Compare owner cardinality at a fixed runtime ordering. The independent
-        // cold/warm case exercises the eager startup signals and drain races.
-        const peer = fixture.fixture.peer;
-        let identity: Record<string, unknown> | undefined;
-        let sendsBeforeSpawned: number | undefined;
-        const spawnedComplete = Promise.withResolvers<undefined>();
-        spawnReceipt = undefined;
-        afterRuntimeSignal = (signal) => {
-          if (signal.type === "AgentSpawned" && signal.agentId === identity?.agentId)
-            spawnedComplete.resolve(undefined);
-        };
-        peer.responders.set("SpawnAgent", {
-          after: (command) => {
-            identity = {
-              agentId: String(command.agentId),
-              executionGeneration: command.executionGeneration,
-              spawnIncarnationId: command.spawnIncarnationId,
-            };
-            // The accepted ACK admits no input; Spawned's committed drain sends the assignment.
-            sendsBeforeSpawned = peer.commands.filter(
-              (c) => c.type === "SendInput" && c.command.agentId === identity?.agentId,
-            ).length;
-            spawnReceipt = {
-              agentId: String(command.agentId),
-              committed: Promise.withResolvers<undefined>(),
-              fallback: Promise.withResolvers<undefined>(),
-            };
-            peer.ordered({ type: "AgentSpawned", ...identity, turnEpoch: 0, pid: 4242 });
-          },
+          return settle(root, effect, mutate);
         });
-        fixture.afterResponse = async () => {
-          // Complete the controlled Spawned/owner passes before the next Idle
-          // turn. The real response checkpoint stays fixed.
-          await spawnedComplete.promise;
+      try {
+        for (const unrelatedOwners of [0, 100]) {
+          const fixture = await startTaskFixture(unrelatedOwners);
+          // Compare owner cardinality at a fixed runtime ordering. The independent
+          // cold/warm case exercises the eager startup signals and drain races.
+          const peer = fixture.fixture.peer;
+          let identity: Record<string, unknown> | undefined;
+          let sendsBeforeSpawned: number | undefined;
+          const spawnedComplete = Promise.withResolvers<undefined>();
+          spawnReceipt = undefined;
+          firstPass = Promise.withResolvers<undefined>();
+          afterRuntimeSignal = (signal) => {
+            if (signal.type === "AgentSpawned" && signal.agentId === identity?.agentId)
+              spawnedComplete.resolve(undefined);
+          };
+          peer.responders.set("SpawnAgent", {
+            after: (command) => {
+              identity = {
+                agentId: String(command.agentId),
+                executionGeneration: command.executionGeneration,
+                spawnIncarnationId: command.spawnIncarnationId,
+              };
+              // The accepted ACK admits no input; Spawned's committed drain sends the assignment.
+              sendsBeforeSpawned = peer.commands.filter(
+                (c) => c.type === "SendInput" && c.command.agentId === identity?.agentId,
+              ).length;
+              spawnReceipt = {
+                agentId: String(command.agentId),
+                settled: Promise.withResolvers<undefined>(),
+              };
+              peer.ordered({ type: "AgentSpawned", ...identity, turnEpoch: 0, pid: 4242 });
+            },
+          });
+          fixture.afterResponse = async () => {
+            // Complete the controlled Spawned/owner passes before the next Idle
+            // turn. The real response checkpoint stays fixed.
+            await spawnedComplete.promise;
+            await h.settle(fixture.scope.sockets);
+            if (!identity) throw new Error("first assignment requires a spawned owner");
+            const spawned = identity;
+            expect(sendsBeforeSpawned).toBe(0);
+            expect(starts.has(Number(spawned.agentId))).toBe(true);
+            expect(activePasses.get(Number(spawned.agentId))).toBe(0);
+            expect(
+              peer.commands.filter(
+                (c) => c.type === "SendInput" && c.command.agentId === spawned.agentId,
+              ),
+            ).toHaveLength(1);
+            peer.ordered({ type: "AgentStateChanged", ...spawned, state: { newState: "idle" } });
+          };
           await h.settle(fixture.scope.sockets);
-          if (!identity) throw new Error("first assignment requires a spawned owner");
-          const spawned = identity;
-          expect(sendsBeforeSpawned).toBe(0);
-          expect(starts.has(Number(spawned.agentId))).toBe(true);
-          expect(activePasses.get(Number(spawned.agentId))).toBe(0);
+          const invoke = await fixture.request(ulid());
+          const { m } = await mutationRun("start-task", "warm", fixture, invoke);
+          assertBudgets(m);
+          expect(await mutationState(fixture)).toMatchObject(fixture.expected);
+          const all = must(m.buckets.toSettled, "scaled first-start");
+          expect(firstStartOrder(m, all.queries).signalDispatch).toBe(signalFirst);
           expect(
             peer.commands.filter(
-              (c) => c.type === "SendInput" && c.command.agentId === spawned.agentId,
+              (c) => c.type === "SendInput" && c.command.agentId === identity?.agentId,
             ),
           ).toHaveLength(1);
-          peer.ordered({ type: "AgentStateChanged", ...spawned, state: { newState: "idle" } });
-        };
-        await h.settle(fixture.scope.sockets);
-        const invoke = await fixture.request(ulid());
-        const { m } = await mutationRun("start-task", "warm", fixture, invoke);
-        assertBudgets(m);
-        expect(await mutationState(fixture)).toMatchObject(fixture.expected);
-        const all = must(m.buckets.toSettled, "scaled first-start");
-        expect(firstStartOrder(m, all.queries).signalDispatch).toBe(signalFirst);
-        counts.push(sqlCounts(all.queries, all.checkouts));
-        const audit = process.env.UNC_FIRST_START_AUDIT;
-        if (audit)
-          writeFileSync(
-            `${audit}.${signalFirst ? "signal-" : ""}owners-${String(unrelatedOwners)}.json`,
-            JSON.stringify(m),
-          );
+          expect(activePasses.get(Number(identity?.agentId))).toBe(0);
+          counts.push(sqlCounts(all.queries, all.checkouts));
+          const audit = process.env.UNC_FIRST_START_AUDIT;
+          if (audit)
+            writeFileSync(
+              `${audit}.${signalFirst ? "signal-" : ""}owners-${String(unrelatedOwners)}.json`,
+              JSON.stringify(m),
+            );
+        }
+        expect(counts[1]).toEqual(counts[0]);
+      } finally {
+        firstPass.resolve(undefined);
+        configSpy.mockRestore();
+        settlementSpy.mockRestore();
+        evidenceSpy.mockRestore();
+        afterRuntimeSignal = undefined;
+        drainLaneTestHooks.onPassStart = priorStart;
+        drainLaneTestHooks.beforeLaneExit = priorExit;
       }
-      expect(counts[1]).toEqual(counts[0]);
-    } finally {
-      assignment.resolve(undefined);
-      directSpy.mockRestore();
-      dispatchSpy.mockRestore();
-      settlementSpy.mockRestore();
-      publicationSpy.mockRestore();
-      afterRuntimeSignal = undefined;
-      drainLaneTestHooks.onPassStart = priorStart;
-      drainLaneTestHooks.beforeLaneExit = priorExit;
-    }
-  }
-
-  it("start-task: unrelated owner scaling stays flat", () => checkStartScaling(false), 300_000);
-  it(
-    "start-task: unrelated owner scaling stays flat with signal dispatch",
-    () => checkStartScaling(true),
+    },
     300_000,
   );
 
