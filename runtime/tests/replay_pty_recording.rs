@@ -2098,7 +2098,9 @@ fn cast_to_binary_chunks(cast_path: &Path, out_dir: &Path) -> std::io::Result<us
             continue;
         }
         if let Some(data) = frame.get(2).and_then(|v| v.as_str()) {
-            fs::write(out_dir.join(format!("{chunk_num:04}.bin")), data.as_bytes())?;
+            // Fixed width past any realistic event count, so a file-name sort
+            // replays chunks in recorded order.
+            fs::write(out_dir.join(format!("{chunk_num:08}.bin")), data.as_bytes())?;
             chunk_num += 1;
         }
     }
@@ -2116,8 +2118,43 @@ fn cast_conversion_preserves_output_boundaries() {
     .unwrap();
     let out = dir.path().join("out");
     assert_eq!(cast_to_binary_chunks(&cast, &out).unwrap(), 2);
-    assert_eq!(fs::read(out.join("0000.bin")).unwrap(), b"first");
-    assert_eq!(fs::read(out.join("0001.bin")).unwrap(), b"second");
+    assert_eq!(fs::read(out.join("00000000.bin")).unwrap(), b"first");
+    assert_eq!(fs::read(out.join("00000001.bin")).unwrap(), b"second");
+}
+
+#[test]
+fn replay_source_orders_chunks_past_ten_thousand_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cast = String::from("{\"version\":2,\"width\":80,\"height\":24}\n");
+    for event in 0..10_001 {
+        cast.push_str(&format!("[0.0,\"o\",\"{event}\"]\n"));
+    }
+    fs::write(dir.path().join("session.cast"), cast).unwrap();
+    let source = replay_source(dir.path());
+    assert_eq!(source.chunks.len(), 10_001);
+    for (event, chunk) in source.chunks.iter().enumerate() {
+        assert_eq!(fs::read_to_string(chunk).unwrap(), event.to_string());
+    }
+}
+
+#[test]
+fn replay_source_uses_the_recorded_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("pty")).unwrap();
+    fs::write(
+        dir.path().join("pty/session.cast"),
+        "{\"version\":2,\"width\":33,\"height\":7}\n[0.1,\"o\",\"\\u001b[999;999HZ\"]\n",
+    )
+    .unwrap();
+    let mut source = replay_source(dir.path());
+    for chunk in &source.chunks {
+        source.detector.on_bytes(&fs::read(chunk).unwrap());
+    }
+    let screen = source.detector.screen_contents();
+    let rows: Vec<&str> = screen.lines().collect();
+    assert_eq!(rows.len(), 7, "{screen:?}");
+    assert_eq!(rows[6].chars().count(), 33, "{screen:?}");
+    assert!(rows[6].ends_with('Z'), "{screen:?}");
 }
 
 /// The recorded unframed input splits at byte 2048. The first paste token
@@ -2147,16 +2184,62 @@ fn replay_split_paste_preserves_partial_and_mixed_composers() {
     assert!(text.ends_with("with the full answer)"), "{text}");
 }
 
+/// The terminal size an asciicast v2 header records, as `(rows, cols)`.
+fn cast_geometry(cast_path: &Path) -> Option<(u16, u16)> {
+    let content = fs::read_to_string(cast_path).ok()?;
+    let header: serde_json::Value = serde_json::from_str(content.lines().next()?).ok()?;
+    let dimension = |key: &str| {
+        header
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok())
+    };
+    Some((dimension("height")?, dimension("width")?))
+}
+
+/// A recording ready to replay: its chunks in recorded order, a Claude
+/// detector at the recorded terminal size (default size when the recording
+/// carries none), and the temp dir holding converted chunks.
+struct ReplaySource {
+    detector: StateDetector,
+    chunks: Vec<PathBuf>,
+    _temp_dir: Option<tempfile::TempDir>,
+}
+
+fn replay_source(input_dir: &Path) -> ReplaySource {
+    let (bin_dir, geometry, temp_dir) = prepare_recording_dir(input_dir);
+    let mut chunks: Vec<PathBuf> = fs::read_dir(&bin_dir)
+        .unwrap_or_else(|_| panic!("cannot read {bin_dir:?}"))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+        .collect();
+    chunks.sort();
+    let parser = ClaudeAdapter.screen_parser();
+    let detector = match geometry {
+        Some((rows, cols)) => StateDetector::with_size(rows, cols, parser, Duration::ZERO),
+        None => StateDetector::new(parser, Duration::ZERO),
+    };
+    ReplaySource {
+        detector,
+        chunks,
+        _temp_dir: temp_dir,
+    }
+}
+
 /// Detect recording format and prepare binary chunks.
-/// Returns the directory containing .bin files and a temp dir (if created).
-fn prepare_recording_dir(input_dir: &Path) -> (PathBuf, Option<tempfile::TempDir>) {
+/// Returns the directory containing .bin files, the recorded `(rows, cols)`
+/// when a cast header carries them, and a temp dir (if created).
+fn prepare_recording_dir(
+    input_dir: &Path,
+) -> (PathBuf, Option<(u16, u16)>, Option<tempfile::TempDir>) {
     // Check for .bin files
     if let Ok(entries) = fs::read_dir(input_dir) {
         if entries
             .filter_map(|e| e.ok())
             .any(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
         {
-            return (input_dir.to_path_buf(), None);
+            return (input_dir.to_path_buf(), None, None);
         }
     }
 
@@ -2169,7 +2252,7 @@ fn prepare_recording_dir(input_dir: &Path) -> (PathBuf, Option<tempfile::TempDir
         let count =
             cast_to_binary_chunks(&cast_in_pty, &temp_path).expect("failed to convert cast file");
         eprintln!("Converted to {} chunks", count);
-        return (temp_path, Some(temp_dir));
+        return (temp_path, cast_geometry(&cast_in_pty), Some(temp_dir));
     }
 
     // Check for .cast file directly
@@ -2184,7 +2267,7 @@ fn prepare_recording_dir(input_dir: &Path) -> (PathBuf, Option<tempfile::TempDir
             let count = cast_to_binary_chunks(&cast_file.path(), &temp_path)
                 .expect("failed to convert cast file");
             eprintln!("Converted to {} chunks", count);
-            return (temp_path, Some(temp_dir));
+            return (temp_path, cast_geometry(&cast_file.path()), Some(temp_dir));
         }
     }
 
@@ -2378,24 +2461,14 @@ fn replay_user_recording() {
         .expect("set RECORDING_DIR to the extracted recording directory");
     let dir = PathBuf::from(dir);
 
-    let (_bin_dir, _temp_dir) = prepare_recording_dir(&dir);
-    let bin_dir = if let Some(ref temp) = _temp_dir {
-        temp.path().to_path_buf()
-    } else {
-        _bin_dir.clone()
-    };
+    let ReplaySource {
+        mut detector,
+        chunks: entries,
+        _temp_dir,
+    } = replay_source(&dir);
 
-    let mut entries: Vec<_> = fs::read_dir(&bin_dir)
-        .unwrap_or_else(|_| panic!("cannot read {bin_dir:?}"))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
+    assert!(!entries.is_empty(), "no .bin files in {dir:?}");
 
-    assert!(!entries.is_empty(), "no .bin files in {bin_dir:?}");
-
-    let adapter = ClaudeAdapter;
-    let mut detector = StateDetector::new(adapter.screen_parser(), Duration::from_millis(0));
     let far_future = Instant::now() + Duration::from_secs(60);
 
     eprintln!(
@@ -2404,8 +2477,8 @@ fn replay_user_recording() {
     );
 
     for entry in &entries {
-        let name = entry.file_name();
-        let raw = fs::read(entry.path()).unwrap();
+        let name = entry.file_name().unwrap().to_owned();
+        let raw = fs::read(entry).unwrap();
         if raw.is_empty() {
             continue;
         }
