@@ -526,6 +526,7 @@ describePostgres("remote webhook transport", () => {
     let runtimeId: string;
     let closeRuntime: (() => Promise<void>) | undefined;
     let liveTag: string | null;
+    const tagCommits = new Map<string, string>();
     let runtimeCommands: string[];
     let launches:
       | {
@@ -554,6 +555,7 @@ describePostgres("remote webhook transport", () => {
       ensureRoutingProviders();
       stubFakeGithubAppEnv(vi.stubEnv);
       liveTag = headSha;
+      tagCommits.clear();
       consumer = createForgeRemoteIngress();
       holdChecks = undefined;
       operations = [];
@@ -671,7 +673,7 @@ describePostgres("remote webhook transport", () => {
           const value =
             op.type === "resolveTagCommit"
               ? "objectSha" in op
-                ? { sha: readHeadSha, annotated: true }
+                ? { sha: tagCommits.get(op.objectSha) ?? readHeadSha, annotated: true }
                 : liveTag
                   ? { sha: liveTag, annotated: false }
                   : { status: "notFound" }
@@ -3805,6 +3807,42 @@ describePostgres("remote webhook transport", () => {
         published_at: "2026-10-20T10:01:00Z",
       },
     });
+
+    it.each(["same", "different"])(
+      "held tag recreated GitHub objects resolve to the %s commit",
+      async (mode) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "release", true);
+        await first.query(
+          "update project_subscriptions set enabled=false where 'github.tag'=any(event_types)",
+        );
+        const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+        const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+        consumer = machine.consumer;
+        const objects = ["d".repeat(40), "e".repeat(40)];
+        if (mode === "different") tagCommits.set("e".repeat(40), "a".repeat(40));
+        for (const after of objects)
+          expect((await signedDirect(b, after, { ...githubTag(), after }, "push")).status).toBe(
+            200,
+          );
+        const { tags } = machine;
+        await tags.drain();
+        const before = operations.length;
+        expect((await signedDirect(b, "release", githubRelease(), "release")).status).toBe(200);
+        await tags.drain();
+        const reads = operations
+          .slice(before)
+          .flatMap(({ op }) =>
+            op.type === "resolveTagCommit" ? ["objectSha" in op ? op.objectSha : op.tag] : [],
+          );
+        expect(reads.slice(0, 2).sort()).toEqual(objects);
+        expect(reads.slice(2)).toEqual(mode === "same" ? ["build/v1"] : []);
+        await processPending();
+        const inputs = await first.db.select().from(taskInputMailbox);
+        expect(inputs, await reportDeliveries()).toMatchObject(mode === "same" ? [{ taskId }] : []);
+      },
+    );
 
     it.each(["current", "skew", "missing", "late", "mismatch", "damaged", "disabled"] as const)(
       "held tag immediate pinned release with %s observation",

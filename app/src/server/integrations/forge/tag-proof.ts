@@ -115,16 +115,19 @@ export async function readTag(
           return supports(tx, s, p);
         })
       : [];
-  const objectSha = p.headSha ?? refs[0]?.sha;
-  if (!objectSha || refs.some((ref) => ref.sha !== objectSha))
-    throw new RoutingRefusal("tag_commit_unverified");
+  const objects = new Set(p.headSha ? [p.headSha] : refs.map((ref) => ref.sha));
+  const github = s.target.provider === "github";
+  if (!github && objects.size !== 1) throw new RoutingRefusal("tag_commit_unverified");
   ensureInboundFailureRegistry();
   const client = inboundForgeClient(db, s.authority, factory, { signal });
-  const result =
-    s.target.provider === "github"
-      ? await client.resolveTagCommit({ objectSha })
-      : { sha: objectSha };
-  const sha = "sha" in result && fullGitShaSchema.safeParse(result.sha.toLowerCase()).data;
+  // Recreated annotated tags may have distinct object IDs for the same commit.
+  let sha: string | undefined;
+  for (const objectSha of objects) {
+    const result = github ? await client.resolveTagCommit({ objectSha }) : { sha: objectSha };
+    const commit = "sha" in result && fullGitShaSchema.safeParse(result.sha.toLowerCase()).data;
+    if (!commit || (sha && sha !== commit)) throw new RoutingRefusal("tag_commit_unverified");
+    sha = commit;
+  }
   if (!sha) throw new RoutingRefusal("tag_commit_unverified");
   const current = await client.resolveTagCommit({ tag: p.tag });
   if (!("sha" in current) || current.sha.toLowerCase() !== sha)
