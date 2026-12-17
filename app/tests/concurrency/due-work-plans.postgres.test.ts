@@ -805,7 +805,7 @@ async function recordExhaustion(
       decision_key=case when $2 then id::text end,decision_sequence=case when $2 then 1 end,
       decision_reserved=$2,decision_retry_gave_up_at=case when $2 then now() end,
       status=case when $2 then 'awaiting_decision' when $3 then 'settled' else 'pending' end::integration_delivery_status,
-      claim_token=case when $4 then 'expired' end,claim_until=case when $4 then timestamp '2001-01-01' end,
+      claim_token=case when $4 then 'expired' end,claim_until=case when $4 then timestamptz '2001-01-01 00:00:00.123456+00' end,
       retry_gave_up_at=case when $5 then now() end,
       create_project_id=$6
       where inbox_id in(select id from integration_inbox where connection_key=$1)`,
@@ -838,6 +838,16 @@ async function recordExhaustion(
         [prefix],
       );
     }
+    const boundaries = [rows[page - 1]?.id, rows[2 * page - 1]?.id];
+    const expected = (
+      await observer.query<{ id: string; cursor: string }>(
+        mailbox
+          ? "select id, sequence::text as cursor from task_input_mailbox where id=any($1) order by sequence"
+          : "select id, claim_until::text as cursor from integration_inbox_deliveries where id=any($1) order by id",
+        [boundaries],
+      )
+    ).rows;
+    expect(expected.map((r) => r.id)).toEqual(boundaries);
     const publisher = mailbox ? await holdFailurePublication(db, fixture.taskId) : null;
     const start = queries.length;
     const result = async () =>
@@ -901,10 +911,17 @@ async function recordExhaustion(
         const source = cases.find((item) => item.key === job + ":" + shape);
         if (!source) throw new Error("Missing registered sweep: " + shape);
         const statement = dialectOf(db).sqlToQuery(source.build(db)).sql;
-        expect(
-          queries.slice(start).some((q) => q.sql === statement && q.parameters?.length),
-          prefix + ":" + shape,
-        ).toBe(true);
+        const recorded = queries
+          .slice(start)
+          .filter((q) => q.sql === statement)
+          .map((q) => q.parameters);
+        if (shape === first) expect(recorded, prefix).toContainEqual([page]);
+        else
+          expect(recorded.slice(0, 2), prefix).toEqual(
+            expected.map(({ id, cursor }) =>
+              mailbox ? [cursor, page] : arm === "expired" ? [cursor, id, page] : [id, page],
+            ),
+          );
       }
       const exact = queries.slice(retry).filter((q) => q.parameters?.includes(victim));
       expect(

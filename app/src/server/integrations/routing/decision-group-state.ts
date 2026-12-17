@@ -567,8 +567,7 @@ export async function unlinkDecisionAnchor(
   if (!state || !root.decisionKey) return;
   assertDecisionGroupLocked(tx, root.decisionKey);
   const parent = state.fallbackParent;
-  const child =
-    state.fallbackGeneration != null && !state.missingFallback ? state.fallbackRootId : null;
+  const child = state.fallbackGeneration != null ? state.fallbackRootId : null;
   if (!parent && !child) return;
   const links = await tx
     .select()

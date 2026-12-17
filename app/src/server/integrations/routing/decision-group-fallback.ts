@@ -307,7 +307,11 @@ export async function recoverFailedDecisionGroup(
             ? { decisionDueAt: dbNow() }
             : waiting || suffix.length
               ? { decisionDueAt: new Date((await dueWorkTime(tx)).getTime() + 1000) }
-              : finishedDecisionGroupDemand),
+              : // Retire only the parked poll under this lease. Releasing the token
+                // here fences generic completion from resetting retry evidence.
+                current.missingFallback
+                ? { decisionDueAt: null, decisionClaimToken: null, decisionClaimUntil: null }
+                : finishedDecisionGroupDemand),
         })
         .where(eq(d.id, root.id));
     });

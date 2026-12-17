@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { preserveDecisionSurvivors } from "@/server/integrations/routing/project-deletion";
 import * as connection from "@/server/runtime/connection";
 import * as delivery from "@/server/engine/delivery";
@@ -2067,6 +2068,22 @@ describePostgres("core DM decision protocol", () => {
               ),
             );
           });
+        await keeper.query(`
+          CREATE FUNCTION fail_install() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'installation interrupted'; END $$;
+          CREATE TRIGGER fail_install BEFORE UPDATE ON integration_inbox_deliveries
+          FOR EACH ROW WHEN (NEW.id='${second.id}' AND NEW.decision_reserved)
+          EXECUTE FUNCTION fail_install();
+        `);
+        try {
+          await expect(cascade(false)).rejects.toThrow();
+          expect(await f.root()).toEqual(anchor);
+          expect((await row(second.id)).decisionGroupId).toBe(root.id);
+        } finally {
+          await keeper.query(
+            "DROP TRIGGER fail_install ON integration_inbox_deliveries; DROP FUNCTION fail_install()",
+          );
+        }
         await expect(cascade(true)).rejects.toThrow("abort promotion");
         expect((await f.root()).id).toBe(root.id);
         await cascade(false);
@@ -2105,6 +2122,56 @@ describePostgres("core DM decision protocol", () => {
       }
     },
   );
+
+  it("keeps live siblings between compact member-only deletion runs", async () => {
+    const f = await fixture();
+    const d = integrationInboxDeliveries;
+    try {
+      const { first, second, root } = await readyGroup(f);
+      const third = await f.send("Adjacent removal");
+      const fourth = await f.send("Live after the gap");
+      const fifth = await f.send("Trailing removal");
+      await selectWithoutActivation(f, root.id, "new");
+      const removed = await Promise.all([second, third, fifth].map((item) => row(item.id)));
+      await left.db.transaction(async (tx) => {
+        await preserveDecisionSurvivors(tx, removed);
+        await tx.delete(d).where(
+          inArray(
+            d.id,
+            removed.map((item) => item.id),
+          ),
+        );
+      });
+      expect((await row(first.id)).decisionState).toMatchObject({
+        expiredSequences: [[2, 3], 5],
+        nextSequence: 6,
+        drainedThrough: 0,
+      });
+      await left.end();
+      left = await env.session("member-deletion");
+      f.restartIngress();
+      for (let i = 0; i < 3; i++) {
+        await f.outboxPass();
+        await processDecisionGroup(left.db, first.id);
+      }
+      const sent = await row(first.id);
+      expect(sent.decision).toBe("created");
+      expect(sent.decisionState).toMatchObject({ drainedThrough: 5, expiredSequences: [] });
+      expect(await row(fourth.id)).toMatchObject({
+        taskId: sent.taskId,
+        decision: "followup",
+        decisionSequence: 4,
+      });
+      const next = await f.send("First new message after deletion");
+      for (let pass = 0; pass < 3; pass++) {
+        await f.outboxPass();
+        await processDecisionGroup(left.db, first.id);
+      }
+      expect(await row(next.id)).toMatchObject({ decisionSequence: 6, taskId: sent.taskId });
+    } finally {
+      f.dispose();
+    }
+  });
 
   it.each([2, 256])(
     "proves delegated completion across %i deleted interior and trailing positions",
@@ -2349,6 +2416,145 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  it.each(["parent", "child", "covered"] as const)(
+    "migrates a parked legacy chain and releases both anchors (%s first)",
+    async (mode) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, second } = await readyGroup(f);
+        const state = root.decisionState;
+        if (!state) throw new Error("Missing state");
+        const missing = randomUUID();
+        const retry = {
+          decisionRetryAttempts: 2,
+          decisionRetryLastError: "decision_deferred",
+          decisionRetryNotBefore: new Date(Date.now() - 10000),
+          decisionRetryFirstFailedAt: new Date(Date.now() - 20000),
+        };
+        const failed = {
+          status: "settled" as const,
+          settledAt: new Date(),
+          decision: "refused" as const,
+          decisionReserved: false,
+          decisionDueAt: new Date(Date.now() - 10000),
+        };
+        await seed.db.transaction(async (tx) => {
+          await tx
+            .update(d)
+            .set({
+              ...failed,
+              decisionState: {
+                ...state,
+                phase: "failed",
+                drainedThrough: 1,
+                runtimeThrough: 1,
+                fallbackThrough: 1,
+                nextSequence: mode === "covered" ? 11 : 12,
+                fallbackRootId: second.id,
+              },
+            })
+            .where(eq(d.id, root.id));
+          await tx
+            .update(d)
+            .set({
+              ...failed,
+              ...retry,
+              decisionGroupId: null,
+              decisionKey: root.decisionKey,
+              decisionGeneration: root.decisionGeneration + 1,
+              decisionState: {
+                ...state,
+                phase: "failed",
+                drainedThrough: 2,
+                runtimeThrough: 2,
+                fallbackThrough: 10,
+                nextSequence: 12,
+                fallbackRootId: missing,
+              },
+            })
+            .where(eq(d.id, second.id));
+        });
+        const migrate = sql.raw(
+          readFileSync(
+            new URL(
+              "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+              import.meta.url,
+            ),
+            "utf8",
+          ),
+        );
+        await expect(
+          left.db.transaction(async (tx) => {
+            await tx.execute(migrate);
+            throw new Error("abort pairing");
+          }),
+        ).rejects.toThrow("abort pairing");
+        expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
+        await left.db.execute(migrate);
+        await left.db.execute(migrate);
+        await left.end();
+        left = await env.session("legacy-cleanup");
+        f.restartIngress();
+        expect((await row(root.id)).decisionState).toMatchObject({
+          fallbackRootId: second.id,
+          fallbackGeneration: root.decisionGeneration + 1,
+        });
+        expect(await row(second.id)).toMatchObject({
+          ...retry,
+          decisionState: { fallbackParent: { id: root.id }, missingFallback: missing },
+        });
+        const remove = async (id: string) => {
+          const anchor = await row(id);
+          if (id === second.id) {
+            const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
+            await seed.query(
+              "UPDATE integration_inbox SET created_at=now()-interval '25 hours' WHERE id=$1",
+              [anchor.inboxId],
+            );
+            await runTasklessExpiry(left.db, { now: new Date(), tables: ["integration_inbox"] });
+            expect(await seed.db.select({ id: d.id }).from(d).where(eq(d.id, id))).toHaveLength(0);
+            return;
+          }
+          await left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, [anchor]);
+            await tx.delete(d).where(eq(d.id, id));
+          });
+        };
+        const poll = async () =>
+          (await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db))).filter(
+            (r) => r.id === root.id || r.id === second.id,
+          );
+        if (mode === "parent") {
+          await remove(root.id);
+          expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
+        }
+        expect((await poll()).map((r) => r.id)).toContain(second.id);
+        expect(await row(second.id)).toMatchObject({
+          ...retry,
+          decisionDueAt: null,
+          decisionClaimToken: null,
+          decisionState: { missingFallback: missing },
+        });
+        expect(await poll()).toHaveLength(0);
+        await remove(second.id);
+        if (mode !== "parent") {
+          await poll();
+          const parent = await row(root.id);
+          expect(parent.decisionState?.fallbackThrough).toBe(10);
+          expect(parent.decisionState?.missingFallback).toBe(
+            mode === "covered" ? undefined : missing,
+          );
+          expect(parent.decisionDueAt).toBeNull();
+          await remove(root.id);
+        }
+        expect(await poll()).toHaveLength(0);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
   async function replacementClock(cutoff: Date) {
     await left.query(`
       CREATE SCHEMA dm_cutoff;
@@ -2366,6 +2572,189 @@ describePostgres("core DM decision protocol", () => {
         ]),
       ).toEqual([{ exact: true }]);
     };
+  }
+
+  it.each(["render", "press"])(
+    "closes a replacement during blocked %s at the exact deadline",
+    async (mode) => {
+      const f = await fixture();
+      const chooser = await import("@/server/integrations/slack/dm-chooser");
+      const candidates = chooser.slackDmCandidates;
+      const spy = vi.spyOn(chooser, "slackDmCandidates");
+      try {
+        const { root, second } = await readyGroup(f);
+        await f.outboxPass();
+        await left.db.transaction(async (tx) => {
+          await preserveDecisionSurvivors(tx, [root]);
+          await tx
+            .delete(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, root.id));
+        });
+        await processDecisionGroup(left.db, second.id);
+        const cutoff = (await row(second.id)).decisionExpiresAt;
+        if (!cutoff) throw new Error("Missing replacement deadline");
+        const token = mode === "press" ? await f.token("new", second.id) : null;
+        await replacementClock(cutoff);
+        await seed.query("SET search_path TO dm_cutoff,public,pg_catalog");
+        const before = f.client.calls.length;
+        const key = requiredKey(await row(second.id));
+        if (token)
+          await keeper.query("SELECT pg_advisory_lock(hashtextextended($1,1145524816))", [key]);
+        else {
+          await keeper.query("SELECT pg_advisory_lock(68126)");
+          spy.mockImplementationOnce(async (...args) => {
+            const result = await candidates(...args);
+            await args[0].execute(sql`SELECT pg_advisory_xact_lock(68126)`);
+            return result;
+          });
+        }
+        const operation = token ? f.press(left.db, token) : f.outboxPass();
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(token ? left : seed, { operation })).toContain(
+            keeper.pid,
+          );
+          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+        } finally {
+          await keeper.query("SELECT pg_advisory_unlock_all()");
+          await operation;
+        }
+        expect(await row(second.id)).toMatchObject({
+          decisionState: { phase: "awaiting", outcome: null },
+          decisionExpiresAt: cutoff,
+        });
+        const sent = JSON.stringify(f.client.calls.slice(before));
+        expect(sent).not.toContain("unc.dm.v1.");
+        if (!token) expect(sent).toContain("chooser is closed");
+      } finally {
+        spy.mockRestore();
+        await left.query("RESET search_path");
+        await seed.query("RESET search_path");
+        await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+        f.dispose();
+      }
+    },
+  );
+
+  for (const automatic of [true, false]) {
+    it.each(["timely", "equal", "past"] as const)(
+      "reserved replan " + (automatic ? "automatic" : "chooser") + " at %s cutoff",
+      async (timing) => {
+        const f = await fixture();
+        const d = integrationInboxDeliveries;
+        const mutations = await import("@/server/integrations/routing/mutations");
+        const original = mutations.lockOriginalDestination;
+        const lock = vi.spyOn(mutations, "lockOriginalDestination");
+        try {
+          const { root, second } = await readyGroup(f);
+          if (automatic) {
+            await selectWithoutActivation(f, root.id, "existing");
+            const outcome = (await row(root.id)).decisionState?.outcome;
+            if (outcome?.kind !== "existing") throw new Error("Missing existing choice");
+            await right.db.transaction((tx) =>
+              closeTaskChannel(tx, outcome.channelId, "channel_archived"),
+            );
+          }
+          await left.db.transaction(async (tx) => {
+            await preserveDecisionSurvivors(tx, [root]);
+            await tx.delete(d).where(eq(d.id, root.id));
+          });
+          const open = await f.root();
+          const cutoff = open.decisionExpiresAt;
+          if (!cutoff || !open.decisionState) throw new Error("Missing cutoff");
+          const expire = await replacementClock(cutoff);
+          await right.query("SET search_path TO dm_cutoff,public,pg_catalog");
+          const intake = await f.admit("Next conversation while replanning");
+          const receipt = (await row(intake.id)).receiptId;
+          expect(receipt).toBeTruthy();
+          const state = open.decisionState;
+          if (timing === "past")
+            await seed.db
+              .update(d)
+              .set({ decisionState: { ...state, policy: { ...state.policy, maxMessages: 1 } } })
+              .where(eq(d.id, second.id));
+          lock.mockImplementation(async (tx, input) => {
+            if (input.stage === "decision_fallback")
+              await tx.execute(sql`SELECT pg_advisory_xact_lock(68125)`);
+            return original(tx, input);
+          });
+          await keeper.query("SELECT pg_advisory_lock(68125)");
+          const replan = processDecisionGroup(left.db, second.id);
+          void Promise.allSettled([replan]);
+          try {
+            expect(await env.waitUntilBlocked(left, { operation: replan })).toContain(keeper.pid);
+            if (timing !== "timely") {
+              await expire();
+              if (timing === "past") await seed.query("SELECT nextval('dm_cutoff.ms')");
+              await processIntegrationDelivery(right.db, intake.id);
+              expect(await row(intake.id)).toMatchObject({
+                status: "pending",
+                decisionSequence: null,
+                taskId: null,
+                receiptId: receipt,
+              });
+              expect(await f.root()).toMatchObject({
+                decisionState: {
+                  phase: "failed",
+                  nextSequence: state.nextSequence,
+                  drainedThrough: state.drainedThrough,
+                },
+                decisionExpiresAt: cutoff,
+              });
+            }
+          } finally {
+            await keeper.query("SELECT pg_advisory_unlock(68125)");
+            await replan;
+          }
+          if (timing === "timely") {
+            if (!automatic) {
+              expect((await f.root()).decisionState?.phase).toBe("awaiting");
+              await selectWithoutActivation(f, second.id, "new");
+            }
+            expect((await row(second.id)).decisionState).toMatchObject({
+              phase: "selected",
+              outcome: { kind: "new" },
+            });
+            return;
+          }
+          expect(await row(second.id)).toMatchObject({
+            decision: "refused",
+            reason: "decision_expired",
+            decisionReserved: false,
+            decisionState: { outcome: null },
+          });
+          expect(
+            await seed.db
+              .select()
+              .from(slackDmChooserProjections)
+              .where(eq(slackDmChooserProjections.rootDeliveryId, second.id)),
+          ).toHaveLength(0);
+          await left.query("RESET search_path");
+          await f.inboxPass(new Date(Date.now() + 60000));
+          if ((await row(intake.id)).decisionState?.phase === "awaiting")
+            await selectWithoutActivation(f, intake.id, "new");
+          for (let i = 0; i < 3; i++) {
+            await f.outboxPass();
+            await processDecisionGroup(left.db, intake.id);
+          }
+          const sent = await row(intake.id);
+          expect(sent).toMatchObject({
+            decision: "created",
+            receiptId: receipt,
+            decisionSequence: 1,
+          });
+          await processIntegrationDelivery(left.db, intake.id);
+          expect((await row(intake.id)).taskId).toBe(sent.taskId);
+          expect(await f.createdTasks()).toHaveLength(2);
+        } finally {
+          lock.mockRestore();
+          await left.query("RESET search_path");
+          await right.query("RESET search_path");
+          await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+          f.dispose();
+        }
+      },
+    );
   }
 
   it("expires a promoted replan waiting at the group gate across its original cutoff", async () => {

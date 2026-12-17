@@ -1698,7 +1698,22 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               )
               .limit(1)
           )[0];
-      const writerChannels = await loadTaskChannelInventory(tx, task.id);
+      // After the owner waits, read legacy repository facts and the assignment
+      // channel section from the same statement snapshot. Pinned launches
+      // still resolve the selected remote independently.
+      const [writer] =
+        !recorded && task.remoteId === null
+          ? await tx
+              .select({
+                repository: repositoryFactsSelection(),
+                channels: taskPromptChannelRowsSql(sql`${task.id}`),
+              })
+              .from(projects)
+              .where(eq(projects.id, task.projectId))
+          : [];
+      const writerChannels = writer
+        ? taskPromptChannelsFromRows(task.id, task.integrationOriginChannelKey, writer.channels)
+        : await loadTaskChannelInventory(tx, task.id);
       const channelSection = renderChannelSection(
         writerChannels.descriptions,
         firstStartForgeAvailable,
@@ -1863,7 +1878,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         });
       }
       if (taskRepository === null) throw new TaskRepositoryUnavailable();
-      const lockedRepository = await readTaskExecutionRepository(tx, task);
+      const lockedRepository = await readTaskExecutionRepository(
+        tx,
+        task,
+        undefined,
+        writer?.repository,
+      );
       if (
         !isDeepStrictEqual(
           taskRepositoryIdentity(lockedRepository),

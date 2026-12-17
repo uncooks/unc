@@ -3210,19 +3210,19 @@ describePostgres("remote webhook transport", () => {
             return fn(controller.signal);
           });
         const stopped = new Error("claim expired");
-        let pending: Promise<unknown> | undefined;
+        let pending: Promise<void> | undefined;
         try {
           await first.db.transaction(async (tx) => {
             await lockRemoteRouting(tx, must(await loadEffectiveInbox(tx, h.held), "inbox"));
             pending =
               mode === "batch"
-                ? runDueWorkJobBatch(second.db, job.name)
-                : startDueWorkRunner(second.db, { onError: () => {} }).stop();
+                ? runDueWorkJobBatch(second.db, job.name).then(() => undefined)
+                : startDueWorkRunner(second.db, { onError: () => undefined }).stop();
             void Promise.allSettled([pending]);
             expect(await env.waitUntilBlocked(second, { operation: pending })).toContain(first.pid);
             controller.abort(stopped);
           });
-          await expect(claim.mock.results[0]?.value).rejects.toBe(stopped);
+          await expect(claim.mock.results[0]?.value).rejects.toThrow("integration_routing_failed");
           expect(run).not.toHaveBeenCalled();
           expect((await deliveries()).find((row) => row.id === ready.id)).toMatchObject({
             claimToken: null,
