@@ -1,6 +1,6 @@
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { taskSubscriptions, integrationInboxDeliveries } from "@/server/db/schema";
-import { and, isNull, asc, eq, or, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, or, inArray, type SQL } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { DecisionGroupPolicy, IntegrationDecisionGroup } from "@/server/db/json-types";
@@ -8,7 +8,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { InboxDelivery } from "./registry";
 import { assertDecisionGroupLocked } from "./decision-lock";
-import { expireRoutingDelivery, RoutingDeferred, RoutingRefusal, RoutingRetry } from "./settlement";
+import { expireRoutingDelivery, RoutingRefusal, RoutingRetry } from "./settlement";
 import { lockRoutingKeys, releaseRoutingClaim } from "./claims";
 import { armTaskInputMailbox } from "./mailbox";
 
@@ -119,40 +119,14 @@ export async function lockDecisionMembers(
   return rows;
 }
 
-type Skip = number | [number, number];
-
-/** Inclusive intervals, with singleton encoding for isolated and legacy skips. */
-export function decisionSkips(
-  input: readonly Skip[] = [],
-  start = 1,
-  end = Number.MAX_SAFE_INTEGER,
-): Skip[] {
-  const ranges = input
-    .map((item): [number, number] => (typeof item === "number" ? [item, item] : item))
-    .sort(([a], [b]) => a - b);
-  const merged: [number, number][] = [];
-  for (const [a, b] of ranges) {
-    const low = Math.max(a, start);
-    const high = Math.min(b, end);
-    if (low > high) continue;
-    const tail = merged.at(-1);
-    if (tail && tail[1] + 1 >= low) tail[1] = Math.max(tail[1], high);
-    else merged.push([low, high]);
-  }
-  return merged.map((range) => (range[0] === range[1] ? range[0] : range));
-}
-
-function skipThrough(skips: readonly Skip[] | undefined, through: number, until = Infinity) {
-  for (const item of skips ?? []) {
-    const [a, b] = typeof item === "number" ? [item, item] : item;
-    if (a > through + 1) break;
-    through = Math.max(through, Math.min(b, until));
-  }
+/** Advance over removed members without letting a surviving predecessor be skipped. */
+export function skipExpiredDecisionSequences(
+  state: IntegrationDecisionGroup,
+  through: number,
+): number {
+  const expired = new Set(state.expiredSequences);
+  while (expired.has(through + 1)) through++;
   return through;
-}
-
-export function skipExpiredDecisionSequences(state: IntegrationDecisionGroup, through: number) {
-  return skipThrough(decisionSkips(state.expiredSequences), through, state.nextSequence - 1);
 }
 
 export function advancePastExpiredDecisions(
@@ -163,89 +137,8 @@ export function advancePastExpiredDecisions(
   return {
     ...state,
     drainedThrough,
-    expiredSequences: decisionSkips(state.expiredSequences, drainedThrough + 1),
+    expiredSequences: (state.expiredSequences ?? []).filter((seq) => seq > drainedThrough),
   };
-}
-
-const d = integrationInboxDeliveries;
-export function liveDecisionMembers(rootId: string) {
-  return sql`coalesce(${d.decisionGroupId},${d.id})=${rootId}::uuid
-    AND ${d.decisionSequence} IS NOT NULL AND ${d.status}<>'settled'`;
-}
-
-/** A terminal rearm can reopen a position behind either frontier. */
-export async function lockLiveDecisionMembers(tx: Tx, root: InboxDelivery) {
-  if (!root.decisionKey) throw new RoutingRetry("decision_missing");
-  assertDecisionGroupLocked(tx, root.decisionKey);
-  const ids = await tx
-    .select({ id: d.id })
-    .from(d)
-    .where(liveDecisionMembers(root.id))
-    .orderBy(d.decisionSequence);
-  const rows = await tx
-    .select()
-    .from(d)
-    .where(inArray(d.id, [root.id, ...ids.map((r) => r.id)]))
-    .orderBy(d.id)
-    .for("update");
-  const anchor = rows.find((row) => row.id === root.id);
-  if (
-    !anchor ||
-    anchor.decisionGroupId ||
-    rows.some(
-      (row) =>
-        row.decisionGeneration !== root.decisionGeneration ||
-        row.decisionKey !== root.decisionKey ||
-        (row.decisionGroupId ?? row.id) !== root.id,
-    )
-  )
-    throw new RoutingRetry("decision_group_changed");
-  return rows;
-}
-
-const PAGE = 64;
-export async function decisionProofPage(
-  db: AppDbOrTx,
-  root: Pick<InboxDelivery, "id" | "decisionGeneration">,
-  after: number,
-  end: number,
-) {
-  return db
-    .select({
-      decisionSequence: d.decisionSequence,
-      decision: d.decision,
-      status: d.status,
-      decisionRuntimeSettledAt: d.decisionRuntimeSettledAt,
-    })
-    .from(d)
-    .where(sql`
-    coalesce(${d.decisionGroupId},${d.id})=${root.id}::uuid
-    AND ${d.decisionGeneration}=${root.decisionGeneration}
-    AND ${d.decisionSequence}>${after} AND ${d.decisionSequence}<${end}`)
-    .orderBy(d.decisionSequence)
-    .limit(PAGE);
-}
-
-export async function decisionProgress(
-  db: AppDbOrTx,
-  root: InboxDelivery,
-  state: IntegrationDecisionGroup,
-  kind: "runtime" | "drained",
-  end = state.nextSequence,
-) {
-  const start = kind === "runtime" ? state.runtimeThrough : state.drainedThrough;
-  const rows = await decisionProofPage(db, root, start, end);
-  const last = rows.at(-1)?.decisionSequence ?? start;
-  const full = rows.length === PAGE;
-  const bound = full ? last : end - 1;
-  const through = contiguousDecisionFrontier(
-    rows,
-    start,
-    kind,
-    kind === "runtime" ? Math.min(state.drainedThrough, bound) : 0,
-    decisionSkips(state.expiredSequences, start + 1, bound),
-  );
-  return { through, more: full && through === last && last < end - 1 };
 }
 
 /** Advance a group over its settled or explicitly expired prefix. */
@@ -275,17 +168,19 @@ export async function advanceDecisionFrontier(tx: Tx, rootId: string): Promise<n
   return state.drainedThrough;
 }
 
-export function withExpiredMembers(state: IntegrationDecisionGroup, members: InboxDelivery[]) {
+function withExpiredMembers(state: IntegrationDecisionGroup, members: InboxDelivery[]) {
   return {
     ...state,
-    expiredSequences: decisionSkips(
-      [
+    expiredSequences: [
+      ...new Set([
         ...(state.expiredSequences ?? []),
-        ...members.flatMap((row) => (row.decisionSequence ? [row.decisionSequence] : [])),
-      ],
-      state.drainedThrough + 1,
-      state.nextSequence - 1,
-    ),
+        ...members.flatMap((row) =>
+          row.decisionSequence && row.decisionSequence > state.drainedThrough
+            ? [row.decisionSequence]
+            : [],
+        ),
+      ]),
+    ].sort((a, b) => a - b),
   };
 }
 
@@ -357,11 +252,6 @@ export async function expireDecisionCohort(
   if (root.decisionKey && root.decisionState) {
     assertDecisionGroupLocked(tx, root.decisionKey);
     await lockRoutingKeys(tx, [{ scope: "decision-group", key: root.decisionKey }]);
-    await unlinkDecisionAnchor(
-      tx,
-      root,
-      leader ? { id: leader.id, generation: root.decisionGeneration } : undefined,
-    );
     if (leader) {
       const state = advancePastExpiredDecisions(
         withExpiredMembers(root.decisionState, expired),
@@ -370,12 +260,7 @@ export async function expireDecisionCohort(
       // Release the unique group reservation before promoting another root.
       await tx
         .update(integrationInboxDeliveries)
-        .set({
-          decisionKey: null,
-          decisionReserved: false,
-          decisionState: null,
-          ...finishedDecisionGroupDemand,
-        })
+        .set({ decisionReserved: false, decisionState: null, ...finishedDecisionGroupDemand })
         .where(eq(integrationInboxDeliveries.id, root.id));
       await tx
         .update(integrationInboxDeliveries)
@@ -429,29 +314,6 @@ export async function expireDecisionCohort(
   return owners;
 }
 
-/** A replacement inherits the old deadline even across a lock wait or another promotion. */
-export async function replacementOpen(db: AppDbOrTx, root: InboxDelivery, awaiting = false) {
-  if (!root.decisionState?.replacementCutoff) return true;
-  const [row] = await db
-    .select({ id: d.id })
-    .from(d)
-    .where(
-      and(
-        eq(d.id, root.id),
-        eq(d.decisionGeneration, root.decisionGeneration),
-        sql`${d.decisionExpiresAt}>clock_timestamp()`,
-        awaiting
-          ? sql`${d.decisionReserved} AND ${d.decisionGroupId} IS NULL AND ${d.decisionState}->>'replacementCutoff'='true' AND ${d.decisionState}->>'phase'='awaiting'`
-          : undefined,
-      ),
-    );
-  return !!row;
-}
-
-export async function guardReplacement(tx: Tx, root: InboxDelivery) {
-  if (!(await replacementOpen(tx, root))) throw new RoutingDeferred("decision_expiry_pending");
-}
-
 export async function reserveDecisionSelection(
   tx: Tx,
   root: InboxDelivery,
@@ -463,16 +325,12 @@ export async function reserveDecisionSelection(
   const state = root.decisionState;
   if (state?.phase !== "awaiting" || !root.decisionReserved)
     throw new RoutingRefusal("stale_generation");
-  if (
-    state.replacementCutoff
-      ? !(await replacementOpen(tx, root, true))
-      : root.decisionExpiresAt && root.decisionExpiresAt <= (await dueWorkTime(tx))
-  )
+  if (root.decisionExpiresAt && root.decisionExpiresAt <= (await dueWorkTime(tx)))
     throw new RoutingRefusal("decision_expired");
   const [selected] = await tx
     .update(integrationInboxDeliveries)
     .set({
-      decisionState: { ...state, replacementCutoff: undefined, phase: "selected", outcome, actor },
+      decisionState: { ...state, phase: "selected", outcome, actor },
       decisionDueAt: await dueWorkTime(tx),
       decisionReserved: true,
     })
@@ -480,11 +338,9 @@ export async function reserveDecisionSelection(
       and(
         eq(integrationInboxDeliveries.id, root.id),
         eq(integrationInboxDeliveries.decisionGeneration, root.decisionGeneration),
-        state.replacementCutoff ? sql`${d.decisionExpiresAt}>clock_timestamp()` : undefined,
       ),
     )
     .returning();
-  if (!selected && state.replacementCutoff) throw new RoutingRefusal("decision_expired");
   if (!selected) throw new RoutingRetry("decision_group_changed");
   wakeDueWorkJobs(["integration-decision-group"]);
   return selected;
@@ -504,7 +360,6 @@ export async function readDecisionGroupDemand(tx: Tx, key: string): Promise<bool
     .where(
       and(
         eq(integrationInboxDeliveries.decisionKey, key),
-        isNull(integrationInboxDeliveries.decisionGroupId),
         eq(integrationInboxDeliveries.decisionReserved, true),
       ),
     );
@@ -524,19 +379,16 @@ export async function readDecisionGroupDemand(tx: Tx, key: string): Promise<bool
 
 /** Durable cursors advance over contiguous evidence only, including visible skips. */
 export function contiguousDecisionFrontier(
-  members: Pick<
-    InboxDelivery,
-    "decisionSequence" | "decision" | "status" | "decisionRuntimeSettledAt"
-  >[],
+  members: InboxDelivery[],
   through: number,
   kind: "drained" | "runtime",
   missingThrough = 0,
-  expiredSequences: readonly Skip[] = [],
+  expiredSequences: readonly number[] = [],
 ): number {
-  const expired = decisionSkips(expiredSequences);
+  const expired = new Set(expiredSequences);
   function skipGap(until: number) {
     through = Math.max(through, Math.min(missingThrough, until));
-    through = skipThrough(expired, through, until);
+    while (through < until && expired.has(through + 1)) through++;
   }
   for (const member of [...members].sort(
     (a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0),
@@ -556,81 +408,4 @@ export function contiguousDecisionFrontier(
   }
   skipGap(Number.POSITIVE_INFINITY);
   return through;
-}
-
-/** Resolve one routing edge while the outgoing anchor still proves both identities. */
-export async function unlinkDecisionAnchor(
-  tx: Tx,
-  root: InboxDelivery,
-  replacement?: { id: string; generation: number },
-) {
-  const state = root.decisionState;
-  if (!state || !root.decisionKey) return;
-  assertDecisionGroupLocked(tx, root.decisionKey);
-  const parent = state.fallbackParent;
-  const child = state.fallbackGeneration != null ? state.fallbackRootId : null;
-  if (!parent && !child) return;
-  const links = await tx
-    .select()
-    .from(d)
-    .where(inArray(d.id, [...(parent ? [parent.id] : []), ...(child ? [child] : [])]))
-    .orderBy(d.id)
-    .for("update", { noWait: true });
-  const now = await dueWorkTime(tx);
-  if (
-    links.some(
-      (link) =>
-        link.accountId !== root.accountId ||
-        link.decisionKey !== root.decisionKey ||
-        link.decisionGroupId !== null ||
-        (link.decisionClaimUntil && link.decisionClaimUntil >= now),
-    )
-  )
-    throw new RoutingRetry("decision_group_changed");
-  const above = links.find((link) => link.id === parent?.id);
-  const below = links.find((link) => link.id === child);
-  if (
-    child &&
-    (below?.decisionGeneration !== state.fallbackGeneration ||
-      below?.decisionState?.fallbackParent?.id !== root.id ||
-      below.decisionState.fallbackParent.generation !== root.decisionGeneration)
-  )
-    throw new RoutingRetry("decision_group_changed");
-  if (parent) {
-    if (
-      !above?.decisionState ||
-      above.decisionGeneration !== parent.generation ||
-      above.decisionState.fallbackRootId !== root.id ||
-      above.decisionState.fallbackGeneration !== root.decisionGeneration ||
-      above.decisionState.nextSequence !== parent.boundary
-    )
-      throw new RoutingRetry("decision_group_changed");
-    const next = { ...above.decisionState };
-    const end = parent.boundary - 1;
-    const target =
-      replacement ?? (below ? { id: below.id, generation: below.decisionGeneration } : undefined);
-    next.fallbackThrough = Math.max(
-      next.fallbackThrough,
-      Math.min(end, Math.max(state.drainedThrough, state.fallbackThrough)),
-    );
-    next.fallbackRootId = target?.id ?? null;
-    next.fallbackGeneration = target?.generation;
-    if (!target) {
-      if (!state.missingFallback) next.fallbackThrough = end;
-      else if (next.fallbackThrough < end) {
-        next.missingFallback = state.missingFallback;
-        next.fallbackRootId = state.missingFallback;
-      }
-    }
-    await tx
-      .update(d)
-      .set({ decisionState: next, decisionDueAt: dbNow() })
-      .where(eq(d.id, above.id));
-    wakeDueWorkJobs(["integration-decision-group"]);
-  }
-  if (below?.decisionState) {
-    const next = { ...below.decisionState };
-    next.fallbackParent = replacement ? { ...replacement, boundary: state.nextSequence } : parent;
-    await tx.update(d).set({ decisionState: next }).where(eq(d.id, below.id));
-  }
 }

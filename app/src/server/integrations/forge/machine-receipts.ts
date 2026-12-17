@@ -1,3 +1,4 @@
+import { busy, machineTransaction, lockLiveProjects, retired } from "@/server/git/forge-recovery";
 import {
   type Recipient,
   recipientSchema,
@@ -244,7 +245,7 @@ function readWork(tx: Tx, id: string) {
 }
 
 async function serve(db: AppDb, id: string, taskId: string) {
-  const result = await db.transaction(async (tx) => {
+  const enqueue = machineTransaction(db, async (tx) => {
     const [sample] = await readWork(tx, id);
     if (!sample) return null;
     const input = sample.inbox;
@@ -256,6 +257,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     if (input.provider !== "gitlab" && input.provider !== "github") return null;
     const { attemptId } = r;
     await lockRemoteCoverage(tx, input.accountId);
+    await lockLiveProjects(tx, input.accountId, [r.projectId]);
     const [result] = attemptId
       ? await tx
           .select()
@@ -535,6 +537,12 @@ async function serve(db: AppDb, id: string, taskId: string) {
     await publish("integration_inbox_deliveries");
     return { post, event, enqueued: !!r.inputId };
   });
+  const result = await enqueue.catch((error: Error) => {
+    // This recipient rolled back. Leave its disposition pending for retry
+    // or deletion cleanup, without skipping the rest of the frozen receipt.
+    if (busy(error) || retired(error)) return null;
+    throw error;
+  });
   if (result?.post) await publishProviderSignalReviewPostCommit(db, result.post);
   if (result?.event) await publishInsertedTaskEvent(db, result.event);
   if (result?.enqueued) await ensurePendingInputsDrainableForTask(db, taskId);
@@ -542,7 +550,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
 }
 
 export async function deliverMachineCi(db: AppDb, id: string) {
-  const [row] = await db.transaction((tx) => readWork(tx, id));
+  const [row] = await machineTransaction(db, (tx) => readWork(tx, id));
   if (!row) return 0;
   let count = 0;
   for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)

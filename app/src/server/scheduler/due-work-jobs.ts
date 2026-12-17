@@ -652,7 +652,14 @@ export function createGithubAppInstallationReconcileJob(
     columns: githubAppInstallationReconcileColumns,
     id: (r) => r.installationId,
     token: (r) => r.claimToken,
-    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration} and not exists (select 1 from account_integrations i join accounts a on a.id=i.account_id where i.provider='github_app' and i.external_id=${githubAppInstallationReconciles.installationId} and a.deletion_started_at is not null)`,
+    // Keep the account PK lookup local to the binding, outside the lease planner's join search.
+    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration}
+      AND NOT EXISTS (
+        SELECT 1 FROM account_integrations i
+        WHERE i.provider='github_app'
+          AND i.external_id=${githubAppInstallationReconciles.installationId}
+          AND (SELECT a.deletion_started_at FROM accounts a WHERE a.id=i.account_id) IS NOT NULL
+      )`,
     pollMs: 5000,
     concurrency: 2,
     leaseMs: 180_000,
@@ -1335,13 +1342,9 @@ export function registerSchedulerDueWorkJobs(
       pollMs: 1000,
       concurrency: 4,
       claim: async (connection, options) =>
-        (
-          await modules.effectClaims.claimEffects(connection, {
-            limit: options.limit,
-            now: options.now,
-            lane: "db",
-          })
-        ).map((effect) => ({ effect, now: options.now })),
+        (await modules.effectClaims.claimEffects(connection, { ...options, lane: "db" })).map(
+          (effect) => ({ effect, now: options.now }),
+        ),
       run: async ({ effect, now }) => {
         await modules.effects.runSocketFreeEffects(db, { claimedEffects: [effect], now });
         return { next: null };

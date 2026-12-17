@@ -1,3 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  machineTransaction,
+  restarting,
+  restartDeferral,
+  lockLiveProjects,
+  bindClaim,
+  settleResponse,
+  RetiredOwner,
+} from "@/server/git/forge-recovery";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { isCiRefDataKey } from "@/lib/ci-status";
@@ -38,7 +48,20 @@ import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./
 /** Invalidate even a leased read if its immutable owner has been displaced.
  * A missing reader alone is never evidence of displacement. */
 export async function retireSupersededRequests(tx: Tx, taskId: string) {
-  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  if (restarting()) {
+    const [scope] = await tx
+      .select({ account: projects.accountId, project: projects.id })
+      .from(tasks)
+      .innerJoin(projects, eq(tasks.projectId, projects.id))
+      .where(eq(tasks.id, taskId));
+    if (!scope) throw new RetiredOwner();
+    await lockLiveProjects(tx, scope.account, [scope.project]);
+  }
+  await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
   const retired = await tx
     .update(work)
     .set({
@@ -148,10 +171,20 @@ export async function requestReady(tx: Tx, r: RequestProof) {
 }
 
 export async function pollRequest(db: AppDb, id: string) {
-  const claim = await db.transaction(async (tx) => {
+  const claim = await machineTransaction(db, async (tx) => {
+    if (restarting()) {
+      const [scope] = await tx
+        .select({ account: inbox.accountId, project: tasks.projectId })
+        .from(work)
+        .innerJoin(inbox, eq(inbox.id, work.inboxId))
+        .innerJoin(tasks, eq(tasks.id, inbox.taskId))
+        .where(eq(work.id, id));
+      if (!scope) return null;
+      await lockLiveProjects(tx, scope.account, [scope.project]);
+    }
     const now = await dueWorkTime(tx);
     const [item] = await tx
-      .select({ payload: inbox.payload })
+      .select({ payload: inbox.payload, account: inbox.accountId, due: work.dueAt })
       .from(work)
       .innerJoin(inbox, eq(inbox.id, work.inboxId))
       .where(
@@ -185,13 +218,36 @@ export async function pollRequest(db: AppDb, id: string) {
       .update(work)
       .set({ claimToken: token, claimUntil: new Date(now.getTime() + 60000), dueAt: null })
       .where(eq(work.id, id));
-    return { request: requestSchema.parse(item.payload), deliveryId: id, token };
+    return {
+      request: requestSchema.parse(item.payload),
+      deliveryId: id,
+      token,
+      account: item.account,
+      due: item.due ?? now,
+    };
   });
   if (!claim) return false;
   const r = claim.request;
+  const fence = { request: r, deliveryId: id, token: claim.token };
+  const owned = and(
+    eq(work.id, id),
+    eq(work.status, "pending"),
+    eq(work.claimToken, claim.token),
+    sql`${work.claimUntil}>clock_timestamp()`,
+  );
+  let terminalLock = false;
+  const guard = async (tx: Tx) => {
+    const [live] = await tx.select({ id: work.id }).from(work).where(owned);
+    if (!live) throw new RetiredOwner();
+    await lockLiveProjects(tx, claim.account, [r.projectId], terminalLock);
+  };
+  bindClaim(guard);
+  let committed = false;
   try {
-    const { owner, row } = await db.transaction((tx) => assertRequest(tx, undefined, claim));
-    const provider = await pinnedCiProvider(db, owner.pin, claim);
+    const { owner, row } = await machineTransaction(db, (tx) =>
+      assertRequest(tx, undefined, fence),
+    );
+    const provider = await pinnedCiProvider(db, owner.pin, fence);
     const status = await provider.getPullRequestStatus({ number: r.number });
     if (
       status.number !== r.number ||
@@ -206,8 +262,10 @@ export async function pollRequest(db: AppDb, id: string) {
       throw new CoverageChangedError();
     const retargeted = status.targetBranch !== r.base;
     const advanced = !retargeted && status.headSha.toLowerCase() !== r.sha;
-    const result = await db.transaction(async (tx) => {
-      const current = await assertRequest(tx, owner.pin, claim);
+    terminalLock = !retargeted && !advanced && status.state !== "open";
+    const result = await settleResponse(db, async (tx) => {
+      let successor: { id: string; request: RequestProof } | undefined;
+      const current = await assertRequest(tx, owner.pin, fence);
       const artifact = current.owner.prs.find((a) => a.id === r.artifactId);
       const now = await dueWorkTime(tx);
       const source = pinnedSource(owner.pin);
@@ -241,7 +299,10 @@ export async function pollRequest(db: AppDb, id: string) {
         const moved = await lockedCiTask(tx, r.taskId, sha);
         const next =
           moved && requestsFor(moved, sha, r.base).find((v) => v.artifactId === artifact.id);
-        if (!next || !(await armRequest(tx, next, true))) throw new CoverageChangedError();
+        if (!next) throw new CoverageChangedError();
+        const successorId = await armRequest(tx, next, true);
+        if (!successorId) throw new CoverageChangedError();
+        successor = { id: successorId, request: next };
       }
       let core, terminal;
       if (retargeted) {
@@ -290,7 +351,7 @@ export async function pollRequest(db: AppDb, id: string) {
             request: { url: r.url, baseBranch: r.base, journalId: null },
             poll: { deliveryId, artifactId: r.artifactId, designationId: r.designationId },
             assertRequestEvidence: async () => {
-              await assertRequest(tx, owner.pin, claim);
+              await assertRequest(tx, owner.pin, fence);
             },
           },
         });
@@ -374,24 +435,85 @@ export async function pollRequest(db: AppDb, id: string) {
         )
         .returning();
       if (!released) throw new CoverageChangedError();
-      return { core, terminal };
+      return { core, terminal, successor };
     });
+    committed = true;
     if (result.core) await publishProjectWebhookResult(db, result.core);
     if (result.terminal)
       await publishProviderTerminalResult(db, result.terminal.input, result.terminal.applied);
     if (advanced && r.artifactId && !owner.linked) {
       const { demandPinnedCi } = await import("./ci-demand");
-      await db.transaction((tx) =>
-        demandPinnedCi(tx, {
+      const next = result.successor;
+      bindClaim(async (tx) => {
+        if (!next) throw new RetiredOwner();
+        const request = next.request;
+        await lockLiveProjects(tx, claim.account, [r.projectId]);
+        const moved = await lockedCiTask(tx, r.taskId, request.sha);
+        const [task] = await tx
+          .select({ base: tasks.baseBranch })
+          .from(tasks)
+          .where(eq(tasks.id, r.taskId));
+        if (
+          !task ||
+          !moved ||
+          !isDeepStrictEqual(moved.pin, owner.pin) ||
+          !requestsFor(moved, request.sha, task.base).some((candidate) =>
+            isDeepStrictEqual(candidate, request),
+          )
+        )
+          throw new RetiredOwner();
+        const [pending] = await tx
+          .select({ payload: inbox.payload })
+          .from(work)
+          .innerJoin(inbox, eq(inbox.id, work.inboxId))
+          .where(
+            and(
+              eq(work.id, next.id),
+              eq(work.status, "pending"),
+              eq(inbox.connectionKey, REQUEST_KEY),
+              eq(inbox.occurrenceId, hashTaskStatePayload(request)),
+              liveRequestOwnerSql(sql`${inbox}`),
+            ),
+          )
+          .for("share", { noWait: true });
+        if (!isDeepStrictEqual(pending?.payload, request)) throw new RetiredOwner();
+      });
+      await settleResponse(db, async (tx) => {
+        await demandPinnedCi(tx, {
           taskId: r.taskId,
           artifactId: r.artifactId ?? undefined,
           sha: status.headSha,
-        }),
-      );
+        });
+        if (restarting()) await finishRemoteFence(tx, owner.pin);
+      });
     }
     return true;
   } catch (error) {
-    await db.transaction(async (tx) => {
+    if (restarting() && committed) throw error;
+    if (restartDeferral(error)) {
+      await machineTransaction(db, async (tx) => {
+        await guard(tx);
+        const [pending] = await tx
+          .select({ payload: inbox.payload })
+          .from(work)
+          .innerJoin(inbox, eq(inbox.id, work.inboxId))
+          .where(
+            and(owned, eq(inbox.connectionKey, REQUEST_KEY), liveRequestOwnerSql(sql`${inbox}`)),
+          )
+          .for("update", { of: work, noWait: true });
+        if (isDeepStrictEqual(pending?.payload, r))
+          await tx
+            .update(work)
+            .set({
+              claimToken: null,
+              claimUntil: null,
+              dueAt: sql`coalesce(${work.dueAt},${claim.due})`,
+            })
+            .where(owned);
+      });
+      return false;
+    }
+    await settleResponse(db, async (tx) => {
       await retireSupersededRequests(tx, r.taskId);
       const [item] = await tx
         .update(work)
@@ -400,7 +522,7 @@ export async function pollRequest(db: AppDb, id: string) {
           claimUntil: null,
           dueAt: sql`clock_timestamp()+interval '30 seconds'`,
         })
-        .where(and(eq(work.id, id), eq(work.claimToken, claim.token)))
+        .where(restarting() ? owned : and(eq(work.id, id), eq(work.claimToken, claim.token)))
         .returning();
       if (item) {
         await tx

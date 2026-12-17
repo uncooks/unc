@@ -443,6 +443,9 @@ fn git_is_on_first_parent_history(
 /// cancel an in-flight spawn and lets `active_agents()` report the agent as
 /// `Starting` so a reconnect mid-clone does not reconcile it away.
 struct SpawnReservation {
+    /// The add and retirement share a pinned destination. Retirement must
+    /// not sample a new inode from a reused path after cancellation.
+    checkout: SpawnCheckout,
     review: bool,
     /// Cooperative cancel flag, checked at each spawn checkpoint. Set by
     /// `StopAgent`. Guarantees we never orphan a process: cancellation either
@@ -934,9 +937,219 @@ type ServicePhaseGate = (AgentId, ServicePhase, Arc<crate::blocking::DelayGate>)
 #[cfg(test)]
 type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking::DelayGate>)>>>;
 
+#[derive(Clone)]
+struct CheckoutPin {
+    // None when retirement has no proven directory to target.
+    workspace: Option<crate::safe_remove::PinnedRoot>,
+    bare_identity: (u64, u64),
+}
+
+type SpawnCheckout = Arc<std::sync::Mutex<Option<CheckoutPin>>>;
+
+/// mkdirat acquires the public name exclusively but returns no descriptor.
+/// Watch the pinned parent through open so a same-uid rename or replacement
+/// cannot substitute another empty directory. Never unlink on this mount.
+#[cfg(target_os = "linux")]
+fn acquire_cross_mount_checkout(
+    bucket: &crate::safe_remove::PinnedRoot,
+    leaf: &std::path::Path,
+    #[cfg(test)] gate: &Option<SpawnPhaseGate>,
+) -> Result<crate::safe_remove::PinnedRoot> {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use std::io::Error;
+
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(Error::from)?;
+    let wd = inotify::add_watch(
+        &watch,
+        bucket.descriptor_path(),
+        WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::MOVE
+            | WatchFlags::MOVE_SELF
+            | WatchFlags::DELETE_SELF,
+    )
+    .map_err(Error::from)?;
+    rustix::fs::mkdirat(bucket.descriptor(), leaf, rustix::fs::Mode::RWXU).map_err(Error::from)?;
+    #[cfg(test)]
+    if let Some((SpawnPhase::FallbackOpen, gate)) = gate {
+        gate.wait();
+    }
+    let destination = bucket.child(leaf, false)?;
+    // A directory read takes the parent's shared inode lock, waiting for
+    // namespace writers racing open to finish queuing their notifications.
+    std::fs::read_dir(bucket.descriptor_path())?
+        .next()
+        .transpose()?;
+    // The repo lock serializes checkout creation. Require exactly our mkdir;
+    // any other event (including overflow or watch loss) fails closed.
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut reader = inotify::Reader::new(watch, &mut buffer);
+    let created = reader.next().map_err(Error::from)?;
+    if created.wd() != wd
+        || created.events() != (ReadFlags::CREATE | ReadFlags::ISDIR)
+        || created.file_name().map(|n| n.to_bytes()) != Some(leaf.as_os_str().as_encoded_bytes())
+        || !matches!(reader.next(), Err(rustix::io::Errno::AGAIN))
+    {
+        return Err(review::mismatch());
+    }
+    Ok(destination)
+}
+
+/// Only protected publication hands a pin to retirement. A separate mount
+/// returns a launch-only descriptor for verification, never for cleanup.
+#[cfg(target_os = "linux")]
+fn try_add_pinned_checkout<T>(
+    pin: &SpawnCheckout,
+    roots: &CleanupRoots,
+    relative: &std::path::Path,
+    bare_identity: (u64, u64),
+    #[cfg(test)] gate: &Option<SpawnPhaseGate>,
+    prepare_cross_mount: impl FnOnce() -> Result<T>,
+    add: impl FnOnce(
+        &std::path::Path,
+        Option<T>,
+    ) -> std::result::Result<(), crate::types::WorktreeCliError>,
+) -> Result<Option<crate::safe_remove::PinnedRoot>> {
+    use std::path::Path;
+    // A failed publication must never resample the public leaf at exit,
+    // including when it is a file or symlink rather than a directory.
+    *pin.lock().unwrap() = Some(CheckoutPin {
+        workspace: None,
+        bare_identity,
+    });
+    let bucket = roots
+        .worktrees
+        .child(Path::new(workspace_removal::bucket(relative)?), true)?;
+    let leaf = Path::new(relative.file_name().ok_or_else(review::mismatch)?);
+    // Agent processes share our uid and can edit any worktree. Only the
+    // sandbox-protected runtime root isolates the stage and keeps a crash
+    // from leaving an unexplained sibling in the verified Git bucket.
+    let staging = &roots.runtime_private;
+    let name = format!(".unc-add-{}", uuid::Uuid::new_v4());
+    let stage = Path::new(&name);
+    rustix::fs::mkdirat(
+        staging.descriptor(),
+        stage,
+        rustix::fs::Mode::from_bits_truncate(0o700),
+    )
+    .map_err(std::io::Error::from)?;
+    let private = staging.child(stage, false)?;
+    let stage_identity = private.identity()?;
+    let move_leaf = |from: &crate::safe_remove::PinnedRoot, to: &crate::safe_remove::PinnedRoot| {
+        rustix::fs::renameat_with(
+            from.descriptor(),
+            leaf,
+            to.descriptor(),
+            leaf,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)
+    };
+    let mut rolled_back = false;
+    let result = (|| {
+        std::fs::create_dir(private.descriptor_path().join(leaf))?;
+        let destination = private.child(leaf, false)?;
+        let identity = destination.identity()?;
+        #[cfg(test)]
+        if let Some((SpawnPhase::PublishCheckout, gate)) = gate {
+            gate.wait();
+        }
+        let publish = || {
+            #[cfg(test)]
+            if roots.inject_checkout_exdev {
+                return Err(std::io::ErrorKind::CrossesDevices.into());
+            }
+            move_leaf(&private, &bucket)
+        };
+        if let Err(error) = publish() {
+            private.remove_empty_child_if_identity(leaf, identity)?;
+            // Only cross-device publication permits local acquisition.
+            if error.kind() == std::io::ErrorKind::CrossesDevices
+                && roots.worktrees.directory_identity(relative)?.is_none()
+            {
+                // No safe rollback is available on this mount. Resolve the
+                // actual start before reserving a public directory.
+                let start = prepare_cross_mount()?;
+                #[cfg(test)]
+                if let Some((SpawnPhase::FallbackAdd, gate)) = gate {
+                    gate.wait();
+                }
+                let destination = acquire_cross_mount_checkout(
+                    &bucket,
+                    leaf,
+                    #[cfg(test)]
+                    gate,
+                )?;
+                let identity = destination.identity()?;
+                if roots.worktrees.directory_identity(relative)? != Some(identity) {
+                    return Err(review::mismatch());
+                }
+                #[cfg(test)]
+                if let Some((SpawnPhase::GitAdd, gate)) = gate {
+                    gate.wait();
+                }
+                add(&destination.descriptor_path(), Some(start))?;
+                if roots.worktrees.directory_identity(relative)? != Some(identity) {
+                    return Err(review::mismatch());
+                }
+                *pin.lock().unwrap() = None;
+                return Ok(Some(destination));
+            }
+            return Err(error.into());
+        }
+        *pin.lock().unwrap() = Some(CheckoutPin {
+            workspace: Some(destination.clone()),
+            bare_identity,
+        });
+        #[cfg(test)]
+        if let Some((SpawnPhase::BeforeAdd, gate)) = gate {
+            gate.wait();
+        }
+        if roots.worktrees.directory_identity(relative)? != Some(identity) {
+            return Err(review::mismatch());
+        }
+        #[cfg(test)]
+        if let Some((SpawnPhase::GitAdd, gate)) = gate {
+            gate.wait();
+        }
+        if let Err(error) = add(&destination.descriptor_path(), None) {
+            if bucket.directory_identity(leaf)? == Some(identity)
+                && std::fs::read_dir(destination.descriptor_path())?
+                    .next()
+                    .is_none()
+            {
+                #[cfg(test)]
+                if let Some((SpawnPhase::RollbackAdd, gate)) = gate {
+                    gate.wait();
+                }
+                move_leaf(&bucket, &private)?;
+                // Check the inode *after* taking it out of the public
+                // namespace. Return a raced occupant without overwriting.
+                if private
+                    .remove_empty_child_if_identity(leaf, identity)
+                    .is_err()
+                {
+                    move_leaf(&private, &bucket)?;
+                } else {
+                    private.sync_directory()?;
+                    rolled_back = true;
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(None)
+    })();
+    staging.remove_empty_child_if_identity(stage, stage_identity)?;
+    if rolled_back {
+        bucket.sync_directory()?;
+        pin.lock().unwrap().as_mut().unwrap().workspace = None;
+    }
+    result
+}
+
 /// Immutable descriptor metadata inputs, captured under short ownership guards.
 struct RetirementInput {
-    installed: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
+    checkout: Option<CheckoutPin>,
     git_worktree: bool,
     roots: Option<CleanupRoots>,
     worktree_relative: Option<std::path::PathBuf>,
@@ -948,6 +1161,12 @@ struct RetirementInput {
 #[cfg(test)]
 type SpawnPhaseGate = (SpawnPhase, Arc<crate::blocking::DelayGate>);
 
+#[cfg(test)]
+type StatusProbeGate = (
+    Arc<crate::blocking::DelayGate>,
+    tokio::sync::oneshot::Sender<bool>,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum SpawnPhase {
@@ -955,6 +1174,18 @@ enum SpawnPhase {
     Clone,
     Fetch,
     LinkedRepos,
+    #[cfg(all(test, target_os = "linux"))]
+    FallbackAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    FallbackOpen,
+    #[cfg(all(test, target_os = "linux"))]
+    PublishCheckout,
+    #[cfg(all(test, target_os = "linux"))]
+    BeforeAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    GitAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    RollbackAdd,
     Worktree,
     Adapter,
     McpPrewarm,
@@ -991,6 +1222,7 @@ struct SpawnRepoSelection {
 /// Everything [`perform_spawn`] needs, captured by value so the spawn task can
 /// outlive the `handle_command` call.
 struct SpawnParams {
+    checkout_pin: SpawnCheckout,
     deadline: std::time::Instant,
     engine: RuntimeEngine,
     phase: Arc<AtomicU8>,
@@ -1912,6 +2144,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     retirement_metadata_gate: AgentDelayGate,
     #[cfg(test)]
+    status_probe_gate: Arc<std::sync::Mutex<Option<StatusProbeGate>>>,
+    #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
     prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
@@ -1983,6 +2217,10 @@ struct ExitedSessionMetadata {
 
 #[derive(Clone)]
 struct CleanupRoots {
+    #[cfg(all(test, target_os = "linux"))]
+    isolated_checkout_stage: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    inject_checkout_exdev: bool,
     #[cfg(test)]
     fail_after_checkpoint: Arc<AtomicBool>,
     #[cfg(test)]
@@ -2016,6 +2254,23 @@ impl std::fmt::Debug for CleanupRoots {
 }
 
 impl CleanupRoots {
+    fn has_protected_checkout_stage(&self) -> bool {
+        // Tests own a separate temporary namespace, without changing the
+        // process-wide sandbox shared by concurrently running fixtures.
+        #[cfg(all(test, target_os = "linux"))]
+        if self.isolated_checkout_stage {
+            return true;
+        }
+        crate::sandbox::current().is_some_and(|sandbox| {
+            sandbox.abi().is_some()
+                && sandbox
+                    .layout()
+                    .protected()
+                    .iter()
+                    .any(|root| root == self.runtime_private.path())
+        })
+    }
+
     /// Name the root that failed, and the path it was given.
     ///
     /// Roots are admitted here from the repos dir and the two adapter stores,
@@ -2100,6 +2355,10 @@ impl CleanupRoots {
             repo_locks: Arc::new(RepoLockMap::new()),
             #[cfg(test)]
             fail_after_checkpoint: Arc::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            isolated_checkout_stage: false,
+            #[cfg(all(test, target_os = "linux"))]
+            inject_checkout_exdev: false,
             #[cfg(test)]
             fail_after_unlink: Arc::default(),
             signals: None,
@@ -2543,10 +2802,14 @@ impl RuntimeEngine {
 
     fn retirement_input_for_handle(&self, handle: &SupervisorHandle) -> RetirementInput {
         RetirementInput {
-            installed: handle
+            checkout: handle
                 .workspace_root
                 .clone()
-                .zip(handle.store_marker.as_ref().map(|m| m.bare_identity)),
+                .zip(handle.store_marker.as_ref())
+                .map(|(workspace, marker)| CheckoutPin {
+                    workspace: Some(workspace),
+                    bare_identity: marker.bare_identity,
+                }),
             git_worktree: handle.repo_root.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: handle.worktree_relative.clone(),
@@ -2565,7 +2828,7 @@ impl RuntimeEngine {
 
     fn retirement_input_for_reservation(&self, reservation: &SpawnReservation) -> RetirementInput {
         RetirementInput {
-            installed: None,
+            checkout: reservation.checkout.lock().unwrap().clone(),
             git_worktree: reservation.bare_relative.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: reservation.worktree_relative.clone(),
@@ -2587,7 +2850,7 @@ impl RuntimeEngine {
         let spawn_incarnation_id = key.spawn_incarnation_id;
         proof.assert_agent(agent_id);
         let RetirementInput {
-            installed,
+            checkout,
             git_worktree,
             roots: root_snapshot,
             worktree_relative,
@@ -2615,10 +2878,22 @@ impl RuntimeEngine {
                     } else {
                         &roots.agents
                     };
-                    // Retirement uses the installed checkout’s descriptor identity.
-                    let identity = match &installed {
-                        Some((workspace, _)) => Some(workspace.identity()?),
-                        None => root.directory_identity(relative)?,
+                    // A pin constrains cleanup to the original directory.
+                    // It does not prove Git registration or checkout ownership.
+                    let identity = match &checkout {
+                        Some(pin) => pin.workspace.as_ref().map(|w| w.identity()).transpose()?,
+                        // A non-directory blocks creation, not terminal
+                        // publication. Keep the address with no unlink proof;
+                        // cleanup must still check the occupied path.
+                        None => match root.directory_identity(relative) {
+                            Err(error)
+                                if git_worktree
+                                    && error.kind() == std::io::ErrorKind::NotADirectory =>
+                            {
+                                None
+                            }
+                            result => result?,
+                        },
                     };
                     Self::durable_relative_path(root, relative, identity)
                 })
@@ -2629,8 +2904,8 @@ impl RuntimeEngine {
                 .map(|(roots, relative)| {
                     // Failure to observe a bare clone does not prevent exit
                     // publication; it leaves no independent prune authority.
-                    let identity = match &installed {
-                        Some((_, identity)) => Some(*identity),
+                    let identity = match &checkout {
+                        Some(pin) => Some(pin.bare_identity),
                         None => roots.repos.directory_identity(relative).ok().flatten(),
                     };
                     Self::durable_relative_path(&roots.repos, relative, identity)
@@ -2717,7 +2992,7 @@ impl RuntimeEngine {
                 ),
             }
         };
-        let installed = input.installed.is_some();
+        let installed = matches!(owner, TerminalOwner::Installed) && input.checkout.is_some();
         crate::blocking::with_operation_lifetime(
             lease.clone(),
             self.exited_agent_record_from_input(
@@ -3333,6 +3608,8 @@ impl RuntimeEngine {
             workspace_identities: Arc::new(RwLock::new(HashMap::new())),
             worktree_cleanups: Arc::new(RwLock::new(HashMap::new())),
             worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            status_probe_gate: Default::default(),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -7977,7 +8254,9 @@ impl RuntimeEngine {
                     Some(WorktreeKind::Branch { review_head_sha: Some(_), .. })
                 ).then(|| (engine.clone(), task_id.clone()));
                 let is_review = review_attempt.is_some();
+                let checkout_pin = SpawnCheckout::default();
                 let make_params = {
+                    let checkout_pin = checkout_pin.clone();
                     let engine = engine.clone();
                     let agent_id = agent_id.clone();
                     let phase = phase.clone();
@@ -7989,6 +8268,7 @@ impl RuntimeEngine {
                     let docker_claim = docker_claim.clone();
                     let completion = completion.clone();
                     move || SpawnParams {
+                        checkout_pin,
                         deadline: tokio::time::Instant::now().into_std() + SPAWN_TIMEOUT,
                         phase,
                         engine: engine.clone(),
@@ -8246,6 +8526,7 @@ impl RuntimeEngine {
                 spawning_w.insert(
                     agent_id.clone(),
                     SpawnReservation {
+                        checkout: checkout_pin,
                         review: is_review,
                         cancel,
                         keep_worktree_on_cancel,
@@ -8984,6 +9265,8 @@ impl RuntimeEngine {
                 let expected_bare = repo_root.clone();
                 let assigned_for_probe = assigned_branch.clone();
                 let probe_path = wt.clone();
+                #[cfg(test)]
+                let probe_gate = self.status_probe_gate.lock().unwrap().take();
                 let (status, probe) = crate::blocking::global_executor()
                     .run_timed(move || {
                         let _repo_guard = repo_guard;
@@ -8998,10 +9281,22 @@ impl RuntimeEngine {
                                 "WorktreeStatus workspace path changed".into(),
                             ));
                         }
+                        #[cfg(test)]
+                        if let Some((gate, _)) = &probe_gate {
+                            gate.wait();
+                        }
                         let status = worktree::monitor::worktree_status(
                             &probe_path,
                             WORKTREE_STATUS_MAX_PATHS,
-                        )?;
+                        );
+                        #[cfg(test)]
+                        if let Some((_, done)) = probe_gate {
+                            let _ = done.send(matches!(
+                                &status,
+                                Err(RuntimeError::WorktreeGitFailed { .. })
+                            ));
+                        }
+                        let status = status?;
                         let assigned_head = assigned_for_probe.as_deref().and_then(|branch| {
                             worktree::monitor::resolve_commit(
                                 &probe_path,
@@ -13817,6 +14112,7 @@ async fn perform_spawn_inner(
     launched: &AtomicBool,
 ) -> Result<SpawnOutcome> {
     let SpawnParams {
+        checkout_pin,
         deadline,
         engine,
         phase,
@@ -14020,6 +14316,14 @@ async fn perform_spawn_inner(
         let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
         let review_checkout =
             review_target.is_some() || spawn.legacy_park.is_some() || prior_review.is_some();
+        let pin_fresh_add = cfg!(target_os = "linux")
+            && signal_tx.durable_store().is_some()
+            && engine
+                .cleanup_roots
+                .as_ref()
+                .is_some_and(CleanupRoots::has_protected_checkout_stage)
+            && !review_checkout
+            && (ordinary_branch || matches!(gc.worktree, WorktreeKind::Detached { .. }));
         let review = if review_checkout {
             let key = crate::ws_client::SessionExecutionKey {
                 agent_id: agent_id.0.clone(),
@@ -14236,12 +14540,15 @@ async fn perform_spawn_inner(
             };
             #[cfg(test)]
             let git_gate = engine.spawn_git_gate.lock().unwrap().clone();
+            #[cfg(test)]
+            let add_gate = engine.spawn_phase_gate.lock().unwrap().clone();
             let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
             let fork_requested = fork_from.is_some();
             let cleanup_roots = engine
                 .cleanup_roots
                 .clone()
                 .expect("Git spawn has admitted roots");
+            let add_pin = checkout_pin.clone();
             let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
             let clone_failed = clone_failed.clone();
             git_blocking_phase(move || {
@@ -14407,6 +14714,11 @@ async fn perform_spawn_inner(
                 };
                 SpawnPhase::Worktree.set(&git_phase);
                 checkout_progress.send_replace(Some((repo::SpawnProgressPhase::Launching, None)));
+                let ordinary_add = !pin_fresh_add;
+                #[cfg(target_os = "linux")]
+                let mut pin_fresh_add = pin_fresh_add;
+                #[cfg(target_os = "linux")]
+                let mut launch_only = None;
                 let created_git_worktree;
                 let mut checked_out_head = None;
                 let user_name = gc.user_name.clone();
@@ -14423,13 +14735,30 @@ async fn perform_spawn_inner(
                             if cancelled() {
                                 return Ok(None);
                             }
-                            worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                            #[cfg(target_os = "linux")]
+                            if pin_fresh_add {
+                                launch_only = try_add_pinned_checkout(
+                                    &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
+                                    #[cfg(test)] &add_gate,
+                                    || worktree::preflight_cross_mount(&bare_path, &wt_path, &remote_ref, None),
+                                    |dest, selected| worktree::add_detached_in_empty_dir(
+                                        &bare_path, dest, selected.as_ref().map_or(&remote_ref, |s| &s.commit),
+                                    ),
+                                )?;
+                                pin_fresh_add = launch_only.is_none();
+                            }
+                            if ordinary_add {
+                                worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                            }
+                            #[cfg(test)]
+                            if let Some((SpawnPhase::Worktree, gate)) = &add_gate {
+                                gate.wait();
+                            }
                         }
-                        if cancelled() {
-                            return Ok(None);
+                        if !cancelled() {
+                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
                         }
-                        crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                        if cancelled() {
+                        if cancelled() && (healthy || !pin_fresh_add) {
                             return Ok(None);
                         }
 
@@ -14545,17 +14874,33 @@ async fn perform_spawn_inner(
                                 if cancelled() {
                                     return Ok(None);
                                 }
-                                worktree::worktree_add_branch_with_eviction_policy(
-                                    &bare_path,
-                                    &wt_path,
-                                    &branch,
-                                    &start_point,
-                                    preserve_branch,
-                                    local_start_point,
-                                    true,
-                                )?;
+                                #[cfg(target_os = "linux")]
+                                if pin_fresh_add {
+                                    launch_only = try_add_pinned_checkout(
+                                        &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
+                                        #[cfg(test)] &add_gate,
+                                        || worktree::preflight_cross_mount(
+                                            &bare_path, &wt_path, &start_point, Some((&branch, preserve_branch || local_start_point)),
+                                        ),
+                                        |dest, selected| worktree::add_branch_at_destination(
+                                            &bare_path, &wt_path, &branch, &start_point,
+                                            preserve_branch || local_start_point, true, Some((dest, selected)),
+                                        ),
+                                    )?;
+                                    pin_fresh_add = launch_only.is_none();
+                                }
+                                if ordinary_add {
+                                    worktree::worktree_add_branch_with_eviction_policy(
+                                        &bare_path, &wt_path, &branch, &start_point,
+                                        preserve_branch, local_start_point, true,
+                                    )?;
+                                }
+                                #[cfg(test)]
+                                if let Some((SpawnPhase::Worktree, gate)) = &add_gate {
+                                    gate.wait();
+                                }
                             }
-                            if cancelled() && review_head_sha.is_none() {
+                            if cancelled() && !pin_fresh_add && review_head_sha.is_none() {
                                 return Ok(None);
                             }
                             if let Some(sha) = review_head_sha.as_deref() {
@@ -14566,29 +14911,49 @@ async fn perform_spawn_inner(
                                     return Ok(None);
                                 }
                             }
-                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                            if cancelled() {
+                            if !cancelled() {
+                                crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                            }
+                            if !cancelled() {
+                                record_branch_upstream(
+                                    &bare_path,
+                                    &branch,
+                                    &parent_branch,
+                                    local_start_point,
+                                    &mut warnings,
+                                );
+                            } else if reuse || !pin_fresh_add {
                                 return Ok(None);
                             }
-                            record_branch_upstream(
-                                &bare_path,
-                                &branch,
-                                &parent_branch,
-                                local_start_point,
-                                &mut warnings,
-                            );
 
                             (Some(branch), Some(parent_branch))
                         }
                     }
                 };
+                // After a fresh add, even a cancelled launch needs verified
+                // checkout identity and a journalled cwd for exact Stop.
                 let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
-                configure_git_identity(
-                    &wt_path,
-                    user_name.as_deref(),
-                    user_email.as_deref(),
-                    &mut warnings,
-                );
+                #[cfg(target_os = "linux")]
+                if let Some(original) = launch_only {
+                    if original.identity()? != checkout_root.identity()? {
+                        return Err(review::mismatch());
+                    }
+                }
+                if created_git_worktree && pin_fresh_add {
+                    let pinned = add_pin.lock().unwrap().clone().ok_or_else(review::mismatch)?;
+                    let original = pinned.workspace.ok_or_else(review::mismatch)?;
+                    if original.identity()? != checkout_root.identity()? || pinned.bare_identity != resolved.marker().bare_identity {
+                        return Err(RuntimeError::Other("Git checkout replaced during creation".into()));
+                    }
+                }
+                if !pin_fresh_add || !cancelled() {
+                    configure_git_identity(
+                        &wt_path,
+                        user_name.as_deref(),
+                        user_email.as_deref(),
+                        &mut warnings,
+                    );
+                }
                 // Keep the pinned root for exact-workspace evidence and publish
                 // a persistent display path rather than a process-local fd name.
                 let checkout = (
@@ -14764,6 +15129,11 @@ async fn perform_spawn_inner(
     // workspace may contain files from an earlier run. The root guard handles
     // fresh agent and runtime directories when this spawn returns.
     if cancel.load(Ordering::SeqCst) {
+        // A durable prelaunch exit owns this checkout. Keep and discard
+        // share the same proof; only exited cleanup may consume it.
+        if checkout_pin.lock().unwrap().is_some() {
+            return Ok(SpawnOutcome::Cancelled);
+        }
         // Recursive delete + `git worktree` subprocesses: off the async
         // runtime, same as every other teardown path.
         let keep_reused_workspace = keep_worktree_on_cancel.load(Ordering::SeqCst);
@@ -20513,6 +20883,7 @@ esac
         engine.spawning.write().await.insert(
             id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -23409,6 +23780,7 @@ esac
         fn spawning_reservation(&self, generation: u64) -> SpawnReservation {
             let join = tokio::spawn(std::future::pending::<()>());
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -25172,6 +25544,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel,
@@ -25236,6 +25609,7 @@ esac
         abort: AbortHandle,
     ) -> SpawnReservation {
         SpawnReservation {
+            checkout: Default::default(),
             review: false,
             cancel,
             keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -27213,6 +27587,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27541,6 +27916,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27798,8 +28174,1207 @@ esac
         spawn_join.abort();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_after_branch_add() {
+        interrupted_checkout(false, CheckoutStop::Discard).await;
+        interrupted_checkout(false, CheckoutStop::KeepThenDiscard).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_after_detached_add() {
+        interrupted_checkout(true, CheckoutStop::Discard).await;
+        interrupted_checkout(true, CheckoutStop::KeepThenDiscard).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_preserves_replacement_before_retirement() {
+        interrupted_checkout(false, CheckoutStop::ReplaceBeforeRetirement).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_rejects_replacement_at_add() {
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::ReplaceAfterAdd).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_qualified_remove_respects_retained_checkout() {
+        interrupted_checkout(false, CheckoutStop::QualifiedRemove).await;
+        interrupted_checkout(false, CheckoutStop::ReplaceAfterKeep).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_preserves_empty_replacement_before_git() {
+        interrupted_checkout(false, CheckoutStop::ReplaceBeforeAdd).await;
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::ReplaceAtGit).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_after_failed_add_reclaims_only_proven_empty_allocation() {
+        interrupted_checkout(false, CheckoutStop::MissingParent).await;
+        interrupted_checkout(false, CheckoutStop::ReplaceAtRollback).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn separate_checkout_mount(roots: &mut CleanupRoots) -> Option<tempfile::TempDir> {
+        // Prefer a real cross-device rename in either TMPDIR layout.
+        let mount = ["/dev/shm", "/tmp"]
+            .into_iter()
+            .filter_map(|dir| tempfile::tempdir_in(dir).ok())
+            .find_map(|other| {
+                let root = crate::safe_remove::PinnedRoot::admit(other.path(), false).ok()?;
+                (root.identity().ok()?.0 != roots.worktrees.identity().ok()?.0)
+                    .then_some((other, root))
+            });
+        if let Some((other, root)) = mount {
+            roots.runtime_private = root;
+            Some(other)
+        } else {
+            roots.inject_checkout_exdev = true;
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_spawn_restart_before_checkout_registration() {
+        restart_interrupted_checkout(false, false);
+        restart_interrupted_checkout(false, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_spawn_restart_after_checkout_registration() {
+        restart_interrupted_checkout(true, false);
+        restart_interrupted_checkout(true, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restart_interrupted_checkout(registered: bool, separate: bool) {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let repos = tempfile::tempdir().unwrap();
+        let admit = || {
+            let mut roots = CleanupRoots::admit_with(
+                repos.path(),
+                &repos.path().join("claude"),
+                &repos.path().join("codex"),
+            )
+            .unwrap();
+            let mount = separate.then(|| separate_checkout_mount(&mut roots));
+            (roots, mount)
+        };
+        let binding = repo::RepoBinding::local(&repos.path().join("origin")).unwrap();
+
+        // Unwind past rollback and retirement. Reopen without the publisher
+        // or any of its directory descriptors.
+        struct Interrupted((u64, u64));
+        let original = catch_unwind(AssertUnwindSafe(|| {
+            let (roots, _mount) = admit();
+            let (resolved, _) = fork_capture::tests::fixture_store(&roots.repo_store, &binding);
+            let relative = resolved.layout().worktree_relative("17").unwrap();
+            try_add_pinned_checkout(
+                &SpawnCheckout::default(),
+                &roots,
+                &relative,
+                resolved.marker().bare_identity,
+                &None,
+                || Ok(()),
+                |dest, _| {
+                    if registered {
+                        worktree::add_detached_in_empty_dir(
+                            &resolved.layout().bare_path(),
+                            dest,
+                            "HEAD",
+                        )?;
+                    }
+                    let id = roots.worktrees.directory_identity(&relative)?.unwrap();
+                    resume_unwind(Box::new(Interrupted(id)))
+                },
+            )
+            .unwrap();
+        }))
+        .unwrap_err()
+        .downcast::<Interrupted>()
+        .unwrap_or_else(|e| resume_unwind(e))
+        .0;
+
+        for _ in 0..2 {
+            let (roots, _mount) = admit();
+            let store = &roots.repo_store;
+            let listing = worktree::list_worktrees_for_store(
+                store,
+                &roots.worktrees,
+                &roots.agents,
+                Some(&binding),
+                false,
+                10,
+                None,
+            );
+            if registered {
+                let listing = listing.unwrap();
+                assert_eq!(listing.entries.len(), 1);
+                assert_eq!(listing.entries[0].agent_id, 17);
+                assert!(listing.entries[0].has_gitdir);
+            } else {
+                assert!(listing.is_err());
+                assert!(repo::RepoStore::verified_retention_scope_at(roots.repos.clone()).is_err());
+            }
+
+            let resolved = store.lookup(&binding).unwrap().unwrap();
+            let layout = resolved.layout();
+            let relative = layout.worktree_relative("17").unwrap();
+            let path = layout.worktree_path("17").unwrap();
+            let unlink = |rel, id| {
+                workspace_removal::unlink_git_workspace(
+                    &roots,
+                    rel,
+                    Some(&binding),
+                    None,
+                    Some(id),
+                    None,
+                )
+            };
+            if registered {
+                assert_eq!(
+                    store
+                        .verify_workspace(&resolved, &path)
+                        .unwrap()
+                        .identity()
+                        .unwrap(),
+                    original
+                );
+            } else {
+                assert!(store.verify_workspace(&resolved, &path).is_err());
+                unlink(&relative, original).unwrap_err();
+                try_add_pinned_checkout(
+                    &SpawnCheckout::default(),
+                    &roots,
+                    &relative,
+                    resolved.marker().bare_identity,
+                    &None,
+                    || Ok(()),
+                    |_, _| panic!("must not adopt interrupted checkout"),
+                )
+                .unwrap_err();
+            }
+
+            let sibling = layout.worktree_relative("18").unwrap();
+            try_add_pinned_checkout(
+                &SpawnCheckout::default(),
+                &roots,
+                &sibling,
+                resolved.marker().bare_identity,
+                &None,
+                || Ok(()),
+                |dest, _| worktree::add_detached_in_empty_dir(&layout.bare_path(), dest, "HEAD"),
+            )
+            .unwrap();
+            let sibling_path = layout.worktree_path("18").unwrap();
+            let checkout = store.verify_workspace(&resolved, &sibling_path).unwrap();
+            unlink(&sibling, checkout.identity().unwrap()).unwrap();
+            assert!(!sibling_path.exists());
+            assert_eq!(
+                roots.worktrees.directory_identity(&relative).unwrap(),
+                Some(original)
+            );
+            if registered {
+                store.verify_workspace(&resolved, &path).unwrap();
+            } else {
+                assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_spawn_refuses_publication_conflicts() {
+        let repos = tempfile::tempdir().unwrap();
+        let roots = CleanupRoots::admit_with(
+            repos.path(),
+            &repos.path().join("claude"),
+            &repos.path().join("codex"),
+        )
+        .unwrap();
+        let relative = std::path::Path::new("bucket/agent");
+        let pin = SpawnCheckout::default();
+        assert!(try_add_pinned_checkout(
+            &pin,
+            &roots,
+            relative,
+            (1, 2),
+            &None,
+            || Ok(()),
+            |dest, _| {
+                std::fs::write(dest.join("owned"), b"keep")?;
+                Ok(())
+            }
+        )
+        .unwrap()
+        .is_none());
+        let owner = pin.lock().unwrap().clone().unwrap().workspace.unwrap();
+        let conflict = SpawnCheckout::default();
+        try_add_pinned_checkout(
+            &conflict,
+            &roots,
+            relative,
+            (1, 2),
+            &None,
+            || Ok(()),
+            |_, _| panic!("occupied destination"),
+        )
+        .unwrap_err();
+        assert!(conflict
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspace
+            .is_none());
+        assert_eq!(
+            roots.worktrees.directory_identity(relative).unwrap(),
+            Some(owner.identity().unwrap())
+        );
+        assert_eq!(
+            std::fs::read(owner.descriptor_path().join("owned")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read_dir(roots.worktrees.path().join("bucket"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_cross_mount_add_has_no_new_cleanup_authority() {
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::CrossMount).await;
+            interrupted_checkout(detached, CheckoutStop::CrossMountRun).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackConflict).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_missing_parent_allows_corrected_retry() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        for detached in [false, true] {
+            for restart in [false, true] {
+                retry_cross_mount_checkout(detached, restart, None).await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum BranchHold {
+        Rebase,
+        Bisect,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl BranchHold {
+        fn pause(
+            self,
+            bare: &std::path::Path,
+            sibling: &std::path::Path,
+            origin: &std::path::Path,
+            target: &str,
+            sha: &str,
+        ) {
+            use crate::git_transport::test_forge::git as run;
+            let path = sibling.to_str().unwrap();
+            match self {
+                BranchHold::Rebase => {
+                    run(bare, &["worktree", "add", "-b", target, path, sha]);
+                    run(sibling, &["commit", "--allow-empty", "-m", "lower"]);
+                    run(sibling, &["branch", "lower"]);
+                    std::fs::write(sibling.join("file.txt"), "sibling").unwrap();
+                    run(sibling, &["commit", "-am", "upper"]);
+                    let result = std::process::Command::new("git")
+                        .current_dir(sibling)
+                        .args([
+                            "-c",
+                            "user.name=t",
+                            "-c",
+                            "user.email=t@example.com",
+                            "rebase",
+                            "--update-refs",
+                            "goal/renamed",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(!result.status.success());
+                    assert!(!run(sibling, &["ls-files", "-u"]).is_empty(), "{result:?}");
+                }
+                BranchHold::Bisect => {
+                    // Keep the bare HEAD independent of the advertised default.
+                    // Otherwise Git 2.39 treats it as a second checkout on bisect reset.
+                    run(bare, &["update-ref", "--no-deref", "HEAD", sha]);
+                    run(bare, &["worktree", "add", path, target]);
+                    run(sibling, &["bisect", "start", "HEAD", sha]);
+                    assert_eq!(
+                        run(sibling, &["rev-parse", "HEAD"]),
+                        run(bare, &["rev-parse", "goal/renamed~1"])
+                    );
+                    run(origin, &["commit", "--allow-empty", "-m", "upstream"]);
+                }
+            }
+            assert!(git2::Repository::open(sibling)
+                .unwrap()
+                .head_detached()
+                .unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_held_branch_allows_corrected_retry() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        for hold in [BranchHold::Rebase, BranchHold::Bisect] {
+            for preserve in [false, true] {
+                for restart in [false, true] {
+                    retry_cross_mount_checkout(false, restart, Some((hold, preserve))).await;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retry_cross_mount_checkout(
+        detached: bool,
+        restart: bool,
+        held: Option<(BranchHold, bool)>,
+    ) {
+        use crate::git_transport::test_forge::git as run;
+        let hold = held.map(|(kind, _)| kind);
+        let preserve = held.is_some_and(|(_, preserve)| preserve);
+        let target = if hold == Some(BranchHold::Bisect) {
+            "goal/renamed"
+        } else {
+            "goal/replacement"
+        };
+        let (origin, sha) = init_expected_parent_repo();
+        let repo = git2::Repository::open(origin.path()).unwrap();
+        repo.find_branch("goal/source", git2::BranchType::Local)
+            .unwrap()
+            .rename("goal/renamed", false)
+            .unwrap();
+        if held.is_some() {
+            run(origin.path(), &["switch", "goal/renamed"]);
+            for change in ["middle", "tip"] {
+                std::fs::write(origin.path().join("file.txt"), change).unwrap();
+                run(origin.path(), &["commit", "-am", change]);
+            }
+        }
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let open = || async {
+            let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+            let roots = engine.cleanup_roots.as_mut().unwrap();
+            roots.isolated_checkout_stage = true;
+            let mount = separate_checkout_mount(roots);
+            if held.is_some() {
+                assert_ne!(
+                    roots.runtime_private.identity().unwrap().0,
+                    roots.worktrees.identity().unwrap().0
+                );
+            }
+            let journal = crate::ws_client::DurableSignalStore::open(
+                disk.path(),
+                "01TEST00000000000000000000",
+            )
+            .await
+            .unwrap();
+            engine
+                .install_durable_signal_store(Arc::new(journal))
+                .await
+                .unwrap();
+            (Arc::new(engine), mount)
+        };
+        let agent = AgentId::new("17");
+        let command = |generation, incarnation, parent: &str| {
+            let mut cmd = mock_spawn_command(&agent, generation, incarnation);
+            let Command::SpawnAgent { git, .. } = &mut cmd else {
+                unreachable!()
+            };
+            let mut config = git_for_expected_parent(false, None);
+            config.repo_url = binding.endpoint().into();
+            config.verified_owner = spawn_test_owner("local");
+            if detached {
+                config.worktree = WorktreeKind::Detached {
+                    parent_branch: parent.into(),
+                };
+            } else if let WorktreeKind::Branch {
+                branch,
+                parent_branch,
+                preserve_existing_branch,
+                ..
+            } = &mut config.worktree
+            {
+                *preserve_existing_branch = preserve;
+                *branch = target.into();
+                *parent_branch = parent.into();
+            }
+            *git = Some(config);
+            cmd
+        };
+        let (engine, mount) = open().await;
+        let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let path = layout.worktree_path(&agent.0).unwrap();
+        let check_inventory = |engine: &RuntimeEngine, count| {
+            let roots = engine.cleanup_roots.as_ref().unwrap();
+            let store = &roots.repo_store;
+            let listing = worktree::list_worktrees_for_store(
+                store,
+                &roots.worktrees,
+                &roots.agents,
+                Some(&binding),
+                false,
+                10,
+                None,
+            )
+            .unwrap();
+            assert_eq!(listing.entries.len(), count);
+            assert_eq!(store.verified_retention_scope().unwrap().len(), 1);
+            repo::prune_verified_branches_chunk(
+                store,
+                layout.bucket(),
+                &Default::default(),
+                &repo::SpawnedBranches::default(),
+                &Default::default(),
+                &repo::PruneBudget::new(Duration::from_secs(10)),
+                16,
+            )
+            .unwrap();
+        };
+        let bare = layout.bare_path();
+        let sibling = layout.worktree_path("18").unwrap();
+        let snapshot = || {
+            (
+                run(&bare, &["worktree", "list", "--porcelain"]),
+                run(&sibling, &["rev-parse", "HEAD"]),
+                run(&sibling, &["ls-files", "--stage"]),
+                std::fs::read(sibling.join("file.txt")).unwrap(),
+            )
+        };
+        let before = hold.map(|kind| {
+            let transport =
+                repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+            engine
+                .repo_store()
+                .unwrap()
+                .initialize(&layout, &binding, |stage| {
+                    transport.clone_into(stage, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+                })
+                .unwrap();
+            kind.pause(&bare, &sibling, origin.path(), target, &sha);
+            let tip = run(&bare, &["rev-parse", target]);
+            (tip, snapshot())
+        });
+        let upstream = run(origin.path(), &["rev-parse", "goal/renamed"]);
+        let parent = if held.is_some() {
+            "goal/renamed"
+        } else {
+            "goal/source"
+        };
+        let mut signals = engine.subscribe_signals();
+        let failed = uuid::Uuid::new_v4();
+        engine
+            .handle_command(command(0, failed, parent))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            let error = loop {
+                match signals.recv().await.unwrap() {
+                    Signal::SpawnFailed {
+                        agent_id, error, ..
+                    } => {
+                        assert_eq!(agent_id, agent);
+                        break error;
+                    }
+                    Signal::AgentSpawned { .. } => panic!("invalid checkout launched"),
+                    _ => {}
+                }
+            };
+            while engine.spawning.read().await.contains_key(&agent) {
+                tokio::task::yield_now().await;
+            }
+            error
+        })
+        .await
+        .unwrap();
+        assert!(
+            !path.try_exists().unwrap(),
+            "failed add reserved the checkout"
+        );
+        let mut expected = upstream.clone();
+        if let Some((tip, before)) = before {
+            assert!(
+                error.contains("RemoteBranchInUse") && error.contains(target),
+                "{error}"
+            );
+            check_inventory(&engine, 1);
+            assert_eq!(snapshot(), before);
+            assert_eq!(run(&bare, &["rev-parse", target]), tip);
+            assert_eq!(run(&bare, &["rev-parse", "origin/goal/renamed"]), upstream);
+            let select = |branch| worktree::preflight_cross_mount(&bare, &path, &upstream, branch);
+            assert_eq!(select(None).unwrap().commit, upstream);
+            let refused = |name, attach| {
+                assert!(
+                    matches!(select(Some((name, attach))), Err(RuntimeError::WorktreeCli(
+                    crate::types::WorktreeCliError::RemoteBranchInUse(message))) if message.contains(name))
+                );
+            };
+            refused(target, false);
+            refused(target, true);
+            if hold == Some(BranchHold::Rebase) {
+                refused("lower", false);
+                assert_eq!(
+                    select(Some(("lower", true))).unwrap().commit,
+                    run(&bare, &["rev-parse", "lower"])
+                );
+                run(&sibling, &["rebase", "--abort"]);
+                if preserve {
+                    expected = tip.clone();
+                }
+            } else {
+                run(&sibling, &["bisect", "reset"]);
+                // Protect the released local tip from pruning until the next fetch.
+                run(&bare, &["symbolic-ref", "HEAD", "refs/heads/goal/renamed"]);
+            }
+            assert_eq!(run(&sibling, &["rev-parse", "HEAD"]), tip);
+            run(&bare, &["worktree", "remove", sibling.to_str().unwrap()]);
+        }
+        check_inventory(&engine, 0);
+        // Settle the failed execution's services without requesting any
+        // workspace cleanup. The path must already be free for retry.
+        engine
+            .handle_command(Command::StopAgent {
+                agent_id: agent.clone(),
+                reason: None,
+                keep_worktree: true,
+                expected_execution_generation: Some(0),
+                expected_spawn_incarnation_id: Some(failed),
+            })
+            .await
+            .unwrap();
+        let (engine, _mount) = if restart {
+            engine.stop_all_agents().await;
+            drop((signals, engine, mount));
+            let reopened = open().await;
+            check_inventory(&reopened.0, 0);
+            reopened
+        } else {
+            (engine, mount)
+        };
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_phase_gate.lock().unwrap() = Some((SpawnPhase::FallbackAdd, gate.clone()));
+        let mut signals = engine.subscribe_signals();
+        engine
+            .handle_command(command(1, uuid::Uuid::new_v4(), "goal/renamed"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    _ = gate.wait_for_entries(1) => break,
+                    signal = signals.recv() => match signal.unwrap() {
+                        failure @ (Signal::SpawnFailed { .. } | Signal::AgentExited { .. } | Signal::AgentSpawned { .. }) =>
+                            panic!("retry did not reach EXDEV (detached={detached}, restart={restart}): {failure:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        }).await.expect("retry did not reach checkout");
+        assert!(!path.try_exists().unwrap());
+        if hold == Some(BranchHold::Bisect) {
+            assert_eq!(run(&bare, &["rev-parse", target]), upstream);
+        }
+        if held.is_none() {
+            // The acquired checkout must use the selected commit, not re-resolve the parent.
+            git2::Repository::open_bare(layout.bare_path())
+                .unwrap()
+                .find_reference("refs/remotes/origin/goal/renamed")
+                .unwrap()
+                .delete()
+                .unwrap();
+        }
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::AgentSpawned { agent_id, .. } => {
+                        assert_eq!(agent_id, agent);
+                        break;
+                    }
+                    failure @ Signal::SpawnFailed { .. } => panic!("retry failed: {failure:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let checkout = git2::Repository::open(&path).unwrap();
+        assert_eq!(checkout.head_detached().unwrap(), detached);
+        assert_eq!(
+            checkout
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id()
+                .to_string(),
+            expected
+        );
+        check_inventory(&engine, 1);
+        engine.stop_all_agents().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_never_adopts_an_empty_occupant() {
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::FallbackEmpty).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackOpenSwap).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackGitSwap).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_conflicts_publish_failure_without_sampling_the_leaf() {
+        interrupted_checkout(false, CheckoutStop::FileConflict).await;
+        interrupted_checkout(true, CheckoutStop::SymlinkConflict).await;
+        interrupted_checkout(false, CheckoutStop::ExistingFile).await;
+        interrupted_checkout(true, CheckoutStop::ExistingSymlink).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_without_protected_stage_has_no_new_cleanup_authority() {
+        interrupted_checkout(false, CheckoutStop::Unconfined).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    enum CheckoutStop {
+        CrossMount,
+        CrossMountRun,
+        FallbackConflict,
+        FallbackEmpty,
+        FallbackOpenSwap,
+        FallbackGitSwap,
+        ExistingFile,
+        ExistingSymlink,
+        FileConflict,
+        SymlinkConflict,
+        Unconfined,
+        ReplaceBeforeAdd,
+        ReplaceAtGit,
+        ReplaceAtRollback,
+        MissingParent,
+        ReplaceAfterAdd,
+        QualifiedRemove,
+        ReplaceAfterKeep,
+        Discard,
+        KeepThenDiscard,
+        ReplaceBeforeRetirement,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
+        let keep = matches!(
+            stop_mode,
+            CheckoutStop::KeepThenDiscard
+                | CheckoutStop::QualifiedRemove
+                | CheckoutStop::ReplaceAfterKeep
+        );
+        let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, _) = init_expected_parent_repo();
+        let repos = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let open_swap = matches!(stop_mode, CheckoutStop::FallbackOpenSwap);
+        let git_swap = matches!(stop_mode, CheckoutStop::FallbackGitSwap);
+        let empty = open_swap || git_swap || matches!(stop_mode, CheckoutStop::FallbackEmpty);
+        let occupied = empty || matches!(stop_mode, CheckoutStop::FallbackConflict);
+        let cross_mount = occupied
+            || matches!(
+                stop_mode,
+                CheckoutStop::CrossMount | CheckoutStop::CrossMountRun
+            );
+        let early = matches!(
+            stop_mode,
+            CheckoutStop::ExistingFile | CheckoutStop::ExistingSymlink
+        );
+        let symlink = matches!(
+            stop_mode,
+            CheckoutStop::SymlinkConflict | CheckoutStop::ExistingSymlink
+        );
+        let conflict = matches!(
+            stop_mode,
+            CheckoutStop::FileConflict | CheckoutStop::SymlinkConflict
+        );
+        let unconfined = matches!(stop_mode, CheckoutStop::Unconfined);
+        let roots = engine.cleanup_roots.as_mut().unwrap();
+        roots.isolated_checkout_stage = !unconfined;
+        let _other_mount = if cross_mount {
+            separate_checkout_mount(roots)
+        } else {
+            roots.inject_checkout_exdev = conflict;
+            None
+        };
+        let engine = Arc::new(engine);
+        let store = Arc::new(
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let agent = AgentId::new("interrupted-checkout");
+        let incarnation = uuid::Uuid::new_v4();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let path = layout.worktree_path(&agent.0).unwrap();
+        let mut cmd = mock_spawn_command(&agent, 0, incarnation);
+        let Command::SpawnAgent { git, .. } = &mut cmd else {
+            unreachable!()
+        };
+        let mut config = git_for_expected_parent(false, None);
+        config.repo_url = binding.endpoint().into();
+        config.verified_owner = spawn_test_owner("local");
+        if detached {
+            config.worktree = WorktreeKind::Detached {
+                parent_branch: "goal/source".into(),
+            };
+        }
+        let at_git = matches!(stop_mode, CheckoutStop::ReplaceAtGit);
+        let at_rollback = matches!(stop_mode, CheckoutStop::ReplaceAtRollback);
+        let failed_add = at_rollback || matches!(stop_mode, CheckoutStop::MissingParent);
+        let before_add = matches!(stop_mode, CheckoutStop::ReplaceBeforeAdd);
+        if failed_add {
+            let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree else {
+                unreachable!()
+            };
+            *parent_branch = "missing-parent".into();
+        }
+        *git = Some(config);
+
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_phase_gate.lock().unwrap() = Some((
+            if open_swap {
+                SpawnPhase::FallbackOpen
+            } else if git_swap {
+                SpawnPhase::GitAdd
+            } else if occupied {
+                SpawnPhase::FallbackAdd
+            } else if conflict {
+                SpawnPhase::PublishCheckout
+            } else if at_git {
+                SpawnPhase::GitAdd
+            } else if at_rollback {
+                SpawnPhase::RollbackAdd
+            } else if before_add || failed_add {
+                SpawnPhase::BeforeAdd
+            } else {
+                SpawnPhase::Worktree
+            },
+            gate.clone(),
+        ));
+        let retire = Arc::new(crate::blocking::DelayGate::default());
+        let _release_retire = crate::blocking::ReleaseGateOnDrop(retire.clone());
+        if replace {
+            *engine.retirement_metadata_gate.lock().unwrap() =
+                Some((agent.clone(), retire.clone()));
+        }
+        if early {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(origin.path(), &path).unwrap();
+            } else {
+                std::fs::write(&path, "foreign").unwrap();
+            }
+        }
+        let mut signals = engine.subscribe_signals();
+        engine.handle_command(cmd).await.unwrap();
+        if !early {
+            tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+                .await
+                .unwrap();
+        }
+        if matches!(stop_mode, CheckoutStop::CrossMountRun) {
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::AgentSpawned { agent_id, .. } => {
+                            assert_eq!(agent_id, agent);
+                            break;
+                        }
+                        Signal::SpawnFailed { .. } => panic!("cross-mount launch failed"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(path.join("file.txt").exists());
+            engine.stop_all_agents().await;
+            return;
+        }
+        let command = |keep_worktree| Command::StopAgent {
+            agent_id: agent.clone(),
+            reason: None,
+            keep_worktree,
+            expected_execution_generation: Some(0),
+            expected_spawn_incarnation_id: Some(incarnation),
+        };
+        let qualified_remove = || Command::RemoveWorktree {
+            repo_url: Some(binding.endpoint().into()),
+            verified_owner: Some(spawn_test_owner("local")),
+            worktree_path: path.to_str().unwrap().into(),
+            expected_agent_id: Some(agent.clone()),
+            expected_execution_generation: Some(0),
+            expected_spawn_incarnation_id: Some(incarnation),
+        };
+        if failed_add || conflict || occupied || early {
+            let occupant = empty.then(|| {
+                if open_swap || git_swap {
+                    std::fs::rename(&path, path.with_extension("original")).unwrap();
+                }
+                std::fs::create_dir(&path).unwrap();
+                crate::safe_remove::PinnedRoot::admit(&path, false).unwrap()
+            });
+            if occupied && !empty {
+                std::fs::create_dir_all(path.join("nested")).unwrap();
+                std::fs::write(path.join("nested/foreign"), b"keep").unwrap();
+            } else if conflict && symlink {
+                std::os::unix::fs::symlink(origin.path(), &path).unwrap();
+            } else if conflict {
+                std::fs::write(&path, "foreign").unwrap();
+            }
+            let replaced = at_rollback.then(|| {
+                std::fs::rename(&path, path.with_extension("original")).unwrap();
+                crate::safe_remove::PinnedRoot::admit(&path, true).unwrap()
+            });
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::SpawnFailed { agent_id, .. } => {
+                            assert_eq!(agent_id, agent);
+                            break;
+                        }
+                        Signal::AgentSpawned { .. } => panic!("occupied checkout launched"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let exit = store
+                .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
+                .await
+                .unwrap()
+                .unwrap();
+            if conflict || occupied || early {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while engine.spawning.read().await.contains_key(&agent) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!engine.agents.read().await.contains_key(&agent));
+                assert_eq!(exit.worktree.unwrap().target_inode, 0);
+                assert!(!exit.physical_cleanup_complete);
+                engine
+                    .handle_command(command(false))
+                    .await
+                    .expect_err("blocked path cannot be acknowledged as cleaned");
+                if let Some(occupant) = occupant {
+                    assert_eq!(
+                        crate::safe_remove::PinnedRoot::admit(&path, false)
+                            .unwrap()
+                            .identity()
+                            .unwrap(),
+                        occupant.identity().unwrap()
+                    );
+                    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+                    let registrations = git2::Repository::open_bare(layout.bare_path()).unwrap();
+                    let names = registrations.worktrees().unwrap();
+                    if git_swap {
+                        // Git must operate on the acquired directory even when
+                        // its published name changes immediately before add.
+                        let original = path.with_extension("original");
+                        assert!(original.join("file.txt").exists());
+                        assert_eq!(names.len(), 1);
+                        let name = names.iter().next().unwrap().unwrap().unwrap();
+                        assert_eq!(registrations.find_worktree(name).unwrap().path(), original);
+                    } else {
+                        assert!(names.is_empty());
+                    }
+                    assert!(store
+                        .session_locator(agent.0.clone())
+                        .await
+                        .unwrap()
+                        .is_none());
+                } else if occupied {
+                    assert_eq!(std::fs::read(path.join("nested/foreign")).unwrap(), b"keep");
+                    assert!(!path.join(".git").exists());
+                } else if symlink {
+                    assert_eq!(std::fs::read_link(&path).unwrap(), origin.path());
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+                }
+                return;
+            }
+            if let Some(replacement) = replaced {
+                let original =
+                    crate::safe_remove::PinnedRoot::admit(&path.with_extension("original"), false)
+                        .unwrap();
+                assert_eq!(
+                    exit.worktree.unwrap().target_inode,
+                    original.identity().unwrap().1
+                );
+                assert_eq!(
+                    engine
+                        .handle_command(command(false))
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    review::mismatch().to_string()
+                );
+                assert_eq!(
+                    crate::safe_remove::PinnedRoot::admit(&path, false)
+                        .unwrap()
+                        .identity()
+                        .unwrap(),
+                    replacement.identity().unwrap()
+                );
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+                return;
+            }
+            assert!(!path.exists());
+            assert_eq!(exit.worktree.unwrap().target_inode, 0);
+            assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
+            let exit = store
+                .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exit.worktree_disposition,
+                crate::ws_client::ExitedAgentDisposition::Cleaned
+            );
+            // A rolled-back allocation gives no authority over a later
+            // checkout even if the replacement belongs to the same store.
+            worktree::add_detached_to_absent_path(&layout.bare_path(), &path, "origin/goal/source")
+                .unwrap();
+            engine
+                .handle_command(qualified_remove())
+                .await
+                .expect_err("no checkout retained");
+            assert!(path.join("file.txt").exists());
+            return;
+        }
+        if before_add || at_git {
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            assert!(path.join("file.txt").exists());
+        }
+        if cross_mount || unconfined {
+            assert!(engine.spawning.read().await[&agent]
+                .checkout
+                .lock()
+                .unwrap()
+                .is_none());
+        }
+        let cancel = engine.spawning.read().await[&agent].cancel.clone();
+        let stop = tokio::spawn({
+            let engine = engine.clone();
+            let cmd = command(keep);
+            async move { engine.handle_command(cmd).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cancel.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!stop.is_finished());
+        let replace_registered = || {
+            // Keep the original inode alive while registering a new tree at the same path.
+            let bare = layout.bare_path();
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&bare)
+                .args(["worktree", "move"])
+                .arg(&path)
+                .arg(path.with_extension("original"))
+                .status()
+                .unwrap()
+                .success());
+            worktree::add_detached_to_absent_path(&bare, &path, "origin/goal/source").unwrap();
+            let stores = engine.repo_store().unwrap();
+            let resolved = stores.lookup(&binding).unwrap().unwrap();
+            stores.verify_removable_workspace(&resolved, &path).unwrap();
+            std::fs::write(path.join("other"), b"foreign").unwrap();
+        };
+        if matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
+            replace_registered();
+        }
+        gate.release();
+        if replace {
+            tokio::time::timeout(Duration::from_secs(5), retire.wait_for_entries(1))
+                .await
+                .unwrap();
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("other"), b"foreign").unwrap();
+            retire.release();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        if cross_mount || unconfined {
+            assert!(reply
+                .unwrap_err()
+                .to_string()
+                .contains("session cwd cannot be proven"));
+            assert!(path.join("file.txt").exists());
+            assert!(store
+                .session_locator(agent.0.clone())
+                .await
+                .unwrap()
+                .is_none());
+            return;
+        }
+        let reply = reply.unwrap();
+        if before_add || at_git {
+            assert_eq!(reply, replacement_owned());
+            assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+            assert_eq!(
+                path.with_extension("original").join(".git").exists(),
+                at_git
+            );
+            assert_eq!(
+                path.with_extension("original").join("file.txt").exists(),
+                at_git
+            );
+            return;
+        }
+        if replace || matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
+            assert_eq!(reply, replacement_owned());
+            assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
+            return;
+        }
+        assert_eq!(reply, None);
+        if keep {
+            assert!(path.join("file.txt").exists());
+            let saved = store
+                .session_execution(agent.0.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.key.incarnation, incarnation);
+            assert_eq!(saved.cwd.as_deref(), path.to_str());
+            if matches!(
+                stop_mode,
+                CheckoutStop::QualifiedRemove | CheckoutStop::ReplaceAfterKeep
+            ) {
+                let replaced = matches!(stop_mode, CheckoutStop::ReplaceAfterKeep);
+                if replaced {
+                    replace_registered();
+                }
+                let removal = engine.handle_command(qualified_remove()).await;
+                if replaced {
+                    removal.expect_err("the retained checkout is not the replacement");
+                    assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
+                    assert!(engine
+                        .repo_store()
+                        .unwrap()
+                        .partial_unlink_proof(&path)
+                        .unwrap()
+                        .is_none());
+                    assert!(durable_cleanup_records(&engine).await.is_empty());
+                } else {
+                    removal.unwrap();
+                    assert!(!path.exists());
+                }
+                return;
+            }
+            assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
+        }
+        assert!(!path.exists());
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = locator.execution.unwrap();
+        assert_eq!(saved.key.incarnation, incarnation);
+        assert_eq!(saved.key.generation, 0);
+        assert_eq!(saved.key.task_id, "1");
+        assert_eq!(saved.cwd.as_deref(), path.to_str());
+        assert_eq!(saved.repo.unwrap().owner, *binding.owner());
+        let exit = store
+            .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exit.worktree_disposition,
+            crate::ws_client::ExitedAgentDisposition::Cleaned
+        );
+        assert!(exit.physical_cleanup_complete);
+        assert!(!exit.installed_checkout);
+        while let Ok(signal) = signals.try_recv() {
+            assert!(!matches!(signal, Signal::AgentSpawned { .. }));
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_spawn_cleanup_owner_survives_task_exit_for_retry() {
+        interrupted_scratch(CwdEvidence::Exact).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_requires_matching_session_evidence() {
+        interrupted_scratch(CwdEvidence::Missing).await;
+        interrupted_scratch(CwdEvidence::DifferentIncarnation).await;
+    }
+
+    enum CwdEvidence {
+        Exact,
+        Missing,
+        DifferentIncarnation,
+    }
+
+    async fn interrupted_scratch(evidence: CwdEvidence) {
         let repos = tempfile::tempdir().unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf())));
@@ -27808,7 +29383,10 @@ esac
                 .await
                 .unwrap(),
         );
-        engine.install_durable_signal_store(store).await.unwrap();
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
         let agent_id = AgentId::new("cancelled-spawn-retry");
         let incarnation = uuid::Uuid::new_v4();
         let relative = std::path::PathBuf::from(agent_id.0.as_str()).join("scratch");
@@ -27820,6 +29398,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -27856,6 +29435,13 @@ esac
             },
             completion.clone(),
         );
+        if matches!(evidence, CwdEvidence::DifferentIncarnation) {
+            test_session_witness(&engine, &agent_id, 2, uuid::Uuid::new_v4(), &workspace).await;
+        }
+        engine
+            .begin_session_attempt(&agent_id, "1", Some(2), Some(incarnation))
+            .await
+            .unwrap();
         let stop = tokio::spawn({
             let engine = engine.clone();
             let agent_id = agent_id.clone();
@@ -27874,7 +29460,15 @@ esac
         while !cancel.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
+        assert!(!stop.is_finished());
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("contents"), b"keep until proven").unwrap();
+        if matches!(evidence, CwdEvidence::Exact) {
+            engine
+                .record_session_cwd(&agent_id, "1", Some(2), Some(incarnation), None, &workspace)
+                .await
+                .unwrap();
+        }
         tokio::time::timeout(
             Duration::from_secs(2),
             engine.finish_terminal_signal(
@@ -27896,32 +29490,51 @@ esac
         )
         .await
         .expect("cancelled spawn retirement timed out");
-        tokio::time::timeout(Duration::from_secs(2), stop)
+        let reply = tokio::time::timeout(Duration::from_secs(2), stop)
             .await
             .expect("cancelled spawn StopAgent remained blocked")
-            .unwrap()
             .unwrap();
+        join.abort();
+        let locator = store.session_locator(agent_id.0.clone()).await.unwrap();
+        if !matches!(evidence, CwdEvidence::Exact) {
+            assert!(reply
+                .unwrap_err()
+                .to_string()
+                .contains("session cwd cannot be proven"));
+            assert!(locator.is_none());
+            assert_eq!(
+                std::fs::read(workspace.join("contents")).unwrap(),
+                b"keep until proven"
+            );
+            return;
+        }
+        assert_eq!(reply.unwrap(), None);
+        let saved = locator.unwrap().execution.unwrap();
+        assert_eq!(saved.key.incarnation, incarnation);
+        assert_eq!(saved.key.generation, 2);
+        assert_eq!(saved.cwd.as_deref(), workspace.to_str());
         assert!(!workspace.exists());
         assert!(!engine.spawning.read().await.contains_key(&agent_id));
+        let next = uuid::Uuid::new_v4();
+        let mut signals = engine.subscribe_signals();
         engine
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id,
-                adapter: "mock".into(),
-                spawn: Box::new(SpawnConfig::default()),
-                mcp: McpConfig::default(),
-                git: None,
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
+            .handle_command(mock_spawn_command(&agent_id, 3, next))
             .await
-            .expect("replacement spawn must claim the released identity");
-        join.abort();
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            collect_until(&mut signals, |signal| {
+                matches!(signal, Signal::AgentSpawned {
+                agent_id: id,
+                execution_generation: Some(3),
+                spawn_incarnation_id: Some(token),
+                ..
+            } if id == &agent_id && *token == next)
+            }),
+        )
+        .await
+        .expect("replacement must launch, not merely queue");
+        engine.stop_all_agents().await;
     }
 
     async fn install_finished_retained_spawn(
@@ -27947,6 +29560,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(cancel)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -28606,6 +30220,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -29308,6 +30923,38 @@ esac
         assert_eq!(interrupts.load(Ordering::SeqCst), 1);
     }
 
+    fn status_checkout(
+        engine: &RuntimeEngine,
+        repos: &std::path::Path,
+        agent_id: &AgentId,
+    ) -> (repo::RepoBinding, repo::ResolvedRepo, std::path::PathBuf) {
+        let binding = repo::RepoBinding::local(&repos.join("origin")).unwrap();
+        let (resolved, _) =
+            fork_capture::tests::fixture_store(engine.repo_store().unwrap(), &binding);
+        let wt = resolved.layout().worktree_path(&agent_id.0).unwrap();
+        worktree::add_detached_to_absent_path(&resolved.layout().bare_path(), &wt, "HEAD").unwrap();
+        (binding, resolved, wt)
+    }
+
+    fn pin_status_handle(
+        engine: &RuntimeEngine,
+        binding: &repo::RepoBinding,
+        resolved: &repo::ResolvedRepo,
+        mut handle: SupervisorHandle,
+    ) -> SupervisorHandle {
+        let path = handle.worktree_path.as_ref().unwrap();
+        handle.workspace_root = Some(
+            engine
+                .repo_store()
+                .unwrap()
+                .verify_workspace(resolved, path)
+                .unwrap(),
+        );
+        handle.repo_binding = Some(binding.clone());
+        handle.store_marker = Some(resolved.marker().clone());
+        handle
+    }
+
     /// SECURITY: `StopAgent`'s worktree cleanup carries the same containment
     /// guard as `RemoveWorktree` (`engine/mod.rs` around the `StopAgent` arm).
     /// This proves it is actually wired up and not just asserted in a
@@ -29330,9 +30977,9 @@ esac
         }
 
         let repos = tempfile::tempdir().unwrap();
-        let wt = repos.path().join("worktrees").join("repo-a").join("1");
-        std::fs::create_dir_all(&wt).unwrap();
-        git(&["init", "-q"], &wt);
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let agent_id = AgentId::new("1");
+        let (binding, resolved, wt) = status_checkout(&engine, repos.path(), &agent_id);
         git(&["config", "user.email", "t@t.c"], &wt);
         git(&["config", "user.name", "t"], &wt);
         git(&["config", "commit.gpgsign", "false"], &wt);
@@ -29340,7 +30987,6 @@ esac
         git(&["add", "a.txt"], &wt);
         git(&["commit", "-q", "-m", "c1"], &wt);
 
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
         let store = Arc::new(
             crate::ws_client::DurableSignalStore::open(repos.path(), "01TEST00000000000000000000")
                 .await
@@ -29352,16 +30998,20 @@ esac
             .unwrap();
         let (stream_epoch, state_sequence_high_water) = store.stream_barrier().await.unwrap();
 
-        let agent_id = AgentId("1".to_string());
         let incarnation = uuid::Uuid::new_v4();
         engine.agents.write().await.insert(
             agent_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-                Some(7),
-                Some(incarnation),
+            pin_status_handle(
+                &engine,
+                &binding,
+                &resolved,
+                fake_supervisor_handle_for_identity(
+                    &agent_id,
+                    Some(resolved.layout().bare_path()),
+                    Some(wt.clone()),
+                    Some(7),
+                    Some(incarnation),
+                ),
             ),
         );
 
@@ -29456,28 +31106,11 @@ esac
     }
 
     #[tokio::test]
-    async fn worktree_status_suppresses_cancelled_and_superseded_failures() {
+    async fn worktree_status_requires_workspace_admission() {
         let _executors = crate::blocking::isolate_test_executors(1, 1);
-        let engine = RuntimeEngine::new();
-        let mut signals = engine.signal_sender().subscribe();
         let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("status");
-        let wt = repos.path().join("missing-worktree");
-        let repo = repos.path().join("repo.git");
-        let install =
-            || engine.install_worktree_agent_for_test(agent_id.clone(), repo.clone(), wt.clone());
-        install().await;
-
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        let held = tokio::spawn(crate::blocking::global_executor().run({
-            let gate = gate.clone();
-            move || gate.wait()
-        }));
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1))
-            .await
-            .unwrap();
-
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let agent_id = AgentId::new("unadmitted");
         let probe = || {
             engine.handle_command(Command::WorktreeStatus {
                 agent_id: agent_id.clone(),
@@ -29487,26 +31120,96 @@ esac
                 base_branch: None,
             })
         };
-        {
-            let cancelled = probe();
-            tokio::pin!(cancelled);
-            assert!(futures_util::poll!(&mut cancelled).is_pending());
-        }
-        let superseded = probe();
-        tokio::pin!(superseded);
-        assert!(futures_util::poll!(&mut superseded).is_pending());
+        engine
+            .install_worktree_agent_for_test(
+                agent_id.clone(),
+                repos.path().join("repo.git"),
+                repos.path().join("missing-worktree"),
+            )
+            .await;
+        assert!(probe()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires an admitted workspace path"));
+    }
+
+    #[tokio::test]
+    async fn worktree_status_suppresses_cancelled_and_superseded_failures() {
+        let _executors = crate::blocking::isolate_test_executors(1, 1);
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let mut signals = engine.signal_sender().subscribe();
+        let agent_id = AgentId::new("status");
+        let probe = || {
+            engine.handle_command(Command::WorktreeStatus {
+                agent_id: agent_id.clone(),
+                expected_execution_generation: None,
+                expected_spawn_incarnation_id: None,
+                include_stream_barrier: false,
+                base_branch: None,
+            })
+        };
+        let (binding, resolved, wt) = status_checkout(&engine, repos.path(), &agent_id);
+        let install = || engine.install_verified_agent_for_test(agent_id.clone(), &binding, "test");
         install().await;
+        // A missing commit fails the Git probe without invalidating checkout registration.
+        let checkout = git2::Repository::open(&wt).unwrap();
+        std::fs::write(
+            checkout.path().join("HEAD"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+
+        let hold_probe = || {
+            let gate = Arc::new(crate::blocking::DelayGate::default());
+            let (done, failed) = tokio::sync::oneshot::channel();
+            *engine.status_probe_gate.lock().unwrap() = Some((gate.clone(), done));
+            (
+                gate.clone(),
+                crate::blocking::ReleaseGateOnDrop(gate),
+                failed,
+            )
+        };
+        let (gate, _release, failed) = hold_probe();
+        tokio::select! {
+            result = probe() => panic!("probe completed before cancellation: {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1)) => entered.unwrap(),
+        }
         gate.release();
-        held.await.unwrap().unwrap();
-        let err = superseded.await.unwrap_err();
-        assert!(
-            matches!(err, RuntimeError::Other(ref msg) if msg.contains("execution owner changed"))
+        assert!(failed.await.unwrap());
+        // The worker still holds the store lock until the blocking closure returns.
+        drop(
+            engine
+                .repo_locks
+                .acquire_normalized(resolved.bucket())
+                .await,
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), signals.recv())
+        let (gate, _release, failed) = hold_probe();
+        {
+            let superseded = probe();
+            tokio::pin!(superseded);
+            tokio::select! {
+                result = &mut superseded => panic!("probe completed before replacement: {result:?}"),
+                entered = tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1)) => entered.unwrap(),
+            }
+            install().await;
+            gate.release();
+            assert!(failed.await.unwrap());
+            let err = superseded.await.unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::Other(ref msg) if msg.contains("execution owner changed"))
+            );
+        }
+        // A detached reporter retains its own sender. Wait for every sender
+        // to drop, rather than sampling an empty channel before it runs.
+        drop(engine);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), signals.recv())
                 .await
-                .is_err()
-        );
+                .unwrap(),
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
     }
 
     /// The two pairs in a `WorktreeStatus` answer different questions, and the
@@ -29531,9 +31234,9 @@ esac
         }
 
         let repos = tempfile::tempdir().unwrap();
-        let wt = repos.path().join("worktrees").join("repo-a").join("1");
-        std::fs::create_dir_all(&wt).unwrap();
-        git(&["init", "-q"], &wt);
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let agent_id = AgentId::new("1");
+        let (binding, resolved, wt) = status_checkout(&engine, repos.path(), &agent_id);
         git(&["config", "user.email", "t@t.c"], &wt);
         git(&["config", "user.name", "t"], &wt);
         git(&["config", "commit.gpgsign", "false"], &wt);
@@ -29548,18 +31251,21 @@ esac
         git(&["commit", "-q", "-m", "c2"], &wt);
         let detour = git(&["rev-parse", "HEAD"], &wt);
 
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId("1".to_string());
         let incarnation = uuid::Uuid::new_v4();
         engine.agents.write().await.insert(
             agent_id.clone(),
-            fake_supervisor_handle_named(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-                Some(7),
-                Some(incarnation),
-                "unc/t-1/coordinator",
+            pin_status_handle(
+                &engine,
+                &binding,
+                &resolved,
+                fake_supervisor_handle_named(
+                    &agent_id,
+                    Some(resolved.layout().bare_path()),
+                    Some(wt.clone()),
+                    Some(7),
+                    Some(incarnation),
+                    "unc/t-1/coordinator",
+                ),
             ),
         );
 
@@ -29603,14 +31309,22 @@ esac
         // An agent with no assigned branch omits both keys rather than
         // answering about whatever it happens to be sitting on.
         let anonymous_id = AgentId("2".to_string());
+        let wt = resolved.layout().worktree_path(&anonymous_id.0).unwrap();
+        worktree::add_detached_to_absent_path(&resolved.layout().bare_path(), &wt, &detour)
+            .unwrap();
         engine.agents.write().await.insert(
             anonymous_id.clone(),
-            fake_supervisor_handle_for_identity(
-                &anonymous_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-                None,
-                None,
+            pin_status_handle(
+                &engine,
+                &binding,
+                &resolved,
+                fake_supervisor_handle_for_identity(
+                    &anonymous_id,
+                    Some(resolved.layout().bare_path()),
+                    Some(wt.clone()),
+                    None,
+                    None,
+                ),
             ),
         );
         let anonymous = engine
@@ -29650,9 +31364,10 @@ esac
         }
 
         let repos = tempfile::tempdir().unwrap();
-        let wt = repos.path().join("worktrees").join("repo-a").join("1");
-        std::fs::create_dir_all(&wt).unwrap();
-        git(&["init", "-q", "-b", "main"], &wt);
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
+        let agent_id = AgentId::new("1");
+        let (binding, resolved, wt) = status_checkout(&engine, repos.path(), &agent_id);
+        git(&["checkout", "-q", "-B", "main"], &wt);
         git(&["config", "user.email", "t@t.c"], &wt);
         git(&["config", "user.name", "t"], &wt);
         git(&["config", "commit.gpgsign", "false"], &wt);
@@ -29665,17 +31380,20 @@ esac
         git(&["commit", "-q", "-am", "change"], &wt);
         git(&["revert", "--no-edit", "HEAD"], &wt);
 
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let agent_id = AgentId("1".to_string());
         engine.agents.write().await.insert(
             agent_id.clone(),
-            fake_supervisor_handle_named(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-                Some(7),
-                Some(uuid::Uuid::new_v4()),
-                "unc/t-1/coordinator",
+            pin_status_handle(
+                &engine,
+                &binding,
+                &resolved,
+                fake_supervisor_handle_named(
+                    &agent_id,
+                    Some(resolved.layout().bare_path()),
+                    Some(wt.clone()),
+                    Some(7),
+                    Some(uuid::Uuid::new_v4()),
+                    "unc/t-1/coordinator",
+                ),
             ),
         );
         let status = |base: Option<&str>| {

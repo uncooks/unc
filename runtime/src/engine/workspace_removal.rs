@@ -403,6 +403,35 @@ fn checkout_evidence(
             .ok_or_else(review::mismatch)?;
         let runtime = tokio::runtime::Handle::current();
         let key = owner.filter(|key| key.agent_id.0 == id);
+        let matches_pins = |workspace: &crate::ws_client::DurableRelativePath,
+                            bare: &crate::ws_client::DurableRelativePath|
+         -> Result<bool> {
+            Ok(*workspace
+                == RuntimeEngine::durable_relative_path(&roots.worktrees, relative, target)?
+                && *bare
+                    == RuntimeEngine::durable_relative_path(
+                        &roots.repos,
+                        &resolved.layout().bare_relative(),
+                        Some(resolved.bare().identity()?),
+                    )?)
+        };
+        // A prelaunch exit is not an installed park. Its pins constrain
+        // removal without granting authority or bypassing session checks.
+        if let Some(key) = key.filter(|_| target.is_some()) {
+            let exit = runtime.block_on(journal.exited_agent((
+                id.to_owned(),
+                key.execution_generation,
+                key.spawn_incarnation_id,
+            )))?;
+            if let Some((workspace, bare)) = exit
+                .filter(|r| !r.installed_checkout && !r.review_reservation)
+                .and_then(|r| r.worktree.zip(r.bare_repo))
+            {
+                if bare.target_inode != 0 && !matches_pins(&workspace, &bare)? {
+                    return Err(review::mismatch());
+                }
+            }
+        }
         let matches_checkout = |address: &crate::ws_client::SessionExecution,
                                 workspace: &crate::ws_client::DurableRelativePath,
                                 bare: &crate::ws_client::DurableRelativePath|
@@ -415,14 +444,7 @@ fn checkout_evidence(
                     r.endpoint_key == resolved.marker().endpoint_key
                         && r.owner == resolved.marker().owner
                 })
-                || *workspace
-                    != RuntimeEngine::durable_relative_path(&roots.worktrees, relative, target)?
-                || *bare
-                    != RuntimeEngine::durable_relative_path(
-                        &roots.repos,
-                        &resolved.layout().bare_relative(),
-                        Some(resolved.bare().identity()?),
-                    )?
+                || !matches_pins(workspace, bare)?
             {
                 return Err(review::mismatch());
             }

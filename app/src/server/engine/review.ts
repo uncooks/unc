@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { carryMail, recordMailAdoption } from "@/server/integrations/routing/owed-input";
 import type { FollowupBase } from "@/server/engine/followup-base";
 import { isDeepStrictEqual } from "node:util";
@@ -2276,6 +2277,7 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
                 adoptFromSha,
                 event.id,
               );
+            if (codeTargetLaunch) await beforeTagOwnerChange(ownerTx, [taskId]);
             await ownerTx
               .update(tasks)
               .set({

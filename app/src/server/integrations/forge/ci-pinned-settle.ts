@@ -1,3 +1,4 @@
+import { settleResponse } from "@/server/git/forge-recovery";
 import { isJsonObject } from "@/lib/json-value";
 import { isCiRefDataKey, readCiRun } from "@/lib/ci-status";
 import {
@@ -463,7 +464,7 @@ export async function settlePinnedCi(
   { inventory: read, byMr, displaced }: Awaited<ReturnType<typeof collectCiInventory>>,
   client: () => ReturnType<typeof pinnedCiProvider>,
   write: PinnedCiReceiptWriter,
-): Promise<DueWorkOutcome> {
+): Promise<{ next: DueWorkOutcome; covered: boolean }> {
   const { row, reader, owners, fence } = claim;
   const pendingAttempts = row.pendingAttempts.filter((link) =>
     owners.some((o) => isDeepStrictEqual(o.attempt?.link, link)),
@@ -662,7 +663,7 @@ export async function settlePinnedCi(
     outcome === "failed" &&
     owners.length === 1 &&
     (!candidates || (candidates.length === 1 && candidates[0]?.terminal === "failed")) &&
-    (await db.transaction(async (tx) => {
+    (await settleResponse(db, async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       return !resolveScopes((await assertCiRead(tx, reader, fence)).owners).held.size;
     }));
@@ -670,7 +671,7 @@ export async function settlePinnedCi(
     ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
     : null;
   try {
-    const result = await db.transaction(async (tx) => {
+    const result = await settleResponse(db, async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
       const { held, remaining } = resolveScopes(current.owners);
@@ -808,6 +809,7 @@ export async function settlePinnedCi(
         if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
       }
       let next: DueWorkOutcome = { next: null };
+      let covered = false;
       if (
         held.size ||
         (!missing && displaced?.size) ||
@@ -832,14 +834,15 @@ export async function settlePinnedCi(
           current.owners.length > 0,
         );
       } else if (status === "unknown") next = { retryable: "ci_inventory_unknown" };
+      else covered = settled === true || status === "empty";
       for (const pin of new Map(owners.map((o) => [o.pin.remoteId, o.pin])).values())
         await finishRemoteFence(tx, pin);
       if (!isCurrentCiRead(current.row, row, await dueWorkTime(tx))) throw new StaleCiRead();
       await current.publish?.();
-      return { publications, next };
+      return { publications, next, covered };
     });
     await publishProjectWebhookResult(db, result.publications);
-    return result.next;
+    return { next: result.next, covered: result.covered };
   } finally {
     for (const log of logs?.staged ?? []) await abandonBlob(db, log.blobId).catch(() => undefined);
   }

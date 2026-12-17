@@ -5,11 +5,9 @@ export function withOutboxDispatchClient(
   client: SlackClient,
   attempt: SlackAttemptOptions,
 ): SlackClient {
-  const { dispatch } = attempt;
   const combine = (supplied?: SlackAttemptOptions): SlackAttemptOptions => ({
     ...supplied,
-    dispatch:
-      dispatch && supplied?.checkWrite ? (send) => dispatch(send, supplied.checkWrite) : dispatch,
+    dispatch: attempt.dispatch,
     signal:
       supplied?.signal && attempt.signal
         ? AbortSignal.any([supplied.signal, attempt.signal])

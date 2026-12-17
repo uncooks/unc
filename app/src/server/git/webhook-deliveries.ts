@@ -1,4 +1,3 @@
-import { WEBHOOK_CLAIM_LEASE_MS } from "./webhook-claim-lease";
 import { lockIngressBinding, type InstallationBinding } from "./github-app/installation-binding";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { randomUUID } from "node:crypto";
@@ -8,6 +7,9 @@ import type { AppDb } from "@/server/db/client";
 import type { LegacyWebhookDeliveryScope } from "@/server/db/json-types";
 import { MILLISECOND_NOW, webhookDeliveries } from "@/server/db/schema";
 import { retryAfterFailure } from "@/server/retry-policy";
+import { WEBHOOK_CLAIM_LEASE_MS } from "./webhook-lease";
+
+export { WEBHOOK_CLAIM_LEASE_MS };
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
@@ -18,8 +20,6 @@ export class WebhookDeliveryConflictError extends Error {
     this.name = "WebhookDeliveryConflictError";
   }
 }
-
-export { WEBHOOK_CLAIM_LEASE_MS };
 
 export interface WebhookDeliveryKey {
   scope: LegacyWebhookDeliveryScope;

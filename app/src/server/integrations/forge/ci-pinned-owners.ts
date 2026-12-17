@@ -1,3 +1,4 @@
+import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -29,9 +30,9 @@ import {
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { frozenForgeSource, sameForgeSource } from "@/server/git/source-authority";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
-import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
+import { parentFirstTaskOrder, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
-import { submittedHeadAttempts } from "./ci-attempt-liveness";
+import { liveCiAttemptSql, submittedHeadAttempts } from "./ci-attempt-liveness";
 import type { ForgeFrozenAuthority } from "./contracts";
 
 type Head = Pick<
@@ -289,7 +290,84 @@ export function pinnedMrs(owners: PinnedOwner[]) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
-/** Caller owns account coverage. Acquire pin and task prefixes before locking the aggregate. */
+const pushOnPin = sql`p.project_id=r.project_id AND p.state='succeeded'
+  AND p.git_provider=r.git_provider AND p.forge_repo_id=r.forge_repo_id
+  AND lower(substring(p.repo_url from '^https?://[^/]+'))=lower(substring(r.repo_url from '^https?://[^/]+'))`;
+const artifactOnPin = sql`a.project_id=r.project_id
+  AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
+  AND a.ref_data#>>'{repository,provider}'=r.git_provider::text
+  AND a.ref_data#>>'{repository,host}'=split_part(r.origin,'://',2)`;
+
+// A push displaces branch-artifact fallback even when its head or epoch
+// no longer matches. Rank within the pinned repository before testing SHA.
+function branchAtHeadSql(sha: string) {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM agents ag
+    JOIN project_git_remotes r ON r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+    LEFT JOIN LATERAL (
+      SELECT p.head_sha,p.coordinator_agent_id,p.code_target_epoch,p.id
+      FROM git_push_requests p
+      WHERE p.task_id=ag.task_id AND p.branch=ag.branch_name AND ${pushOnPin}
+      ORDER BY p.created_at DESC,p.id DESC LIMIT 1
+    ) latest ON true
+    WHERE ag.task_id=${tasks.id} AND ag.wire_name='coordinator'
+      AND (${tasks.codeTarget} IS NULL OR ${tasks.codeTarget}->>'branch'=ag.branch_name)
+      AND CASE WHEN latest.id IS NOT NULL THEN
+        latest.coordinator_agent_id=ag.id AND lower(latest.head_sha)=${sha}
+        AND (latest.code_target_epoch IS NULL OR latest.code_target_epoch=${tasks.codeTargetEpoch})
+      ELSE (
+        SELECT lower(a.ref_data->>'sha') FROM artifacts a
+        WHERE a.task_id=ag.task_id AND a.agent_id=ag.id AND ${artifactOnPin}
+          AND a.type='branch-pushed' AND a.ref_data->>'branch'=ag.branch_name
+        ORDER BY a.seq DESC NULLS LAST,a.created_at DESC,a.id DESC LIMIT 1
+      )=${sha} END
+  )`;
+}
+
+function headCandidateSql(head: Head, retention: boolean) {
+  const sha = head.headSha;
+  const participant = inArray(tasks.projectId, head.projectIds);
+  const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
+    AND ${artifactOnPin} AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
+  // PRs qualify independently. A local snapshot alone never owns remote work:
+  // linked tasks need their designation; unlinked ones can retain a landed
+  // snapshot even after the coordinator branch advances.
+  const attempt = sql`EXISTS (
+    SELECT 1 FROM result_items i
+    LEFT JOIN result_attempt_publications rp ON rp.attempt_id=i.attempt_id
+    WHERE i.snapshot_source_task_id=${tasks.id} AND i.project_id=r.project_id
+      AND i.role='primary' AND i.registered_type IN ('repository_snapshot','goal_child_snapshot')
+      AND i.snapshot_provider=r.git_provider AND i.snapshot_head_sha=${sha}
+      AND ${liveCiAttemptSql(
+        {
+          attemptId: sql`i.attempt_id`,
+          taskId: sql`i.snapshot_source_task_id`,
+          projectId: sql`i.project_id`,
+        },
+        sql`${sha}`,
+      )}
+      AND CASE WHEN ${tasks.codeTarget} IS NOT NULL THEN
+        rp.task_id=${tasks.id} AND rp.project_id=r.project_id AND rp.primary_item_id=i.id
+        AND rp.provider=r.git_provider AND rp.submitted_head_sha=${sha}
+        AND rp.head_branch=i.snapshot_branch AND rp.head_branch=${tasks.codeTarget}->>'branch'
+        AND rp.base_branch=${tasks.codeTarget}->>'baseBranch' AND lower(${tasks.codeTargetRemoteHeadSha})=${sha}
+      ELSE rp.id IS NULL AND (
+        EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND ${pushOnPin}
+          AND p.branch=i.snapshot_branch AND lower(p.head_sha)=${sha})
+        OR EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND ${artifactOnPin}
+          AND a.type='branch-pushed' AND a.ref_data->>'branch'=i.snapshot_branch
+          AND lower(a.ref_data->>'sha')=${sha})
+      ) END)`;
+  return sql`EXISTS (SELECT 1 FROM project_git_remotes r
+    WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+      AND r.account_id=${head.accountId} AND r.state='attached'
+      AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
+      AND split_part(r.origin,'://',2)=${head.host}
+      AND ((${retention ? sql`true` : participant} AND ${pr})
+        OR (${participant} AND (${attempt} OR ${branchAtHeadSql(sha)}))))`;
+}
+
+/** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
   scope:
@@ -300,14 +378,20 @@ export async function lockedCiOwners(
         headSha: string;
         publication?: true;
         structuralOnly?: true;
+        excludeClosed?: true;
       },
-  retainClocks = false,
+  mode: "reader" | "settle" | "retain" | "status" = "reader",
 ) {
   const sha = scope.headSha;
-  const retention = retainClocks && "provider" in scope && scope.provider === "gitlab";
+  const display = mode === "status";
+  const retention =
+    "provider" in scope &&
+    (mode === "retain" || (mode === "settle" && scope.provider === "gitlab"));
   const retentionIds: string[] = [];
   const outsideDemand = (projectId: string) =>
     "projectIds" in scope && !scope.projectIds.includes(projectId);
+  // Closure can commit between discovery and the task lock statement.
+  const participating = "taskId" in scope && !scope.excludeClosed ? undefined : taskNotClosedSql();
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
@@ -315,31 +399,25 @@ export async function lockedCiOwners(
     .where(
       and(
         eq(projects.accountId, scope.accountId),
-        "taskId" in scope
-          ? eq(tasks.id, scope.taskId)
-          : and(
-              retention
-                ? sql`(${inArray(tasks.projectId, scope.projectIds)} OR EXISTS (
-                  SELECT 1 FROM project_git_remotes r JOIN artifacts a ON a.task_id=${tasks.id}
-                  WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
-                    AND r.account_id=${scope.accountId} AND r.state='attached'
-                    AND r.git_provider='gitlab' AND r.forge_repo_id=${scope.forgeRepoId}
-                    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha}))`
-                : inArray(tasks.projectId, scope.projectIds),
-              sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
-      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha})
-      OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
-            ),
+        sql`${projects.canvasDeletionStartedAt} is null`,
+        participating,
+        "taskId" in scope ? eq(tasks.id, scope.taskId) : headCandidateSql(scope, retention),
       ),
     )
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
   // Reader loss is reversible. Only the attached coordinates and live task
   // evidence decide whether outstanding demand can be retired.
+  if (!display && candidates.length)
+    await lockLiveProjects(
+      tx,
+      scope.accountId,
+      candidates.map((c) => c.projectId),
+    );
   const pins = new Map<string, { coordinates: Coordinates; reader: Pin | null }>();
   for (const { projectId, remoteId } of candidates) {
     if (!remoteId || pins.has(remoteId)) continue;
     const ref = { accountId: scope.accountId, projectId, remoteId };
-    await lockRemoteFenceTarget(tx, ref);
+    if (!display) await lockRemoteFenceTarget(tx, ref);
     const [remote] = await tx
       .select({
         provider: projectGitRemotes.gitProvider,
@@ -373,42 +451,45 @@ export async function lockedCiOwners(
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
   if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
-  const locked = await tx
+  const taskQuery = tx
     .select()
     .from(tasks)
     .where(
-      inArray(
-        tasks.id,
-        candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id),
+      and(
+        participating,
+        inArray(
+          tasks.id,
+          candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id),
+        ),
       ),
     )
-    .orderBy(...parentFirstTaskOrder)
-    .for(TASK_ROW_LOCK, { noWait: true });
+    .orderBy(...parentFirstTaskOrder);
+  const locked = await (display ? taskQuery : taskQuery.for(TASK_ROW_LOCK, { noWait: true }));
   for (const task of locked) {
     const entry = task.remoteId ? pins.get(task.remoteId) : null;
     if (!entry || task.projectId !== entry.coordinates.projectId) continue;
     const { coordinates: pin, reader } = entry;
-    const [live] = await tx
+    const stateQuery = tx
       .select({ id: taskStates.taskId })
       .from(taskStates)
-      .where(and(eq(taskStates.taskId, task.id), ne(taskStates.phase, "closed")))
-      .for("update", { noWait: true });
+      .where(and(eq(taskStates.taskId, task.id), ne(taskStates.phase, "closed")));
+    const [live] = await (display ? stateQuery : stateQuery.for("update", { noWait: true }));
     if (!live) continue;
     const source = pinnedSource(pin);
+    const artifactQuery = tx
+      .select()
+      .from(artifacts)
+      .where(
+        and(
+          eq(artifacts.taskId, task.id),
+          eq(artifacts.projectId, pin.projectId),
+          inArray(artifacts.type, ["pr", "branch-pushed"]),
+          sql`${artifactHeadShaSql(sql`artifacts`)}=${sha}`,
+        ),
+      )
+      .orderBy(asc(artifacts.id));
     const evidence = (
-      await tx
-        .select()
-        .from(artifacts)
-        .where(
-          and(
-            eq(artifacts.taskId, task.id),
-            eq(artifacts.projectId, pin.projectId),
-            inArray(artifacts.type, ["pr", "branch-pushed"]),
-            sql`${artifactHeadShaSql(sql`artifacts`)}=${sha}`,
-          ),
-        )
-        .orderBy(asc(artifacts.id))
-        .for("update", { noWait: true })
+      await (display ? artifactQuery : artifactQuery.for("update", { noWait: true }))
     ).filter((a) => authorizesPrArtifactRepository(a, source));
     const hints = evidence.filter(
       (a) =>
@@ -424,6 +505,7 @@ export async function lockedCiOwners(
         : hints;
     // Retention-only peers never join dispatch, receipts or demand liveness.
     if (retention) for (const pr of prs) retentionIds.push(pr.id);
+    if (mode === "retain" && hints.length) liveWitness = true;
     if (outsideDemand(task.projectId)) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
@@ -445,14 +527,19 @@ export async function lockedCiOwners(
         )
         .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
     ).filter((p) => new URL(p.repoUrl).origin === new URL(pin.repoUrl).origin);
-    const [agent] = await tx
-      .select({ id: agents.id, branch: agents.branchName })
+    const agentQuery = tx
+      .select({ id: agents.id, branch: agents.branchName, current: branchAtHeadSql(sha) })
       .from(agents)
-      .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")))
-      .for("share", { noWait: true });
+      .innerJoin(tasks, eq(tasks.id, agents.taskId))
+      .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")));
+    const [agent] = await (display
+      ? agentQuery
+      : agentQuery.for("share", { of: agents, noWait: true }));
     const latest = pushes.find((p) => p.branch === agent?.branch);
     const branch =
-      matches && agent && (!target || target.branch === agent.branch) ? agent.branch : null;
+      matches && agent?.current && (!target || target.branch === agent.branch)
+        ? agent.branch
+        : null;
     const pushId =
       branch &&
       latest &&
@@ -491,12 +578,13 @@ export async function lockedCiOwners(
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
   const [project] = await tx
-    .select({ accountId: projects.accountId })
+    .select({ accountId: projects.accountId, project: projects.id })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, taskId));
   if (!project || !/^[a-f0-9]{40}$/i.test(headSha)) return null;
   await lockRemoteCoverage(tx, project.accountId);
+  if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
   const {
     owners: [owner],
   } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase(), publication });

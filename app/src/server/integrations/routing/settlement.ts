@@ -120,7 +120,7 @@ export async function settleRoutingDelivery(
       | "routingTrace"
       | "retryGaveUpAt"
     >
-  > = {},
+  > & { requireLiveClaim?: boolean } = {},
 ): Promise<void> {
   if (!delivery.claimToken) throw new RoutingRetry("lost_lease");
   // Recheck after contention, including the refusal path when a locked writer
@@ -131,7 +131,7 @@ export async function settleRoutingDelivery(
     (await deferHeldWithdrawal(tx, delivery))
   )
     return;
-  const { taskId, ...fields } = extra;
+  const { taskId, requireLiveClaim, ...fields } = extra;
   const [settled] = await tx
     .update(integrationInboxDeliveries)
     .set({
@@ -152,23 +152,13 @@ export async function settleRoutingDelivery(
       and(
         eq(integrationInboxDeliveries.id, delivery.id),
         eq(integrationInboxDeliveries.claimToken, delivery.claimToken),
+        requireLiveClaim
+          ? gt(integrationInboxDeliveries.claimUntil, sql`clock_timestamp()`)
+          : undefined,
       ),
     )
     .returning(settlementColumns);
   if (!settled) throw new RoutingRetry("lost_lease");
-  if (delivery.inputRearmedAt && delivery.decisionSequence) {
-    const d = integrationInboxDeliveries;
-    await tx
-      .update(d)
-      .set({ decisionDueAt: dbNow() })
-      .where(
-        and(
-          eq(d.id, delivery.decisionGroupId ?? delivery.id),
-          sql`${d.decisionState}->>'phase'='failed'`,
-        ),
-      );
-    wakeDueWorkJobs(["integration-decision-group"]);
-  }
   if (delivery.inputRearmedAt && decision !== "followup")
     await retireParkedInput(tx, delivery.id, delivery.taskId);
   const projectId = fields.destinationProjectId ?? delivery.destinationProjectId;

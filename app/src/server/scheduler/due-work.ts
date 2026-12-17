@@ -509,6 +509,8 @@ export interface DueClaimDefinition<
 }
 
 export interface DueClaimPollOptions {
+  /** A job can coalesce unleased, recheckable settlement batches across polls. */
+  handleSettlements?: (settle: (root: AppDb) => Promise<void>, hasLeases: boolean) => Promise<void>;
   limit: number;
   now?: Date;
   leaseMs?: number;
@@ -678,7 +680,13 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
     if (!poll) throw new TypeError("due claim poll options missing");
     assertClaimInputs(poll.limit, poll.leaseMs);
     if (await source.idleMiss(db, poll.now)) return [];
-    return claimRows(db, source.columns, poll.now, (tx, at) => source.query(tx, { ...poll, at }));
+    return claimRows(
+      db,
+      source.columns,
+      poll.now,
+      (tx, at) => source.query(tx, { ...poll, at }),
+      poll.handleSettlements,
+    );
   }
   assertClaimInputs(source.limit, source.leaseMs);
   if (
@@ -747,6 +755,7 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   options: DueRowColumns<T, K>,
   now: Date | undefined,
   statement: (tx: AppDbOrTx, at: Date) => SQL,
+  handleSettlements?: DueClaimPollOptions["handleSettlements"],
 ): Promise<DueRow<T, K>[]> {
   const settlement = settlementOf(options);
   const claimedBatch = await withoutJit(db, async (tx) => {
@@ -842,7 +851,14 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
     return { runnable, settlements, at };
   });
   // No lease is assigned to filtered candidates; their owner-prefix settler rechecks current state.
-  for (const row of claimedBatch.settlements) await settlement?.(db, row, { now: claimedBatch.at });
+  if (settlement && claimedBatch.settlements.length) {
+    const settle = async (owner: AppDbOrTx) => {
+      for (const row of claimedBatch.settlements)
+        await settlement(owner, row, { now: claimedBatch.at });
+    };
+    if (handleSettlements) await handleSettlements(settle, claimedBatch.runnable.length > 0);
+    else await settle(db);
+  }
   return claimedBatch.runnable;
 }
 
@@ -1141,7 +1157,8 @@ export interface DueWorkJob<T> {
   drainBacklog?: boolean;
   /** Reset a poll's local budget on the interval, not on backlog refills. */
   onScheduledPoll?: () => void;
-  claim: (db: AppDb, options: { limit: number; now?: Date; signal?: AbortSignal }) => Promise<T[]>;
+  claimUsesWatchdog?: boolean;
+  claim: (db: AppDb, options: { limit: number; now?: Date }, signal?: AbortSignal) => Promise<T[]>;
   runWatchdogMs?: number;
   run: (item: T, signal?: AbortSignal) => Promise<DueWorkOutcome>;
   complete: (item: T, outcome: DueWorkOutcome) => Promise<void>;
@@ -1203,8 +1220,9 @@ interface ClaimedDueWork<T> {
 function claimDueWork<T>(
   db: AppDb,
   job: DueWorkJob<T> | DueWorkPassJob,
-  options: { limit: number; now?: Date; signal?: AbortSignal },
+  options: { limit: number; now?: Date },
   trigger: ClaimTrigger,
+  signal?: AbortSignal,
   idleStreak = 0,
   previousEmpty = idleStreak > 0,
 ): Promise<ClaimedDueWork<T>> {
@@ -1216,7 +1234,9 @@ function claimDueWork<T>(
       trigger === "scheduled" && previousEmpty ? { database: db } : undefined;
     const result = await idleProbeScope.run(scope, async () => {
       try {
-        return await job.claim(db, options);
+        return await ("claimUsesWatchdog" in job && job.claimUsesWatchdog
+          ? job.claim(db, options, signal)
+          : job.claim(db, options));
       } finally {
         if (scope) delete scope.database;
       }
@@ -1256,7 +1276,8 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
     planCases: job.planCases,
     start: (db, options) => startJob(db, job, options),
     idleClaim: async (db, now) =>
-      (await claimDueWork(db, job, { limit: job.concurrency, now }, "scheduled", 1)).worked,
+      (await claimDueWork(db, job, { limit: job.concurrency, now }, "scheduled", undefined, 1))
+        .worked,
     batch: async (db, options) => {
       const { items } = await runWithTickWatchdog(
         { name: `due-work claim ${job.name}`, deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
@@ -1264,8 +1285,9 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
           claimDueWork(
             db,
             job,
-            { limit: options.limit ?? job.concurrency, now: options.now, signal },
+            { limit: options.limit ?? job.concurrency, now: options.now },
             "batch",
+            signal,
           ),
       );
       const errors: Error[] = [];
@@ -1390,8 +1412,9 @@ function startJob<T>(
         const { items, worked, nextDueInMs } = await claimDueWork(
           db,
           job,
-          { limit, now: options.now?.(), signal },
+          { limit, now: options.now?.() },
           trigger,
+          signal,
           idleStreak,
           previousEmpty,
         );

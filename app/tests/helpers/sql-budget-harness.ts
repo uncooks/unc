@@ -627,8 +627,6 @@ export interface McpToolResponse {
 }
 
 export interface SqlBudgetHarnessOptions {
-  /** Freeze the verified repository owner on the live task and its agents. */
-  verifiedGit?: boolean;
   label: string;
   /** Report line prefix (`<prefix> {row}`). */
   reportPrefix: string;
@@ -2460,7 +2458,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       ...(opts.liveWorker ? [must(scaffold.worker, "worker").id] : []),
       ...extra,
     ];
-    if (opts.verifiedGit ?? options.verifiedGit) {
+    if (opts.verifiedGit) {
       await seedVerifiedGitAgents(db, scaffold, live, FIXTURE_GIT_ROUTE);
     }
     for (const id of live) {

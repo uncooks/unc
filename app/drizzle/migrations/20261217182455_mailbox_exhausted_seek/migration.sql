@@ -1,0 +1,2 @@
+DROP INDEX "task_input_mailbox_exhausted_idx";--> statement-breakpoint
+CREATE INDEX "task_input_mailbox_exhausted_idx" ON "task_input_mailbox" ("sequence","id") WHERE "drained_at" IS NULL AND "retry_gave_up_at" IS NOT NULL;

@@ -81,23 +81,32 @@ export function forgeRoutingConversation(inbox: InboxOccurrence, authority: Forg
 }
 
 /** Root prefix for staged attempts. No I/O while normal work owner locks are held. */
-export async function lockRemoteRouting(tx: Tx, inbox: InboxOccurrence) {
+export async function lockRemoteRouting(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  options: { nonWaiting?: true } = {},
+) {
   const evidence = remoteRoutingEvidence(inbox);
-  if (!evidence) return;
+  if (!evidence) return true;
   const { authority, routing } = evidence;
   if (authority.accountId !== inbox.accountId || authority.provider !== inbox.provider)
     throw new RoutingRefusal("destination_access_revoked");
   const accounts = lockedAccounts.get(tx) ?? new Set<string>();
   if (!accounts.has(authority.accountId)) {
-    await lockRemoteCoverage(tx, authority.accountId);
+    await lockRemoteCoverage(tx, authority.accountId, options);
     accounts.add(authority.accountId);
     lockedAccounts.set(tx, accounts);
   }
-  await lockForgeCanonicalRouting(tx, authority, {
-    conversationKey: forgeRoutingConversation(inbox, authority),
-    subjectKey: inbox.subjectKey,
-    semanticId: routing.semanticId,
-  });
+  return lockForgeCanonicalRouting(
+    tx,
+    authority,
+    {
+      conversationKey: forgeRoutingConversation(inbox, authority),
+      subjectKey: inbox.subjectKey,
+      semanticId: routing.semanticId,
+    },
+    options,
+  );
 }
 
 /** The selected owner/create destination is distinct from the original sender authority. */
@@ -209,6 +218,7 @@ export async function checkFrozenForgeCandidateRoute(
   const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
   if (
     !subscription.enabled ||
+    (evidence.routing.tagProof !== undefined && loop.currentRevisionId !== candidate.revisionId) ||
     !loop.enabled ||
     loop.deletedAt ||
     loop.id !== candidate.loopId ||
@@ -407,7 +417,10 @@ export async function prepareForgeRoutingWinner(
     if (!matches) throw new RoutingRefusal("forge_occurrence_conflict");
     throw new ForgeSemanticDuplicate();
   }
-  if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  if (
+    !evidence.routing.tagProof &&
+    (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  )
     throw new ForgeSemanticDuplicate();
   const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
   winners.set(delivery.id, {

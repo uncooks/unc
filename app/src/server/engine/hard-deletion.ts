@@ -52,7 +52,6 @@ import {
 import {
   deleteProjectRoutingLoops,
   preDeleteProjectRoutingData,
-  preserveTaskDecisionSurvivors,
   lockFailureOwnerDeliveryDependents,
 } from "@/server/integrations/routing/project-deletion";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
@@ -814,7 +813,6 @@ export async function settleExactTaskDeletion(
   await lockFailureOwnerDeliveryDependents(tx, taskIds);
   const settled = await settleTaskHandoffDeletion(tx, taskIds);
   if (settled.status === "deferred") return settled;
-  await preserveTaskDecisionSurvivors(tx, taskIds);
   if (settled.hasSurvivingReviewActors) await detachDeletedResultReviewActors(tx, { taskIds });
   return { status: "ready" };
 }
