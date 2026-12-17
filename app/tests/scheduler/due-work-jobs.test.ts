@@ -66,6 +66,7 @@ import {
   recordExternalFailure,
 } from "@/server/external-failure";
 import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/unblock-sweep";
+import { claimWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { GitProviderError } from "@/server/git/errors";
 import {
   forgeDueAdmission,
@@ -2439,20 +2440,27 @@ describe("repository reach claim gates", () => {
       });
       const table =
         family === "installation" ? "github_app_installation_reconciles" : "webhook_deliveries";
-      const id = family === "installation" ? installationId : ulid();
-      if (family === "installation")
+      let id = installationId;
+      if (family === "installation") {
         await db.insert(githubAppInstallationReconciles).values({ installationId, dueAt: now });
-      else
-        await db.insert(webhookDeliveries).values({
-          id,
+      } else {
+        const claim = await claimWebhookDelivery(db, {
           scope: "installation",
           installationId,
+          projectId: null,
           deliveryId: ulid(),
           bodySha256: "a".repeat(64),
           event: "push",
-          status: "failed",
-          nextAttemptAt: now,
+          action: null,
         });
+        if (claim.kind !== "claimed") throw new Error("Missing installation receipt");
+        expect(claim.binding).toMatchObject({ accountId: f.accountId, integrationId });
+        id = claim.receiptId;
+        await db
+          .update(webhookDeliveries)
+          .set({ status: "failed", claimToken: null, leaseUntil: null, nextAttemptAt: now })
+          .where(eq(webhookDeliveries.id, id));
+      }
       if (tombstone) {
         const admission = must(await forgeDueAdmission(db, table, id, now), "installation key");
         await db.insert(externalFailureCauses).values({
@@ -2471,7 +2479,7 @@ describe("repository reach claim gates", () => {
           table,
           id,
           async () => {
-            await forgeDueCall(() => Promise.resolve(true));
+            expect(await forgeDueCall(() => Promise.resolve(true))).toBe(true);
             expect(counter.counts()).toMatchObject({
               statements: 1,
               reads: 1,
@@ -2480,12 +2488,14 @@ describe("repository reach claim gates", () => {
               transactions: 0,
             });
             const operation = family === "installation" ? "listRepositories" : "redeliver";
-            await forgeDueCall(
-              () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
-              undefined,
-              undefined,
-              operation,
-            );
+            expect(
+              await forgeDueCall(
+                () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
+                undefined,
+                undefined,
+                operation,
+              ),
+            ).toBe(true);
             return { next: null };
           },
           now,
