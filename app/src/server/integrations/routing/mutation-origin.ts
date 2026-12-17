@@ -1,6 +1,6 @@
 import { forgeFrozenAuthoritySchema, type ForgeRemoteAuthority } from "../forge/contracts";
 import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
-import { checkFrozenForgeDestination } from "../forge/remote-routing";
+import { checkFrozenForgeDestination, frozenForgeDestination } from "../forge/remote-routing";
 import {
   readForgeRoutingSubject,
   sameForgeRoutingRepository,
@@ -165,4 +165,50 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   const selected = admittedOriginal?.destination ?? admittedOriginal?.selected;
   if (selected) return selected;
   return scalarStagingProject(subject);
+}
+
+/** Signed retraction conveys no permission to create or deliver input. */
+export async function heldRetraction(
+  tx: Tx,
+  item: NormalizedOccurrence,
+  source: ForgeRemoteAuthority,
+) {
+  if (
+    source.provider !== "github" ||
+    !item.isDelete ||
+    !item.subjectKey ||
+    item.eventClass !== "input_mutation"
+  )
+    return null;
+  const found = await readForgeRoutingSubject(tx, source, item.subjectKey);
+  if (
+    !found ||
+    !("subject" in found) ||
+    found.legacy ||
+    found.subject.handoff !== "awaiting_identity" ||
+    !found.subject.canonicalDeliveryId
+  )
+    return null;
+  const [row] = await tx
+    .select({ d: integrationInboxDeliveries, i: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(eq(integrationInboxDeliveries.id, found.subject.canonicalDeliveryId));
+  if (!row) return null;
+  const { d, i } = row;
+  const e = forgeRoutingEvidenceSchema.safeParse(i.accessTarget.frozen).data;
+  if (
+    !e ||
+    !sameForgeRoutingRepository(e.authority, source) ||
+    i.connectionKey !== item.connectionKey ||
+    i.actor.providerUserId !== item.envelope.actor.providerUserId ||
+    i.conversationKey !== item.conversationKey ||
+    !d.receiptId ||
+    !d.destinationProjectId ||
+    !d.identityKey?.startsWith("forge-hold:") ||
+    d.status === "settled"
+  )
+    return null;
+  const target = frozenForgeDestination(e, d.destinationProjectId);
+  return target ? { target, retraction: { deliveryId: d.id, receiptId: d.receiptId } } : null;
 }

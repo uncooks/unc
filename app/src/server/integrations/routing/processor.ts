@@ -1,3 +1,4 @@
+import { checkHeldWriter, prepareHeldPrivacy, isHeldRoute } from "../forge/held-route";
 import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
 import {
   checkFrozenForgeCandidateRoute,
@@ -57,7 +58,7 @@ import {
   publishHumanTextAttachments,
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
-import { routeIdentityHold } from "./identity-holds";
+import { routeIdentityHold, expireStagedIdentities } from "./identity-holds";
 import {
   effectiveInbox,
   loadEffectiveInbox,
@@ -150,6 +151,7 @@ import {
 } from "./delivery-lane";
 
 export interface RoutingPlan {
+  heldClaim?: import("./owner-delivery").OwnerRoutingProfile["claim"];
   previousChannelContext?: import("@/server/db/json-types").PreviousChannelContext;
   decision:
     | "created"
@@ -173,6 +175,7 @@ export interface RoutingPlan {
   renderedIntent: RenderedIntent | null;
 }
 export interface RoutingStageContext {
+  heldPrivacy?: { key: string; token: string | null; checkedAt: number };
   inbox: InboxOccurrence;
   delivery: InboxDelivery;
   witness: JsonValue | null;
@@ -298,6 +301,7 @@ export async function lockRoutingApplicationAuthority(
       (plan.decision === "created" && remote.routing.createProjectId !== plan.candidate.projectId))
   )
     throw new RoutingRefusal("destination_access_revoked");
+  if (remote && plan.decision === "created") await checkHeldWriter(tx, context, plan);
   if (remote && plan.decision === "created") await checkForgeCreateOwner(tx, inbox);
   await prepareForgeRoutingWinner(tx, inbox, delivery);
   delivery.destinationProjectId = plan.candidate.projectId;
@@ -461,6 +465,7 @@ function resetClaimFilterMismatch(context: RoutingStageContext): void {
 }
 
 async function routeLateForgeOwner(db: AppDb, context: RoutingStageContext, taskId: string) {
+  if (isHeldRoute(context.delivery)) throw new RoutingRefusal("owner_changed");
   if (context.lateForgeOwnerTaskId && context.lateForgeOwnerTaskId !== taskId)
     throw new RoutingRefusal("owner_changed");
   context.lateForgeOwnerTaskId = taskId;
@@ -857,6 +862,7 @@ async function processClaimedIntegrationDeliveryInternal(
         );
         if (await settleUnavailable(context.inbox, true)) return;
         context.witness = await prepareRoutingWitness(db, context.inbox);
+        await prepareHeldPrivacy(db, context);
         const provider = getIntegrationProvider(inbox.provider);
         context.senderResolution =
           context.inbox.eventClass === "capability_press"
@@ -1276,6 +1282,7 @@ function createRoutingDeliveryJob(
     drainBacklog: true,
     claim: (owner, { limit, now }) =>
       routingWorkerBoundary(async () => {
+        if (lane === "staged-forge") await expireStagedIdentities(db, limit);
         const claimed = await claimDueRows(owner, claim, { limit, now });
         // After the claim: its expired-lease completion can exhaust the retry budget.
         await sweep(owner);

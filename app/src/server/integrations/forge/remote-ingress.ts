@@ -27,7 +27,7 @@ import {
   forgeRoutingAttemptId,
   readForgeRepositoryDefaultProject,
 } from "../routing/admission";
-import { readForgeMutationOrigin } from "../routing/mutation-origin";
+import { readForgeMutationOrigin, heldRetraction } from "../routing/mutation-origin";
 import type { NormalizedOccurrence } from "../routing/registry";
 import {
   forgeConnectionKey,
@@ -269,6 +269,19 @@ async function freezeRouting(
       subjectKey: occurrence.subjectKey,
       semanticId,
     });
+  const deletion = await heldRetraction(tx, occurrence, source);
+  if (deletion)
+    return {
+      semanticId,
+      designation: null,
+      owner: null,
+      ownerRefusal: null,
+      projectRefusal: null,
+      createProjectId: deletion.target.anchor.projectId,
+      destinations: [deletion.target],
+      candidates: [],
+      retraction: deletion.retraction,
+    };
   const conversationOwner = await readForgeCanonicalOwner(tx, source, occurrence);
   const requiresHead =
     payload.kind === "push" ||

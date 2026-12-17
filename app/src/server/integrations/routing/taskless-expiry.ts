@@ -1,3 +1,5 @@
+import { replayable } from "../forge/prompt-expiry";
+import { z } from "zod";
 import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import {
   accounts,
@@ -76,7 +78,8 @@ function inboxUnleased(now: SQL) {
         SELECT 1 FROM integration_outbox o
         WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
           AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}
-            OR o.provider_dispatch_lease_until >= ${now})
+            OR o.provider_dispatch_lease_until >= ${now}
+            OR (o.destination#>'{coordinates,prompt}' is not null and o.status not in ('sent','superseded')))
         OFFSET 0
       ))
     OFFSET 0
@@ -371,7 +374,36 @@ async function expireSubject(
       .from(accounts)
       .where(eq(accounts.id, accountId))
       .for("share", { skipLocked: true });
-    if (!account) return false;
+    if (!account || !(await guards.lock())) return false;
+    const [, provider, , subject] = candidate.keys;
+    const [row] = await tx
+      .select()
+      .from(integrationSubjects)
+      .where(
+        and(
+          eq(integrationSubjects.accountId, accountId),
+          eq(integrationSubjects.provider, provider ?? ""),
+          eq(integrationSubjects.connectionKey, connectionKey),
+          eq(integrationSubjects.subjectKey, subject ?? ""),
+        ),
+      );
+    const proof = z
+      .object({ semanticId: z.string(), semanticHash: z.string(), sender: z.string() })
+      .safeParse(row?.winningContent?.retractedOriginal).data;
+    if (
+      row?.tombstone &&
+      proof &&
+      (await replayable(
+        tx,
+        accountId,
+        sql`
+     frozen#>>'{authority,provider}'=${provider} and frozen#>>'{authority,repository,id}'=(${connectionKey.slice(FORGE_ROUTING_REPOSITORY_PREFIX.length)}::jsonb->>3)
+     and occurrence->>'subjectKey'=${subject} and occurrence#>>'{envelope,actor,providerUserId}'=${proof.sender}
+     and occurrence#>>'{routing,semanticId}'=${proof.semanticId} and occurrence#>>'{routing,semanticHash}'=${proof.semanticHash}
+    `,
+      ))
+    )
+      return false;
   }
   return (await guards.lock()) && guards.delete();
 }

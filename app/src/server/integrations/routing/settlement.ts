@@ -1,3 +1,4 @@
+import { finishHeldWriter } from "../forge/held-route";
 import { retireParkedInput } from "./owed-input";
 import { commitForgeRoutingWinner } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -131,6 +132,8 @@ export async function settleRoutingDelivery(
       .set({ decision, reason, taskId: taskId ?? null, updatedAt: dbNow() })
       .where(eq(integrationReceipts.id, delivery.receiptId));
   await notifyDecisionMutation(tx, { ...delivery, ...extra });
+  if (taskId && (decision === "created" || decision === "followup"))
+    await finishHeldWriter(tx, delivery);
 }
 
 const settlementColumns = {

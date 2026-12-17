@@ -407,6 +407,7 @@ export function* followUpCandidatesBeforeCreate(delivery: InboxDelivery, plan?: 
 }
 
 interface PreviewSubject {
+  pendingForgeHuman?: boolean;
   ownerSkip?: string;
   undisclosedTask?: boolean;
   tombstone: boolean;
@@ -420,7 +421,7 @@ interface PreviewSubject {
 class IneligibleStagedPreview extends Error {}
 
 async function readStagedAccess(tx: Tx, subject: PreviewSubject, projectId: string) {
-  if (!subject.staged) return;
+  if (!subject.staged || subject.pendingForgeHuman) return;
   if (
     subject.stagingAuthority !== undefined &&
     !(await checkStagedMutationAuthority(
@@ -449,7 +450,7 @@ async function readStagedPrincipal(
   machineUserId: string,
   ownerIds: readonly (string | null | undefined)[] = [undefined],
 ) {
-  if (!subject.staged) return;
+  if (!subject.staged || subject.pendingForgeHuman) return;
   for (const ownerUserId of ownerIds) {
     const actor = await readActorEligibility(
       tx,
@@ -633,6 +634,7 @@ async function evaluateOwnerDecision(
   const base: RoutingPlan = {
     ...emptyPlan("followup", null),
     targetTaskId: profile.task.id,
+    ...(subject.pendingForgeHuman ? { heldClaim: profile.claim } : {}),
     revision: profile.revision,
     candidate: profile.candidate ?? null,
     runAsUserId: ownerMachineUserId(inbox, profile),
@@ -696,12 +698,24 @@ async function evaluateOwnerDecision(
     const stagedSource = await readSourceEligibility(tx, subject.staged, profile);
     if ("refused" in stagedSource) throw new IneligibleStagedPreview();
   }
-  const principal = await readActorEligibility(
-    tx,
-    inbox,
-    profile.task.projectId,
-    ownerMachineUserId(inbox, profile),
-  );
+  if (
+    subject.pendingForgeHuman &&
+    profile.revision.runAsUserId &&
+    !(await readUserEligibility(tx, {
+      accountId: inbox.accountId,
+      projectId: profile.task.projectId,
+      userId: profile.revision.runAsUserId,
+    }))
+  )
+    return { ...base, decision: "refused", reason: "run_as_ineligible" };
+  const principal: Awaited<ReturnType<typeof readActorEligibility>> = subject.pendingForgeHuman
+    ? { ok: true }
+    : await readActorEligibility(
+        tx,
+        inbox,
+        profile.task.projectId,
+        ownerMachineUserId(inbox, profile),
+      );
   const contextChannel = await readChannelContextSource(
     tx,
     profile.task.id,
@@ -846,7 +860,7 @@ async function evaluateOwnerDecision(
   }
   // Return an internal target for redaction without reading the transcript
   // or rendering destination-specific content.
-  if (!(await canDisclose())) return base;
+  if (subject.pendingForgeHuman || !(await canDisclose())) return base;
   return {
     ...base,
     runAsUserId: principal.userId ?? ownerMachineUserId(inbox, profile),
@@ -1002,7 +1016,9 @@ async function preflightCreate(
     }))
   )
     return refuse("run_as_ineligible");
-  const principal = await readActorEligibility(tx, inbox, revision.projectId, revision.runAsUserId);
+  const principal: Awaited<ReturnType<typeof readActorEligibility>> = subject.pendingForgeHuman
+    ? { ok: true }
+    : await readActorEligibility(tx, inbox, revision.projectId, revision.runAsUserId);
   if ("refused" in principal) return refuse(principal.refused);
   for (const item of principal.pending ?? []) subject.pending.add(item);
   try {
@@ -1038,6 +1054,7 @@ async function preflightCreate(
     privateRoutingSourceOwners(inbox, channels.destinations),
   );
   if (subject.tombstone) return { ...plan, decision: "ignored", reason: "tombstoned" };
+  if (subject.pendingForgeHuman) return { ...plan, renderedIntent: null };
   if (revision.runtimeRouting === "initiator") {
     const roleConfigs = await resolveWorkflowRoleConfigs(
       tx,
@@ -1189,11 +1206,33 @@ export async function readPreIdentityRoutingDecision(
 }
 
 /** Read-only routing evaluator: no locks, writes, wakes, preparation or provider permission I/O. */
+export async function selectHeldForgeRoute(
+  tx: Tx,
+  delivery: InboxDelivery,
+  inbox: InboxOccurrence,
+) {
+  if (!remoteRoutingEvidence(inbox) || inbox.actor.isBot || inbox.actor.machine)
+    throw new RoutingRefusal("context_only");
+  const plan = await evaluateRoutingDecision(tx, { ...delivery, status: "pending" }, inbox, {
+    beforeIdentity: true,
+    pendingForgeHuman: true,
+  });
+  if (!plan.revision || (plan.decision !== "created" && plan.decision !== "followup"))
+    throw new RoutingRefusal(plan.reason ?? "destination_access_revoked");
+  return {
+    candidate: plan.candidate,
+    revision: plan.revision,
+    taskId: plan.targetTaskId ?? null,
+    claim: plan.heldClaim,
+  };
+}
+
 export async function evaluateRoutingDecision(
   tx: Tx,
   delivery: InboxDelivery,
   original: InboxOccurrence,
   options: {
+    pendingForgeHuman?: boolean;
     beforeIdentity?: boolean;
     viewerUserId?: string;
     senderLinkingUnavailable?: boolean;
@@ -1331,6 +1370,7 @@ export async function evaluateRoutingDecision(
     staged,
     stagingAuthority,
     pending: new Set(),
+    pendingForgeHuman: options.pendingForgeHuman,
     beforeIdentity: options.beforeIdentity,
     viewerUserId: options.viewerUserId,
     senderLinkingUnavailable: unavailable,
@@ -1346,6 +1386,7 @@ export async function evaluateRoutingDecision(
       tombstone: false,
       staged: null,
       pending: new Set(),
+      pendingForgeHuman: options.pendingForgeHuman,
       beforeIdentity: options.beforeIdentity,
       viewerUserId: options.viewerUserId,
       senderLinkingUnavailable: unavailable,

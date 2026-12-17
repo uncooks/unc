@@ -1,3 +1,4 @@
+import { promptCoordinates } from "../forge/prompt";
 import { remoteCoordinates } from "./forge-lane";
 import { checkReplyAdmission } from "../forge/reply-authority";
 import { remoteRoutingEvidence } from "../forge/remote-routing";
@@ -643,7 +644,11 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
         provider: subject.connection.provider,
         kind: "connection_user",
         connection: subject.connection,
-        coordinates: {},
+        coordinates:
+          holdId &&
+          (subject.connection.provider === "github" || subject.connection.provider === "gitlab")
+            ? ((await promptCoordinates(tx, holdId)) ?? {})
+            : {},
         logicalKey: JSON.stringify(subject.authorization),
       },
       op: input.op,

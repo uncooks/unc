@@ -193,7 +193,9 @@ export function pendingScope(row: Remote) {
     integration_inbox_deliveries as (
       select d.* from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
       where d.account_id=${accountId} and (
-        ${ownedRoute(sql`(i.access_target#>'{frozen,routing}')`)}
+        case when d.identity_key like 'forge-hold:%' and d.destination_project_id is not null then
+          d.destination_project_id=${projectId} and exists(select from ${array(sql`i.access_target#>'{frozen,routing,destinations}'`)} as destination where destination->'anchor' @> ${ref}::jsonb)
+        else ${ownedRoute(sql`(i.access_target#>'{frozen,routing}')`)} end
         or i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb
         or i.access_target#>'{frozen,anchor}' @> ${ref}::jsonb
         or ${pin(sql`d.task_id`)}
@@ -222,6 +224,7 @@ export function pendingScope(row: Remote) {
     forge_identity_prompts as (
       select * from forge_identity_prompts where account_id=${accountId}
         and host=${host} and repo_id=${forgeRepoId}
+        and (coordinates->'prompt' is null or coordinates#>'{authority,anchor}' @> ${ref}::jsonb or coordinates#>'{sourceAuthority,anchor}' @> ${ref}::jsonb)
     ),
     forge_tag_confirmations as (
       select * from forge_tag_confirmations where account_id=${accountId} and provider=${gitProvider}

@@ -1,3 +1,5 @@
+import { bindHeldRoute, isHeldRoute } from "../forge/held-route";
+import { RoutingRefusal } from "./settlement-errors";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
 import { isAddressed } from "./address";
@@ -319,7 +321,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
   const provider = getIntegrationProvider(inbox.provider);
   const staged = isStagedForgeDelivery(inbox);
   if (staged && delivery.status === "awaiting_identity") {
-    // The staged scan owns identity polling, with no prompt, shared cohort or scalar wake.
+    // A staged hold is per occurrence; scalar cohorts never acquire its delivery.
     await db.transaction(async (tx) => {
       await lockRemoteRouting(tx, inbox);
       const live = await lockRoutingDelivery(tx, delivery);
@@ -332,8 +334,10 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         await settleIdentityHeldDelivery(tx, live, "identity_required_unaddressed");
         return;
       }
-      const sender = inbox.actor.uncUserId ?? (await provider.resolveSender?.(tx, inbox));
-      if (sender && typeof sender === "object") {
+      if (!isHeldRoute(live) || (await readSenderLinkingUnavailable(tx, inbox)))
+        throw new RoutingRefusal("destination_access_revoked");
+      const binding = await bindHeldRoute(tx, inbox, live);
+      if (!binding.linkedKey) {
         await tx
           .update(integrationInboxDeliveries)
           .set({
@@ -348,6 +352,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         .update(integrationInboxDeliveries)
         .set({
           status: "pending",
+          identityKey: binding.linkedKey,
           identityHoldActive: false,
           decision: null,
           reason: null,
@@ -360,7 +365,13 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
           .set({ decision: null, reason: null, updatedAt: dbNow() })
           .where(eq(integrationReceipts.id, live.receiptId));
     });
+    await enqueueIdentityPrompt(db, delivery.id);
     return true;
+  }
+  if (staged && isHeldRoute(delivery)) {
+    if (typeof context.senderResolution !== "string" || context.senderLinkingUnavailable)
+      throw new RoutingRefusal("context_only");
+    return false;
   }
   if (delivery.status === "awaiting_identity" && !isAddressed(inbox)) {
     await db.transaction(async (tx) => {
@@ -441,16 +452,14 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
       observedRoot?.identityGeneration ??
       Math.max(0, ...observed.map((row) => row.identityGeneration)) + 1;
     // Provider installation/claim authority precedes the group and delivery locks.
-    const armed = staged
-      ? undefined
-      : await provider.armIdentityPending?.(tx, {
-          inbox,
-          delivery,
-          holdId: observedRoot?.id ?? delivery.id,
-          generation: observedGeneration,
-          expiresAt: observedRoot?.identityExpiresAt ?? defaultExpiry,
-          witness: context.witness,
-        });
+    const armed = await provider.armIdentityPending?.(tx, {
+      inbox,
+      delivery,
+      holdId: observedRoot?.id ?? delivery.id,
+      generation: observedGeneration,
+      expiresAt: observedRoot?.identityExpiresAt ?? defaultExpiry,
+      witness: context.witness,
+    });
     const members = await lockIdentityHoldGroup(tx, key);
     const live = await lockRoutingDelivery(tx, delivery);
     const sender = inbox.actor.uncUserId ?? (await provider.resolveSender?.(tx, inbox));
@@ -476,6 +485,13 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
       new Date(
         Math.min(defaultExpiry.getTime(), armed?.expiresAt?.getTime() ?? defaultExpiry.getTime()),
       );
+    const binding = staged
+      ? await bindHeldRoute(tx, inbox, {
+          ...live,
+          identityGeneration: generation,
+          identityExpiresAt: expiresAt,
+        })
+      : null;
     if (inbox.subjectKey) {
       await lockIntegrationSubject(tx, {
         ...inbox,
@@ -522,7 +538,8 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         status: "awaiting_identity",
         identityHoldActive: true,
         decision: "awaiting_identity",
-        identityKey: key,
+        ...binding?.fields,
+        identityKey: binding?.key ?? key,
         identityGroupId: root?.id ?? null,
         identityGeneration: generation,
         identityExpiresAt: expiresAt,
@@ -536,8 +553,8 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         .where(eq(integrationReceipts.id, live.receiptId));
     return root?.id ?? live.id;
   });
-  if (staged) return holdId !== null;
   if (holdId) await enqueueIdentityPrompt(db, holdId);
+  if (staged) return holdId !== null;
   // A mapping committed before the hold, even if its wake observed no demand.
   await resumeIdentityHolds(db, inbox, inbox.actor.providerUserId);
   const [live] = await db
@@ -546,3 +563,25 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
     .where(eq(integrationInboxDeliveries.id, delivery.id));
   return live?.status === "awaiting_identity" || live?.status === "settled";
 };
+
+export async function expireStagedIdentities(db: AppDb, limit: number) {
+  const d = integrationInboxDeliveries;
+  const expired = sql`${d.identityExpiresAt} <= clock_timestamp() and ${d.identityKey} like 'forge-hold:%' and ${d.status} in ('pending','held','awaiting_identity') and ${d.inputRearmedAt} is null and ${d.taskId} is null`;
+  const rows = await db
+    .select()
+    .from(d)
+    .where(and(expired, routingDeliveryLaneSql("staged-forge")))
+    .limit(limit);
+  for (const row of rows)
+    await db.transaction(async (tx) => {
+      const inbox = await loadEffectiveInbox(tx, row);
+      if (!inbox) return;
+      await lockRemoteRouting(tx, inbox);
+      const [live] = await tx
+        .select()
+        .from(d)
+        .where(and(eq(d.id, row.id), expired))
+        .for("update", { skipLocked: true });
+      if (live) await settleIdentityHeldDelivery(tx, live, "identity_expired");
+    });
+}

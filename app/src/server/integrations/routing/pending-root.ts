@@ -1,3 +1,4 @@
+import { claimProof } from "../forge/held-route";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { readRoutingProfile } from "./claim-profile";
@@ -617,7 +618,7 @@ export async function confirmPendingRoot(
         holdUntil: null,
         dueAt: dbNow(),
         retryNotBefore: null,
-        routingTrace: sql`${integrationInboxDeliveries.routingTrace} || ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify(conversationKey) }])}::jsonb`,
+        routingTrace: sql`${integrationInboxDeliveries.routingTrace} || case when ${routingDeliveryLaneSql("staged-forge")} then ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify({ ...conversationKey, claim: claimProof({ ...claim, keyScope: conversationKey.scope, key: conversationKey.key, acceptance: { ...claim.acceptance, pendingRootMarker: marker } }) }) }])}::jsonb else ${JSON.stringify([{ step: "pending_root_confirmed", reason: JSON.stringify(conversationKey) }])}::jsonb end`,
       })
       .where(
         and(

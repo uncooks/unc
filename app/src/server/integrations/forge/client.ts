@@ -3,6 +3,9 @@ import type { CollaboratorPermission, MemberAccessLevel } from "@/server/git/pro
 import type { ForgeRoutingAuthority, ForgeRuntimeOperations } from "./contracts";
 
 export interface ForgeRoutingClient {
+  getCommentTarget?(
+    input: ForgeRuntimeOperations["getCommentTarget"]["input"],
+  ): Promise<ForgeRuntimeOperations["getCommentTarget"]["result"]>;
   getPullRequestTarget(
     input: ForgeRuntimeOperations["getPullRequestTarget"]["input"],
   ): Promise<ForgeRuntimeOperations["getPullRequestTarget"]["result"]>;

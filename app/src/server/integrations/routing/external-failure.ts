@@ -552,6 +552,11 @@ export function inboundForgeClient(
   let resolved: Promise<ForgeRoutingClient> | undefined;
   const get = () => (resolved ??= factory(db, frozen, options));
   const client: ForgeRoutingClient = {
+    getCommentTarget: async (input) => {
+      const client = await get();
+      if (!client.getCommentTarget) throw new RoutingRefusal("destination_access_revoked");
+      return client.getCommentTarget(input);
+    },
     getPullRequestTarget: async (input) => (await get()).getPullRequestTarget(input),
     listOpenPullRequestsByHead: async (input) => (await get()).listOpenPullRequestsByHead(input),
     resolveTagCommit: async (input) => (await get()).resolveTagCommit(input),

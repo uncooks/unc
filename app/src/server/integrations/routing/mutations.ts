@@ -1,3 +1,5 @@
+import { integrationInbox as copyInbox } from "@/server/db/schema";
+import { isHeldRoute } from "../forge/held-route";
 import { isDeepStrictEqual } from "node:util";
 import { forgeConnectionKey } from "../forge/contracts";
 import {
@@ -443,6 +445,18 @@ function provisionalForgeSubject(inbox: InboxOccurrence, subject: Subject) {
   );
 }
 
+function semanticOriginal(i: InboxOccurrence) {
+  const e = remoteRoutingEvidence(i);
+  if (!e?.routing.semanticHash) return null;
+  return {
+    repository: routingSubjectNamespace(i),
+    sender: i.actor.providerUserId,
+    subject: i.subjectKey,
+    semanticId: e.routing.semanticId,
+    semanticHash: e.routing.semanticHash,
+  };
+}
+
 /** Local original/subject arbitration shared by preview and the locked writer. */
 export async function readOriginalSubjectProjection(
   tx: Tx,
@@ -468,6 +482,12 @@ export async function readOriginalSubjectProjection(
   let discardedStaged = false;
   let slot = { ...subject, reopenAuthority: subject.reopenAuthority && original.reopenAuthority };
   if (provisional) {
+    if (
+      subject.tombstone &&
+      subject.winningContent?.retractedOriginal &&
+      isDeepStrictEqual(subject.winningContent.retractedOriginal, semanticOriginal(original))
+    )
+      return { slot, inbox: original, staged: null, discardedStaged: false, alreadyRouted: false };
     const candidates = provisionalMutations(subject);
     const destination = candidates.length
       ? await readOriginalForgeDestination(tx, original, projectId)
@@ -908,7 +928,10 @@ export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStage
   if (!context.inbox.isDelete || context.inbox.eventClass !== "input_mutation") return false;
   if (!context.inbox.subjectKey || context.inbox.subjectRevision === null)
     throw new RoutingRefusal("invalid_subject");
-  return routeIdentityHeldMutation(db, context);
+  const handled = await routeIdentityHeldMutation(db, context);
+  if (!handled && remoteRoutingEvidence(context.inbox)?.routing.retraction)
+    throw new RoutingRefusal("subject_changed");
+  return handled;
 }
 async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext) {
   const { inbox, delivery } = context;
@@ -926,6 +949,7 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
       const selected = originalSnapshot.destinationProjectId ?? originalSnapshot.createProjectId;
       if (remoteRoutingEvidence(inbox) && selected !== delivery.createProjectId) return false;
       await db.transaction(async (tx) => {
+        await lockRemoteRouting(tx, inbox);
         await prepareForgeRoutingWinner(tx, inbox, delivery);
         const staging = inbox.isDelete
           ? undefined
@@ -940,7 +964,18 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         const original = group.find((row) => row.id === originalId);
         const retired =
           original?.status === "settled" && original.reason === "deleted_before_identity";
-        if (!original || (original.status !== "awaiting_identity" && !retired))
+        const retained = remoteRoutingEvidence(inbox)?.routing.retraction;
+        if (
+          retained &&
+          (retained.deliveryId !== originalId || retained.receiptId !== original?.receiptId)
+        )
+          throw new RoutingRefusal("subject_changed");
+        if (
+          !original ||
+          (original.status !== "awaiting_identity" &&
+            !retired &&
+            !(isHeldRoute(original) && original.status === "pending" && !original.taskId))
+        )
           throw new RoutingRetry("subject_changed");
         const origin = original.destinationProjectId ?? original.createProjectId;
         if (origin && delivery.createProjectId !== origin)
@@ -999,6 +1034,9 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
             winningRevision: inbox.subjectRevision,
             winningContent: {
               ...content(inbox),
+              ...(inbox.isDelete && isHeldRoute(original)
+                ? { retractedOriginal: semanticOriginal(source) }
+                : {}),
               ...(stagingAuthority
                 ? {
                     stagingAuthority,
@@ -1019,8 +1057,34 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
             updatedAt: dbNow(),
           })
           .where(subjectWhere(inbox, slot));
-        if (inbox.isDelete)
+        if (inbox.isDelete) {
           await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
+          const proof = semanticOriginal(source);
+          if (proof && isHeldRoute(original)) {
+            const copies = await tx
+              .select({ d: integrationInboxDeliveries, i: copyInbox })
+              .from(copyInbox)
+              .innerJoin(
+                integrationInboxDeliveries,
+                eq(copyInbox.id, integrationInboxDeliveries.inboxId),
+              )
+              .where(
+                and(
+                  eq(copyInbox.accountId, source.accountId),
+                  eq(copyInbox.provider, source.provider),
+                  eq(copyInbox.subjectKey, inbox.subjectKey ?? ""),
+                  eq(copyInbox.eventClass, source.eventClass),
+                  isNull(integrationInboxDeliveries.taskId),
+                  isNull(integrationInboxDeliveries.settledAt),
+                ),
+              )
+              .orderBy(asc(integrationInboxDeliveries.id))
+              .for("update", { of: integrationInboxDeliveries });
+            for (const { d, i } of copies)
+              if (isDeepStrictEqual(proof, semanticOriginal(i)))
+                await settleIdentityHeldDelivery(tx, d, "deleted_before_identity");
+          }
+        }
         await settleRoutingDelivery(
           tx,
           live,

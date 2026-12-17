@@ -1,3 +1,5 @@
+import { authorizePrompt } from "./prompt";
+import { stagedPrompt } from "../outbound/forge-lane";
 import { verifiedReply, lockReplyAttachments } from "./reply-authority";
 import {
   checkFrozenForgeDestination,
@@ -510,6 +512,12 @@ async function authorizeForgeSend(
       hold.inbox.accessTarget.kind !== forgeAuthorityKind(provider)
     )
       return { refused: "destination_unauthorized" };
+    if (stagedPrompt(op)) {
+      const coordinates = await authorizePrompt(tx, op, input.purpose === "reconcile");
+      if (!coordinates || !verifyForgeSendEvidence(input, coordinates, evidence))
+        return { refused: "destination_unauthorized" };
+      return mintSendAuthorityProof(tx, input);
+    }
     const frozen = forgeFrozenAuthoritySchema.safeParse(hold.inbox.accessTarget.frozen);
     const origin = await resolveForgeIdentityPromptOrigin(tx, input.authorization.identity_hold);
     if (

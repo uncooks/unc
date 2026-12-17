@@ -2168,7 +2168,8 @@ function checkRemoteOperation(
   )
     return;
   else if (
-    (op.type === "getPullRequestTarget" ||
+    (op.type === "getCommentTarget" ||
+      op.type === "getPullRequestTarget" ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
       (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&
@@ -2292,11 +2293,18 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               )
                 throw new CoverageChangedError();
               const { checkReplyFrame } = await import("@/server/integrations/forge/reply-fence");
-              await checkReplyFrame(tx, anchor, op, lease.owner.id, lease.owner.claimToken);
+              await checkReplyFrame(
+                tx,
+                anchor,
+                op,
+                lease.owner.id,
+                lease.owner.claimToken,
+                lease.projectId === null,
+              );
               await assertNormalProviderDispatch(tx, anchor.accountId, anchor.projectId);
               const attempt = await assertProviderDispatchLease(tx, lease, {
                 accountId: anchor.accountId,
-                projectId: anchor.projectId,
+                projectId: lease.projectId === null ? undefined : anchor.projectId,
               });
               if (attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
                 throw new ProviderDispatchLeaseExpired();
