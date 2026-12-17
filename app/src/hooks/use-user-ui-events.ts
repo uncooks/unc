@@ -20,6 +20,7 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { cancelAllHistoricalBranchOpens } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
   readyStateOf,
@@ -98,6 +99,8 @@ export function useUserUiEvents(
     let active = true;
     const sync = registerSyncSource("user");
     const report = (state: RealtimeConnectionState) => {
+      // A lost or replaced socket can miss repository and access changes.
+      if (state === "reconnecting") cancelAllHistoricalBranchOpens();
       setConnectionState(state);
       sync.report(state);
     };
@@ -186,6 +189,9 @@ export function useUserUiEvents(
         // fresh state so e.g. a pending ask_user question surfaces without a
         // manual page reload.
         if (!isInitial) {
+          // Also revoke clicks started during the gap, before a hidden tab
+          // can defer catch-up or a visible one starts refreshing its reads.
+          cancelAllHistoricalBranchOpens();
           resync();
         }
         report(recoveryController.hasPending() ? "recovering" : "open");

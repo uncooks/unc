@@ -22,6 +22,7 @@ import {
   setDefaultRemote,
 } from "@/lib/project-remote-writes";
 import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
@@ -1017,6 +1018,52 @@ describe("connection edge during visibility catch-up", () => {
     await settle();
     expect(f.queryClient.getQueryData(key)).toEqual({ viewVersion: 4 });
   });
+
+  it.each(["projectChanged", "disconnect", "forced reconnect", "reconnect", "hidden reconnect"])(
+    "discards a successful commit reply across %s before the artifact read settles",
+    async (source) => {
+      const f = providerHarness();
+      const socket = must(mocks.options, "user socket");
+      if (source !== "hidden reconnect") f.visible();
+      await settle();
+      const slice = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
+      const sha = "a".repeat(40);
+      const reply = Promise.withResolvers<string>();
+      const navigate = vi.fn();
+      const tab = {
+        opener: null,
+        closed: false,
+        document: { URL: "about:blank" } as Document,
+        close() {
+          this.closed = true;
+        },
+      };
+      const open = startHistoricalBranchOpen(
+        { ...scope, artifactId: "commit", remoteId: "a", sha },
+        scope.projectId,
+        { reserve: () => tab, resolve: () => reply.promise, isCurrent: () => true, navigate },
+      );
+      try {
+        if (source === "projectChanged")
+          f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+        else if (source === "disconnect") socket.onDisconnect(1006);
+        else if (source === "forced reconnect") socket.onConnecting?.(false);
+        else socket.onOpen?.(false);
+        const closedImmediately = tab.closed;
+        reply.resolve("https://github.com/acme/api/commit/" + sha);
+        await expect(open.outcome).resolves.toBe("stale");
+        expect(closedImmediately).toBe(true);
+        expect(navigate).not.toHaveBeenCalled();
+        if (source === "projectChanged" || source === "reconnect")
+          expect(slice.read).toHaveBeenCalledOnce();
+        else expect(slice.read).not.toHaveBeenCalled();
+      } finally {
+        open.cancel();
+        slice.release();
+        await settle();
+      }
+    },
+  );
 
   it.each(["projectChanged", "reconnect"])(
     "prevents a remounted drawer from joining a warm artifact read from before retirement on %s",
