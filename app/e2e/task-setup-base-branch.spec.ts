@@ -18,7 +18,15 @@ import { sealForAccount } from "./helpers/sealed-secrets";
  * and the ABSENCE of a "Saved" toast (an idle-timer auto-save is silent, like
  * every other auto-persisting control on this page).
  */
-import { test, expect, type Locator, type Page, type Route, type TestInfo } from "@playwright/test";
+import {
+  test,
+  expect,
+  type Locator,
+  type Page,
+  type Request,
+  type Route,
+  type TestInfo,
+} from "@playwright/test";
 import superjson from "superjson";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { cssColorAlpha } from "@/lib/popup-cover";
@@ -29,7 +37,15 @@ import { gotoResolved } from "./helpers/nav";
 import { holdCacheNetwork } from "./helpers/cache-first";
 import { readTaskSliceRows, readCheckpointRows } from "./helpers/client-db";
 import { gateCommandProcedure } from "./helpers/command-outbox";
-import { connectFakeRuntime } from "./helpers/fake-runtime";
+import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
+import { branchPolicyProvider } from "./helpers/branch-policy-runtime";
+import { readGithubMints, registerGithubInstallation } from "./helpers/fake-forge-oauth";
+import type { JsonValue } from "@/lib/json-value";
+import {
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+} from "@/server/runtime/protocol";
 import { expectAttachedSave, expectCutSaveLifecycle, recordFeedback } from "./helpers/popup-save";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { installUserSocketController } from "./helpers/ws-reconnect";
@@ -2749,4 +2765,1031 @@ test.describe("task setup: base branch with several remotes", () => {
       }
     });
   }
+});
+
+/** One tRPC call as the page sent it, decoded. */
+interface SentCall {
+  procedure: string;
+  input: Record<string, JsonValue>;
+}
+
+/** Two frames: effects of the last answer have run, and any call they make is sent. */
+function nextFrame(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        });
+      }),
+  );
+}
+
+/** Refuse the held start and wait until the page has its answer. */
+async function refuseStart(page: Page, gate: { release: (mode: "refuse") => void }) {
+  const answered = page.waitForResponse((response) =>
+    new URL(response.url()).pathname.includes("task.startTask"),
+  );
+  gate.release("refuse");
+  await answered;
+}
+
+/** A superjson-encoded tRPC input, decoded; anything else decodes to nothing. */
+function decodeInput(entry: JsonValue | undefined): Record<string, JsonValue> {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return {};
+  const decoded = superjson.deserialize<JsonValue>({ json: entry.json ?? null });
+  return decoded && typeof decoded === "object" && !Array.isArray(decoded) ? decoded : {};
+}
+
+/** Every tRPC call the page sends from now on, in order, with its decoded input. */
+function recordTrpcCalls(page: Page) {
+  const calls: SentCall[] = [];
+  const onRequest = (request: Request) => {
+    let url: URL;
+    try {
+      url = new URL(request.url());
+    } catch {
+      return;
+    }
+    if (!url.pathname.startsWith("/api/trpc/")) return;
+    const procedures = decodeURIComponent(url.pathname.slice("/api/trpc/".length)).split(",");
+    const raw = request.method() === "POST" ? request.postData() : url.searchParams.get("input");
+    let parsed: JsonValue = {};
+    try {
+      parsed = JSON.parse(raw ?? "{}") as JsonValue;
+    } catch {
+      parsed = {};
+    }
+    const batched = url.searchParams.has("batch");
+    procedures.forEach((procedure, index) => {
+      const entry =
+        batched && parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed[String(index)]
+          : parsed;
+      calls.push({ procedure, input: decodeInput(entry) });
+    });
+  };
+  page.on("request", onRequest);
+  return {
+    calls,
+    of: (procedure: string) => calls.filter((call) => call.procedure === procedure),
+    dispose: () => {
+      page.off("request", onRequest);
+    },
+  };
+}
+
+/**
+ * Holds or fails the page's `task.repositorySetup` reads; every other call in
+ * the same batch reaches the server at its own index.
+ */
+async function controlSetupReads(page: Page) {
+  const state = { gate: Promise.resolve(), refused: false, reads: 0 };
+  await page.route(/\/api\/trpc\//, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+    const index = request.method() === "GET" ? procedures.indexOf("task.repositorySetup") : -1;
+    if (index < 0 || !url.searchParams.has("batch")) return route.fallback();
+    state.reads += 1;
+    await state.gate;
+    if (!state.refused) return route.fallback();
+    const inputs = JSON.parse(url.searchParams.get("input") ?? "{}") as Record<string, JsonValue>;
+    const passed = procedures.flatMap((procedure, i) => (i === index ? [] : [{ procedure, i }]));
+    const entries: BatchEntry[] = [];
+    entries[index] = rpcFailure("task.repositorySetup", "INTERNAL_SERVER_ERROR", "Read failed");
+    try {
+      if (passed.length > 0) {
+        const forward = new URL(url);
+        forward.pathname = `/api/trpc/${passed.map(({ procedure }) => procedure).join(",")}`;
+        forward.searchParams.set(
+          "input",
+          JSON.stringify(
+            Object.fromEntries(passed.map(({ i }, n) => [String(n), inputs[String(i)]])),
+          ),
+        );
+        const body = (await (await route.fetch({ url: forward.href })).json()) as BatchEntry[];
+        passed.forEach(({ i }, n) => {
+          const entry = body[n];
+          if (entry) entries[i] = entry;
+        });
+      }
+      await route.fulfill({
+        status: 207,
+        contentType: "application/json",
+        body: JSON.stringify(entries),
+      });
+    } catch {
+      // A superseded read is cancelled by the page; its request is gone.
+    }
+  });
+  return {
+    reads: () => state.reads,
+    /** Hold every setup read until the returned release is called. */
+    hold() {
+      const gate = Promise.withResolvers<undefined>();
+      state.gate = gate.promise.then(() => undefined);
+      return () => {
+        state.gate = Promise.resolve();
+        gate.resolve(undefined);
+      };
+    },
+    refuse(refused = true) {
+      state.refused = refused;
+    },
+  };
+}
+
+const POLICY_RUNTIME_CAPABILITIES = [
+  "repository-bound-reads-v1",
+  REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  REPOSITORY_EDITOR_READS_CAPABILITY,
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+];
+/** A runtime from before branch-policy evidence: every other repository read. */
+const OLD_RUNTIME_CAPABILITIES = POLICY_RUNTIME_CAPABILITIES.filter(
+  (capability) => capability !== GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+);
+/** What the GitHub App holds on the installation covering A and B. */
+const INSTALLATION_PERMISSIONS = {
+  contents: "write",
+  workflows: "write",
+  metadata: "read",
+  administration: "read",
+} as const;
+const TYPED = "feat/x-y";
+
+/**
+ * A goal's new base branch, end to end through the real router: the scoped
+ * branch check, the GitHub App's token mints (a fake App enforcing the
+ * installation's grant), and a fake runtime answering each provider command
+ * with the output the Rust adapter proves for the same GitHub state. Only
+ * setup reads are held or failed, and Start and the SSH push are gated; no
+ * branch verdict is fabricated.
+ */
+test.describe("task setup: a goal's new base branch through the real router", () => {
+  test.describe.configure({ mode: "serial" });
+
+  let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
+  let org = "";
+  let installationId = 0;
+  const A_ID = "7101";
+  const B_ID = "7102";
+  const aUrl = () => `https://github.com/${org}/a`;
+  const bUrl = () => `https://github.com/${org}/b`;
+  interface Fixture {
+    projectId: string;
+    workflowId: string;
+    goalWorkflowId: string;
+    aRemoteId: string;
+    bRemoteId: string;
+  }
+  const fixtures = new Map<string, Fixture>();
+  const provider = branchPolicyProvider();
+  let runtime: FakeRuntime | null = null;
+
+  async function apiClient(page: Page) {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const cookies = await page.context().cookies();
+    return createTrpcClient(
+      projectBaseURL(),
+      cookies.map((c) => `${c.name}=${c.value}`).join("; "),
+    );
+  }
+  function fixture(name: string): Fixture {
+    const found = fixtures.get(name);
+    if (!found) throw new Error(`Missing fixture project ${name}`);
+    return found;
+  }
+  async function connectRuntime(
+    client: ReturnType<typeof createTrpcClient>,
+    capabilities: string[],
+  ) {
+    const connected = await connectFakeRuntime(client, projectBaseURL(), {
+      name: "Branch policy runtime",
+      capabilities,
+      availableAdapters: [
+        {
+          id: "claude",
+          name: "Claude",
+          models: [{ id: "claude", label: "Claude", efforts: ["low", "medium", "high"] }],
+        },
+      ],
+      results: { ProviderOp: provider.results },
+    });
+    for (const { projectId } of fixtures.values())
+      await client.runtimePref.set.mutate({ projectId, runtimeId: connected.runtimeId });
+    return connected;
+  }
+  async function openTask(page: Page, taskId: string) {
+    await page.addInitScript(() => {
+      const opened: string[] = [];
+      Reflect.set(window, "__openedUrls", opened);
+      window.open = (url?: string | URL) => {
+        opened.push(String(url));
+        return null;
+      };
+    });
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${taskId}`);
+    await suppressToastPointerEvents(page);
+  }
+  const openedUrls = (page: Page) =>
+    page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
+  const ui = (page: Page) => ({
+    rest: page.getByTestId("task-setup-base-branch"),
+    pair: page.getByTestId("task-setup-base-pair"),
+    remote: page.getByTestId("task-setup-base-remote"),
+    branch: page.getByTestId("task-setup-base-pair").getByTestId("task-setup-base-branch"),
+    line: page.getByTestId("task-setup-base-branch-error"),
+    create: page.getByTestId("task-setup-base-branch-create"),
+    retry: page.getByTestId("task-setup-base-branch-retry"),
+    primary: page.getByTestId("task-setup-primary"),
+    intent: page.locator('[data-goal-base-intent="typed"]'),
+  });
+  /** Open the pair editor and type a pair; Enter commits it. */
+  async function typePair(page: Page, remoteName: string, branch: string, commit = true) {
+    const view = ui(page);
+    await view.rest.click();
+    await view.remote.click();
+    await page.getByRole("option", { name: remoteName, exact: true }).click();
+    await view.branch.fill(branch);
+    if (commit) await view.branch.press("Enter");
+  }
+  async function createGoal(client: ReturnType<typeof createTrpcClient>, target: Fixture) {
+    const goal = await client.task.createQuick.mutate({
+      projectId: target.projectId,
+      workflowId: target.goalWorkflowId,
+      brief: "Goal on a new base branch",
+      kind: "goal",
+      deliverable: "code",
+      requirePlanApproval: false,
+    });
+    return goal.id;
+  }
+  async function createCodeTask(client: ReturnType<typeof createTrpcClient>, target: Fixture) {
+    const task = await client.task.create.mutate({
+      projectId: target.projectId,
+      workflowId: target.workflowId,
+      slug: `policy-${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`,
+      title: "Pair on B",
+      content: "See [README](file://README.md) for the layout.",
+      requirePlanApproval: false,
+      deliverable: "code",
+    });
+    return task.id;
+  }
+  /**
+   * A standalone goal on B: B/develop is saved first, so every read the page
+   * makes is B's; then the typed branch is saved through the row.
+   */
+  async function typedGoal(
+    page: Page,
+    client: ReturnType<typeof createTrpcClient>,
+    target: Fixture,
+  ) {
+    const goalId = await createGoal(client, target);
+    const created = await client.task.repositorySetup.query({
+      projectId: target.projectId,
+      taskId: goalId,
+    });
+    await client.task.update.mutate({
+      projectId: target.projectId,
+      taskId: goalId,
+      expectedCardChangeSeq: created.cardChangeSeq,
+      remoteId: target.bRemoteId,
+      baseBranch: "develop",
+    });
+    await openTask(page, goalId);
+    const view = ui(page);
+    await expect(view.rest).toHaveText("b/develop", { timeout: 20_000 });
+    await view.rest.click();
+    await view.branch.fill(TYPED);
+    await view.branch.press("Enter");
+    await expect(view.rest).toHaveText(`b/${TYPED}`);
+    await expect
+      .poll(async () => {
+        const setup = await client.task.repositorySetup.query({
+          projectId: target.projectId,
+          taskId: goalId,
+        });
+        return [setup.remoteId, setup.baseBranch];
+      })
+      .toEqual([target.bRemoteId, TYPED]);
+    return goalId;
+  }
+  /** Consent through the page: Create, then the grant line from the saved setup. */
+  async function consent(page: Page) {
+    const view = ui(page);
+    await expect(view.create).toHaveText("Create from develop");
+    await view.create.click();
+    await expect(view.line).toHaveText("Will be created on b from develop when the goal starts.");
+    await expect(view.create).toHaveCount(0);
+  }
+  const missingLine = `Branch "${TYPED}" does not exist on b.`;
+  /** No Create, no typed-intent consent, Go blocked as missing. */
+  async function expectMissingWithoutCreate(page: Page) {
+    const view = ui(page);
+    await expect(view.line).toHaveText(missingLine);
+    await expect(view.create).toHaveCount(0);
+    await expect(view.primary).toBeDisabled();
+  }
+  async function shoot(page: Page, info: TestInfo, name: string, ...parts: Locator[]) {
+    const boxes = await Promise.all(parts.map((part) => part.boundingBox()));
+    const shown = boxes.filter((box) => box !== null);
+    if (shown.length !== parts.length) throw new Error(`Expected every part of ${name}`);
+    const x = Math.max(0, Math.min(...shown.map((box) => box.x)) - 24);
+    const y = Math.max(0, Math.min(...shown.map((box) => box.y)) - 16);
+    const clip = {
+      x,
+      y,
+      width: Math.max(...shown.map((box) => box.x + box.width)) + 24 - x,
+      height: Math.max(...shown.map((box) => box.y + box.height)) + 16 - y,
+    };
+    const path = info.outputPath(`${name}.png`);
+    await page.screenshot({ path, clip });
+    await info.attach(name, { path, contentType: "image/png" });
+    const shots = process.env.UNC_AGENT_DIR;
+    if (shots) await page.screenshot({ path: `${shots}/scratch/${name}.png`, clip });
+  }
+
+  test.beforeAll(async ({ request }, testInfo) => {
+    const unique = `${String(testInfo.workerIndex)}${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
+    seed = await seedAuthUserAndOrg(request, {
+      email: `pw-policy-${unique}@example.com`,
+      password: "password12345",
+      handle: `pwpolicy${unique.slice(0, 8)}`,
+      organizationHandle: `policy-org-${unique}`,
+    });
+    org = `policy-${unique}`;
+    const [random = 0] = crypto.getRandomValues(new Uint32Array(1));
+    installationId = (random % 1_000_000_000) + 1;
+  });
+
+  test.afterAll(async () => {
+    await runtime?.close();
+  });
+
+  test("setup: A and B covered by one GitHub App installation, and a capable runtime", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const origin = projectBaseURL();
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    await page.request.post("/api/account/ensure-active", {
+      headers: { "Content-Type": "application/json", Origin: origin },
+    });
+    const client = await apiClient(page);
+    const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
+    // Separate projects keep each case's stored branch observations apart.
+    for (const name of ["journey-desktop", "journey-mobile", "veto", "signing", "misc", "single"]) {
+      const single = name === "single";
+      const project = await client.project.createForAccount.mutate({
+        accountId: seed.organizationId,
+        slug: `policy-${name}-${unique}`,
+        repoUrl: single ? bUrl() : aUrl(),
+        defaultBranch: single ? "develop" : "main",
+        gitProvider: "github",
+        gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      });
+      if (!project) throw new Error("Failed to create project");
+      const attach = (remote: string, repoUrl: string, branch: string, forgeRepoId: string) =>
+        client.e2e.attachProjectRemote.mutate({
+          projectId: project.id,
+          name: remote,
+          repoUrl,
+          defaultBranch: branch,
+          forgeRepoId,
+        });
+      // A project's first remote is origin, and its default.
+      const aRemoteId = single ? "" : (await attach("origin", aUrl(), "main", A_ID)).id;
+      const bRemoteId = (await attach(single ? "origin" : "b", bUrl(), "develop", B_ID)).id;
+      const role = await client.role.create.mutate({
+        projectId: project.id,
+        name: "Coordinator",
+        description: "Task coordinator",
+        systemPrompt: "Coordinate the task",
+        agent: { type: "claude", model: "claude" },
+      });
+      if (!role) throw new Error("Failed to create role");
+      const workflow = await client.workflow.create.mutate({
+        projectId: project.id,
+        name: "Default",
+        coordinatorRoleId: role.id,
+        roleIds: [],
+      });
+      const goal = await client.workflow.create.mutate({
+        projectId: project.id,
+        name: "Goal",
+        coordinatorRoleId: role.id,
+        roleIds: [],
+        isGoalWorkflow: true,
+      });
+      if (!workflow || !goal) throw new Error("Failed to create workflows");
+      fixtures.set(name, {
+        projectId: project.id,
+        workflowId: workflow.id,
+        goalWorkflowId: goal.id,
+        aRemoteId,
+        bRemoteId,
+      });
+    }
+    const repositories = [
+      { fullName: `${org}/a`, repoId: A_ID },
+      { fullName: `${org}/b`, repoId: B_ID },
+    ];
+    await client.e2e.seedGithubAppInstallation.mutate({
+      accountId: seed.organizationId,
+      installationId,
+      targetLogin: org,
+      targetType: "Organization",
+      repositorySelection: "selected",
+      repositories,
+      state: "active",
+      capabilities: { permissions: { ...INSTALLATION_PERMISSIONS } },
+    });
+    await registerGithubInstallation({
+      installationId,
+      permissions: { ...INSTALLATION_PERMISSIONS },
+      repositories: repositories.map(({ fullName, repoId }) => ({ id: Number(repoId), fullName })),
+    });
+    runtime = await connectRuntime(client, POLICY_RUNTIME_CAPABILITIES);
+
+    // Both remotes are ready on the setup's own readiness, with no patch.
+    const journey = fixture("journey-desktop");
+    const probe = await createCodeTask(client, journey);
+    const setup = await client.task.repositorySetup.query({
+      projectId: journey.projectId,
+      taskId: probe,
+    });
+    expect(setup).toMatchObject({ legacy: false, remoteId: journey.aRemoteId, baseBranch: "main" });
+    expect(
+      setup.remotes
+        .map(({ name, ready, isDefault, defaultBranch }) => ({
+          name,
+          ready,
+          isDefault,
+          defaultBranch,
+        }))
+        .sort((x, y) => x.name.localeCompare(y.name)),
+    ).toEqual([
+      { name: "b", ready: true, isDefault: false, defaultBranch: "develop" },
+      { name: "origin", ready: true, isDefault: true, defaultBranch: "main" },
+    ]);
+  });
+
+  for (const viewport of [
+    { name: "desktop", width: 1280, height: 800 },
+    { name: "mobile", width: 390, height: 844 },
+  ] as const) {
+    test(`journey: pair on B through default switches, reconnect and a failed read; then a goal's new branch is consented, kept through B's default change, and amended from B (${viewport.name})`, async ({
+      page,
+    }, info) => {
+      test.setTimeout(240_000);
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const client = await apiClient(page);
+      const target = fixture(`journey-${viewport.name}`);
+      const { projectId } = target;
+      const view = ui(page);
+      const socket = await installUserSocketController(page);
+      const setupReads = await controlSetupReads(page);
+      const sent = recordTrpcCalls(page);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      const saves = () => sent.of("task.update").length;
+      try {
+        // 1. B/develop, chosen while A is the default, stays through a default
+        // switch to B and back; so do its links.
+        const taskId = await createCodeTask(client, target);
+        await openTask(page, taskId);
+        await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
+        await typePair(page, "b", "develop");
+        await expect(view.rest).toHaveText("b/develop");
+        const pill = page
+          .getByRole("textbox", { name: "Content", exact: true })
+          .locator('a.md-ref[href="file://README.md"]');
+        const bReadme = `${bUrl()}/blob/develop/README.md`;
+        await pill.click();
+        await expect.poll(() => openedUrls(page)).toEqual([bReadme]);
+        for (const remoteId of [target.bRemoteId, target.aRemoteId]) {
+          await client.e2e.setDefaultRemote.mutate({
+            accountId: seed.organizationId,
+            projectId,
+            remoteId,
+          });
+          await expect
+            .poll(async () =>
+              (await client.task.repositorySetup.query({ projectId, taskId })).remotes
+                .filter((remote) => remote.isDefault)
+                .map((remote) => remote.name),
+            )
+            .toEqual([remoteId === target.bRemoteId ? "b" : "origin"]);
+          await expect(view.rest).toHaveText("b/develop");
+          await pill.click();
+          await expect.poll(async () => (await openedUrls(page)).at(-1)).toBe(bReadme);
+        }
+        expect(await openedUrls(page)).toEqual([bReadme, bReadme, bReadme]);
+        const settled = await client.task.repositorySetup.query({ projectId, taskId });
+        expect([settled.remoteId, settled.baseBranch]).toEqual([target.bRemoteId, "develop"]);
+
+        // 2. A reconnect keeps the open pair, its text and focus.
+        await view.rest.click();
+        await expect(view.branch).toBeFocused();
+        const unchanged = async () => {
+          await expect(view.pair).toBeVisible();
+          await expect(view.remote).toContainText("b");
+          await expect(view.branch).toHaveValue("develop");
+          await expect(view.branch).toBeFocused();
+        };
+        const readsBefore = setupReads.reads();
+        await socket.disconnect();
+        await expect.poll(() => setupReads.reads()).toBeGreaterThan(readsBefore);
+        await socket.waitForAutoReconnect();
+        await unchanged();
+        await view.branch.press("Escape");
+        await expect(view.rest).toHaveText("b/develop");
+
+        // 3. A failed setup read. A keyboard Retry is held and Go, pressed
+        // meanwhile, waits on the same read: a failed answer cancels Go, and
+        // nothing is written or started until a read answers.
+        setupReads.refuse();
+        await socket.disconnect();
+        const unverified = page.getByTestId("task-setup-base-branch-unverified");
+        const setupRetry = unverified.getByRole("button", { name: "Retry" });
+        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await socket.waitForAutoReconnect();
+        const writesBefore = saves();
+        const retryThenGo = async () => {
+          const release = setupReads.hold();
+          await setupRetry.focus();
+          await page.keyboard.press("Enter");
+          await expect(setupRetry).toHaveAttribute("aria-disabled", "true");
+          await expect(view.primary).toBeEnabled();
+          await view.primary.click();
+          await nextFrame(page);
+          await expect(unverified).toBeVisible();
+          expect(gate.calls).toHaveLength(0);
+          expect(saves()).toBe(writesBefore);
+          release();
+        };
+        await retryThenGo();
+        await expect(setupRetry).not.toHaveAttribute("aria-disabled");
+        await expect(unverified).toBeVisible();
+        await nextFrame(page);
+        expect(gate.calls).toHaveLength(0);
+        expect(saves()).toBe(writesBefore);
+        setupReads.refuse(false);
+        await retryThenGo();
+        await expect(unverified).toHaveCount(0);
+        await expect.poll(() => gate.calls.length).toBe(1);
+        expect(gate.calls[0]?.input).toMatchObject({ projectId, taskId });
+        expect(saves()).toBe(writesBefore);
+        // Go's check went to the provider: B's ordinary reads, no evidence.
+        expect(provider.sent(B_ID, "develop")).toContain("checkBranch");
+        expect(provider.sent(B_ID, "develop")).not.toContain("branch_rules:installation");
+        await refuseStart(page, gate);
+        await expect(view.primary).toBeEnabled();
+        gate.hold();
+
+        // 5. A standalone goal on private B with a typed slash branch: the real
+        // router reads its policy only once the typed save is the setup's.
+        const mintsBefore = (await readGithubMints(installationId)).length;
+        const opsBefore = provider.ops.length;
+        provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+        const goalId = await typedGoal(page, client, target);
+        await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
+        await expect(view.line).toHaveText(missingLine);
+        const commands = provider.sent(B_ID, TYPED, opsBefore);
+        expect(commands.filter((command) => command === "branch_rules:installation")).toHaveLength(
+          1,
+        );
+        expect(commands.slice(-3)).toEqual([
+          "branch_rules",
+          "checkBranch",
+          "branch_rules:installation",
+        ]);
+        expect(provider.ops.slice(opsBefore).every((op) => op.repositoryId === B_ID)).toBe(true);
+        expect(provider.sent(B_ID, "develop", opsBefore)).not.toContain(
+          "branch_rules:installation",
+        );
+        // Repository-bound mints, all for B; the last three are the typed reads.
+        const mints = (await readGithubMints(installationId))
+          .slice(mintsBefore)
+          .filter((mint) => mint.repositoryIds !== null);
+        expect(mints.every((mint) => mint.status === 201)).toBe(true);
+        expect(mints.every((mint) => JSON.stringify(mint.repositoryIds) === `[${B_ID}]`)).toBe(
+          true,
+        );
+        expect(mints.slice(-3).map((mint) => mint.permissions)).toEqual([
+          { metadata: "read", administration: "read" },
+          { contents: "read", metadata: "read" },
+          { metadata: "read", administration: "read" },
+        ]);
+        await expect(view.intent).toHaveCount(1);
+        await shoot(
+          page,
+          info,
+          `goal-base-create-${viewport.name}`,
+          view.rest,
+          view.line,
+          view.create,
+        );
+        const before = await client.task.repositorySetup.query({ projectId, taskId: goalId });
+        const grant = { remoteId: target.bRemoteId, branch: TYPED, sourceRef: "develop" };
+
+        // 4. A consent against an answer made stale by a later card change is
+        // refused by the server and writes nothing.
+        await expect(
+          client.task.update.mutate({
+            projectId,
+            taskId: goalId,
+            expectedCardChangeSeq: before.cardChangeSeq - 1,
+            goalBaseProvision: grant,
+          }),
+        ).rejects.toMatchObject({ data: { code: "CONFLICT" } });
+        expect(
+          (await client.task.repositorySetup.query({ projectId, taskId: goalId })).baseProvision,
+        ).toBeNull();
+        await expect(view.create).toHaveText("Create from develop");
+
+        const consentsBefore = sent.of("task.update").length;
+        await consent(page);
+        const consents = sent
+          .of("task.update")
+          .slice(consentsBefore)
+          .filter((call) => "goalBaseProvision" in call.input);
+        expect(consents.map((call) => call.input)).toEqual([
+          {
+            projectId,
+            taskId: goalId,
+            expectedCardChangeSeq: before.cardChangeSeq,
+            goalBaseProvision: grant,
+          },
+        ]);
+        expect(
+          (await client.task.repositorySetup.query({ projectId, taskId: goalId })).baseProvision,
+        ).toMatchObject({ remoteId: target.bRemoteId, sourceRef: "develop" });
+        await shoot(page, info, `goal-base-grant-${viewport.name}`, view.rest, view.line);
+
+        // 6. Go reads the consented policy again, then starts once; a reload
+        // replays neither the consent nor the start.
+        const goOps = provider.ops.length;
+        await view.primary.click();
+        await expect.poll(() => gate.calls.length).toBe(2);
+        expect(gate.calls[1]?.input).toMatchObject({ projectId, taskId: goalId });
+        expect(provider.sent(B_ID, TYPED, goOps)).toContain("branch_rules:installation");
+        await refuseStart(page, gate);
+        await page.reload();
+        await expect(view.line).toHaveText(
+          "Will be created on b from develop when the goal starts.",
+          { timeout: 20_000 },
+        );
+        await nextFrame(page);
+        expect(gate.calls).toHaveLength(2);
+        expect(
+          sent.of("task.update").filter((call) => "goalBaseProvision" in call.input),
+        ).toHaveLength(1);
+        gate.hold();
+
+        // 7. B's default moves on; the consent keeps its source.
+        await client.e2e.setRemoteDefaultBranch.mutate({
+          accountId: seed.organizationId,
+          projectId,
+          remoteId: target.bRemoteId,
+          defaultBranch: "release",
+        });
+        await expect
+          .poll(
+            async () =>
+              (await client.task.repositorySetup.query({ projectId, taskId: goalId })).remotes.find(
+                (remote) => remote.id === target.bRemoteId,
+              )?.defaultBranch,
+          )
+          .toBe("release");
+        await expect(view.line).toHaveText(
+          "Will be created on b from develop when the goal starts.",
+        );
+
+        // 8. With A still the default on main, the goal's amendment falls back
+        // to B's default.
+        // The amendment lives in the running goal's panel.
+        await client.e2e.setTaskStatePreset.mutate({
+          projectId,
+          taskId: goalId,
+          preset: "executing",
+        });
+        await page.reload();
+        await suppressToastPointerEvents(page);
+        if (viewport.name === "mobile")
+          await page.getByRole("button", { name: "Open task panel", exact: true }).click();
+        const amend = page.getByTestId("goal-base-branch-trigger");
+        await expect(amend).toContainText(TYPED, { timeout: 20_000 });
+        await amend.click();
+        const amendInput = page.getByTestId("goal-base-branch-input");
+        await amendInput.fill("");
+        await expect(amendInput).toHaveAttribute("placeholder", "release");
+        await expect(page.getByTestId("goal-base-branch-save")).toBeEnabled();
+        await page.keyboard.press("Escape");
+        await client.e2e.setRemoteDefaultBranch.mutate({
+          accountId: seed.organizationId,
+          projectId,
+          remoteId: target.bRemoteId,
+          defaultBranch: "develop",
+        });
+      } finally {
+        sent.dispose();
+        await gate.dispose();
+      }
+    });
+  }
+
+  test("Escape leaves no consent, and a reopened saved branch reads no policy", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const target = fixture("misc");
+    const view = ui(page);
+    provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+    const goalId = await createGoal(client, target);
+    await openTask(page, goalId);
+    await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
+    const opsBefore = provider.ops.length;
+    await typePair(page, "b", TYPED, false);
+    await view.branch.press("Escape");
+    await expect(view.rest).toHaveText("origin/main");
+    await nextFrame(page);
+    await expect(view.intent).toHaveCount(0);
+    await expect(view.create).toHaveCount(0);
+    expect(provider.sent(B_ID, TYPED, opsBefore)).not.toContain("branch_rules:installation");
+
+    // Saved elsewhere, reopened without a typed intent: ordinary reads only.
+    const reopened = await createGoal(client, target);
+    const setup = await client.task.repositorySetup.query({
+      projectId: target.projectId,
+      taskId: reopened,
+    });
+    await client.task.update.mutate({
+      projectId: target.projectId,
+      taskId: reopened,
+      expectedCardChangeSeq: setup.cardChangeSeq,
+      remoteId: target.bRemoteId,
+      baseBranch: TYPED,
+    });
+    const reopenOps = provider.ops.length;
+    await openTask(page, reopened);
+    await expect(view.rest).toHaveText(`b/${TYPED}`, { timeout: 20_000 });
+    await expectMissingWithoutCreate(page);
+    await expect(view.intent).toHaveCount(0);
+    const commands = provider.sent(B_ID, TYPED, reopenOps);
+    expect(commands).toContain("checkBranch");
+    expect(
+      commands.every((command) => command === "branch_rules" || command === "checkBranch"),
+    ).toBe(true);
+  });
+
+  test("a consented branch vetoed at Go starts only after a Retry reads the rule gone", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const target = fixture("veto");
+    const view = ui(page);
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    try {
+      provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+      await typedGoal(page, client, target);
+      await consent(page);
+      provider.answer(B_ID, TYPED, "applicable_literal_signing");
+      const goOps = provider.ops.length;
+      await view.primary.click();
+      await expect(view.line).toHaveText(signedCommitsBaseMessage(TYPED), { timeout: 20_000 });
+      expect(provider.sent(B_ID, TYPED, goOps)).toContain("branch_rules:installation");
+      await expect(view.primary).toBeDisabled();
+      await expect(view.retry).toBeVisible();
+      expect(gate.calls).toHaveLength(0);
+
+      provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+      const retryOps = provider.ops.length;
+      await view.retry.click();
+      await expect(view.line).toHaveText(
+        "Will be created on b from develop when the goal starts.",
+        { timeout: 20_000 },
+      );
+      expect(
+        provider.sent(B_ID, TYPED, retryOps).filter((command) => command.includes(":")),
+      ).toEqual(["branch_rules:installation"]);
+      expect(gate.calls).toHaveLength(0);
+      await expect(view.primary).toBeEnabled();
+      await view.primary.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      await refuseStart(page, gate);
+    } finally {
+      await gate.dispose();
+    }
+  });
+
+  for (const outcome of ["inventory_other_repository", "credential_rejected"] as const) {
+    test(`a consented read answered ${outcome} never starts`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const client = await apiClient(page);
+      const target = fixture("misc");
+      const view = ui(page);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+        await typedGoal(page, client, target);
+        await consent(page);
+        provider.answer(B_ID, TYPED, outcome);
+        const goOps = provider.ops.length;
+        await view.primary.click();
+        await expect(view.line).not.toHaveText(
+          "Will be created on b from develop when the goal starts.",
+          { timeout: 20_000 },
+        );
+        await expect(view.line).not.toHaveText(missingLine);
+        // The provider's refusal, named by its class.
+        await expect(view.line).toContainText(
+          outcome === "credential_rejected" ? "(unauthorized)" : "(repository_identity_mismatch)",
+        );
+        expect(provider.sent(B_ID, TYPED, goOps)).toContain("branch_rules:installation");
+        await nextFrame(page);
+        expect(gate.calls).toHaveLength(0);
+      } finally {
+        provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+        await gate.dispose();
+      }
+    });
+  }
+
+  test("a signing rule or a refused credential on the typed branch offers no Create", async ({
+    page,
+  }) => {
+    test.setTimeout(150_000);
+    const client = await apiClient(page);
+    const target = fixture("signing");
+    const view = ui(page);
+    for (const name of ["applicable_literal_signing", "ruleset_signing"] as const) {
+      provider.answer(B_ID, TYPED, name);
+      await typedGoal(page, client, target);
+      await expect(view.line).toHaveText(signedCommitsBaseMessage(TYPED), { timeout: 20_000 });
+      await expect(view.create).toHaveCount(0);
+      await expect(view.primary).toBeDisabled();
+    }
+    provider.refuse(B_ID, TYPED);
+    try {
+      await typedGoal(page, client, fixture("misc"));
+      await expect(view.line).not.toHaveText(missingLine, { timeout: 20_000 });
+      await expect(view.line).toContainText("HTTP 401");
+      await expect(view.create).toHaveCount(0);
+      await expect(view.primary).toBeDisabled();
+    } finally {
+      provider.refuse(B_ID, TYPED, false);
+    }
+  });
+
+  for (const name of [
+    "ambiguous_signing_wildcard",
+    "incomplete_pages",
+    "held_inventory",
+  ] as const) {
+    test(`an undecided policy (${name}) leaves the branch missing, with no Create`, async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const client = await apiClient(page);
+      provider.answer(B_ID, TYPED, name);
+      const opsBefore = provider.ops.length;
+      await typedGoal(page, client, fixture("misc"));
+      await expect
+        .poll(() => provider.sent(B_ID, TYPED, opsBefore))
+        .toContain("branch_rules:installation");
+      await expectMissingWithoutCreate(page);
+    });
+  }
+
+  test("a runtime without branch-policy evidence sends none: an existing branch starts, a typed one stays missing", async ({
+    page,
+  }) => {
+    test.setTimeout(150_000);
+    const client = await apiClient(page);
+    const target = fixture("misc");
+    const view = ui(page);
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    await runtime?.close();
+    runtime = await connectRuntime(client, OLD_RUNTIME_CAPABILITIES);
+    try {
+      provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+      const opsBefore = provider.ops.length;
+      await typedGoal(page, client, target);
+      await expectMissingWithoutCreate(page);
+      expect(provider.sent(B_ID, TYPED, opsBefore)).not.toContain("branch_rules:installation");
+
+      const taskId = await createCodeTask(client, target);
+      await openTask(page, taskId);
+      await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
+      await typePair(page, "b", "develop");
+      await expect(view.rest).toHaveText("b/develop");
+      await expect(view.primary).toBeEnabled();
+      await view.primary.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      await refuseStart(page, gate);
+      expect(provider.ops.slice(opsBefore).some((op) => op.evidence !== undefined)).toBe(false);
+    } finally {
+      await gate.dispose();
+      await runtime.close();
+      runtime = await connectRuntime(client, POLICY_RUNTIME_CAPABILITIES);
+    }
+  });
+
+  test("one remote: the same consent through the branch field; a locked or scratch task offers none", async ({
+    page,
+  }) => {
+    test.setTimeout(150_000);
+    const client = await apiClient(page);
+    const target = fixture("single");
+    const view = ui(page);
+    provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+    const goalId = await createGoal(client, target);
+    await openTask(page, goalId);
+    await expect(view.rest).toHaveText("develop", { timeout: 20_000 });
+    await expect(view.pair).toHaveCount(0);
+    await view.rest.click();
+    await view.rest.fill(TYPED);
+    await expect
+      .poll(
+        async () =>
+          (await client.task.repositorySetup.query({ projectId: target.projectId, taskId: goalId }))
+            .baseBranch,
+      )
+      .toBe(TYPED);
+    await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
+    await view.create.click();
+    await expect(view.line).toHaveText(
+      "Will be created on origin from develop when the goal starts.",
+    );
+
+    // A locked goal: its saved missing branch offers nothing to create.
+    const locked = await createGoal(client, target);
+    await client.e2e.setSidebarTaskSource.mutate({
+      projectId: target.projectId,
+      taskId: locked,
+      source: "schedule",
+    });
+    await openTask(page, locked);
+    await expect(view.rest).toBeDisabled({ timeout: 20_000 });
+    await nextFrame(page);
+    await expect(view.create).toHaveCount(0);
+
+    // A scratch task (an answer, no Git) has no Base branch row at all.
+    const answer = await client.task.create.mutate({
+      projectId: target.projectId,
+      workflowId: target.workflowId,
+      slug: `answer-${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`,
+      title: "Answer only",
+      content: "A question.",
+      requirePlanApproval: false,
+      deliverable: "answer",
+    });
+    await openTask(page, answer.id);
+    await expect(page.getByTestId("task-setup-primary")).toBeVisible({ timeout: 20_000 });
+    await expect(view.rest).toHaveCount(0);
+    await expect(view.create).toHaveCount(0);
+  });
+
+  test("without Administration on the installation, the rules mint is refused and the branch stays missing", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const client = await apiClient(page);
+    const repositories = [
+      { id: Number(A_ID), fullName: `${org}/a` },
+      { id: Number(B_ID), fullName: `${org}/b` },
+    ];
+    await registerGithubInstallation({
+      installationId,
+      permissions: { contents: "write", workflows: "write", metadata: "read" },
+      repositories,
+    });
+    try {
+      provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+      const opsBefore = provider.ops.length;
+      const mintsBefore = (await readGithubMints(installationId)).length;
+      await typedGoal(page, client, fixture("misc"));
+      await expectMissingWithoutCreate(page);
+      expect(provider.sent(B_ID, TYPED, opsBefore)).not.toContain("branch_rules");
+      expect(provider.sent(B_ID, TYPED, opsBefore)).not.toContain("branch_rules:installation");
+      const refused = (await readGithubMints(installationId))
+        .slice(mintsBefore)
+        .filter((mint) => mint.status === 422);
+      expect(refused.length).toBeGreaterThan(0);
+      expect(refused.every((mint) => mint.permissions?.administration === "read")).toBe(true);
+    } finally {
+      await registerGithubInstallation({
+        installationId,
+        permissions: { ...INSTALLATION_PERMISSIONS },
+        repositories,
+      });
+    }
+  });
 });
