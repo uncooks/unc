@@ -1,12 +1,15 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { jwtVerify } from "jose";
 import { z } from "zod";
 import type { JsonValue } from "@/lib/json-value";
 import type { Page } from "@playwright/test";
 import { createLoopbackTlsCertificate } from "./fake-gitlab";
+
+export const FAKE_GITHUB_APP_ID = "123456";
 
 const identitySchema = z.object({
   id: z.number().int().positive(),
@@ -62,6 +65,8 @@ const IDENTITY_COOKIE = "unc_e2e_forge_identity";
 export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbackOrigin?: string) {
   const directory = mkdtempSync(path.join(tmpdir(), "unc-e2e-forge-oauth-"));
   const tls = createLoopbackTlsCertificate(caDirectory, directory, Date.now());
+  // The launcher configures the fixture App with this test CA's signing key.
+  const appKey = new X509Certificate(readFileSync(path.join(caDirectory, "ca-cert.pem"))).publicKey;
   const identities = new Map<string, Identity>();
   const grants = new Map<string, Grant>();
   const tokens = new Map<string, Grant>();
@@ -113,6 +118,19 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
             .map((mint) => ({ ...mint })),
         );
         return;
+      }
+      if (url.pathname === "/app" || url.pathname.startsWith("/app/installations/")) {
+        const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
+        try {
+          await jwtVerify(token ?? "", appKey, {
+            algorithms: ["RS256"],
+            issuer: FAKE_GITHUB_APP_ID,
+            requiredClaims: ["iat", "exp"],
+          });
+        } catch {
+          json(401, { message: "Invalid App authentication" });
+          return;
+        }
       }
       const registered = installations.get(
         Number(/^\/app\/installations\/(\d+)/.exec(url.pathname)?.[1] ?? 0),
@@ -279,7 +297,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
       }
       if (url.pathname === "/app") {
         json(200, {
-          id: 1,
+          id: Number(FAKE_GITHUB_APP_ID),
           slug: "unc-e2e",
           name: "unc e2e",
           html_url: "https://github.com/apps/unc-e2e",
