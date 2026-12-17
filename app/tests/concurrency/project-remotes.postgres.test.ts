@@ -1,7 +1,9 @@
+import { createStagedForgeMailboxJob } from "@/server/integrations/routing/mailbox";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
 import {
   deferredPostCommitWork,
   type DeferredPostCommitWork,
+  deferredPendingInputTargets,
 } from "@/server/task-state/effects/deferred-dispatch";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { taskActionsContext } from "../helpers/action-envelope";
@@ -3992,163 +3994,186 @@ describePostgres("project remote storage", () => {
         },
       });
       expect((await direct("issue_comment", oldEdit, "legacy-edit")).status).toBe(200);
-      const [oldAttempt] = await db
-        .select({ id: integrationInboxDeliveries.id })
-        .from(integrationInboxDeliveries)
-        .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-        .where(
-          and(
-            eq(integrationInbox.eventType, "github.comment.edited"),
-            eq(integrationInbox.subjectKey, fixture.legacySlot.subjectKey),
-          ),
-        );
-      const oldId = must(oldAttempt, "legacy edit").id;
-      await processStagedForgeDelivery(db, oldId);
-      expect(
-        await db
+      async function processComment(action: string) {
+        const pending = await db
+          .select({ id: integrationInboxDeliveries.id, key: integrationInbox.subjectKey })
+          .from(integrationInboxDeliveries)
+          .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+          .where(
+            and(
+              eq(integrationInbox.eventType, `github.comment.${action}`),
+              eq(integrationInboxDeliveries.status, "pending"),
+            ),
+          );
+        expect(pending).toHaveLength(1);
+        const { id, key } = must(pending[0], "signed comment");
+        await processStagedForgeDelivery(db, id);
+        const [delivery] = await db
           .select()
           .from(integrationInboxDeliveries)
-          .where(eq(integrationInboxDeliveries.id, oldId)),
-      ).toMatchObject([
-        {
-          status: "settled",
-          decision: "ignored",
-          reason: "context_only",
-          taskId: null,
-          pendingInputId: null,
-        },
-      ]);
+          .where(eq(integrationInboxDeliveries.id, id));
+        return { key: must(key, "comment subject"), settled: must(delivery, "settled comment") };
+      }
+      const legacyEdit = await processComment("edited");
+      expect(legacyEdit.key).toBe(fixture.legacySlot.subjectKey);
+      expect(legacyEdit.settled).toMatchObject({
+        status: "settled",
+        decision: "ignored",
+        reason: "context_only",
+        taskId: null,
+        pendingInputId: null,
+      });
       expect(await legacySlots()).toEqual([fixture.legacySlot]);
       expect(await originalInput()).toEqual(retainedInput);
       expect(await readInputsAndReplies()).toEqual(beforeLegacyEdit);
       expect(launches).toHaveLength(beforeMismatchLaunches);
 
       // Admit a new signed comment to the same issue and keep its author through replacement.
-      const currentComment = {
-        ...fixture.legacyComment,
-        comment: {
-          ...fixture.legacyComment.comment,
-          id: 1702,
-          html_url: fixture.legacyComment.comment.html_url.replace("1701", "1702"),
-        },
-      };
-      expect(
-        (await direct("issue_comment", JSON.stringify(currentComment), "current-comment")).status,
-      ).toBe(200);
-      expect(
-        await processFreshForge("github.comment.created", {
+      for (const drain of [false, true]) {
+        const commentId = drain ? 1703 : 1702;
+        const currentComment = {
+          ...fixture.legacyComment,
+          comment: {
+            ...fixture.legacyComment.comment,
+            id: commentId,
+            html_url: fixture.legacyComment.comment.html_url.replace("1701", String(commentId)),
+          },
+        };
+        expect(
+          (
+            await direct(
+              "issue_comment",
+              JSON.stringify(currentComment),
+              `current-comment-${String(commentId)}`,
+            )
+          ).status,
+        ).toBe(200);
+        const { key: commentKey, settled: created } = await processComment("created");
+        expect(created).toMatchObject({
           status: "settled",
           decision: "followup",
           reason: null,
-        }),
-      ).toBe(1);
-      const [fresh] = await db
-        .select({ subjectKey: integrationInbox.subjectKey })
-        .from(integrationInbox)
-        .where(
-          and(
-            eq(integrationInbox.eventType, "github.comment.created"),
-            sql`${integrationInbox.subjectKey} <> ${fixture.legacySlot.subjectKey}`,
-          ),
-        );
-      const commentKey = must(fresh?.subjectKey, "current subject");
-      const commentSlots = () =>
-        db.select().from(integrationSubjects).where(eq(integrationSubjects.subjectKey, commentKey));
-      const [current] = await commentSlots();
-      const currentSlot = must(current, "current comment");
-      const canonicalId = must(currentSlot.canonicalDeliveryId, "current canonical comment");
-      expect(currentSlot).toMatchObject({
-        taskId: fixture.prior.taskId,
-        winningRevision: verifiedAt,
-        winningContent: {
-          routingBasis: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
-        },
-      });
-      const originalMail = () =>
-        db.select().from(taskInputMailbox).where(eq(taskInputMailbox.deliveryId, canonicalId));
-      expect(await originalMail()).toMatchObject([
-        { id: currentSlot.mailboxEntryId, taskId: fixture.prior.taskId, drainedAt: null },
-      ]);
-      let replacementId: string | undefined;
-      for (const [action, revision, reason] of [
-        ["edited", editRevision, "edited"],
-        ["deleted", deleteRevision, "deleted"],
-      ] as const) {
-        const body = JSON.stringify({
-          ...currentComment,
-          action,
-          comment: {
-            ...currentComment.comment,
-            body: "@unc unrelated-project implement a revised checklist",
-            updated_at: revision,
-          },
-        });
-        expect((await direct("issue_comment", body, `migrated-comment-${action}`)).status).toBe(
-          200,
-        );
-        const [mutation] = await db
-          .select({ id: integrationInboxDeliveries.id })
-          .from(integrationInboxDeliveries)
-          .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
-          .where(
-            and(
-              eq(integrationInbox.eventType, `github.comment.${action}`),
-              eq(integrationInbox.subjectKey, currentSlot.subjectKey),
-            ),
-          );
-        const mutationId = must(mutation, "signed mutation attempt").id;
-        await processStagedForgeDelivery(db, mutationId);
-        const [settled] = await db
-          .select()
-          .from(integrationInboxDeliveries)
-          .where(eq(integrationInboxDeliveries.id, mutationId));
-        expect(settled).toMatchObject({
-          status: "settled",
-          decision: "followup",
-          reason,
           taskId: fixture.prior.taskId,
-          canonicalDeliveryId: currentSlot.canonicalDeliveryId,
           destinationProjectId: owner.projectId,
         });
-        const slots = await commentSlots();
-        expect(slots).toMatchObject([
-          {
-            pendingInputId: null,
-            connectionKey: currentSlot.connectionKey,
+        const commentSlots = () =>
+          db
+            .select()
+            .from(integrationSubjects)
+            .where(eq(integrationSubjects.subjectKey, commentKey));
+        const [current] = await commentSlots();
+        const currentSlot = must(current, "current comment");
+        const canonicalId = created.id;
+        expect(currentSlot.canonicalDeliveryId).toBe(canonicalId);
+        expect(currentSlot).toMatchObject({
+          taskId: fixture.prior.taskId,
+          winningRevision: verifiedAt,
+          winningContent: {
+            routingBasis: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+          },
+        });
+        const originalMail = () =>
+          db.select().from(taskInputMailbox).where(eq(taskInputMailbox.deliveryId, canonicalId));
+        expect(await originalMail()).toMatchObject([
+          { id: currentSlot.mailboxEntryId, taskId: fixture.prior.taskId, drainedAt: null },
+        ]);
+        let replacementId: string | undefined;
+        for (const [action, revision, reason] of [
+          ["edited", editRevision, "edited"],
+          ["deleted", deleteRevision, "deleted"],
+        ] as const) {
+          const body = JSON.stringify({
+            ...currentComment,
+            action,
+            comment: {
+              ...currentComment.comment,
+              body: "@unc unrelated-project implement a revised checklist",
+              updated_at: revision,
+            },
+          });
+          expect(
+            (await direct("issue_comment", body, `current-comment-${String(commentId)}-${action}`))
+              .status,
+          ).toBe(200);
+          const { key, settled } = await processComment(action);
+          expect(key).toBe(commentKey);
+          const mutationId = settled.id;
+          expect(settled).toMatchObject({
+            status: "settled",
+            decision: "followup",
+            reason,
             taskId: fixture.prior.taskId,
             canonicalDeliveryId: currentSlot.canonicalDeliveryId,
-            winningRevision: action === "deleted" ? `~deleted:${revision}` : revision,
-            tombstone: action === "deleted",
-          },
-        ]);
-        expect(await originalMail()).toEqual([]);
-        expect(
-          await db
-            .select()
-            .from(pendingAgentInputs)
-            .where(eq(pendingAgentInputs.integrationDeliveryId, canonicalId)),
-        ).toEqual([]);
-        if (action === "edited")
-          replacementId = must(slots[0]?.mailboxEntryId, "unmounted replacement input");
-        else expect(slots[0]?.mailboxEntryId).toBeNull();
-        const replacements = await db
-          .select()
-          .from(taskInputMailbox)
-          .where(eq(taskInputMailbox.id, must(replacementId, "replacement input")));
-        if (action === "deleted") expect(replacements).toEqual([]);
-        else {
-          expect(replacements).toMatchObject([
+            destinationProjectId: owner.projectId,
+          });
+          const slots = await commentSlots();
+          expect(slots).toMatchObject([
             {
-              id: currentSlot.mailboxEntryId,
+              pendingInputId: null,
+              connectionKey: currentSlot.connectionKey,
               taskId: fixture.prior.taskId,
-              deliveryId: mutationId,
-              dueAt: null,
-              presentation: {
-                obligation: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
-              },
+              canonicalDeliveryId: currentSlot.canonicalDeliveryId,
+              winningRevision: action === "deleted" ? `~deleted:${revision}` : revision,
+              tombstone: action === "deleted",
             },
           ]);
-          expect(replacements[0]?.payload).toContain("revised checklist");
+          expect(await originalMail()).toEqual([]);
+          expect(
+            await db
+              .select()
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.integrationDeliveryId, canonicalId)),
+          ).toEqual([]);
+          if (action === "edited")
+            replacementId = must(slots[0]?.mailboxEntryId, "unmounted replacement input");
+          else expect(slots[0]?.mailboxEntryId).toBeNull();
+          const replacements = await db
+            .select()
+            .from(taskInputMailbox)
+            .where(eq(taskInputMailbox.id, must(replacementId, "replacement input")));
+          if (action === "deleted") expect(replacements).toEqual([]);
+          else {
+            expect(replacements).toMatchObject([
+              {
+                id: currentSlot.mailboxEntryId,
+                taskId: fixture.prior.taskId,
+                deliveryId: mutationId,
+                dueAt: must(settled.settledAt, "edit transaction clock"),
+                drainedAt: null,
+                presentation: {
+                  obligation: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+                },
+              },
+            ]);
+            expect(replacements[0]?.payload).toContain("revised checklist");
+            const mailForEdit = () =>
+              db.select().from(taskInputMailbox).where(eq(taskInputMailbox.deliveryId, mutationId));
+            expect(await mailForEdit()).toEqual(replacements);
+            if (drain) {
+              const worker = createStagedForgeMailboxJob(db);
+              const claim = () => worker.claim(db, { limit: 1 });
+              const entry = must((await claim())[0], "edited mail wake");
+              expect(entry.id).toBe(currentSlot.mailboxEntryId);
+              const result = await deferredPendingInputTargets.run(new Set(), () =>
+                worker.run(entry),
+              );
+              await worker.complete(entry, result);
+              expect((await mailForEdit())[0]?.drainedAt).toBeInstanceOf(Date);
+              const inputs = () =>
+                db
+                  .select()
+                  .from(pendingAgentInputs)
+                  .where(eq(pendingAgentInputs.integrationDeliveryId, mutationId));
+              const delivered = await inputs();
+              expect(delivered).toMatchObject([
+                { taskId: fixture.prior.taskId, payload: replacements[0]?.payload },
+              ]);
+              await processStagedForgeDelivery(db, mutationId);
+              expect(await claim()).toEqual([]);
+              expect(await inputs()).toEqual(delivered);
+              break;
+            }
+          }
         }
       }
       await flushBackgroundWork();
