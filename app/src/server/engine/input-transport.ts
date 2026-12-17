@@ -1,3 +1,4 @@
+import { machineGuard, machineAdmission } from "@/server/integrations/forge/machine-progress";
 import { asError } from "@/server/tracing";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql, getColumns, type SQL } from "drizzle-orm";
@@ -90,6 +91,7 @@ export async function prepareInputAuthority(
   generation: number,
 ): Promise<Prepared | null> {
   const guard = transportGuard(row);
+  if (machineGuard(row)) return (tx) => machineAdmission(tx, row);
   let prepare: Prepared;
   try {
     if (
@@ -301,7 +303,7 @@ export async function afterDisposition(tx: Tx, row: Row, parked: boolean) {
       sql`update integration_inbox_deliveries set pending_input_id=null where task_id=${row.taskId} and pending_input_id=${row.id}`,
     );
   }
-  if (guard) await retireParkedInput(tx, row.integrationDeliveryId);
+  if (guard && !machineGuard(row)) await retireParkedInput(tx, row.integrationDeliveryId);
   const resumed = await wakeScalarSuccessors(tx, row.taskId);
   if (!guard && !resumed) return;
   await wakeMailHead(tx, row.taskId);
@@ -395,7 +397,8 @@ export async function settleTransportReceipt(tx: Tx, receipt: TransportReceipt) 
 export async function afterClaimClear(tx: Tx, row: Row) {
   const [state] = await tx.select().from(taskStates).where(eq(taskStates.taskId, row.taskId));
   if (state?.phase !== "closed") return;
-  if (row.dispatchGuard?.kind === "forge_assignment") return retireUnsent(tx, row);
+  if (machineGuard(row) || row.dispatchGuard?.kind === "forge_assignment")
+    return retireUnsent(tx, row);
   if (!(await ownership(tx, row))?.joined) return;
   const { rearmIntegrationInputsOnTerminal } =
     await import("@/server/integrations/routing/claim-lifecycle");

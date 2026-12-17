@@ -333,7 +333,7 @@ export function deletionReplyReader(
   anchor: RemoteAnchor,
   options: ForgeOperationOptions,
   deletion: { requestId: string; token: string },
-): Pick<RuntimeGitProvider, "findCommentByMarker"> {
+): Pick<RuntimeGitProvider, "findCommentByMarker" | "getCommentTarget"> {
   return provider(db, anchor, undefined, { kind: "reply", options, deletion });
 }
 

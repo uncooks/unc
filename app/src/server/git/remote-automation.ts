@@ -101,7 +101,7 @@ const permissions: DueWorkPassJob = {
         and (r.installation_id is null or (r.generation=r.reconciled_generation and r.due_at is null
           and r.claim_token is null and r.retry_gave_up_at is null and r.updated_at < now()-interval '10 minutes'))
         and coalesce(i.config#>>'{capabilities,permissionsCheckedAt}',i.config#>>'{capabilities,checkedAt}','-infinity')::timestamptz < now()-interval '16 hours'
-      order by i.external_id limit ${limit} for update of i skip locked`);
+      order by i.external_id limit ${limit} for no key update of a skip locked for update of i skip locked`);
       for (const row of rows.rows)
         await bumpInstallationReconcile(tx, row.id, { inlineReconcile: false });
       return { worked: rows.rows.length > 0 };

@@ -242,7 +242,7 @@ export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
   }),
   remoteHookInstallationSourceSchema,
 ]);
-const fanoutInput = z.strictObject({
+const signedEvent = z.strictObject({
   version: z.literal(1),
   event: z.string().min(1).max(128),
   action: z.string().max(128).nullable(),
@@ -251,11 +251,11 @@ const fanoutInput = z.strictObject({
   payload: z.record(z.string(), jsonValueSchema),
   appSlug: z.string().min(1).max(256).optional(),
 });
-export const remoteHookInstallationEnvelopeSchema = fanoutInput.extend({
+export const remoteHookInstallationEnvelopeSchema = signedEvent.extend({
   installationId: repositoryId,
 });
 export type RemoteHookInstallationEnvelope = z.infer<typeof remoteHookInstallationEnvelopeSchema>;
-export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
+export const remoteHookRetryEnvelopeSchema = signedEvent.extend({
   deliveryId: z.string().min(1).max(1024),
   /** Standard Webhooks authenticates the GitLab message ID together with the body. */
   signedGitlabMessage: z.literal(true).optional(),

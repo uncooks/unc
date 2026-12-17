@@ -5339,6 +5339,7 @@ describePostgres("account Git PAT authority races", () => {
     );
     expect(inputs).toHaveLength(1);
     expect(inputs[0]?.payload).toContain("new");
+    await consumeMachineInput(f);
     const rows = await f.db.select().from(integrationInbox).orderBy(integrationInbox.createdAt);
     expect(rows.map((r) => r.accessTarget.frozen)).toMatchObject([
       { recipients: [{ disposition: "stale" }] },
@@ -5357,6 +5358,7 @@ describePostgres("account Git PAT authority races", () => {
       await ci.complete(c, await ci.run(c));
     }
     await machine().drain();
+    await consumeMachineInput(f);
     const rows = await f.db.select().from(integrationInbox).orderBy(integrationInbox.createdAt);
     expect(rows.map((r) => r.accessTarget.frozen)).toMatchObject([
       { recipients: [{ disposition: "stale" }] },
@@ -5365,7 +5367,7 @@ describePostgres("account Git PAT authority races", () => {
     ]);
     expect(
       (await f.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
   it("pinned CI machine separates green and failed MR receipts on one SHA", async () => {
     const a = await pinnedFixture("gitlab");
@@ -5474,6 +5476,206 @@ describePostgres("account Git PAT authority races", () => {
         .from(taskEffects)
         .where(eq(taskEffects.effectKind, "provider_merge_reconcile")),
     ).toMatchObject([{ state: "succeeded" }]);
+  });
+  async function consumeMachineInput(f: Awaited<ReturnType<typeof pinnedFixture>>) {
+    const inputs = (await f.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    expect(inputs).toHaveLength(1);
+    const [item] = inputs;
+    if (!item) throw Error("missing queued input");
+    const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+    const attempt = await sendMachineInput(f, item);
+    await f.db.transaction((tx) => settleTransportReceipt(tx, { ...attempt, verdict: "started" }));
+  }
+  async function sendMachineInput(
+    f: Awaited<ReturnType<typeof pinnedFixture>>,
+    item: typeof pendingAgentInputs.$inferSelect,
+  ) {
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    const { dispatchPendingInputsForAgent } = await import("@/server/engine/delivery");
+    const runtimeId = await f.connect();
+    await f.db
+      .update(agents)
+      .set({ runtimeId, state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+      .where(eq(agents.id, item.targetAgentId));
+    await f.db
+      .update(taskEffects)
+      .set({ state: "succeeded" })
+      .where(eq(taskEffects.taskId, f.taskId));
+    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+    await deferredPostCommitWork.run([], () =>
+      dispatchPendingInputsForAgent(reader.db, item.targetAgentId, { throwOnDirectFailure: true }),
+    );
+    const [current] = await f.db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, item.id));
+    const guard = current?.dispatchGuard;
+    if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
+      throw Error("Missing guarded send: " + JSON.stringify(guard));
+    return guard.attempt;
+  }
+  it.each(["unsent", "started", "dropped", "served-first"] as const)(
+    "shared machine dispatch and project deletion: %s",
+    async (mode) => {
+      const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+      const delivery = await import("@/server/engine/delivery");
+      const wake = vi.spyOn(delivery, "ensurePendingInputsDrainableForTask");
+      const a = await pinnedFixture();
+      const loop = await a.activate();
+      const b = await pinnedFixture("github", { otherToken: true });
+      await b.activate();
+      await a.attempt();
+      await b.attempt();
+      const { ci } = machine();
+      const c = await b.claim();
+      b.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      await machine().drain();
+      const inputs = async () =>
+        (await b.db.select().from(pendingAgentInputs)).filter((row) => row.integrationDeliveryId);
+      const items = await inputs();
+      const first = items.find((row) => row.taskId === a.taskId),
+        second = items.find((row) => row.taskId === b.taskId);
+      if (!first || !second || !first.integrationDeliveryId) throw Error("missing inputs");
+      expect(first.integrationDeliveryId).toBe(second.integrationDeliveryId);
+      expect(wake.mock.calls.map(([, id]) => id).sort()).toEqual([a.taskId, b.taskId].sort());
+      wake.mockRestore();
+      const deliveryId = first.integrationDeliveryId;
+      const read = async () =>
+        (
+          await b.db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, deliveryId))
+        )[0];
+      const attempt = mode === "unsent" ? null : await sendMachineInput(a, first);
+      await a.revise(loop.id);
+      await machine().drain();
+      expect((await inputs()).map((i) => i.id).sort()).toEqual(items.map((i) => i.id).sort());
+      expect((await read())?.status).toBe("pending");
+      if (attempt && mode === "served-first")
+        await a.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      await noWorkspace(a.taskId);
+      const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+      const remove = () =>
+        createRemoteAutomation(a.db)
+          .deletion.procedures.project.createCaller(callerContext(a.db, actorUserId))
+          .deleteForAccount({ accountId, id: a.projectId });
+      const uncertain = mode === "started" || mode === "dropped";
+      expect((await remove()).status).toBe(uncertain ? "deleting" : "deleted");
+      const other = await sendMachineInput(b, second);
+      await b.db.transaction((tx) =>
+        settleTransportReceipt(tx, {
+          ...other,
+          verdict: mode === "unsent" ? "started" : "dropped",
+        }),
+      );
+      if (attempt && uncertain) {
+        await b.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, incarnation: randomUUID(), verdict: "started" }),
+        );
+        expect((await read())?.status).toBe("pending");
+        expect(await inputs()).toMatchObject([
+          { id: first.id, deliveryAttemptId: attempt.attemptId },
+        ]);
+        await b.db.transaction((tx) => settleTransportReceipt(tx, { ...attempt, verdict: mode }));
+        await writer.query(
+          "update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
+        );
+        expect((await remove()).status).toBe("deleted");
+      }
+      await b.db.transaction((tx) => settleTransportReceipt(tx, { ...other, verdict: "started" }));
+      expect(await inputs()).toEqual([]);
+      expect(await read()).toMatchObject({
+        status: "settled",
+        decision: mode === "dropped" ? "ignored" : "followup",
+      });
+    },
+  );
+  const noWorkspace = async (taskId: string) => {
+    // The pinned fixture also seeds scalar hook demand, outside the remote pipeline.
+    for (const table of ["project_hook_reconciles", "project_webhook_reconciles"])
+      await writer.query(
+        `delete from ${table} where project_id=(select project_id from tasks where id=$1)`,
+        [taskId],
+      );
+    await writer.db
+      .update(agents)
+      .set({
+        worktreePath: "",
+        runtimeId: null,
+        pid: null,
+        sessionId: null,
+        turnIncarnationId: null,
+      })
+      .where(eq(agents.taskId, taskId));
+  };
+  it.each(["github", "gitlab"] as const)("repository deletion native CI %s", async (provider) => {
+    const f = await pinnedFixture(provider);
+    await f.activate();
+    const { ci } = machine();
+    const job = await f.claim();
+    if (provider === "github") f.replies.push(inventory("failure", "diagnostic"));
+    else f.hooks.failedMr = 7;
+    await ci.complete(job, await ci.run(job));
+    await machine().drain();
+    const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+      (i) => i.integrationDeliveryId,
+    );
+    if (!item) throw Error("missing machine input");
+    const [original] = await f.db
+      .select()
+      .from(integrationInbox)
+      .where(eq(integrationInbox.connectionKey, "forge_machine:ci:v1"));
+    if (!original || (original.provider !== "github" && original.provider !== "gitlab"))
+      throw Error("missing frozen CI");
+    const providerKey = original.provider;
+    const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+    await noWorkspace(f.taskId);
+    const remove = createRemoteAutomation(f.db).deletion.procedures.project.createCaller(
+      callerContext(f.db, actorUserId),
+    );
+    expect(await remove.deleteForAccount({ accountId, id: f.projectId })).toEqual({
+      status: "deleted",
+    });
+    await machine().restart();
+    const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
+    await runTasklessExpiry(f.db, {
+      tables: ["integration_inbox"],
+      now: new Date(Date.now() + 7 * 86400000),
+    });
+    const { insertMachineWork } = await import("@/server/integrations/forge/machine-inbox");
+    const replay = await f.db.transaction((tx) =>
+      insertMachineWork(tx, {
+        accountId,
+        provider: providerKey,
+        connectionKey: original.connectionKey,
+        occurrenceId: original.occurrenceId,
+        payload: original.payload,
+        evidence: {},
+      }),
+    );
+    expect(replay.created).toBe(false);
+    const [receipt] = await writer.query(
+      "select payload,access_target,decision from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where d.id=$1",
+      [item.integrationDeliveryId],
+    );
+    expect(receipt).toMatchObject({
+      payload: {},
+      decision: "ignored",
+      access_target: { frozen: { recipients: [] } },
+    });
+    expect(JSON.stringify(receipt)).not.toContain(f.taskId);
+    expect(
+      await writer.query("select id from pending_agent_inputs where integration_delivery_id=$1", [
+        item.integrationDeliveryId,
+      ]),
+    ).toEqual([]);
   });
   it("pinned CI machine rearms an owned request merged at an advanced head", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -5744,7 +5946,6 @@ describePostgres("account Git PAT authority races", () => {
         return;
       }
       await machine().drain();
-      await release();
       await machine().drain();
       const inputs = (await db.select().from(pendingAgentInputs)).filter(
         (r) => r.integrationDeliveryId,
@@ -5753,9 +5954,12 @@ describePostgres("account Git PAT authority races", () => {
       expect(await db.select().from(resultAttempts)).toMatchObject(
         !attemptId ? [] : [{ state: box ? "submitted" : "changes_requested" }],
       );
+      if (!box) await release();
       if (box) {
         expect(inputs[0]?.payload).toContain("accepted original body");
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
+        await consumeMachineInput(f);
+        await release();
         if (scenario === "mailbox-working") {
           await removeTask();
           await migrate();

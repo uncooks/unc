@@ -634,9 +634,9 @@ async function consume(
       }
     // Keep the original route evidence for owner checks and retirement; a
     // disappeared candidate can never gain permission by waiting for recovery.
-    const candidates = routing.candidates.filter(
-      (candidate) => selected ?? liveProjects.get(candidate.projectId),
-    );
+    const candidates = selected
+      ? routing.candidates
+      : routing.candidates.filter((candidate) => liveProjects.get(candidate.projectId));
     const result = await admitFrozenForgeOccurrence(
       tx,
       {

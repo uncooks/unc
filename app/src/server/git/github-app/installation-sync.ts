@@ -1,4 +1,6 @@
 import {
+  installationLockSql,
+  appEpoch,
   sameBinding,
   currentBinding,
   lockCurrentBinding,
@@ -202,7 +204,6 @@ function isExpectedRow(
   return row?.id === expected.integrationId && row.accountId === expected.accountId;
 }
 
-import { installationLockSql, appEpoch } from "./installation-binding";
 export async function installationAdvisoryLock(tx: SyncTx, installationId: number): Promise<void> {
   await tx.execute(sql`SELECT ${installationLockSql(installationId)}`);
 }
@@ -347,11 +348,10 @@ async function fetchState(
   };
   const original = deps.fence;
   const admission = { stale: false };
-  // Claimless refreshes have no delayed job or receipt lease. Their ordinary
-  // operation gate and locked publication still check the selected authority.
-  const leased = input.receipt || input.jobToken || input.bind || input.trigger === "refresh";
+  // Inline receipts and scheduled claims also need their live lease at each send.
+  const fenced = !!input.receipt || !!input.jobToken || !!input.bind || input.trigger === "refresh";
   async function beforeSend() {
-    if (!leased) return;
+    if (!fenced) return;
     try {
       await db.transaction(async (tx) => {
         if (!input.bind) return check(tx);
@@ -367,7 +367,7 @@ async function fetchState(
       throw error;
     }
   }
-  if (leased)
+  if (fenced)
     deps = {
       ...deps,
       fence: async (send) => {

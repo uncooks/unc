@@ -2241,7 +2241,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
   ) => {
     if (!dispatch) return;
     const deletion = replyAttempt?.deletion;
-    if (deletion && op.type !== "findCommentByMarker") throw new CoverageChangedError();
+    if (deletion && op.type !== "findCommentByMarker" && op.type !== "getCommentTarget")
+      throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, maintenance, !!replyAttempt);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();

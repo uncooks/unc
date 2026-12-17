@@ -7210,7 +7210,7 @@ describePostgres("project remote storage", () => {
     await expect(offlineBackfill(db, manifest, verify)).rejects.toThrow("baseline");
   });
 
-  it("preserves historical receipt and branch namespaces and fences unfinished native fan-out", async () => {
+  it("preserves historical receipt and branch namespaces", async () => {
     const { db } = first;
     const { manifest, proof } = await populated();
     const projectId = owner.projectId;

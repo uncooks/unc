@@ -139,7 +139,7 @@ export function pendingScope(row: Remote, deletion = false) {
   )`;
   // Taskless CI has no legacy repository key. Only narrow complete frozen recipient sets.
   const recipients = sql`i.access_target#>'{frozen,recipients}'`;
-  const machine = sql`(${deletion} and i.connection_key='forge_machine:ci:v1'
+  const machine = sql`((i.connection_key='forge_machine:ci:v1' or i.payload->>'kind'='ci')
     and i.access_target#>>'{frozen,mode}'='pinned_machine'
     and exists(select from ${array(recipients)})
     and not exists(select from ${array(recipients)} r where
@@ -200,8 +200,9 @@ export function pendingScope(row: Remote, deletion = false) {
         or i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb
         or i.access_target#>'{frozen,anchor}' @> ${ref}::jsonb
         or ${pin(sql`d.task_id`)}
-        or (${machine} and ${recipients} @> jsonb_build_array(${ref}::jsonb))
-        or (${machine} is not true and i.access_target#>'{frozen,routing}' is null
+        or (${machine} and exists(select from ${array(recipients)} r where r @> ${ref}::jsonb and (not ${deletion} or r->>'disposition' is null or r->>'disposition' not in ('served','stale') or r ? 'inputId')))
+        or (i.connection_key='forge_machine:request:v1' and i.payload @> ${ref}::jsonb)
+        or (${machine} is not true and i.connection_key<>'forge_machine:request:v1' and i.access_target#>'{frozen,routing}' is null
           and i.access_target#>'{frozen,authority,anchor}' is null
           and i.access_target#>'{frozen,anchor}' is null
           and ${noPin(sql`d.task_id`)}

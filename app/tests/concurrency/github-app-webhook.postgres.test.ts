@@ -115,10 +115,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   let github: FakeGithubApp;
   let unregister: (() => void)[] = [];
 
-  const db = (session: Pick<PostgresSession, "db">): AppDb => session.db;
+  const db = (session: { db: AppDb }): AppDb => session.db;
 
   async function deliver(
-    session: Pick<PostgresSession, "db">,
+    session: { db: AppDb },
     message: ReturnType<typeof signed>,
     headers: { event: string; id: string },
     syncHooks?: Parameters<typeof syncInstallation>[1]["hooks"],
@@ -232,7 +232,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         },
       };
     }
-    const zero = (session: Pick<PostgresSession, "db">, id: string, event = "push") =>
+    const zero = (session: { db: AppDb }, id: string, event = "push") =>
       deliver(
         session,
         lifecycle("push", { repository: { id: 7, full_name: "acme/api" } }),
@@ -244,14 +244,16 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       const [row] = await keeper.query<{ id: string }>(
         "select id from account_integrations where external_id='42'",
       );
-      return { integrationId: row!.id };
+      if (!row) throw Error("missing installation");
+      return { integrationId: row.id };
     }
     it("refreshes only an exact zero-target duplicate on its original incarnation", async () => {
       await bindSeed();
       for (const id of ["old", "historical"]) expect((await zero(first, id)).status).toBe(200);
       const before = await reconcileState();
+      if (!before) throw Error("missing demand");
       expect((await zero(first, "old")).status).toBe(200);
-      expect((await reconcileState())?.generation).toBe(before!.generation + 1);
+      expect((await reconcileState())?.generation).toBe(before.generation + 1);
       await keeper.query(
         "update webhook_deliveries set retry_payload=null where delivery_id='historical'",
       );
@@ -290,7 +292,9 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         expect((await request).status).toBe(500);
         expect((await zero(second, "race")).status).toBe(200);
         expect(await keeper.query("select status from webhook_deliveries")).toHaveLength(1);
-        expect((await reconcileState())!.generation).toBe((await reconcileState())!.reconciled + 1);
+        const state = await reconcileState();
+        if (!state) throw Error("missing demand");
+        expect(state.generation).toBe(state.reconciled + 1);
       },
     );
     it.each(["Remove", "bind"] as const)(
@@ -364,6 +368,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       await bindSeed();
       let reads = 0;
       const before = await reconcileState();
+      if (!before) throw Error("missing demand");
       await expect(
         syncInstallation(first.db, {
           installationId: 42,
@@ -379,8 +384,8 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       ).rejects.toMatchObject({ reason: "conflict" });
       expect(reads).toBe(3);
       expect(await reconcileState()).toEqual({
-        generation: before!.generation + 3,
-        reconciled: before!.reconciled,
+        generation: before.generation + 3,
+        reconciled: before.reconciled,
       });
       expect(await runReconcileJob(third)).toEqual(["42"]);
     });
@@ -425,6 +430,64 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       await worker.complete(item, await worker.run(item));
       expect(await snapshot()).toEqual(before);
       expect(github.requests).toHaveLength(count);
+    });
+    it.each(["current", "rebound", "removed"] as const)(
+      "fences a delayed operation probe at the %s installation",
+      async (mode) => {
+        const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+        const { GithubAppApiError } = await import("@/server/git/github-app/client");
+        const { probeGithubInstallationOperation } =
+          await import("@/server/git/github-app/coverage-source");
+        await seedTargetFence();
+        const original = await freeze("b-target");
+        const entered = barrier(),
+          release = barrier();
+        vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementationOnce(
+          async () => {
+            entered.release();
+            await release.wait;
+            throw new GithubAppApiError("mint", 422);
+          },
+        );
+        const operation = probeGithubInstallationOperation(first.db, original, "readCommitChecks");
+        await Promise.race([entered.wait, operation]);
+        if (mode === "removed")
+          await accountGithubAppRouter.createCaller(context(second.db)).remove(await selected());
+        if (mode !== "current") await bindSeed();
+        const before = await snapshot();
+        release.release();
+        await expect(operation).rejects.toThrow();
+        if (mode === "current") {
+          expect(await snapshot()).not.toEqual(before);
+          expect(await runReconcileJob(third)).toEqual(["42"]);
+        } else expect(await snapshot()).toEqual(before);
+      },
+    );
+    it("stops pagination when the first page returns after reconnect", async () => {
+      await bindSeed();
+      github.setPageSize(1);
+      const entered = barrier(),
+        resume = barrier();
+      let pause = true;
+      github.setIntercept(async ({ path }) => {
+        if (pause && path === "/installation/repositories") {
+          pause = false;
+          entered.release();
+          await resume.wait;
+        }
+        return undefined;
+      });
+      await signal("pages");
+      const { worker, item } = await claimed();
+      const run = worker.run(item);
+      await Promise.race([entered.wait, run]);
+      await bindSeed();
+      const requests = github.requests.length,
+        before = await snapshot();
+      resume.release();
+      await worker.complete(item, await run);
+      expect(github.requests).toHaveLength(requests);
+      expect(await snapshot()).toEqual(before);
     });
     it("refetches when signed demand follows the final page and never transfers the job", async () => {
       await bindSeed();

@@ -1,0 +1,186 @@
+import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import type { Tx } from "@/server/task-state/tx";
+import {
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+  integrationReceipts,
+  pendingAgentInputs,
+  projects,
+  tasks,
+} from "@/server/db/schema";
+import { lockRemoteCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
+import { forgeFrozenAuthoritySchema } from "./contracts";
+import { MACHINE_MODE } from "./machine-inbox";
+export const recipientSchema = z.object({
+  taskId: z.string(),
+  projectId: z.string(),
+  remoteId: z.string(),
+  attemptId: z.string().nullable(),
+  subscriptionId: z.uuid(),
+  revisionId: z.uuid(),
+  runAs: z.string(),
+  activation: z.string(),
+  disposition: z.enum(["pending", "served", "stale"]),
+  inputId: z.string().optional(),
+  mailboxId: z.string().optional(),
+});
+export const machineReceiptSchema = z.object({
+  mode: z.literal(MACHINE_MODE),
+  head: z.string(),
+  transfer: forgeFrozenAuthoritySchema.optional(),
+  mr: z.number().optional(),
+  logOwnerTaskId: z.string().nullable(),
+  recipients: z.array(recipientSchema),
+});
+export type Recipient = z.infer<typeof recipientSchema>;
+
+type Input = typeof pendingAgentInputs.$inferSelect;
+type Delivery = typeof work.$inferSelect;
+type Receipt = z.infer<typeof machineReceiptSchema>;
+/** Staged human work always owns a mailbox slot. Machine work owns the exact inbox recipient instead. */
+export function machineGuard(row: Input) {
+  const g = row.dispatchGuard;
+  return g?.kind === "integration_input" && g.staged && g.slotId === null ? g : null;
+}
+export function validQueue(r: Recipient, id: string, i: Input) {
+  const g = machineGuard(i),
+    a = g?.attempt;
+  return (
+    !!g &&
+    g.staged &&
+    !g.prior &&
+    g.deliveryId === id &&
+    i.integrationDeliveryId === id &&
+    i.kind === "integration_delivery" &&
+    i.taskId === r.taskId &&
+    r.inputId === i.id &&
+    r.disposition === "pending" &&
+    (a
+      ? !!i.dispatchClaimedAt &&
+        a.pendingId === i.id &&
+        a.agentId === i.targetAgentId &&
+        a.taskId === i.taskId &&
+        a.attemptId === i.deliveryAttemptId &&
+        a.incarnation === i.sentSpawnIncarnationId &&
+        !!a.runtimeId &&
+        ["pre_frame", "possible_send"].includes(a.phase) &&
+        !a.verdict &&
+        Number.isInteger(a.executionGeneration) &&
+        Number.isFinite(Date.parse(a.deadline))
+      : !i.deliveryAttemptId && !i.dispatchClaimedAt && !i.sentSpawnIncarnationId)
+  );
+}
+export async function saveMachineReceipt(
+  tx: Tx,
+  i: typeof inbox.$inferSelect,
+  d: Delivery,
+  m: Receipt,
+) {
+  const accessTarget = { ...i.accessTarget, frozen: m };
+  await tx.update(inbox).set({ accessTarget }).where(eq(inbox.id, i.id));
+  const served = m.recipients.filter((r) => r.disposition === "served");
+  const decision = served.length || d.decision === "followup" ? "followup" : "ignored";
+  if (m.recipients.some((r) => r.disposition === "pending")) return;
+  if (m.transfer) {
+    if (!d.receiptId) throw Error("Missing transfer receipt");
+    const [receipt] = await tx
+      .update(integrationReceipts)
+      .set({ decision, taskId: served.length === 1 ? served[0]?.taskId : null })
+      .where(
+        and(
+          eq(integrationReceipts.id, d.receiptId),
+          eq(integrationReceipts.accountId, i.accountId),
+          eq(integrationReceipts.payloadHash, i.payloadHash),
+          eq(integrationReceipts.occurrenceId, i.occurrenceId),
+        ),
+      )
+      .returning();
+    if (!receipt) throw Error("Lost transfer receipt");
+    const { sealTransferredDelivery } = await import("./machine-transfer");
+    await sealTransferredDelivery(tx, { ...i, accessTarget }, d, decision);
+  }
+  await tx
+    .update(work)
+    .set({
+      status: "settled",
+      decision,
+      settledAt: sql`clock_timestamp()`,
+      dueAt: null,
+      claimToken: null,
+      claimUntil: null,
+    })
+    .where(eq(work.id, d.id));
+}
+async function receipt(tx: Tx, id: string) {
+  const [row] = await tx
+    .select({ i: inbox, d: work })
+    .from(work)
+    .innerJoin(inbox, eq(inbox.id, work.inboxId))
+    .where(
+      and(
+        eq(work.id, id),
+        eq(work.status, "pending"),
+        sql`${inbox.accessTarget}#>>'{frozen,mode}'='pinned_machine'`,
+      ),
+    )
+    .for("update", { noWait: true });
+  if (!row) throw Error("Missing live machine receipt");
+  return { ...row, m: machineReceiptSchema.parse(row.i.accessTarget.frozen) };
+}
+export async function closeMachineSlot(tx: Tx, id: string, task: string, slot: string) {
+  const { i, d, m } = await receipt(tx, id);
+  const r = m.recipients.find((r) => r.taskId === task && r.mailboxId === slot);
+  if (r?.inputId || r?.disposition !== "pending") throw Error("Missing live mailbox recipient");
+  r.disposition = "stale";
+  await saveMachineReceipt(tx, i, d, m);
+}
+export async function progressMachineInput(tx: Tx, row: Input, served: boolean) {
+  const guard = machineGuard(row);
+  if (!guard) return;
+  const { i, d, m } = await receipt(tx, guard.deliveryId);
+  const r = m.recipients.find((r) => r.inputId === row.id);
+  if (!r || !validQueue(r, d.id, row)) throw Error("Inconsistent machine transport");
+  r.disposition = served ? "served" : "stale";
+  delete r.inputId;
+  await saveMachineReceipt(tx, i, d, m);
+}
+export async function machineAdmission(tx: Tx, row: Input) {
+  const g = machineGuard(row);
+  if (!g) throw Error("Missing machine guard");
+  const [sample] = await tx
+    .select({ i: inbox })
+    .from(work)
+    .innerJoin(inbox, eq(inbox.id, work.inboxId))
+    .where(eq(work.id, g.deliveryId));
+  const r = machineReceiptSchema
+    .parse(sample?.i.accessTarget.frozen)
+    .recipients.find((r) => r.inputId === row.id);
+  if (!sample || !r) throw Error("Missing machine input owner");
+  const accountId = sample.i.accountId;
+  const account = await lockRemoteCoverage(tx, accountId, { deletionOwned: true });
+  await lockRemoteFenceTarget(tx, { accountId, projectId: r.projectId, remoteId: r.remoteId });
+  return async (writer: Tx) => {
+    const { m, d } = await receipt(writer, g.deliveryId);
+    const current = m.recipients.find((r) => r.inputId === row.id);
+    const [live] = await writer
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, row.id))
+      .for("update");
+    if (!live || !current || !validQueue(current, d.id, live)) throw Error("Lost machine input");
+    const [owner] = await writer
+      .select({ deleting: projects.canvasDeletionStartedAt })
+      .from(tasks)
+      .innerJoin(projects, eq(tasks.projectId, projects.id))
+      .where(
+        and(
+          eq(tasks.id, row.taskId),
+          eq(tasks.remoteId, current.remoteId),
+          eq(projects.id, current.projectId),
+          eq(projects.accountId, accountId),
+        ),
+      );
+    return !!owner && !owner.deleting && !account.deletionStartedAt;
+  };
+}

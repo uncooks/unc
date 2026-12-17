@@ -42,6 +42,8 @@ export function outboundLaneSql(staged: boolean) {
     : sql`not ${remote}`;
 }
 
+export function replyEndpoint(project: ReturnType<typeof sql>) {
+  return sql`${project} in (${journal.projectId},${journal.destination}#>>'{coordinates,authority,anchor,projectId}',${journal.destination}#>>'{coordinates,sourceAuthority,anchor,projectId}')`;
+}
 export const replyOwnersOpen = sql`(select a.deletion_started_at is null from accounts a where a.id=integration_outbox.account_id) is not false
-          and not exists(select from projects p where p.canvas_deletion_started_at is not null and p.id in
-          (integration_outbox.project_id,integration_outbox.destination#>>'{coordinates,sourceAuthority,anchor,projectId}'))`;
+          and not exists(select from projects p where p.canvas_deletion_started_at is not null and ${replyEndpoint(sql`p.id`)})`;

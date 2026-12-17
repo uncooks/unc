@@ -129,45 +129,24 @@ async function validateSource(
   )
     return null;
   let automation: RemoteAnchor | null = null;
-  if (source.kind === "installation" || selectAutomation) {
+  if (selectAutomation) {
     try {
       automation = (await requireRemoteSelection(tx, target)).anchor;
     } catch (error) {
       if (!(error instanceof CoverageChangedError)) throw error;
     }
   }
-  if (source.kind === "direct") {
-    if (
-      !remote.webhookSecret ||
-      remote.webhookId !== source.hookId ||
-      remote.webhookInstalledGeneration !== source.installedGeneration ||
-      remote.webhookCallbackUrl !== source.callback.url ||
-      (source.callback.route === "legacy" && legacyOriginId(target) !== target.remoteId)
-    )
-      return null;
-    return { input, automation };
-  }
-  const installation = input.payload.installation ?? null;
+  if (source.kind !== "direct") return null;
+
   if (
-    target.provider !== "github" ||
-    !isJsonObject(installation) ||
-    wireId(installation.id) !== source.installationId ||
-    automation?.kind !== "github_app" ||
-    automation.integrationId !== source.integrationId ||
-    automation.installationId !== source.installationId
+    !remote.webhookSecret ||
+    remote.webhookId !== source.hookId ||
+    remote.webhookInstalledGeneration !== source.installedGeneration ||
+    remote.webhookCallbackUrl !== source.callback.url ||
+    (source.callback.route === "legacy" && legacyOriginId(target) !== target.remoteId)
   )
     return null;
-  return {
-    input: {
-      ...input,
-      source: {
-        ...source,
-        lifecycleRevision: automation.lifecycleRevision,
-        accessRevision: automation.accessRevision,
-      },
-    },
-    automation,
-  };
+  return { input, automation };
 }
 
 function checkEnvelope(row: Receipt, event: string, hash: string) {
@@ -398,7 +377,7 @@ async function ingest(
 ): Promise<RemoteHookAdmissionOutcome> {
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
-    throw new Error("Installation delivery requires a fanout receipt");
+    throw new Error("Installation delivery requires atomic inbox admission");
   const admission = await claimDirect(db, input, false, undefined, undefined, consumer.firstBind);
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
@@ -427,13 +406,12 @@ export async function recoverRemoteHookDeliveries(
   let failed = 0;
   for (const row of due) {
     try {
-      if (row.scope === "remote") {
-        const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
-        const admission = await claimDirect(db, input, true, options.now, row.id);
-        if ("claimed" in admission) {
-          retried++;
-          await runDirect(db, admission.claimed, consumer, options.now);
-        }
+      const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+      if (input.source.kind !== "direct") throw Error("Invalid direct receipt");
+      const admission = await claimDirect(db, input, true, options.now, row.id);
+      if ("claimed" in admission) {
+        retried++;
+        await runDirect(db, admission.claimed, consumer, options.now);
       }
     } catch {
       // Retry metadata, not request payload or exception text, is the durable diagnostic.

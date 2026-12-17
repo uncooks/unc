@@ -1,10 +1,15 @@
+import {
+  type Recipient,
+  recipientSchema,
+  machineReceiptSchema,
+  saveMachineReceipt,
+} from "./machine-progress";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
-import { z } from "zod";
+
 import type { AppDb } from "@/server/db/client";
 import {
   forgeCiHeadStates as heads,
-  integrationReceipts,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
   projectLoops,
@@ -49,12 +54,11 @@ import {
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   forgeCiPayloadSchema,
-  forgeFrozenAuthoritySchema,
   forgeConnectionKey,
   forgeRepoRoutingKey,
   forgeRemoteSubscriptionConfigSchema,
 } from "./contracts";
-import { CI_KEY, insertMachineWork, MACHINE_MODE } from "./machine-inbox";
+import { CI_KEY, insertMachineWork } from "./machine-inbox";
 import {
   readForgeRemote,
   resolveRetainedForgeRemoteAuthority,
@@ -65,29 +69,6 @@ import {
 import { FORGE_OWNER_RESOLVER } from "./routing-types";
 
 type Receipt = Parameters<PinnedCiReceiptWriter>[1];
-const recipientSchema = z.object({
-  taskId: z.string(),
-  projectId: z.string(),
-  remoteId: z.string(),
-  attemptId: z.string().nullable(),
-  subscriptionId: z.uuid(),
-  revisionId: z.uuid(),
-  runAs: z.string(),
-  activation: z.string(),
-  disposition: z.enum(["pending", "served", "stale"]),
-  inputId: z.string().optional(),
-  mailboxId: z.string().optional(),
-});
-export const machineReceiptSchema = z.object({
-  mode: z.literal(MACHINE_MODE),
-  head: z.string(),
-  transfer: forgeFrozenAuthoritySchema.optional(),
-  mr: z.number().optional(),
-  logOwnerTaskId: z.string().nullable(),
-  recipients: z.array(recipientSchema),
-});
-type Recipient = z.infer<typeof recipientSchema>;
-
 async function route(
   tx: Tx,
   owner: Pick<PinnedOwner, "pin" | "taskId">,
@@ -267,7 +248,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     const mark = payload.settlement;
     const evidence = machineReceiptSchema.parse(input.accessTarget.frozen);
     const r = evidence.recipients.find((t) => t.taskId === taskId);
-    if (!mark || !payload.headSha || r?.disposition !== "pending") return null;
+    if (!mark || !payload.headSha || r?.disposition !== "pending" || r.inputId) return null;
     if (input.provider !== "gitlab" && input.provider !== "github") return null;
     const { attemptId } = r;
     await lockRemoteCoverage(tx, input.accountId);
@@ -537,52 +518,17 @@ async function serve(db: AppDb, id: string, taskId: string) {
         );
         post = decision.postCommit;
       }
-      r.disposition = "served";
       r.inputId = inputId.id;
       event = inputId.event;
       await finishRemoteFence(tx, pin);
     }
-    await tx
-      .update(inbox)
-      .set({ accessTarget: { ...input.accessTarget, frozen: evidence } })
-      .where(eq(inbox.id, input.id));
-    if (
-      evidence.transfer &&
-      current.delivery.receiptId &&
-      !r.mailboxId &&
-      evidence.recipients.every((t) => t.disposition !== "pending")
-    ) {
-      const served = evidence.recipients.filter((t) => t.disposition === "served");
-      await tx
-        .update(integrationReceipts)
-        .set({
-          decision: served.length ? "followup" : "ignored",
-          taskId: served.length === 1 ? served[0]?.taskId : null,
-        })
-        .where(eq(integrationReceipts.id, current.delivery.receiptId));
-    }
-    if (evidence.recipients.every((t) => t.disposition !== "pending")) {
-      const decision = evidence.recipients.some((t) => t.inputId) ? "followup" : "ignored";
-      if (evidence.transfer) {
-        const { sealTransferredDelivery } = await import("./machine-transfer");
-        await sealTransferredDelivery(tx, input, current.delivery, decision);
-      }
-      await tx
-        .update(work)
-        .set({
-          status: "settled",
-          decision,
-          settledAt: await dueWorkTime(tx),
-          dueAt: null,
-        })
-        .where(eq(work.id, id));
-    }
+    await saveMachineReceipt(tx, input, current.delivery, evidence);
     await publish("integration_inbox_deliveries");
-    return { post, event, served: r.disposition === "served" };
+    return { post, event, enqueued: !!r.inputId };
   });
   if (result?.post) await publishProviderSignalReviewPostCommit(db, result.post);
   if (result?.event) await publishInsertedTaskEvent(db, result.event);
-  if (result?.served) await ensurePendingInputsDrainableForTask(db, taskId);
+  if (result?.enqueued) await ensurePendingInputsDrainableForTask(db, taskId);
   return !!result;
 }
 
@@ -591,6 +537,11 @@ export async function deliverMachineCi(db: AppDb, id: string) {
   if (!row) return 0;
   let count = 0;
   for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)
-    if (recipient.disposition === "pending" && (await serve(db, id, recipient.taskId))) count++;
+    if (
+      recipient.disposition === "pending" &&
+      !recipient.inputId &&
+      (await serve(db, id, recipient.taskId))
+    )
+      count++;
   return count;
 }
