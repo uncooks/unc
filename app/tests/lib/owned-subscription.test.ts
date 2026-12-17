@@ -82,10 +82,15 @@ describe("subscribeWhileAlive", () => {
     const { subscribeWhileAlive } = await import("@/lib/owned-subscription");
     const events = source();
     const owner = {};
-    const dispose = subscribeWhileAlive(owner, events.subscribe, () => {});
+    const seen: object[] = [];
+    const dispose = subscribeWhileAlive(owner, events.subscribe, (live) => {
+      seen.push(live);
+    });
     dispose();
     expect(events.listeners.size).toBe(0);
     expect(gc.registrations).toHaveLength(0);
+    events.emit();
+    expect(seen).toHaveLength(0);
   });
 
   it("holds a server render's repository witness and ledger by their QueryClient's lifetime", async () => {

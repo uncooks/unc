@@ -3706,8 +3706,9 @@ function TaskRightSidebar() {
                   <PendingIcon pending={gitPush.isPending} icon={Upload} />
                   Push
                 </DropdownMenuItem>
+                {/* Closes the menu: the dialog takes its place, and a menu
+                    left open behind it drifts past a phone's edge. */}
                 <DropdownMenuItem
-                  closeOnClick={false}
                   onClick={() => {
                     if (gitBusy) {
                       toast.info("A git action is already running");

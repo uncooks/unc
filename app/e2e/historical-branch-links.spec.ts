@@ -1145,6 +1145,15 @@ for (const mobile of [false, true]) {
         const item = page.getByRole("menuitem", { name: "Push with SSH key…" });
         await expect(item).toBeEnabled();
         await item.click();
+        // The menu closes as the dialog opens: nothing behind the dialog sits
+        // past a phone's right edge, widening the viewport it is centred in.
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            ),
+          )
+          .toBe(0);
         const dialog = page.getByRole("dialog", { name: "Push branch via SSH" });
         await dialog
           .getByRole("textbox", { name: "SSH private key" })
