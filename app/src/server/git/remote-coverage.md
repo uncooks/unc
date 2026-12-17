@@ -14,6 +14,14 @@ The opt-in API is server only. No project, task, hook or Forge route switches im
 
 ### Stopped database access
 
+**Populated scalar database: stop here.** This manual SSH procedure does
+not apply to that conversion. The normal migration records project holds.
+On startup the matched app checks the inventory and keeps ordinary work
+disabled. It rejects `UNC_GIT_MAINTENANCE` or `UNC_SIGNED_POLICY_ACTIVATION_DIR`
+before listening. Keep ingress closed and the holds intact. The offline
+conversion owner is responsible for the
+[startup, observer and signing handoff](remote-hook-cutover.md#joint-operator-handoff).
+
 Keep general ingress closed and config edits frozen until these checks pass.
 Drain old jobs, runtime sockets, app replicas and in-flight credential refreshes;
 stop the old runtimes so their in-memory SSH jobs cannot resume. Take compatible
@@ -273,7 +281,10 @@ observer_cli() {
 }
 ```
 
-Both:
+**Do not start manual activation after a populated scalar conversion.**
+The [automatic hold](#stopped-database-access) applies to both command groups.
+
+For either command group when manual activation applies:
 
 ```sh
 observer_cli observers < "$TRANSFER" > "$CUTOVER_DIR/original.json"
