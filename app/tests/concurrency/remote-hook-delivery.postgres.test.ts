@@ -2009,12 +2009,14 @@ describePostgres("remote webhook transport", () => {
               eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
             )
             .where(eq(integrationInbox.eventClass, "fresh"));
-          return Promise.all(
-            originals.map(async (row) => ({
+          const proofs = [];
+          for (const row of originals) {
+            proofs.push({
               original: row.d.id === h.held.id,
               withdrawn: await hasRetraction(tx, row),
-            })),
-          );
+            });
+          }
+          return proofs;
         });
         expect(proved).toEqual(
           expect.arrayContaining([
