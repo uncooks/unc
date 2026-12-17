@@ -84,7 +84,11 @@ export function matchesAutomationWinnerSql(pin: SQL) {
           between statement_timestamp()-${GITHUB_APP_CAPABILITY_TTL_MS} * interval '1 millisecond' and statement_timestamp()
         and ${pushPermissions}
       else k.retire_requested_at is null and k.status in ('active','retiring')
-        and s.bind_target=t.origin and s.ciphertext is not null
+        -- Match gitTokenBinding on stored origins without changing authenticated binding bytes.
+        and (s.bind_target=t.origin or (t.provider='github'
+          and t.origin in ('https://github.com','https://www.github.com')
+          and s.bind_target in ('https://github.com','https://www.github.com')))
+        and s.ciphertext is not null
         and case when c.kind='pat' then
           i.config#>>'{verifiedSecret,id}'=s.id and i.config#>>'{verifiedSecret,updatedAt}'=stamp
           and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key

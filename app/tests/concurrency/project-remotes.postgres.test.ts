@@ -6583,6 +6583,11 @@ describePostgres("project remote storage", () => {
     expect(await openTestSecret(db, owner.accountId, prepared.credential.envelope)).toBe(
       "legacy-pat",
     );
+    for (const options of [undefined, { branchIndependent: true }] as const) {
+      const current = await remoteConnection.currentRemoteSelection(db, prepared.anchor, options);
+      expect(current.anchor).toEqual(prepared.anchor);
+      expect(current.envelope).toEqual(legacy.envelope);
+    }
     await db.transaction((tx) => assertRemoteCredential(tx, prepared));
     await db
       .insert(accountIntegrationProjects)

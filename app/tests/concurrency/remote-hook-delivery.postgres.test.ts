@@ -1115,19 +1115,18 @@ describePostgres("remote webhook transport", () => {
         );
     }
 
-    async function installPat(row: Remote, projectIds = [row.target.projectId]) {
+    async function installPat(
+      row: Remote,
+      projectIds = [row.target.projectId],
+      binding = gitTokenBinding(row.target.origin),
+    ) {
       const { projectId, remoteId } = row.target;
       const { integrationId } = await createGitPat(first.db, {
         accountId,
         actorUserId: userId,
         gitProvider: row.target.provider,
         repoUrls: [row.target.repoUrl],
-        token: await sealTestSecret(
-          first.db,
-          accountId,
-          "direct-test-pat",
-          gitTokenBinding(row.target.origin),
-        ),
+        token: await sealTestSecret(first.db, accountId, "direct-test-pat", binding),
         access: { mode: "selected_projects", projectIds },
       });
       const { anchor } = await requireRemoteSelection(first.db, { accountId, projectId, remoteId });
@@ -2189,10 +2188,18 @@ describePostgres("remote webhook transport", () => {
       artifactSha: string,
       resolverOnly = false,
       native = false,
+      www = false,
     ) {
       const row = await remote("project", "b", "shared");
       if (native) await installApp(["project"]);
-      else await installPat(row);
+      else
+        await installPat(
+          row,
+          undefined,
+          www
+            ? { ...gitTokenBinding(row.target.origin), target: "https://www.github.com" }
+            : undefined,
+        );
       const b = await activate(row, event);
       const a = await remote("project", "a", "scalar", "github", "101");
       const [aRemote] = await first.db
@@ -3463,9 +3470,19 @@ describePostgres("remote webhook transport", () => {
       "displaced",
       "permission",
       "nonwriter",
+      "alias",
+      "wrong origin",
+      "wrong port",
+      "changed owner",
     ])("held tag demand is bound for proof and delivery-only waits (%s)", async (mode) => {
       const native = ["installation", "unchanged", "tied", "permission"].includes(mode);
-      const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha, false, native);
+      const { b, taskId } = await preparePinnedPrOwner(
+        "comment.created",
+        headSha,
+        false,
+        native,
+        mode === "alias",
+      );
       const { currentRemoteSelection } = await import("@/server/git/remote-connection");
       const { CoverageChangedError } = await import("@/server/git/coverage-changed-error");
       const { anchor } = await requireRemoteSelection(first.db, b.target);
@@ -3521,14 +3538,25 @@ describePostgres("remote webhook transport", () => {
       expect(await wake(runtimeId)).toBe(true);
       expect(await wake(other.runtimeId)).toBe(false);
       expect(await wake(runtimeId, "candidate")).toBe(true);
-      if (["unchanged", "tied", "displaced", "permission", "nonwriter"].includes(mode)) {
+      if (!["expiry", "disabled", "config", "installation"].includes(mode)) {
+        if (mode === "wrong origin" || mode === "wrong port")
+          await first.query("update secrets set bind_target=$1 where id=$2", [
+            mode === "wrong port"
+              ? "https://www.github.com:8443"
+              : "https://www.github.com.invalid",
+            must(anchor.slot, "PAT slot").secretId,
+          ]);
+        if (mode === "changed owner")
+          await first.query("update secrets set scope_id='another-owner' where id=$1", [
+            must(anchor.slot, "PAT slot").secretId,
+          ]);
         if (mode === "tied" || mode === "displaced" || mode === "nonwriter")
           await installApp(["project"], "competitor", "43");
         if (mode === "permission" || mode === "nonwriter")
           await first.query(
             "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,contents}','\"read\"') where provider='github_app'",
           );
-        const active = mode === "unchanged" || mode === "nonwriter";
+        const active = mode === "unchanged" || mode === "nonwriter" || mode === "alias";
         if (mode === "displaced")
           expect((await requireRemoteSelection(second.db, b.target)).anchor.integrationId).toBe(
             "competitor",
@@ -3537,9 +3565,15 @@ describePostgres("remote webhook transport", () => {
           await expect(requireRemoteSelection(second.db, b.target)).rejects.toBeInstanceOf(
             CoverageChangedError,
           );
-        const dispatch = currentRemoteSelection(second.db, anchor, { branchIndependent: true });
-        if (active) expect((await dispatch).anchor).toEqual(anchor);
-        else await expect(dispatch).rejects.toBeInstanceOf(CoverageChangedError);
+        for (const options of [undefined, { branchIndependent: true }] as const) {
+          const dispatch = currentRemoteSelection(second.db, anchor, options);
+          if (active) {
+            const selected = await dispatch;
+            expect(selected.anchor).toEqual(anchor);
+            if (mode === "alias")
+              expect(selected.envelope?.bind.target).toBe("https://www.github.com");
+          } else await expect(dispatch).rejects.toBeInstanceOf(CoverageChangedError);
+        }
         expect(await wake(runtimeId)).toBe(active);
         expect(await wake(runtimeId, "candidate")).toBe(active);
         const { routingRuntimeNotHeldSql } = await import("@/server/runtime/repository-reach");
