@@ -24,7 +24,8 @@ export function NoticeShell({ children }: { children: React.ReactNode }) {
   const notices = all.filter(
     (n) =>
       n.kind !== "webhookRegistrationFailed" ||
-      (n.action?.type === "projectSettings" && !!n.action.remoteId === surfaces?.remotes),
+      !surfaces ||
+      (n.action?.type === "projectSettings" && !!n.action.remoteId === surfaces.remotes),
   );
   const notice = notices[0] ?? null;
 

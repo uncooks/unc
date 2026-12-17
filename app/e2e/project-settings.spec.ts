@@ -1437,6 +1437,10 @@ test.describe("Project settings — attach a repository", () => {
       const notice = page.getByTestId("notice-bar");
       await expect(notice).toContainText("Use a token with the api scope", { timeout: UI_TIMEOUT });
       await expect(notice).not.toContainText("private provider detail");
+      // A cold page has no client capability result to enable the notice band.
+      const html = await (await page.request.get("/home")).text();
+      expect(html).toContain('data-testid="notice-bar"');
+      expect(html).toContain("--banner-h:var(--notice-bar-h)");
       await action.click();
       const webhook = page.getByTestId("settings-webhook-setup");
       await expect(webhook).toHaveText("Register");
@@ -2146,6 +2150,16 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       .filter({ hasText: "group/notice" })
       .getByRole("button");
     await expect(link).toBeVisible();
+    // General refetches the rows on mount; focus verifies B with its own read.
+    f.refuseNext("get", "CONFLICT", SETUP_CHANGED_MESSAGE);
+    f.refuseNext("get", "CONFLICT", SETUP_CHANGED_MESSAGE);
+    await link.click();
+    await expect(page.getByTestId("attachment-focus")).toBeVisible();
+    await page.getByTestId("attachment-focus-retry").click();
+    await expect(panel).toContainText("group/notice");
+    await page.getByTestId("settings-modal-back").click();
+    await switchTab(page, "desktop", "loops", "Loops");
+    await expect(link).toBeVisible();
     f.retire(project.id, "second");
     await link.click();
     await expect(
@@ -2339,7 +2353,12 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await page.getByRole("button", { name: "Forge events" }).click();
       await expect.poll(() => f.callsTo("loop.listProjectForgeEvents").length).toBeGreaterThan(0);
       await page.getByTestId("settings-modal-back").click();
-      await notice.getByRole("button").press("Enter");
+      await expect(page.getByTestId("settings-modal-back")).toHaveCount(0);
+      const noticeAction = notice.getByRole("button");
+      await noticeAction.click({ trial: true });
+      await noticeAction.focus();
+      await expect(noticeAction).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect(panel).toContainText(url);
       await expect(panel.locator(`[id="forge-${b}"]`)).toBeFocused();
       await page.keyboard.press("Tab");
@@ -2378,7 +2397,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           marker: null,
         },
       });
-      await retirement.getByRole("button", { name: "Check again" }).click();
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await expect(retirement).toContainText("actual-blocker");
       await expect(retirement).not.toContainText("different-owner");
       await retirement

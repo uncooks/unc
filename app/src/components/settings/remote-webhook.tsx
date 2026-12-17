@@ -62,8 +62,8 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
       try {
         await hook();
       } finally {
-        await utils.projectRemotes.get.invalidate({ projectId: target.projectId });
-        await removal?.refresh();
+        if (removal) await removal.refresh();
+        else await utils.projectRemotes.get.invalidate({ projectId: target.projectId });
       }
     },
     !!removal,

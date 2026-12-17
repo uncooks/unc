@@ -236,9 +236,12 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
       ),
     }));
   }
-  const consume = useEffectEvent((fresh: ProjectRemotesView | null) => {
+  const [failedFocus, setFailedFocus] = useState<string>();
+  const [focusAttempt, setFocusAttempt] = useState(0);
+  const consume = useEffectEvent((fresh: ProjectRemotesView) => {
+    setFailedFocus(undefined);
     settings?.clearProjectFocus();
-    const attached = fresh?.remotes.filter((r) => r.state === "attached") ?? [];
+    const attached = fresh.remotes.filter((r) => r.state === "attached");
     const remote = attached.find((r) => r.id === focusId);
     if (!remote) {
       toast.error("This repository is no longer available. Check settings again.");
@@ -255,13 +258,13 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
         if (active) consume(fresh);
       },
       () => {
-        if (active) consume(null);
+        if (active) setFailedFocus(focusId);
       },
     );
     return () => {
       active = false;
     };
-  }, [focus, focusId]);
+  }, [focus, focusId, focusAttempt]);
 
   function openAddForm(mode: "attach" | "add"): void {
     if (!subview) return;
@@ -419,6 +422,15 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
         ) : undefined
       }
     >
+      {focus && focusId && failedFocus === focusId ? (
+        <ReconcileRetry
+          testId="attachment-focus"
+          onRetry={() => {
+            setFailedFocus(undefined);
+            setFocusAttempt((n) => n + 1);
+          }}
+        />
+      ) : null}
       {body}
     </SettingsSection>
   );
@@ -1003,6 +1015,7 @@ function RemoveRemoteDialog({
   onClose?: () => void;
 }) {
   const retiring = remote.state === "retiring";
+  const queryClient = useQueryClient();
   const { surfaces } = useRemoteSurfaces();
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
@@ -1101,6 +1114,32 @@ function RemoveRemoteDialog({
       setCheckFailed(false);
     };
   }, [open]);
+
+  // Cleanup can change without advancing the attachment version. Follow the
+  // same project invalidation as Manage, without treating local reads as signals.
+  const refreshDrain = useEffectEvent(() => {
+    if (fence.stale || removing.current) return;
+    const id = ++session.current;
+    setCheck({ status: "checking" });
+    void preflight(id, view.version, true);
+  });
+  useEffect(() => {
+    if (!open || !retiring) return;
+    const queryKey = getQueryKey(
+      trpc.projectRemotes.get,
+      { accountId: owner.accountId, projectId: owner.projectId },
+      "query",
+    );
+    const cache = queryClient.getQueryCache();
+    return cache.subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.action.type === "invalidate" &&
+        event.query === cache.find({ queryKey, exact: true })
+      )
+        refreshDrain();
+    });
+  }, [open, retiring, queryClient, owner.accountId, owner.projectId]);
 
   async function confirmRemove(): Promise<void> {
     if (!clean || removing.current) return;

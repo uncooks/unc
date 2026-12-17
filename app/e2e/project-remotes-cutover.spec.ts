@@ -160,7 +160,7 @@ const PROVIDER_OPS: FakeProviderOpResults = {
         }
       : {
           ok: false,
-          error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", mutationUnsent: true },
+          error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", unsent: true },
         };
   },
   registerWebhook: (command) => {
