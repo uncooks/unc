@@ -3125,6 +3125,27 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await expect(view.create).toHaveCount(0);
   }
   const missingLine = `Branch "${TYPED}" does not exist on b.`;
+  /**
+   * The browser's next check of `branch`, received whole; with `evidence`,
+   * one that asks for the policy evidence a typed missing branch needs. A
+   * check before it can show the same missing line without Create, so a
+   * negative assertion waits for this one.
+   */
+  function typedCheckReply(page: Page, branch: string, evidence = true) {
+    return page
+      .waitForResponse((response) => {
+        const url = decodeURIComponent(response.url());
+        return (
+          url.includes("project.checkBranchExists") &&
+          (!evidence || url.includes('"policyEvidence"')) &&
+          url.includes(`"branch":"${branch}"`)
+        );
+      })
+      .then(async (response) => {
+        await response.finished();
+        return response;
+      });
+  }
   /** No Create, no typed-intent consent, Go blocked as missing. */
   async function expectMissingWithoutCreate(page: Page) {
     const view = ui(page);
@@ -3938,10 +3959,14 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       const client = await apiClient(page);
       provider.answer(B_ID, TYPED, name);
       const opsBefore = provider.ops.length;
+      const reply = typedCheckReply(page, TYPED);
       await typedGoal(page, client, fixture("misc"));
       await expect
         .poll(() => provider.sent(B_ID, TYPED, opsBefore))
         .toContain("branch_rules:installation");
+      // The evidence answer itself has reached the page and been rendered.
+      expect((await reply).ok()).toBe(true);
+      await nextFrame(page);
       await expectMissingWithoutCreate(page);
     });
   }
@@ -4005,17 +4030,32 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await view.create.click();
     await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
 
-    // A locked goal: its saved missing branch offers nothing to create.
+    // A locked goal: the same typed missing branch, Create offered while the
+    // goal is editable, offers nothing once it is locked, and no consent is
+    // recorded from a check read after the lock.
     const locked = await createGoal(client, target);
+    await openTask(page, locked);
+    await expect(view.rest).toHaveText("develop", { timeout: 20_000 });
+    await view.rest.click();
+    await view.rest.fill(TYPED);
+    await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
     await client.e2e.setSidebarTaskSource.mutate({
       projectId: target.projectId,
       taskId: locked,
       source: "schedule",
     });
+    const reply = typedCheckReply(page, TYPED, false);
     await openTask(page, locked);
     await expect(view.rest).toBeDisabled({ timeout: 20_000 });
+    await expect(view.rest).toHaveText(TYPED);
+    expect((await reply).ok()).toBe(true);
     await nextFrame(page);
+    await expect(view.line).toHaveText(`Branch "${TYPED}" does not exist on origin.`);
     await expect(view.create).toHaveCount(0);
+    expect(
+      (await client.task.repositorySetup.query({ projectId: target.projectId, taskId: locked }))
+        .baseProvision,
+    ).toBeNull();
 
     // A scratch task (an answer, no Git) has no Base branch row at all.
     const answer = await client.task.create.mutate({
