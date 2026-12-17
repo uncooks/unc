@@ -29,6 +29,14 @@ const designationSchema = z.union([
   z.strictObject({ status: z.enum(["invalid", "ambiguous"]), slug: id }),
 ]);
 
+export const tagWitnessSchema = z.strictObject({
+  taskId: z.string(),
+  projectId: z.string(),
+  remoteId: z.string(),
+  epoch: z.number(),
+  witness: z.string(),
+});
+
 const hash = z.string().length(64);
 export const revisionSchema = z.strictObject({
   base: hash,

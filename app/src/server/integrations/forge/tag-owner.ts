@@ -1,3 +1,4 @@
+import { tagWitnessSchema } from "./remote-ingress-contracts";
 import { lockForgeIdentity } from "@/server/git/forge-recovery";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -11,20 +12,13 @@ import { FORGE_STAGED_FACT_CONNECTION_KEY as STAGES } from "./staged-fact-namesp
 
 const PROOF = "forge-confirmed-tag:v1";
 export const CHANGE = "forge-tag-prior:v1";
-export const witnessSchema = z.strictObject({
-  taskId: z.string(),
-  projectId: z.string(),
-  remoteId: z.string(),
-  epoch: z.number(),
-  witness: z.string(),
-});
-type Witness = z.infer<typeof witnessSchema>;
+type Witness = z.infer<typeof tagWitnessSchema>;
 const prior = z.strictObject({
   projectId: z.string(),
   taskId: z.string(),
   interval: z.number(),
   heads: z.array(
-    witnessSchema.extend({ head: z.string(), tag: z.string().nullable(), valid: z.boolean() }),
+    tagWitnessSchema.extend({ head: z.string(), tag: z.string().nullable(), valid: z.boolean() }),
   ),
 });
 type Projection = z.infer<typeof prior>["heads"][number];

@@ -1,5 +1,5 @@
 import { recoverRow, restarting } from "@/server/git/forge-recovery";
-import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-owner";
+import { lockTagRepository, nextInterval, tagOwner } from "./tag-owner";
 import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
 import { isDeepStrictEqual } from "node:util";
@@ -27,6 +27,7 @@ import { normalizeCredentiallessForgeFacts } from "./core-facts";
 import { forgeOccurrenceContent } from "./normalize";
 import type { VerifiedStage } from "./remote-ingress";
 import {
+  tagWitnessSchema,
   revisionSchema,
   frozenOccurrenceSchema,
   type ForgeRoutingSnapshot,
@@ -57,7 +58,7 @@ export const tagStageSchema = z.strictObject({
   route: frozenOccurrenceSchema.nullable(),
   support: z.array(z.strictObject({ id: z.uuid(), hash: z.string() })).max(500),
   interval: z.number(),
-  owner: witnessSchema.nullable(),
+  owner: tagWitnessSchema.nullable(),
   head: z.string().nullable(),
   excluded: z.array(z.string()),
   claim: z.strictObject({ token: z.uuid(), until: z.number() }).nullable(),
