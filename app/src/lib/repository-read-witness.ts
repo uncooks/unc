@@ -7,6 +7,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
+import { subscribeWhileAlive } from "@/lib/owned-subscription";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
 
 /**
@@ -59,9 +60,9 @@ export class RepositoryReadWitness {
     client.getQueryCache().subscribe((event) => {
       this.observe(event);
     });
-    onClientCacheReset(() => {
-      this.reads.clear();
-      this.notify();
+    subscribeWhileAlive(this, onClientCacheReset, (witness) => {
+      witness.reads.clear();
+      witness.notify();
     });
   }
 

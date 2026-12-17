@@ -11,6 +11,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 import { clientCacheGeneration, onClientCacheReset } from "@/lib/client-cache/generation";
+import { subscribeWhileAlive } from "@/lib/owned-subscription";
 import {
   readRepositorySignal,
   subscribeRepositorySignal,
@@ -204,13 +205,13 @@ export class RepositoryAccessLedger {
     client.getQueryCache().subscribe((event) => {
       this.observe(event);
     });
-    subscribeRepositorySignal(() => {
-      this.expireGrants();
+    subscribeWhileAlive(this, subscribeRepositorySignal, (ledger) => {
+      ledger.expireGrants();
     });
-    onClientCacheReset(() => {
-      this.pairs.clear();
-      this.reads.clear();
-      this.notify();
+    subscribeWhileAlive(this, onClientCacheReset, (ledger) => {
+      ledger.pairs.clear();
+      ledger.reads.clear();
+      ledger.notify();
     });
   }
 
