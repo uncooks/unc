@@ -17,6 +17,11 @@ export class InstallationTokenCache {
   ): Promise<InstallationToken> {
     const key = JSON.stringify([
       installationId,
+      options.binding && [
+        options.binding.accountId,
+        options.binding.integrationId,
+        options.binding.epoch,
+      ],
       options.repositoryIds ? [...options.repositoryIds].sort((a, b) => a - b) : null,
       options.permissions
         ? Object.entries(options.permissions).sort(([a], [b]) => a.localeCompare(b))

@@ -68,6 +68,7 @@ import {
 } from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
+import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 
 export interface ProjectChange {
   projectId: string;
@@ -176,23 +177,57 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
   return second?.input;
 }
 
-function invalidateProjectDefaultRefFileLists(queryClient: QueryClient, projectId: string) {
-  return queryClient.invalidateQueries({
-    predicate: (query) => {
-      const head = query.queryKey[0];
-      if (
-        !Array.isArray(head) ||
-        (head as readonly string[]).join(".") !== "project.listRepoFiles"
-      ) {
-        return false;
-      }
-      const second = query.queryKey[1] as
-        | { input?: { projectId?: string; ref?: string } }
-        | undefined;
-      const input = second?.input;
-      return input?.projectId === projectId && input.ref === undefined;
+const REPOSITORY_READ_PATHS = new Set([
+  "task.repositorySetup",
+  "project.checkBranchExists",
+  "project.listRepoFiles",
+]);
+
+function repositoryReadPath(queryKey: QueryKey): string | null {
+  const head = queryKey[0];
+  if (!Array.isArray(head)) return null;
+  const path = head.join(".");
+  return REPOSITORY_READ_PATHS.has(path) ? path : null;
+}
+
+/**
+ * Reconnect catch-up for repository reads: a missed project or access change
+ * may have retired a remote or revoked access, so every answer read before
+ * the reconnect stops counting as confirmed now, and is read again.
+ */
+export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> {
+  bumpRepositorySignal();
+  return resetRepositoryReads(queryClient);
+}
+
+/**
+ * Drop every repository read of a project (all projects when none is named):
+ * the task repository setup, branch checks and file trees at any ref or scope.
+ * A project change can retire a remote, move its default or revoke its
+ * integration coverage, and a membership change can revoke access, so nothing
+ * these reads cached may be shown again; mounted readers fetch anew.
+ *
+ * `keepDefaultChecks` leaves the unscoped branch checks to the caller that
+ * already refreshed them, so each is read once per change.
+ */
+export async function resetRepositoryReads(
+  queryClient: QueryClient,
+  projectId?: string,
+  { keepDefaultChecks = false } = {},
+) {
+  const filters = {
+    predicate: (query: { queryKey: QueryKey }) => {
+      const path = repositoryReadPath(query.queryKey);
+      if (!path) return false;
+      const input = (
+        query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
+      )?.input;
+      if (keepDefaultChecks && path === "project.checkBranchExists" && !input?.scope) return false;
+      return projectId === undefined || input?.projectId === projectId;
     },
-  });
+  };
+  await queryClient.cancelQueries(filters);
+  await queryClient.resetQueries(filters);
 }
 
 /**
@@ -851,9 +886,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       reads.push(observeClientWork(read).then(() => undefined));
     };
     const p = pendingRef.current;
-    if (p.projectList) {
+    const resetAllRepositories = p.projectList;
+    if (resetAllRepositories) {
       p.projectList = false;
       add(refreshProjectMembershipThenDoneReads(queryClient));
+      add(resetRepositoryReads(queryClient));
       add(utils.user.listProjectGitEmails.invalidate());
       add(utils.project.listForAccount.invalidate());
       add(utils.account.listMine.invalidate());
@@ -958,8 +995,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.project.listLinks.invalidate());
       add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
+        // The signal's receipt already refreshed the default branch checks.
+        if (!resetAllRepositories)
+          add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
-        add(invalidateProjectDefaultRefFileLists(queryClient, projectId));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
@@ -1021,6 +1060,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
         case "projectListChanged":
+          // Before the batch: a read answered after this point may predate it.
+          bumpRepositorySignal();
           cancelAllHistoricalBranchOpens();
           void trackResourceRead(
             observeClientWork(
@@ -1156,6 +1197,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
+          bumpRepositorySignal(signal.projectId);
           cancelHistoricalBranchOpensForProject(signal.projectId);
           // Fence branch verdicts before publishing the replacement default.
           void trackResourceRead(
@@ -1203,7 +1245,9 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // On `/ws/user` reconnect, reconcile state missed while disconnected.
-  // `/ws/user` has no `?after=` replay, so catch-up splits three ways:
+  // `/ws/user` has no `?after=` replay, so catch-up splits four ways:
+  // - repository reads reset once: a broad refetch between cancellation and
+  //   reset can spend the open file picker's only recovery on a canceled read;
   // - `task.list` (every task in every open project) takes precise
   //   per-project cursor pages + a membership-aware merge for the projects on
   //   screen (`reconcileTaskLists`);
@@ -1217,11 +1261,14 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     const generation = clientCacheGeneration();
     // A failure in one family must not stop waiting for the other.
     await Promise.allSettled([
+      observeClientWork(catchUpRepositoryReads(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) =>
-            !isTaskListQuery(query.queryKey) && !isProjectMembershipGatedQuery(query.queryKey),
+            !isTaskListQuery(query.queryKey) &&
+            !isProjectMembershipGatedQuery(query.queryKey) &&
+            !repositoryReadPath(query.queryKey),
         }),
       ),
       observeClientWork(refreshProjectMembershipThenDoneReads(queryClient)),

@@ -1,3 +1,4 @@
+import { retireAccountInstallationDemand } from "@/server/git/github-app/reconcile-pending";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { taskStateDbNow } from "@/server/task-state/time";
@@ -1249,6 +1250,7 @@ async function runAccountDeletion(
             .where(inArray(pendingInputCancellations.runtimeId, runtimeIds));
           await tx.delete(runtimes).where(inArray(runtimes.id, runtimeIds));
         }
+        await retireAccountInstallationDemand(tx, input.accountId);
         await tx.delete(accounts).where(eq(accounts.id, input.accountId));
         await bumpAuthConfigRevision(tx);
         return { status: "ready" as const, publication };

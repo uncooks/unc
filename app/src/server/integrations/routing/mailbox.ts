@@ -1244,6 +1244,13 @@ export async function appendMachineInput(
     coordinator.id,
     coordinator.wireName,
     notificationId,
+    [],
+    {
+      kind: "integration_input",
+      staged: true,
+      deliveryId: input.deliveryId,
+      slotId: null,
+    },
   );
   if (!inserted.row) throw new RoutingRetry("mailbox_input_conflict");
   if (first)

@@ -5339,6 +5339,7 @@ describePostgres("account Git PAT authority races", () => {
     );
     expect(inputs).toHaveLength(1);
     expect(inputs[0]?.payload).toContain("new");
+    await consumeMachineInput(f);
     const rows = await f.db.select().from(integrationInbox).orderBy(integrationInbox.createdAt);
     expect(rows.map((r) => r.accessTarget.frozen)).toMatchObject([
       { recipients: [{ disposition: "stale" }] },
@@ -5357,6 +5358,7 @@ describePostgres("account Git PAT authority races", () => {
       await ci.complete(c, await ci.run(c));
     }
     await machine().drain();
+    await consumeMachineInput(f);
     const rows = await f.db.select().from(integrationInbox).orderBy(integrationInbox.createdAt);
     expect(rows.map((r) => r.accessTarget.frozen)).toMatchObject([
       { recipients: [{ disposition: "stale" }] },
@@ -5365,7 +5367,7 @@ describePostgres("account Git PAT authority races", () => {
     ]);
     expect(
       (await f.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
   it("pinned CI machine separates green and failed MR receipts on one SHA", async () => {
     const a = await pinnedFixture("gitlab");
@@ -5475,6 +5477,614 @@ describePostgres("account Git PAT authority races", () => {
         .where(eq(taskEffects.effectKind, "provider_merge_reconcile")),
     ).toMatchObject([{ state: "succeeded" }]);
   });
+  async function consumeMachineInput(f: Awaited<ReturnType<typeof pinnedFixture>>) {
+    const inputs = (await f.db.select().from(pendingAgentInputs)).filter(
+      (r) => r.integrationDeliveryId,
+    );
+    expect(inputs).toHaveLength(1);
+    const [item] = inputs;
+    if (!item) throw Error("missing queued input");
+    const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+    const attempt = await sendMachineInput(f, item);
+    await f.db.transaction((tx) => settleTransportReceipt(tx, { ...attempt, verdict: "started" }));
+  }
+  async function sendMachineInput(
+    f: Awaited<ReturnType<typeof pinnedFixture>>,
+    item: typeof pendingAgentInputs.$inferSelect,
+  ) {
+    const current = await dispatchMachineInput(f, item);
+    const guard = current?.dispatchGuard;
+    if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
+      throw Error("Missing guarded send: " + JSON.stringify(guard));
+    return guard.attempt;
+  }
+  async function dispatchMachineInput(
+    f: Fixture,
+    item: typeof pendingAgentInputs.$inferSelect,
+    beforeFence?: () => Promise<void>,
+    expectClaim = false,
+    frames?: string[],
+  ) {
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    const { dispatchPendingInputsForAgent } = await import("@/server/engine/delivery");
+    const runtimeId = await f.connect();
+    await f.db
+      .update(agents)
+      .set({ runtimeId, state: "idle", pid: 42, turnIncarnationId: randomUUID() })
+      .where(eq(agents.id, item.targetAgentId));
+    await f.db
+      .update(taskEffects)
+      .set({ state: "succeeded" })
+      .where(eq(taskEffects.taskId, f.taskId));
+    const original = vi.mocked(sendRuntimeCommand).getMockImplementation();
+    const socket = vi.fn();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "ProviderOp" && original) return original(...args);
+      if ((beforeFence || frames) && args[1].type === "SendInput") {
+        const fence = args[6];
+        if (!fence) throw Error("missing send fence");
+        const text = args[1].text;
+        args[6] = () =>
+          fence(() => {
+            if (frames) frames.push(text);
+            else socket();
+          });
+      }
+      return acceptRuntimeCommand(...args);
+    });
+    const dispatch = deferredPostCommitWork.run([], () =>
+      dispatchPendingInputsForAgent(reader.db, item.targetAgentId, {
+        throwOnDirectFailure: true,
+        onClaimCommitted: beforeFence,
+      }),
+    );
+    if (beforeFence && expectClaim) {
+      const { PendingInputPreDispatchStaleError } = await import("@/server/engine/delivery");
+      await expect(dispatch).rejects.toBeInstanceOf(PendingInputPreDispatchStaleError);
+    } else await dispatch;
+    const [current] = await f.db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, item.id));
+    expect(socket).not.toHaveBeenCalled();
+    return current;
+  }
+  function mockAppMint() {
+    vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "synthetic-installation",
+      expiresAt: new Date(Date.now() + 3600000),
+      permissions: {
+        metadata: "read",
+        contents: "write",
+        pull_requests: "write",
+        actions: "read",
+        statuses: "read",
+        checks: "read",
+        workflows: "write",
+      },
+      repositoryIds: [41],
+      repositorySelection: "selected",
+    });
+  }
+
+  it.each(["uninstalled", "suspended", "sync_failed"] as const)(
+    "native CI App-only recipient %s before enqueue and at dispatch",
+    async (state) => {
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      const poll = async (outcome: "failure" | "success") => {
+        await f.demand();
+        const c = await f.claim();
+        f.replies.push(inventory(outcome));
+        await ci.complete(c, await ci.run(c));
+      };
+      await poll("failure");
+      const { db } = f;
+      const inputs = async () =>
+        (await db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId);
+      const deliveries = () => db.select().from(integrationInboxDeliveries);
+      const [app] = await db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.id, "99"));
+      if (!app) throw Error("missing original App");
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      const disable = async () => {
+        if (state === "uninstalled") {
+          const { createFakeGithubApp, stubFakeGithubAppEnv } =
+            await import("../helpers/fake-github-app");
+          const { syncInstallation } = await import("@/server/git/github-app/installation-sync");
+          stubFakeGithubAppEnv(vi.stubEnv);
+          const github = createFakeGithubApp();
+          expect(
+            await syncInstallation(db, {
+              installationId: 99,
+              trigger: "lifecycle",
+              github: github.deps,
+            }),
+          ).toMatchObject({ kind: "uninstalled" });
+        } else if (state === "suspended") {
+          await writer.query(
+            "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+          );
+        } else
+          await writer.query(
+            "update account_integrations set health_error='sync_failed' where id='99'",
+          );
+        expect(
+          await prepareForgeRemoteAuthority(db, {
+            accountId,
+            remoteId: f.remoteId,
+            projectId: f.projectId,
+          }),
+        ).toBeNull();
+      };
+      const restore = async () => {
+        if (state === "uninstalled") {
+          const { bumpCredentialEpoch } = await import("@/server/external-failure");
+          await db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+        }
+        await db
+          .update(accountIntegrations)
+          .set({
+            disabledAt: null,
+            disabledReason: null,
+            healthError: null,
+            coverage: app.coverage,
+            config: app.config,
+          })
+          .where(eq(accountIntegrations.id, "99"));
+      };
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      await disable();
+      await machine().drain();
+      expect(await inputs()).toHaveLength(0);
+      if (state === "uninstalled") {
+        expect(await deliveries()).toMatchObject([{ status: "settled", decision: "ignored" }]);
+        expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+        expect((await db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+          recipients: [{ disposition: "stale" }],
+        });
+        await restore();
+        await poll("success");
+        await poll("failure");
+      } else {
+        expect(await deliveries()).toMatchObject([{ status: "pending" }]);
+        await restore();
+      }
+      await machine().drain();
+      const [item] = await inputs();
+      if (!item) throw Error("missing live input");
+      await disable();
+      if (state === "uninstalled") {
+        expect(await dispatchMachineInput(f, item)).toBeUndefined();
+        expect(await inputs()).toHaveLength(0);
+        expect(await deliveries()).toContainEqual(
+          expect.objectContaining({
+            id: item.integrationDeliveryId,
+            status: "settled",
+            decision: "ignored",
+          }),
+        );
+        await restore();
+        await poll("success");
+        await poll("failure");
+        await machine().drain();
+        expect((await inputs())[0]?.id).not.toBe(item.id);
+      } else {
+        await expect(dispatchMachineInput(f, item)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(await inputs()).toMatchObject([{ id: item.id, dispatchClaimedAt: null }]);
+        await restore();
+      }
+      await consumeMachineInput(f);
+      expect(await inputs()).toHaveLength(0);
+      expect((await deliveries()).filter((d) => d.decision === "followup")).toHaveLength(1);
+    },
+  );
+
+  it.each(["before enqueue", "queued"] as const)(
+    "native CI disconnect during App suspension retires the recipient (%s)",
+    async (timing) => {
+      const { disconnectRemoteForgeAutomation } =
+        await import("@/server/integrations/forge/automation");
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      await f.demand();
+      const claim = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+      const ref = { accountId, projectId: f.projectId, remoteId: f.remoteId };
+      const grant = await prepareForgeRemoteAuthority(f.db, ref);
+      if (grant?.anchor.kind !== "github_app") throw Error("missing original App");
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      if (timing === "queued") await machine().drain();
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      await writer.query(
+        "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+      );
+      expect(await prepareForgeRemoteAuthority(f.db, ref)).toBeNull();
+      const frames: string[] = [];
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      if (timing === "queued") {
+        if (!item) throw Error("missing queued recipient");
+        await f.db.insert(pendingAgentInputs).values({
+          id: ulid(),
+          taskId: f.taskId,
+          targetAgentId: item.targetAgentId,
+          kind: "review_notice",
+          payload: "next coordinator message",
+          createdAt: new Date(item.createdAt.getTime() + 1),
+        });
+        await expect(dispatchMachineInput(f, item, undefined, false, frames)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(frames).toEqual([]);
+      } else {
+        await machine().drain();
+        expect(await f.db.select().from(pendingAgentInputs)).toHaveLength(0);
+      }
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "pending" },
+      ]);
+      const result = await disconnectRemoteForgeAutomation(
+        f.db,
+        { ...ref, expectedEpoch: grant.activationEpoch },
+        actorUserId,
+      );
+      expect(result.epoch).not.toBe(grant.activationEpoch);
+      if (item)
+        expect(await dispatchMachineInput(f, item, undefined, false, frames)).toBeUndefined();
+      else await machine().drain();
+      expect(frames).toEqual(timing === "queued" ? ["next coordinator message"] : []);
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "ignored" },
+      ]);
+      expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+        recipients: [{ disposition: "stale" }],
+      });
+      expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+    },
+  );
+  it.each(["refresh", "reconnect", "remove"] as const)(
+    "native CI App grant after %s",
+    async (change) => {
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      await f.attempt();
+      mockAppMint();
+      const { ci } = machine();
+      const c = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      await machine().drain();
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (r) => r.integrationDeliveryId,
+      );
+      if (!item) throw Error("missing queued App recipient");
+      const [source] = await f.db.select().from(integrationInbox);
+      expect(source?.accessTarget.frozen).toMatchObject({
+        recipients: [
+          { grant: { authority: { anchor: { kind: "github_app", integrationId: "99" } } } },
+        ],
+      });
+      await writer.query(
+        `update account_integrations set lifecycle_revision=lifecycle_revision+1, coverage=coverage||'[{"repoId":"199","key":"team/else","fullName":"team/else"}]'::jsonb where id='99'`,
+      );
+      if (change === "refresh") await consumeMachineInput(f);
+      else {
+        if (change === "remove")
+          await writer.query("delete from account_integrations where id='99'");
+        else {
+          const { bumpCredentialEpoch } = await import("@/server/external-failure");
+          await f.db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+        }
+        expect(await dispatchMachineInput(f, item)).toBeUndefined();
+      }
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: change === "refresh" ? "followup" : "ignored" },
+      ]);
+    },
+  );
+  it.each(["before claim", "before socket", "after send"] as const)(
+    "native CI replacement %s cannot adopt a queued grant",
+    async (timing) => {
+      const f = await pinnedFixture();
+      await f.activate();
+      await f.attempt();
+      const { ci } = machine();
+      const claim = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+      await machine().drain();
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      if (!item) throw Error("missing queued recipient");
+      const replace = vi.fn(async () => {
+        await replaceGitPat(f.db, { ...f.baseline, token: await sign(REPLACEMENT) });
+        expect(
+          await prepareForgeRemoteAuthority(f.db, {
+            accountId,
+            remoteId: f.remoteId,
+            projectId: f.projectId,
+          }),
+        ).not.toBeNull();
+      });
+      const read = () => f.db.select().from(integrationInboxDeliveries);
+      if (timing === "after send") {
+        const attempt = await sendMachineInput(f, item);
+        await replace();
+        await machine().drain();
+        expect(await read()).toMatchObject([{ status: "pending" }]);
+        const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+        await f.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      } else {
+        if (timing === "before claim") await replace();
+        const gate = vi.fn(async () => {
+          expect(
+            (
+              await f.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, item.id))
+            )[0]?.dispatchGuard,
+          ).toMatchObject({ attempt: { phase: "pre_frame" } });
+          if (timing === "before socket") await replace();
+        });
+        expect(
+          await dispatchMachineInput(f, item, gate, timing === "before socket"),
+        ).toBeUndefined();
+        expect(gate).toHaveBeenCalledTimes(timing === "before socket" ? 1 : 0);
+      }
+      expect(replace).toHaveBeenCalledOnce();
+      expect(await read()).toMatchObject([
+        { status: "settled", decision: timing === "after send" ? "followup" : "ignored" },
+      ]);
+      expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+        recipients: [{ disposition: timing === "after send" ? "served" : "stale" }],
+      });
+    },
+  );
+  it.each([false, true])(
+    "native shared CI clears resident sending only on committed final verdict (replace before drain: %s)",
+    async (replace) => {
+      const a = await pinnedFixture(),
+        b = await pinnedFixture("github", { otherToken: true });
+      await a.activate();
+      await b.activate();
+      await a.attempt();
+      await b.attempt();
+      const { ci } = machine();
+      const c = await b.claim();
+      b.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      if (replace)
+        await replaceGitPat(a.db, { ...a.baseline, token: await sign("fresh-pat", ORIGIN) });
+      await machine().drain();
+      const inputs = (await a.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      expect(inputs).toHaveLength(replace ? 1 : 2);
+      const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+      const attempts = [];
+      for (const f of replace ? [b] : [b, a]) {
+        const item = inputs.find((i) => i.taskId === f.taskId);
+        if (!item) throw Error("missing live input");
+        attempts.push(await sendMachineInput(f, item));
+      }
+      await writer.query(
+        "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+        [a.baseline.integrationId],
+      );
+      expect(
+        await prepareForgeRemoteAuthority(a.db, {
+          accountId,
+          projectId: a.projectId,
+          remoteId: a.remoteId,
+        }),
+      ).toBeNull();
+      const views = [await watchCi(a), await watchCi(b)];
+      for (const v of views) expect(v.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      const last = attempts.pop();
+      if (!last) throw Error("no verdict");
+      for (const attempt of attempts)
+        await b.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      const finish = (rollback: boolean) =>
+        a.db.transaction(async (tx) => {
+          await settleTransportReceipt(tx, { ...last, verdict: "started" });
+          if (rollback) throw Error("rollback final verdict");
+        });
+      await expect(finish(true)).rejects.toThrow("rollback final verdict");
+      for (const v of views) {
+        expect(v.frames.some((frame) => frame.entity?.ciOutcomeHandoff === null)).toBe(false);
+        expect((await v.fresh())?.ciOutcomeHandoff?.stage).toBe("sending");
+      }
+      await finish(false);
+      for (const v of views)
+        expect(v.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+      expect(await a.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "followup" },
+      ]);
+    },
+  );
+  it.each(["unsent", "started", "dropped", "served-first"] as const)(
+    "shared machine dispatch and project deletion: %s",
+    async (mode) => {
+      const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+      const delivery = await import("@/server/engine/delivery");
+      const wake = vi.spyOn(delivery, "ensurePendingInputsDrainableForTask");
+      const a = await pinnedFixture();
+      const loop = await a.activate();
+      const b = await pinnedFixture("github", { otherToken: true });
+      await b.activate();
+      await a.attempt();
+      await b.attempt();
+      const { ci } = machine();
+      const c = await b.claim();
+      b.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      await machine().drain();
+      const inputs = async () =>
+        (await b.db.select().from(pendingAgentInputs)).filter((row) => row.integrationDeliveryId);
+      const items = await inputs();
+      const first = items.find((row) => row.taskId === a.taskId),
+        second = items.find((row) => row.taskId === b.taskId);
+      if (!first || !second || !first.integrationDeliveryId) throw Error("missing inputs");
+      expect(first.integrationDeliveryId).toBe(second.integrationDeliveryId);
+      expect(wake.mock.calls.map(([, id]) => id).sort()).toEqual([a.taskId, b.taskId].sort());
+      wake.mockRestore();
+      const deliveryId = first.integrationDeliveryId;
+      const read = async () =>
+        (
+          await b.db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, deliveryId))
+        )[0];
+      const attempt = mode === "unsent" ? null : await sendMachineInput(a, first);
+      await a.revise(loop.id);
+      await machine().drain();
+      expect((await inputs()).map((i) => i.id).sort()).toEqual(items.map((i) => i.id).sort());
+      expect((await read())?.status).toBe("pending");
+      if (attempt && mode === "served-first")
+        await a.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      await noWorkspace(a.taskId);
+      const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+      const remove = () =>
+        createRemoteAutomation(a.db)
+          .deletion.procedures.project.createCaller(callerContext(a.db, actorUserId))
+          .deleteForAccount({ accountId, id: a.projectId });
+      const uncertain = mode === "started" || mode === "dropped";
+      expect((await remove()).status).toBe(uncertain ? "deleting" : "deleted");
+      const other = await sendMachineInput(b, second);
+      await b.db.transaction((tx) =>
+        settleTransportReceipt(tx, {
+          ...other,
+          verdict: mode === "unsent" ? "started" : "dropped",
+        }),
+      );
+      if (attempt && uncertain) {
+        await b.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, incarnation: randomUUID(), verdict: "started" }),
+        );
+        expect((await read())?.status).toBe("pending");
+        expect(await inputs()).toMatchObject([
+          { id: first.id, deliveryAttemptId: attempt.attemptId },
+        ]);
+        await b.db.transaction((tx) => settleTransportReceipt(tx, { ...attempt, verdict: mode }));
+        await writer.query(
+          "update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
+        );
+        expect((await remove()).status).toBe("deleted");
+      }
+      await b.db.transaction((tx) => settleTransportReceipt(tx, { ...other, verdict: "started" }));
+      expect(await inputs()).toEqual([]);
+      expect(await read()).toMatchObject({
+        status: "settled",
+        decision: mode === "dropped" ? "ignored" : "followup",
+      });
+    },
+  );
+  const noWorkspace = async (taskId: string) => {
+    // The pinned fixture also seeds scalar hook demand, outside the remote pipeline.
+    for (const table of ["project_hook_reconciles", "project_webhook_reconciles"])
+      await writer.query(
+        `delete from ${table} where project_id=(select project_id from tasks where id=$1)`,
+        [taskId],
+      );
+    await writer.db
+      .update(agents)
+      .set({
+        worktreePath: "",
+        runtimeId: null,
+        pid: null,
+        sessionId: null,
+        turnIncarnationId: null,
+      })
+      .where(eq(agents.taskId, taskId));
+  };
+  it.each(["github", "gitlab"] as const)("repository deletion native CI %s", async (provider) => {
+    const f = await pinnedFixture(provider);
+    await f.activate();
+    const { ci } = machine();
+    const job = await f.claim();
+    if (provider === "github") f.replies.push(inventory("failure", "diagnostic"));
+    else f.hooks.failedMr = 7;
+    await ci.complete(job, await ci.run(job));
+    await machine().drain();
+    const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+      (i) => i.integrationDeliveryId,
+    );
+    if (!item) throw Error("missing machine input");
+    const [original] = await f.db
+      .select()
+      .from(integrationInbox)
+      .where(eq(integrationInbox.connectionKey, "forge_machine:ci:v1"));
+    if (!original || (original.provider !== "github" && original.provider !== "gitlab"))
+      throw Error("missing frozen CI");
+    const providerKey = original.provider;
+    const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+    await noWorkspace(f.taskId);
+    const remove = createRemoteAutomation(f.db).deletion.procedures.project.createCaller(
+      callerContext(f.db, actorUserId),
+    );
+    expect(await remove.deleteForAccount({ accountId, id: f.projectId })).toEqual({
+      status: "deleted",
+    });
+    await machine().restart();
+    const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
+    await runTasklessExpiry(f.db, {
+      tables: ["integration_inbox"],
+      now: new Date(Date.now() + 7 * 86400000),
+    });
+    const { insertMachineWork } = await import("@/server/integrations/forge/machine-inbox");
+    const replay = await f.db.transaction((tx) =>
+      insertMachineWork(tx, {
+        accountId,
+        provider: providerKey,
+        connectionKey: original.connectionKey,
+        occurrenceId: original.occurrenceId,
+        payload: original.payload,
+        evidence: {},
+      }),
+    );
+    expect(replay.created).toBe(false);
+    const [receipt] = await writer.query(
+      "select payload,access_target,decision from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where d.id=$1",
+      [item.integrationDeliveryId],
+    );
+    expect(receipt).toMatchObject({
+      payload: {},
+      decision: "ignored",
+      access_target: { frozen: { recipients: [] } },
+    });
+    expect(JSON.stringify(receipt)).not.toContain(f.taskId);
+    expect(
+      await writer.query("select id from pending_agent_inputs where integration_delivery_id=$1", [
+        item.integrationDeliveryId,
+      ]),
+    ).toEqual([]);
+  });
   it("pinned CI machine rearms an owned request merged at an advanced head", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();
@@ -5503,6 +6113,8 @@ describePostgres("account Git PAT authority races", () => {
     "queued",
     "mailbox",
     "mailbox-after-pass",
+    "mailbox-project-delete",
+    "mailbox-no-release",
     "mailbox-revised",
     "mailbox-reconnected",
     "mailbox-working",
@@ -5526,7 +6138,10 @@ describePostgres("account Git PAT authority races", () => {
       const f = await pinnedFixture(provider, { legacy: true });
       const loop = await f.activate();
       const attemptId =
-        scenario === "mailbox-working" || scenario === "mailbox-deleted-pending"
+        scenario === "mailbox-working" ||
+        scenario === "mailbox-project-delete" ||
+        scenario === "mailbox-no-release" ||
+        scenario === "mailbox-deleted-pending"
           ? null
           : (await f.attempt()).attemptId;
       const { db, projectId, taskId } = f;
@@ -5744,7 +6359,6 @@ describePostgres("account Git PAT authority races", () => {
         return;
       }
       await machine().drain();
-      await release();
       await machine().drain();
       const inputs = (await db.select().from(pendingAgentInputs)).filter(
         (r) => r.integrationDeliveryId,
@@ -5753,9 +6367,47 @@ describePostgres("account Git PAT authority races", () => {
       expect(await db.select().from(resultAttempts)).toMatchObject(
         !attemptId ? [] : [{ state: box ? "submitted" : "changes_requested" }],
       );
+      if (!box) await release();
       if (box) {
         expect(inputs[0]?.payload).toContain("accepted original body");
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
+        const noRelease = scenario === "mailbox-no-release";
+        if (noRelease)
+          await writer.query(
+            "delete from instance_settings where key in ('git_machine','git_release')",
+          );
+        await consumeMachineInput(f);
+        const [completed] = await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, delivery.id));
+        const [source] = await db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, input.id));
+        if (!source || completed?.status !== "settled" || completed.decision !== "followup")
+          throw Error("missing completed delivery");
+        if (!noRelease) {
+          // Archive replay is a stopped-conversion fixture, outside live verdict handling.
+          const { sealTransferredDelivery } =
+            await import("@/server/integrations/forge/machine-transfer");
+          await db.transaction((tx) => sealTransferredDelivery(tx, source, completed, "followup"));
+          await release();
+        }
+        if (scenario === "mailbox-project-delete" || noRelease) {
+          const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+          await noWorkspace(taskId);
+          const remove = createRemoteAutomation(db).deletion.procedures.project.createCaller(
+            callerContext(db, actorUserId),
+          );
+          expect(await remove.deleteForAccount({ accountId, id: projectId })).toEqual({
+            status: "deleted",
+          });
+          if (noRelease) return;
+          await migrate();
+          await release();
+          return;
+        }
         if (scenario === "mailbox-working") {
           await removeTask();
           await migrate();
@@ -5985,6 +6637,7 @@ describePostgres("account Git PAT authority races", () => {
     provider: "github" | "gitlab" = "github",
     opts: {
       legacy?: boolean;
+      appReader?: boolean;
       pushOnly?: boolean;
       unsupported?: boolean;
       otherToken?: boolean;
@@ -6040,7 +6693,7 @@ describePostgres("account Git PAT authority races", () => {
         .where(eq(projectGitRemotes.id, b.id));
       b.id = original;
     }
-    if (opts.legacy && github) {
+    if ((opts.legacy || opts.appReader) && github) {
       await app("99");
       await writer.query(
         'update account_integrations set config=jsonb_set(config,\'{capabilities,permissions}\',(config#>\'{capabilities,permissions}\') || \'{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}\'::jsonb) where id=\'99\'',
@@ -6377,7 +7030,10 @@ describePostgres("account Git PAT authority races", () => {
               provider,
               host: data.repository.host,
               repositoryId: "41",
-              connectionKey: opts.legacy && github ? "github_app:99" : "git_pat:" + integrationId,
+              connectionKey:
+                (opts.legacy || opts.appReader) && github
+                  ? "github_app:99"
+                  : "git_pat:" + integrationId,
               runtimeId: "r",
               runAsUserId: actorUserId,
               implementWorkflowId: "implement",

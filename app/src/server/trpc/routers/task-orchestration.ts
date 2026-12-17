@@ -1,3 +1,4 @@
+import { remoteWebUrl } from "../task-repository-read";
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { pinnedKey, PINNED_PR_PREFIX } from "@/server/engine/results/pinned-pr-key";
@@ -5441,6 +5442,7 @@ export const taskOrchestrationRouter = router({
     .input(
       z
         .object({
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           adapterType: runtimeAdapterTypeSchema,
@@ -5553,6 +5555,7 @@ export const taskOrchestrationRouter = router({
             autoResumeOnQuota: project.autoResumeOnQuota,
             action: {
               commandId: input.commandId,
+              editorCardChangeSeq: input.expectedCardChangeSeq ?? null,
             },
             ingress: "browser",
             onCommittedFirstStart: ({ eventId, effectId }) => {
@@ -6093,6 +6096,9 @@ export const taskOrchestrationRouter = router({
         taskId: z.string().min(1),
         requestId: z.uuid().optional(),
         sshPrivateKey: sealedEnvelopeSchema,
+        expectedRoute: z
+          .strictObject({ remoteId: z.string().min(1), webUrl: z.string().min(1) })
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -6114,6 +6120,14 @@ export const taskOrchestrationRouter = router({
         });
       }
       requireSecretBinding(input.sshPrivateKey, sshKeyBinding(effectiveGitRepoUrl(route.repoUrl)));
+      if (
+        route.remoteId !== (input.expectedRoute?.remoteId ?? null) ||
+        (input.expectedRoute && input.expectedRoute.webUrl !== remoteWebUrl(route.repoUrl))
+      )
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task repository changed. Open SSH Push again.",
+        });
       const key = await (await brokerFor(ctx.db, project.accountId)).publicKey(project.accountId);
       if (input.sshPrivateKey.kid !== key.kid)
         throw new TRPCError({

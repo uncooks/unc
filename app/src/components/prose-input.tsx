@@ -20,6 +20,7 @@ import {
   MilkdownEditor,
   type MilkdownComposerHandle,
 } from "@/components/milkdown-editor";
+import type { RepositoryFileLinks, RepositoryFileSource } from "@/lib/task-repository-pair";
 import { PaperclipButton } from "@/components/paperclip-button";
 import { trpc } from "@/components/providers";
 import { Textarea } from "@/components/ui/textarea";
@@ -224,6 +225,10 @@ export interface ProseInputProps {
   plainText?: boolean;
   repoUrl?: string | null;
   defaultBranch?: string | null;
+  /** `#` file search scoped to one repository pair; see `MilkdownEditor`. */
+  repoFiles?: RepositoryFileSource | null;
+  /** Where file references open; see `MilkdownEditor`. */
+  fileLinks?: RepositoryFileLinks;
   className?: string;
   /** Classes for the editor itself (font size, scroll cap). */
   editorClassName?: string;
@@ -275,6 +280,8 @@ export function ProseInput({
   plainText,
   repoUrl,
   defaultBranch,
+  repoFiles,
+  fileLinks,
   className,
   editorClassName,
   "data-testid": testId,
@@ -462,6 +469,8 @@ export function ProseInput({
         uploadScope={uploads.scope ?? undefined}
         repoUrl={repoUrl}
         defaultBranch={defaultBranch}
+        repoFiles={repoFiles}
+        fileLinks={fileLinks}
         onMetaEnter={onSubmit || onSubmitLive ? submitEditor : undefined}
         enterSubmits={enterSubmits}
         onEscape={onEscape}

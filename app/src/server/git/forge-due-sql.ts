@@ -122,6 +122,20 @@ export const projectColumn = (d: Descriptor): SQL =>
   d.task
     ? sql`coalesce(${physical(d, d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${physical(d, d.task)}))`
     : physical(d, d.project ?? "project_id");
+/** Match the installation:v1 digest of [installationId, deliveryId, sorted binding].
+ * Quote each string as JSON; jsonb::text inserts spaces that canonical JSON omits.
+ * Filter before LIMIT so inert receipts cannot starve the next live recovery. */
+export function liveRecoveryBinding(row: SQL = sql`${schema.webhookDeliveries}`) {
+  return sql`(${row}.scope <> 'installation' or exists (
+    select from account_integrations binding join accounts a on a.id=binding.account_id
+    where binding.provider='github_app' and binding.external_id=${row}.installation_id
+      and a.deletion_started_at is null and ${row}.retry_payload = to_jsonb('installation:v1:' ||
+        encode(sha256(convert_to(concat('[',to_json(${row}.installation_id),',',to_json(${row}.delivery_id),
+          ',{"accountId":',to_json(binding.account_id),',"epoch":',
+          coalesce((select e.epoch from external_failure_credential_epochs e
+            where e.account_id=binding.account_id and e.credential_key='app:'||binding.id),0),
+          ',"integrationId":',to_json(binding.id),'}]'),'UTF8')),'hex'))))`;
+}
 export function ownerQuery(
   d: Descriptor,
   id: SQL,
@@ -139,7 +153,7 @@ export function ownerQuery(
     table === "project_hook_cleanups"
       ? sql` AND ${column("remote_id")} IS NULL`
       : table === "webhook_deliveries"
-        ? sql` AND ${column("scope")} <> 'remote' AND ${column("installation_fanout")} IS NULL`
+        ? sql` AND ${column("scope")} <> 'remote' and ${liveRecoveryBinding(sql`forge_owner_source`)}`
         : table === "provider_event_receipts"
           ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
           : sql``;

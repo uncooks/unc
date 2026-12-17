@@ -491,6 +491,17 @@ export async function readRemoteCredentialConnection(
   return result?.view ?? null;
 }
 
+/**
+ * Credential readiness of exact attached remotes, in request order: whether
+ * automation can authenticate to each, and what stops it. No branch rule is
+ * read; the exact branch check owns branch policy.
+ */
+export async function remoteCredentialReadiness(db: AppDbOrTx, refs: readonly Request[]) {
+  return (await resolve(db, refs, "automation")).map((r) =>
+    r ? { ready: r.view.ready, problems: r.view.problems } : null,
+  );
+}
+
 /** @public Repository status includes the signing observation for its default branch. */
 export async function remoteConnections(
   db: AppDbOrTx,
@@ -558,6 +569,10 @@ export async function observeRemoteAutomationAnchor(
 ): Promise<RemoteAnchor | null> {
   const [result] = await resolve(db, [ref], purpose);
   return result?.selection?.anchor ?? null;
+}
+
+export async function automationAnchors(tx: Tx, refs: readonly RemoteRef[]) {
+  return (await resolve(tx, refs, "automation")).map((r) => r?.selection?.anchor ?? null);
 }
 
 export async function requireRemoteSelection(

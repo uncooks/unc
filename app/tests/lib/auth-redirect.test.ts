@@ -66,7 +66,7 @@ function pendingBranchOpen() {
     close: () => {
       tab.closed = true;
     },
-    document: {} as Document,
+    document: { URL: "about:blank" } as Document,
   };
   vi.stubGlobal("window", { location: window.location, addEventListener: () => undefined });
   const handle = startHistoricalBranchOpen({ taskId: "t", artifactId: "a" }, "p", {

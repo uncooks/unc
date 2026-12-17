@@ -66,6 +66,7 @@ import {
   parseInboundFromRuntime,
   pinnedPushCapability,
   providerOperationCapability,
+  BRANCH_RULE_CREDENTIALS_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
   serializeHandshakeAck,
@@ -2362,6 +2363,8 @@ export async function sendCommandWithAckLocal(
   // The socket owner also derives provider requirements from the message; a
   // relay request cannot omit the capability and downgrade the operation.
   if (message.command.type === "ProviderOp") {
+    if (message.command.resultFeatures?.includes("branch_rule_credentials"))
+      required.add(BRANCH_RULE_CREDENTIALS_CAPABILITY);
     const capability = providerOperationCapability(message.command.op);
     if (capability !== undefined) required.add(capability);
   }

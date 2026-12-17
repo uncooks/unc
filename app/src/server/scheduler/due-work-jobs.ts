@@ -1,3 +1,5 @@
+import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
+import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
   expiredTaskRetentionCleanupWitnessesSql,
   reapTaskRetentionProofRows,
@@ -645,18 +647,47 @@ export function createGithubAppInstallationReconcileJob(
   db: AppDb,
   deps: { github?: SyncInstallationInput["github"]; deadlineMs?: number } = {},
 ) {
-  return rowJob(db, {
+  const job = rowJob(db, {
     name: "github-app-installation-reconcile",
     columns: githubAppInstallationReconcileColumns,
     id: (r) => r.installationId,
     token: (r) => r.claimToken,
-    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration}`,
+    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration} and not exists (select 1 from account_integrations i join accounts a on a.id=i.account_id where i.provider='github_app' and i.external_id=${githubAppInstallationReconciles.installationId} and a.deletion_started_at is not null)`,
     pollMs: 5000,
     concurrency: 2,
     leaseMs: 180_000,
     run: async (r) =>
-      installationLifecycleModule.reconcilePendingInstallation(db, r.installationId, deps),
+      installationLifecycleModule.reconcilePendingInstallation(db, r.installationId, {
+        ...deps,
+        jobToken: r.claimToken ?? undefined,
+      }),
   });
+  const complete: typeof job.complete = async ({ row, now }, outcome) => {
+    const token = row.claimToken;
+    if (!token || !outcome.fenceExternal) return;
+    const guard = outcome.fenceExternal;
+    try {
+      await retryInstallationCompletion(() =>
+        db.transaction(async (tx) => {
+          const replacement = await guard(tx);
+          const deadline = await lockLiveInstallationClaim(tx, row.installationId, token);
+          if (!deadline) return;
+          await completeDueRow(tx, {
+            ...githubAppInstallationReconcileColumns,
+            id: row.installationId,
+            token,
+            now,
+            outcome: replacement ?? { ...outcome, fenceExternal: undefined },
+          });
+          if (!(await liveDeadline(tx, deadline)))
+            throw new installationLifecycleModule.LostInstallationClaim();
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof installationLifecycleModule.LostInstallationClaim)) throw error;
+    }
+  };
+  return { ...job, complete };
 }
 
 export const projectWebhookReconcileColumns = {

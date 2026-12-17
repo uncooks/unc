@@ -333,7 +333,7 @@ export function deletionReplyReader(
   anchor: RemoteAnchor,
   options: ForgeOperationOptions,
   deletion: { requestId: string; token: string },
-): Pick<RuntimeGitProvider, "findCommentByMarker"> {
+): Pick<RuntimeGitProvider, "findCommentByMarker" | "getCommentTarget"> {
   return provider(db, anchor, undefined, { kind: "reply", options, deletion });
 }
 
@@ -398,6 +398,7 @@ export async function createRemoteProvider(
     | "checkBranch"
     | "listFiles"
     | "branchRules"
+    | "branchPolicyEvidence"
     | "repository"
     | "getCommentTarget"
     | "getPullRequestTarget"
@@ -428,7 +429,10 @@ export async function createRemoteProvider(
 
 export interface SelectedBranchProvider {
   anchor: RemoteAnchor;
-  provider: Pick<RuntimeGitProvider, "branchRules" | "checkBranch" | "pushBranch">;
+  provider: Pick<
+    RuntimeGitProvider,
+    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "pushBranch"
+  >;
 }
 
 /** Exact selected remote only. Mutation remains guarded by its recipe and live effect lease. */

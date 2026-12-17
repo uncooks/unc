@@ -33,6 +33,7 @@ import {
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   REPOSITORY_EDITOR_READS_CAPABILITY,
   providerOperationCapability,
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   WORKSPACE_CLEAN_TIMEOUT_SECS,
@@ -1037,6 +1038,30 @@ describe("runtime command dispatch", () => {
           accepted: true,
         });
       }
+      await expect(
+        sendRuntimeCommand(old.runtimeId, {
+          ...base,
+          op: { type: "branch_rules", branch: "main" },
+          resultFeatures: ["branch_rule_credentials"],
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["branch-rule-credentials-v1"],
+      });
+      // Branch-policy evidence needs its own capability, bound or not.
+      const evidence = {
+        type: "branch_rules",
+        branch: "feat/x-y",
+        expectedRepositoryId: "7",
+        branchPolicyEvidence: "installation",
+      } as const;
+      expect(providerOperationCapability(evidence)).toBe(GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY);
+      await expect(
+        sendRuntimeCommand(old.runtimeId, { ...base, op: evidence }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY],
+      });
       expect(oldReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
         ops,
       );
@@ -1044,6 +1069,7 @@ describe("runtime command dispatch", () => {
       const socket = await connect(port, capable.runtimeId, capable.apiKey, [
         REPOSITORY_BOUND_BRANCHES_CAPABILITY,
         REPOSITORY_EDITOR_READS_CAPABILITY,
+        GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
       ]);
       const current = authorityForRuntime(capable.runtimeId);
       if (!current) throw new Error("Missing runtime authority");
@@ -1063,8 +1089,11 @@ describe("runtime command dispatch", () => {
           },
         );
       }
+      await expect(
+        sendRuntimeCommand(capable.runtimeId, { ...base, op: evidence }),
+      ).resolves.toMatchObject({ accepted: true });
       expect(capableReceived.map((command) => command.type === "ProviderOp" && command.op)).toEqual(
-        boundOps,
+        [...boundOps, evidence],
       );
     } finally {
       await replicas?.close();
