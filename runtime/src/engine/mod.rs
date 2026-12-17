@@ -28473,19 +28473,113 @@ esac
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         for detached in [false, true] {
             for restart in [false, true] {
-                retry_cross_mount_checkout(detached, restart).await;
+                retry_cross_mount_checkout(detached, restart, None).await;
             }
         }
     }
 
     #[cfg(target_os = "linux")]
-    async fn retry_cross_mount_checkout(detached: bool, restart: bool) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum BranchHold {
+        Rebase,
+        Bisect,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl BranchHold {
+        fn pause(
+            self,
+            bare: &std::path::Path,
+            sibling: &std::path::Path,
+            origin: &std::path::Path,
+            target: &str,
+            sha: &str,
+        ) {
+            use crate::git_transport::test_forge::git as run;
+            let path = sibling.to_str().unwrap();
+            match self {
+                BranchHold::Rebase => {
+                    run(bare, &["worktree", "add", "-b", target, path, sha]);
+                    run(sibling, &["commit", "--allow-empty", "-m", "lower"]);
+                    run(sibling, &["branch", "lower"]);
+                    std::fs::write(sibling.join("file.txt"), "sibling").unwrap();
+                    run(sibling, &["commit", "-am", "upper"]);
+                    let result = std::process::Command::new("git")
+                        .current_dir(sibling)
+                        .args([
+                            "-c",
+                            "user.name=t",
+                            "-c",
+                            "user.email=t@example.com",
+                            "rebase",
+                            "--update-refs",
+                            "goal/renamed",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(!result.status.success());
+                    assert!(!run(sibling, &["ls-files", "-u"]).is_empty(), "{result:?}");
+                }
+                BranchHold::Bisect => {
+                    // Keep the bare HEAD independent of the advertised default.
+                    // Otherwise Git 2.39 treats it as a second checkout on bisect reset.
+                    run(bare, &["update-ref", "--no-deref", "HEAD", sha]);
+                    run(bare, &["worktree", "add", path, target]);
+                    run(sibling, &["bisect", "start", "HEAD", sha]);
+                    assert_eq!(
+                        run(sibling, &["rev-parse", "HEAD"]),
+                        run(bare, &["rev-parse", "goal/renamed~1"])
+                    );
+                    run(origin, &["commit", "--allow-empty", "-m", "upstream"]);
+                }
+            }
+            assert!(git2::Repository::open(sibling)
+                .unwrap()
+                .head_detached()
+                .unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_held_branch_allows_corrected_retry() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        for hold in [BranchHold::Rebase, BranchHold::Bisect] {
+            for preserve in [false, true] {
+                for restart in [false, true] {
+                    retry_cross_mount_checkout(false, restart, Some((hold, preserve))).await;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retry_cross_mount_checkout(
+        detached: bool,
+        restart: bool,
+        held: Option<(BranchHold, bool)>,
+    ) {
+        use crate::git_transport::test_forge::git as run;
+        let hold = held.map(|(kind, _)| kind);
+        let preserve = held.is_some_and(|(_, preserve)| preserve);
+        let target = if hold == Some(BranchHold::Bisect) {
+            "goal/renamed"
+        } else {
+            "goal/replacement"
+        };
         let (origin, sha) = init_expected_parent_repo();
         let repo = git2::Repository::open(origin.path()).unwrap();
         repo.find_branch("goal/source", git2::BranchType::Local)
             .unwrap()
             .rename("goal/renamed", false)
             .unwrap();
+        if held.is_some() {
+            run(origin.path(), &["switch", "goal/renamed"]);
+            for change in ["middle", "tip"] {
+                std::fs::write(origin.path().join("file.txt"), change).unwrap();
+                run(origin.path(), &["commit", "-am", change]);
+            }
+        }
         let binding = repo::RepoBinding::local(origin.path()).unwrap();
         let repos = tempfile::tempdir().unwrap();
         let disk = tempfile::tempdir().unwrap();
@@ -28494,6 +28588,12 @@ esac
             let roots = engine.cleanup_roots.as_mut().unwrap();
             roots.isolated_checkout_stage = true;
             let mount = separate_checkout_mount(roots);
+            if held.is_some() {
+                assert_ne!(
+                    roots.runtime_private.identity().unwrap().0,
+                    roots.worktrees.identity().unwrap().0
+                );
+            }
             let journal = crate::ws_client::DurableSignalStore::open(
                 disk.path(),
                 "01TEST00000000000000000000",
@@ -28519,7 +28619,15 @@ esac
                 config.worktree = WorktreeKind::Detached {
                     parent_branch: parent.into(),
                 };
-            } else if let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree {
+            } else if let WorktreeKind::Branch {
+                branch,
+                parent_branch,
+                preserve_existing_branch,
+                ..
+            } = &mut config.worktree
+            {
+                *preserve_existing_branch = preserve;
+                *branch = target.into();
                 *parent_branch = parent.into();
             }
             *git = Some(config);
@@ -28554,26 +28662,59 @@ esac
             )
             .unwrap();
         };
+        let bare = layout.bare_path();
+        let sibling = layout.worktree_path("18").unwrap();
+        let snapshot = || {
+            (
+                run(&bare, &["worktree", "list", "--porcelain"]),
+                run(&sibling, &["rev-parse", "HEAD"]),
+                run(&sibling, &["ls-files", "--stage"]),
+                std::fs::read(sibling.join("file.txt")).unwrap(),
+            )
+        };
+        let before = hold.map(|kind| {
+            let transport =
+                repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+            engine
+                .repo_store()
+                .unwrap()
+                .initialize(&layout, &binding, |stage| {
+                    transport.clone_into(stage, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+                })
+                .unwrap();
+            kind.pause(&bare, &sibling, origin.path(), target, &sha);
+            let tip = run(&bare, &["rev-parse", target]);
+            (tip, snapshot())
+        });
+        let upstream = run(origin.path(), &["rev-parse", "goal/renamed"]);
+        let parent = if held.is_some() {
+            "goal/renamed"
+        } else {
+            "goal/source"
+        };
         let mut signals = engine.subscribe_signals();
         let failed = uuid::Uuid::new_v4();
         engine
-            .handle_command(command(0, failed, "goal/source"))
+            .handle_command(command(0, failed, parent))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            let error = loop {
                 match signals.recv().await.unwrap() {
-                    Signal::SpawnFailed { agent_id, .. } => {
+                    Signal::SpawnFailed {
+                        agent_id, error, ..
+                    } => {
                         assert_eq!(agent_id, agent);
-                        break;
+                        break error;
                     }
-                    Signal::AgentSpawned { .. } => panic!("missing parent launched"),
+                    Signal::AgentSpawned { .. } => panic!("invalid checkout launched"),
                     _ => {}
                 }
-            }
+            };
             while engine.spawning.read().await.contains_key(&agent) {
                 tokio::task::yield_now().await;
             }
+            error
         })
         .await
         .unwrap();
@@ -28581,6 +28722,44 @@ esac
             !path.try_exists().unwrap(),
             "failed add reserved the checkout"
         );
+        let mut expected = upstream.clone();
+        if let Some((tip, before)) = before {
+            assert!(
+                error.contains("RemoteBranchInUse") && error.contains(target),
+                "{error}"
+            );
+            check_inventory(&engine, 1);
+            assert_eq!(snapshot(), before);
+            assert_eq!(run(&bare, &["rev-parse", target]), tip);
+            assert_eq!(run(&bare, &["rev-parse", "origin/goal/renamed"]), upstream);
+            let select = |branch| worktree::preflight_cross_mount(&bare, &path, &upstream, branch);
+            assert_eq!(select(None).unwrap().commit, upstream);
+            let refused = |name, attach| {
+                assert!(
+                    matches!(select(Some((name, attach))), Err(RuntimeError::WorktreeCli(
+                    crate::types::WorktreeCliError::RemoteBranchInUse(message))) if message.contains(name))
+                );
+            };
+            refused(target, false);
+            refused(target, true);
+            if hold == Some(BranchHold::Rebase) {
+                refused("lower", false);
+                assert_eq!(
+                    select(Some(("lower", true))).unwrap().commit,
+                    run(&bare, &["rev-parse", "lower"])
+                );
+                run(&sibling, &["rebase", "--abort"]);
+                if preserve {
+                    expected = tip.clone();
+                }
+            } else {
+                run(&sibling, &["bisect", "reset"]);
+                // Protect the released local tip from pruning until the next fetch.
+                run(&bare, &["symbolic-ref", "HEAD", "refs/heads/goal/renamed"]);
+            }
+            assert_eq!(run(&sibling, &["rev-parse", "HEAD"]), tip);
+            run(&bare, &["worktree", "remove", sibling.to_str().unwrap()]);
+        }
         check_inventory(&engine, 0);
         // Settle the failed execution's services without requesting any
         // workspace cleanup. The path must already be free for retry.
@@ -28624,13 +28803,18 @@ esac
             }
         }).await.expect("retry did not reach checkout");
         assert!(!path.try_exists().unwrap());
-        // The acquired checkout must use the selected commit, not re-resolve the parent.
-        git2::Repository::open_bare(layout.bare_path())
-            .unwrap()
-            .find_reference("refs/remotes/origin/goal/renamed")
-            .unwrap()
-            .delete()
-            .unwrap();
+        if hold == Some(BranchHold::Bisect) {
+            assert_eq!(run(&bare, &["rev-parse", target]), upstream);
+        }
+        if held.is_none() {
+            // The acquired checkout must use the selected commit, not re-resolve the parent.
+            git2::Repository::open_bare(layout.bare_path())
+                .unwrap()
+                .find_reference("refs/remotes/origin/goal/renamed")
+                .unwrap()
+                .delete()
+                .unwrap();
+        }
         gate.release();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -28656,7 +28840,7 @@ esac
                 .unwrap()
                 .id()
                 .to_string(),
-            sha
+            expected
         );
         check_inventory(&engine, 1);
         engine.stop_all_agents().await;

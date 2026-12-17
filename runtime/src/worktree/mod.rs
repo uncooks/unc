@@ -1,5 +1,6 @@
 pub mod monitor;
 
+use crate::repo::{operation_branch_holds, BranchUse};
 use crate::safe_remove::PassPinnedRoots;
 use crate::timing::{
     DeadlineCommand, LOCAL_GIT_TIMEOUT, REVIEW_CHECKOUT_TIMEOUT, WORKTREE_MUTATION_TIMEOUT,
@@ -320,19 +321,33 @@ pub fn require_branch_available(
         if same_path {
             continue;
         }
-        let checkout = git2::Repository::open_from_worktree(&tree)
-            .map_err(|e| fail(format!("cannot inspect {}: {e}", registered.display())))?;
-        let head = checkout
-            .find_reference("HEAD")
-            .map_err(|e| fail(e.to_string()))?;
-        if head.symbolic_target().map_err(|e| fail(e.to_string()))?
-            == Some(format!("refs/heads/{branch}").as_str())
-        {
-            return Err(fail(format!(
-                "branch '{branch}' is checked out at {}",
-                registered.display()
-            )));
-        }
+        require_sibling_available(&tree, branch, BranchUse::Attach)?;
+    }
+    Ok(())
+}
+
+fn require_sibling_available(
+    tree: &git2::Worktree,
+    branch: &str,
+    usage: BranchUse,
+) -> Result<(), WorktreeCliError> {
+    let fail = WorktreeCliError::RemoteBranchInUse;
+    let registered = tree.path();
+    let checkout = git2::Repository::open_from_worktree(tree)
+        .map_err(|e| fail(format!("cannot inspect {}: {e}", registered.display())))?;
+    let head = checkout
+        .find_reference("HEAD")
+        .map_err(|e| fail(e.to_string()))?;
+    if head.symbolic_target().map_err(|e| fail(e.to_string()))?
+        == Some(format!("refs/heads/{branch}").as_str())
+        || operation_branch_holds(checkout.path(), usage)
+            .map_err(fail)?
+            .contains(branch)
+    {
+        return Err(fail(format!(
+            "branch '{branch}' is checked out at {}",
+            registered.display()
+        )));
     }
     Ok(())
 }
@@ -715,16 +730,6 @@ pub(crate) fn preflight_cross_mount(
 ) -> crate::types::Result<CrossMountStart> {
     use crate::types::RuntimeError;
     let repo = git2::Repository::open_bare(bare)?;
-    for name in repo.worktrees()?.iter() {
-        let name =
-            name?.ok_or_else(|| RuntimeError::Worktree("invalid Git registration name".into()))?;
-        if repo.find_worktree(name)?.path() == path {
-            return Err(RuntimeError::Worktree(
-                "checkout path is already registered".into(),
-            ));
-        }
-    }
-
     let mut existing = None;
     if let Some((branch, preserve)) = branch {
         let full = format!("refs/heads/{branch}");
@@ -764,6 +769,25 @@ pub(crate) fn preflight_cross_mount(
         }
     }
     let attach_existing = existing.is_some();
+    for name in repo.worktrees()?.iter() {
+        let name =
+            name?.ok_or_else(|| RuntimeError::Worktree("invalid Git registration name".into()))?;
+        let tree = repo.find_worktree(name)?;
+        if tree.path() == path {
+            return Err(RuntimeError::Worktree(
+                "checkout path is already registered".into(),
+            ));
+        }
+        if let Some((branch, _)) = branch {
+            let usage = if attach_existing {
+                BranchUse::Attach
+            } else {
+                BranchUse::Write
+            };
+            require_sibling_available(&tree, branch, usage)?;
+        }
+    }
+
     let commit = if let Some(head) = existing {
         head
     } else if let Some(parent) = start.strip_prefix("origin/") {
