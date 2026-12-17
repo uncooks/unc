@@ -39,7 +39,6 @@ import {
   transferStoppedMachine,
   releaseMachine,
 } from "@/server/integrations/forge/machine-transfer";
-import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { runMigrations } from "../../scripts/db-migrate";
 import {
   appRelations,
@@ -261,17 +260,24 @@ describePostgres("migration runner", () => {
     120_000,
   );
 
-  it.each([false, true])(
-    "rehearses machine receipts twice (prior empty install: %s)",
+  it.each(["fresh", "empty install", "converted"] as const)(
+    "rehearses machine receipts twice: %s",
     async (prior) => {
       const db = drizzle({ client: appPool, relations: appRelations });
-      if (prior) await runMigrations({ databaseUrl });
+      if (prior === "empty install") await runMigrations({ databaseUrl });
+      if (prior === "converted") {
+        await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+        await client.query(
+          "insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at) values ('history','installation','52','done',repeat('a',64),'pull_request','done',now())",
+        );
+      }
       const migrate = () => runMigrations({ databaseUrl, afterGit: transferStoppedMachine });
       await migrate();
       const original = await checkUpgrade(db);
       const snapshot = async () =>
         (await client.query<{ key: string }>("select * from instance_settings order by key")).rows;
       const saved = await snapshot();
+      expect(saved.some((r) => r.key === "git_upgrade_clearance")).toBe(prior === "converted");
       expect(saved).toEqual(
         expect.arrayContaining([expect.objectContaining({ key: "git_machine" })]),
       );
