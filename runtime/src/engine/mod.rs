@@ -29710,15 +29710,46 @@ esac
     #[tokio::test]
     async fn worktree_status_suppresses_cancelled_and_superseded_failures() {
         let _executors = crate::blocking::isolate_test_executors(1, 1);
-        let engine = RuntimeEngine::new();
-        let mut signals = engine.signal_sender().subscribe();
         let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let mut signals = engine.signal_sender().subscribe();
         let agent_id = AgentId::new("status");
-        let wt = repos.path().join("missing-worktree");
-        let repo = repos.path().join("repo.git");
-        let install =
-            || engine.install_worktree_agent_for_test(agent_id.clone(), repo.clone(), wt.clone());
+        let probe = || {
+            engine.handle_command(Command::WorktreeStatus {
+                agent_id: agent_id.clone(),
+                expected_execution_generation: None,
+                expected_spawn_incarnation_id: None,
+                include_stream_barrier: false,
+                base_branch: None,
+            })
+        };
+        engine
+            .install_worktree_agent_for_test(
+                agent_id.clone(),
+                repos.path().join("repo.git"),
+                repos.path().join("missing-worktree"),
+            )
+            .await;
+        assert!(probe()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires an admitted workspace path"));
+
+        let binding = repo::RepoBinding::local(&repos.path().join("origin")).unwrap();
+        let (resolved, _) =
+            fork_capture::tests::fixture_store(engine.repo_store().unwrap(), &binding);
+        let wt = resolved.layout().worktree_path(&agent_id.0).unwrap();
+        worktree::add_detached_to_absent_path(&resolved.layout().bare_path(), &wt, "HEAD").unwrap();
+        let install = || engine.install_verified_agent_for_test(agent_id.clone(), &binding, "test");
         install().await;
+        // A missing commit fails the Git probe without invalidating checkout registration.
+        let checkout = git2::Repository::open(&wt).unwrap();
+        std::fs::write(
+            checkout.path().join("HEAD"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
 
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
@@ -29730,15 +29761,6 @@ esac
             .await
             .unwrap();
 
-        let probe = || {
-            engine.handle_command(Command::WorktreeStatus {
-                agent_id: agent_id.clone(),
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-                include_stream_barrier: false,
-                base_branch: None,
-            })
-        };
         {
             let cancelled = probe();
             tokio::pin!(cancelled);
@@ -29754,6 +29776,7 @@ esac
         assert!(
             matches!(err, RuntimeError::Other(ref msg) if msg.contains("execution owner changed"))
         );
+        tokio::time::pause();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), signals.recv())
                 .await
