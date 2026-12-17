@@ -16,12 +16,6 @@ export function tagRepoKey(repo: TagRepository) {
   return digest([repo.accountId, repo.provider, repo.origin, repo.forgeRepoId]);
 }
 
-// An authenticated installation push can identify the repository without
-// identifying any tenant. This digest is only a negative coverage fence.
-export function unboundTagKey(repo: Omit<TagRepository, "accountId">) {
-  return digest([repo.provider, repo.origin, repo.forgeRepoId]);
-}
-
 export type TagRevision = z.infer<typeof revisionSchema>;
 
 export function tagRevision(
@@ -74,11 +68,6 @@ export function tagRevision(
 }
 
 type Projection = Pick<TagRevision, "scope" | "message" | "fields">;
-
-// Content can rule out an old copy, but cannot supply a missing revision.
-export function guardedReplay(original: Projection, incoming: Projection) {
-  return (!!incoming.scope && !incoming.message) || samePossibleUpdate(original, incoming);
-}
 
 export function samePossibleUpdate(a: Projection, b: Projection) {
   if (a.scope && a.scope === b.scope && a.message && b.message) return a.message === b.message;

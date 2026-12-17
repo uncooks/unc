@@ -1,11 +1,4 @@
-import { mergeDirectRelease } from "@/server/integrations/forge/tag-receipt";
-import { journaled } from "./verified-intake";
-import { authenticatedWebhookRepository } from "./remote-webhook-receiver";
-import {
-  tagRepoKey,
-  tagTransportId,
-  unboundTagKey,
-} from "@/server/integrations/forge/tag-identity";
+import { tagTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -343,16 +336,12 @@ async function claimDirect(
     if (existing) {
       if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
       checkEnvelope(existing, input.event, input.bodySha256);
-      if (signedStages && accepted && existing.remoteRetry)
-        await mergeDirectRelease(tx, input, existing.remoteRetry);
-      await journaled(tx);
       if (existing.status === "done") return { outcome: doneOutcome(existing) };
       if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
       return { claimed: await claimReceipt(tx, existing, now) };
     }
     if (!accepted) return { outcome: "rejected" };
     const winner = accepted.automation;
-    if (signedStages) await mergeDirectRelease(tx, input);
     const forgeRouting = await firstBind?.(tx, {
       input: { ...input, forgeRouting: undefined, automationWitness: undefined },
       automation: winner,
@@ -387,7 +376,6 @@ async function claimDirect(
       })
       .returning();
     if (!row) throw new Error("Remote receipt was not recorded");
-    await journaled(tx);
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }
@@ -486,10 +474,7 @@ async function claimFanout(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["remote-hook-installation-v1", envelope.installationId, deliveryId])}, 0))`,
     );
     const [seen] = await tx.select().from(receipts).where(installationKey(input));
-    if (seen) {
-      checkEnvelope(seen, envelope.event, envelope.bodySha256);
-      await journaled(tx);
-    }
+    if (seen) checkEnvelope(seen, envelope.event, envelope.bodySha256);
     // Installation receipts already identify this exact provider delivery, even
     // without an attached fanout envelope or original remote designation.
     if (seen?.status === "done") return { outcome: doneOutcome(seen) };
@@ -555,7 +540,6 @@ async function claimFanout(
     const now = await receiptClock(tx);
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
-      await journaled(tx);
       return claimBoundFanout(tx, row, input, false);
     }
     for (const [index, binding] of bindings.entries()) {
@@ -582,30 +566,6 @@ async function claimFanout(
     if (!row) throw new Error("Installation receipt was not recorded");
     if (rows.length)
       await tx.insert(targets).values(rows.map((item) => ({ ...item, receiptId: row.id })));
-    const unobserved =
-      envelope.event === "push" &&
-      typeof envelope.payload.ref === "string" &&
-      envelope.payload.ref.startsWith("refs/tags/") &&
-      rows.length === 0;
-    // A locked installation with no candidates can already have resolved
-    // this slot in discovery. Otherwise the verified body is the only scope.
-    if (!unobserved) await journaled(tx);
-    else if (parsed[0]) await journaled(tx, tagRepoKey(parsed[0].target));
-    else {
-      const repository = authenticatedWebhookRepository("github", envelope.payload);
-      await journaled(
-        tx,
-        repository
-          ? {
-              unbound: unboundTagKey({
-                provider: "github",
-                origin: repository.origin,
-                forgeRepoId: repository.id,
-              }),
-            }
-          : true,
-      );
-    }
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }
@@ -856,20 +816,19 @@ export async function expireRemoteHookDeliveries(
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),
           sql`${receipts.completedAt} <= ${cutoff}`,
-          // Before transfer only the exact signed journal proves a legacy observation.
-          sql`not exists(select from integration_inbox i
-            where i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
-            and i.event_type in ('github.tag.state','gitlab.tag.state')
-            and i.access_target#>>'{frozen,version}'='1'
-            and i.access_target#>'{frozen,legacy}' is null
-            and ((webhook_deliveries.scope='remote'
+          // A timestamp-free legacy tag has no message identity outside its receipt.
+          sql`not exists (
+            select from integration_inbox i
+            where webhook_deliveries.scope='remote'
+              and remote_retry#>>'{target,provider}'='gitlab'
+              and remote_retry->>'signedGitlabMessage' is null
+              and i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
+              and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
               and i.access_target#>'{frozen,target}'=remote_retry->'target'
               and i.access_target#>>'{frozen,source,installedGeneration}'=remote_retry#>>'{source,installedGeneration}'
-              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}')
-             or (webhook_deliveries.scope='installation' and exists(
-              select from webhook_installation_targets t where t.receipt_id=webhook_deliveries.id
-              and t.target=i.access_target#>'{frozen,target}'
-              and 'refs/tags/' || (i.payload->>'tag')=installation_fanout#>>'{payload,ref}'))))`,
+              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}'
+              and i.payload->>'headSha'=lower(remote_retry#>>'{payload,checkout_sha}')
+          )`,
           sql`NOT EXISTS (SELECT 1 FROM webhook_installation_targets t WHERE t.receipt_id = webhook_deliveries.id AND t.outcome IS NULL)`,
         ),
       )

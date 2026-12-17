@@ -1,6 +1,4 @@
 import { tagJob } from "./tag-proof";
-import { VerifiedListener } from "@/server/git/verified-intake";
-import { recordNativeReleaseReceipt } from "./tag-receipt";
 import { recoverTagReservations } from "./tag-stage";
 import { and, eq, gt, isNotNull, ne, sql, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -40,7 +38,6 @@ import { guardTagBirthsBeforeProjectCascade, recoverMachineFacts } from "./stage
 export function createForgeMachine(
   db: AppDb,
   deps: {
-    listener?: VerifiedListener;
     upgrade: RemoteWebhookReceiverDeps["upgrade"];
     stageVerified?: VerifiedStage;
   },
@@ -149,8 +146,7 @@ export function createForgeMachine(
   }
   async function onAccess() {
     await refresh();
-    if (deps.listener) await deps.listener.run(() => tags.drain());
-    else await tags.drain();
+    await tags.drain();
   }
   async function replay() {
     await recoverRemoteHookDeliveries(db, consumer);
@@ -159,9 +155,6 @@ export function createForgeMachine(
   }
   return {
     consumer,
-    listener: deps.listener,
-    recordNativeReleaseReceipt,
-    createListener: (clearance: string) => new VerifiedListener(db, clearance),
     ci,
     tags,
     guardTagBirthsBeforeProjectCascade,
@@ -170,19 +163,18 @@ export function createForgeMachine(
     refresh,
     reconnect: onAccess,
     accessChanged: onAccess,
-    drain: () => (deps.listener ? deps.listener.run(drain) : drain()),
+    drain,
     replay,
     async restart() {
       await replay();
       await refresh();
-      await (deps.listener ? deps.listener.run(drain) : drain());
+      await drain();
     },
     receive: (request: Request, route: Parameters<typeof receiveRemoteWebhook>[1]) =>
       receiveRemoteWebhook(request, route, {
         db,
         consumer,
         delivery: remoteHookDelivery,
-        listener: deps.listener,
         upgrade: deps.upgrade,
       }),
     installation: createRemoteGithubAppInstallationReceiver({

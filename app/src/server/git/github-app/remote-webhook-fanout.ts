@@ -1,5 +1,3 @@
-import { journaled } from "../verified-intake";
-import { tagRepoKey } from "@/server/integrations/forge/tag-identity";
 import { and, asc, eq, isNotNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
@@ -106,37 +104,6 @@ async function initialRecipients(
     } catch (error) {
       if (!(error instanceof CoverageChangedError)) throw error;
     }
-  }
-  if (
-    !targets.length &&
-    input.event === "push" &&
-    typeof input.payload.ref === "string" &&
-    input.payload.ref.startsWith("refs/tags/")
-  ) {
-    // Only first admission has this locked installation context. No target
-    // means no observation, not a break in service for other repositories.
-    const [bound] = await tx
-      .select({ id: accountIntegrations.id })
-      .from(accountIntegrations)
-      .where(
-        and(
-          eq(accountIntegrations.id, installation.id),
-          eq(accountIntegrations.accountId, installation.accountId),
-          eq(accountIntegrations.provider, "github_app"),
-          eq(accountIntegrations.externalId, installationId),
-        ),
-      )
-      .for("share");
-    if (bound)
-      await journaled(
-        tx,
-        tagRepoKey({
-          accountId: installation.accountId,
-          provider: "github",
-          origin: repository.origin,
-          forgeRepoId: repository.id,
-        }),
-      );
   }
   return targets;
 }

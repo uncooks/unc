@@ -1,4 +1,3 @@
-import { scalarAmbiguity } from "./tag-history";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { CandidateSnapshot } from "@/server/db/json-types";
@@ -384,11 +383,6 @@ export async function prepareForgeRoutingWinner(
   const evidence = remoteRoutingEvidence(inbox);
   if (!evidence) return;
   await lockRemoteRouting(tx, inbox);
-  if (
-    evidence.routing.tagProof &&
-    (await scalarAmbiguity(tx, evidence.authority.accountId, evidence.routing.tagProof.revision))
-  )
-    throw new RoutingRefusal("ambiguous_scalar");
   const key = semanticKey(evidence);
   const [winner] = await tx
     .select()
@@ -414,7 +408,10 @@ export async function prepareForgeRoutingWinner(
     if (!matches) throw new RoutingRefusal("forge_occurrence_conflict");
     throw new ForgeSemanticDuplicate();
   }
-  if (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  if (
+    !evidence.routing.tagProof &&
+    (await readHistoricalForgeRoutingWinner(tx, evidence, inbox.payloadHash, semanticHash))
+  )
     throw new ForgeSemanticDuplicate();
   const winners = reservation.get(tx) ?? new Map<string, RoutingWinner>();
   winners.set(delivery.id, {

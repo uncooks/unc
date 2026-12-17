@@ -773,7 +773,6 @@ export async function readHistoricalForgeRoutingWinner(
         eq(projects.accountId, authority.accountId),
         eq(integrationReceipts.accountId, authority.accountId),
         eq(integrationReceipts.provider, authority.provider),
-        routing.tagProof ? eq(integrationInboxDeliveries.decision, "followup") : undefined,
         eq(integrationReceipts.occurrenceId, routing.semanticId),
         eq(integrationInbox.occurrenceId, routing.semanticId),
         eq(integrationInbox.accountId, authority.accountId),
@@ -793,16 +792,6 @@ export async function readHistoricalForgeRoutingWinner(
         (!semanticHash || forgeSemanticContentHash(row) !== semanticHash))
     )
       continue;
-    if (routing.tagProof) {
-      const p = forgePayloadSchema.safeParse(row.payload).data;
-      if (
-        !p ||
-        (p.kind !== "tag" && p.kind !== "release") ||
-        p.tag !== routing.tagProof.tag ||
-        p.headSha !== routing.tagProof.original
-      )
-        continue;
-    }
     if (await verifyRetainedForgeRoutingOrigin(tx, authority, row))
       return { receiptId: row.receiptId, taskId: row.taskId };
   }

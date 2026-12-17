@@ -71,38 +71,7 @@ export const machineReceipt = z.strictObject({
   blocked: z.array(z.strictObject({ id: z.string(), reason: z.string() })),
 });
 export type MachineReceipt = z.infer<typeof machineReceipt>;
-const intakeSource = z.strictObject({
-  epoch: hash,
-  start: z.number(),
-  repository: hash.optional(),
-});
 export const releaseReceipt = z.strictObject({
-  intake: z
-    .strictObject({
-      version: z.literal(1),
-      gap: z.number(),
-      peers: z.record(
-        z.uuid(),
-        z.strictObject({
-          start: z.number(),
-          through: z.number(),
-          slots: z.array(
-            z.union([z.number(), z.strictObject({ seq: z.number(), at: z.number() })]),
-          ),
-        }),
-      ),
-      sources: z.record(hash, intakeSource),
-      displaced: z
-        .array(
-          z.union([
-            z.strictObject({ until: z.number(), repo: hash, source: intakeSource.nullable() }),
-            z.strictObject({ until: z.number(), gap: z.number(), earliest: z.number() }),
-          ]),
-        )
-        .optional(),
-      unbound: z.record(hash, z.number()).optional(),
-    })
-    .optional(),
   ...receiptBinding,
   machine: hash,
   holds: z.array(z.strictObject({ id: z.string(), git_upgrade: upgradeState })),

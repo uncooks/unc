@@ -1,4 +1,3 @@
-import { FIRST_RECEIPT } from "../forge/tag-receipt";
 import { tagEvidenceNeeded } from "../forge/tag-stage";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -392,32 +391,6 @@ async function expireReceipt(
   const id = candidate.keys[0];
   if (!id) return false;
   if (!(await guards.lock())) return false;
-  const [decision] = await _tx
-    .select({ key: integrationReceipts.occurrenceId, account: integrationReceipts.accountId })
-    .from(integrationReceipts)
-    .where(
-      and(eq(integrationReceipts.id, id), eq(integrationReceipts.connectionKey, FIRST_RECEIPT)),
-    );
-  if (decision) {
-    const [account] = await _tx
-      .select({ id: accounts.id })
-      .from(accounts)
-      .where(eq(accounts.id, decision.account))
-      .for("share", { skipLocked: true });
-    if (!account) return false;
-    const [observed] = await _tx
-      .select({ id: integrationInbox.id })
-      .from(integrationInbox)
-      .where(
-        and(
-          eq(integrationInbox.accountId, decision.account),
-          eq(integrationInbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
-          sql`${integrationInbox.accessTarget}#>>'{frozen,revision,key}'=${decision.key}`,
-        ),
-      )
-      .limit(1);
-    if (observed) return false;
-  }
   // A delivery protects its receipt even before an old writer's owner is mirrored.
   return guards.delete();
 }
@@ -551,7 +524,7 @@ export const routingTasklessExpiryEntries = [
     table: integrationReceipts,
     keyColumns: [integrationReceipts.id],
     createdColumn: integrationReceipts.createdAt,
-    ownerFree: sql`owner_task_id IS NULL and (connection_key<>${FIRST_RECEIPT} or action_result->>'skip' is null)`,
+    ownerFree: sql`owner_task_id IS NULL`,
     afterPagePredicate: () => receiptUnreferenced,
     handler: expireReceipt,
   },

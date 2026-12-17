@@ -1,6 +1,4 @@
 import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-owner";
-import { FIRST_RECEIPT, firstRelease } from "./tag-receipt";
-import { legacyObservation, scalarAmbiguity } from "./tag-history";
 import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
 import { isDeepStrictEqual } from "node:util";
@@ -205,15 +203,6 @@ export async function reserveTagStage(
         tagStages,
         eq(inbox.accountId, target.accountId),
         sql`${inbox.accessTarget}#>>'{frozen,revision,base}'=${revision.base}`,
-        // A slower first-day original can turn a bound cross-hook copy
-        // into an exact dismissal without rewriting its signed stage.
-        revision.scope && payload.kind === "release"
-          ? sql`not exists (
-          select from integration_receipts r where r.account_id=${target.accountId}
-          and r.connection_key=${FIRST_RECEIPT} and r.subject_key=${revision.base}
-          and r.occurrence_id=${inbox.accessTarget}#>>'{frozen,revision,key}'
-          and r.occurrence_id<>${revision.key} and r.action_result->>'skip'='ambiguous_copy')`
-          : undefined,
       ),
     );
   const hash = digest([s.occurrence, canonicalJson(payload)]);
@@ -247,16 +236,12 @@ export async function reserveTagStage(
       s.refusal = "ambiguous_scope";
   }
   if (payload.kind === "release" && !payload.headSha) {
-    const d = await firstRelease(tx, target, revision, Date.parse(input.receivedAt));
-    if (d?.skip) s.refusal = d.skip;
-    else if (!s.refusal && s.birth === binding) {
+    if (!s.refusal && s.birth === binding) {
       const observations = await tagObservations(tx, target, payload.tag);
       if (observations.length > 500) s.refusal = "tag_history_incomplete";
       else s.support = observations.map(({ id, hash }) => ({ id, hash }));
     }
   }
-  if (await legacyObservation(tx, target.accountId, revision)) s.refusal = "legacy_observation";
-  if (await scalarAmbiguity(tx, target.accountId, revision)) s.refusal = "ambiguous_scalar";
   if (s.birth === binding) {
     restrictRoute(s, s);
     s.interval = await nextInterval(tx, repo);

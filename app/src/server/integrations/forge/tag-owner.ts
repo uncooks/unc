@@ -193,12 +193,7 @@ export async function beforeTagOwnerChange(tx: Tx, ids: string[]) {
     })
     .from(tasks)
     .innerJoin(remotes, eq(tasks.remoteId, remotes.id))
-    .where(
-      and(
-        inArray(tasks.id, ids),
-        sql`exists(select from instance_settings where key='git_release' and value ? 'intake')`,
-      ),
-    );
+    .where(inArray(tasks.id, ids));
   const ordered = pins
     .flatMap((p) => (p.id ? [{ ...p, forgeRepoId: p.id }] : []))
     .sort((a, b) => tagRepoKey(a).localeCompare(tagRepoKey(b)));

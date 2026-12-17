@@ -2,7 +2,6 @@
 select i.id, i.access_target#>>'{frozen,target,projectId}' as project_id
 from integration_inbox i
 where i.connection_key='forge_staged_fact:v1'
-  and i.access_target#>'{frozen,legacy}' is null
   and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
   and (i.access_target#>>'{frozen,occurrence}')::jsonb->>3='pushed'
   and 1 <> (

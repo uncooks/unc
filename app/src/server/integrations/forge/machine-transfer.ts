@@ -1,4 +1,3 @@
-import { transferSignedTags } from "./tag-transfer";
 import { readFile } from "node:fs/promises";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
@@ -478,7 +477,6 @@ export async function transferStoppedMachine(tx: Tx) {
       throw Error("Stopped inventory changed");
     return;
   }
-  await transferSignedTags(tx, b.run);
   const machine: MachineReceipt = { ...binding(b), transfers: [], blocked: [], work: [] };
   for (const { i, d, box } of await scalarRows(tx)) {
     if (d.status === "settled" && !box) continue;

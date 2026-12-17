@@ -68,7 +68,7 @@ const gitlabMrSchema = z.strictObject({
 });
 type GitlabMr = z.infer<typeof gitlabMrSchema>;
 
-export const legacyFrozenSchema = z.strictObject({
+const frozenSchema = z.strictObject({
   version: z.literal(1),
   target: remoteHookTargetSchema,
   source: provenance,
@@ -114,7 +114,7 @@ export const legacyFrozenSchema = z.strictObject({
 });
 
 const retainedMs = 24 * 60 * 60_000;
-type FrozenFact = z.infer<typeof legacyFrozenSchema>;
+type FrozenFact = z.infer<typeof frozenSchema>;
 type FactOccurrence = Pick<
   NormalizedOccurrence,
   "accountId" | "provider" | "occurrenceId" | "eventClass" | "envelope" | "payload" | "receivedAt"
@@ -215,7 +215,7 @@ export async function stageForgeRepositoryFact(
       key = JSON.stringify([key, "gitlab-message", source.installedGeneration, signedGitlabId]);
     }
   }
-  const frozen = legacyFrozenSchema.parse({
+  const frozen = frozenSchema.parse({
     version: 1,
     target,
     source:
@@ -250,7 +250,7 @@ export async function stageForgeRepositoryFact(
       .for("update");
     const { binding, phase } = reservation;
     if (existing) {
-      const first = legacyFrozenSchema.parse(existing.accessTarget.frozen);
+      const first = frozenSchema.parse(existing.accessTarget.frozen);
       const m = first.machine;
       if (
         existing.payloadHash !== payloadHash ||
@@ -408,7 +408,7 @@ export async function handoffStagedForgeRepositoryFact(
       !candidate ||
       !(await stagedForgeFactMatchesTaskPin(
         tx,
-        legacyFrozenSchema.parse(candidate.accessTarget.frozen).target,
+        frozenSchema.parse(candidate.accessTarget.frozen).target,
         options.taskId,
       ))
     )
@@ -416,7 +416,7 @@ export async function handoffStagedForgeRepositoryFact(
   }
   const [row] = await select().for("update");
   if (!row) return false;
-  const frozen = legacyFrozenSchema.parse(row.accessTarget.frozen);
+  const frozen = frozenSchema.parse(row.accessTarget.frozen);
   if (
     (frozen.machine && frozen.machine.state !== "admitted") ||
     frozen.completion ||
@@ -708,7 +708,7 @@ export async function recoverMachineFacts(db: AppDb) {
     .orderBy(inbox.id);
   for (const row of rows)
     await recoverFactTransaction(db, async (tx) => {
-      const ref = legacyFrozenSchema.parse(row.access.frozen).target;
+      const ref = frozenSchema.parse(row.access.frozen).target;
       if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
       try {
         await lockForgeRemoteTargets(tx, [ref]);
@@ -723,7 +723,7 @@ export async function recoverMachineFacts(db: AppDb) {
         .where(and(eq(inbox.id, row.id), pending()))
         .for("update");
       if (!current) return;
-      const frozen = legacyFrozenSchema.parse(current.accessTarget.frozen);
+      const frozen = frozenSchema.parse(current.accessTarget.frozen);
       const m = frozen.machine;
       if (m?.state === "reserved") {
         const copies = JSON.stringify(m.copies);
