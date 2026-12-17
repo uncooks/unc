@@ -13,6 +13,7 @@ const current = new AsyncLocalStorage<{
   listener: VerifiedListener;
   seq?: number;
   authenticated?: boolean;
+  failedBody?: boolean;
 }>();
 
 // The locked clearance row serializes all serving generations. An idle registration
@@ -118,8 +119,18 @@ export class VerifiedListener {
       }),
     );
     this.pending.delete(seq);
-    const entry = { listener: this, seq, authenticated: false };
-    const result = await current.run(entry, () => handle(time));
+    const entry = { listener: this, seq, authenticated: false, failedBody: false };
+    let result: Response;
+    try {
+      result = await current.run(entry, () => handle(time));
+    } catch (error) {
+      // Only a failed body read is conclusively pre-authentication. A journal
+      // commit removes its slot atomically, so a later throw cannot undo it.
+      await this.db.transaction((tx) =>
+        this.resolve(tx, !entry.failedBody || entry.authenticated, seq),
+      );
+      throw error;
+    }
     // Authentication failures close an untrusted slot. A verified request that
     // missed the atomic journal handoff cannot certify continued coverage.
     await this.db.transaction((tx) =>
@@ -127,11 +138,16 @@ export class VerifiedListener {
     );
     return result;
   }
-  async resolve(tx: Tx, lost = false, seq = current.getStore()?.seq) {
+  async resolve(tx: Tx, lost: boolean | string = false, seq = current.getStore()?.seq) {
     if (seq === undefined) return;
     await underCut(tx, this.clearance, (i, now) => {
       const p = this.sample(i, now);
-      if (p.slots.includes(seq) && lost) i.gap = now;
+      if (p.slots.includes(seq) && lost) {
+        if (typeof lost === "string") {
+          const source = i.sources[lost];
+          if (source) source.start = now;
+        } else i.gap = now;
+      }
       p.slots = p.slots.filter((s) => s !== seq);
     });
   }
@@ -149,6 +165,13 @@ export class VerifiedListener {
       const source = i.sources[repo];
       return {
         since: Math.max(start, i.gap, source?.start ?? now),
+        // An older generation can still attest across this join. Its start
+        // alone can defer a decision, never establish positive coverage.
+        possibleSince: Math.max(
+          Math.min(...peers.map((o) => o.start)),
+          i.gap,
+          source?.start ?? now,
+        ),
         epoch: source?.epoch ?? null,
         blocked: !!this.pending.size || peers.some((o) => o.slots.length > 0),
       };
@@ -162,7 +185,11 @@ export function authenticatedTagEntry() {
   const entry = current.getStore();
   if (entry?.seq) entry.authenticated = true;
 }
-export function journaled(tx: Tx, lost = false) {
+export function failedIntakeBody() {
+  const entry = current.getStore();
+  if (entry?.seq) entry.failedBody = true;
+}
+export function journaled(tx: Tx, lost: boolean | string = false) {
   return current.getStore()?.listener.resolve(tx, lost);
 }
 export function receiveAtEntry(

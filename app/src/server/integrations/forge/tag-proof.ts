@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { dueProofSql } from "./tag-work";
 import { isJsonObject } from "@/lib/json-value";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -31,7 +32,18 @@ import { tagObservations } from "./tag-stage";
 import type { ForgeRoutingClientFactory } from "./client";
 import type { TagPayload } from "./tag-identity";
 
-async function supports(db: AppDb | Tx, s: TagStage, p: TagPayload) {
+// Completed legacy facts with no unique receipt remain replay refusals only.
+const transferred = z.object({
+  version: z.literal(1),
+  completion: z.object({ kind: z.literal("handed_off") }),
+  legacy: z.object({
+    receipt: z.string().min(1),
+    message: z.string().min(1),
+    body: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+});
+
+async function supports(db: Tx, s: TagStage, p: TagPayload) {
   if (p.kind !== "release" || p.headSha) return [];
   const t = s.target;
   const rows = await tagObservations(db, t, p.tag);
@@ -45,7 +57,7 @@ async function supports(db: AppDb | Tx, s: TagStage, p: TagPayload) {
     if (f.state === "reserved" && !f.completion) throw new RoutingDeferred("tag_admission_pending");
     const tag = forgeReleasePayloadSchema.safeParse(raw).data;
     if (
-      (f.state !== "admitted" && !f.legacy) ||
+      (f.state !== "admitted" && !transferred.safeParse(f).success) ||
       !tag?.providerTime ||
       tag.kind !== "tag" ||
       !tag.headSha ||
@@ -82,6 +94,17 @@ export async function sourceLive(db: AppDb | Tx, s: TagStage) {
   return !!hook;
 }
 
+async function covered(tx: Tx, s: TagStage, p: TagPayload) {
+  const cut = await intakeCut(tx, s.repo);
+  if (!cut || cut.blocked) throw new RoutingDeferred("tag_admission_pending");
+  const first = await firstRelease(tx, s.target, s.revision, undefined, cut);
+  if (!first || first.skip || !first.epoch || first.epoch !== cut.epoch) return false;
+  const start = first.at - DAY;
+  if (first.pending || (cut.since > start && cut.possibleSince <= start))
+    throw new RoutingDeferred("tag_coverage_pending");
+  return cut.since <= start && !!p.publishedAt && Date.parse(p.publishedAt) >= start;
+}
+
 export async function verifyWindow(
   tx: Tx,
   s: TagStage,
@@ -89,19 +112,7 @@ export async function verifyWindow(
   refs: { id: string; hash: string }[],
 ) {
   if (p.kind !== "release" || p.headSha) return;
-  const cut = await intakeCut(tx, s.repo);
-  if (!cut || cut.blocked) throw new RoutingDeferred("tag_admission_pending");
-  const first = await firstRelease(tx, s.target, s.revision);
-  if (
-    !first ||
-    first.skip ||
-    !first.epoch ||
-    first.epoch !== cut.epoch ||
-    cut.since > first.at - DAY ||
-    !p.publishedAt ||
-    Date.parse(p.publishedAt) < first.at - DAY
-  )
-    throw new RoutingRefusal("tag_history_incomplete");
+  if (!(await covered(tx, s, p))) throw new RoutingRefusal("tag_history_incomplete");
   const live = (await supports(tx, s, p)).map(({ id, hash }) => ({ id, hash }));
   if (
     refs.length !== live.length ||
@@ -118,7 +129,17 @@ export async function readTag(
   signal: AbortSignal,
 ) {
   if (!s.authority || !(await sourceLive(db, s))) throw new RoutingRefusal("connection_changed");
-  const refs = await supports(db, s, p);
+  // An empty snapshot is authoritative only after all earlier requests have
+  // resolved. Commit negative receipt decisions independently of proof failure.
+  const refs =
+    p.kind === "release" && !p.headSha
+      ? await db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, s.target.accountId);
+          if (!(await covered(tx, s, p))) return null;
+          return supports(tx, s, p);
+        })
+      : [];
+  if (!refs) throw new RoutingRefusal("tag_history_incomplete");
   ensureInboundFailureRegistry();
   const client = inboundForgeClient(db, s.authority, factory, { signal });
   const commits = new Set<string>();

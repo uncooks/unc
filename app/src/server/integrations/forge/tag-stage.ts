@@ -1,5 +1,5 @@
 import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-owner";
-import { firstRelease } from "./tag-receipt";
+import { FIRST_RECEIPT, firstRelease } from "./tag-receipt";
 import { legacyObservation, scalarAmbiguity } from "./tag-history";
 import type { AppDb } from "@/server/db/client";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -202,6 +202,15 @@ export async function reserveTagStage(
         tagStages,
         eq(inbox.accountId, target.accountId),
         sql`${inbox.accessTarget}#>>'{frozen,revision,base}'=${revision.base}`,
+        // A slower first-day original can turn a bound cross-hook copy
+        // into an exact dismissal without rewriting its signed stage.
+        revision.scope && payload.kind === "release"
+          ? sql`not exists (
+          select from integration_receipts r where r.account_id=${target.accountId}
+          and r.connection_key=${FIRST_RECEIPT} and r.subject_key=${revision.base}
+          and r.occurrence_id=${inbox.accessTarget}#>>'{frozen,revision,key}'
+          and r.occurrence_id<>${revision.key} and r.action_result->>'skip'='ambiguous_copy')`
+          : undefined,
       ),
     );
   const hash = digest([s.occurrence, canonicalJson(payload)]);
@@ -239,7 +248,7 @@ export async function reserveTagStage(
     if (d?.skip) s.refusal = d.skip;
     else if (!s.refusal && s.birth === binding) {
       const observations = await tagObservations(tx, target, payload.tag);
-      if (!observations.length || observations.length > 500) s.refusal = "tag_history_incomplete";
+      if (observations.length > 500) s.refusal = "tag_history_incomplete";
       else s.support = observations.map(({ id, hash }) => ({ id, hash }));
     }
   }

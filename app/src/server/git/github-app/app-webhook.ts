@@ -1,4 +1,9 @@
-import { authenticatedTagEntry, receiveAtEntry, type VerifiedListener } from "../verified-intake";
+import {
+  authenticatedTagEntry,
+  failedIntakeBody,
+  receiveAtEntry,
+  type VerifiedListener,
+} from "../verified-intake";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isJsonObject, jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { GitWebhookBodyError, readGitWebhookBody } from "@/server/api/git-webhook-body";
@@ -96,6 +101,7 @@ async function handleEntry(request: Request, deps: GithubAppWebhookDeps, receive
   try {
     body = await readGitWebhookBody(request);
   } catch (error) {
+    failedIntakeBody();
     if (error instanceof GitWebhookBodyError) return reply(error.status, { error: error.message });
     throw error;
   }

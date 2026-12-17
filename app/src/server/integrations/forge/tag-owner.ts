@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationInbox as inbox, projectGitRemotes as remotes, tasks } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
@@ -48,11 +48,15 @@ const unresolved = (repo: string) =>
 export async function nextInterval(tx: Tx, repo: string) {
   const [row] = await tx
     .select({
-      last: sql<number>`coalesce(max((${inbox.accessTarget}#>>'{frozen,interval}')::int),0)`,
+      last: sql<number>`coalesce(max(case when ${inbox.connectionKey}=${CHANGE}
+        then (${inbox.payload}->>'interval')::int else (${inbox.accessTarget}#>>'{frozen,interval}')::int end),0)`,
     })
     .from(inbox)
     .where(
-      and(eq(inbox.connectionKey, STAGES), sql`${inbox.accessTarget}#>>'{frozen,repo}'=${repo}`),
+      or(
+        and(eq(inbox.connectionKey, STAGES), sql`${inbox.accessTarget}#>>'{frozen,repo}'=${repo}`),
+        and(eq(inbox.connectionKey, CHANGE), eq(inbox.subjectKey, repo)),
+      ),
     );
   return (row?.last ?? 0) + 1;
 }
@@ -93,7 +97,13 @@ async function* projections(
  and not exists(select from git_push_requests n where n.task_id=p.id and n.branch=g.branch and n.state='succeeded' and n.git_provider=g.git_provider and n.head_sha is not null and (n.created_at,n.id)>(g.created_at,g.id))) as valid
  from git_push_requests g where g.task_id=p.id and g.project_id=p.project_id and g.state='succeeded' and g.git_provider=${t.provider} and g.head_sha is not null and (g.forge_repo_id=${t.forgeRepoId} or g.forge_repo_id is null and g.repo_url=p.repo_url)
  ${scope.head ? sql`and lower(g.head_sha)=${scope.head}` : sql.empty()}
- union all select 'pr:'||a.id,lower(a.ref_data->>'headSha'),null,a.ref_data->>'headBranch',a.pr_url,p.code_target is not null from artifacts a where a.task_id=p.id and a.type='pr' and a.ref_data->>'headSha' is not null
+ union all select 'pr:'||a.id,lower(a.ref_data->>'headSha'),null,a.ref_data->>'headBranch',a.pr_url,p.code_target is not null and not exists (
+   select from (select n.head_sha from git_push_requests n
+    where n.task_id=p.id and n.branch=a.ref_data->>'headBranch' and n.state='succeeded' and n.git_provider=${t.provider}
+      and n.forge_repo_id=${t.forgeRepoId} and n.head_sha is not null
+    order by n.created_at desc,n.id desc limit 1) latest
+   where lower(latest.head_sha)<>lower(a.ref_data->>'headSha')
+ ) from artifacts a where a.task_id=p.id and a.type='pr' and a.ref_data->>'headSha' is not null
  ${scope.head ? sql`and lower(a.ref_data->>'headSha')=${scope.head}` : sql.empty()}
  union all select 'tag:'||i.id::text,i.payload->>'head',i.payload->>'tag',null,null,true from integration_inbox i where i.task_id=p.id and i.connection_key=${PROOF} and i.subject_key=${repo} and i.payload->>'remoteId'=p.remote_id and (i.payload->>'epoch')::int=p.code_target_epoch
  ${scope.head ? sql`and i.payload->>'head'=${scope.head}` : sql.empty()}

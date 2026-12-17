@@ -1,6 +1,6 @@
 import { mergeDirectRelease } from "@/server/integrations/forge/tag-receipt";
 import { journaled } from "./verified-intake";
-import { tagTransportId } from "@/server/integrations/forge/tag-identity";
+import { tagRepoKey, tagTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -593,7 +593,7 @@ async function claimFanout(
       typeof envelope.payload.ref === "string" &&
       envelope.payload.ref.startsWith("refs/tags/") &&
       rows.length === 0;
-    await journaled(tx, unobserved);
+    await journaled(tx, unobserved && parsed[0] ? tagRepoKey(parsed[0].target) : false);
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }

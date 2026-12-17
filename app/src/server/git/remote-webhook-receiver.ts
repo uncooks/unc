@@ -1,4 +1,9 @@
-import { authenticatedTagEntry, receiveAtEntry, type VerifiedListener } from "./verified-intake";
+import {
+  authenticatedTagEntry,
+  failedIntakeBody,
+  receiveAtEntry,
+  type VerifiedListener,
+} from "./verified-intake";
 import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { isJsonObject, jsonValueSchema, type JsonObject } from "@/lib/json-value";
@@ -110,6 +115,7 @@ async function handleEntry(
   try {
     body = await readGitWebhookBody(request);
   } catch (error) {
+    failedIntakeBody();
     if (error instanceof GitWebhookBodyError)
       return remoteWebhookResponse(error.status, error.message);
     throw error;

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { id, object } from "./normalize";
@@ -28,6 +29,7 @@ export const FIRST_RECEIPT = "forge-first-release:v1";
 const decision = z.strictObject({
   at: z.number(),
   epoch: z.string().nullable(),
+  pending: z.boolean().optional(),
   skip: z.enum(["first_day", "ambiguous_copy"]).nullable(),
   scope: z.string().nullable(),
   message: z.string().nullable(),
@@ -36,7 +38,13 @@ const decision = z.strictObject({
 
 // The exact dismissal of a possible late replay is not a new original. Only
 // independent first-day receipts participate in future cross-hook comparisons.
-export async function firstRelease(tx: Tx, repo: TagRepository, r: TagRevision, at?: number) {
+export async function firstRelease(
+  tx: Tx,
+  repo: TagRepository,
+  r: TagRevision,
+  at?: number,
+  checkpoint?: Awaited<ReturnType<typeof intakeCut>>,
+) {
   const rows = await tx
     .select()
     .from(receipts)
@@ -50,29 +58,67 @@ export async function firstRelease(tx: Tx, repo: TagRepository, r: TagRevision, 
     .for("update");
   const exact = rows.find((row) => row.occurrenceId === r.key);
   const old = exact && decision.parse(exact.actionResult);
-  if (at === undefined || (old && old.at <= at)) return old;
-  const cut = await intakeCut(tx, tagRepoKey(repo));
-  const early = !cut?.epoch || at - cut.since < 86400000;
-  const possible = rows.some((row) => {
+  if (!old && at === undefined) return;
+  const cut = checkpoint ?? (await intakeCut(tx, tagRepoKey(repo)));
+  type Decision = z.infer<typeof decision>;
+  function classify(d: Decision) {
+    if (!d.pending || !cut) return;
+    if (d.epoch && d.epoch === cut.epoch) {
+      if (cut.since <= d.at - 86400000) {
+        d.pending = false;
+        return;
+      }
+      if (cut.possibleSince <= d.at - 86400000) return;
+    }
+    d.pending = false;
+    d.skip = "first_day";
+  }
+  const actionResult =
+    old ??
+    decision.parse({
+      at,
+      epoch: cut?.epoch ?? null,
+      skip: null,
+      pending: true,
+      scope: r.scope,
+      message: r.message,
+      fields: r.fields,
+    });
+  if (at !== undefined && at < actionResult.at) {
+    actionResult.at = at;
+    actionResult.pending = actionResult.skip !== "first_day";
+  }
+  if (!actionResult.epoch) {
+    actionResult.skip = "first_day";
+    actionResult.pending = false;
+  }
+  classify(actionResult);
+  // A positive exact lookup can precede an earlier entry on a slower hook.
+  // Re-evaluate the entire comparison set after the admission barrier.
+  let waiting = false;
+  for (const row of rows) {
+    if (row === exact) continue;
     const other = decision.parse(row.actionResult);
-    return other.skip === "first_day" && samePossibleUpdate(other, r);
-  });
-  const skip =
-    old?.skip === "first_day" || early
-      ? "first_day"
-      : old?.skip || possible
-        ? "ambiguous_copy"
-        : null;
-  const actionResult = decision.parse({
-    at,
-    epoch: cut?.epoch ?? null,
-    skip,
-    scope: r.scope,
-    message: r.message,
-    fields: r.fields,
-  });
-  if (exact) await tx.update(receipts).set({ actionResult }).where(eq(receipts.id, exact.id));
-  else
+    if (!samePossibleUpdate(other, r)) continue;
+    classify(other);
+    if (other.pending) waiting = true;
+    if (other.skip === "first_day" && !actionResult.skip && !actionResult.pending)
+      actionResult.skip = "ambiguous_copy";
+    // Tighten an already admitted later copy even if it has no worker.
+    if (
+      actionResult.skip === "first_day" &&
+      !other.skip &&
+      !other.pending &&
+      actionResult.at <= other.at
+    )
+      other.skip = "ambiguous_copy";
+    if (!isDeepStrictEqual(other, row.actionResult))
+      await tx.update(receipts).set({ actionResult: other }).where(eq(receipts.id, row.id));
+  }
+  if (exact) {
+    if (!isDeepStrictEqual(exact.actionResult, actionResult))
+      await tx.update(receipts).set({ actionResult }).where(eq(receipts.id, exact.id));
+  } else
     await tx.insert(receipts).values({
       accountId: repo.accountId,
       provider: repo.provider,
@@ -82,7 +128,7 @@ export async function firstRelease(tx: Tx, repo: TagRepository, r: TagRevision, 
       payloadHash: digest([r.key]),
       actionResult,
     });
-  return actionResult;
+  return waiting && !actionResult.skip ? { ...actionResult, pending: true } : actionResult;
 }
 
 export async function mergeDirectRelease(
