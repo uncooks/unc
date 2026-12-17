@@ -939,7 +939,7 @@ type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking:
 
 #[derive(Clone)]
 struct CheckoutPin {
-    // None only after positively rolling back an empty allocation.
+    // None for an unpublished checkout or a durably rolled-back allocation.
     workspace: Option<crate::safe_remove::PinnedRoot>,
     bare_identity: (u64, u64),
 }
@@ -962,42 +962,88 @@ fn add_pinned_checkout(
         .worktrees
         .child(Path::new(workspace_removal::bucket(relative)?), true)?;
     let leaf = Path::new(relative.file_name().ok_or_else(review::mismatch)?);
-    let stage = tempfile::tempdir_in(roots.runtime_private.descriptor_path())?;
-    let private = roots
-        .runtime_private
-        .child(Path::new(stage.path().file_name().unwrap()), false)?;
-    std::fs::create_dir(private.descriptor_path().join(leaf))?;
-    let destination = private.child(leaf, false)?;
-    let identity = destination.identity()?;
-    *pin.lock().unwrap() = Some(CheckoutPin {
-        workspace: Some(destination.clone()),
-        bare_identity,
-    });
-    rustix::fs::renameat_with(
-        private.descriptor(),
-        leaf,
+    // The bucket can be a separate mount. Keep both renames local and
+    // never recursively clean a stage that may contain a displaced leaf.
+    let name = format!(".unc-add-{}", uuid::Uuid::new_v4());
+    let stage = Path::new(&name);
+    rustix::fs::mkdirat(
         bucket.descriptor(),
-        leaf,
-        rustix::fs::RenameFlags::NOREPLACE,
+        stage,
+        rustix::fs::Mode::from_bits_truncate(0o700),
     )
     .map_err(std::io::Error::from)?;
-    #[cfg(test)]
-    if let Some((SpawnPhase::BeforeAdd, gate)) = gate {
-        gate.wait();
-    }
-    if roots.worktrees.directory_identity(relative)? != Some(identity) {
-        return Err(review::mismatch());
-    }
-    if let Err(error) = add(&destination.descriptor_path()) {
-        if bucket
-            .remove_empty_child_if_identity(leaf, identity)
-            .is_ok()
-        {
-            pin.lock().unwrap().as_mut().unwrap().workspace = None;
+    let private = bucket.child(stage, false)?;
+    let stage_identity = private.identity()?;
+    let move_leaf = |from: &crate::safe_remove::PinnedRoot, to: &crate::safe_remove::PinnedRoot| {
+        rustix::fs::renameat_with(
+            from.descriptor(),
+            leaf,
+            to.descriptor(),
+            leaf,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)
+    };
+    // A publication conflict must not bind retirement to either the
+    // unpublished inode or an unrelated occupant of the public path.
+    *pin.lock().unwrap() = Some(CheckoutPin {
+        workspace: None,
+        bare_identity,
+    });
+    let mut rolled_back = false;
+    let result = (|| {
+        std::fs::create_dir(private.descriptor_path().join(leaf))?;
+        let destination = private.child(leaf, false)?;
+        let identity = destination.identity()?;
+        if let Err(error) = move_leaf(&private, &bucket) {
+            private.remove_empty_child_if_identity(leaf, identity)?;
+            return Err(error.into());
         }
-        return Err(error.into());
+        pin.lock().unwrap().as_mut().unwrap().workspace = Some(destination.clone());
+        #[cfg(test)]
+        if let Some((SpawnPhase::BeforeAdd, gate)) = gate {
+            gate.wait();
+        }
+        if roots.worktrees.directory_identity(relative)? != Some(identity) {
+            return Err(review::mismatch());
+        }
+        #[cfg(test)]
+        if let Some((SpawnPhase::GitAdd, gate)) = gate {
+            gate.wait();
+        }
+        if let Err(error) = add(&destination.descriptor_path()) {
+            if bucket.directory_identity(leaf)? == Some(identity)
+                && std::fs::read_dir(destination.descriptor_path())?
+                    .next()
+                    .is_none()
+            {
+                #[cfg(test)]
+                if let Some((SpawnPhase::RollbackAdd, gate)) = gate {
+                    gate.wait();
+                }
+                move_leaf(&bucket, &private)?;
+                // Check the inode *after* taking it out of the public
+                // namespace. Return a raced occupant without overwriting.
+                if private
+                    .remove_empty_child_if_identity(leaf, identity)
+                    .is_err()
+                {
+                    move_leaf(&private, &bucket)?;
+                } else {
+                    private.sync_directory()?;
+                    rolled_back = true;
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    bucket.remove_empty_child_if_identity(stage, stage_identity)?;
+    if rolled_back {
+        bucket.sync_directory()?;
+        pin.lock().unwrap().as_mut().unwrap().workspace = None;
     }
-    Ok(())
+    result
 }
 
 /// Immutable descriptor metadata inputs, captured under short ownership guards.
@@ -1029,6 +1075,10 @@ enum SpawnPhase {
     LinkedRepos,
     #[cfg(all(test, target_os = "linux"))]
     BeforeAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    GitAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    RollbackAdd,
     Worktree,
     Adapter,
     McpPrewarm,
@@ -27994,17 +28044,79 @@ esac
     #[tokio::test]
     async fn cancelled_spawn_preserves_empty_replacement_before_git() {
         interrupted_checkout(false, CheckoutStop::ReplaceBeforeAdd).await;
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::ReplaceAtGit).await;
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_after_failed_add_reclaims_only_proven_empty_allocation() {
         interrupted_checkout(false, CheckoutStop::MissingParent).await;
+        interrupted_checkout(false, CheckoutStop::ReplaceAtRollback).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_spawn_stages_on_worktree_mount_and_refuses_publication_conflicts() {
+        use crate::safe_remove::PinnedRoot;
+        let repos = tempfile::tempdir().unwrap();
+        let mut roots = CleanupRoots::admit_with(
+            repos.path(),
+            &repos.path().join("claude"),
+            &repos.path().join("codex"),
+        )
+        .unwrap();
+        // Exercise a different mount where available, or an inaccessible
+        // runtime directory. Neither should be needed to publish a checkout.
+        let other = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        roots.runtime_private = PinnedRoot::admit(other.path(), false).unwrap();
+        if roots.runtime_private.identity().unwrap().0 == roots.worktrees.identity().unwrap().0 {
+            std::fs::remove_dir(other.path()).unwrap();
+        }
+        let relative = std::path::Path::new("bucket/agent");
+        let pin = SpawnCheckout::default();
+        add_pinned_checkout(&pin, &roots, relative, (1, 2), &None, |dest| {
+            std::fs::write(dest.join("owned"), b"keep")?;
+            Ok(())
+        })
+        .unwrap();
+        let owner = pin.lock().unwrap().clone().unwrap().workspace.unwrap();
+        let conflict = SpawnCheckout::default();
+        add_pinned_checkout(&conflict, &roots, relative, (1, 2), &None, |_| {
+            panic!("occupied destination")
+        })
+        .unwrap_err();
+        assert!(conflict
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspace
+            .is_none());
+        assert_eq!(
+            roots.worktrees.directory_identity(relative).unwrap(),
+            Some(owner.identity().unwrap())
+        );
+        assert_eq!(
+            std::fs::read(owner.descriptor_path().join("owned")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read_dir(roots.worktrees.path().join("bucket"))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     #[cfg(target_os = "linux")]
     enum CheckoutStop {
         ReplaceBeforeAdd,
+        ReplaceAtGit,
+        ReplaceAtRollback,
         MissingParent,
         ReplaceAfterAdd,
         QualifiedRemove,
@@ -28054,7 +28166,9 @@ esac
                 parent_branch: "goal/source".into(),
             };
         }
-        let failed_add = matches!(stop_mode, CheckoutStop::MissingParent);
+        let at_git = matches!(stop_mode, CheckoutStop::ReplaceAtGit);
+        let at_rollback = matches!(stop_mode, CheckoutStop::ReplaceAtRollback);
+        let failed_add = at_rollback || matches!(stop_mode, CheckoutStop::MissingParent);
         let before_add = matches!(stop_mode, CheckoutStop::ReplaceBeforeAdd);
         if failed_add {
             let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree else {
@@ -28067,7 +28181,11 @@ esac
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.spawn_phase_gate.lock().unwrap() = Some((
-            if before_add || failed_add {
+            if at_git {
+                SpawnPhase::GitAdd
+            } else if at_rollback {
+                SpawnPhase::RollbackAdd
+            } else if before_add || failed_add {
                 SpawnPhase::BeforeAdd
             } else {
                 SpawnPhase::Worktree
@@ -28101,6 +28219,10 @@ esac
             expected_spawn_incarnation_id: Some(incarnation),
         };
         if failed_add {
+            let replaced = at_rollback.then(|| {
+                std::fs::rename(&path, path.with_extension("original")).unwrap();
+                crate::safe_remove::PinnedRoot::admit(&path, true).unwrap()
+            });
             gate.release();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -28112,12 +28234,38 @@ esac
             })
             .await
             .unwrap();
-            assert!(!path.exists());
             let exit = store
                 .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
                 .await
                 .unwrap()
                 .unwrap();
+            if let Some(replacement) = replaced {
+                let original =
+                    crate::safe_remove::PinnedRoot::admit(&path.with_extension("original"), false)
+                        .unwrap();
+                assert_eq!(
+                    exit.worktree.unwrap().target_inode,
+                    original.identity().unwrap().1
+                );
+                assert_eq!(
+                    engine
+                        .handle_command(command(false))
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    review::mismatch().to_string()
+                );
+                assert_eq!(
+                    crate::safe_remove::PinnedRoot::admit(&path, false)
+                        .unwrap()
+                        .identity()
+                        .unwrap(),
+                    replacement.identity().unwrap()
+                );
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+                return;
+            }
+            assert!(!path.exists());
             assert_eq!(exit.worktree.unwrap().target_inode, 0);
             assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
             let exit = store
@@ -28140,7 +28288,7 @@ esac
             assert!(path.join("file.txt").exists());
             return;
         }
-        if before_add {
+        if before_add || at_git {
             std::fs::rename(&path, path.with_extension("original")).unwrap();
             std::fs::create_dir(&path).unwrap();
         } else {
@@ -28196,10 +28344,17 @@ esac
             .unwrap()
             .unwrap()
             .unwrap();
-        if before_add {
+        if before_add || at_git {
             assert_eq!(reply, replacement_owned());
             assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
-            assert!(!path.with_extension("original").join(".git").exists());
+            assert_eq!(
+                path.with_extension("original").join(".git").exists(),
+                at_git
+            );
+            assert_eq!(
+                path.with_extension("original").join("file.txt").exists(),
+                at_git
+            );
             return;
         }
         if replace || matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
