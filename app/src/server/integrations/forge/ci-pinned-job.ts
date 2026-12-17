@@ -305,6 +305,9 @@ async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> 
   });
 }
 
+// A null deadline alone doesn't distinguish a committed verdict from a stopped safety poll.
+const coveredReads = new WeakMap<DueWorkOutcome, Claim>();
+
 async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
   const { row, reader, owners, fence } = claim;
   bindClaim(async (tx) => {
@@ -327,7 +330,8 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
   });
   const client = () => pinnedCiProvider(db, reader, fence);
   try {
-    return await runForgeDueUnit(
+    const settlement = { covered: false };
+    const outcome = await runForgeDueUnit(
       db,
       table,
       row.id,
@@ -343,7 +347,9 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
           const prs = owners.flatMap(pinnedRequests);
           const numbers = pinnedMrs(owners);
           const read = await collectCiInventory(db, row, await client(), numbers, prs);
-          return await settlePinnedCi(db, claim, read, client, write);
+          const result = await settlePinnedCi(db, claim, read, client, write);
+          settlement.covered = result.covered;
+          return result.next;
         } catch (error) {
           if (error instanceof Error && isRuntimeAbsentError(error))
             return waitForRuntime(db, claim);
@@ -355,6 +361,8 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
       undefined,
       { leaseToken: fence.claimToken, pinnedInventory: true },
     );
+    if (settlement.covered) coveredReads.set(outcome, claim);
+    return outcome;
   } catch (error) {
     if (
       error instanceof ExternalAdmissionSupersededError ||
@@ -366,8 +374,71 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
   }
 }
 
-async function complete(tx: Tx, { row, reader, fence }: Claim, outcome: DueWorkOutcome) {
+async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
+  const { row, fence, owners } = claim;
+  if (
+    coveredReads.get(outcome) !== claim ||
+    "retryable" in outcome ||
+    outcome.next !== null ||
+    outcome.preserveRetry ||
+    outcome.fenceExternal ||
+    outcome.externalSuccess?.observedFailure ||
+    outcome.externalSuccesses?.some((a) => a.observedFailure) ||
+    row.retryAttempts !== 0 ||
+    row.retryFirstFailedAt ||
+    row.retryGaveUpAt ||
+    row.retryNotBefore ||
+    row.retryLastError !== null
+  )
+    return false;
+
+  try {
+    await lockLiveProjects(
+      tx,
+      row.accountId,
+      owners.map((o) => o.pin.projectId),
+    );
+  } catch (error) {
+    if (!(error instanceof RetiredOwner)) throw error;
+    if (restarting()) throw error;
+    return false;
+  }
+
+  // Only a preparing handoff reads the lease. A covered head has nothing
+  // preparing; for renewed demand the producer's deadline keeps it live.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release only this committed read's live lease.
+  const released = await tx
+    .update(heads)
+    .set({ claimToken: null, claimUntil: null })
+    .where(
+      and(
+        eq(heads.id, row.id),
+        eq(heads.headSha, fence.sha),
+        eq(heads.claimToken, fence.claimToken),
+        sql`${heads.claimUntil} > clock_timestamp()
+        AND ${heads.runtimeUnplaceableSince} IS NULL
+        AND ${heads.retryAttempts} = 0 AND ${heads.retryFirstFailedAt} IS NULL
+        AND ${heads.retryNotBefore} IS NULL AND ${heads.retryGaveUpAt} IS NULL
+        AND ${heads.retryLastError} IS NULL
+        AND ((${heads.demandRevision} > ${fence.demandRevision} AND ${heads.dueAt} IS NOT NULL)
+          OR (${heads.demandRevision} = ${fence.demandRevision}
+            AND ${heads.observationRevision} = ${fence.observationRevision}
+            AND ${eq(heads.authority, row.authority)}
+            AND ${heads.coveredDemandRevision} = ${heads.demandRevision}
+            AND ${heads.inventoryStatus} IN ('passed','failed','cancelled','empty')
+            AND NOT ${heads.terminalDemand} AND ${heads.dueAt} IS NULL
+            AND ${heads.pendingAttempts} = '[]'::jsonb
+            AND NOT ${heads.prWitnesses} @> '[{"scope":{"state":"outstanding"}}]'::jsonb))`,
+      ),
+    )
+    .returning({ id: heads.id });
+  return released.length > 0;
+}
+
+async function complete(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
+  const { row, reader, fence } = claim;
   await lockRemoteCoverage(tx, row.accountId);
+  if (await releaseCoveredRead(tx, claim, outcome)) return;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. Discard all accounting, not an already committed inventory or verdict.
   try {

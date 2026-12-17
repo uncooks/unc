@@ -2961,6 +2961,55 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("pinned CI fences project deletion on release without treating lock contention as failure", async () => {
+    const f = await pinnedFixture("github", { pushOnly: true });
+    const claim = await f.claim();
+    const response = await f.job.run(claim);
+    const green = await f.read();
+    expect(green.inventoryStatus).toBe("passed");
+    await holder.query("begin");
+    try {
+      await holder.query("select id from projects where id=$1 for update", [f.projectId]);
+      expect(await f.job.complete(claim, response).catch(pgErrorInfo)).toMatchObject({
+        code: "55P03",
+      });
+      expect(await f.read()).toEqual(green);
+    } finally {
+      await holder.query("rollback");
+    }
+    await f.job.complete(claim, response);
+    expect(await f.read()).toEqual({ ...green, claimToken: null, claimUntil: null });
+    expect(f.sends).toEqual(["readCommitChecks"]);
+  });
+
+  it("pinned CI rearms the survivor instead of accepting a departed reader's pending poll", async () => {
+    const b = await pinnedFixture("github", { pushOnly: true });
+    const a = await pinnedFixture("github", { pushOnly: true, otherToken: true });
+    const claim = await a.claim();
+    expect(claim.reader.projectId).toBe(a.projectId);
+    a.replies.push(inventory(null));
+    const pending = await a.job.run(claim);
+    if (!("next" in pending) || !pending.next) throw Error("missing safety poll");
+    expect((await a.read()).inventoryStatus).toBe("pending");
+    await writer.query(
+      "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+      [a.projectId],
+    );
+    await a.job.complete(claim, pending);
+    const after = await b.read();
+    expect(after.dueAt).toBeInstanceOf(Date);
+    expect(after.dueAt).not.toEqual(pending.next);
+    const fresh = await b.job.claim(b.id);
+    expect(fresh?.reader.projectId).toBe(b.projectId);
+    if (!fresh) throw Error("missing survivor");
+    await b.job.complete(fresh, await b.job.run(fresh));
+    expect(await b.read()).toMatchObject({
+      inventoryStatus: "passed",
+      retryAttempts: 0,
+      claimToken: null,
+    });
+  });
+
   it("pinned CI keeps push-only pending recovery until a newer landing", async () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     f.replies.push(inventory(null));
@@ -3264,8 +3313,9 @@ describePostgres("account Git PAT authority races", () => {
     ["restart", false],
     ["restart", true],
     ["committed", false],
+    ["external only", false],
   ] as const)(
-    "pinned CI preserves shared retry after reader deletion (%s, new demand: %s)",
+    "pinned CI preserves shared retry after reader loss (%s, new demand: %s)",
     async (path, renew) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const b = await pinnedFixture("github", { pushOnly: true });
@@ -3287,12 +3337,41 @@ describePostgres("account Git PAT authority races", () => {
       const episode = await causes();
       expect(episode).toMatchObject([{ episode: 0, failureCount: 1, disposition: "transient" }]);
       expect(episode[0]?.firstFailedAt).toBeInstanceOf(Date);
-      await writer.query(
-        "update forge_ci_head_states set retry_not_before=to_timestamp(1), due_at=to_timestamp(1) where id=$1",
-        [a.id],
-      );
+      if (path === "external only") {
+        // A clean head can share an existing credential/operation failure.
+        await a.db
+          .update(heads)
+          .set({
+            retryAttempts: 0,
+            retryNotBefore: null,
+            retryFirstFailedAt: null,
+            retryLastError: null,
+            dueAt: new Date(1000),
+          })
+          .where(eq(heads.id, a.id));
+      } else
+        await writer.query(
+          "update forge_ci_head_states set retry_not_before=to_timestamp(1), due_at=to_timestamp(1) where id=$1",
+          [a.id],
+        );
+      const claimForRead = async () => {
+        if (path !== "external only") return a.claim();
+        // Seed the shared failure between claim and send: preflight would
+        // otherwise copy its first-failure clock into the local head.
+        await a.db.delete(externalFailureCauses);
+        const clean = await a.claim();
+        expect(clean.row).toMatchObject({
+          retryAttempts: 0,
+          retryNotBefore: null,
+          retryFirstFailedAt: null,
+          retryLastError: null,
+          retryGaveUpAt: null,
+        });
+        await a.db.insert(externalFailureCauses).values(episode);
+        return clean;
+      };
       const before = await a.read();
-      expect(before.retryAttempts).toBe(1);
+      expect(before.retryAttempts).toBe(path === "external only" ? 0 : 1);
       const remove = async () => {
         await writer.query(
           "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
@@ -3304,23 +3383,36 @@ describePostgres("account Git PAT authority races", () => {
       let captured: Awaited<ReturnType<typeof a.read>> | undefined;
       a.hooks.after = async () => {
         a.hooks.after = undefined;
-        if (path !== "committed") captured = await remove();
+        if (path !== "committed" && path !== "external only") captured = await remove();
       };
       if (path === "restart") await machine().restart();
       else {
-        const claim = await a.claim();
+        const claim = await claimForRead();
         expect(claim.reader.projectId).toBe(a.projectId);
         const response = await a.job.run(claim);
         if (path === "committed") captured = await remove();
+        if (path === "external only") {
+          expect(response.externalSuccesses?.some((s) => s.observedFailure)).toBe(true);
+          await a.db
+            .update(taskStates)
+            .set({
+              phase: "closed",
+              outcome: "success",
+              closureCause: "user",
+              finishedAt: new Date(),
+            })
+            .where(eq(taskStates.taskId, a.taskId));
+          captured = await a.read();
+        }
         expect(await causes()).toEqual(episode);
         await a.job.complete(claim, response);
       }
-      if (!captured) throw Error("missing deletion barrier");
+      if (!captured) throw Error("missing reader loss barrier");
       expect(a.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
       expect(await causes()).toEqual(episode);
       const after = await b.read();
       expect(after).toMatchObject({
-        inventoryStatus: path === "committed" ? "passed" : null,
+        inventoryStatus: path === "committed" || path === "external only" ? "passed" : null,
         generation: captured.generation,
         demandRevision: captured.demandRevision,
         retryAttempts: before.retryAttempts,
@@ -3340,7 +3432,7 @@ describePostgres("account Git PAT authority races", () => {
         );
         await machine().restart();
       } else {
-        const next = await b.claim();
+        const next = await claimForRead();
         expect(next.reader.projectId).toBe(b.projectId);
         await b.job.complete(next, await b.job.run(next));
       }
