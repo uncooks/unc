@@ -3,7 +3,7 @@ import { seedCoreProviderUpload } from "../helpers/slack";
 import { readAuthConfigRevision } from "@/server/auth/auth-config-revision";
 import { encryptSlackInstallationSecrets } from "@/server/app-secrets";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import {
@@ -614,10 +614,36 @@ describe("integration deletion regressions", () => {
     vi.restoreAllMocks();
   });
 
+  // These tasks have no runtime checkout. A path alone is unresolved cleanup debt.
+  async function withoutCheckout(options: Parameters<typeof scaffoldTask>[1]) {
+    const s = await scaffoldTask(db, options);
+    await db
+      .update(agents)
+      .set({ worktreePath: "", branchName: "" })
+      .where(eq(agents.taskId, s.taskId));
+    return s;
+  }
+
+  async function deleteProject(s: ScaffoldResult, id = s.projectId) {
+    await expect(
+      projectRouter.createCaller(ctxFor(db, s)).deleteForAccount({
+        accountId: s.accountId,
+        id,
+      }),
+    ).resolves.toEqual({ status: "deleted" });
+    expect(await db.select().from(projects).where(eq(projects.id, id))).toEqual([]);
+  }
+
+  async function deleteAccount(s: ScaffoldResult) {
+    await expect(
+      accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId }),
+    ).resolves.toEqual({ status: "deleted" });
+  }
+
   it.each(["project", "account"] as const)(
     "%s deletion removes a cited provider unit after preserving it through preliminary cleanup",
     async (scope) => {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await withoutCheckout({ withWorker: false });
       await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
       vi.spyOn(slackClient, "createSlackTeardownRevokeClient").mockReturnValue({
         authRevoke: async (_options, attempt) => {
@@ -665,12 +691,9 @@ describe("integration deletion regressions", () => {
       expect(await readUploadText(db, provider.upload)).toBe("provider bytes");
 
       if (scope === "project") {
-        await projectRouter.createCaller(ctxFor(db, s)).deleteForAccount({
-          accountId: s.accountId,
-          id: s.projectId,
-        });
+        await deleteProject(s);
       } else {
-        await accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId });
+        await deleteAccount(s);
       }
       expect(await db.select().from(uploads).where(eq(uploads.id, provider.upload.id))).toEqual([]);
       expect(
@@ -687,12 +710,9 @@ describe("integration deletion regressions", () => {
   );
 
   it("project deletion pre-deletes integration bindings before workflows", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 701, taskSlug: "delete-project-integration" });
+    const s = await withoutCheckout({ taskNumber: 701, taskSlug: "delete-project-integration" });
     await bindIntegration(db, s);
-    await projectRouter.createCaller(ctxFor(db, s)).deleteForAccount({
-      accountId: s.accountId,
-      id: s.projectId,
-    });
+    await deleteProject(s);
     expect(
       await db
         .select()
@@ -702,7 +722,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("project deletion fails closed while a remote canvas cannot be cleaned through a revoked integration", async () => {
-    const s = await scaffoldTask(db, {
+    const s = await withoutCheckout({
       taskNumber: 707,
       taskSlug: "delete-project-revoked-canvas",
     });
@@ -807,7 +827,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("project deletion waits for a dispatch_unknown canvas create and completes once it settles", async () => {
-    const s = await scaffoldTask(db, {
+    const s = await withoutCheckout({
       taskNumber: 709,
       taskSlug: "delete-unknown-canvas",
     });
@@ -876,38 +896,30 @@ describe("integration deletion regressions", () => {
   });
 
   it("account deletion pre-deletes integration bindings before workflows", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 702, taskSlug: "delete-account-integration" });
+    const s = await withoutCheckout({ taskNumber: 702, taskSlug: "delete-account-integration" });
     await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
     await bindIntegration(db, s);
     const revision = await readAuthConfigRevision(db);
-    await accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId });
+    await deleteAccount(s);
     expect(await readAuthConfigRevision(db)).toBe(revision + 1);
     expect(await db.select().from(accounts).where(eq(accounts.id, s.accountId))).toHaveLength(0);
   });
 
   it("project deletion removes the complete Wave 1 Result and provider graph", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 709, taskSlug: "delete-project-wave-one" });
+    const s = await withoutCheckout({ taskNumber: 709, taskSlug: "delete-project-wave-one" });
     await seedWave1DeletionGraph(db, s);
-    await projectRouter.createCaller(ctxFor(db, s)).deleteForAccount({
-      accountId: s.accountId,
-      id: s.projectId,
-    });
+    await deleteProject(s);
     expect(await db.select().from(projects).where(eq(projects.id, s.projectId))).toHaveLength(0);
   });
 
   it("releases both project sides, wakes a foreign source task and collects only released foreign orphans", async () => {
-    const doomed = await scaffoldTask(db, { taskSlug: "attachment-deletion-holder" });
-    const foreign = await scaffoldTask(db, {
+    const doomed = await withoutCheckout({ taskSlug: "attachment-deletion-holder" });
+    const foreign = await withoutCheckout({
       accountId: doomed.accountId,
       userId: doomed.userId,
       taskSlug: "attachment-deletion-source",
       taskStatus: "completed",
     });
-    // These attachment owners have no checkout to reclaim.
-    await db
-      .update(agents)
-      .set({ worktreePath: "", branchName: "" })
-      .where(inArray(agents.taskId, [doomed.taskId, foreign.taskId]));
     const orphanId = ulid();
     const survivorId = ulid();
     const draftId = ulid();
@@ -984,10 +996,7 @@ describe("integration deletion regressions", () => {
       .set({ taskDataRetentionDueAt: null })
       .where(eq(tasks.id, foreign.taskId));
 
-    await projectRouter.createCaller(ctxFor(db, doomed)).deleteForAccount({
-      accountId: doomed.accountId,
-      id: doomed.projectId,
-    });
+    await deleteProject(doomed);
 
     expect(await db.select().from(projects).where(eq(projects.id, doomed.projectId))).toEqual([]);
     expect(
@@ -1035,10 +1044,10 @@ describe("integration deletion regressions", () => {
   });
 
   it("account deletion removes the complete Wave 1 Result and provider graph", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 710, taskSlug: "delete-account-wave-one" });
+    const s = await withoutCheckout({ taskNumber: 710, taskSlug: "delete-account-wave-one" });
     await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
     await seedWave1DeletionGraph(db, s);
-    await accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId });
+    await deleteAccount(s);
     expect(await db.select().from(accounts).where(eq(accounts.id, s.accountId))).toHaveLength(0);
   });
 
@@ -1047,7 +1056,7 @@ describe("integration deletion regressions", () => {
       taskNumber: 17_101,
       taskSlug: "cross-result-consumer",
     });
-    const source = await scaffoldTask(db, {
+    const source = await withoutCheckout({
       accountId: consumer.accountId,
       userId: consumer.userId,
       taskNumber: 17_102,
@@ -1055,10 +1064,7 @@ describe("integration deletion regressions", () => {
     });
     const seeded = await seedCrossProjectDocumentResult(db, consumer, source);
 
-    await projectRouter.createCaller(ctxFor(db, consumer)).deleteForAccount({
-      accountId: consumer.accountId,
-      id: source.projectId,
-    });
+    await deleteProject(consumer, source.projectId);
 
     const items = await db
       .select()
@@ -1167,7 +1173,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("deletes a consumer project without collecting cross-project source data", async () => {
-    const consumer = await scaffoldTask(db, {
+    const consumer = await withoutCheckout({
       taskNumber: 17_103,
       taskSlug: "deleted-cross-result-consumer",
     });
@@ -1179,10 +1185,7 @@ describe("integration deletion regressions", () => {
     });
     const seeded = await seedCrossProjectDocumentResult(db, consumer, source);
 
-    await projectRouter.createCaller(ctxFor(db, consumer)).deleteForAccount({
-      accountId: consumer.accountId,
-      id: consumer.projectId,
-    });
+    await deleteProject(consumer);
 
     expect(
       await db.select().from(documents).where(eq(documents.id, seeded.documentId)),
@@ -1199,7 +1202,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("project deletion refuses an in-flight card before tearing down the project", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 711, taskSlug: "delete-project-card-lease" });
+    const s = await withoutCheckout({ taskNumber: 711, taskSlug: "delete-project-card-lease" });
     await seedWave1DeletionGraph(db, s);
     await leaseOneCoreDispatch(db, s.projectId);
     const refId = crypto.randomUUID();
@@ -1234,7 +1237,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("account deletion refuses an in-flight card before disabling credentials", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 712, taskSlug: "delete-account-card-lease" });
+    const s = await withoutCheckout({ taskNumber: 712, taskSlug: "delete-account-card-lease" });
     await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
     await seedWave1DeletionGraph(db, s);
     await leaseOneCoreDispatch(db, s.projectId);
@@ -1260,7 +1263,7 @@ describe("integration deletion regressions", () => {
   });
 
   it("account owner can explicitly abandon canvases after permanent cleanup failure", async () => {
-    const s = await scaffoldTask(db, {
+    const s = await withoutCheckout({
       taskNumber: 708,
       taskSlug: "delete-account-revoked-canvas",
     });
@@ -1355,21 +1358,39 @@ describe("integration deletion regressions", () => {
     return documentId;
   }
 
+  it.each(["project", "account"] as const)(
+    "%s deletion retains documents and path-only owners without runtime authority",
+    async (scope) => {
+      const s = await scaffoldTask(db, { withWorker: false });
+      await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
+      const documentId = await seedDocument(s);
+      const ctx = ctxFor(db, s);
+      const result =
+        scope === "project"
+          ? await projectRouter
+              .createCaller(ctx)
+              .deleteForAccount({ accountId: s.accountId, id: s.projectId })
+          : await accountRouter.createCaller(ctx).delete({ accountId: s.accountId });
+      expect(result).toEqual({ status: "deleting" });
+      expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
+        { runtimeId: null, worktreePath: "/w1" },
+      ]);
+      expect(await db.select().from(documents).where(eq(documents.id, documentId))).toHaveLength(1);
+    },
+  );
+
   it("project deletion drops the documents it owns", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 705, taskSlug: "delete-project-documents" });
+    const s = await withoutCheckout({ taskNumber: 705, taskSlug: "delete-project-documents" });
     const documentId = await seedDocument(s);
-    await projectRouter.createCaller(ctxFor(db, s)).deleteForAccount({
-      accountId: s.accountId,
-      id: s.projectId,
-    });
+    await deleteProject(s);
     expect(await db.select().from(documents).where(eq(documents.id, documentId))).toHaveLength(0);
   });
 
   it("account deletion drops the documents its projects own", async () => {
-    const s = await scaffoldTask(db, { taskNumber: 706, taskSlug: "delete-account-documents" });
+    const s = await withoutCheckout({ taskNumber: 706, taskSlug: "delete-account-documents" });
     await db.update(members).set({ role: "owner" }).where(eq(members.userId, s.userId));
     const documentId = await seedDocument(s);
-    await accountRouter.createCaller(ctxFor(db, s)).delete({ accountId: s.accountId });
+    await deleteAccount(s);
     expect(await db.select().from(accounts).where(eq(accounts.id, s.accountId))).toHaveLength(0);
     expect(await db.select().from(documents).where(eq(documents.id, documentId))).toHaveLength(0);
   });

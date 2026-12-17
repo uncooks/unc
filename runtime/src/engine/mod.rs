@@ -443,6 +443,9 @@ fn git_is_on_first_parent_history(
 /// cancel an in-flight spawn and lets `active_agents()` report the agent as
 /// `Starting` so a reconnect mid-clone does not reconcile it away.
 struct SpawnReservation {
+    /// Fresh checkout verified before supervisor installation. Retirement must
+    /// not sample a new inode from a reused path after cancellation.
+    checkout: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
     review: bool,
     /// Cooperative cancel flag, checked at each spawn checkpoint. Set by
     /// `StopAgent`. Guarantees we never orphan a process: cancellation either
@@ -936,7 +939,7 @@ type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking:
 
 /// Immutable descriptor metadata inputs, captured under short ownership guards.
 struct RetirementInput {
-    installed: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
+    checkout: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
     git_worktree: bool,
     roots: Option<CleanupRoots>,
     worktree_relative: Option<std::path::PathBuf>,
@@ -2543,7 +2546,7 @@ impl RuntimeEngine {
 
     fn retirement_input_for_handle(&self, handle: &SupervisorHandle) -> RetirementInput {
         RetirementInput {
-            installed: handle
+            checkout: handle
                 .workspace_root
                 .clone()
                 .zip(handle.store_marker.as_ref().map(|m| m.bare_identity)),
@@ -2565,7 +2568,7 @@ impl RuntimeEngine {
 
     fn retirement_input_for_reservation(&self, reservation: &SpawnReservation) -> RetirementInput {
         RetirementInput {
-            installed: None,
+            checkout: reservation.checkout.clone(),
             git_worktree: reservation.bare_relative.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: reservation.worktree_relative.clone(),
@@ -2587,7 +2590,7 @@ impl RuntimeEngine {
         let spawn_incarnation_id = key.spawn_incarnation_id;
         proof.assert_agent(agent_id);
         let RetirementInput {
-            installed,
+            checkout,
             git_worktree,
             roots: root_snapshot,
             worktree_relative,
@@ -2615,8 +2618,8 @@ impl RuntimeEngine {
                     } else {
                         &roots.agents
                     };
-                    // Retirement uses the installed checkout’s descriptor identity.
-                    let identity = match &installed {
+                    // Retirement uses the verified checkout’s descriptor identity.
+                    let identity = match &checkout {
                         Some((workspace, _)) => Some(workspace.identity()?),
                         None => root.directory_identity(relative)?,
                     };
@@ -2629,7 +2632,7 @@ impl RuntimeEngine {
                 .map(|(roots, relative)| {
                     // Failure to observe a bare clone does not prevent exit
                     // publication; it leaves no independent prune authority.
-                    let identity = match &installed {
+                    let identity = match &checkout {
                         Some((_, identity)) => Some(*identity),
                         None => roots.repos.directory_identity(relative).ok().flatten(),
                     };
@@ -2717,7 +2720,7 @@ impl RuntimeEngine {
                 ),
             }
         };
-        let installed = input.installed.is_some();
+        let installed = matches!(owner, TerminalOwner::Installed) && input.checkout.is_some();
         crate::blocking::with_operation_lifetime(
             lease.clone(),
             self.exited_agent_record_from_input(
@@ -8246,6 +8249,7 @@ impl RuntimeEngine {
                 spawning_w.insert(
                     agent_id.clone(),
                     SpawnReservation {
+                        checkout: None,
                         review: is_review,
                         cancel,
                         keep_worktree_on_cancel,
@@ -13982,6 +13986,7 @@ async fn perform_spawn_inner(
     // work. A cancel that removes the reused tree would
     // delete work no branch can give back.
     let mut created_git_worktree = false;
+    let mut durable_checkout = false;
     let mut checked_out_head_sha = None;
     let (mut repo_root, mut worktree_path, worktree_name, parent_branch) = if let Some(gc) = git {
         let selection = repo_selection.expect("validated Git spawn has a store reservation");
@@ -14236,6 +14241,8 @@ async fn perform_spawn_inner(
             };
             #[cfg(test)]
             let git_gate = engine.spawn_git_gate.lock().unwrap().clone();
+            #[cfg(test)]
+            let after_add = engine.spawn_phase_gate.lock().unwrap().clone();
             let capture_id = fork_from.as_ref().and_then(|source| source.capture_id);
             let fork_requested = fork_from.is_some();
             let cleanup_roots = engine
@@ -14424,12 +14431,15 @@ async fn perform_spawn_inner(
                                 return Ok(None);
                             }
                             worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                            #[cfg(test)]
+                            if let Some((SpawnPhase::Worktree, gate)) = &after_add {
+                                gate.wait();
+                            }
                         }
-                        if cancelled() {
-                            return Ok(None);
+                        if !cancelled() {
+                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
                         }
-                        crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                        if cancelled() {
+                        if cancelled() && healthy {
                             return Ok(None);
                         }
 
@@ -14554,9 +14564,10 @@ async fn perform_spawn_inner(
                                     local_start_point,
                                     true,
                                 )?;
-                            }
-                            if cancelled() && review_head_sha.is_none() {
-                                return Ok(None);
+                                #[cfg(test)]
+                                if let Some((SpawnPhase::Worktree, gate)) = &after_add {
+                                    gate.wait();
+                                }
                             }
                             if let Some(sha) = review_head_sha.as_deref() {
                                 review.as_ref().ok_or_else(review::mismatch)?.checkout(
@@ -14566,29 +14577,36 @@ async fn perform_spawn_inner(
                                     return Ok(None);
                                 }
                             }
-                            crate::playwright::ensure_playwright_gitexclude(&bare_path);
-                            if cancelled() {
+                            if !cancelled() {
+                                crate::playwright::ensure_playwright_gitexclude(&bare_path);
+                            }
+                            if !cancelled() {
+                                record_branch_upstream(
+                                    &bare_path,
+                                    &branch,
+                                    &parent_branch,
+                                    local_start_point,
+                                    &mut warnings,
+                                );
+                            } else if reuse || review_head_sha.is_some() {
                                 return Ok(None);
                             }
-                            record_branch_upstream(
-                                &bare_path,
-                                &branch,
-                                &parent_branch,
-                                local_start_point,
-                                &mut warnings,
-                            );
 
                             (Some(branch), Some(parent_branch))
                         }
                     }
                 };
+                // After a fresh add, even a cancelled launch needs verified
+                // checkout identity and a journalled cwd for exact Stop.
                 let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
-                configure_git_identity(
-                    &wt_path,
-                    user_name.as_deref(),
-                    user_email.as_deref(),
-                    &mut warnings,
-                );
+                if !cancelled() {
+                    configure_git_identity(
+                        &wt_path,
+                        user_name.as_deref(),
+                        user_email.as_deref(),
+                        &mut warnings,
+                    );
+                }
                 // Keep the pinned root for exact-workspace evidence and publish
                 // a persistent display path rather than a process-local fd name.
                 let checkout = (
@@ -14643,6 +14661,18 @@ async fn perform_spawn_inner(
         else {
             return Ok(SpawnOutcome::Cancelled);
         };
+        if created && review_target.is_none() && signal_tx.durable_store().is_some() {
+            let mut reservations = spawning.write().await;
+            let reservation = reservations
+                .get_mut(&agent_id)
+                .filter(|r| {
+                    r.record.execution_generation == execution_generation
+                        && r.record.spawn_incarnation_id == spawn.spawn_incarnation_id
+                })
+                .ok_or_else(|| RuntimeError::Other("checkout reservation changed".into()))?;
+            reservation.checkout = Some((checkout_root.clone(), marker.bare_identity));
+            durable_checkout = true;
+        }
         created_git_worktree = created;
         checked_out_head_sha = checked_head;
         workspace_root = Some(checkout_root);
@@ -14764,6 +14794,11 @@ async fn perform_spawn_inner(
     // workspace may contain files from an earlier run. The root guard handles
     // fresh agent and runtime directories when this spawn returns.
     if cancel.load(Ordering::SeqCst) {
+        // A durable prelaunch exit owns this checkout. Keep and discard
+        // share the same proof; only exited cleanup may consume it.
+        if durable_checkout {
+            return Ok(SpawnOutcome::Cancelled);
+        }
         // Recursive delete + `git worktree` subprocesses: off the async
         // runtime, same as every other teardown path.
         let keep_reused_workspace = keep_worktree_on_cancel.load(Ordering::SeqCst);
@@ -20513,6 +20548,7 @@ esac
         engine.spawning.write().await.insert(
             id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -23409,6 +23445,7 @@ esac
         fn spawning_reservation(&self, generation: u64) -> SpawnReservation {
             let join = tokio::spawn(std::future::pending::<()>());
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -25172,6 +25209,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel,
@@ -25236,6 +25274,7 @@ esac
         abort: AbortHandle,
     ) -> SpawnReservation {
         SpawnReservation {
+            checkout: None,
             review: false,
             cancel,
             keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -27213,6 +27252,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27541,6 +27581,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27799,7 +27840,178 @@ esac
     }
 
     #[tokio::test]
+    async fn cancelled_spawn_after_branch_add() {
+        interrupted_checkout(false, CheckoutStop::Discard).await;
+        interrupted_checkout(false, CheckoutStop::KeepThenDiscard).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_after_detached_add() {
+        interrupted_checkout(true, CheckoutStop::Discard).await;
+        interrupted_checkout(true, CheckoutStop::KeepThenDiscard).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_preserves_replacement_before_retirement() {
+        interrupted_checkout(false, CheckoutStop::ReplaceBeforeRetirement).await;
+    }
+
+    enum CheckoutStop {
+        Discard,
+        KeepThenDiscard,
+        ReplaceBeforeRetirement,
+    }
+
+    async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
+        let keep = matches!(stop_mode, CheckoutStop::KeepThenDiscard);
+        let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, _) = init_expected_parent_repo();
+        let repos = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned())));
+        let store = Arc::new(
+            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let agent = AgentId::new("interrupted-checkout");
+        let incarnation = uuid::Uuid::new_v4();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let path = layout.worktree_path(&agent.0).unwrap();
+        let mut cmd = mock_spawn_command(&agent, 0, incarnation);
+        let Command::SpawnAgent { git, .. } = &mut cmd else {
+            unreachable!()
+        };
+        let mut config = git_for_expected_parent(false, None);
+        config.repo_url = binding.endpoint().into();
+        config.verified_owner = spawn_test_owner("local");
+        if detached {
+            config.worktree = WorktreeKind::Detached {
+                parent_branch: "goal/source".into(),
+            };
+        }
+        *git = Some(config);
+
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_phase_gate.lock().unwrap() = Some((SpawnPhase::Worktree, gate.clone()));
+        let retire = Arc::new(crate::blocking::DelayGate::default());
+        let _release_retire = crate::blocking::ReleaseGateOnDrop(retire.clone());
+        if replace {
+            *engine.retirement_metadata_gate.lock().unwrap() =
+                Some((agent.clone(), retire.clone()));
+        }
+        let mut signals = engine.subscribe_signals();
+        engine.handle_command(cmd).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+        assert!(path.join("file.txt").exists());
+        let cancel = engine.spawning.read().await[&agent].cancel.clone();
+        let command = |keep_worktree| Command::StopAgent {
+            agent_id: agent.clone(),
+            reason: None,
+            keep_worktree,
+            expected_execution_generation: Some(0),
+            expected_spawn_incarnation_id: Some(incarnation),
+        };
+        let stop = tokio::spawn({
+            let engine = engine.clone();
+            let cmd = command(keep);
+            async move { engine.handle_command(cmd).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cancel.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!stop.is_finished());
+        gate.release();
+        if replace {
+            tokio::time::timeout(Duration::from_secs(5), retire.wait_for_entries(1))
+                .await
+                .unwrap();
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("other"), b"foreign").unwrap();
+            retire.release();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if replace {
+            assert_eq!(reply, replacement_owned());
+            assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
+            return;
+        }
+        assert_eq!(reply, None);
+        if keep {
+            assert!(path.join("file.txt").exists());
+            let saved = store
+                .session_execution(agent.0.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.key.incarnation, incarnation);
+            assert_eq!(saved.cwd.as_deref(), path.to_str());
+            assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
+        }
+        assert!(!path.exists());
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = locator.execution.unwrap();
+        assert_eq!(saved.key.incarnation, incarnation);
+        assert_eq!(saved.key.generation, 0);
+        assert_eq!(saved.key.task_id, "1");
+        assert_eq!(saved.cwd.as_deref(), path.to_str());
+        assert_eq!(saved.repo.unwrap().owner, *binding.owner());
+        let exit = store
+            .exited_agent((agent.0.clone(), Some(0), Some(incarnation)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exit.worktree_disposition,
+            crate::ws_client::ExitedAgentDisposition::Cleaned
+        );
+        assert!(exit.physical_cleanup_complete);
+        assert!(!exit.installed_checkout);
+        while let Ok(signal) = signals.try_recv() {
+            assert!(!matches!(signal, Signal::AgentSpawned { .. }));
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_spawn_cleanup_owner_survives_task_exit_for_retry() {
+        interrupted_scratch(CwdEvidence::Exact).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_requires_matching_session_evidence() {
+        interrupted_scratch(CwdEvidence::Missing).await;
+        interrupted_scratch(CwdEvidence::DifferentIncarnation).await;
+    }
+
+    enum CwdEvidence {
+        Exact,
+        Missing,
+        DifferentIncarnation,
+    }
+
+    async fn interrupted_scratch(evidence: CwdEvidence) {
         let repos = tempfile::tempdir().unwrap();
         let engine =
             Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf())));
@@ -27808,7 +28020,10 @@ esac
                 .await
                 .unwrap(),
         );
-        engine.install_durable_signal_store(store).await.unwrap();
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
         let agent_id = AgentId::new("cancelled-spawn-retry");
         let incarnation = uuid::Uuid::new_v4();
         let relative = std::path::PathBuf::from(agent_id.0.as_str()).join("scratch");
@@ -27820,6 +28035,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -27856,6 +28072,13 @@ esac
             },
             completion.clone(),
         );
+        if matches!(evidence, CwdEvidence::DifferentIncarnation) {
+            test_session_witness(&engine, &agent_id, 2, uuid::Uuid::new_v4(), &workspace).await;
+        }
+        engine
+            .begin_session_attempt(&agent_id, "1", Some(2), Some(incarnation))
+            .await
+            .unwrap();
         let stop = tokio::spawn({
             let engine = engine.clone();
             let agent_id = agent_id.clone();
@@ -27874,7 +28097,15 @@ esac
         while !cancel.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
+        assert!(!stop.is_finished());
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("contents"), b"keep until proven").unwrap();
+        if matches!(evidence, CwdEvidence::Exact) {
+            engine
+                .record_session_cwd(&agent_id, "1", Some(2), Some(incarnation), None, &workspace)
+                .await
+                .unwrap();
+        }
         tokio::time::timeout(
             Duration::from_secs(2),
             engine.finish_terminal_signal(
@@ -27896,32 +28127,51 @@ esac
         )
         .await
         .expect("cancelled spawn retirement timed out");
-        tokio::time::timeout(Duration::from_secs(2), stop)
+        let reply = tokio::time::timeout(Duration::from_secs(2), stop)
             .await
             .expect("cancelled spawn StopAgent remained blocked")
-            .unwrap()
             .unwrap();
+        join.abort();
+        let locator = store.session_locator(agent_id.0.clone()).await.unwrap();
+        if !matches!(evidence, CwdEvidence::Exact) {
+            assert!(reply
+                .unwrap_err()
+                .to_string()
+                .contains("session cwd cannot be proven"));
+            assert!(locator.is_none());
+            assert_eq!(
+                std::fs::read(workspace.join("contents")).unwrap(),
+                b"keep until proven"
+            );
+            return;
+        }
+        assert_eq!(reply.unwrap(), None);
+        let saved = locator.unwrap().execution.unwrap();
+        assert_eq!(saved.key.incarnation, incarnation);
+        assert_eq!(saved.key.generation, 2);
+        assert_eq!(saved.cwd.as_deref(), workspace.to_str());
         assert!(!workspace.exists());
         assert!(!engine.spawning.read().await.contains_key(&agent_id));
+        let next = uuid::Uuid::new_v4();
+        let mut signals = engine.subscribe_signals();
         engine
-            .handle_command(Command::SpawnAgent {
-                task_id: "1".into(),
-                agent_id,
-                adapter: "mock".into(),
-                spawn: Box::new(SpawnConfig::default()),
-                mcp: McpConfig::default(),
-                git: None,
-                linked_repos: vec![],
-                initial_prompt: None,
-                session_id: None,
-                session_resume_policy: crate::types::SessionResumePolicy::Required,
-                fork_from: None,
-                project_slug: "unc".to_string(),
-                files: Vec::new(),
-            })
+            .handle_command(mock_spawn_command(&agent_id, 3, next))
             .await
-            .expect("replacement spawn must claim the released identity");
-        join.abort();
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            collect_until(&mut signals, |signal| {
+                matches!(signal, Signal::AgentSpawned {
+                agent_id: id,
+                execution_generation: Some(3),
+                spawn_incarnation_id: Some(token),
+                ..
+            } if id == &agent_id && *token == next)
+            }),
+        )
+        .await
+        .expect("replacement must launch, not merely queue");
+        engine.stop_all_agents().await;
     }
 
     async fn install_finished_retained_spawn(
@@ -27947,6 +28197,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: Arc::new(AtomicBool::new(cancel)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -28606,6 +28857,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
+                checkout: None,
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
