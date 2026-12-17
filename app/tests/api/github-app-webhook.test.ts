@@ -1,3 +1,8 @@
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+  authorityForRuntime,
+} from "@/server/runtime/connection";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
@@ -19,7 +24,7 @@ import { githubAppCoverageEntries } from "@/server/db/json-types";
 import { eq, sql } from "drizzle-orm";
 import { readCiRun } from "@/lib/ci-status";
 import { ulid } from "ulid";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onTestFinished, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import {
   externalFailureCauses,
@@ -3010,6 +3015,17 @@ describe("GitHub App project fan-out", () => {
   it.each([false, true])(
     "reissues an expired App FetchRepo token once with secondRejection=%s",
     async (secondRejection) => {
+      const session = registerStubRuntimeSocket("fanout-runtime");
+      const authority = vi.mocked(authorityForRuntime);
+      const initial = authority.getMockImplementation();
+      authority.mockImplementation((id) =>
+        id === session.runtimeId ? session : (initial?.(id) ?? null),
+      );
+      onTestFinished(() => {
+        if (initial) authority.mockImplementation(initial);
+        resetRuntimeConnectionsForTests();
+      });
+      await connectTestRuntime(db, session.runtimeId, { session });
       const target = await project();
       const f = fixtures.get(target.id);
       if (!f) throw new Error("fetch task missing");
@@ -3042,7 +3058,7 @@ describe("GitHub App project fan-out", () => {
       const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
       if (!task) throw new Error("fetch task missing");
       const host = await resolveRepoRuntimeTarget(db, task);
-      if (host.outcome !== "available") throw new Error("fetch runtime unavailable");
+      if (host.outcome !== "available") throw new Error(host.reason);
       github.setTokenLifetimeMs(1000);
       const credential = await resolveGitCredential(db, {
         projectId: target.id,
