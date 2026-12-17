@@ -198,14 +198,16 @@ export async function handleGithubAppWebhook(
           GITHUB_APP_ROUTED_EVENTS.has(event) &&
           isJsonObject(payload)
         ) {
-          await fanOutProjectWebhook(deps.db, {
-            installationId,
-            event,
-            payload,
-            deliveryId,
-            payloadHash: incoming.bodySha256,
-            appSlug: credentials.slug,
-          });
+          if (claim.binding)
+            await fanOutProjectWebhook(deps.db, {
+              binding: claim.binding,
+              installationId,
+              event,
+              payload,
+              deliveryId,
+              payloadHash: incoming.bodySha256,
+              appSlug: credentials.slug,
+            });
           outcome = await finishWithoutEffect(deps.db, claim.receiptId, claim.claimToken);
         } else {
           outcome =

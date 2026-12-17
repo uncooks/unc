@@ -463,6 +463,60 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         } else expect(await snapshot()).toEqual(before);
       },
     );
+    it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
+      await seedTargetFence();
+      const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+      const { probeGithubInstallationOperation: probe } =
+        await import("@/server/git/github-app/coverage-source");
+      vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(
+        github.minter.mintInstallationToken.bind(github.minter),
+      );
+      const entered = barrier(),
+        resume = barrier();
+      let probes = 0;
+      github.setIntercept(async (request) => {
+        if (
+          request.path === "/app/installations/42/access_tokens" &&
+          request.body.includes("checks") &&
+          ++probes === 1
+        ) {
+          entered.release();
+          await resume.wait;
+          return new Response("{}", { status: 422 });
+        }
+        return undefined;
+      });
+      const old = probe(first.db, await freeze("b-target"), "readCommitChecks");
+      try {
+        await Promise.race([entered.wait, old]);
+        await bindSeed();
+        const state = await snapshot();
+        const join = barrier();
+        const { InstallationTokenCache } =
+          await import("@/server/git/github-app/installation-token-cache");
+        const cache = vi.spyOn(InstallationTokenCache.prototype, "mint");
+        cache.mockImplementationOnce(function (
+          this: InstanceType<typeof InstallationTokenCache>,
+          ...args
+        ) {
+          cache.mockRestore();
+          const result = this.mint(...args);
+          join.release();
+          return result;
+        });
+        const fresh = probe(second.db, await freeze("b-target"), "readCommitChecks");
+        await Promise.race([join.wait, fresh]);
+        resume.release();
+        expect((await Promise.allSettled([old, fresh])).map((r) => r.status)).toEqual([
+          "rejected",
+          "fulfilled",
+        ]);
+        expect(probes).toBe(2);
+        expect(await snapshot()).toEqual(state);
+      } finally {
+        resume.release();
+      }
+    });
     it("stops pagination when the first page returns after reconnect", async () => {
       await bindSeed();
       github.setPageSize(1);
@@ -2443,6 +2497,101 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect((await installationRow())?.suspended_at).toBeNull();
     expect(await coverageIds()).toEqual([A.id, C.id]);
   });
+
+  it.each(["unbound", "reconnect"] as const)(
+    "rejects scalar selection after a %s claim crosses a bind",
+    async (mode) => {
+      if (mode === "reconnect") await seedTargetFence();
+      const before = barrier(),
+        resume = barrier();
+      const gated = new Proxy(first.db, {
+        get(source, key, receiver): AppDb[keyof AppDb] {
+          if (key !== "transaction")
+            return Reflect.get(source, key, receiver) as AppDb[keyof AppDb];
+          return async <T>(body: (tx: never) => Promise<T>) => {
+            const result = await first.db.transaction((tx) => body(tx as never));
+            if (result && typeof result === "object" && "receiptId" in result) {
+              before.release();
+              await resume.wait;
+            }
+            return result;
+          };
+        },
+      });
+      const raw = signed({ ...githubWebhookPayload("check_run"), installation: { id: 42 } });
+      const run = deliver({ db: gated }, raw, { event: "check_run", id: "original" });
+      try {
+        await Promise.race([before.wait, run]);
+        if (mode === "unbound") await seedTargetFence();
+        else await bindSeed();
+      } finally {
+        resume.release();
+      }
+      expect((await run).status).toBe(200);
+      expect(await storedFacts()).toEqual([]);
+      expect((await deliver(first, raw, { event: "check_run", id: "current" })).status).toBe(200);
+      expect(await storedFacts()).toHaveLength(1);
+    },
+  );
+
+  it.each(["historical", "before claim", "before run", "after list", "after post"] as const)(
+    "fences scalar App redelivery %s",
+    async (mode) => {
+      await bindSeed();
+      const { createAppHookRedeliverer } = await import("@/server/git/github-app/hook-redelivery");
+      unregister.push(
+        registerWebhookRedeliverer(
+          "installation",
+          createAppHookRedeliverer({ db: first.db, minter: github.minter }),
+        ),
+      );
+      const guid = "original";
+      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await keeper.query(
+        "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now(),retry_attempts=1,retry_first_failed_at=now()",
+      );
+      if (mode === "historical")
+        await keeper.query("update webhook_deliveries set retry_payload=null");
+      if (mode === "before claim") await bindSeed();
+      const batches = await claimWebhookRecoveries(first.db);
+      if (mode === "historical" || mode === "before claim") {
+        expect(batches).toEqual([]);
+        return;
+      }
+      const batch = batches[0];
+      if (!batch) throw Error("missing batch");
+      github.hookDeliveries.push({
+        id: 42,
+        guid,
+        deliveredAt: new Date().toISOString(),
+        event: "push",
+        action: "",
+        installationId: 42,
+      });
+      const receipt = () => keeper.query("select * from webhook_deliveries");
+      const prior = await receipt();
+      let calls = 0;
+      github.setIntercept(async ({ path }) => {
+        if (!path.startsWith("/app/hook/deliveries")) return;
+        calls++;
+        if (mode === "after list" && calls === 1) await bindSeed();
+        if (mode === "after post" && calls === 2) {
+          await bindSeed();
+          return new Response("{}", { status: 403 });
+        }
+        return undefined;
+      });
+      if (mode === "before run") await bindSeed();
+      await runWebhookRecoveryBatch(second.db, batch);
+      expect(calls).toBe(mode === "before run" ? 0 : mode === "after list" ? 1 : 2);
+      expect(await receipt()).toEqual(prior);
+      expect(
+        await keeper.query(
+          "select work_kind from external_failure_causes where work_kind like 'github_app_hook_redelivery:%'",
+        ),
+      ).toEqual([]);
+    },
+  );
 
   it("fences recovery and webhook claims against each other", async () => {
     await bindSeed();

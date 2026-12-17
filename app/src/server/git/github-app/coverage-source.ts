@@ -58,6 +58,7 @@ export async function mintCoverageInstallationToken(
   let token: InstallationToken;
   try {
     token = await getForgeTokenMinter().mintInstallationToken(Number(installationId), {
+      binding: input.binding,
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,

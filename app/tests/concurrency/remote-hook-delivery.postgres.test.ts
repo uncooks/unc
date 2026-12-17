@@ -2024,6 +2024,22 @@ describePostgres("remote webhook transport", () => {
             { original: false, withdrawn: false },
           ]),
         );
+        if (field === "destination") {
+          await detachHook("ra");
+          const remove = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+            browserContext(),
+          );
+          expect(await remove.deleteForAccount({ accountId, id: "a" })).toEqual({
+            status: "deleted",
+          });
+          await h.link();
+          await processPending(second.db);
+          await processPending();
+          expect(
+            await first.query("select project_id from tasks"),
+            await reportDeliveries(),
+          ).toEqual([{ project_id: "c" }]);
+        }
       },
     );
 
@@ -4356,6 +4372,39 @@ describePostgres("remote webhook transport", () => {
         await recoverMachineFacts(first.db);
         await recoverMachineFacts(first.db);
         expect(await work()).toEqual(owners.sort().map((task_id) => ({ task_id })));
+      },
+    );
+
+    it.each(["direct", "installation"])(
+      "bare %s first admits one machine fact per attachment",
+      async (firstCopy) => {
+        const a = await remote("a", "ra", "shared");
+        const b = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        await activate(a);
+        await activate(b);
+        const { githubWebhookPayload } = await import("../helpers/fake-forge-webhooks");
+        const raw = {
+          ...githubWebhookPayload("check_run", { headSha }),
+          repository: itemRepo,
+          sender: actor,
+        };
+        const app = () => signedNative("app-copy", raw, 42, "check_run");
+        const direct = () => signedDirect(a, "direct-copy", raw, "check_run");
+        for (const send of firstCopy === "direct" ? [direct, app, app] : [app, direct, app])
+          expect((await send()).status).toBe(200);
+        const facts = () =>
+          first.query(
+            "select access_target#>>'{frozen,target,remoteId}' id,access_target#>>'{frozen,machine,state}' state,access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1' order by 1",
+          );
+        expect(await facts()).toEqual(
+          ["ra", "rb"].map((id) => ({ id, state: "admitted", completion: null })),
+        );
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(second.db);
+        expect(await facts()).toEqual(
+          ["ra", "rb"].map((id) => ({ id, state: "admitted", completion: "handed_off" })),
+        );
       },
     );
 

@@ -1,6 +1,11 @@
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
-import { forgeDueObservationSql, forgeDueSuppressedSql } from "./forge-due-sql";
+import { currentBinding, lockCurrentBinding } from "./github-app/installation-binding";
+import {
+  liveRecoveryBinding,
+  forgeDueObservationSql,
+  forgeDueSuppressedSql,
+} from "./forge-due-sql";
 import { forgeDueAdmission, gateForgeDueDemand } from "./forge-retry";
 import {
   recordExternalFailure,
@@ -123,6 +128,7 @@ function expiredWebhookLeaseCandidatesQuery(
       and(
         sql`${webhookDeliveries.status} = 'claimed'`,
         legacyWebhookDeliverySql(),
+        liveRecoveryBinding(),
         sql`not exists(select from projects held where held.id=${webhookDeliveries.projectId} and held.git_upgrade is not null)`,
         lt(webhookDeliveries.leaseUntil, now),
         webhookRecoveryFreeSql(now),
@@ -160,6 +166,7 @@ function failedWebhookRecoveryCandidatesQuery(
       and(
         sql`${webhookDeliveries.status} = 'failed'`,
         legacyWebhookDeliverySql(),
+        liveRecoveryBinding(),
         sql`not exists(select from projects held where held.id=${webhookDeliveries.projectId} and held.git_upgrade is not null)`,
         isNull(webhookDeliveries.retryGaveUpAt),
         lte(webhookDeliveries.nextAttemptAt, now),
@@ -308,6 +315,11 @@ export async function runWebhookRecoveryBatch(
     else counts.errors += 1;
     const settledAt = batch.now;
     await db.transaction(async (tx) => {
+      if (row.scope === "installation") {
+        if (!row.installationId) return;
+        const binding = await currentBinding(tx, row.installationId);
+        if (!binding || !(await lockCurrentBinding(tx, row.installationId, binding))) return;
+      }
       const [current] = await tx
         .select()
         .from(webhookDeliveries)
@@ -316,10 +328,20 @@ export async function runWebhookRecoveryBatch(
             eq(webhookDeliveries.id, row.id),
             eq(webhookDeliveries.status, "failed"),
             eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
+            liveRecoveryBinding(),
           ),
         )
         .for("update");
       if (!current) return;
+      if (
+        row.scope === "installation" &&
+        !(
+          await tx.execute(
+            sql`select 1 where clock_timestamp()<${current.recoveryClaimUntil}::timestamptz`,
+          )
+        ).rows.length
+      )
+        return;
       const external = typeof report === "string" ? undefined : report.external;
       const cause = external
         ? await recordExternalFailure(tx, external, {

@@ -110,9 +110,14 @@ export interface ForgeTokenMinter {
   listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage>;
   /** Ask GitHub to redeliver one App webhook delivery. */
-  redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void>;
+  redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void>;
   /** Resolve config before acquiring a credential-account lock. The handle contains no serializable secrets. */
   resolveOAuthClient(
     provider: ForgeOAuthProvider,
@@ -280,12 +285,17 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
   async listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage> {
-    return (await this.githubApp()).client.listHookDeliveries(cursor, signal);
+    return (await this.githubApp()).client.listHookDeliveries(cursor, signal, fence);
   }
 
-  async redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void> {
-    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal);
+  async redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void> {
+    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal, fence);
   }
 
   async resolveOAuthClient(

@@ -456,7 +456,8 @@ export async function retiredOriginal(tx: Tx, i: InboxOccurrence) {
   if (i.eventClass !== "fresh" || !i.subjectKey) return;
   const proof = semanticOriginal(i);
   if (!proof) return;
-  const [row] = await tx
+  const keys = [retiredKey(proof), retiredKey(pendingGroup(i) ?? proof)];
+  const rows = await tx
     .select()
     .from(integrationSubjects)
     .where(
@@ -464,11 +465,13 @@ export async function retiredOriginal(tx: Tx, i: InboxOccurrence) {
         eq(integrationSubjects.accountId, i.accountId),
         eq(integrationSubjects.provider, i.provider),
         eq(integrationSubjects.connectionKey, proof.repository),
-        eq(integrationSubjects.subjectKey, retiredKey(proof)),
+        inArray(integrationSubjects.subjectKey, keys),
       ),
     );
-  if (row && isDeepStrictEqual(row.winningContent?.retiredOriginal, proof)) return row;
-  return;
+  const matches = rows.filter((row) =>
+    isDeepStrictEqual(row.winningContent?.retiredOriginal, proof),
+  );
+  return matches.find((row) => row.tombstone) ?? matches[0];
 }
 /** Capture before route trimming, including a withdrawal still in signed retry. */
 export async function preserveRetiredOriginals(tx: Tx, account: string, project: string) {
@@ -501,7 +504,9 @@ export async function preserveRetiredOriginals(tx: Tx, account: string, project:
       accountId: account,
       provider: i.provider,
       connectionKey: proof.repository,
-      subjectKey: retiredKey(proof),
+      // A pending withdrawal owns only its exact frozen group. An elected
+      // identity hold owns the repository occurrence across default changes.
+      subjectKey: retiredKey(deleted && !d.identityKey ? (pendingGroup(i) ?? proof) : proof),
     };
     await tx
       .insert(integrationSubjects)

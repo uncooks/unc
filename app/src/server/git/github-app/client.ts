@@ -210,6 +210,8 @@ export interface GithubAppHookDeliveryPage {
 
 export interface InstallationTokenOptions {
   mintFence?: SendFence;
+  /** Local cache partition only, never sent to GitHub. */
+  binding?: import("./installation-binding").InstallationBinding;
   fresh?: boolean;
   repositoryIds?: readonly number[];
   permissions?: Readonly<Record<string, "read" | "write">>;
@@ -349,6 +351,7 @@ export class GithubAppClient {
   async listHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: SendFence,
   ): Promise<GithubAppHookDeliveryPage> {
     const query = new URLSearchParams({ per_page: "100" });
     if (cursor) query.set("cursor", cursor);
@@ -358,6 +361,7 @@ export class GithubAppClient {
       `/app/hook/deliveries?${query.toString()}`,
       undefined,
       signal,
+      fence,
     );
     const next = parseNextLink(headers.get("link"));
     return {
@@ -367,7 +371,11 @@ export class GithubAppClient {
   }
 
   /** `POST /app/hook/deliveries/{id}/attempts`. GitHub answers 202 and redelivers asynchronously. */
-  async redeliverHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void> {
+  async redeliverHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: SendFence,
+  ): Promise<void> {
     if (!Number.isSafeInteger(deliveryId) || deliveryId <= 0) {
       throw new RangeError("deliveryId must be a positive integer");
     }
@@ -377,6 +385,7 @@ export class GithubAppClient {
       `/app/hook/deliveries/${String(deliveryId)}/attempts`,
       undefined,
       signal,
+      fence,
     );
   }
 

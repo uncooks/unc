@@ -24,13 +24,20 @@ export const APP_HOOK_LOG_SLACK_MS = 5 * 60_000;
 export function createAppHookRedeliverer(
   deps: { minter?: ForgeTokenMinter; budgetMs?: number; db?: AppDb } = {},
 ): WebhookRedeliverer {
+  // Admit at the physical send, including every page and clock-skew retry.
+  const gateFor = (row: WebhookRecoveryRow, op: "getDelivery" | "redeliver") =>
+    deps.db
+      ? forgeDueAdmission(deps.db, "webhook_deliveries", row.id, undefined, op, undefined, {
+          leaseToken: row.recoveryClaimToken,
+        })
+      : Promise.resolve(null);
   const runGroup = async (
     rows: readonly WebhookRecoveryRow[],
     minter: ForgeTokenMinter,
     signal: AbortSignal,
   ) => {
     const results = new Map<string, RedeliveryResult>();
-    let readGate: ExternalAdmission | null = null;
+    const pageAdmission: { gate: ExternalAdmission | null } = { gate: null };
     if (!rows.length) return results;
     const byGuid = new Map<string, WebhookRecoveryRow>(rows.map((row) => [row.deliveryId, row]));
     const matched = new Map<string, number>();
@@ -40,21 +47,23 @@ export function createAppHookRedeliverer(
       let cursor: string | null = null;
       for (;;) {
         const representative = rows[0];
-        readGate =
-          deps.db && representative
-            ? await forgeDueAdmission(
-                deps.db,
-                "webhook_deliveries",
-                representative.id,
-                undefined,
-                "getDelivery",
-                undefined,
-                { leaseToken: representative.recoveryClaimToken },
-              )
-            : null;
-        if (readGate?.blocked || readGate?.pendingUnblock)
-          throw new GitProviderError("External cause blocked", 403, "forbidden");
-        const page = await minter.listAppHookDeliveries(cursor, signal);
+        if (!representative) break;
+        const page = await minter.listAppHookDeliveries(
+          cursor,
+          signal,
+          deps.db
+            ? async (send) => {
+                pageAdmission.gate = await gateFor(representative, "getDelivery");
+                if (
+                  !pageAdmission.gate ||
+                  pageAdmission.gate.blocked ||
+                  pageAdmission.gate.pendingUnblock
+                )
+                  throw new GitProviderError("Delivery log admission refused", 403, "forbidden");
+                send();
+              }
+            : undefined,
+        );
         let pageOldest = Number.POSITIVE_INFINITY;
         for (const delivery of page.deliveries) {
           if (byGuid.has(delivery.guid) && !matched.has(delivery.guid)) {
@@ -71,7 +80,7 @@ export function createAppHookRedeliverer(
         error: error instanceof Error ? error.name : "error",
       });
       for (const row of rows) {
-        const gate = readGate;
+        const gate = pageAdmission.gate ?? (await gateFor(rows[0] ?? row, "getDelivery"));
         results.set(
           row.id,
           gate && error instanceof Error
@@ -84,34 +93,39 @@ export function createAppHookRedeliverer(
     for (const row of rows) {
       const hookId = matched.get(row.deliveryId);
       if (hookId === undefined) {
-        const gate = readGate;
+        const gate = pageAdmission.gate;
         results.set(
           row.id,
           gate ? { result: "unmatched", externalSuccesses: [gate] } : "unmatched",
         );
         continue;
       }
-      const gate = deps.db
-        ? await forgeDueAdmission(
-            deps.db,
-            "webhook_deliveries",
-            row.id,
-            undefined,
-            "redeliver",
-            undefined,
-            { leaseToken: row.recoveryClaimToken },
-          )
-        : null;
+      const post: { gate: ExternalAdmission | null } = { gate: null };
       try {
-        if (gate?.blocked || gate?.pendingUnblock) throw new GitProviderError("", 403, "forbidden");
-        await minter.redeliverAppHookDelivery(hookId, signal);
+        await minter.redeliverAppHookDelivery(
+          hookId,
+          signal,
+          deps.db
+            ? async (send) => {
+                post.gate = await gateFor(row, "redeliver");
+                if (!post.gate || post.gate.blocked || post.gate.pendingUnblock)
+                  throw new GitProviderError("Redelivery admission refused", 403, "forbidden");
+                send();
+              }
+            : undefined,
+        );
+        const gate = post.gate;
         results.set(
           row.id,
           gate
-            ? { result: "requested", externalSuccesses: [...(readGate ? [readGate] : []), gate] }
+            ? {
+                result: "requested",
+                externalSuccesses: [...(pageAdmission.gate ? [pageAdmission.gate] : []), gate],
+              }
             : "requested",
         );
       } catch (error) {
+        const gate = post.gate ?? (await gateFor(row, "redeliver"));
         console.warn("[github-app] hook redelivery failed", {
           deliveryId: row.deliveryId,
           error: error instanceof Error ? error.name : "error",
@@ -122,7 +136,7 @@ export function createAppHookRedeliverer(
             ? {
                 result: "error",
                 external: externalFailureReport(gate, error),
-                externalSuccesses: readGate ? [readGate] : [],
+                externalSuccesses: pageAdmission.gate ? [pageAdmission.gate] : [],
               }
             : "error",
         );

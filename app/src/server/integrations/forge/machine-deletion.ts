@@ -112,7 +112,12 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
     const m = machineReceiptSchema.safeParse(i.accessTarget.frozen).data;
     const payload = forgeCiPayloadSchema.safeParse(i.payload).data;
     if (!m || !payload?.settlement || payload.settlement.headStateId !== m.head) continue;
-    if (m.transfer) continue;
+    if (m.transfer) {
+      if (m.recipients.some((r) => r.disposition === "pending" || r.inputId)) continue;
+      const { sealedTransfer } = await import("./machine-transfer");
+      if (!(await sealedTransfer(tx, i, d))) continue;
+      delete m.transfer;
+    }
     const removed = m.recipients.filter((r) => ids.includes(r.projectId));
     if (removed.some((r) => r.inputId)) continue;
     for (const r of removed) {

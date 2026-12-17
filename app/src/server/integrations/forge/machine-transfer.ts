@@ -380,6 +380,29 @@ async function inventory(tx: Tx) {
     .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
 }
 
+/** Only durable completion lets live deletion discard the original transfer evidence. */
+export async function sealedTransfer(tx: Tx, input: Input, delivery: Delivery) {
+  if (delivery.status !== "settled" || !delivery.decision) return false;
+  const [saved] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_machine"));
+  const [released] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_release"));
+  if (!saved || !released) return false;
+  const machine = machineReceipt.parse(saved.value);
+  const release = releaseReceipt.parse(released.value);
+  return (
+    hash(machine) === release.machine &&
+    machine.transfers.some(
+      (t) => t.id === delivery.id && t.evidence === evidence(input, delivery),
+    ) &&
+    completedTransfers(release, machine).get(delivery.id) === delivery.decision
+  );
+}
+
 /** Called only in the transaction settling the final original recipient. */
 export async function sealTransferredDelivery(
   tx: Tx,

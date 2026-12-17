@@ -5705,6 +5705,7 @@ describePostgres("account Git PAT authority races", () => {
     "queued",
     "mailbox",
     "mailbox-after-pass",
+    "mailbox-project-delete",
     "mailbox-revised",
     "mailbox-reconnected",
     "mailbox-working",
@@ -5728,7 +5729,9 @@ describePostgres("account Git PAT authority races", () => {
       const f = await pinnedFixture(provider, { legacy: true });
       const loop = await f.activate();
       const attemptId =
-        scenario === "mailbox-working" || scenario === "mailbox-deleted-pending"
+        scenario === "mailbox-working" ||
+        scenario === "mailbox-project-delete" ||
+        scenario === "mailbox-deleted-pending"
           ? null
           : (await f.attempt()).attemptId;
       const { db, projectId, taskId } = f;
@@ -5960,6 +5963,19 @@ describePostgres("account Git PAT authority races", () => {
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
         await consumeMachineInput(f);
         await release();
+        if (scenario === "mailbox-project-delete") {
+          const { createRemoteAutomation } = await import("@/server/git/remote-automation");
+          await noWorkspace(taskId);
+          const remove = createRemoteAutomation(db).deletion.procedures.project.createCaller(
+            callerContext(db, actorUserId),
+          );
+          expect(await remove.deleteForAccount({ accountId, id: projectId })).toEqual({
+            status: "deleted",
+          });
+          await migrate();
+          await release();
+          return;
+        }
         if (scenario === "mailbox-working") {
           await removeTask();
           await migrate();

@@ -602,9 +602,7 @@ async function consume(
   const { admitted: factsAdmitted, hasFacts } = await stageFacts(
     tx,
     input,
-    selected
-      ? { phase: "admit" }
-      : snapshot.machine && { binding: snapshot.machine.binding, phase: "consume" },
+    snapshot.machine ? { binding: snapshot.machine.binding, phase: "consume" } : { phase: "admit" },
   );
   const source = snapshot.authority;
   if (
