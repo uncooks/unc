@@ -2961,6 +2961,113 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each([
+    ["project", false],
+    ["project", true],
+    ["head", false],
+    ["account", false],
+    ["credential", false],
+  ] as const)(
+    "pinned CI ordinary drain releases green after a short %s lock (new demand: %s)",
+    async (lock, renew) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("github", { pushOnly: true });
+      const peer =
+        lock === "project"
+          ? await pinnedFixture("github", { otherToken: true, skipDemand: true })
+          : null;
+      const request = peer && (await armFixtureRequest(peer));
+      const sends = (peer ?? f).sends;
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+      const m = machine();
+      const committed = makeGate(),
+        retry = makeGate(),
+        independent = makeGate();
+      const complete = m.ci.complete;
+      vi.spyOn(m.ci, "complete").mockImplementationOnce(async (...args) => {
+        committed.arrive();
+        await committed.released;
+        await complete(...args);
+      });
+      const poll = await import("@/server/integrations/forge/request-work");
+      const actual = poll.pollRequest;
+      const spy = vi.spyOn(poll, "pollRequest").mockImplementation(async (db, id) => {
+        const result = await actual(db, id);
+        if (result && id === request) independent.arrive();
+        return result;
+      });
+      const pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(() => {
+        retry.arrive();
+        return retry.released;
+      });
+      const pass = m.drain();
+      let before: Awaited<ReturnType<typeof f.read>>;
+      try {
+        await awaitGateBeforeSettle(committed, pass, "green committed");
+        const green = await f.read();
+        expect(green.inventoryStatus).toBe("passed");
+        if (renew) expect(await f.demand()).toBe(true);
+        before = await f.read();
+        if (renew) {
+          expect(before.demandRevision).toBeGreaterThan(green.demandRevision);
+          expect(before.dueAt).toBeInstanceOf(Date);
+        }
+        await holder.query("begin");
+        if (lock === "project")
+          await holder.query("select id from projects where id=$1 for update", [f.projectId]);
+        else if (lock === "head")
+          await holder.query("select id from forge_ci_head_states where id=$1 for update", [f.id]);
+        else if (lock === "account")
+          await holder.query("select id from accounts where id=$1 for update", [accountId]);
+        else
+          await holder.query("select id from account_integrations where id=$1 for update", [
+            f.baseline.integrationId,
+          ]);
+        committed.release();
+        if (request) {
+          await awaitGateBeforeSettle(independent, pass, "independent PR poll committed");
+          expect(sends).toEqual(["readCommitChecks", "getPullRequest"]);
+        }
+        await Promise.race([retry.reached, pass.catch(() => undefined)]);
+        expect(await f.read()).toEqual(before);
+      } finally {
+        await holder.query("rollback");
+        committed.release();
+        retry.release();
+        await pass.catch(() => undefined);
+        spy.mockRestore();
+        pause.mockRestore();
+      }
+      if (!before.claimUntil) throw Error("missing green lease");
+      const released = await f.read();
+      const pastLease = new Date(
+        Math.max(before.claimUntil.getTime(), before.dueAt?.getTime() ?? 0) + 1,
+      );
+      const next = await m.ci.claim(f.id, pastLease);
+      expect(await f.read()).toMatchObject({
+        retryAttempts: 0,
+        retryLastError: null,
+        retryNotBefore: null,
+      });
+      await pass;
+      expect(retry.wasReached()).toBe(true);
+      expect(released).toEqual({ ...before, claimToken: null, claimUntil: null });
+      if (renew) {
+        if (!next) throw Error("lost fresh demand");
+        await m.ci.complete(next, await m.ci.run(next));
+        expect(await m.ci.claim(f.id, pastLease)).toBeNull();
+      } else expect(next).toBeNull();
+      expect(sends.filter((op) => op === "readCommitChecks")).toHaveLength(renew ? 2 : 1);
+      expect(await f.read()).toMatchObject({
+        inventoryStatus: "passed",
+        coveredDemandRevision: before.demandRevision,
+        retryAttempts: 0,
+        claimToken: null,
+        dueAt: null,
+      });
+    },
+  );
+
   it("pinned CI fences project deletion on release without treating lock contention as failure", async () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     const claim = await f.claim();
