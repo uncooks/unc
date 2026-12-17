@@ -2349,6 +2349,78 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  async function replacementClock(cutoff: Date) {
+    await left.query(`
+      CREATE SCHEMA dm_cutoff;
+      CREATE SEQUENCE dm_cutoff.ms;
+      CREATE FUNCTION dm_cutoff.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
+        $$ SELECT to_timestamp(last_value/1000.0) FROM dm_cutoff.ms $$;
+      SET search_path TO dm_cutoff,public,pg_catalog;
+    `);
+    await seed.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime() - 1]);
+    return async () => {
+      await seed.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+      expect(
+        await seed.query("SELECT dm_cutoff.clock_timestamp()=$1::timestamptz as exact", [
+          cutoff.toISOString(),
+        ]),
+      ).toEqual([{ exact: true }]);
+    };
+  }
+
+  it("expires a promoted replan waiting at the group gate across its original cutoff", async () => {
+    const f = await fixture();
+    const d = integrationInboxDeliveries;
+    const release = barrier(),
+      held = barrier();
+    let holder: Promise<void> | undefined;
+    try {
+      const { root, second } = await readyGroup(f);
+      await left.db.transaction(async (tx) => {
+        await preserveDecisionSurvivors(tx, [root]);
+        await tx.delete(d).where(eq(d.id, root.id));
+      });
+      const open = await f.root();
+      if (!open.decisionExpiresAt) throw new Error("Missing cutoff");
+      const expire = await replacementClock(open.decisionExpiresAt);
+      holder = keeper.db.transaction(async (tx) => {
+        await lockDecisionGroup(tx, requiredKey(open));
+        held.release();
+        await release.wait;
+      });
+      await held.wait;
+      const replan = processDecisionGroup(left.db, second.id);
+      void Promise.allSettled([replan]);
+      try {
+        expect(await env.waitUntilBlocked(left, { operation: replan })).toContain(keeper.pid);
+        await expire();
+      } finally {
+        release.release();
+        await replan;
+      }
+      expect(await row(second.id)).toMatchObject({
+        status: "settled",
+        decision: "refused",
+        reason: "decision_expired",
+        decisionReserved: false,
+        decisionState: { outcome: null },
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(slackDmChooserProjections)
+          .where(eq(slackDmChooserProjections.rootDeliveryId, second.id)),
+      ).toHaveLength(0);
+      expect(await f.createdTasks()).toHaveLength(1);
+    } finally {
+      release.release();
+      await holder;
+      await left.query("RESET search_path");
+      await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+      f.dispose();
+    }
+  });
+
   it.each(["join", "overflow"] as const)(
     "rolls back a replacement %s crossing its original cutoff and routes the intake once",
     async (mode) => {
@@ -2382,14 +2454,7 @@ describePostgres("core DM decision protocol", () => {
         const intake = await f.admit("New conversation at cutoff");
         const receipt = (await row(intake.id)).receiptId;
         if (!receipt) throw new Error("Missing intake receipt");
-        await left.query(`
-        CREATE SCHEMA dm_cutoff;
-        CREATE SEQUENCE dm_cutoff.ms;
-        CREATE FUNCTION dm_cutoff.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
-          $$ SELECT to_timestamp(last_value/1000.0) FROM dm_cutoff.ms $$;
-        SET search_path TO dm_cutoff,public,pg_catalog;
-      `);
-        await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime() - 1]);
+        const expire = await replacementClock(cutoff);
         const gate = await installTriggerGate(
           keeper,
           mode === "overflow" ? "integration_receipts" : "integration_inbox_deliveries",
@@ -2403,12 +2468,7 @@ describePostgres("core DM decision protocol", () => {
         void Promise.allSettled([operation]);
         try {
           expect(await env.waitUntilBlocked(left, { operation })).toContain(keeper.pid);
-          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
-          expect(
-            await keeper.query("SELECT dm_cutoff.clock_timestamp()=$1::timestamptz as exact", [
-              cutoff.toISOString(),
-            ]),
-          ).toEqual([{ exact: true }]);
+          await expire();
         } finally {
           await gate.open();
           await operation;

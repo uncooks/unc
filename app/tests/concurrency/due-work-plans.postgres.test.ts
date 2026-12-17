@@ -1665,6 +1665,81 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     }
   }, 120_000);
 
+  it("seeks the first and resumed expired and blocked exhaustion pages with the default planner", async () => {
+    if (!observer) throw new Error("Missing observer");
+    const { accountId } = await scaffoldTask(db, { withWorker: false });
+    let committed = false;
+    await observer.query("BEGIN");
+    try {
+      await seedInboxBacklog(observer, accountId, "sweep-seek", 20000);
+      await observer.query(
+        `UPDATE integration_inbox_deliveries
+        SET claim_token='expired',claim_until='2026-01-01T00:00:00Z',retry_gave_up_at=now()
+        WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_causes
+        (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        VALUES ('sweep-seek',$1,'slack','integration:sweep-seek','slack:sweep-seek',
+        'slack_inbound_enrichment:conversations.replies',now())`,
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+         SELECT 'sweep-seek','integration_inbox_deliveries',id::text,now()
+         FROM integration_inbox_deliveries WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query(
+        "ANALYZE integration_inbox_deliveries; ANALYZE external_failure_blocked_work",
+      );
+      for (const stable of [false, true]) {
+        if (stable) {
+          await observer.query("COMMIT");
+          committed = true;
+          await observer.query(
+            "VACUUM (ANALYZE) integration_inbox_deliveries, external_failure_blocked_work",
+          );
+        }
+        for (const [arm, relation, index] of [
+          [
+            "expired",
+            "integration_inbox_deliveries",
+            "integration_inbox_deliveries_exhausted_lease_idx",
+          ],
+          ["blocked", "external_failure_blocked_work", "external_failure_blocked_work_owner_idx"],
+        ] as const) {
+          for (const suffix of ["", "-resume"]) {
+            const key = "integration-inbox-delivery:exhausted-" + arm + suffix;
+            const item = cases.find((c) => c.key === key);
+            if (!item) throw new Error("Missing production page " + key);
+            const root = await analyzeCase(item, !stable);
+            expect(root["Actual Rows"], key).toBe(100);
+            // A just-written page can require a heap visibility check for every
+            // returned row. Also measure the same index with stable visibility.
+            const scan = nodes(root).find((node) => node["Index Name"] === index);
+            if (stable) expectWorkBound(root, [relation], 100);
+            else {
+              expect(scan?.["Heap Fetches"], key).toBeLessThanOrEqual(100);
+              expect(planBlocks(root), key).toBeLessThanOrEqual((scan?.["Heap Fetches"] ?? 0) + 16);
+            }
+            expect(scan?.["Actual Rows"], key).toBe(100);
+            expect(scan?.["Rows Removed by Filter"] ?? 0, key).toBe(0);
+            if (suffix)
+              expect(scan?.["Index Cond"], key).toContain("80000000-0000-0000-0000-000000000000");
+          }
+        }
+      }
+    } finally {
+      if (!committed) await observer.query("ROLLBACK");
+      await observer.query("DELETE FROM external_failure_causes WHERE id='sweep-seek'");
+      await observer.query("DELETE FROM integration_inbox WHERE connection_key='sweep-seek'");
+      await observer.query("DELETE FROM integration_receipts WHERE connection_key='sweep-seek'");
+      await reclaimStructuralBacklog(observer);
+    }
+  }, 120_000);
+
   it("rejects a status/id-only crawl as an inbox exhaustion page", async () => {
     if (!observer) throw new Error("missing plan observer");
     const sweep = cases.find(({ key }) => key === "integration-inbox-delivery:exhausted-page");
