@@ -70,7 +70,11 @@ export async function assertCiRead(
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
     throw new CoverageChangedError();
-  const { owners, deferred, retentionIds } = await lockedCiOwners(tx, sample, settling);
+  const { owners, deferred, retentionIds } = await lockedCiOwners(
+    tx,
+    sample,
+    settling ? "settle" : "reader",
+  );
   const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()

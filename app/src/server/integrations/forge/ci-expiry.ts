@@ -42,7 +42,7 @@ async function expire(
   if (!snapshot) return false;
   if (pinned) {
     await lockRemoteCoverage(tx, snapshot.accountId, { nonWaiting: true });
-    const { liveWitness, retentionIds } = await lockedCiOwners(tx, snapshot, true);
+    const { liveWitness, retentionIds } = await lockedCiOwners(tx, snapshot, "retain");
     if (liveWitness || retentionIds.length) return false;
   }
   await lockCiHeadIdentity(tx, snapshot, pinned);

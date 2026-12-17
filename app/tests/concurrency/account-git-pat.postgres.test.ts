@@ -6819,6 +6819,99 @@ describePostgres("account Git PAT authority races", () => {
     return { f, cause, links, age, expire, api };
   }
 
+  it.each(["head", "task"])("pinned Retry stays visible under a held %s", async (kind) => {
+    const { f, api, cause } = await blockedFixture();
+    await holder.query("begin");
+    try {
+      if (kind === "head")
+        await holder.query("select id from forge_ci_head_states where id=$1 for update", [f.id]);
+      else await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
+      expect((await api.listForProject({ projectId: f.projectId })).failures).toMatchObject([
+        { id: cause.id },
+      ]);
+      expect((await f.read()).retryLastError).toBe("external_cause_blocked");
+    } finally {
+      await holder.query("rollback");
+    }
+    await api.retry({ causeId: cause.id });
+    expect((await f.read()).dueAt).not.toBeNull();
+  });
+
+  it.each(["off-list", "deletion race"])(
+    "pinned Retry preserves a surviving GitHub PR (%s)",
+    async (mode) => {
+      const { f, api, cause, age, links, expire } = await blockedFixture();
+      const peer = await pinnedFixture("github", { otherToken: true, skipDemand: true });
+      const off = mode === "off-list";
+      if (off)
+        await writer.query(
+          "delete from account_integration_projects where account_integration_id=$1",
+          [peer.baseline.integrationId],
+        );
+      await reconcilePinnedCiDemand(peer.db, peer.taskId);
+      expect((await f.read()).projectIds.includes(peer.projectId)).toBe(!off);
+      await age();
+      const remove = () =>
+        holder.query(
+          "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+          [f.projectId],
+        );
+      const recovery = await import("@/server/git/forge-recovery");
+      const lock = recovery.lockLiveProjects;
+      if (off) await remove();
+      else {
+        const spy = vi
+          .spyOn(recovery, "lockLiveProjects")
+          .mockImplementationOnce(async (...args) => {
+            await remove();
+            return lock(...args);
+          });
+        try {
+          await expire(["external_failure_blocked_work"]);
+          expect(spy).toHaveBeenCalled();
+          expect(await links()).toHaveLength(1);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+      await expire();
+      expect((await f.read()).id).toBe(f.id);
+      expect(await links()).toHaveLength(1);
+      await api.retry({ causeId: cause.id });
+      if (off) {
+        expect((await links())[0]?.unblock_pending_at).toBeInstanceOf(Date);
+        expect((await f.read()).dueAt).toBeNull();
+        expect(peer.sends).toHaveLength(0);
+      } else {
+        expect((await f.read()).dueAt).not.toBeNull();
+        expect(await links()).toHaveLength(0);
+      }
+    },
+  );
+
+  it("pinned Retry ignores an obsolete designation under a held sibling task", async () => {
+    const { f, api, cause, links } = await blockedFixture();
+    const peer = await pinnedFixture("github", { otherToken: true, skipDemand: true });
+    const id = await armFixtureRequest(peer);
+    await writer.query(
+      "update integration_inbox set payload=jsonb_set(payload,'{designationId}',to_jsonb('obsolete'::text)) where id=(select inbox_id from integration_inbox_deliveries where id=$1)",
+      [id],
+    );
+    await peer.db
+      .update(artifacts)
+      .set({ refData: { ...peer.data, headSha: later } })
+      .where(eq(artifacts.id, peer.artifactId));
+    await holder.query("begin");
+    try {
+      await holder.query("select id from tasks where id=$1 for update", [peer.taskId]);
+      await api.retry({ causeId: cause.id });
+      expect(await links()).toHaveLength(0);
+      expect((await f.read()).dueAt).not.toBeNull();
+    } finally {
+      await holder.query("rollback");
+    }
+  });
+
   it.each(["busy", "missing", "advanced", "retried", "relinked"] as const)(
     "pinned Retry through registered expiry (%s)",
     async (mode) => {

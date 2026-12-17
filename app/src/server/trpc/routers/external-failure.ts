@@ -28,11 +28,14 @@ export const externalFailureRouter = router({
         project.accountId,
       );
       const pinned = taskRepositoryExecutionEnabled()
-        ? await ctx.db.transaction(async (tx) => {
-            const { pinnedProjectCauses } =
-              await import("@/server/integrations/forge/ci-pinned-links");
-            return pinnedProjectCauses(tx, project.accountId, input.projectId);
-          })
+        ? await ctx.db.transaction(
+            async (tx) => {
+              const { pinnedProjectCauses } =
+                await import("@/server/integrations/forge/ci-pinned-links");
+              return pinnedProjectCauses(tx, project.accountId, input.projectId);
+            },
+            { isolationLevel: "repeatable read", accessMode: "read only" },
+          )
         : [];
       const rows = await ctx.db
         .select()

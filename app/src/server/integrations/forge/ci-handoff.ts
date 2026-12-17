@@ -1,3 +1,4 @@
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { isDeepStrictEqual } from "node:util";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
@@ -164,7 +165,7 @@ export async function lockPinnedCiProjection(tx: Tx, heads: CiHandoffHead[]) {
         AND i.payload->>'remoteId'=r.id AND r.git_provider=${head.provider}
         AND split_part(r.origin,'://',2)=${head.host} AND r.forge_repo_id=${head.forgeRepoId}
         AND lower(i.payload->>'sha')=${head.headSha.toLowerCase()}
-        AND i.payload->>'designationId' IS NOT NULL`);
+        AND i.payload->>'designationId' IS NOT NULL AND ${liveRequestOwnerSql(sql`i`)}`);
     for (const row of linked.rows) ids.add(row.task_id);
   }
   const live = ids.size

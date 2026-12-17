@@ -1,6 +1,7 @@
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import {
+  accounts,
   forgeCiHeadStates as heads,
   externalFailureBlockedWork as links,
   externalFailureCauses as causes,
@@ -45,7 +46,14 @@ export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) 
       const [sample] = await child.select().from(heads).where(eq(heads.id, id));
       if (!sample) return null;
       await lockRemoteCoverage(child, sample.accountId, { nonWaiting: true });
-      const { owners, liveWitness } = await lockedCiOwners(child, sample);
+      // Coverage holds the account. A disappearing project invalidates the
+      // candidate set, not the witnesses on its surviving siblings.
+      const { owners, liveWitness } = await lockedCiOwners(child, sample, "retain").catch(
+        (error: Error) => {
+          if (retired(error)) throw new RowLockBusyError("CI participants changed");
+          throw error;
+        },
+      );
       const publish =
         projection && liveWitness ? await lockPinnedCiProjection(tx, [sample]) : undefined;
       const [head] = await child
@@ -76,6 +84,10 @@ export async function pinnedProjectCauses(tx: Tx, account: string, project: stri
     .select({ cause: causes, head: heads })
     .from(links)
     .innerJoin(causes, eq(causes.id, links.causeId))
+    .innerJoin(
+      accounts,
+      and(eq(accounts.id, causes.accountId), sql`${accounts.deletionStartedAt} is null`),
+    )
     .innerJoin(heads, and(eq(links.workKind, table), sql`${heads.id}::text=${links.workId}`))
     .where(
       and(
@@ -87,8 +99,8 @@ export async function pinnedProjectCauses(tx: Tx, account: string, project: stri
     );
   const result = new Set<string>();
   for (const { head, cause } of blocked) {
-    const current = await pinnedHead(tx, head.id);
-    if (!current || current === "busy" || !matches(current.head.authority, cause)) continue;
+    if (!matches(head.authority, cause)) continue;
+    const current = await lockedCiOwners(tx, head, "status");
     if (
       ciOperations(current.owners).some((op) => cause.workKind === "forge_ci_read:" + op) &&
       current.owners.some(
