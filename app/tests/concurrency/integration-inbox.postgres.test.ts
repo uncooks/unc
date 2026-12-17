@@ -3455,6 +3455,64 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     });
   }
 
+  async function seedFollowupMail(f: Owner, entry: Awaited<ReturnType<typeof admitOwner>>) {
+    await seed.db
+      .update(integrationInboxDeliveries)
+      .set({
+        taskId: f.taskId,
+        destinationProjectId: f.projectId,
+        status: "settled",
+        decision: "followup",
+        settledAt: new Date(),
+        dueAt: null,
+      })
+      .where(eq(integrationInboxDeliveries.id, entry.deliveryId));
+    await seed.db
+      .update(integrationReceipts)
+      .set({ taskId: f.taskId, decision: "followup" })
+      .where(eq(integrationReceipts.id, entry.receiptId));
+    await seed.db.insert(taskInputMailbox).values({
+      taskId: f.taskId,
+      deliveryId: entry.deliveryId,
+      payload: "scalar",
+      sender: { userId: f.userId },
+      dueAt: new Date(0),
+    });
+  }
+
+  it("skips a busy exhausted mailbox recipient and leases an unrelated ready head", async () => {
+    const { createIntegrationMailboxJob } = await import("@/server/integrations/routing/mailbox");
+    const held = await runningOwner();
+    const available = await runningOwner();
+    const busy = await admitOwner(held);
+    const ready = await admitOwner(available);
+    await seedFollowupMail(held, busy);
+    await seedFollowupMail(available, ready);
+    await seed.query(
+      "update task_input_mailbox set retry_gave_up_at=now(),due_at=null where delivery_id=$1",
+      [busy.deliveryId],
+    );
+    const poll = () => createIntegrationMailboxJob(first.db).claim(first.db, { limit: 1 });
+    await keeper.query("begin");
+    try {
+      await keeper.query("select id from tasks where id=$1 for no key update", [held.taskId]);
+      expect((await poll()).map((m) => m.deliveryId)).toEqual([ready.deliveryId]);
+      expect(
+        await seed.query("select drained_at from task_input_mailbox where delivery_id=$1", [
+          busy.deliveryId,
+        ]),
+      ).toEqual([{ drained_at: null }]);
+    } finally {
+      await keeper.query("rollback");
+    }
+    expect(await poll()).toEqual([]);
+    expect(
+      await seed.query("select reason from integration_inbox_deliveries where id=$1", [
+        busy.deliveryId,
+      ]),
+    ).toEqual([{ reason: "dead_letter" }]);
+  });
+
   it("resumes the exhausted mailbox after a full page of remote and machine entries", async () => {
     const f = await runningOwner();
     const { createIntegrationMailboxJob } = await import("@/server/integrations/routing/mailbox");
@@ -3468,30 +3526,8 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     };
     const head = await admitOwner(f);
     const next = await admitOwner(f);
-    for (const entry of [head, next]) {
-      await seed.db
-        .update(integrationInboxDeliveries)
-        .set({
-          taskId: f.taskId,
-          destinationProjectId: f.projectId,
-          status: "settled",
-          decision: "followup",
-          settledAt: new Date(),
-          dueAt: null,
-        })
-        .where(eq(integrationInboxDeliveries.id, entry.deliveryId));
-      await seed.db
-        .update(integrationReceipts)
-        .set({ taskId: f.taskId, decision: "followup" })
-        .where(eq(integrationReceipts.id, entry.receiptId));
-      await seed.db.insert(taskInputMailbox).values({
-        taskId: f.taskId,
-        deliveryId: entry.deliveryId,
-        payload: "scalar",
-        sender: { userId: f.userId },
-        dueAt: new Date(0),
-      });
-    }
+    await seedFollowupMail(f, head);
+    await seedFollowupMail(f, next);
     await exerciseMailboxRecovery(
       env,
       first,
@@ -3521,7 +3557,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   });
 
   it.each(["drain", "exhaustion"] as const)(
-    "queues mailbox decision-group lock contenders in task-first order (%s wins)",
+    "resolves mailbox decision-group lock contenders in task-first order (%s wins)",
     async (winner) => {
       const f = await runningOwner();
       const { createIntegrationMailboxJob } = await import("@/server/integrations/routing/mailbox");
@@ -3605,36 +3641,53 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       const drainJob = createIntegrationMailboxJob(first.db);
       const sweepJob = createIntegrationMailboxJob(second.db);
       const before = await deadlockCount(env, [first, second]);
-      await keeper.query("BEGIN");
-      await keeper.query(
-        winner === "drain"
-          ? "SELECT id FROM integration_inbox_deliveries WHERE id = $1 FOR UPDATE"
-          : "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE",
-        [winner === "drain" ? id : f.taskId],
-      );
-      let drain: ReturnType<typeof drainJob.run> | undefined;
-      let sweep: ReturnType<typeof sweepJob.claim> | undefined;
-      try {
-        if (winner === "drain") {
-          drain = drainJob.run(entry);
-          void drain.catch(() => undefined);
+      if (winner === "drain") {
+        await keeper.query("BEGIN");
+        await keeper.query("SELECT id FROM integration_inbox_deliveries WHERE id = $1 FOR UPDATE", [
+          id,
+        ]);
+        const drain = drainJob.run(entry);
+        try {
           expect(await env.waitUntilBlocked(first, { operation: drain })).toContain(keeper.pid);
           await markExhausted();
-          sweep = sweepJob.claim(second.db, { limit: 1 });
-          void sweep.catch(() => undefined);
-          expect(await env.waitUntilBlocked(second, { operation: sweep })).toContain(first.pid);
-        } else {
-          await markExhausted();
-          sweep = sweepJob.claim(second.db, { limit: 1 });
-          void sweep.catch(() => undefined);
-          expect(await env.waitUntilBlocked(second, { operation: sweep })).toContain(keeper.pid);
-          drain = drainJob.run(entry);
-          void drain.catch(() => undefined);
-          await env.waitUntilBlocked(first, { operation: drain });
+          expect(await sweepJob.claim(second.db, { limit: 1 })).toEqual([]);
+          expect(
+            await seed.query("select drained_at from task_input_mailbox where id=$1", [entry.id]),
+          ).toEqual([{ drained_at: null }]);
+        } finally {
+          await keeper.query("ROLLBACK");
+          await drain;
         }
-      } finally {
-        await keeper.query("ROLLBACK");
-        await Promise.all([drain, sweep]);
+      } else {
+        await markExhausted();
+        const events = await import("@/server/integrations/routing/dead-letter-events");
+        const lock = events.lockFailureRecipientCandidates;
+        const held = barrier(),
+          release = barrier();
+        const spy = vi
+          .spyOn(events, "lockFailureRecipientCandidates")
+          .mockImplementationOnce(async (...args) => {
+            const recipients = await lock(...args);
+            held.release();
+            await release.wait;
+            return recipients;
+          });
+        const sweep = sweepJob.claim(second.db, { limit: 1 });
+        let drain: ReturnType<typeof drainJob.run> | undefined;
+        try {
+          await Promise.race([
+            held.wait,
+            sweep.then(() => {
+              throw Error("Missing exhausted recipient lock");
+            }),
+          ]);
+          drain = drainJob.run(entry);
+          expect(await env.waitUntilBlocked(first, { operation: drain })).toContain(second.pid);
+        } finally {
+          release.release();
+          spy.mockRestore();
+          await Promise.all([drain, sweep]);
+        }
       }
       expect(await deadlockCount(env, [first, second])).toBe(before);
       await sweepJob.claim(second.db, { limit: 1 });
