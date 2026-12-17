@@ -1,4 +1,9 @@
-import { machineTransaction, restartBatch, restartItem } from "@/server/git/forge-recovery";
+import {
+  machineTransaction,
+  restartBatch,
+  restartItem,
+  type RecoveryGroup,
+} from "@/server/git/forge-recovery";
 import { tagJob } from "./tag-proof";
 import { recoverTagReservations } from "./tag-stage";
 import { and, eq, gt, isNotNull, ne, sql, or } from "drizzle-orm";
@@ -110,21 +115,29 @@ export function createForgeMachine(
       await restartItem(() => ci.refresh(id));
   }
   async function drain() {
+    const group: RecoveryGroup = { pending: [], failures: [] };
+    try {
+      await drainItems(group);
+    } finally {
+      await Promise.all(group.pending);
+    }
+    if (group.failures.length) throw new AggregateError(group.failures, "Machine jobs failed");
+  }
+  async function drainItems(group: RecoveryGroup) {
     // One bad provider read must not starve other owners or durable receipts.
-    const failures: Error[] = [];
     const attempt = async (run: () => Promise<void>, perItem = true) => {
       try {
         if (perItem) await restartItem(run);
         else await run();
       } catch (error) {
-        failures.push(error instanceof Error ? error : Error("Machine job failed"));
+        group.failures.push(error instanceof Error ? error : Error("Machine job failed"));
       }
     };
     await attempt(() => tags.drain(), false);
     for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id)) {
       await attempt(async () => {
         const claim = await ci.claim(id);
-        if (claim) await ci.complete(claim, await ci.run(claim));
+        if (claim) await ci.complete(claim, await ci.run(claim), group);
       });
     }
     const due = await db
@@ -144,7 +157,6 @@ export function createForgeMachine(
         else await deliverMachineCi(db, id);
       });
     }
-    if (failures.length) throw new AggregateError(failures, "Machine jobs failed");
   }
   async function onAccess() {
     await refresh();

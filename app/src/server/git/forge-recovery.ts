@@ -44,15 +44,18 @@ export async function restartBatch(enumerate: () => Promise<void>) {
   });
   if (failures.length) throw new AggregateError(failures, "Forge restart failed");
 }
-const batch = new AsyncLocalStorage<{ pending: Promise<void>[]; failures: Error[] }>();
+export interface RecoveryGroup {
+  pending: Promise<void>[];
+  failures: Error[];
+}
+const batch = new AsyncLocalStorage<RecoveryGroup>();
 // Standalone recovery reports counters. Restart reports admission errors
 // after every independent owner and sent continuation has had a turn.
 export function recordReplayFailure(error: Error) {
   batch.getStore()?.failures.push(error);
 }
 
-export async function restartItem<T>(run: () => Promise<T>) {
-  const group = batch.getStore();
+export async function restartItem<T>(run: () => Promise<T>, group = batch.getStore()) {
   if (!group || restarting()) {
     await run();
     return;

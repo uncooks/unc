@@ -486,7 +486,7 @@ export async function recoverRemoteHookDeliveries(
         }
       } catch (error) {
         recordReplayFailure(asError(error));
-        // Retry metadata, not request payload or exception text, is the durable diagnostic.
+        // Persist only retry metadata for replay diagnostics.
         failed++;
       }
     }

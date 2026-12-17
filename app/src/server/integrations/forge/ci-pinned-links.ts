@@ -37,8 +37,8 @@ function matches(authority: Head["authority"], cause: ExternalCause) {
   );
 }
 
-// Only the owner prefix is speculative. A busy witness aborts this savepoint,
-// not the parent cause reset or another head sharing its credential.
+// A busy witness rolls back only the owner-prefix savepoint. The parent
+// cause reset and other heads sharing the credential can proceed.
 export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) {
   if ("$client" in tx) throw Error("Pinned CI requires a transaction");
   try {

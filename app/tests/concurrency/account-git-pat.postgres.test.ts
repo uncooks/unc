@@ -2962,14 +2962,17 @@ describePostgres("account Git PAT authority races", () => {
   );
 
   it.each([
-    ["project", false],
-    ["project", true],
-    ["head", false],
-    ["account", false],
-    ["credential", false],
+    ["project", false, "live"],
+    ["project", true, "live"],
+    ["head", false, "live"],
+    ["account", false, "live"],
+    ["credential", false, "live"],
+    ["project", false, "expired"],
+    ["project", false, "replaced"],
+    ["project", false, "deleting"],
   ] as const)(
-    "pinned CI ordinary drain releases green after a short %s lock (new demand: %s)",
-    async (lock, renew) => {
+    "pinned CI ordinary drain fences green release after a short %s lock (new demand: %s, %s)",
+    async (lock, renew, state) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const f = await pinnedFixture("github", { pushOnly: true });
       const peer =
@@ -2983,7 +2986,7 @@ describePostgres("account Git PAT authority races", () => {
       const committed = makeGate(),
         retry = makeGate(),
         independent = makeGate();
-      const complete = m.ci.complete;
+      const complete = m.ci.complete.bind(m.ci);
       vi.spyOn(m.ci, "complete").mockImplementationOnce(async (...args) => {
         committed.arrive();
         await committed.released;
@@ -3028,18 +3031,38 @@ describePostgres("account Git PAT authority races", () => {
           await awaitGateBeforeSettle(independent, pass, "independent PR poll committed");
           expect(sends).toEqual(["readCommitChecks", "getPullRequest"]);
         }
-        await Promise.race([retry.reached, pass.catch(() => undefined)]);
+        await awaitGateBeforeSettle(retry, pass, "release yielded");
         expect(await f.read()).toEqual(before);
+        if (state === "deleting") {
+          await holder.query(
+            "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+            [f.projectId],
+          );
+        } else if (state !== "live") {
+          await writer.query(
+            state === "expired"
+              ? "update forge_ci_head_states set claim_until=to_timestamp(1) where id=$1"
+              : "update forge_ci_head_states set claim_token='successor' where id=$1",
+            [f.id],
+          );
+          before = await f.read();
+        }
       } finally {
-        await holder.query("rollback");
+        await holder.query(state === "deleting" ? "commit" : "rollback");
         committed.release();
         retry.release();
-        await pass.catch(() => undefined);
-        spy.mockRestore();
-        pause.mockRestore();
+        await pass.finally(() => {
+          spy.mockRestore();
+          pause.mockRestore();
+        });
       }
       if (!before.claimUntil) throw Error("missing green lease");
       const released = await f.read();
+      if (state !== "live") {
+        expect(released).toEqual(before);
+        expect(sends.filter((op) => op === "readCommitChecks")).toHaveLength(1);
+        return;
+      }
       const pastLease = new Date(
         Math.max(before.claimUntil.getTime(), before.dueAt?.getTime() ?? 0) + 1,
       );
@@ -3049,8 +3072,6 @@ describePostgres("account Git PAT authority races", () => {
         retryLastError: null,
         retryNotBefore: null,
       });
-      await pass;
-      expect(retry.wasReached()).toBe(true);
       expect(released).toEqual({ ...before, claimToken: null, claimUntil: null });
       if (renew) {
         if (!next) throw Error("lost fresh demand");

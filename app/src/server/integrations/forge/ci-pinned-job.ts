@@ -1,5 +1,9 @@
 import { clearExternalFailureCause } from "@/server/external-failure/cause";
 import {
+  boundWait,
+  busy,
+  restartItem,
+  type RecoveryGroup,
   lockLiveProjects,
   restarting,
   bindClaim,
@@ -37,6 +41,7 @@ import {
 } from "@/server/runtime/repository-reach";
 import { claimDueRows, completeDueRow, type DueWorkOutcome } from "@/server/scheduler/due-work";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { withExpectedLockContention } from "@/server/tracing/expected-contention";
 import type { Tx } from "@/server/task-state/tx";
 import { isCurrentCiRead } from "./ci-aggregate";
 import {
@@ -308,8 +313,7 @@ async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> 
 // A null deadline alone doesn't distinguish a committed verdict from a stopped safety poll.
 const coveredReads = new WeakMap<DueWorkOutcome, Claim>();
 
-async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
-  const { row, reader, owners, fence } = claim;
+function bindCiClaim({ row, owners, fence }: Claim) {
   bindClaim(async (tx) => {
     const [live] = await tx
       .select({ id: heads.id })
@@ -328,6 +332,11 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
       owners.map((o) => o.pin.projectId),
     );
   });
+}
+
+async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
+  const { row, reader, owners, fence } = claim;
+  bindCiClaim(claim);
   const client = () => pinnedCiProvider(db, reader, fence);
   try {
     const settlement = { covered: false };
@@ -527,9 +536,28 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
     claim: (id: string, now?: Date) =>
       machineTransaction(db, (tx) => preflight(tx, id, false, now)),
     run: (claim: Claim) => run(db, claim, write),
-    complete: (claim: Claim, outcome: DueWorkOutcome) =>
-      deferredRead.has(outcome)
-        ? restoreDemand(db, claim, outcome)
-        : settleResponse(db, (tx) => complete(tx, claim, outcome)),
+    async complete(claim: Claim, outcome: DueWorkOutcome, group?: RecoveryGroup) {
+      if (deferredRead.has(outcome)) return restoreDemand(db, claim, outcome);
+      const finish = (tx: Tx) => complete(tx, claim, outcome);
+      if (!group || restarting() || coveredReads.get(outcome) !== claim)
+        return settleResponse(db, finish);
+
+      // Ordinary polling owns the first attempt. On contention the pass keeps
+      // the committed response and joins its lease-fenced release after deliveries.
+      try {
+        await withExpectedLockContention(() =>
+          db.transaction(async (tx) => {
+            await boundWait(tx);
+            await finish(tx);
+          }),
+        );
+      } catch (error) {
+        if (!busy(error)) throw error;
+        await restartItem(() => {
+          bindCiClaim(claim);
+          return settleResponse(db, finish);
+        }, group);
+      }
+    },
   };
 }

@@ -13,8 +13,8 @@ export function dueProofSql(clock: SQL) {
 
 const stage = sql`integration_inbox.access_target->'frozen'`;
 
-// Demand and waiting claims run without a provider client. Check the original
-// attachment and grant, never a replacement credential on the repository.
+// Demand and waiting claims run without a provider client. Require the exact
+// original attachment and credential grant.
 function liveAuthority(authority: SQL, condition: SQL) {
   return sql`exists(
     select from (select ${authority} as auth) a
