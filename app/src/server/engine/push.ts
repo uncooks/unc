@@ -930,7 +930,7 @@ export async function upsertRequestArtifact(
   designation: boolean,
 ) {
   const { pr } = input;
-  const staged = "owner" in input.prepared;
+  const providerTargetBranch = "owner" in input.prepared ? input.prepared.owner.baseBranch : null;
   if ("owner" in input.prepared) {
     const evidence = await pinnedEvidence(tx, input.prepared);
     if (
@@ -956,7 +956,8 @@ export async function upsertRequestArtifact(
     )
     .limit(1);
   if (existing) {
-    if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr)) {
+    const exactRepository = authorizesPrArtifactRepository(existing, input.prepared.repository, pr);
+    if (!exactRepository) {
       // A logical-host artifact requires the same completed legacy journal
       // and verified adoption under the final task and branch locks.
       const evidence = "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
@@ -969,7 +970,23 @@ export async function upsertRequestArtifact(
       )
         throw new Error("PR artifact repository changed");
     }
-    if (staged && existing.refData.headSha !== pr.headSha) {
+    if (
+      exactRepository &&
+      providerTargetBranch &&
+      existing.refData.headSha === pr.headSha &&
+      existing.refData.providerTargetBranch !== providerTargetBranch
+    ) {
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller captures the exact adoption in the reserved task card transaction.
+      await tx
+        .update(artifacts)
+        .set({
+          refData: { ...existing.refData, providerTargetBranch },
+        })
+        .where(eq(artifacts.id, existing.id));
+      if (!designation) await recordTaskCardUpsert(tx, reservation.card);
+      return "advanced" as const;
+    }
+    if (providerTargetBranch && existing.refData.headSha !== pr.headSha) {
       // Only the exact live request and landing can replace head-specific state.
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller captures artifacts and artifacts.detail in this transaction.
       await tx
@@ -984,7 +1001,15 @@ export async function upsertRequestArtifact(
           mergeabilityClaimUntil: null,
           mergeabilityCheckAttempts: 0,
           refData: withPrArtifactRepository(
-            { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha },
+            {
+              ...(existing.refData.excludedTagCi && {
+                excludedTagCi: existing.refData.excludedTagCi,
+              }),
+              providerId: pr.id,
+              headBranch: input.branch,
+              headSha: pr.headSha,
+              providerTargetBranch,
+            },
             input.prepared.repository,
           ),
         })
@@ -1005,8 +1030,13 @@ export async function upsertRequestArtifact(
       type: "pr",
       title: input.title,
       refData: withPrArtifactRepository(
-        staged
-          ? { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha }
+        providerTargetBranch
+          ? {
+              providerId: pr.id,
+              headBranch: input.branch,
+              headSha: pr.headSha,
+              providerTargetBranch,
+            }
           : await withTaskMergeabilityHead(
               tx,
               input.taskId,
@@ -1022,10 +1052,10 @@ export async function upsertRequestArtifact(
       reservation,
       deferCardPublication: designation,
       resultInvalidationPostcommit: postcommit,
-      stagedPr: staged ? true : undefined,
+      stagedPr: providerTargetBranch ? true : undefined,
     },
   );
-  if (!staged) await armMergeabilityRecheck(tx, id);
+  if (!providerTargetBranch) await armMergeabilityRecheck(tx, id);
   return await insertTaskEventRow(tx, {
     taskId: input.taskId,
     agentId: input.agentId,

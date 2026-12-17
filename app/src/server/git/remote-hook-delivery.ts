@@ -29,6 +29,7 @@ import {
   remoteHookRetryEnvelopeSchema,
   remoteHookTargetSchema,
   type RemoteHookAdmissionOutcome,
+  type RemoteHookAdmittedDelivery,
   type RemoteHookConsumer,
   type RemoteHookDeliveryApi,
   type RemoteHookInstallationEnvelope,
@@ -478,6 +479,7 @@ async function claimFanout(
     }
 
     const rows: (typeof targets.$inferInsert)[] = [];
+    const bindings: RemoteHookAdmittedDelivery[] = [];
     if (accountId && (await lockCoverage(tx, accountId))) {
       const ordered = [...byRemote.values()].sort(
         (a, b) =>
@@ -493,7 +495,7 @@ async function claimFanout(
           await lockRemoteOwner(tx, entry.target),
         );
         if (accepted?.input.source.kind !== "installation") continue;
-        const forgeRouting = await firstBind?.(tx, accepted);
+        bindings.push(accepted);
         rows.push({
           receiptId: "",
           installationId,
@@ -501,7 +503,7 @@ async function claimFanout(
           projectId: entry.target.projectId,
           remoteId: entry.target.remoteId,
           target: entry.target,
-          source: { ...source, forgeRouting },
+          source,
           sourceWitness: accepted.input.source,
         });
       }
@@ -512,6 +514,11 @@ async function claimFanout(
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
       return claimBoundFanout(tx, row, input, false);
+    }
+    for (const [index, binding] of bindings.entries()) {
+      const target = rows[index];
+      if (target)
+        target.source = { ...target.source, forgeRouting: await firstBind?.(tx, binding) };
     }
     [row] = await tx
       .insert(receipts)

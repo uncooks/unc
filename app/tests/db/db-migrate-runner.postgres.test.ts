@@ -35,6 +35,10 @@ import { taskActionsContext } from "../helpers/action-envelope";
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { cp } from "node:fs/promises";
 import { drizzle } from "drizzle-orm/node-postgres";
+import {
+  transferStoppedMachine,
+  releaseMachine,
+} from "@/server/integrations/forge/machine-transfer";
 import { runMigrations } from "../../scripts/db-migrate";
 import {
   appRelations,
@@ -256,6 +260,50 @@ describePostgres("migration runner", () => {
     120_000,
   );
 
+  it.each(["fresh", "empty install", "converted"] as const)(
+    "rehearses machine receipts twice: %s",
+    async (prior) => {
+      const db = drizzle({ client: appPool, relations: appRelations });
+      if (prior === "empty install") await runMigrations({ databaseUrl });
+      if (prior === "converted") {
+        await runMigrations({ databaseUrl, migrationsFolder: MIGRATIONS });
+        await client.query(
+          "insert into webhook_deliveries(id,scope,installation_id,delivery_id,body_sha256,event,status,completed_at) values ('history','installation','52','done',repeat('a',64),'pull_request','done',now())",
+        );
+      }
+      const migrate = () => runMigrations({ databaseUrl, afterGit: transferStoppedMachine });
+      await migrate();
+      const original = await checkUpgrade(db);
+      const snapshot = async () =>
+        (await client.query<{ key: string }>("select * from instance_settings order by key")).rows;
+      const saved = await snapshot();
+      expect(saved.some((r) => r.key === "git_upgrade_clearance")).toBe(prior === "converted");
+      expect(saved).toEqual(
+        expect.arrayContaining([expect.objectContaining({ key: "git_machine" })]),
+      );
+      await migrate();
+      expect(await snapshot()).toEqual(saved);
+      await expect(
+        client.query("insert into instance_settings(key,value) values ('unknown','{}')"),
+      ).rejects.toMatchObject({ code: "23514" });
+      await expect(db.transaction((tx) => releaseMachine(tx))).rejects.toThrow(
+        "Independent release holds",
+      );
+      await db.transaction((tx) =>
+        releaseMachine(tx, (_, input) => Promise.resolve(hashTaskStatePayload(input))),
+      );
+      await migrate();
+      expect(await checkUpgrade(db)).toEqual(original);
+      await client.query(
+        "update instance_settings set value=jsonb_set(value,'{run}',to_jsonb(gen_random_uuid())) where key='git_machine'",
+      );
+      await expect(checkUpgrade(db)).rejects.toThrow("Inconsistent Git release");
+      await client.query("delete from instance_settings where key='git_machine'");
+      await expect(checkUpgrade(db)).rejects.toThrow();
+    },
+    120000,
+  );
+
   it("uses deployment provenance for pre-project Git setup, onboarding and ordinary restart", async () => {
     expect(await cli().done).toMatchObject({ code: 0 });
     const db = drizzle({ client: appPool, relations: appRelations });
@@ -421,6 +469,8 @@ describePostgres("migration runner", () => {
     expect(await cli().done).toMatchObject({ code: 0 });
     const receipt = await checkUpgrade(db);
     expect(receipt.converted).toBe(true);
+    await runMigrations({ databaseUrl, afterGit: transferStoppedMachine });
+    await runMigrations({ databaseUrl, afterGit: transferStoppedMachine });
     expect(await cli().done).toMatchObject({ code: 0 });
     expect(await checkUpgrade(db)).toEqual(receipt);
     const state = async () => (await db.select({ s: projects.gitUpgrade }).from(projects))[0]?.s;
@@ -528,6 +578,20 @@ describePostgres("migration runner", () => {
       expect(await state()).toMatchObject({ status: "verified", moved: original?.moved });
       expect(await grants()).toEqual([{ project_id: "old" }]);
       expect(await sealed()).toEqual(before);
+      await expect(db.transaction((tx) => releaseMachine(tx))).rejects.toThrow(
+        "Independent release holds",
+      );
+      await expect(
+        db.transaction(async (tx) => {
+          await releaseMachine(tx, (_, input) => {
+            expect(input.holds[0]?.git_upgrade).toMatchObject({ status: "verified", hook: true });
+            return Promise.resolve(hashTaskStatePayload(input));
+          });
+          expect(await checkUpgrade(tx)).toEqual(receipt);
+          expect((await tx.select().from(projects))[0]?.gitUpgrade).toBeNull();
+          throw Error("rollback isolated clearance");
+        }),
+      ).rejects.toThrow("rollback isolated clearance");
       await client.query("delete from account_integration_projects");
       await verifyUpgradeConnections(db);
       expect((await state())?.status).toBe("changed");

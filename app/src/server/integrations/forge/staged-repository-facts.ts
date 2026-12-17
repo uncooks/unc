@@ -1,7 +1,20 @@
+import { isDeepStrictEqual } from "node:util";
+import { lockPinnedCiProjection } from "./ci-handoff";
+import type { AppDb } from "@/server/db/client";
+import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
+import {
+  hasMrPipelineProof,
+  ciReaderAuthority,
+  lockedCiOwners,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
+import { requestSchema, requestsFor } from "./request-fence";
+import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
+  forgeCiHeadStates as heads,
   hardDeletionRequests as requests,
   integrationInbox as inbox,
   projectGitRemotes as remotes,
@@ -42,6 +55,13 @@ const provenance = z.discriminatedUnion("kind", [
   }),
 ]);
 
+const gitlabMrSchema = z.strictObject({
+  requestId: z.string(),
+  targetProjectId: z.string(),
+  pipeline: z.boolean(),
+});
+type GitlabMr = z.infer<typeof gitlabMrSchema>;
+
 const frozenSchema = z.strictObject({
   version: z.literal(1),
   target: remoteHookTargetSchema,
@@ -49,6 +69,36 @@ const frozenSchema = z.strictObject({
   occurrence: z.string().min(1),
   /** Shared repository occurrence, without the attachment or the credential key. */
   semanticKey: z.string().length(64),
+  machine: z
+    .strictObject({
+      state: z.enum(["reserved", "admitted", "discarded"]),
+      copies: z.array(z.uuid()),
+      terminalPipelineId: z.string().optional(),
+      // A source flag alone carries no target identity.
+      terminalMrPipeline: z.literal(true).optional(),
+      gitlabMr: gitlabMrSchema.optional(),
+      recipients: z.array(
+        z.strictObject({
+          taskId: z.string(),
+          sha: z.string(),
+          pushId: z.string().nullable(),
+          requests: z.array(requestSchema),
+          ciArtifacts: z
+            .array(
+              z.strictObject({ artifactId: z.string(), number: z.number(), requestId: z.string() }),
+            )
+            .optional(),
+          pipelineBinding: z
+            .strictObject({
+              id: z.string(),
+              mr: z.number(),
+              requestId: z.string(),
+            })
+            .optional(),
+        }),
+      ),
+    })
+    .optional(),
   completion: z
     .strictObject({
       kind: z.enum(["handed_off", "deletion_cancelled"]),
@@ -69,6 +119,12 @@ interface RepositoryFactInput {
   source: RemoteHookRetryEnvelope["source"];
   occurrence: FactOccurrence;
   signedGitlabId?: string;
+  reservation?: {
+    pipelineId?: string;
+    gitlabMr?: GitlabMr;
+    binding: string;
+    phase: "reserve" | "consume";
+  };
 }
 
 function ownership(ref: RemoteRef) {
@@ -83,7 +139,7 @@ function ownership(ref: RemoteRef) {
 
 // Unknown or malformed completion is not proof of settlement.
 function pending() {
-  return sql`( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
+  return sql`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
     OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
 
@@ -112,7 +168,7 @@ async function liveTarget(tx: Tx, target: RemoteHookTarget) {
 /** Transport owns authentication, the full account prefix and the exact attachment lock. */
 export async function stageForgeRepositoryFact(
   tx: Tx,
-  { target, source, occurrence, signedGitlabId }: RepositoryFactInput,
+  { target, source, occurrence, signedGitlabId, reservation }: RepositoryFactInput,
 ): Promise<"admitted" | "duplicate"> {
   assertRemoteCoverageHeld(tx, target.accountId);
   if (!(await liveTarget(tx, target))) throw new Error("Staged Forge fact target changed");
@@ -133,6 +189,7 @@ export async function stageForgeRepositoryFact(
   const contentHash = (key: string) => digest([key, canonicalJson(payload)]);
   let key = occurrence.occurrenceId;
   if (payload.kind === "tag") {
+    if (reservation?.phase === "reserve") return "duplicate";
     if (payload.providerTime) {
       // A retained SHA-only key proves replay only when its body also proves the revision.
       const [legacy] = await tx
@@ -173,6 +230,60 @@ export async function stageForgeRepositoryFact(
   });
   const occurrenceId = rowKey(frozen.semanticKey);
   const payloadHash = contentHash(key);
+  if (reservation && payload.kind === "state") {
+    const [existing] = await tx
+      .select()
+      .from(inbox)
+      .where(
+        and(
+          ownership(target),
+          eq(inbox.provider, target.provider),
+          eq(inbox.occurrenceId, occurrenceId),
+        ),
+      )
+      .for("update");
+    const { binding, phase } = reservation;
+    if (existing) {
+      const first = frozenSchema.parse(existing.accessTarget.frozen);
+      const m = first.machine;
+      if (
+        existing.payloadHash !== payloadHash ||
+        !m ||
+        (phase === "consume" && !m.copies.includes(binding) && m.state !== "admitted")
+      )
+        throw Error("Unproved machine occurrence");
+      if (m.state === "admitted" || first.completion) return "duplicate";
+      if (m.gitlabMr && !isDeepStrictEqual(m.gitlabMr, reservation.gitlabMr))
+        throw Error("Signed MR evidence changed");
+      if (phase === "consume") {
+        m.state = "admitted";
+        if (payload.ci?.terminal && reservation.pipelineId) {
+          m.terminalPipelineId = reservation.pipelineId;
+        }
+      } else {
+        m.state = "reserved";
+        if (!m.copies.includes(binding)) m.copies.push(binding);
+      }
+      await tx
+        .update(inbox)
+        .set({ accessTarget: { ...existing.accessTarget, frozen: first } })
+        .where(eq(inbox.id, existing.id));
+      return phase === "consume" ? "admitted" : "duplicate";
+    }
+    if (phase === "consume") throw Error("Machine reservation missing");
+    frozen.machine = {
+      state: "reserved",
+      copies: [binding],
+      gitlabMr: reservation.gitlabMr,
+      recipients: await freezeRecipients(
+        tx,
+        target,
+        payload,
+        reservation.pipelineId,
+        reservation.gitlabMr,
+      ),
+    };
+  }
   const [inserted] = await tx
     .insert(inbox)
     .values({
@@ -293,7 +404,12 @@ export async function handoffStagedForgeRepositoryFact(
   const [row] = await select().for("update");
   if (!row) return false;
   const frozen = frozenSchema.parse(row.accessTarget.frozen);
-  if (frozen.completion || !(await liveTarget(tx, frozen.target))) return false;
+  if (
+    (frozen.machine && frozen.machine.state !== "admitted") ||
+    frozen.completion ||
+    !(await liveTarget(tx, frozen.target))
+  )
+    return false;
   await apply({ tx, id: row.id, frozen, payload: forgePayloadSchema.parse(row.payload) });
   await tx
     .update(inbox)
@@ -361,4 +477,329 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
       accessTarget: sql`jsonb_set(${inbox.accessTarget}, '{frozen,completion}', ${JSON.stringify(terminal)}::jsonb)`,
     })
     .where(and(ownership(ref), pending()));
+}
+
+function matchesGitlabRequest(
+  request: { number: number; requestId: string },
+  iid: number | undefined,
+  proof: GitlabMr | undefined,
+  repositoryId: string,
+  corroborated: boolean,
+) {
+  if (iid && iid !== request.number) return false;
+  if (proof?.targetProjectId && proof.targetProjectId !== repositoryId) return false;
+  if (proof?.requestId && proof.requestId !== request.requestId) return false;
+  return (
+    corroborated ||
+    (iid === request.number &&
+      proof?.targetProjectId === repositoryId &&
+      proof.requestId === request.requestId)
+  );
+}
+
+async function freezeRecipients(
+  tx: Tx,
+  target: RemoteHookTarget,
+  payload: import("./contracts").ForgeCoreStatePayload,
+  pipelineId?: string,
+  gitlabMr?: GitlabMr,
+) {
+  const recipients: NonNullable<FrozenFact["machine"]>["recipients"] = [];
+  const ci = payload.ci;
+  const matching =
+    ci && (!!pipelineId || !!ci.pipelineSha) && target.provider === "gitlab"
+      ? (
+          await tx
+            .select({ sha: heads.headSha, witnesses: heads.prWitnesses })
+            .from(heads)
+            .where(
+              and(
+                eq(heads.accountId, target.accountId),
+                eq(heads.provider, target.provider),
+                eq(heads.forgeRepoId, target.forgeRepoId),
+                eq(heads.host, new URL(target.origin).host),
+                or(
+                  pipelineId
+                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ provenMrPipelineIds: [pipelineId] }])}::jsonb`
+                    : undefined,
+                  ci.pipelineSha
+                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`
+                    : undefined,
+                ),
+              ),
+            )
+        ).flatMap((row) =>
+          row.witnesses
+            .filter(
+              (w) =>
+                (!!pipelineId && hasMrPipelineProof(w, pipelineId)) ||
+                (ci.pipelineSha &&
+                  (!pipelineId || !w.pipelineId) &&
+                  w.pipelineSha === ci.pipelineSha),
+            )
+            .map((w) => ({
+              sha: row.sha,
+              number: w.prNumber,
+              id: w.coveredMrId,
+              exact: !!pipelineId && hasMrPipelineProof(w, pipelineId),
+            })),
+        )
+      : [];
+  const known = matching.some((k) => k.exact) ? matching.filter((k) => k.exact) : matching;
+  const numbers = new Set(
+    payload.cores.flatMap((c) => (c.kind === "pr" ? [c.payload.prNumber] : [])),
+  );
+  const branches = new Set(
+    payload.cores.flatMap((c) => (c.kind === "push" ? [c.payload.branch] : [])),
+  );
+  const candidates = await tx
+    .select({
+      id: tasks.id,
+      base: tasks.baseBranch,
+      branch: sql<
+        string | null
+      >`(select branch_name from agents where task_id=tasks.id and wire_name='coordinator')`,
+    })
+    .from(tasks)
+    .where(and(eq(tasks.remoteId, target.remoteId), eq(tasks.projectId, target.projectId)))
+    .orderBy(tasks.id);
+  for (const task of candidates) {
+    const shas = new Set((await ownerEvidence(tx, task.id)).map((e) => e.sha));
+    for (const sha of shas) {
+      if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) continue;
+      const { witness: owner } = await lockedCiOwners(tx, {
+        accountId: target.accountId,
+        taskId: task.id,
+        headSha: sha.toLowerCase(),
+        structuralOnly: true,
+      });
+      if (!owner || owner.pin.remoteId !== target.remoteId) continue;
+      const corroborated = (r: { number: number; requestId: string }) =>
+        !!(
+          ci?.terminal &&
+          pipelineId &&
+          ci.pipelineSha &&
+          ci.pipelineSha !== sha &&
+          !ci.sourceSha &&
+          known.length === 1 &&
+          known[0]?.exact &&
+          known[0].sha === sha &&
+          known[0].number === r.number &&
+          known[0].id === r.requestId
+        );
+      const matchesCi = (r: { number: number; requestId: string }) => {
+        if (!ci) return false;
+        if (ci.mergeRequestIid || gitlabMr)
+          return (
+            (!ci.sourceSha || ci.sourceSha === sha) &&
+            matchesGitlabRequest(
+              r,
+              ci.mergeRequestIid,
+              gitlabMr,
+              target.forgeRepoId,
+              corroborated(r),
+            )
+          );
+        if (ci.headSha === sha) return true;
+        if (known.length)
+          return known.some(
+            (k) => k.sha === sha && k.number === r.number && (!k.id || k.id === r.requestId),
+          );
+        // A synthetic SHA can request verification, never a terminal hint by itself.
+        return target.provider === "gitlab" && !ci.sourceSha;
+      };
+      const requests = requestsFor(owner, sha, task.base).filter((r) =>
+        ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch),
+      );
+      // Preserve CI-only owners even when a missing URL or branch precludes a poll.
+      const ciArtifacts = owner.prs.flatMap((a) => {
+        if (
+          !ci ||
+          !a.prNumber ||
+          typeof a.refData.providerId !== "string" ||
+          requests.some((r) => r.artifactId === a.id)
+        )
+          return [];
+        const witness = { artifactId: a.id, number: a.prNumber, requestId: a.refData.providerId };
+        return matchesCi(witness) ? [witness] : [];
+      });
+      const pushId = (
+        ci
+          ? !ci.mergeRequestIid && !gitlabMr && ci.headSha === sha
+          : task.branch && branches.has(task.branch)
+      )
+        ? owner.pushId
+        : null;
+      // Synthetic merge commits identify a source head only through an exact
+      // provider pipeline and MR witness present at first bind.
+      const bound = [...requests, ...ciArtifacts].find(corroborated);
+      if (requests.length || ciArtifacts.length || pushId)
+        recipients.push({
+          taskId: task.id,
+          sha,
+          pushId,
+          requests,
+          ...(ciArtifacts.length && { ciArtifacts }),
+          ...(bound &&
+            pipelineId && {
+              pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
+            }),
+        });
+      if (recipients.length > 128) throw Error("Machine fact fanout limit");
+    }
+  }
+  return recipients;
+}
+
+export async function recoverMachineFacts(db: AppDb) {
+  const rows = await db
+    .select({ id: inbox.id, access: inbox.accessTarget })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
+        pending(),
+        sql`${inbox.accessTarget}#>'{frozen,machine}' is not null`,
+      ),
+    )
+    .orderBy(inbox.id);
+  for (const row of rows)
+    await db.transaction(async (tx) => {
+      const ref = frozenSchema.parse(row.access.frozen).target;
+      await lockRemoteCoverage(tx, ref.accountId);
+      await lockForgeRemoteTargets(tx, [ref]);
+      const [current] = await tx
+        .select()
+        .from(inbox)
+        .where(and(eq(inbox.id, row.id), pending()))
+        .for("update");
+      if (!current) return;
+      const frozen = frozenSchema.parse(current.accessTarget.frozen);
+      const m = frozen.machine;
+      if (m?.state === "reserved") {
+        const copies = JSON.stringify(m.copies);
+        const { rows } =
+          await tx.execute(sql`select 1 from webhook_deliveries d left join webhook_installation_targets t on d.id=t.receipt_id and t.remote_id=${ref.remoteId}
+        where d.status <> 'done' and d.retry_gave_up_at is null and (
+          (d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.remote_retry#>>'{forgeRouting,machine,binding}')) or
+          (d.scope='installation' and t.outcome is null and ${copies}::jsonb ? (t.source#>>'{forgeRouting,machine,binding}'))) limit 1`);
+        if (!rows.length) {
+          m.state = "discarded";
+          await tx
+            .update(inbox)
+            .set({ accessTarget: { ...current.accessTarget, frozen } })
+            .where(eq(inbox.id, row.id));
+        }
+        return;
+      }
+      if (m?.state !== "admitted") return;
+      // Resolve the entire frozen set before any enqueue. Reader loss does
+      // not revoke ownership; keep the admitted fact for a later scan.
+      const ready: { r: (typeof m.recipients)[number]; owner: PinnedOwner }[] = [];
+      for (const r of m.recipients) {
+        const {
+          owners: [owner],
+          liveWitness,
+          deferred,
+        } = await lockedCiOwners(tx, {
+          accountId: ref.accountId,
+          taskId: r.taskId,
+          headSha: r.sha,
+        });
+        if (!owner && (liveWitness || deferred.length)) {
+          const [same] = await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(and(eq(tasks.id, r.taskId), eq(tasks.remoteId, ref.remoteId)));
+          if (same) return;
+        }
+        if (owner?.pin.remoteId === ref.remoteId) ready.push({ r, owner });
+      }
+      const publish = await lockPinnedCiProjection(
+        tx,
+        [...new Set(ready.map(({ r }) => r.sha))].map((headSha) => ({
+          accountId: ref.accountId,
+          provider: ref.provider,
+          host: new URL(ref.origin).host,
+          forgeRepoId: ref.forgeRepoId,
+          headSha,
+        })),
+      );
+      await handoffStagedForgeRepositoryFact(tx, ref, row.id, async ({ payload }) => {
+        const ci = payload.kind === "state" && ref.provider === "gitlab" ? payload.ci : undefined;
+        for (const { r, owner } of ready) {
+          let live = !ci?.mergeRequestIid && !m.gitlabMr && !!r.pushId && r.pushId === owner.pushId;
+          let exactMr: string | undefined;
+          let witnessedMr: typeof r.pipelineBinding;
+          const binding = r.pipelineBinding;
+          const corroborated = (request: { number: number; requestId: string }) =>
+            !!(
+              binding &&
+              ci?.pipelineSha &&
+              ci.pipelineSha !== r.sha &&
+              !ci.sourceSha &&
+              binding.id === m.terminalPipelineId &&
+              binding.mr === request.number &&
+              binding.requestId === request.requestId
+            );
+          const matches = (request: { number: number; requestId: string }) =>
+            !(ci?.mergeRequestIid ?? m.gitlabMr) ||
+            matchesGitlabRequest(
+              request,
+              ci?.mergeRequestIid,
+              m.gitlabMr,
+              ref.forgeRepoId,
+              corroborated(request),
+            );
+          for (const poll of r.requests) if (matches(poll)) await armRequest(tx, poll, true);
+          // lockedCiOwners already proves repository and head. Recheck only
+          // the frozen artifact or linked designation, not polling's target base.
+          for (const request of [...r.requests, ...(r.ciArtifacts ?? [])]) {
+            const d = owner.attempt?.designation;
+            const current =
+              request.artifactId !== null
+                ? owner.prs.some(
+                    (a) =>
+                      a.id === request.artifactId &&
+                      a.prNumber === request.number &&
+                      a.refData.providerId === request.requestId,
+                  )
+                : owner.linked &&
+                  d &&
+                  "designationId" in request &&
+                  d.id === request.designationId &&
+                  d.providerPullRequestNumber === request.number &&
+                  d.providerPullRequestId === request.requestId;
+            if (!current || !matches(request)) continue;
+            live = true;
+            if (ci?.mergeRequestIid === request.number) exactMr = request.requestId;
+            if (corroborated(request)) witnessedMr = binding;
+          }
+          const terminal =
+            ci?.terminal &&
+            (witnessedMr !== undefined ||
+              (ci.headSha === r.sha && (!ci.mergeRequestIid || exactMr)));
+          if (live)
+            await mergeCiHeadDemand(
+              tx,
+              {
+                authority: ciReaderAuthority(owner.pin),
+                projectIds: [ref.projectId],
+                sha: r.sha,
+                prNumber: witnessedMr?.mr ?? (exactMr ? ci?.mergeRequestIid : undefined),
+                signedRequestId: witnessedMr?.requestId ?? exactMr,
+                ...(terminal && {
+                  terminal: true,
+                  terminalPipelineId: m.terminalPipelineId,
+                  terminalMrPipeline: !!witnessedMr || (!!exactMr && m.gitlabMr?.pipeline),
+                }),
+                observation: true,
+                settled: true,
+              },
+              "pinned",
+            );
+        }
+      });
+      await publish();
+    });
 }

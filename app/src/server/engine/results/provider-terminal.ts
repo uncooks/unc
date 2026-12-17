@@ -161,6 +161,18 @@ export interface ProviderTerminalIngressInput {
 interface ProviderTerminalIngressOptions {
   /** Recheck a caller's frozen status-read evidence under the resolved task lock. */
   assertLockedTask?: (tx: Tx, task: typeof tasks.$inferSelect | undefined) => Promise<void>;
+  pollTaskPin?: {
+    poll: NonNullable<
+      import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["poll"]
+    >;
+    repository: PinnedExecutionRepository;
+    request: NonNullable<
+      import("@/server/git/pinned-archive-provenance").PinnedArchiveProvenance["request"]
+    >;
+    memberCommandId?: never;
+    afterClose?: never;
+    assertRequestEvidence: (tx: Tx, task: typeof tasks.$inferSelect) => Promise<void>;
+  };
   archiveTaskPin?: {
     afterClose?: (tx: Tx) => Promise<void>;
     memberCommandId?: string;
@@ -176,17 +188,20 @@ async function lockPinnedArchiveProject(
   input: ProviderTerminalIngressInput,
   pin: PinnedExecutionRepository,
   memberCommandId?: string,
+  pollId?: string,
 ) {
   const { exactTaskId, repository } = input;
   if (
     !exactTaskId ||
     exactTaskId !== pin.taskWitness?.id ||
-    (!memberCommandId && !input.participantUserId) ||
-    input.eventKind !== "pull_request_merged" ||
+    (!pollId && !memberCommandId && !input.participantUserId) ||
+    (input.eventKind !== "pull_request_merged" && !pollId) ||
     input.cleanupOnly ||
-    (memberCommandId
-      ? input.deliveryId !== providerStatusDeliveryId(memberCommandId)
-      : !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`)) ||
+    (pollId
+      ? input.deliveryId !== pollId || !pollId.startsWith("provider-status:poll:")
+      : memberCommandId
+        ? input.deliveryId !== providerStatusDeliveryId(memberCommandId)
+        : !input.deliveryId.startsWith(`provider-status:archive:${exactTaskId}:`)) ||
     input.projectId !== pin.ref.projectId ||
     input.provider !== pin.verifiedOwner.provider ||
     repository?.forgeRepoId !== pin.verifiedOwner.repositoryId ||
@@ -522,9 +537,16 @@ export async function ingestInTransaction(
   input: ProviderTerminalIngressInput,
   options?: ProviderTerminalIngressOptions,
 ): Promise<ProviderTerminalIngressResult> {
-  const archive = options?.archiveTaskPin;
+  const poll = options?.pollTaskPin?.poll;
+  const archive = options?.pollTaskPin ?? options?.archiveTaskPin;
   const identity = archive
-    ? await lockPinnedArchiveProject(tx, input, archive.repository, archive.memberCommandId)
+    ? await lockPinnedArchiveProject(
+        tx,
+        input,
+        archive.repository,
+        archive.memberCommandId,
+        poll?.deliveryId,
+      )
     : await revalidateProviderTerminalRepository(tx, input);
   const payload = parseProviderEventPayload(input.eventKind, input.eventPayload);
   const deliveryId = deliveryIdSchema.parse(input.deliveryId);
@@ -699,7 +721,7 @@ export async function ingestInTransaction(
     payload,
     resolved.taskId,
     id,
-    !!archive && !archive.memberCommandId,
+    !!archive && !archive.memberCommandId && !poll,
   );
   if (duplicate) {
     const ingressLifecycleEventId =
@@ -766,6 +788,7 @@ export async function ingestInTransaction(
     };
   }
   const pinnedArchive = archive && {
+    ...(poll ? { poll } : {}),
     ...(archive.memberCommandId ? { memberCommandId: archive.memberCommandId } : {}),
     ...(archive.request ? { request: archive.request } : {}),
     remoteId: archive.repository.ref.remoteId,
@@ -778,7 +801,7 @@ export async function ingestInTransaction(
 
   // Only explicit Archive overrides the optional conversation checkpoint.
   if (
-    (!archive || archive.memberCommandId) &&
+    (!archive || archive.memberCommandId || poll) &&
     input.eventKind === "pull_request_merged" &&
     task?.executionPolicy.retention === "conversation" &&
     task.resultRequirement === "optional" &&

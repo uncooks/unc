@@ -288,7 +288,7 @@ async function readHeadInventory(
     row.provider === "gitlab"
       ? [
           ...new Set([
-            ...row.prWitnesses.map((witness) => witness.prNumber),
+            ...row.prWitnesses.map((witness) => witness.prNumber).filter(Boolean),
             ...witnesses.flatMap(({ artifact }) => (artifact.prNumber ? [artifact.prNumber] : [])),
           ]),
         ].sort((a, b) => a - b)
@@ -310,8 +310,12 @@ export async function collectCiInventory(
   row: ForgeCiHeadState,
   provider: Awaited<ReturnType<typeof prepareForgeRuntimeProvider>>,
   numbers: number[],
-  pinned?: (typeof artifacts.$inferSelect)[],
-): Promise<{ inventory: CommitChecks; byMr: ReadonlyMap<number, InventoryRead> }> {
+  pinned?: ReturnType<typeof import("./ci-pinned-owners").pinnedRequests>,
+): Promise<{
+  inventory: CommitChecks;
+  byMr: ReadonlyMap<number, InventoryRead>;
+  displaced?: ReadonlySet<number>;
+}> {
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
     run: () => Promise<T>,
@@ -319,8 +323,9 @@ export async function collectCiInventory(
     probe: (() => Promise<object>) | undefined,
     operation: string,
     failure?: (value: T) => Error | null,
+    scopedMr = false,
   ) {
-    return forgeDueCall(
+    return forgeDueCall<T | null>(
       async () => {
         try {
           return await run();
@@ -332,7 +337,10 @@ export async function collectCiInventory(
           )
             throw error;
           try {
-            await provider.readCommitChecks({ sha: row.headSha });
+            const proof = await provider.readCommitChecks({ sha: row.headSha });
+            // A missing MR cannot invalidate its siblings once the same
+            // credential has positively verified the repository commit.
+            if (scopedMr && row.provider === "gitlab" && proof.status === "ok") return null;
           } catch (diagnostic) {
             if (
               !(diagnostic instanceof GitProviderError) ||
@@ -343,12 +351,13 @@ export async function collectCiInventory(
           throw new GitProviderError("Inventory changed during read", 503, "transient");
         }
       },
-      success,
+      (value) => value === null || success(value),
       probe,
       operation,
-      failure,
+      failure ? (value) => (value === null ? null : failure(value)) : undefined,
     );
   }
+  const displaced = new Set<number>();
   const validated: { number: number; id: string }[] = [];
   for (const number of numbers) {
     if (
@@ -360,15 +369,21 @@ export async function collectCiInventory(
       () => true,
       pinned ? undefined : () => provider.probe(),
       "getPullRequestTarget",
+      undefined,
+      true,
     );
+    if (!target) {
+      displaced.add(number);
+      continue;
+    }
     if (
       pinned &&
       (target.number !== number ||
-        target.headSha.toLowerCase() !== row.headSha ||
         pinned.some((a) => a.prNumber === number && a.refData.providerId !== target.id))
     )
       throw new GitProviderError("MR witness changed", 503, "transient");
     if (target.headSha.toLowerCase() === row.headSha) validated.push({ number, id: target.id });
+    else if (pinned) displaced.add(number);
   }
   const reads: InventoryRead[] = [];
   let unknown = false;
@@ -378,9 +393,24 @@ export async function collectCiInventory(
       !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
     )
       throw new StaleCiRead();
+    const retainedPipelineIds = [
+      ...new Set([
+        ...(pinned?.flatMap((a) =>
+          mr && a.prNumber === mr.number && a.retainedPipeline ? [String(a.retainedPipeline)] : [],
+        ) ?? []),
+        ...(pinned && row.terminalDemand
+          ? (row.prWitnesses
+              .find((w) => !w.prNumber)
+              ?.terminalHints?.flatMap((h) =>
+                h.id && (!h.mr || h.mr === mr?.number) ? [h.id] : [],
+              ) ?? [])
+          : []),
+      ]),
+    ].slice(0, 100);
     const read = await inventoryCall(
       () =>
         provider.readCommitChecks({
+          ...(retainedPipelineIds.length ? { retainedPipelineIds } : {}),
           sha: row.headSha,
           ...(mr
             ? { pullRequestNumber: mr.number, ...(pinned ? { expectedPullRequestId: mr.id } : {}) }
@@ -393,39 +423,96 @@ export async function collectCiInventory(
         read.status === "unknown"
           ? new GitProviderError("Commit-check inventory unavailable", 503, "transient")
           : null,
+      !!mr && numbers.length > 1,
     );
-    if (read.status === "missing_commit") return { inventory: read, byMr };
+    if (!read) {
+      if (mr) displaced.add(mr.number);
+      continue;
+    }
+    if (read.status === "missing_commit") return { inventory: read, byMr, displaced };
     if (read.status !== "ok") {
       unknown = true;
       continue;
     }
-    if (mr && pinned) {
-      // Keep the full read for the SHA outcome. Only the bound MR head may
-      // advance this artifact; absence of proof leaves the MR unsampled.
-      const id = read.mrPipelineId;
-      const items = read.items.filter((item) => item.kind === "pipeline" && item.id === id);
-      if (id === null || (items.length === 1 && Number.isSafeInteger(Number(id)))) {
-        byMr.set(mr.number, {
-          status: "ok",
-          items,
-          mrPipelineId: id,
-          settlements:
-            id === null
-              ? []
-              : read.settlements.filter((s) => s.progress?.pipelineId === Number(id)),
-          failedJobs: [],
-        });
+    if (pinned && row.provider === "gitlab") {
+      const common = read.commonPipelineIds;
+      const parents = new Set(
+        read.items.filter((i) => i.kind === "pipeline" && i.id === i.pipelineId).map((i) => i.id),
+      );
+      const allowed = new Set([
+        ...(common ?? []),
+        ...(mr && read.mrPipelineId ? [read.mrPipelineId] : []),
+      ]);
+      if (
+        !common ||
+        !read.excludedTagPipelineIds ||
+        new Set(read.excludedTagPipelineIds).size !== read.excludedTagPipelineIds.length ||
+        read.excludedTagPipelineIds.some(
+          (id) =>
+            !retainedPipelineIds.includes(id) ||
+            allowed.has(id) ||
+            read.commonReplacements?.some((r) => r.previous === id),
+        ) ||
+        new Set(read.commonReplacements?.map((r) => r.previous)).size !==
+          (read.commonReplacements?.length ?? 0) ||
+        new Set(common).size !== common.length ||
+        read.commonReplacements?.some(
+          ({ previous, current }) =>
+            !retainedPipelineIds.includes(previous) ||
+            allowed.has(previous) ||
+            !common.includes(current) ||
+            !Number.isSafeInteger(Number(current)) ||
+            Number(current) <= Number(previous),
+        ) ||
+        (mr ? read.mrPipelineId === undefined : read.mrPipelineId !== undefined) ||
+        [...allowed].some((id) => !parents.has(id)) ||
+        read.items.some(
+          (i) =>
+            !i.pipelineId ||
+            !allowed.has(i.pipelineId) ||
+            !["pipeline", "job", "bridge"].includes(i.kind),
+        ) ||
+        read.settlements.some((s) => !allowed.has(String(s.progress?.pipelineId))) ||
+        read.failedJobs.some(
+          (job) => !read.items.some((i) => i.kind === "job" && i.id === job.jobId),
+        )
+      ) {
+        return { inventory: { status: "unknown" }, byMr: new Map(), displaced };
       }
+    }
+    // A standalone branch read is already the complete inventory. Keep
+    // replacement proofs attached to that sample, not a union of MR reads.
+    if (!mr && pinned && row.provider === "gitlab") return { inventory: read, byMr, displaced };
+    if (mr && pinned) {
+      // Preserve common progress alongside the exact request. Artifact
+      // watermarks select their own lane, never another MR's numeric clock.
+      if (read.mrPipelineId === null || Number.isSafeInteger(Number(read.mrPipelineId)))
+        byMr.set(mr.number, read);
     }
     reads.push(read);
   }
-  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr };
+  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr, displaced };
   const items = new Map<string, InventoryRead["items"][number]>(),
     settlements = new Map<string, InventoryRead["settlements"][number]>(),
     failedJobs = new Map<string, InventoryRead["failedJobs"][number]>();
   for (const read of reads) {
-    for (const item of read.items)
-      items.set(JSON.stringify([item.kind, item.id, item.attempt]), item);
+    for (const item of read.items) {
+      const key = JSON.stringify([item.kind, item.id, item.attempt]);
+      const prior = items.get(key);
+      if (
+        pinned &&
+        row.provider === "gitlab" &&
+        prior &&
+        !reads.every(
+          (r) =>
+            r.commonPipelineIds?.includes(item.pipelineId ?? "") === true ||
+            !r.items.some((i) => i.pipelineId === item.pipelineId),
+        ) &&
+        hashTaskStatePayload(item) !== hashTaskStatePayload(prior)
+      )
+        return { inventory: { status: "unknown" }, byMr: new Map(), displaced };
+      items.set(key, item);
+    }
     for (const settlement of read.settlements)
       settlements.set(hashTaskStatePayload(settlement), settlement);
     for (const job of read.failedJobs)
@@ -433,11 +520,13 @@ export async function collectCiInventory(
   }
   const inventory: InventoryRead = {
     status: "ok",
+    excludedTagPipelineIds: [...new Set(reads.flatMap((r) => r.excludedTagPipelineIds ?? []))],
+    commonPipelineIds: [...new Set(reads.flatMap((r) => r.commonPipelineIds ?? []))],
     items: [...items.values()],
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  return { inventory, byMr };
+  return { inventory, byMr, displaced };
 }
 
 /** Lock every owner first; no aggregate lock can precede a task or artifact lock. */
@@ -1567,6 +1656,7 @@ async function runEligibleForgeCiHead(
             coveredDemandRevision: current.demandRevision,
             settledDemand: false,
             terminalDemand: false,
+            prWitnesses: current.prWitnesses.filter((w) => w.prNumber !== 0),
           })
           .where(eq(forgeCiHeadStates.id, row.id));
         const deliveryId = outcome === "failed" ? await resumePendingCiDelivery(tx, current) : null;
@@ -1640,6 +1730,7 @@ async function runEligibleForgeCiHead(
           coveredDemandRevision: current.demandRevision,
           settledDemand: false,
           terminalDemand: false,
+          prWitnesses: current.prWitnesses.filter((w) => w.prNumber !== 0),
           lastFingerprint: fingerprint,
           pendingAttempts: [],
           // The task entity reads this delivery as the failure's `sending` stage.

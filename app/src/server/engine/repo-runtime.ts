@@ -313,6 +313,7 @@ export async function sendRepoRuntimeCommand(
   if (
     credential &&
     command.type !== "InspectGitMerge" &&
+    command.type !== "InspectGitMergeability" &&
     (command.type !== "FetchRepo" ||
       command.gitToken !== credential.envelope ||
       command.authScheme !== credential.authScheme)

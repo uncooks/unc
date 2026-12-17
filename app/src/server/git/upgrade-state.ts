@@ -58,6 +58,52 @@ export const upgradeReceipt = z.strictObject({
 });
 export type UpgradeReceipt = z.infer<typeof upgradeReceipt>;
 
+const receiptBinding = {
+  version: z.literal(1),
+  database: z.string(),
+  run: z.uuid(),
+  baseline: hash,
+};
+export const machineReceipt = z.strictObject({
+  ...receiptBinding,
+  transfers: z.array(z.strictObject({ id: z.uuid(), evidence: hash })),
+  work: z.array(workKey),
+  blocked: z.array(z.strictObject({ id: z.string(), reason: z.string() })),
+});
+export type MachineReceipt = z.infer<typeof machineReceipt>;
+export const releaseReceipt = z.strictObject({
+  ...receiptBinding,
+  machine: hash,
+  holds: z.array(z.strictObject({ id: z.string(), git_upgrade: upgradeState })),
+  clearance: hash,
+  completed: z.array(hash).optional(),
+});
+export type ReleaseReceipt = z.infer<typeof releaseReceipt>;
+
+// Bind a terminal disposition to this exact clearance and original transfer,
+// without retaining payloads, mailbox IDs or recipient identities.
+export function transferCompletion(
+  archive: ReleaseReceipt,
+  transfer: MachineReceipt["transfers"][number],
+  decision: "followup" | "ignored",
+) {
+  return hashTaskStatePayload({ clearance: archive.clearance, transfer, decision });
+}
+
+export function completedTransfers(archive: ReleaseReceipt, machine: MachineReceipt) {
+  const proofs = new Set(archive.completed);
+  const completed = new Map<string, "followup" | "ignored">();
+  for (const entry of machine.transfers) {
+    for (const disposition of ["followup", "ignored"] as const) {
+      if (proofs.delete(transferCompletion(archive, entry, disposition)))
+        completed.set(entry.id, disposition);
+    }
+  }
+  if (proofs.size || completed.size !== (archive.completed?.length ?? 0))
+    throw Error("Inconsistent transfer completion");
+  return completed;
+}
+
 export function holdDigest({ run, work, tasks, signing, observers, hook }: UpgradeState) {
   return hashTaskStatePayload({ run, work, tasks, signing, observers, hook });
 }
@@ -90,9 +136,44 @@ export async function checkUpgrade(db: AppDbOrTx) {
   if (!parsed.success || parsed.data.database !== (await databaseIdentity(db)))
     throw new Error("Stop all writers and run the matched migration before starting unc.");
   const receipt = parsed.data;
-  const { rows } = await db.execute<{ id: string; git_upgrade: UpgradeState }>(
+  let { rows } = await db.execute<{ id: string; git_upgrade: UpgradeState }>(
     sql`select id,git_upgrade from projects where git_upgrade is not null order by id`,
   );
+  const [released] = await db
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_release"));
+  if (released) {
+    const archive = releaseReceipt.parse(released.value);
+    const [transfer] = await db
+      .select()
+      .from(instanceSettings)
+      .where(eq(instanceSettings.key, "git_machine"));
+    const machine = machineReceipt.parse(transfer?.value);
+    if (
+      rows.length ||
+      archive.run !== receipt.run ||
+      archive.database !== receipt.database ||
+      archive.baseline !== hashTaskStatePayload(receipt) ||
+      archive.machine !== hashTaskStatePayload(machine) ||
+      machine.database !== receipt.database ||
+      machine.run !== receipt.run ||
+      machine.baseline !== archive.baseline ||
+      machine.blocked.length ||
+      archive.clearance !==
+        hashTaskStatePayload({
+          baseline: receipt,
+          machine,
+          holds: archive.holds,
+          outstanding: machine.work.filter(
+            (w) => w.kind !== "forge delivery" || !machine.transfers.some((t) => t.id === w.id),
+          ),
+        })
+    )
+      throw Error("Inconsistent Git release");
+    completedTransfers(archive, machine);
+    rows = archive.holds;
+  }
   if (
     (!receipt.converted && rows.length) ||
     rows.length !== receipt.projects.length ||

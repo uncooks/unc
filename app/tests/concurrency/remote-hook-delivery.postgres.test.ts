@@ -20,7 +20,7 @@ import { deferredPendingInputTargets } from "@/server/task-state/effects/deferre
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { and, eq, like, ne } from "drizzle-orm";
+import { and, eq, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
 import { ulid } from "ulid";
@@ -47,6 +47,7 @@ import {
   forgeSeedSystemKey,
 } from "@/server/integrations/forge/contracts";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { recoverMachineFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { createForgeRemoteIngress } from "@/server/integrations/forge/remote-ingress";
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
@@ -86,6 +87,7 @@ import { startRoutedTaskBatch, startRoutedTask } from "@/server/engine/routed-ta
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
+  PINNED_GITLAB_CI,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
@@ -815,6 +817,9 @@ describePostgres("remote webhook transport", () => {
     let runtimeId: string;
     let closeRuntime: (() => Promise<void>) | undefined;
     let runtimeCommands: string[];
+    let holdChecks:
+      | { entered: ReturnType<typeof barrier>; resume: ReturnType<typeof barrier> }
+      | undefined;
     let inputFrames: string[];
     let pauseIdentity: ((ack: () => void) => void) | undefined;
     let acknowledgePost = false;
@@ -827,6 +832,7 @@ describePostgres("remote webhook transport", () => {
       ensureRoutingProviders();
       stubFakeGithubAppEnv(vi.stubEnv);
       consumer = createForgeRemoteIngress();
+      holdChecks = undefined;
       operations = [];
       pauseIdentity = undefined;
       acknowledgePost = false;
@@ -915,72 +921,107 @@ describePostgres("remote webhook transport", () => {
           if (command.type !== "ProviderOp") return;
           operations.push({ repoUrl: command.repoUrl, op: command.op });
           const op = command.op;
-          const readRepoId = command.repoUrl === repoUrl ? repoId : "101";
+          const gitlabCi = command.repoUrl === "https://gitlab.com/org/shared";
+          const readRepoId = command.repoUrl === repoUrl || gitlabCi ? repoId : "101";
           const readHeadSha = readRepoId === repoId ? headSha : "c".repeat(40);
           const fullPath = new URL(command.repoUrl).pathname.slice(1).replace(/\.git$/, "");
+          const pipelineId =
+            holdChecks && op.type === "readCommitChecks"
+              ? op.pullRequestNumber === 12
+                ? "99"
+                : "98"
+              : null;
           if (op.type === "postComment" && !acknowledgePost) {
             ws.close();
             return;
           }
           const value =
-            op.type === "postComment"
+            op.type === "readCommitChecks" && gitlabCi
               ? {
-                  commentId: "851",
-                  url: command.repoUrl + "/issues/65#issuecomment-851",
-                  authorId: "81",
+                  status: "ok",
+                  items: pipelineId
+                    ? [
+                        {
+                          kind: "pipeline",
+                          id: pipelineId,
+                          name: "build",
+                          attempt: null,
+                          status: "completed",
+                          conclusion: pipelineId === "99" ? "success" : "failure",
+                          pipelineId,
+                        },
+                      ]
+                    : [],
+                  settlements: [],
+                  failedJobs: [],
+                  mrPipelineId: pipelineId,
+                  commonPipelineIds: [],
+                  excludedTagPipelineIds: [],
                 }
-              : op.type === "getCommentTarget"
-                ? { exists: true, confidential: false, state: "open" }
-                : op.type === "getPostingIdentity"
-                  ? { authorId: "81", login: "writer" }
-                  : op.type === "findCommentByMarker"
-                    ? markerResult === "incomplete" || markerResult === "ambiguous"
-                      ? { status: markerResult }
-                      : {
-                          status: "found",
-                          comment: {
-                            commentId: "851",
-                            url: command.repoUrl + "/issues/65#issuecomment-851",
-                            authorId: markerResult === "wrong" ? "19" : "81",
-                          },
-                        }
-                    : op.type === "branch_rules"
-                      ? { requiresSignedCommits: false }
-                      : op.type === "checkBranch"
-                        ? { exists: true }
-                        : op.type === "verifyGitPatRepository"
-                          ? {
-                              gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                                ? "gitlab"
-                                : "github",
-                              repoId,
-                              repoUrl: command.repoUrl,
-                              owner: { userId: String(actor.id), login: actor.login, email: null },
-                              expiresAt: null,
-                              membershipExpiresAt: null,
-                            }
-                          : op.type === "getMemberAccessLevel"
-                            ? { accessLevel: 40 }
-                            : op.type === "getCollaboratorPermission"
-                              ? {
-                                  permission: "write",
-                                  userId: op.userId,
-                                }
-                              : op.type === "getPullRequestTarget"
+              : op.type === "postComment"
+                ? {
+                    commentId: "851",
+                    url: command.repoUrl + "/issues/65#issuecomment-851",
+                    authorId: "81",
+                  }
+                : op.type === "getCommentTarget"
+                  ? { exists: true, confidential: false, state: "open" }
+                  : op.type === "getPostingIdentity"
+                    ? { authorId: "81", login: "writer" }
+                    : op.type === "findCommentByMarker"
+                      ? markerResult === "incomplete" || markerResult === "ambiguous"
+                        ? { status: markerResult }
+                        : {
+                            status: "found",
+                            comment: {
+                              commentId: "851",
+                              url: command.repoUrl + "/issues/65#issuecomment-851",
+                              authorId: markerResult === "wrong" ? "19" : "81",
+                            },
+                          }
+                      : op.type === "branch_rules"
+                        ? { requiresSignedCommits: false }
+                        : op.type === "checkBranch"
+                          ? { exists: true }
+                          : op.type === "verifyGitPatRepository"
+                            ? {
+                                gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
+                                  ? "gitlab"
+                                  : "github",
+                                repoId,
+                                repoUrl: command.repoUrl,
+                                owner: {
+                                  userId: String(actor.id),
+                                  login: actor.login,
+                                  email: null,
+                                },
+                                expiresAt: null,
+                                membershipExpiresAt: null,
+                              }
+                            : op.type === "getMemberAccessLevel"
+                              ? { accessLevel: 40 }
+                              : op.type === "getCollaboratorPermission"
                                 ? {
-                                    id: "987",
-                                    number: op.number,
-                                    state: "open",
-                                    webUrl: `${command.repoUrl}/pull/${op.number}`,
-                                    mergeable: true,
-                                    targetBranch: baseBranch,
-                                    headBranch,
-                                    headSha: readHeadSha,
-                                    headRepository: { id: readRepoId, fullPath },
-                                    mergeCommitSha: null,
-                                    mergedAt: null,
+                                    permission: "write",
+                                    userId: op.userId,
                                   }
-                                : null;
+                                : op.type === "getPullRequestTarget"
+                                  ? {
+                                      id: gitlabCi ? String(op.number + 100) : "987",
+                                      number: op.number,
+                                      state: "open",
+                                      webUrl: gitlabCi
+                                        ? command.repoUrl + "/-/merge_requests/" + op.number
+                                        : `${command.repoUrl}/pull/${op.number}`,
+                                      mergeable: true,
+                                      targetBranch: baseBranch,
+                                      headBranch,
+                                      headSha: readHeadSha,
+                                      headRepository: { id: readRepoId, fullPath },
+                                      mergeCommitSha: null,
+                                      mergedAt: null,
+                                    }
+                                  : null;
           const ack = () => {
             ws.send(
               JSON.stringify({
@@ -998,7 +1039,10 @@ describePostgres("remote webhook transport", () => {
             );
           };
           if (op.type === "getPostingIdentity" && pauseIdentity) pauseIdentity(ack);
-          else ack();
+          else if (holdChecks && op.type === "readCommitChecks" && op.pullRequestNumber === 12) {
+            holdChecks.entered.release();
+            void holdChecks.resume.wait.then(ack);
+          } else ack();
         });
         ws.send(
           JSON.stringify(
@@ -1015,6 +1059,7 @@ describePostgres("remote webhook transport", () => {
                 "repository-bound-reads-v1",
                 "repository-bound-branches-v1",
                 "settings-branch-proof-v1",
+                ...PINNED_GITLAB_CI,
               ],
             }),
           ),
@@ -1310,6 +1355,457 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
+    it.each([
+      ["Pipeline Hook", "direct"],
+      ["Pipeline Hook", "expired-before"],
+      ["Pipeline Hook", "expired-after"],
+      ["Pipeline Hook", "resident-expired-before"],
+      ["Pipeline Hook", "resident-expired-after"],
+      ["Pipeline Hook", "retained"],
+      ["Pipeline Hook", "ci-only"],
+      ["Pipeline Hook", "skipped"],
+      ["Pipeline Hook", "fork"],
+      ["Pipeline Hook", "wrong-id"],
+      ["Pipeline Hook", "wrong-target"],
+      ["Pipeline Hook", "missing-id"],
+      ["Pipeline Hook", "missing-target"],
+      ["Pipeline Hook", "missing-mr"],
+      ["Pipeline Hook", "historical"],
+      ["Pipeline Hook", "running"],
+      ["Pipeline Hook", "common"],
+      ["Pipeline Hook", "witnessed"],
+      ["Pipeline Hook", "unproved"],
+      ["Pipeline Hook", "ambiguous"],
+      ["Job Hook", "witnessed"],
+    ] as const)(
+      "machine signed GitLab %s %s refreshes only the original associated requests",
+      async (event, mode) => {
+        const resident = [
+          "ci-only",
+          "skipped",
+          "running",
+          "resident-expired-before",
+          "resident-expired-after",
+        ].includes(mode);
+        const exact = event === "Pipeline Hook" && mode !== "unproved" && mode !== "ambiguous";
+        const row = await remote("a", "ra", "shared", "gitlab");
+        const patId = await installPat(row);
+        const binding = await activate(row);
+        const add = async (number: number, mr: number) => {
+          const id = ulid();
+          await first.db.transaction((tx) =>
+            createTaskWithLifecycle(tx, {
+              task: withTaskExecutionPolicy({
+                id,
+                projectId: "a",
+                number,
+                slug: "owner-" + number,
+                title: "MR owner",
+                content: "CI recovery",
+                kind: "regular",
+                workflowId: binding.workflowId,
+                runtimeId,
+                remoteId: "ra",
+                baseBranch,
+                createdBy: userId,
+                ...taskCreationPolicy({ product: "code" }),
+              }),
+              commandId: "create:" + id,
+              ingress: "browser",
+              receipt: { scope: "project", scopeId: "a" },
+              beforeLifecycleEvent: async (ownerTx) => {
+                await ownerTx.insert(artifacts).values({
+                  id: randomUUID(),
+                  taskId: id,
+                  type: "pr",
+                  projectId: "a",
+                  prNumber: mr,
+                  prUrl: row.target.repoUrl + "/-/merge_requests/" + mr,
+                  refData: {
+                    headSha,
+                    ...(resident
+                      ? {
+                          gitlabCiScope: {
+                            status: "failure",
+                            failures: [{ name: "build", error: "build" }],
+                          },
+                        }
+                      : { headBranch }),
+                    ...(mode === "retained" ? {} : { providerTargetBranch: baseBranch }),
+                    providerId: String(mr + 100),
+                    repository: { provider: "gitlab", host: "gitlab.com", forgeRepoId: repoId },
+                  },
+                });
+              },
+            }),
+          );
+          return id;
+        };
+        const original = await add(1, 12);
+        const peerTask = await add(2, 13);
+        consumer = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        const { observeCiView } = await import("../helpers/forge-state");
+        if (resident) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+          await reconcilePinnedCiDemand(first.db, original);
+          await first.query(`update forge_ci_head_states set covered_demand_revision=demand_revision, due_at=null, inventory_status='failed',
+            pr_witnesses='[{"prNumber":12,"coveredMrId":"112","status":"failed","pipelineSha":null},{"prNumber":13,"coveredMrId":"113","status":"failed","pipelineSha":null}]'`);
+        }
+        const target = resident
+          ? await observeCiView(first.db, original, "a", accountId, userId)
+          : null;
+        const peerView = resident
+          ? await observeCiView(first.db, peerTask, "a", accountId, userId)
+          : null;
+        if (target) expect(target.initial?.ciOutcomeHandoff).toBeNull();
+        const synthetic = ["witnessed", "unproved", "ambiguous"].includes(mode)
+          ? "d".repeat(40)
+          : headSha;
+        if (mode === "witnessed" || mode === "common" || mode === "ambiguous") {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+          await reconcilePinnedCiDemand(first.db, original);
+          await first.query("update forge_ci_head_states set pr_witnesses=$1::jsonb", [
+            JSON.stringify([
+              {
+                prNumber: 12,
+                coveredMrId: "112",
+                pipelineId: "99",
+                pipelineSha: null,
+                provenMrPipelineIds: mode === "ambiguous" ? undefined : ["99"],
+              },
+            ]),
+          ]);
+        }
+        const unbound = [
+          "fork",
+          "wrong-id",
+          "wrong-target",
+          "missing-id",
+          "missing-target",
+          "missing-mr",
+          "historical",
+        ].includes(mode);
+        const raw = {
+          project_id: 100,
+          project: { id: 100, web_url: row.target.repoUrl },
+          ...(event === "Pipeline Hook"
+            ? {
+                object_kind: "pipeline",
+                ...(["common", "missing-mr"].includes(mode)
+                  ? {}
+                  : {
+                      merge_request: {
+                        iid: 12,
+                        ...(!["missing-id", "witnessed"].includes(mode) && {
+                          id: ["fork", "wrong-id"].includes(mode) ? 912 : 112,
+                        }),
+                        ...(!["missing-target", "witnessed"].includes(mode) && {
+                          target_project_id: ["fork", "wrong-target"].includes(mode) ? 200 : 100,
+                        }),
+                      },
+                    }),
+                object_attributes: {
+                  id: mode === "skipped" ? 97 : 99,
+                  ...((mode === "skipped" || unbound) && { source: "merge_request_event" }),
+                  sha: synthetic,
+                  status: mode === "running" ? "running" : "failed",
+                  ref: headBranch,
+                },
+              }
+            : {
+                object_kind: "build",
+                pipeline_id: 99,
+                build_id: 31,
+                build_status: "failed",
+                ref: headBranch,
+                sha: synthetic,
+              }),
+        };
+        const send = () => signedDirect(row, "synthetic", raw, event);
+        const expires = mode.includes("expired-");
+        const expire = () =>
+          first.query(
+            "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+            [patId],
+          );
+        if (expires) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          if (mode.endsWith("expired-before")) await expire();
+          expect((await send()).status).toBe(200);
+          if (mode.endsWith("expired-after")) await expire();
+          const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+          await createForgeMachine(first.db, {
+            upgrade: () => Promise.reject(Error("no upgrade")),
+          }).replay();
+          expect(
+            await first.query(
+              "select access_target#>>'{frozen,machine,state}' state, access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+            ),
+          ).toEqual([{ state: "admitted", completion: null }]);
+          if (target) {
+            expect(target.frames).toEqual([]);
+            expect((await target.fresh())?.version).toBe(target.initial?.version);
+          } else expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+          expect(
+            await first.query("select id from forge_ci_head_states where due_at is not null"),
+          ).toEqual([]);
+          expect(
+            await first.query(
+              "select id from integration_inbox where connection_key='forge_machine:request:v1'",
+            ),
+          ).toEqual([]);
+        } else if (exact) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const current = consumer;
+          consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+            firstBind: current.firstBind,
+          });
+          expect((await send()).status).not.toBe(200);
+          expect(
+            await first.query(
+              "select payload#>>'{ci,terminalPipelineId}' id from integration_inbox where connection_key='forge_staged_fact:v1'",
+            ),
+          ).toEqual([{ id: null }]);
+          if (mode === "witnessed")
+            await first.query("update forge_ci_head_states set pr_witnesses='[]'");
+          consumer = current;
+        } else expect((await send()).status).toBe(200);
+        await add(3, 12);
+        if (expires)
+          await first.query(
+            "update account_integrations set config=jsonb_set(config,'{expiresAt}','null'::jsonb) where id=$1",
+            [patId],
+          );
+        else if (exact) await recover("synthetic");
+        expect((await send()).status).toBe(200);
+        if (unbound) {
+          if (mode === "historical")
+            await first.query(
+              "update integration_inbox set access_target=access_target #- '{frozen,machine,gitlabMr}' where connection_key='forge_staged_fact:v1'",
+            );
+          else
+            expect(
+              await first.query(
+                "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1'",
+              ),
+            ).toEqual([{ recipients: [] }]);
+          await recoverMachineFacts(first.db);
+          expect((await send()).status).toBe(200);
+          await recoverMachineFacts(first.db);
+          expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
+          expect(
+            await first.query(
+              "select task_id from integration_inbox where connection_key='forge_machine:request:v1'",
+            ),
+          ).toEqual([]);
+          return;
+        }
+        if (mode === "ci-only") {
+          await first.query(`create function reject_handoff() returns trigger language plpgsql as $$
+            begin if new.access_target#>>'{frozen,completion,kind}'='handed_off' then
+              if not exists (select from tasks where id='${original}' and card_change_seq>${target?.initial?.version}) then raise exception 'missing cursor'; end if;
+              raise exception 'rollback with cursor'; end if; return new; end $$`);
+          await first.query(
+            "create constraint trigger reject_handoff after update on integration_inbox deferrable initially deferred for each row execute function reject_handoff()",
+          );
+          await expect(recoverMachineFacts(first.db)).rejects.toMatchObject({
+            cause: { message: "rollback with cursor" },
+          });
+          await first.query("drop trigger reject_handoff on integration_inbox");
+          expect(target?.frames).toEqual([]);
+          expect((await target?.fresh())?.version).toBe(target?.initial?.version);
+        }
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(first.db);
+        expect(
+          await first.query(
+            "select access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+          ),
+        ).toEqual([{ completion: "handed_off" }]);
+        expect(
+          await first.query(
+            "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
+          ),
+        ).toEqual(
+          mode === "retained" || resident
+            ? []
+            : (mode === "common" ? [original, peerTask] : [original])
+                .sort()
+                .map((task_id) => ({ task_id })),
+        );
+        if (target && peerView) {
+          const { pinnedCiJob } = await import("@/server/integrations/forge/ci-pinned-job");
+          const { writeMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+          const ci = pinnedCiJob(first.db, writeMachineCi);
+          const [head] = await first.query<{ id: string }>("select id from forge_ci_head_states");
+          const claim = must(await ci.claim(must(head, "head").id), "claim");
+          if (mode === "skipped")
+            expect(claim.row.prWitnesses.find((w) => w.prNumber === 0)?.terminalHints).toEqual([
+              { id: "97", mr: 12, mrPipelineRequestId: "112" },
+            ]);
+          holdChecks = { entered: barrier(), resume: barrier() };
+          const run = ci.run(claim);
+          try {
+            await Promise.race([
+              holdChecks.entered.wait,
+              run.then(() => {
+                throw Error("provider not held");
+              }),
+            ]);
+            const preparing = (await import("@/server/task-state/entity-recompute"))
+              .recomputeTaskEntityFields;
+            const state = await second.db.transaction((tx) =>
+              preparing(tx, original, {
+                entityFields: ["version", "ciOutcomeHandoff"],
+                internalFields: [],
+              }),
+            );
+            expect(state?.entity.ciOutcomeHandoff).toEqual({ stage: "preparing", headSha });
+            expect(target.frames).toMatchObject([
+              {
+                fromVersion: target.initial?.version,
+                toVersion: state?.entity.version,
+                entity: { ciOutcomeHandoff: state?.entity.ciOutcomeHandoff },
+              },
+            ]);
+            expect(peerView.frames).toEqual([]);
+            expect(
+              await second.db.transaction((tx) =>
+                preparing(tx, peerTask, {
+                  entityFields: ["version", "ciOutcomeHandoff"],
+                  internalFields: [],
+                }),
+              ),
+            ).toMatchObject({
+              entity: { ciOutcomeHandoff: null, version: peerView.initial?.version },
+            });
+          } finally {
+            holdChecks.resume.release();
+            await ci.complete(claim, await run);
+          }
+          const settled = await target.fresh();
+          expect(settled?.ciOutcomeHandoff).toBeNull();
+          expect(target.frames.at(-1)).toMatchObject({
+            toVersion: settled?.version,
+            entity: { ciOutcomeHandoff: null },
+          });
+          expect(await peerView.fresh()).toMatchObject({
+            ciOutcomeHandoff: null,
+            version: peerView.initial?.version,
+          });
+          expect(peerView.frames).toEqual([]);
+          expect(
+            await first.query(
+              "select ref_data#>>'{gitlabCiScope,status}' status from artifacts where task_id=$1",
+              [original],
+            ),
+          ).toEqual([{ status: "success" }]);
+          return;
+        }
+        if (mode === "common")
+          expect(
+            await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
+          ).toMatchObject([
+            {
+              terminal_demand: true,
+              pr_witnesses: [{ prNumber: 12 }, { prNumber: 0, terminalHints: [{ id: "99" }] }],
+            },
+          ]);
+        else if (exact)
+          expect(
+            await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
+          ).toMatchObject([
+            {
+              terminal_demand: true,
+              pr_witnesses: [{ prNumber: 12 }, { terminalHints: [{ id: "99", mr: 12 }] }],
+            },
+          ]);
+        else
+          expect(
+            await first.query("select terminal_demand,settled_demand from forge_ci_head_states"),
+          ).toEqual([{ terminal_demand: false, settled_demand: true }]);
+        expect(
+          await first.query("select head_sha,inventory_status from forge_ci_head_states"),
+        ).toEqual([{ head_sha: headSha, inventory_status: null }]);
+        if (exact) {
+          const { pinnedCiJob } = await import("@/server/integrations/forge/ci-pinned-job");
+          const { writeMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+          const ci = pinnedCiJob(first.db, writeMachineCi);
+          const [head] = await first.query<{ id: string }>("select id from forge_ci_head_states");
+          const claim = must(await ci.claim(must(head, "head").id), "claim");
+          await ci.complete(claim, await ci.run(claim));
+          expect(operations.map((r) => r.op)).toContainEqual(
+            expect.objectContaining({
+              type: "readCommitChecks",
+              pullRequestNumber: 12,
+              retainedPipelineIds: ["99"],
+            }),
+          );
+          const [result] = await first.query(
+            "select terminal_demand,pr_witnesses,due_at from forge_ci_head_states",
+          );
+          expect(result?.terminal_demand).toBe(true);
+          expect(result?.due_at).toBeInstanceOf(Date);
+          const peer = expect.objectContaining({ prNumber: 13, status: "empty" }) as object;
+          if (mode === "common") {
+            expect(result?.pr_witnesses).not.toContainEqual(peer);
+            expect(operations.map((r) => r.op)).toContainEqual(
+              expect.objectContaining({
+                type: "readCommitChecks",
+                pullRequestNumber: 13,
+                retainedPipelineIds: ["99"],
+              }),
+            );
+          } else expect(result?.pr_witnesses).toContainEqual(peer);
+          expect(result?.pr_witnesses).not.toContainEqual(
+            expect.objectContaining({ prNumber: 12, status: "empty" }),
+          );
+        }
+      },
+    );
+    it("machine signed GitLab holds a timestamp-free tag after its direct proof disappears", async () => {
+      const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
+      const { transferStoppedMachine } =
+        await import("@/server/integrations/forge/machine-transfer");
+      await first.db.transaction((tx) => migrateStoppedGit(tx));
+      const row = await remote("a", "ra", "shared", "gitlab");
+      await installPat(row);
+      await activate(row);
+      consumer = createForgeRemoteIngress({ stageVerified: (_, d) => Promise.resolve(d.binding) });
+      const raw = {
+        project: { id: 100, web_url: row.target.repoUrl },
+        ref: "refs/tags/v1",
+        after: headSha,
+        checkout_sha: headSha,
+        before: "0".repeat(40),
+      };
+      expect((await signedDirect(row, "tag", raw, "Tag Push Hook")).status).toBe(200);
+      // Restore the timestamp-free legacy identity that predates signed message keys.
+      const legacy = forgeOccurrenceKey(
+        { host: "gitlab.com", id: "100" },
+        raw.ref + ":state",
+        "pushed",
+        headSha,
+      );
+      expect(
+        await first.query(
+          "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,occurrence}',to_jsonb($1::text)) where event_type='gitlab.tag.state' returning id",
+          [legacy],
+        ),
+      ).toHaveLength(1);
+      const migrate = () =>
+        first.db.transaction(async (tx) => {
+          await migrateStoppedGit(tx);
+          await transferStoppedMachine(tx);
+        });
+      await migrate();
+      await first.query("delete from webhook_deliveries where delivery_id='tag'");
+      await expect(migrate()).rejects.toThrow("Missing GitLab tag receipt");
+    });
     it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
@@ -2356,6 +2852,204 @@ describePostgres("remote webhook transport", () => {
         ]);
         expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
         expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["direct", "installation"] as const)(
+      "machine signed %s refuses unwired input before acknowledgement and stages release",
+      async (kind) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        const id = "machine-" + kind;
+        const send = (raw: JsonObject, event: string) =>
+          kind === "direct" ? signedDirect(row, id, raw, event) : signedNative(id, raw, 42, event);
+        consumer = createForgeRemoteIngress({});
+        expect((await send(comment(63, 354, "@unc implement"), "issue_comment")).status).not.toBe(
+          200,
+        );
+        expect(
+          await first.query("select id from webhook_deliveries where delivery_id=$1", [id]),
+        ).toEqual([]);
+        const raw = {
+          action: "published",
+          sender: actor,
+          repository: itemRepo,
+          release: { id: 5, tag_name: "v1", published_at: revisionTime },
+        };
+        expect((await send(raw, "release")).status).not.toBe(200);
+        await first.query(
+          "create table staged_inputs (binding text primary key, source text, event text)",
+        );
+        try {
+          consumer = createForgeRemoteIngress({
+            stageVerified: async (tx, { input, binding }) => {
+              await tx.execute(
+                sql`insert into staged_inputs values (${binding},${input.source.kind},${input.event})`,
+              );
+              return binding;
+            },
+          });
+          expect((await send(raw, "release")).status).toBe(200);
+          expect((await send(raw, "release")).status).toBe(200);
+          expect(await first.query("select source,event from staged_inputs")).toEqual([
+            { source: kind, event: "release" },
+          ]);
+        } finally {
+          await first.query("drop table staged_inputs");
+        }
+      },
+    );
+
+    it.each(["direct", "installation"] as const)(
+      "machine signed %s freezes two B owners and rolls back interrupted fanout",
+      async (firstCopy) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await first.query(
+          `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='installation'`,
+        );
+        const binding = await activate(row);
+        const add = async (number: number) => {
+          const id = ulid();
+          const artifact = randomUUID();
+          await first.db.transaction((tx) =>
+            createTaskWithLifecycle(tx, {
+              task: withTaskExecutionPolicy({
+                id,
+                projectId: "a",
+                number,
+                slug: "owner-" + number,
+                title: "PR owner",
+                content: "CI recovery",
+                kind: "regular",
+                workflowId: binding.workflowId,
+                runtimeId,
+                remoteId: "ra",
+                baseBranch,
+                createdBy: userId,
+                ...taskCreationPolicy({ product: "code" }),
+              }),
+              commandId: "create:" + id,
+              ingress: "browser",
+              receipt: { scope: "project", scopeId: "a" },
+              beforeLifecycleEvent: async (ownerTx) => {
+                await insertPrProof(ownerTx, id, "a", artifact, headSha);
+                await ownerTx
+                  .update(artifacts)
+                  .set({
+                    projectId: "a",
+                    refData: {
+                      headSha,
+                      headBranch,
+                      providerTargetBranch: baseBranch,
+                      providerId: "987",
+                      repository: { provider: "github", host: "github.com", forgeRepoId: repoId },
+                    },
+                  })
+                  .where(eq(artifacts.id, artifact));
+              },
+            }),
+          );
+          return id;
+        };
+        const owners = [await add(1), await add(2)];
+        const original = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+          firstBind: original.firstBind,
+        });
+        const raw = {
+          repository: itemRepo,
+          sender: actor,
+          ref: "refs/heads/" + headBranch,
+          after: headSha,
+          before: "1".repeat(40),
+        };
+        const direct = () => signedDirect(row, "direct", raw, "push");
+        const native = () => signedNative("installation", raw, 42, "push");
+        const appFirst = firstCopy === "installation";
+        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        await add(3);
+        consumer = original;
+        expect((await (appFirst ? direct() : native())).status).toBe(200);
+        await recover(firstCopy);
+        const work = async () =>
+          first.query(
+            "select task_id from integration_inbox where connection_key='forge_machine:request:v1' order by task_id",
+          );
+        await first.query(
+          "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,checks}','\"none\"') where id='installation'",
+        );
+        await recoverMachineFacts(first.db);
+        expect(await work()).toEqual([]);
+        await first.query(
+          "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,checks}','\"read\"') where id='installation'",
+        );
+        await first.query(
+          "alter table integration_inbox add constraint no_second check (connection_key<>'forge_machine:request:v1' or task_id<>'" +
+            owners[1] +
+            "')",
+        );
+        await expect(recoverMachineFacts(first.db)).rejects.toThrow();
+        expect(await work()).toEqual([]);
+        await first.query("alter table integration_inbox drop constraint no_second");
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(first.db);
+        expect(await work()).toEqual(owners.sort().map((task_id) => ({ task_id })));
+      },
+    );
+
+    it.each(["direct", "installation", "rotated", "expired"] as const)(
+      "machine signed %s reserves before consume and never rematches",
+      async (kind) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        const original = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+          firstBind: original.firstBind,
+        });
+        const raw = pullRequest();
+        const direct = () => signedDirect(row, "machine-direct", raw, "pull_request");
+        const native = () => signedNative("machine-native", raw, 42, "pull_request");
+        const appFirst = kind === "installation";
+        expect((await (appFirst ? native() : direct())).status).not.toBe(200);
+        const fact = async () =>
+          first.query(
+            "select access_target#>'{frozen,machine}' machine,access_target#>>'{frozen,completion,kind}' completion from integration_inbox where connection_key='forge_staged_fact:v1'",
+          );
+        await recoverMachineFacts(first.db);
+        expect(await fact()).toMatchObject([
+          { machine: { state: "reserved", recipients: [] }, completion: null },
+        ]);
+        consumer = original;
+        if (kind === "rotated" || kind === "expired") {
+          if (kind === "expired")
+            await first.query("delete from webhook_deliveries where delivery_id='machine-direct'");
+          else {
+            await first.db
+              .update(projectGitRemotes)
+              .set({ webhookInstalledGeneration: randomUUID() })
+              .where(eq(projectGitRemotes.id, "ra"));
+            await recover("machine-direct");
+          }
+          await recoverMachineFacts(first.db);
+          expect(await fact()).toMatchObject([
+            { machine: { state: "discarded" }, completion: null },
+          ]);
+        }
+        expect((await (appFirst ? direct() : native())).status).toBe(200);
+        await recoverMachineFacts(first.db);
+        if (kind === "direct" || appFirst)
+          await recover(appFirst ? "machine-native" : "machine-direct");
+        await recoverMachineFacts(first.db);
+        expect(await fact()).toMatchObject([
+          { machine: { state: "admitted", recipients: [] }, completion: "handed_off" },
+        ]);
       },
     );
 

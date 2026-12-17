@@ -32,7 +32,7 @@ export function hasTaskConditions(revision: CandidateRevision): boolean {
 /** Called only after the follow-up destination has been resolved. */
 export function evaluateTaskConditions(
   revision: CandidateRevision,
-  inbox: InboxOccurrence,
+  inbox: Pick<InboxOccurrence, "envelope" | "payload">,
   task: JsonObject,
 ) {
   return evaluateConditions(
@@ -50,7 +50,13 @@ export function usesTaskTemplate(template: string): boolean {
 }
 
 /** Task-independent trigger predicate, safe to run before resolving a destination. */
-export function evaluateCandidateTrigger(revision: CandidateRevision, inbox: InboxOccurrence) {
+export function evaluateCandidateTrigger(
+  revision: CandidateRevision,
+  inbox: Pick<
+    InboxOccurrence,
+    "provider" | "connectionKey" | "eventType" | "eventSubtype" | "envelope" | "payload"
+  > & { routingKeys: readonly { key: string }[] },
+) {
   const trigger = revision.config.trigger;
   const evaluation = evaluateConditions(
     trigger.conditions.filter((condition) => parsePath(condition.path).root !== "task"),

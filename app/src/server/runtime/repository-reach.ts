@@ -32,12 +32,19 @@ import { effectiveDueReadySql } from "@/server/scheduler/due-work";
 import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { closedTaskSql, dueOwnersClosedSql } from "@/server/scheduler/due-owner-liveness";
+import {
+  closedTaskSql,
+  dueOwnersClosedSql,
+  liveRequestOwnerSql,
+} from "@/server/scheduler/due-owner-liveness";
 import {
   taskRepositoryExecutionEnabled,
   taskRepositoryLaunchAllowedSql,
 } from "@/server/git/task-repository";
-import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
+import {
+  PINNED_GITLAB_CI,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+} from "@/server/runtime/protocol";
 
 /**
  * Repository reach: socket-free work that reaches the forge picks its runtime
@@ -600,7 +607,10 @@ export function runtimeRepositoryDemandSql(
   runtimeId: string | SQL,
   now?: Date | SQL,
   mode: "exact" | "candidate" = "exact",
-  hooks: "scalar" | "external" = "scalar",
+  {
+    hooks = "scalar",
+    pinnedCi = false,
+  }: { hooks?: "scalar" | "external"; pinnedCi?: boolean } = {},
 ): SQL {
   const candidate = mode === "candidate";
   const clock = clockSql(now);
@@ -608,7 +618,7 @@ export function runtimeRepositoryDemandSql(
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
     SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,
-      ${provisionCapability ? sql`reach_rt.capabilities,` : sql``}
+      ${pinnedCi || provisionCapability ? sql`reach_rt.capabilities,` : sql``}
       ${connectedSql(now)} AS live, ${asleepSql()} AS asleep FROM runtimes reach_rt
       WHERE reach_rt.account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})) r
     WHERE live OR asleep)`;
@@ -625,6 +635,7 @@ export function runtimeRepositoryDemandSql(
     account: SQL,
     pin: SQL | null,
     extra: SQL = sql`true`,
+    required?: SQL,
   ) => {
     const ranges = dueRowRanges(table, due, clock);
     if (candidate) {
@@ -641,7 +652,7 @@ export function runtimeRepositoryDemandSql(
     }
     return sql`EXISTS (SELECT 1 FROM ${sql.raw(table)} WHERE ${extra}
       AND (${ranges[0]} OR ${ranges[1]})
-      AND ${dueRowEligibleSql(table, due.retryNotBefore, now)} AND ${serves(account, pin)})`;
+      AND ${dueRowEligibleSql(table, due.retryNotBefore, now)} AND ${serves(account, pin, required)})`;
   };
   // Inline the common owner policy into each independently indexed EXISTS.
   // This lets the planner cost each ready range together with its owner lookup.
@@ -658,21 +669,27 @@ export function runtimeRepositoryDemandSql(
   )})`;
   // Each owner has its own readiness rules, but the frozen cleanup target
   // has one suppression policy and serving account regardless of ownership.
-  const cleanupRows = readyRowsSql("project_hook_cleanups", [
-    ...dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
-      (ready) =>
-        sql`${ready} AND ${candidate ? sql`project_hook_cleanups.remote_id IS NULL AND project_hook_cleanups.completed_at IS NULL AND project_hook_cleanups.deletion_request_id IS NULL` : ordinaryHookCleanupPredicateSql()}`,
+  // Keep the ordinary policy common to both indexed scans. Deletion owns
+  // a separate readiness predicate and never depends on the ordinary deadline.
+  const cleanupRows = sql`(WITH ordinary AS NOT MATERIALIZED (
+    SELECT * FROM project_hook_cleanups WHERE ${ordinaryHookCleanupPredicateSql()}
+  ) ${sql.join(
+    dueRowRanges("project_hook_cleanups", STANDARD_DUE, clock).map(
+      (ready) => sql`SELECT * FROM ordinary WHERE ${ready}`,
     ),
-    sql`${deletionHookCleanupReadySql(now)} AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
-      WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)`,
-  ]);
+    sql` UNION ALL `,
+  )}
+    UNION ALL SELECT * FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)}
+    AND EXISTS (SELECT 1 FROM hard_deletion_requests reach_hd
+      WHERE reach_hd.id = project_hook_cleanups.deletion_request_id AND reach_hd.blocked_reason IS NULL)
+    OFFSET 0) project_hook_cleanups`;
   const outboxArm = (dispatch: SQL, ...reconcile: SQL[]) => {
     const source = readyRowsSql("integration_outbox", [
-      sql`${forgeOutboxRowSql()} AND integration_outbox.status = 'pending' AND ${dispatch}`,
+      sql`${forgeOutboxRowSql()} AND status = 'pending' AND ${dispatch}`,
       ...reconcile.map(
         (range) => sql`${forgeOutboxRowSql()}
-        AND integration_outbox.status = 'unconfirmed'
-        AND integration_outbox.resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
+        AND status = 'unconfirmed'
+        AND resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
       ),
     ]);
     return sql`EXISTS (SELECT 1 FROM ${source}
@@ -742,20 +759,37 @@ export function runtimeRepositoryDemandSql(
       accounts.forgeCiHead,
       null,
       forgeCiHeadCheckedSql(now),
+      pinnedCi
+        ? sql`(CASE WHEN forge_ci_head_states.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`
+        : undefined,
     )}
+    ${
+      pinnedCi
+        ? sql`OR EXISTS (SELECT 1 FROM integration_inbox_deliveries d
+      JOIN integration_inbox i ON i.id=d.inbox_id
+      WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
+        AND d.status='pending' AND ${liveRequestOwnerSql(sql`i`)}
+        AND ((d.claim_token IS NULL AND d.due_at<=${clock}) OR d.claim_until<=${clock})
+        AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})`
+        : sql``
+    }
     OR ${rowArm("forge_tag_confirmations", STANDARD_DUE, accounts.forgeTagConfirmation, null)}
     ${
       hooks === "external"
         ? sql.empty()
-        : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}
-      WHERE ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("project_hook_cleanups", "retry_first_failed_at", "id", now, "demand")}`}
+        : candidate
+          ? sql`OR ${rowArm("project_hook_reconciles", STANDARD_DUE, accounts.projectHookReconcile, null)}
+            OR ${rowArm("project_hook_cleanups", STANDARD_DUE, accounts.projectHookCleanup, null)}
+            OR EXISTS (SELECT 1 FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)})`
+          : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}
+      WHERE NOT ${repositoryWorkSuppressedSql("project_hook_cleanups", "retry_first_failed_at", "id", now, "demand")}
         AND ${serves(accounts.projectHookCleanup, null)})
     OR EXISTS (SELECT 1 FROM project_hook_reconciles
       JOIN projects reach_hp ON reach_hp.id = project_hook_reconciles.project_id
-      WHERE ${candidate ? sql`true` : dueRowEligibleSql("project_hook_reconciles", STANDARD_DUE.retryNotBefore, now)}
+      WHERE ${dueRowEligibleSql("project_hook_reconciles", STANDARD_DUE.retryNotBefore, now)}
         AND (${sql.join(dueRowRanges("project_hook_reconciles", STANDARD_DUE, clock), sql` OR `)})
         AND ${projectHookRestoreSql(mode)}
-        AND ${candidate ? sql`true` : secretExistsSql("project", sql`reach_hp.id`, SECRET_NAMES.gitToken)}
+        AND ${secretExistsSql("project", sql`reach_hp.id`, SECRET_NAMES.gitToken)}
         AND ${serves(accounts.projectHookReconcile, null)})`
     }
     OR EXISTS (SELECT 1 FROM (
@@ -787,22 +821,22 @@ export function runtimeRepositoryDemandSql(
     OR ${outboxArm(
       effectiveDueReadySql(
         {
-          due: sql`integration_outbox.due_at`,
-          claimToken: sql`integration_outbox.claim_token`,
-          retryNotBefore: sql`integration_outbox.retry_after`,
+          due: sql`due_at`,
+          claimToken: sql`claim_token`,
+          retryNotBefore: sql`retry_after`,
         },
         clock,
       ),
       effectiveDueReadySql(
         {
-          due: sql`integration_outbox.reconcile_due_at`,
-          claimToken: sql`integration_outbox.reconcile_claim_token`,
-          retryNotBefore: sql`integration_outbox.reconcile_retry_after`,
+          due: sql`reconcile_due_at`,
+          claimToken: sql`reconcile_claim_token`,
+          retryNotBefore: sql`reconcile_retry_after`,
         },
         clock,
       ),
-      sql`integration_outbox.reconcile_claim_expires_at IS NOT NULL
-      AND integration_outbox.reconcile_claim_expires_at <= ${clock}`,
+      sql`reconcile_claim_expires_at IS NOT NULL
+      AND reconcile_claim_expires_at <= ${clock}`,
     )}
   )`;
 }
